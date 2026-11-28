@@ -78,12 +78,11 @@ fn seed_historical_projection(session: &str) -> Vec<u8> {
 
 #[test]
 fn historical_projection_intact_wire_matches_the_predecessor() {
+    crate::user_data::in_private_test_process(check_historical_projection_wire);
+}
+
+fn check_historical_projection_wire() {
     use sha2::{Digest, Sha256};
-    let _lock = crate::sessions::TEST_HOME_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = unique_tempdir("reeds");
-    let _home = HomeGuard::set(&dir);
     let session = "orchard";
     seed_historical_projection(session);
     let results = [
@@ -100,17 +99,21 @@ fn historical_projection_intact_wire_matches_the_predecessor() {
             "4a56cd63c92b89367f8a6dafa51e54cfba265a78b29c12f5ae60686886fffec5"
         ]
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn historical_projection_load_export_and_report_withhold_only_the_unverified_suffix() {
+    crate::user_data::in_private_test_process(check_historical_projection_suffix);
+}
+
+fn check_historical_projection_suffix() {
     use crate::persistence::canonical_log::{
         CanonicalAppendOutcome, CanonicalAppender, CanonicalEventMetadata, CanonicalTailRecovery,
     };
     let _lock = crate::sessions::TEST_HOME_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    let cases = crate::user_data::data_root().unwrap().join("reeds");
     for loss in [
         "truncated",
         "rolled_back",
@@ -120,7 +123,8 @@ fn historical_projection_load_export_and_report_withhold_only_the_unverified_suf
         "foreign",
         "tampered",
     ] {
-        let dir = unique_tempdir("reeds");
+        let dir = cases.join(loss);
+        std::fs::create_dir_all(&dir).unwrap();
         let _home = HomeGuard::set(&dir);
         let session = "orchard";
         let prefix = seed_historical_projection(session);
@@ -301,7 +305,6 @@ fn historical_projection_load_export_and_report_withhold_only_the_unverified_suf
                 assert!(!logs.contains(canary));
             }
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -318,16 +321,16 @@ fn physical_basis<T>(
 #[test]
 fn historical_projection_conflicting_source_generations_only_settle_gaps_inside_the_verified_prefix()
  {
+    crate::user_data::in_private_test_process(check_historical_projection_conflicting_generations);
+}
+
+fn check_historical_projection_conflicting_generations() {
     use crate::persistence::canonical_log::{
         CanonicalAppendOutcome, CanonicalAppender, CanonicalEventMetadata, CanonicalTailRecovery,
     };
     use crate::projections::{ProjectionBasis, ProjectionRecoveryStatus};
 
-    let _lock = crate::sessions::TEST_HOME_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = unique_tempdir("rush");
-    let _home = HomeGuard::set(&dir);
+    let dir = crate::user_data::data_root().unwrap();
     let session = "orchard";
     let repo = FileMemoryRepository::user_data();
     let prefix = seed_historical_projection(session);
@@ -422,7 +425,6 @@ fn historical_projection_conflicting_source_generations_only_settle_gaps_inside_
     );
     assert_eq!(graph.projection_recovery, None);
     assert_eq!(snapshot_tree(&dir), before);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
