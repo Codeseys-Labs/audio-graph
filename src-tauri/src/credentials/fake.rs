@@ -41,6 +41,7 @@ pub(crate) const FAKE_AUTHORITY: &str = "fake-authority";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FakeSettingsCall {
+    ReadGeneration,
     PersistPending,
     VerifyPending,
     VerifyCommitted,
@@ -801,8 +802,8 @@ pub(crate) struct FakeSettingsActivationPort {
 struct FakeSettingsState {
     current_revision: u64,
     pending: Option<(CredentialOperationId, u64, u64)>,
-    /// Operations whose settings write the restore fenced.
-    fenced: Vec<CredentialOperationId>,
+    /// The fencing generation every restore advances.
+    generation: u64,
     calls: Vec<FakeSettingsCall>,
     failures: Vec<(FakeSettingsCall, CredentialStoreFailure)>,
     after_effect_failures: Vec<(FakeSettingsCall, CredentialStoreFailure)>,
@@ -815,7 +816,7 @@ impl FakeSettingsActivationPort {
             state: Mutex::new(FakeSettingsState {
                 current_revision,
                 pending: None,
-                fenced: Vec::new(),
+                generation: 0,
                 calls: Vec::new(),
                 failures: Vec::new(),
                 after_effect_failures: Vec::new(),
@@ -938,16 +939,23 @@ impl FakeSettingsState {
 }
 
 impl CredentialSettingsActivationPort for FakeSettingsActivationPort {
+    fn settings_generation(&self) -> Result<u64, CredentialStoreFailure> {
+        let mut state = self.lock_at_free_point();
+        state.record_call(FakeSettingsCall::ReadGeneration)?;
+        Ok(state.generation)
+    }
+
     fn persist_pending_settings(
         &self,
         operation_id: &CredentialOperationId,
         _set_id: &CredentialSetId,
         expected_revision: u64,
         proposed_revision: u64,
+        generation: u64,
     ) -> Result<(), CredentialStoreFailure> {
         let mut state = self.lock_at_free_point();
         state.record_call(FakeSettingsCall::PersistPending)?;
-        if state.fenced.contains(operation_id) {
+        if state.generation != generation {
             return Err(CredentialStoreFailure::RevisionConflict);
         }
         if state.pending.is_some() {
@@ -1022,9 +1030,7 @@ impl CredentialSettingsActivationPort for FakeSettingsActivationPort {
             state.current_revision = backup;
             state.pending = None;
         }
-        if !state.fenced.contains(operation_id) {
-            state.fenced.push(operation_id.clone());
-        }
+        state.generation += 1;
         state.fail_after_effect(FakeSettingsCall::RestoreBackup)
     }
 

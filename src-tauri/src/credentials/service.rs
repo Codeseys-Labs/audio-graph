@@ -111,6 +111,10 @@ struct UncertainCommit {
 enum StageAdvance {
     /// The journal records the new stage.
     Done,
+    /// Leaving `Staged`, the journal records `SettingsPending`, and this is
+    /// the settings store's fencing generation read in that session, which
+    /// the commit's settings write is conditional on.
+    Begun(u64),
     /// Leaving `Staged`, the set's active record or the staging record is
     /// not the one prepared: the set-level refusal, with nothing changed.
     Mismatch(ScopedRefusal),
@@ -217,20 +221,31 @@ pub(crate) trait CredentialTokenSource: Send + Sync {
 /// lock with the authority journal, so every call is atomic in the settings
 /// store and every write there is conditional on the settings state the
 /// caller's decision was based on. A definite failure changes nothing.
+///
+/// The store keeps a fencing generation, a counter that only
+/// [`Self::restore_settings_backup`] advances. The commit reads it inside
+/// the journal session that records its settings step, and its settings
+/// write is conditional on it. Every restore runs inside a journal session
+/// too, so the journal lock orders that read before or after any restore: a
+/// restore that comes after it, by another service's abort or `NoChange`
+/// recovery, makes the commit's later settings write refuse.
 pub(crate) trait CredentialSettingsActivationPort: Send + Sync {
+    /// The current fencing generation. Changes nothing.
+    fn settings_generation(&self) -> Result<u64, CredentialStoreFailure>;
+
     /// Writes the proposed settings at `proposed_revision`, with a pending
     /// marker naming `operation_id` and the settings at `expected_revision`
     /// as its backup, only if the settings are at `expected_revision`, no
-    /// marker is pending, and `operation_id` has not been fenced by
-    /// [`Self::restore_settings_backup`]. Otherwise it refuses
-    /// (`RevisionConflict`, or `OperationInProgress` while another marker
-    /// is pending) and changes nothing.
+    /// marker is pending, and the fencing generation is still `generation`.
+    /// Otherwise it refuses (`RevisionConflict`, or `OperationInProgress`
+    /// while another marker is pending) and changes nothing.
     fn persist_pending_settings(
         &self,
         operation_id: &CredentialOperationId,
         set_id: &CredentialSetId,
         expected_revision: u64,
         proposed_revision: u64,
+        generation: u64,
     ) -> Result<(), CredentialStoreFailure>;
 
     /// Checks that `operation_id`'s marker is pending and the settings are
@@ -249,18 +264,16 @@ pub(crate) trait CredentialSettingsActivationPort: Send + Sync {
         expected_revision: u64,
     ) -> Result<(), CredentialStoreFailure>;
 
-    /// Fences `operation_id`, so that [`Self::persist_pending_settings`]
-    /// refuses it from then on, and restores the backup if its marker is
-    /// pending with `expected_revision` as the backup, removing the marker.
-    /// With no marker pending, only the fence is recorded. Refuses, with
-    /// nothing changed, when another operation's marker is pending or this
-    /// one's backup is another revision. Every path that releases an
-    /// activation's reservation without completing it (an abort, a recovery
-    /// that settles it as `NoChange`) calls this first, so a commit of that
-    /// activation that has not written its settings yet never writes them
-    /// afterwards. The fence is permanent: one entry per activation rolled
-    /// back, since nothing tells the settings store that no holder of the
-    /// prepared activation remains.
+    /// Advances the fencing generation, and restores the backup if
+    /// `operation_id`'s marker is pending with `expected_revision` as the
+    /// backup, removing the marker; with no marker pending, only the
+    /// generation advances. Refuses, with nothing changed, when another
+    /// operation's marker is pending or this one's backup is another
+    /// revision. Every path that releases an activation's reservation
+    /// without completing it (an abort, a recovery that settles it as
+    /// `NoChange`) calls this first, in its journal session, so a commit of
+    /// that activation that has not written its settings yet never writes
+    /// them afterwards.
     fn restore_settings_backup(
         &self,
         operation_id: &CredentialOperationId,
@@ -280,12 +293,17 @@ pub(crate) trait CredentialSettingsActivationPort: Send + Sync {
 struct UnsupportedSettingsActivationPort;
 
 impl CredentialSettingsActivationPort for UnsupportedSettingsActivationPort {
+    fn settings_generation(&self) -> Result<u64, CredentialStoreFailure> {
+        Err(CredentialStoreFailure::Unsupported)
+    }
+
     fn persist_pending_settings(
         &self,
         _operation_id: &CredentialOperationId,
         _set_id: &CredentialSetId,
         _expected_revision: u64,
         _proposed_revision: u64,
+        _generation: u64,
     ) -> Result<(), CredentialStoreFailure> {
         Err(CredentialStoreFailure::Unsupported)
     }
@@ -2054,12 +2072,13 @@ impl CredentialService {
         &self,
         prepared: PreparedCredentialActivation,
     ) -> Result<CredentialMutationReceipt, ScopedRefusal> {
-        match self.advance_activation_stage(
+        let generation = match self.advance_activation_stage(
             &prepared,
             CredentialActivationStage::Staged,
             CredentialActivationStage::SettingsPending,
         )? {
-            StageAdvance::Done => {}
+            StageAdvance::Begun(generation) => generation,
+            StageAdvance::Done => unreachable!("leaving `Staged` reads the settings generation"),
             StageAdvance::Mismatch(mismatch) => {
                 return Err(
                     match self
@@ -2073,12 +2092,13 @@ impl CredentialService {
                 );
             }
             StageAdvance::Moved => return Err(Self::set_recovery_required(&prepared.set_id)),
-        }
+        };
         if let Err(failure) = self.settings_activation.persist_pending_settings(
             &prepared.operation_id,
             &prepared.set_id,
             prepared.expected_settings_revision,
             prepared.proposed_settings_revision,
+            generation,
         ) {
             let refusal = ScopedRefusal::from(self.map_store_failure(failure, &prepared.set_id));
             if refusal.reach() == RefusalReach::Terminal {
@@ -2112,7 +2132,7 @@ impl CredentialService {
             CredentialActivationStage::SettingsPending,
             CredentialActivationStage::CredentialPending,
         ) {
-            Ok(StageAdvance::Done) => {}
+            Ok(StageAdvance::Done | StageAdvance::Begun(_)) => {}
             Ok(StageAdvance::Moved | StageAdvance::Mismatch(_)) => {
                 return Err(Self::set_recovery_required(&prepared.set_id));
             }
@@ -2144,7 +2164,7 @@ impl CredentialService {
 
     /// Aborts an activation that `refusal` stopped at `stage`, before its
     /// credential took effect; the abort restores the settings backup and
-    /// fences the operation's settings write in its session (see
+    /// advances the settings fencing generation in its session (see
     /// [`Self::abort_settings_activation`]). Returns `refusal`. When the
     /// abort fails too, or finds the activation moved on, the activation is
     /// marked for recovery from `stage` and left for recovery as far as the
@@ -2211,6 +2231,9 @@ impl CredentialService {
     /// record (see [`Self::check_staged_activation`]), so nothing is
     /// persisted before what it depends on is validated; a set-level
     /// mismatch there is [`StageAdvance::Mismatch`], with nothing changed.
+    /// That session also reads the settings store's fencing generation,
+    /// under the journal lock every restore runs under too (see
+    /// [`CredentialSettingsActivationPort`]).
     fn advance_activation_stage(
         &self,
         prepared: &PreparedCredentialActivation,
@@ -2220,7 +2243,7 @@ impl CredentialService {
         let _permit = self
             .worker
             .admit(&prepared.operation_id, &prepared.set_id)?;
-        let committed_journal = {
+        let (committed_journal, generation) = {
             let mut session = self
                 .store
                 .begin_mutation(&prepared.operation_id, &prepared.set_id)
@@ -2229,7 +2252,7 @@ impl CredentialService {
             if !Self::holds_activation_at(&journal, prepared, from) {
                 return Ok(StageAdvance::Moved);
             }
-            if from == CredentialActivationStage::Staged {
+            let generation = if from == CredentialActivationStage::Staged {
                 match self.check_staged_activation(session.as_mut(), &journal, prepared) {
                     Ok(()) => {}
                     Err(refusal) if refusal.reach() == RefusalReach::Request => {
@@ -2237,7 +2260,16 @@ impl CredentialService {
                     }
                     Err(refusal) => return Err(refusal),
                 }
-            }
+                Some(
+                    self.settings_activation
+                        .settings_generation()
+                        .map_err(|failure| {
+                            ScopedRefusal::from(self.map_store_failure(failure, &prepared.set_id))
+                        })?,
+                )
+            } else {
+                None
+            };
             let Some(pending) = journal.pending_activation.as_mut() else {
                 unreachable!("the authoritative activation is pending")
             };
@@ -2249,10 +2281,10 @@ impl CredentialService {
             session
                 .commit_journal(&journal)
                 .map_err(|failure| self.map_store_failure(failure, &prepared.set_id))?;
-            journal
+            (journal, generation)
         };
         self.cache_journal(committed_journal, JournalOrigin::ThisService);
-        Ok(StageAdvance::Done)
+        Ok(generation.map_or(StageAdvance::Done, StageAdvance::Begun))
     }
 
     /// Whether `journal` holds `prepared`'s activation, at `stage`.
@@ -2658,7 +2690,7 @@ impl CredentialService {
                 CredentialActivationStage::SettingsPending,
                 CredentialActivationStage::CredentialPending,
             )? {
-                StageAdvance::Done => {}
+                StageAdvance::Done | StageAdvance::Begun(_) => {}
                 StageAdvance::Moved | StageAdvance::Mismatch(_) => {
                     return Ok(RecoveryStep::Moved(prepared.set_id));
                 }
@@ -2838,11 +2870,11 @@ impl CredentialService {
     /// written, and a write whose journal step was lost leaves the stage
     /// there with the credential in place, which only recovery may settle.
     /// Before the reservation is released, the settings backup is restored,
-    /// which also fences the operation's settings write (see
-    /// [`CredentialSettingsActivationPort::restore_settings_backup`]): a
-    /// commit of this activation that has not written its settings yet can
-    /// never write them afterwards. Then the staging record goes and the
-    /// journal releases the reservation.
+    /// which also advances the settings fencing generation (see
+    /// [`CredentialSettingsActivationPort`]): a commit of this activation
+    /// that has not written its settings yet can never write them
+    /// afterwards. Then the staging record goes and the journal releases the
+    /// reservation.
     fn abort_settings_activation(
         &self,
         prepared: &PreparedCredentialActivation,
@@ -4677,6 +4709,7 @@ mod tests {
         assert_eq!(
             settings.calls(),
             vec![
+                FakeSettingsCall::ReadGeneration,
                 FakeSettingsCall::PersistPending,
                 FakeSettingsCall::VerifyPending,
                 FakeSettingsCall::VerifyCommitted,
@@ -5210,6 +5243,7 @@ mod tests {
         assert_eq!(
             settings.calls(),
             vec![
+                FakeSettingsCall::ReadGeneration,
                 FakeSettingsCall::PersistPending,
                 FakeSettingsCall::VerifyPending,
                 FakeSettingsCall::RestoreBackup,
@@ -7218,7 +7252,13 @@ mod tests {
         thread: std::thread::JoinHandle<T>,
         paused: bool,
         resume: mpsc::Sender<()>,
+        /// Disconnects when the script ends, returned or panicked.
+        done: mpsc::Receiver<()>,
     }
+
+    /// How long a schedule waits for an actor to stop or finish before it
+    /// fails the schedule as deadlocked, instead of hanging the run.
+    const ACTOR_DEADLINE: Duration = Duration::from_secs(10);
 
     /// Starts `script` on its own thread, to stop at its free point number
     /// `pause`, and returns once it stopped there or finished.
@@ -7228,7 +7268,9 @@ mod tests {
     ) -> Actor<T> {
         let (reached, reached_rx) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel::<()>();
         let thread = std::thread::spawn(move || {
+            let _done = done_tx;
             SCHEDULED_PAUSE.with(|slot| {
                 *slot.borrow_mut() = Some(ScheduledPause {
                     remaining: pause,
@@ -7240,15 +7282,18 @@ mod tests {
             SCHEDULED_PAUSE.with(|slot| slot.borrow_mut().take());
             result
         });
-        let paused = match reached_rx.recv_timeout(Duration::from_secs(10)) {
+        let paused = match reached_rx.recv_timeout(ACTOR_DEADLINE) {
             Ok(()) => true,
             Err(mpsc::RecvTimeoutError::Disconnected) => false,
-            Err(mpsc::RecvTimeoutError::Timeout) => panic!("a scheduled actor deadlocked"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("an actor neither stopped at free point {pause} nor finished")
+            }
         };
         Actor {
             thread,
             paused,
             resume,
+            done,
         }
     }
 
@@ -7256,6 +7301,9 @@ mod tests {
         fn finish(self) -> T {
             if self.paused {
                 self.resume.send(()).expect("the paused actor waits");
+            }
+            if let Err(mpsc::RecvTimeoutError::Timeout) = self.done.recv_timeout(ACTOR_DEADLINE) {
+                panic!("a resumed actor did not finish");
             }
             self.thread.join().expect("the actor's script completes")
         }
@@ -7583,7 +7631,11 @@ mod tests {
     /// faults met.
     #[test]
     fn every_interleaving_of_two_services_settles_an_activation_one_way() {
-        let mut schedules = 0;
+        // Schedules where both services stopped where scheduled, where only
+        // the first did (the second ran to its end inside the first's
+        // pause), and where the first finished before its pause (the second
+        // ran after it).
+        let (mut interleaved, mut nested, mut sequential) = (0, 0, 0);
         for &script in FIRST_SCRIPTS {
             for first_pause in 0.. {
                 let mut first_paused = false;
@@ -7591,8 +7643,12 @@ mod tests {
                     for second_pause in 0.. {
                         let outcome =
                             run_two_service_schedule(script, first_pause, action, second_pause);
-                        schedules += 1;
                         first_paused = outcome.first_paused;
+                        match (outcome.first_paused, outcome.second_paused) {
+                            (true, true) => interleaved += 1,
+                            (true, false) => nested += 1,
+                            (false, _) => sequential += 1,
+                        }
                         if !outcome.second_paused {
                             break;
                         }
@@ -7603,13 +7659,18 @@ mod tests {
                 }
             }
         }
-        println!("{schedules} two-service schedules");
+        assert!(interleaved > 0 && nested > 0);
+        println!(
+            "two-service schedules: {interleaved} with both paused, {nested} with the second \
+             running inside the first's pause, {sequential} with the second after the first"
+        );
     }
 
     /// The reviewer's two interleavings. A commit stopped before its
     /// settings write while another service recovers twice, settling the
     /// activation as `NoChange`, never writes its settings afterwards: the
-    /// recovery fenced it. A recovery whose settings check failed at
+    /// recovery's restore advanced the settings fencing generation the
+    /// commit read. A recovery whose settings check failed at
     /// `SettingsPending`, stopped before its mark while the commit reaches
     /// `CleanupPending`, never overwrites that stage, and decides again: it
     /// completes the cleanup the commit could not.

@@ -105,15 +105,16 @@ activation moved on changes nothing, and a recovery that meets it decides
 again on a fresh read. Record writes happen in a journal session that
 checked the activation's stage and records. The one write made outside any
 journal session, the commit's settings write, is conditional on the
-settings revision, on no marker pending, and on its operation not being
-fenced. Restoring an activation's settings backup fences its operation in
-the settings store, atomically with the restore, and every path that
-releases a reservation without completing the activation (an abort, a
-recovery that settles it as no change) restores first. A commit that had
+settings revision, on no marker pending, and on the settings store's
+fencing generation, a counter that every restore of a settings backup
+advances. The requirement that makes it a fence: the commit reads the
+generation inside the journal session that records its settings step, and
+every restore runs inside a journal session too, so the journal lock orders
+the read before or after any restore. Every path that releases a
+reservation without completing the activation (an abort, a recovery that
+settles it as no change) restores first, in its session. A commit that had
 not written its settings when another service settled its activation
-therefore never writes them afterwards. The fence is permanent, one entry
-per activation rolled back, since nothing tells the settings store that no
-holder of that prepared activation remains.
+therefore finds the generation moved and never writes them afterwards.
 
 The store's file state is built against one adversary: another local
 principal who can create, rename or replace entries in the store's
