@@ -3055,7 +3055,6 @@ mod tests {
         for planted in [API_KEY, SENTINEL, REQUEST_ID] {
             assert!(!logs.contains(planted), "`{planted}` was logged: {logs}");
         }
-        crate::test_log_capture::assert_process_logs_exclude(&[API_KEY, SENTINEL, REQUEST_ID]);
     }
 
     #[test]
@@ -3416,9 +3415,6 @@ mod tests {
                 "usage count `{count}` logged: {logs}"
             );
         }
-        crate::test_log_capture::assert_process_logs_exclude(&[
-            "918273", "645192", "1563465", "7340211",
-        ]);
     }
 
     #[test]

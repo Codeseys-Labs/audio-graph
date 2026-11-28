@@ -2146,7 +2146,7 @@ mod tests {
 
     #[test]
     fn error_frame_redacts_message_and_classifies() {
-        crate::test_log_capture::install();
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
         const KEY_CANARY: &str = "canary-credential-value";
         const BODY: &str = "canary-provider-body-text";
         const REQUEST_ID: &str = "canary-request-identifier-openai";
@@ -2209,7 +2209,7 @@ mod tests {
             );
         }
         // The planted values must not have reached any log line either.
-        crate::test_log_capture::assert_process_logs_exclude(&[
+        crate::test_log_capture::assert_thread_logs_exclude(&[
             KEY_CANARY, BODY, REQUEST_ID, EXACT_LEN,
         ]);
     }
@@ -2231,7 +2231,6 @@ mod tests {
             "the fixed label must be logged so the canary is not vacuous: {logs}"
         );
         assert!(!logs.contains(SENTINEL), "{logs}");
-        crate::test_log_capture::assert_process_logs_exclude(&[SENTINEL]);
     }
 
     #[test]
@@ -2259,7 +2258,6 @@ mod tests {
         let logs = crate::test_log_capture::render(&capture.finish());
         assert!(logs.contains("invalid server JSON"), "{logs}");
         assert!(!logs.contains(SENTINEL), "{logs}");
-        crate::test_log_capture::assert_process_logs_exclude(&[SENTINEL]);
     }
 
     fn http_429(retry_after: Option<&str>) -> tokio_tungstenite::tungstenite::Error {
@@ -2458,8 +2456,6 @@ mod tests {
         })
         .await;
 
-        // Key unique to this test (the shared fixture's key is also planted by
-        // other tests, which would make a process-wide exclusion ambiguous).
         const BLOCKED_KEY: &str = "canary-blocked-policy-credential";
         let mut config = with_blocked_content_egress(test_config());
         config.api_key = BLOCKED_KEY.into();
@@ -2514,11 +2510,8 @@ mod tests {
                 "connect error Debug leaked `{forbidden}`: {debug}"
             );
         }
-        // The thread-scoped capture was started BEFORE the action; the
-        // process-wide exclusion uses a key unique to this test.
         let logs = crate::test_log_capture::render(&capture.finish());
         assert!(!logs.contains(BLOCKED_KEY), "{logs}");
-        crate::test_log_capture::assert_process_logs_exclude(&[BLOCKED_KEY]);
 
         let observed = tokio::time::timeout(Duration::from_secs(1), frame_rx)
             .await

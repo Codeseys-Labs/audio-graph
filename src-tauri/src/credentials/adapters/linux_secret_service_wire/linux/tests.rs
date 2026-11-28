@@ -16,14 +16,14 @@ use zbus::{Connection, Message, MessageStream};
 
 pub(in crate::credentials::adapters) const GUARD: Duration = Duration::from_secs(15);
 pub(in crate::credentials::adapters) const ITEM_PATH: &str =
-    "/org/freedesktop/secrets/collection/locator_canary/first";
-const OTHER_ITEM: &str = "/org/freedesktop/secrets/collection/locator_canary/other";
+    "/org/freedesktop/secrets/collection/private_thyme_locator_canary/first";
+const OTHER_ITEM: &str = "/org/freedesktop/secrets/collection/private_thyme_locator_canary/other";
 pub(in crate::credentials::adapters) const COLLECTION: &str =
-    "/org/freedesktop/secrets/collection/locator_canary";
-const SESSION: &str = "/org/freedesktop/secrets/session/locator_canary";
+    "/org/freedesktop/secrets/collection/private_thyme_locator_canary";
+const SESSION: &str = "/org/freedesktop/secrets/session/private_thyme_locator_canary";
 pub(in crate::credentials::adapters) const SECRET: &str = "secret canary marmalade";
 pub(in crate::credentials::adapters) const ATTRIBUTE: &str = "attribute canary thyme";
-pub(in crate::credentials::adapters) const LOCATOR: &str = "locator_canary";
+pub(in crate::credentials::adapters) const LOCATOR: &str = "private_thyme_locator_canary";
 
 pub(in crate::credentials::adapters) fn wanted() -> Attributes {
     attributes_for(&crate::credentials::adapters::keyring_entry::EntryLocator::authority())

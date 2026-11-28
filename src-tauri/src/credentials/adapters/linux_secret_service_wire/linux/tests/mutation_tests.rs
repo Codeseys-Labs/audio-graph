@@ -4,7 +4,7 @@ use mutations::{DispatchInterruption, Mutation, mutate_at};
 use std::collections::HashMap;
 
 const NEW_SECRET: &str = "write canary apricot";
-const PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/locator_canary";
+const PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/private_thyme_locator_canary";
 const PROMPT_INTERFACE: &str = "org.freedesktop.Secret.Prompt";
 const CALL_DEADLINE: Duration = Duration::from_secs(4);
 
