@@ -361,6 +361,8 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
+          # Give Linux a cache that can save the release test dependencies.
+          key: ${{ matrix.os == 'linux' && 'release-tests' || '' }}
 
       - name: Install Linux system dependencies
         if: matrix.os == 'linux'
@@ -415,6 +417,11 @@ jobs:
       - name: Tauri compile smoke (cloud-only, no bundle)
         working-directory: audio-graph
         run: bun run tauri build --no-bundle --ci -- --locked --no-default-features --features cloud
+
+      - name: Check release test targets (cloud-only, Linux)
+        if: matrix.os == 'linux'
+        working-directory: audio-graph/src-tauri
+        run: cargo check --locked --release --tests --no-default-features --features cloud
 
   # ── Path classification for the optional-feature matrix ────────────
   # Filters rust-optional-feature-smoke's matrix down to only the profiles
