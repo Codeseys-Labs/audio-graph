@@ -144,6 +144,11 @@ impl FaultPlan {
         )
     }
 
+    /// Plans `faults` after those still pending.
+    pub(crate) fn add_faults(&self, faults: impl IntoIterator<Item = PlannedFault>) {
+        self.lock().pending.extend(faults);
+    }
+
     /// How many planned faults have not fired.
     pub(crate) fn unfired(&self) -> usize {
         self.lock().pending.len()

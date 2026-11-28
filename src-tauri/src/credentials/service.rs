@@ -2554,7 +2554,8 @@ impl CredentialService {
     /// activation this recovery cannot settle is set-scoped. A stage step or
     /// mark that finds the activation moved on, by the original commit or
     /// another recovery, reads the journal again and decides again, at most
-    /// [`RECOVERY_DECISIONS`] times.
+    /// [`RECOVERY_DECISIONS`] times, unless the recovery met a failure that
+    /// reaches past this request: that one is returned, never decided over.
     pub(crate) fn recover_settings_activation_scoped(
         &self,
         operation_id: &CredentialOperationId,
@@ -2678,7 +2679,15 @@ impl CredentialService {
                     CredentialActivationStage::SettingsPending,
                 ) {
                     Ok(true) => Err(Self::left_for_recovery(met, &prepared.set_id)),
-                    Ok(false) => Ok(RecoveryStep::Moved(prepared.set_id)),
+                    // The stage moved on while the check failed: deciding
+                    // again is safe only when what the check met concerns
+                    // this request alone. A store-wide failure or an
+                    // unknown outcome is returned as far as it reaches, so
+                    // a later decision never hides it.
+                    Ok(false) if met.reach() == RefusalReach::Request => {
+                        Ok(RecoveryStep::Moved(prepared.set_id))
+                    }
+                    Ok(false) => Err(Self::left_for_recovery(met, &prepared.set_id)),
                     Err(marked) => Err(Self::left_for_recovery(
                         met.wider(Some(marked)),
                         &prepared.set_id,
@@ -7309,14 +7318,135 @@ mod tests {
         }
     }
 
-    /// What the first service of a two-service schedule runs: the commit of
-    /// its prepared activation with these faults, or a recovery of it after
-    /// a commit with these faults left it reserved.
+    /// What the first service of a two-service schedule runs.
     #[derive(Debug, Clone, Copy)]
     enum FirstScript {
+        /// The commit of its prepared activation, meeting these faults.
         Commit(&'static [PlannedFault]),
-        Recover(&'static [PlannedFault]),
+        /// A recovery of it, meeting the second faults, after a commit that
+        /// met the first left it reserved. With no first faults there is no
+        /// commit, and the recovery starts from `Staged`.
+        Recover(&'static [PlannedFault], &'static [PlannedFault]),
     }
+
+    /// Leaves the activation at `CleanupPending`: the cleanup's staging
+    /// removal is refused.
+    const CLEANUP_PENDING: &[PlannedFault] = &[planned(
+        FaultPoint::Store(FakeStoreCall::DeleteStaging),
+        0,
+        CredentialStoreFailure::Locked,
+        false,
+    )];
+
+    /// Leaves the activation marked for recovery with its settings marker:
+    /// the settings write's outcome is unknown after it took effect.
+    const RECOVERY_REQUIRED_WITH_MARKER: &[PlannedFault] = &[planned(
+        FaultPoint::Settings(FakeSettingsCall::PersistPending),
+        0,
+        CredentialStoreFailure::CommitUnknown,
+        true,
+    )];
+
+    /// Leaves the activation marked for recovery with its credential
+    /// written: the active step's publication fails before its effect.
+    const RECOVERY_REQUIRED_WITH_CREDENTIAL: &[PlannedFault] = &[planned(
+        FaultPoint::Store(FakeStoreCall::CommitJournal),
+        2,
+        CredentialStoreFailure::CommitUnknown,
+        false,
+    )];
+
+    /// Leaves the activation at `SettingsPending` without its marker: the
+    /// settings write is refused, and the abort's staging removal and the
+    /// recovery mark after it fail too.
+    const SETTINGS_PENDING_WITHOUT_MARKER: &[PlannedFault] = &[
+        planned(
+            FaultPoint::Settings(FakeSettingsCall::PersistPending),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::DeleteStaging),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::CommitJournal),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+    ];
+
+    /// Leaves the activation at `SettingsPending` with its marker: the
+    /// settings check fails, and the abort, before its restore, and the
+    /// recovery mark after it fail too.
+    const SETTINGS_PENDING_WITH_MARKER: &[PlannedFault] = &[
+        planned(
+            FaultPoint::Settings(FakeSettingsCall::VerifyPending),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::ReadActiveInSession),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::CommitJournal),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+    ];
+
+    /// Leaves the activation at `CredentialPending` with its marker: the
+    /// active step's staging read fails before the credential is written,
+    /// and the abort, before its restore, and the recovery mark fail too.
+    const CREDENTIAL_PENDING_WITH_MARKER: &[PlannedFault] = &[
+        planned(
+            FaultPoint::Store(FakeStoreCall::ReadStaging),
+            1,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::ReadActiveInSession),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+        planned(
+            FaultPoint::Store(FakeStoreCall::CommitJournal),
+            0,
+            CredentialStoreFailure::Locked,
+            false,
+        ),
+    ];
+
+    /// A recovery's settings check failing in one way.
+    const VERIFY_COMMIT_UNKNOWN: &[PlannedFault] = &[planned(
+        FaultPoint::Settings(FakeSettingsCall::VerifyPending),
+        0,
+        CredentialStoreFailure::CommitUnknown,
+        false,
+    )];
+    const VERIFY_UNAVAILABLE: &[PlannedFault] = &[planned(
+        FaultPoint::Settings(FakeSettingsCall::VerifyPending),
+        0,
+        CredentialStoreFailure::Unavailable,
+        false,
+    )];
+    const VERIFY_LOCKED: &[PlannedFault] = &[planned(
+        FaultPoint::Settings(FakeSettingsCall::VerifyPending),
+        0,
+        CredentialStoreFailure::Locked,
+        false,
+    )];
 
     const FIRST_SCRIPTS: &[FirstScript] = &[
         FirstScript::Commit(&[]),
@@ -7332,62 +7462,29 @@ mod tests {
             CredentialStoreFailure::Locked,
             false,
         )]),
+        FirstScript::Commit(RECOVERY_REQUIRED_WITH_CREDENTIAL),
+        FirstScript::Commit(RECOVERY_REQUIRED_WITH_MARKER),
+        FirstScript::Commit(CLEANUP_PENDING),
+        // A compensation at `CredentialPending`.
         FirstScript::Commit(&[planned(
-            FaultPoint::Store(FakeStoreCall::CommitJournal),
-            2,
-            CredentialStoreFailure::CommitUnknown,
-            false,
-        )]),
-        FirstScript::Commit(&[planned(
-            FaultPoint::Settings(FakeSettingsCall::PersistPending),
-            0,
-            CredentialStoreFailure::CommitUnknown,
-            true,
-        )]),
-        FirstScript::Commit(&[planned(
-            FaultPoint::Store(FakeStoreCall::DeleteStaging),
-            0,
+            FaultPoint::Store(FakeStoreCall::ReadStaging),
+            1,
             CredentialStoreFailure::Locked,
             false,
         )]),
-        FirstScript::Recover(&[planned(
-            FaultPoint::Store(FakeStoreCall::DeleteStaging),
-            0,
-            CredentialStoreFailure::Locked,
-            false,
-        )]),
-        FirstScript::Recover(&[planned(
-            FaultPoint::Settings(FakeSettingsCall::PersistPending),
-            0,
-            CredentialStoreFailure::CommitUnknown,
-            true,
-        )]),
-        FirstScript::Recover(&[planned(
-            FaultPoint::Store(FakeStoreCall::CommitJournal),
-            2,
-            CredentialStoreFailure::CommitUnknown,
-            false,
-        )]),
-        FirstScript::Recover(&[
-            planned(
-                FaultPoint::Settings(FakeSettingsCall::PersistPending),
-                0,
-                CredentialStoreFailure::Locked,
-                false,
-            ),
-            planned(
-                FaultPoint::Store(FakeStoreCall::DeleteStaging),
-                0,
-                CredentialStoreFailure::Locked,
-                false,
-            ),
-            planned(
-                FaultPoint::Store(FakeStoreCall::CommitJournal),
-                0,
-                CredentialStoreFailure::Locked,
-                false,
-            ),
-        ]),
+        FirstScript::Recover(&[], &[]),
+        FirstScript::Recover(CLEANUP_PENDING, &[]),
+        FirstScript::Recover(RECOVERY_REQUIRED_WITH_MARKER, &[]),
+        FirstScript::Recover(RECOVERY_REQUIRED_WITH_CREDENTIAL, &[]),
+        FirstScript::Recover(SETTINGS_PENDING_WITHOUT_MARKER, &[]),
+        FirstScript::Recover(SETTINGS_PENDING_WITHOUT_MARKER, VERIFY_COMMIT_UNKNOWN),
+        FirstScript::Recover(SETTINGS_PENDING_WITHOUT_MARKER, VERIFY_UNAVAILABLE),
+        FirstScript::Recover(SETTINGS_PENDING_WITHOUT_MARKER, VERIFY_LOCKED),
+        FirstScript::Recover(SETTINGS_PENDING_WITH_MARKER, &[]),
+        FirstScript::Recover(SETTINGS_PENDING_WITH_MARKER, VERIFY_COMMIT_UNKNOWN),
+        FirstScript::Recover(SETTINGS_PENDING_WITH_MARKER, VERIFY_UNAVAILABLE),
+        FirstScript::Recover(SETTINGS_PENDING_WITH_MARKER, VERIFY_LOCKED),
+        FirstScript::Recover(CREDENTIAL_PENDING_WITH_MARKER, &[]),
     ];
 
     /// What the second service of a two-service schedule does.
@@ -7441,20 +7538,25 @@ mod tests {
         let (store, settings, first, prepared) =
             activation_fixture("81818181-8181-4181-8181-818181818181", &tokens);
         let first = Arc::new(first);
-        let faults = match script {
-            FirstScript::Commit(faults) | FirstScript::Recover(faults) => faults,
+        let (faults, recovery_faults): (&[PlannedFault], &[PlannedFault]) = match script {
+            FirstScript::Commit(faults) => (faults, &[]),
+            FirstScript::Recover(setup, faults) => (setup, faults),
         };
         let plan = FaultPlan::new(faults.iter().copied());
         store.set_fault_plan(plan.clone());
         settings.set_fault_plan(plan.clone());
-        if let FirstScript::Recover(_) = script {
-            let _ = first.commit_settings_activation_scoped(prepared.clone());
+        if let FirstScript::Recover(setup, _) = script {
+            if !setup.is_empty() {
+                let _ = first.commit_settings_activation_scoped(prepared.clone());
+                first.complete_stalled_operation(&prepared.operation_id);
+            }
             assert_eq!(plan.unfired(), 0, "the setup's faults fire: {script:?}");
             assert!(
                 assert_activation_state_agrees(&store, &settings, &prepared, "setup"),
                 "the setup leaves the activation reserved: {script:?}"
             );
             plan.take_trace();
+            plan.add_faults(recovery_faults.iter().copied());
         }
         let second = Arc::new(CredentialService::with_settings_activation_port(
             store.clone(),
@@ -7473,7 +7575,7 @@ mod tests {
                     FirstScript::Commit(_) => first
                         .commit_settings_activation_scoped(prepared)
                         .map(|_| ()),
-                    FirstScript::Recover(_) => first
+                    FirstScript::Recover(..) => first
                         .recover_settings_activation_scoped(&prepared.operation_id)
                         .map(|_| ()),
                 }
@@ -7666,14 +7768,17 @@ mod tests {
         );
     }
 
-    /// The reviewer's two interleavings. A commit stopped before its
+    /// The interleavings found in review. A commit stopped before its
     /// settings write while another service recovers twice, settling the
     /// activation as `NoChange`, never writes its settings afterwards: the
     /// recovery's restore advanced the settings fencing generation the
     /// commit read. A recovery whose settings check failed at
     /// `SettingsPending`, stopped before its mark while the commit reaches
     /// `CleanupPending`, never overwrites that stage, and decides again: it
-    /// completes the cleanup the commit could not.
+    /// completes the cleanup the commit could not. A recovery whose
+    /// settings check met a locked store, stopped before its mark while the
+    /// other service settles the activation, returns that failure as far as
+    /// it reaches, never the other's receipt.
     #[test]
     fn the_two_service_interleavings_found_in_review_settle_one_way() {
         let fenced =
@@ -7702,6 +7807,25 @@ mod tests {
             Some(CredentialMutationResultCode::Recovered)
         );
         assert_eq!(stale_mark.settings_revision, 2);
+
+        let locked_check = run_two_service_schedule(
+            FirstScript::Recover(SETTINGS_PENDING_WITH_MARKER, VERIFY_LOCKED),
+            2,
+            SecondAction::RecoverOnce,
+            usize::MAX,
+        );
+        assert!(locked_check.first_paused);
+        assert_eq!(
+            locked_check
+                .first_refusal
+                .map(|refusal| (refusal.error.code, refusal.reach())),
+            Some((CredentialErrorCode::RecoveryRequired, RefusalReach::Store)),
+            "the locked store the check met is not decided over"
+        );
+        assert_eq!(
+            locked_check.settled,
+            Some(CredentialMutationResultCode::NoChange)
+        );
     }
 
     /// A record of another operation in the prepared activation's staging
