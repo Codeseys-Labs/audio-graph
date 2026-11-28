@@ -341,7 +341,7 @@ jobs:
   rust-cloud-smoke:
     name: Cloud-only smoke (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.os == 'linux' && 35 || 20 }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
