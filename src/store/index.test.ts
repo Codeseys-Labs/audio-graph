@@ -6535,6 +6535,69 @@ describe("stopCapture — SHELL-R2 session routing", () => {
     expect(listSessionsCalls).toBeGreaterThanOrEqual(1);
   });
 
+  it("lands the same way when the shown capture ends without this window's Stop (a tray Stop, a lost device)", async () => {
+    const listSessions = vi.fn(async () => []);
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd === "stop_capture") return captureBackendReply(cmd, args);
+      if (cmd === "list_sessions") return listSessions();
+      return undefined;
+    });
+    const landing = () => {
+      const { nav, pendingFinalizingSession, persistenceQueueBackpressure } =
+        useAudioGraphStore.getState();
+      const {
+        ended_at: _ended,
+        duration_seconds: _duration,
+        ...row
+      } = pendingFinalizingSession ?? { ended_at: 0, duration_seconds: 0 };
+      return { nav, row, persistenceQueueBackpressure };
+    };
+    const shown = useAudioGraphStore.getState().pipelineStatus;
+    const before = useAudioGraphStore.getState();
+
+    // The backend ends the capture with no command of this window; its
+    // snapshot arrives as an event.
+    const tray = captureBackendReply("stop_capture", {
+      id: null,
+      operation: { epoch: 9, seq: 7 },
+    }) as { snapshot: unknown };
+    if (!isPipelineStatus(tray.snapshot)) throw new Error("no snapshot");
+    useAudioGraphStore.getState().setPipelineStatus({
+      ...tray.snapshot,
+      session: shown.session,
+    });
+    expect(useAudioGraphStore.getState().isCapturing).toBe(false);
+    const trayLanding = landing();
+    expect(trayLanding.nav).toEqual({
+      dest: "sessions",
+      sessionId: "session-abc",
+      lens: "notes",
+    });
+    expect(trayLanding.row).toMatchObject({
+      id: "session-abc",
+      optimistic: true,
+      created_at: 1_700_000_000_000,
+    });
+    expect(listSessions).toHaveBeenCalledTimes(1);
+
+    // The same capture ended by this window's own Stop lands identically.
+    resetCaptureBackend();
+    useAudioGraphStore.setState({
+      ...before,
+      nav: { dest: "capture", sessionId: null, lens: "notes" },
+      pendingFinalizingSession: null,
+    });
+    const id = shown.capture_state.id;
+    captureBackendReply("start_capture", { id, sources: [] });
+    captureBackendReply("start_transcribe", {
+      captureId: id,
+      expectedGeneration: 1,
+    });
+    await useAudioGraphStore.getState().stopCapture();
+    expect(landing()).toEqual(trayLanding);
+    expect(listSessions).toHaveBeenCalledTimes(2);
+  });
+
   /** The window has applied no snapshot since load: no session is known. */
   function noSnapshotYet() {
     useAudioGraphStore.setState({

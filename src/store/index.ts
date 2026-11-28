@@ -1425,6 +1425,42 @@ function exitSamplePreviewState(active: boolean) {
 }
 
 /**
+ * What the window does when the capture it shows ends, whoever ended it:
+ * land on the ended session's notes, with an optimistic "Finalizing…" row.
+ * `sessions.json` may not have the session's finished entry yet (the 1d92
+ * gap); SessionsBrowser's merge check drops the row the instant a real
+ * `listSessions()` result contains this id (see `mergeSessionRows`).
+ */
+function captureEndLanding(
+  state: AudioGraphStore,
+  sessionId: string,
+): Partial<AudioGraphStore> {
+  const startedAt = state.captureStartTime;
+  return {
+    persistenceQueueBackpressure: {},
+    nav: { dest: "sessions", sessionId, lens: "notes" },
+    pendingFinalizingSession: {
+      id: sessionId,
+      title: null,
+      created_at: startedAt ?? Date.now(),
+      ended_at: Date.now(),
+      duration_seconds: startedAt
+        ? Math.max(0, Math.round((Date.now() - startedAt) / 1000))
+        : null,
+      status: "active",
+      segment_count: state.transcriptSegments.length,
+      speaker_count: state.speakers.length,
+      entity_count: state.graphSnapshot.nodes.length,
+      transcript_path: "",
+      graph_path: "",
+      deleted: false,
+      deleted_at: null,
+      optimistic: true,
+    },
+  };
+}
+
+/**
  * Every frontend projection owned by the current session view, cleared: what
  * `resetSessionView` does, and what an accepted session rotation does once.
  */
@@ -3010,6 +3046,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     if (rotated) historicalLoadGeneration += 1;
     const { id, phase } = status.capture_state;
     const sameCapture = compareCaptureIds(previous.capture_state.id, id) === 0;
+    // The shown capture ended, however it ended: this window's Stop, the
+    // tray's, or its last source lost. The window lands on its session.
+    const ended =
+      previous.revision >= 0 &&
+      (previous.capture_state.phase === "running" ||
+        previous.capture_state.phase === "stopping") &&
+      phase === "idle";
+    const landing =
+      ended && previous.session.id
+        ? captureEndLanding(state, previous.session.id)
+        : {};
     // One rule for a Start in flight and one whose outcome is unknown: a
     // snapshot showing that id registered, or retired, settles it, whether
     // or not its own reply ever arrives.
@@ -3019,6 +3066,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         : null;
     set({
       ...(rotated ? sessionViewReset(state) : {}),
+      ...landing,
       pipelineStatus: status,
       ...snapshotView(status),
       startPending:
@@ -3039,6 +3087,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
               : null
           : null,
     });
+    // Best-effort refresh so the rail picks up the ended session's real entry
+    // (and the optimistic row clears itself) as soon as the index catches up.
+    if (ended && previous.session.id) void get().listSessions(200);
   },
   reconcileCapture: async () => {
     let status: unknown;
@@ -3352,13 +3403,12 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     await get().startTranscribe(id);
   },
   // SHELL-R2 (plan §R2, ADR-0046): "stop lands you on your own session". The
-  // session this Stop ends is the one the snapshot it was pressed on names —
-  // once `stop_capture` tears the session down there is no other way to
-  // learn which session it was — and `nav` routes to it directly (a store
-  // action, unlike the old App-local `workspaceView` `useState`, can do
-  // this). Nothing is read before the Stop is sent: a Stop waits for no
-  // other command, except the one attach a stop-everything needs when this
-  // realm has no attachment.
+  // landing (Sessions, the ended session's notes, an optimistic
+  // "Finalizing…" row) happens when the applied snapshot shows the capture
+  // end, so a tray Stop or a lost device lands the window the same way.
+  // Nothing is read before the Stop is sent: a Stop waits for no other
+  // command, except the one attach a stop-everything needs when this realm
+  // has no attachment.
   stopCapture: async () => {
     const state = get();
     // Stop is offered while the backend holds, or may hold, a capture.
@@ -3370,13 +3420,6 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // that Stop's outcome settles the state.
     if (target === null && state.stopPending !== null) return;
     stopPresses += 1;
-    // The display clock of the capture this Stop ends, for the optimistic
-    // "Finalizing…" row: its snapshot clears it.
-    const startedAt = state.captureStartTime;
-    const sessionId =
-      state.pipelineStatus.revision >= 0 && state.pipelineStatus.session.id
-        ? state.pipelineStatus.session.id
-        : null;
     set((current) => ({ stopPending: (current.stopPending ?? 0) + 1 }));
     try {
       // Knowing none, every capture ends: a stop-everything numbered within
@@ -3414,54 +3457,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         unknownStop: !told,
         captureUnknown: captureUnknownOf({ ...current, unknownStop: !told }),
         stopOperation: told ? null : current.stopOperation,
-        persistenceQueueBackpressure: {},
         error: null,
-        nav: sessionId
-          ? {
-              dest: "sessions" as const,
-              sessionId,
-              lens: "notes" as const,
-            }
-          : current.nav,
-        // The 1d92 gap: `sessions.json` may not have this session's
-        // finished entry yet. Snapshot enough of the in-memory capture
-        // state right now to render an optimistic "Finalizing…" row
-        // immediately; SessionsBrowser's merge check drops it the
-        // instant a real `listSessions()` result contains a row with
-        // this id (see `mergeSessionRows`) — no explicit clear action
-        // needed.
-        //
-        // No session known (`sessionId` null above: no snapshot applied)
-        // means there is no id whose resident data this stop could vouch
-        // for — retaining a PRIOR stop's pending row here would be stale by
-        // definition, so it clears to `null` rather than falling back to
-        // `current.pendingFinalizingSession`.
-        pendingFinalizingSession: sessionId
-          ? {
-              id: sessionId,
-              title: null,
-              created_at: startedAt ?? Date.now(),
-              ended_at: Date.now(),
-              duration_seconds: startedAt
-                ? Math.max(0, Math.round((Date.now() - startedAt) / 1000))
-                : null,
-              status: "active",
-              segment_count: current.transcriptSegments.length,
-              speaker_count: current.speakers.length,
-              entity_count: current.graphSnapshot.nodes.length,
-              transcript_path: "",
-              graph_path: "",
-              deleted: false,
-              deleted_at: null,
-              optimistic: true,
-            }
-          : null,
       }));
-      // Best-effort refresh so the rail picks up the real entry (and the
-      // optimistic row above clears itself) as soon as the index catches
-      // up; a failure here is not fatal — the rail's own mount effect
-      // re-fetches too.
-      if (sessionId) void get().listSessions(200);
     } catch (e) {
       // A refusal says what the backend holds now; a lost reply says
       // nothing, and this Stop's operation is kept for pressing it again.
