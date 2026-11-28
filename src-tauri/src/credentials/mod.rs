@@ -1822,7 +1822,7 @@ mod tests {
         for canary in canaries {
             assert!(sinks.iter().all(|sink| !sink.contains(canary)));
         }
-        crate::test_log_capture::assert_process_logs_exclude(canaries);
+        crate::test_log_capture::assert_thread_logs_exclude(canaries);
     }
 
     #[test]
@@ -2198,7 +2198,7 @@ mod tests {
         backend.delete("aws_region").unwrap();
         assert_eq!(backend.get("aws_region").unwrap(), None);
         assert_eq!(fs::read_to_string(&path).unwrap(), "canary-pine-prose");
-        crate::test_log_capture::assert_process_logs_exclude(&[
+        crate::test_log_capture::assert_thread_logs_exclude(&[
             "canary-pine-prose",
             "canary-pine-path",
             "canary-pine-new",
@@ -2245,6 +2245,12 @@ mod tests {
             Some("canary-elm-region")
         );
         assert!(fake.value("aws_session_token").is_none());
+        crate::test_log_capture::assert_thread_logs_exclude(&[
+            "canary-elm-path",
+            "canary-elm-native",
+            "canary-elm-token",
+            "canary-elm-region",
+        ]);
         let logs = crate::test_log_capture::render(&capture.finish());
         assert!(logs.contains("credential/payload_too_large"));
         assert!(logs.contains(
@@ -2253,12 +2259,6 @@ mod tests {
         assert!(logs.contains(
             "Credential import bookkeeping deferred: credential/legacy_cleanup_required"
         ));
-        crate::test_log_capture::assert_process_logs_exclude(&[
-            "canary-elm-path",
-            "canary-elm-native",
-            "canary-elm-token",
-            "canary-elm-region",
-        ]);
         fs::remove_dir(blocked).unwrap();
         fs::remove_file(path).unwrap();
     }
