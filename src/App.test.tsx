@@ -1261,7 +1261,10 @@ describe("App — probe-failure Get-started fallback (fbf0 / A3)", () => {
     render(<App />);
     expect(await screen.findByText(notice)).toBeInTheDocument();
     await waitForStartupProbeToSettle();
-    expect(document.getElementById("express-setup-title")).toBeNull();
+    // Express Setup loads lazily, so give it time to appear before ruling it out.
+    await expect(
+      screen.findByRole("dialog", { name: /quick setup/i }, { timeout: 500 }),
+    ).rejects.toThrow();
   });
 
   it("shows a repair hint (not the first-run card) when saved credentials are unreadable", async () => {
