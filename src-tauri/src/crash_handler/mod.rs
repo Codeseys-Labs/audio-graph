@@ -30,6 +30,7 @@ pub enum RedactedPanicOp {
     LlmClientBuild,
     LlmModelLoad,
     LlmExecutorJob,
+    PlaybackOpen,
 }
 
 impl RedactedPanicOp {
@@ -44,6 +45,7 @@ impl RedactedPanicOp {
             Self::CredentialBoundary => "credential.boundary",
             Self::LlmClientBuild => "llm.client_build",
             Self::LlmModelLoad => "llm.model_load",
+            Self::PlaybackOpen => "playback.open",
             Self::LlmExecutorJob => "llm.executor_job",
         }
     }

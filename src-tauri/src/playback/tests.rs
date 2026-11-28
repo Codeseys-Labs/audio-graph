@@ -230,12 +230,12 @@ fn backend_error() -> cpal::BackendSpecificError {
 
 /// Exercise the same typed reply channel as the CPAL worker without opening a device.
 pub(crate) fn command_canary_player() -> (AudioPlayer, std::thread::JoinHandle<()>) {
-    let (cmd_tx, cmd_rx) = unbounded();
+    let (player, cmd_rx) = AudioPlayer::channel(DEFAULT_CAPACITY);
     let worker = std::thread::spawn(move || {
         let Ok(AudioCommand::OpenStream {
             device_name,
             operation,
-            reply,
+            attempt,
             ..
         }) = cmd_rx.recv()
         else {
@@ -248,12 +248,12 @@ pub(crate) fn command_canary_player() -> (AudioPlayer, std::thread::JoinHandle<(
                 Ok((*device).to_owned())
             })
             .unwrap_err();
-        reply.send(Err(missing)).unwrap();
+        attempt.finish(|| Err(missing));
 
         let Ok(AudioCommand::OpenStream {
             device_name,
             operation,
-            reply,
+            attempt,
             ..
         }) = cmd_rx.recv()
         else {
@@ -261,19 +261,9 @@ pub(crate) fn command_canary_player() -> (AudioPlayer, std::thread::JoinHandle<(
         };
         assert!(device_name.is_none());
         assert_eq!(operation, RuntimeOperation::ProviderRequest);
-        reply
-            .send(Err(BuildStreamError::from(backend_error()).into()))
-            .unwrap();
+        attempt.finish(|| Err(BuildStreamError::from(backend_error()).into()));
     });
-    (
-        AudioPlayer {
-            cmd_tx,
-            producer: Arc::default(),
-            cancel: Arc::default(),
-            capacity: DEFAULT_CAPACITY,
-        },
-        worker,
-    )
+    (player, worker)
 }
 
 #[test]
@@ -321,6 +311,30 @@ fn playback_diagnostic_mapping_uses_closed_native_codes() {
         ),
         (
             PlaybackError::PlayStream,
+            Code::Internal,
+            false,
+            Action::None,
+        ),
+        (
+            PlaybackError::Timeout,
+            Code::Timeout,
+            true,
+            Action::RetryAfterDelay,
+        ),
+        (
+            PlaybackError::Busy,
+            Code::CapacityExhausted,
+            true,
+            Action::RetryAfterDelay,
+        ),
+        (
+            PlaybackError::Cancelled,
+            Code::Cancelled,
+            false,
+            Action::None,
+        ),
+        (
+            PlaybackError::OpenPanicked,
             Code::Internal,
             false,
             Action::None,
@@ -481,5 +495,234 @@ fn stream_callback_and_resampler_logs_export_only_codes() {
     let captured = crate::test_log_capture::render(&records);
     for canary in [DEVICE_CANARY, DRIVER_CANARY, "Wrong number of channels"] {
         assert!(!captured.contains(canary));
+    }
+}
+
+mod open_lifecycle {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread::{self, JoinHandle};
+
+    const HANG: Duration = Duration::from_secs(30);
+
+    #[derive(Default)]
+    struct Counts {
+        built: AtomicUsize,
+        live: AtomicUsize,
+        played: AtomicUsize,
+        samples: AtomicUsize,
+    }
+
+    struct Stream {
+        counts: Arc<Counts>,
+        ring: HeapCons<i16>,
+        mode: String,
+    }
+
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            self.counts
+                .samples
+                .fetch_add(self.ring.occupied_len(), Ordering::SeqCst);
+            self.counts.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Device {
+        counts: Arc<Counts>,
+        entered: Receiver<()>,
+        release: Sender<()>,
+        worker: JoinHandle<()>,
+    }
+
+    fn fixture() -> (AudioPlayer, Device) {
+        let (player, cmds) = AudioPlayer::channel(128);
+        let counts = Arc::new(Counts::default());
+        let observed = counts.clone();
+        let producer = player.producer.clone();
+        let cancel = player.cancel.clone();
+        let (entered, waiting) = bounded(1);
+        let (release, gate) = bounded(1);
+        let play_entered = entered.clone();
+        let play_gate = gate.clone();
+        let worker = thread::spawn(move || {
+            audio_thread_main(
+                cmds,
+                producer,
+                cancel,
+                move |name, config, _, ring, _| {
+                    let mode = name.unwrap_or_default();
+                    observed.built.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        observed.live.fetch_add(1, Ordering::SeqCst),
+                        0,
+                        "overlapping streams"
+                    );
+                    let stream = Stream {
+                        counts: observed.clone(),
+                        ring,
+                        mode,
+                    };
+                    match stream.mode.as_str() {
+                        "build error" => return Err(PlaybackError::BuildStream),
+                        "build panic" => panic!("private willow device"),
+                        "hold build" => {
+                            entered.send(()).unwrap();
+                            gate.recv().unwrap();
+                        }
+                        _ => {}
+                    }
+                    let rate = if stream.mode == "producer error" {
+                        0
+                    } else {
+                        config.source_sample_rate
+                    };
+                    Ok(BuiltPlaybackStream {
+                        stream,
+                        device_sample_rate: rate,
+                    })
+                },
+                move |stream| {
+                    stream.counts.played.fetch_add(1, Ordering::SeqCst);
+                    match stream.mode.as_str() {
+                        "play panic" => panic!("private willow driver"),
+                        "play error" => Err(PlaybackError::PlayStream),
+                        "hold play" => {
+                            play_entered.send(()).unwrap();
+                            play_gate.recv().unwrap();
+                            Ok(())
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            )
+        });
+        (
+            player,
+            Device {
+                counts,
+                entered: waiting,
+                release,
+                worker,
+            },
+        )
+    }
+
+    fn idle(player: &AudioPlayer) {
+        let (ack, rx) = bounded(1);
+        player.cmd_tx.send(AudioCommand::Idle(ack)).unwrap();
+        rx.recv_timeout(HANG)
+            .expect("worker returned to command loop");
+    }
+
+    fn reopen_and_join(player: AudioPlayer, device: Device) {
+        assert_eq!(player.sample_rates(), None);
+        assert_eq!(device.counts.live.load(Ordering::SeqCst), 0);
+        assert_eq!(device.counts.samples.load(Ordering::SeqCst), 0);
+        drop(player.clone());
+        player.open_default(PlaybackConfig::default()).unwrap();
+        assert_eq!(device.counts.live.load(Ordering::SeqCst), 1);
+        assert_eq!(player.push_samples(&[42]), 1);
+        drop(player);
+        device.worker.join().unwrap();
+        assert_eq!(device.counts.live.load(Ordering::SeqCst), 0);
+        assert_eq!(device.counts.samples.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_device_producer_and_start_release_the_stream_and_allow_reopen() {
+        for (mode, expected, plays) in [
+            ("build error", PlaybackError::BuildStream, 0),
+            ("build panic", PlaybackError::OpenPanicked, 0),
+            ("producer error", PlaybackError::Resampler, 0),
+            ("play error", PlaybackError::PlayStream, 1),
+            ("play panic", PlaybackError::OpenPanicked, 1),
+        ] {
+            let (player, device) = fixture();
+            assert_eq!(
+                player.open_named(mode.into(), PlaybackConfig::default()),
+                Err(expected)
+            );
+            assert_eq!(device.counts.played.load(Ordering::SeqCst), plays);
+            reopen_and_join(player, device);
+        }
+    }
+
+    #[test]
+    fn blocked_driver_cannot_hold_the_caller_or_overlap_a_later_open() {
+        // Hold the driver indefinitely from its perspective. Only release it
+        // after both caller outcomes are observed, so a blocking join fails.
+        for mode in ["hold build", "hold play"] {
+            let (player, device) = fixture();
+            let handle = player.clone();
+            let (done, result) = bounded(1);
+            let caller = thread::spawn(move || {
+                done.send(handle.open_named(mode.into(), PlaybackConfig::default()))
+                    .unwrap();
+            });
+            device.entered.recv_timeout(HANG).unwrap();
+            assert_eq!(
+                result.recv_timeout(HANG).unwrap(),
+                Err(PlaybackError::Timeout)
+            );
+            caller.join().unwrap();
+            assert_eq!(player.push_samples(&[42]), 0);
+            assert_eq!(
+                player.open_default(PlaybackConfig::default()),
+                Err(PlaybackError::Busy)
+            );
+            assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
+            device.release.send(()).unwrap();
+            idle(&player);
+            assert_eq!(
+                device.counts.played.load(Ordering::SeqCst),
+                usize::from(mode == "hold play")
+            );
+            reopen_and_join(player, device);
+        }
+    }
+
+    #[test]
+    fn cancel_and_stop_revoke_open_even_if_playback_is_resumed() {
+        for stop in [false, true] {
+            let (player, device) = fixture();
+            let handle = player.clone();
+            let (done, result) = bounded(1);
+            let caller = thread::spawn(move || {
+                done.send(handle.open_with_timeout(
+                    Some("hold build".into()),
+                    PlaybackConfig::default(),
+                    RuntimeOperation::ProviderRequest,
+                    HANG,
+                ))
+                .unwrap();
+            });
+            device.entered.recv_timeout(HANG).unwrap();
+            if stop {
+                player.stop().unwrap();
+            } else {
+                player.cancel();
+            }
+            player.resume();
+            assert_eq!(
+                result.recv_timeout(HANG).unwrap(),
+                Err(PlaybackError::Cancelled)
+            );
+            caller.join().unwrap();
+            device.release.send(()).unwrap();
+            idle(&player);
+            assert_eq!(device.counts.played.load(Ordering::SeqCst), 0);
+            reopen_and_join(player, device);
+        }
+    }
+
+    #[test]
+    fn disconnected_worker_refuses_open_before_acquiring_a_device() {
+        let (player, rx) = AudioPlayer::channel(128);
+        drop(rx);
+        assert_eq!(
+            player.open_default(PlaybackConfig::default()),
+            Err(PlaybackError::ThreadDead)
+        );
     }
 }
