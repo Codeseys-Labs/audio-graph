@@ -158,11 +158,17 @@ describe("TokenUsagePanel", () => {
     (invoke as unknown as ReturnType<typeof vi.fn>).mockReset();
     window.localStorage.clear();
     // Usage updates are fenced by the applied snapshot's session; start each
-    // test before any snapshot is applied.
+    // test before any snapshot is applied. This realm is attached, as the
+    // hooks leave it on mount, so New Session is numbered at once.
     useAudioGraphStore.setState({
       isCapturing: false,
       isTranscribing: false,
       pipelineStatus: NO_PIPELINE_STATUS,
+      captureAttach: "ready",
+      captureEpoch: 1,
+      captureRealm: "test-realm",
+      commandSeq: 0,
+      error: null,
     });
   });
 
@@ -644,7 +650,9 @@ describe("TokenUsagePanel", () => {
       .parentElement as HTMLElement;
     expect(lifetimeTotal).toHaveTextContent("1,500");
 
-    expect(mocked).toHaveBeenCalledWith("new_session_cmd");
+    expect(mocked).toHaveBeenCalledWith("new_session_cmd", {
+      command: { epoch: 1, seq: 1 },
+    });
     expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
     expect(useAudioGraphStore.getState().transcriptSegments).toEqual([]);
     expect(useAudioGraphStore.getState().chatMessages).toEqual([]);
@@ -704,7 +712,10 @@ describe("TokenUsagePanel", () => {
       expect.stringMatching(/stop live capture/i),
     );
     await userEvent.click(button);
-    expect(invoke).not.toHaveBeenCalledWith("new_session_cmd");
+    expect(invoke).not.toHaveBeenCalledWith(
+      "new_session_cmd",
+      expect.anything(),
+    );
   });
 
   it("preserves current usage when backend rotation fails", async () => {
@@ -719,7 +730,6 @@ describe("TokenUsagePanel", () => {
       },
       newSession: new Error("rotation rejected"),
     });
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     render(<TokenUsagePanel />);
     await flushEffects();
@@ -734,11 +744,9 @@ describe("TokenUsagePanel", () => {
 
     await userEvent.click(screen.getByRole("button", { name: /new session/i }));
 
+    // The store shows why; the visible usage stays the current session's.
     await waitFor(() =>
-      expect(errorSpy).toHaveBeenCalledWith(
-        "Failed to start a new session:",
-        expect.any(Error),
-      ),
+      expect(useAudioGraphStore.getState().error).toBe("rotation rejected"),
     );
     expect(within(sessionScope()).getByText("37")).toBeInTheDocument();
     expect(
@@ -748,7 +756,6 @@ describe("TokenUsagePanel", () => {
           ([command]) => command === "get_current_session_usage",
         ),
     ).toHaveLength(currentUsageCallsBeforeFailure);
-    errorSpy.mockRestore();
   });
 
   // -----------------------------------------------------------------------

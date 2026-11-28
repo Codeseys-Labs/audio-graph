@@ -89,6 +89,7 @@ import type {
   ChatThreadMessage,
   ChatTokenDeltaEvent,
   ChatTokenDoneEvent,
+  CommandId,
   DiarizationSpanRevisionEvent,
   GeminiTranscriptEntry,
   GraphDelta,
@@ -116,7 +117,6 @@ import type {
   SessionNotesArtifacts,
   SessionRecoveryReport,
   SessionTimelineFold,
-  StopOperation,
   TimelineEntry,
   TranscriptEvent,
   TranscriptSegment,
@@ -145,14 +145,16 @@ import {
   isCaptureAttachment,
   isCaptureCommandReply,
   isPipelineStatus,
+  isStartFailure,
+  isStopFailure,
   liveCaptureHoldsStore,
   NO_PIPELINE_STATUS,
   replySnapshot,
   START_OUTCOMES,
   STOP_OUTCOMES,
   snapshotView,
+  staleCommandReason,
   startSettledBy,
-  stopTarget,
 } from "./captureFacts";
 import {
   CHAT_STREAM_DELTA_THROTTLE_MS,
@@ -173,9 +175,6 @@ function showsCaptureRunning(status: PipelineStatus, id: CaptureId): boolean {
   );
 }
 
-// Each Stop press is counted, so a Start can tell whether one came after it.
-let stopPresses = 0;
-
 // Whether the last status read failed: a failure streak relays one
 // diagnostic, however many reads it spans.
 let reconcileFailing = false;
@@ -192,8 +191,8 @@ function newCaptureToken(): string {
  * Attach this realm to capture control under `realm`, apply the snapshot
  * the attachment returns, and resolve to its epoch. Rejects when the reply
  * is lost or unusable, or the backend refuses a superseded realm
- * (`capture_attach_superseded`). Stop-everything operations are numbered
- * afresh in each new epoch.
+ * (`capture_attach_superseded`). Ordered commands are numbered afresh in
+ * each new epoch.
  */
 async function attachRealm(realm: string): Promise<number> {
   useAudioGraphStore.setState({
@@ -212,8 +211,7 @@ async function attachRealm(realm: string): Promise<number> {
         : {
             captureAttach: "ready",
             captureEpoch: attachment.epoch,
-            stopSeq: 0,
-            stopOperation: null,
+            commandSeq: 0,
           },
     );
     return attachment.epoch;
@@ -225,6 +223,126 @@ async function attachRealm(realm: string): Promise<number> {
     throw error;
   } finally {
     void useAudioGraphStore.getState().reconcileCapture();
+  }
+}
+
+/**
+ * The next id of this realm's ordered commands (#141): one counter per
+ * attachment epoch, shared by every ordered command and numbered from 1
+ * after each attach, so the backend tells a late or repeated delivery from
+ * a new press. Attaches first, once, when this realm has no attachment;
+ * null when that attach fails (`attachRealm` shows it). Attached, it
+ * numbers before its first await, so ids follow the order of the calls.
+ */
+async function nextCommand(): Promise<CommandId | null> {
+  const { captureAttach, captureEpoch, captureRealm } =
+    useAudioGraphStore.getState();
+  if (captureAttach !== "ready" || captureEpoch === null) {
+    const attached = await attachRealm(
+      captureRealm ?? newCaptureToken(),
+    ).catch(() => null);
+    if (attached === null) return null;
+  }
+  const { captureEpoch: epoch, commandSeq } = useAudioGraphStore.getState();
+  if (epoch === null) return null;
+  const command = { epoch, seq: commandSeq + 1 };
+  useAudioGraphStore.setState({ commandSeq: command.seq });
+  return command;
+}
+
+// The re-attachment in flight after a `stale_attachment` refusal: one at a
+// time, so refusals arriving together never supersede this realm's own
+// new attachment.
+let reattaching: Promise<number | null> | null = null;
+
+/**
+ * Re-attach after a `stale_attachment` refusal of a command numbered in
+ * `epoch` (another window attached since), under a new realm token: the
+ * backend refuses a superseded realm's token. Joins a re-attachment in
+ * flight, and is skipped once this realm attached after `epoch`. Resolves
+ * to the epoch to number in, or null when the attach fails (`attachRealm`
+ * shows it).
+ */
+function reattach(epoch: number): Promise<number | null> {
+  if (reattaching !== null) return reattaching;
+  const { captureAttach, captureEpoch } = useAudioGraphStore.getState();
+  if (captureAttach === "ready" && captureEpoch !== null && captureEpoch > epoch) {
+    return Promise.resolve(captureEpoch);
+  }
+  reattaching = attachRealm(newCaptureToken())
+    .catch(() => null)
+    .finally(() => {
+      reattaching = null;
+    });
+  return reattaching;
+}
+
+/** What became of one ordered command other than a capture start. */
+type OrderedOutcome =
+  /** No attachment could be made, so nothing was sent (`attachRealm` says so). */
+  | { kind: "unsent" }
+  | { kind: "replied"; reply: unknown }
+  /** Refused, or lost in the transport. */
+  | { kind: "refused"; error: unknown }
+  /**
+   * Not executed (`stale_command`): another window took control
+   * (`takenOver`), or a newer command of this window already ran, which
+   * leaves nothing to show.
+   */
+  | { kind: "stale"; takenOver: boolean };
+
+/**
+ * Send ordered command `cmd` with the next command id, its reply's or
+ * refusal's snapshot applied. A `stale_command` refusal did nothing. On
+ * `stale_attachment` this realm re-attaches so the next press works, and
+ * only a stop (`retry`) is sent once more, as the next number of the new
+ * epoch: a start is settled, for the user to press again.
+ */
+async function orderedCommand(
+  cmd: string,
+  args: (command: CommandId) => Record<string, unknown>,
+  retry: boolean,
+): Promise<OrderedOutcome> {
+  for (let retried = false; ; retried = true) {
+    const command = await nextCommand();
+    if (command === null) return { kind: "unsent" };
+    try {
+      const reply = await invoke<unknown>(cmd, args(command));
+      const snapshot = replySnapshot(reply);
+      if (snapshot !== null) {
+        useAudioGraphStore.getState().setPipelineStatus(snapshot);
+      }
+      return { kind: "replied", reply };
+    } catch (error) {
+      const snapshot = errorSnapshot(error);
+      if (snapshot !== null) {
+        useAudioGraphStore.getState().setPipelineStatus(snapshot);
+      }
+      const stale = staleCommandReason(error);
+      if (stale === null) return { kind: "refused", error };
+      if (stale === "out_of_order") return { kind: "stale", takenOver: false };
+      if (!retry || retried) {
+        void reattach(command.epoch);
+        return { kind: "stale", takenOver: true };
+      }
+      if ((await reattach(command.epoch)) === null) return { kind: "unsent" };
+    }
+  }
+}
+
+/** The error an ordered command's outcome shows, if any. */
+function shownError(
+  outcome: Exclude<OrderedOutcome, { kind: "unsent" }>,
+): string | null {
+  switch (outcome.kind) {
+    case "replied":
+      return null;
+    case "refused":
+      return errorToMessage(outcome.error);
+    case "stale":
+      return outcome.takenOver
+        ? i18n.t("errors.captureControl.takenOver")
+        : null;
   }
 }
 
@@ -3064,11 +3182,31 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       state.unknownStart !== null && !startSettledBy(status, state.unknownStart)
         ? state.unknownStart
         : null;
+    // A display clock only: when this renderer first saw the shown capture
+    // running, kept while that capture stops.
+    const captureStartTime =
+      phase === "running" || phase === "stopping"
+        ? sameCapture && state.captureStartTime !== null
+          ? state.captureStartTime
+          : phase === "running"
+            ? Date.now()
+            : null
+        : null;
     set({
       ...(rotated ? sessionViewReset(state) : {}),
       ...landing,
       pipelineStatus: status,
       ...snapshotView(status),
+      // Recording, to the user, until idle: a capture this window saw
+      // running stays recording while it stops (its workers may not have
+      // received Stop yet), and keeps its display clock. A start cancelled
+      // before it ran (pending, then stopping) never records; nor, after a
+      // reload during `stopping`, does the capture this window never saw
+      // running.
+      isCapturing:
+        phase === "running" ||
+        (phase === "stopping" && captureStartTime !== null),
+      captureStartTime,
       startPending:
         state.startPending !== null &&
         !startSettledBy(status, state.startPending)
@@ -3076,16 +3214,6 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
           : null,
       unknownStart,
       captureUnknown: unknownStart !== null || state.unknownStop,
-      // A display clock only: when this renderer first saw the shown
-      // capture running, kept while that capture stops.
-      captureStartTime:
-        phase === "running" || phase === "stopping"
-          ? sameCapture && state.captureStartTime !== null
-            ? state.captureStartTime
-            : phase === "running"
-              ? Date.now()
-              : null
-          : null,
     });
     // Best-effort refresh so the rail picks up the ended session's real entry
     // (and the optimistic row clears itself) as soon as the index catches up.
@@ -3182,12 +3310,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   unknownStop: false,
   startPending: null,
   stopPending: null,
-  stopOperation: null,
-  stopSeq: 0,
+  commandSeq: 0,
   captureAttach: "detached",
   captureEpoch: null,
   captureRealm: null,
-  captureSeq: 0,
   attachCapture: () => {
     const { captureAttach, captureRealm } = get();
     if (captureAttach === "attaching" || captureAttach === "ready") return;
@@ -3216,17 +3342,16 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     }
     // A historical load in flight at the press must not land.
     historicalLoadGeneration += 1;
-    const stopsAtPress = stopPresses;
-    let id: CaptureId = { epoch: captureEpoch, seq: state.captureSeq + 1 };
+    // The capture id is this start's command id: the next number of this
+    // realm's attachment, shared with every other ordered command, numbered
+    // at once since it is attached.
+    const id = await nextCommand();
+    if (id === null) return null;
     set((current) => ({
-      captureSeq: id.seq,
-      // The spinner, in this same update: session loaders refuse from here
-      // until the start settles, so no historical session lands in the
-      // store the capture is about to open into.
+      // The spinner: session loaders refuse from here until the start
+      // settles, so no historical session lands in the store the capture is
+      // about to open into.
       startPending: id,
-      // A stop-everything's retry ends what its first delivery ended, never
-      // this start: the next Stop knowing no id is a new operation.
-      stopOperation: null,
       ...exitSamplePreviewState(current.samplePreviewActive),
       // Starting a fresh live capture leaves any historical session view, so
       // the data-route report should follow the live session, not the old one.
@@ -3286,74 +3411,56 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         ? undefined
         : sourcesBySelectionId.get(selectionId);
     };
-    // Settle start `startId` by its own outcome: a readable reply or refusal
-    // tells it (its snapshot is applied first). A lost or unreadable one, or
-    // an outcome outside the closed set, leaves it unknown until a snapshot
-    // settles that id, as one does for a start still in flight.
-    const settle = (startId: CaptureId, told: boolean) =>
+    // Settle this start by its own outcome: a reply in the closed set, or a
+    // refusal the contract names (its snapshot is applied first), tells it.
+    // A lost or unreadable reply, an outcome outside the closed set, or any
+    // other refusal, whatever snapshot it carries, leaves it unknown until a
+    // snapshot settles that id, as one does for a start still in flight.
+    const settle = (told: boolean) =>
       set((current) => {
         const inFlight =
           current.startPending !== null &&
-          compareCaptureIds(current.startPending, startId) === 0;
+          compareCaptureIds(current.startPending, id) === 0;
         const startPending = inFlight ? null : current.startPending;
         if (told) return { startPending };
-        const unknownStart = startSettledBy(current.pipelineStatus, startId)
+        const unknownStart = startSettledBy(current.pipelineStatus, id)
           ? current.unknownStart
-          : startId;
+          : id;
         return {
           startPending,
           unknownStart,
           captureUnknown: captureUnknownOf({ ...current, unknownStart }),
         };
       });
-    // Send one start; resolve to its failure, or null once it started. Its
-    // reply or refusal changes nothing but through its snapshot.
-    const attempt = async (
-      startId: CaptureId,
-    ): Promise<{ message: string; stale: boolean } | null> => {
-      try {
-        // One aggregate start: the backend acknowledges every source or rolls
-        // all of them back, so there is nothing to undo here on failure.
-        const reply = await invoke<unknown>("start_capture", {
-          id: startId,
-          sources,
-        });
-        const snapshot = replySnapshot(reply);
-        if (snapshot !== null) get().setPipelineStatus(snapshot);
-        const told = isCaptureCommandReply(reply, START_OUTCOMES);
-        settle(startId, told);
-        return told
-          ? null
-          : { message: captureStartFailureMessage(undefined), stale: false };
-      } catch (e) {
-        const snapshot = errorSnapshot(e);
-        if (snapshot !== null) get().setPipelineStatus(snapshot);
-        settle(startId, snapshot !== null);
-        return {
-          message: captureStartErrorMessage(e, sourceAt),
-          stale:
-            isAppErrorPayload(e) &&
-            e.code === "capture_start_failed" &&
-            e.message?.reason === "stale_attachment",
-        };
-      } finally {
-        void get().reconcileCapture();
-      }
-    };
-    let failure = await attempt(id);
-    // Another window attached since this epoch was issued: attach once more,
-    // under a new realm token (an attach under this realm's token changes
-    // nothing), and send this start once more as a new id in the new epoch,
-    // unless a Stop was pressed meanwhile. A second stale refusal is shown.
-    if (failure?.stale && stopPresses === stopsAtPress) {
-      const epoch = await attachRealm(newCaptureToken()).catch(() => null);
-      if (epoch !== null && stopPresses === stopsAtPress) {
-        id = { epoch, seq: get().captureSeq + 1 };
-        set({ captureSeq: id.seq, startPending: id });
-        failure = await attempt(id);
-      }
+    let error: string | null;
+    try {
+      // One aggregate start: the backend acknowledges every source or rolls
+      // all of them back, so there is nothing to undo here on failure.
+      const reply = await invoke<unknown>("start_capture", { id, sources });
+      const snapshot = replySnapshot(reply);
+      if (snapshot !== null) get().setPipelineStatus(snapshot);
+      const told = isCaptureCommandReply(reply, START_OUTCOMES);
+      settle(told);
+      error = told ? null : captureStartFailureMessage(undefined);
+    } catch (e) {
+      const snapshot = errorSnapshot(e);
+      if (snapshot !== null) get().setPipelineStatus(snapshot);
+      // A stale start was not executed and is not sent again: another
+      // window took control (this realm re-attaches, so the next press
+      // works), or a newer command of this window already ran.
+      const stale = staleCommandReason(e);
+      settle(stale !== null || isStartFailure(e));
+      if (stale === "stale_attachment") void reattach(id.epoch);
+      error =
+        stale === null
+          ? captureStartErrorMessage(e, sourceAt)
+          : stale === "stale_attachment"
+            ? i18n.t("errors.captureControl.takenOver")
+            : null;
+    } finally {
+      void get().reconcileCapture();
     }
-    set({ error: failure === null ? null : failure.message });
+    set({ error });
     return id;
   },
   // ONE START (SHELL-R3, plan §R3, ADR-0046): the NOW STRIP's Start button
@@ -3407,71 +3514,35 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   // "Finalizing…" row) happens when the applied snapshot shows the capture
   // end, so a tray Stop or a lost device lands the window the same way.
   // Nothing is read before the Stop is sent: a Stop waits for no other
-  // command, except the one attach a stop-everything needs when this realm
-  // has no attachment.
+  // command, except the one attach it needs when this realm has no
+  // attachment (or, refused because another window attached since, the
+  // re-attachment its one retry needs).
   stopCapture: async () => {
-    const state = get();
     // Stop is offered while the backend holds, or may hold, a capture.
-    if (!captureToggle(state).offersStop) return;
-    // The newest capture this renderer knows of ends, and every one before
-    // it; a newer one never does.
-    const target = stopTarget(state);
-    // Knowing none while its own Stop is in flight, a press adds nothing:
-    // that Stop's outcome settles the state.
-    if (target === null && state.stopPending !== null) return;
-    stopPresses += 1;
+    if (!captureToggle(get()).offersStop) return;
     set((current) => ({ stopPending: (current.stopPending ?? 0) + 1 }));
     try {
-      // Knowing none, every capture ends: a stop-everything numbered within
-      // this realm's attachment epoch, whose first delivery the backend
-      // records. Pressing this Stop again sends the same operation, so a
-      // retry never ends a capture started later; an operation of another
-      // epoch, or older than the latest, changes nothing.
-      let operation: StopOperation | null = null;
-      if (target === null) {
-        const epoch =
-          state.captureAttach === "ready" && state.captureEpoch !== null
-            ? state.captureEpoch
-            : await attachRealm(state.captureRealm ?? newCaptureToken()).catch(
-                // `attachRealm` shows the failure and reads again.
-                () => null,
-              );
-        if (epoch === null) return;
-        const current = get();
-        operation =
-          current.stopOperation?.epoch === epoch
-            ? current.stopOperation
-            : { epoch, seq: current.stopSeq + 1 };
-        set({ stopOperation: operation, stopSeq: operation.seq });
-      }
-      const reply = await invoke<unknown>("stop_capture", {
-        id: target,
-        operation,
-      });
-      const snapshot = replySnapshot(reply);
-      if (snapshot !== null) get().setPipelineStatus(snapshot);
-      // Without a readable reply in the closed set, the state is unknown
-      // until a status read.
-      const told = isCaptureCommandReply(reply, STOP_OUTCOMES);
+      // Each press takes the next command id. However late it is delivered,
+      // it ends every capture this window started before it and every
+      // capture of an earlier attachment; one started after it has a bigger
+      // id and never ends by it.
+      const outcome = await orderedCommand(
+        "stop_capture",
+        (command) => ({ command }),
+        true,
+      );
+      if (outcome.kind === "unsent") return;
+      // Only a reply in the closed set, a refusal the contract names, or a
+      // stale one tells what became of this Stop; anything else leaves the
+      // state unknown until a status read, whatever snapshot it carries.
+      const told =
+        outcome.kind === "replied"
+          ? isCaptureCommandReply(outcome.reply, STOP_OUTCOMES)
+          : outcome.kind === "stale" || isStopFailure(outcome.error);
       set((current) => ({
         unknownStop: !told,
         captureUnknown: captureUnknownOf({ ...current, unknownStop: !told }),
-        stopOperation: told ? null : current.stopOperation,
-        error: null,
-      }));
-    } catch (e) {
-      // A refusal says what the backend holds now; a lost reply says
-      // nothing, and this Stop's operation is kept for pressing it again.
-      const snapshot = errorSnapshot(e);
-      if (snapshot !== null) get().setPipelineStatus(snapshot);
-      set((current) => ({
-        unknownStop: snapshot === null,
-        captureUnknown: captureUnknownOf({
-          ...current,
-          unknownStop: snapshot === null,
-        }),
-        stopOperation: snapshot === null ? current.stopOperation : null,
-        error: errorToMessage(e),
+        error: shownError(outcome),
       }));
     } finally {
       // The spinner stays while any Stop of this window is in flight, each
@@ -3502,29 +3573,21 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // Addressed: only for the capture shown running, and silently skipped
     // once another one has replaced it.
     if (!showsCaptureRunning(pipelineStatus, captureId)) return;
-    // The generation this start begins: the one after the last the applied
-    // snapshot shows issued. A repeated or late delivery of it starts
-    // nothing (`repeated`), whether that generation runs or was stopped.
-    const expectedGeneration = pipelineStatus.transcription_generation + 1;
-    let error: string | null = null;
-    try {
-      // The backend refuses it too unless that capture is the live one.
-      const reply = await invoke<unknown>("start_transcribe", {
-        captureId,
-        expectedGeneration,
-      });
-      const snapshot = replySnapshot(reply);
-      if (snapshot !== null) get().setPipelineStatus(snapshot);
-    } catch (e) {
-      const snapshot = errorSnapshot(e);
-      if (snapshot !== null) get().setPipelineStatus(snapshot);
-      error = errorToMessage(e);
-    }
-    // An outcome about a capture another one has replaced is not shown.
+    const outcome = await orderedCommand(
+      "start_transcribe",
+      // The backend refuses it too unless that capture is the live one; a
+      // repeated or late delivery of this command starts nothing.
+      (command) => ({ captureId, command }),
+      false,
+    );
+    if (outcome.kind === "unsent") return;
+    // An outcome about a capture another one has replaced is not shown,
+    // except that another window took control.
     if (
+      (outcome.kind === "stale" && outcome.takenOver) ||
       compareCaptureIds(get().pipelineStatus.capture_state.id, captureId) === 0
     ) {
-      set({ error });
+      set({ error: shownError(outcome) });
     }
     void get().reconcileCapture();
   },
@@ -3533,19 +3596,32 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // a late delivery never stops a later one.
     const { transcription } = get().pipelineStatus;
     if (transcription === null) return;
-    try {
-      const reply = await invoke<unknown>("stop_transcribe", {
+    const outcome = await orderedCommand(
+      "stop_transcribe",
+      (command) => ({
         captureId: transcription.capture,
         generation: transcription.generation,
-      });
-      const snapshot = replySnapshot(reply);
-      if (snapshot !== null) get().setPipelineStatus(snapshot);
-      set({ error: null });
-    } catch (e) {
-      set({ error: errorToMessage(e) });
-    } finally {
-      void get().reconcileCapture();
-    }
+        command,
+      }),
+      true,
+    );
+    if (outcome.kind !== "unsent") set({ error: shownError(outcome) });
+    void get().reconcileCapture();
+  },
+  newSession: async () => {
+    // The backend finalizes the current session on disk and seeds a fresh
+    // one. The session view resets when a snapshot shows the rotation (read
+    // right after), not on this reply; a refusal leaves everything bound to
+    // the current session.
+    const outcome = await orderedCommand(
+      "new_session_cmd",
+      (command) => ({ command }),
+      false,
+    );
+    if (outcome.kind === "unsent") return;
+    const error = shownError(outcome);
+    if (error !== null) set({ error });
+    await get().reconcileCapture();
   },
 
   // ── Gemini Live dual pipeline ─────────────────────────────────────────
@@ -3600,15 +3676,14 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       return;
     }
     set((state) => exitSamplePreviewState(state.samplePreviewActive));
-    try {
-      // The realtime mode shows once the backend's snapshot says it runs.
-      await invoke(startCommand);
-      set({ error: null });
-    } catch (e) {
-      set({ error: errorToMessage(e) });
-    } finally {
-      void get().reconcileCapture();
-    }
+    // The realtime mode shows once the backend's snapshot says it runs.
+    const outcome = await orderedCommand(
+      startCommand,
+      (command) => ({ command }),
+      false,
+    );
+    if (outcome.kind !== "unsent") set({ error: shownError(outcome) });
+    void get().reconcileCapture();
   },
   stopGemini: async () => {
     // Stop the mode the snapshot shows running. When none or several show —
@@ -3616,34 +3691,29 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // snapshot has not caught up with — defaulting to stop_gemini would hit
     // the wrong backend and leave the converse session running (FINDING #57
     // P3). Every stop command is idempotent (stopping an inactive session is
-    // a no-op), so fire them all defensively to guarantee teardown.
+    // a no-op), so fire them all defensively to guarantee teardown. Each
+    // stops its mode only if the start that turned it on came before it.
     const active = get().activeGeminiCommand;
-    try {
-      if (active === "start_converse") {
-        await invoke("stop_converse");
-      } else if (active === "start_openai_realtime") {
-        await invoke("stop_openai_realtime");
-      } else if (active === "start_gemini") {
-        await invoke("stop_gemini");
-      } else {
-        // Unknown which session is live — tear down all. Use allSettled so one
-        // backend rejecting (e.g. "not running") doesn't abort the others.
-        const results = await Promise.allSettled([
-          invoke("stop_converse"),
-          invoke("stop_openai_realtime"),
-          invoke("stop_gemini"),
-        ]);
-        const failure = results.find((r) => r.status === "rejected");
-        if (failure && failure.status === "rejected") {
-          throw failure.reason;
-        }
-      }
-      set({ error: null });
-    } catch (e) {
-      set({ error: errorToMessage(e) });
-    } finally {
-      void get().reconcileCapture();
+    const stops =
+      active === "start_converse"
+        ? ["stop_converse"]
+        : active === "start_openai_realtime"
+          ? ["stop_openai_realtime"]
+          : active === "start_gemini"
+            ? ["stop_gemini"]
+            : ["stop_converse", "stop_openai_realtime", "stop_gemini"];
+    // One rejecting (e.g. "not running") does not abort the others; the
+    // first error is shown.
+    const outcomes = await Promise.all(
+      stops.map((cmd) => orderedCommand(cmd, (command) => ({ command }), true)),
+    );
+    const shown = outcomes.flatMap((outcome) =>
+      outcome.kind === "unsent" ? [] : [shownError(outcome)],
+    );
+    if (shown.length > 0) {
+      set({ error: shown.find((error) => error !== null) ?? null });
     }
+    void get().reconcileCapture();
   },
 
   // ── Error state ──────────────────────────────────────────────────────
@@ -4294,7 +4364,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const sessions = await invoke<SessionMetadata[]>("list_sessions", {
         limit: limit ?? null,
       });
-      set({ sessions, sessionsLoading: false, error: null });
+      // A refreshed list clears no error: the refresh a capture's end runs
+      // would otherwise erase what that capture's Stop or refusal showed.
+      set({ sessions, sessionsLoading: false });
       return sessions;
     } catch (e) {
       set({

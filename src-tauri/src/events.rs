@@ -434,9 +434,9 @@ pub struct PipelineStatus {
     /// pending or running.
     retired_through: CaptureId,
     transcription: Option<Transcription>,
-    /// The last transcription generation issued (0 before any): a start
-    /// names the generation it begins, so a late or repeated delivery of it
-    /// starts nothing.
+    /// The last transcription generation issued (0 before any): the next
+    /// one numbers the next transcription.
+    #[serde(skip)]
     transcription_generation: u64,
     realtime: RealtimeModes,
     session: SessionState,
@@ -475,10 +475,6 @@ impl PipelineStatus {
 
     pub fn transcription(&self) -> Option<Transcription> {
         self.transcription
-    }
-
-    pub fn transcription_generation(&self) -> u64 {
-        self.transcription_generation
     }
 
     pub fn realtime(&self) -> RealtimeModes {
@@ -1376,7 +1372,6 @@ mod tests {
                 "capture_state": {"id": {"epoch": 3, "seq": 0}, "phase": "running"},
                 "retired_through": {"epoch": 3, "seq": 0},
                 "transcription": {"capture": {"epoch": 3, "seq": 0}, "generation": transcription.generation},
-                "transcription_generation": transcription.generation,
                 "realtime": {"gemini": true, "converse": false, "openai_realtime": false},
                 "session": {"id": "session-1", "epoch": 0},
                 "backpressure": [{"capture": {"epoch": 3, "seq": 0}, "source_index": 1}],

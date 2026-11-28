@@ -114,6 +114,10 @@ pub enum AppError {
     /// A capture attach from a renderer realm a later attach superseded: a
     /// late delivery from a reloaded page. Nothing changed.
     CaptureAttachSuperseded,
+    /// An ordered command that must not execute: its attachment was
+    /// superseded, or a newer command of its attachment already executed.
+    /// Nothing changed.
+    StaleCommand(Box<StaleCommand>),
     /// Catch-all for errors not yet migrated to a typed variant.
     Unknown(String),
 }
@@ -152,6 +156,23 @@ pub struct TranscriptionRefusal {
     pub snapshot: crate::events::PipelineStatus,
 }
 
+/// Why an ordered command was refused as stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleCommandReason {
+    /// Another renderer realm attached since its epoch was issued.
+    StaleAttachment,
+    /// A newer command of its attachment already executed.
+    OutOfOrder,
+}
+
+/// A refused stale command, with the status snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StaleCommand {
+    pub reason: StaleCommandReason,
+    pub snapshot: crate::events::PipelineStatus,
+}
+
 /// Borrowed mirror of the pre-ec13 wire contract. Keeping the legacy mapping
 /// separate lets [`AppError::RuntimeDiagnostic`] use `diagnostic` without
 /// changing any unit, tuple, or struct variant already consumed by the UI.
@@ -187,6 +208,7 @@ enum LegacyAppErrorWire<'a> {
     CaptureStopFailed(&'a CaptureStopFailure),
     TranscriptionRefused(&'a TranscriptionRefusal),
     CaptureAttachSuperseded,
+    StaleCommand(&'a StaleCommand),
     PrivacyPolicyBlocked {
         mode: &'a str,
         action: &'a str,
@@ -259,6 +281,7 @@ impl serde::Serialize for AppError {
                 LegacyAppErrorWire::TranscriptionRefused(refusal)
             }
             Self::CaptureAttachSuperseded => LegacyAppErrorWire::CaptureAttachSuperseded,
+            Self::StaleCommand(stale) => LegacyAppErrorWire::StaleCommand(stale),
             Self::PrivacyPolicyBlocked {
                 mode,
                 action,
@@ -366,6 +389,15 @@ impl fmt::Display for AppError {
             AppError::CaptureAttachSuperseded => {
                 write!(f, "A superseded window's capture attach was refused")
             }
+            AppError::StaleCommand(stale) => match stale.reason {
+                StaleCommandReason::StaleAttachment => {
+                    write!(f, "A command from a superseded window was refused")
+                }
+                StaleCommandReason::OutOfOrder => write!(
+                    f,
+                    "A command older than one already executed from this window was refused"
+                ),
+            },
             AppError::Unknown(msg) => write!(f, "{}", msg),
         }
     }

@@ -140,6 +140,11 @@ function formatAppError(err: AppErrorPayload): string {
           ? `errors.transcriptionRefused.${err.message.reason}`
           : "errors.transcriptionRefused.capture_not_running",
       );
+    case "stale_command":
+      // Not executed: another window took control (`stale_attachment`), or
+      // a newer command of this window already ran, which tells nothing to
+      // show; callers that know which skip it.
+      return i18n.t("errors.captureControl.takenOver");
     case "unknown":
       return err.message;
   }

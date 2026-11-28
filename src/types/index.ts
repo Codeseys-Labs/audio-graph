@@ -709,11 +709,6 @@ export interface PipelineStatus extends PipelineStages {
    * (one per transcription start). Independent of the asr stage's health.
    */
   transcription: TranscriptionSnapshot | null;
-  /**
-   * The last transcription generation the backend issued (0 before any): a
-   * transcription start names the generation after it.
-   */
-  transcription_generation: number;
   realtime: RealtimeModes;
   /** `epoch` increments on every successful session rotation. */
   session: { id: string; epoch: number };
@@ -3124,6 +3119,16 @@ export type AppErrorPayload =
         snapshot: PipelineStatus;
       };
     }
+  | {
+      /**
+       * An ordered command the backend did not execute (#141): its epoch is
+       * not the current attachment (`stale_attachment`: another window
+       * attached since), or a newer command of the same attachment already
+       * ran (`out_of_order`).
+       */
+      code: "stale_command";
+      message: { reason: StaleCommandReason; snapshot: PipelineStatus };
+    }
   | { code: "capture_attach_superseded"; message?: null }
   | { code: "unknown"; message: string };
 
@@ -3132,6 +3137,9 @@ export type TranscriptionRefusalReason =
   | "capture_not_running"
   | "capture_lost"
   | "start_failed";
+
+/** Closed reason an ordered command was not executed. */
+export type StaleCommandReason = "stale_attachment" | "out_of_order";
 
 /** Closed reason a capture start failed (`audio::capture::CaptureFailureReason`). */
 export const CAPTURE_FAILURE_REASONS = [
@@ -3143,7 +3151,6 @@ export const CAPTURE_FAILURE_REASONS = [
   "startup_timeout",
   "worker_exited",
   "cancelled",
-  "stale_attachment",
   "still_preparing",
   "already_running",
   "previous_capture_stopping",
@@ -3168,6 +3175,15 @@ export interface CaptureId {
 }
 
 /**
+ * Identity of one ordered command (#141): the epoch of this realm's
+ * attachment, and the next number of the one counter every ordered command
+ * of that attachment shares, from 1 after each attach. The backend executes
+ * a command only if it is newer than every command it has executed from
+ * that attachment. A start's command id is its capture id.
+ */
+export type CommandId = CaptureId;
+
+/**
  * Where the backend's capture is: `pending` from registration until its
  * sources commit, `running` while it owns them, `stopping` while it (or the
  * pending start) is torn down, `idle` when nothing is registered or owned.
@@ -3184,15 +3200,6 @@ export type StopOutcome = "stopped" | "not_running";
 export interface CaptureCommandReply<O extends StartOutcome | StopOutcome> {
   outcome: O;
   snapshot: PipelineStatus;
-}
-
-/**
- * A stop-everything as this renderer numbers it: 1, 2, 3, ... within its
- * attachment `epoch`, reused by that Stop's own retry.
- */
-export interface StopOperation {
-  epoch: number;
-  seq: number;
 }
 
 /** `capture_attach`'s reply: this renderer's epoch and the current snapshot. */
@@ -3708,10 +3715,16 @@ export interface AudioGraphStore {
   addOrUpdateSpeaker: (speaker: SpeakerInfo) => void;
   clearSpeakers: () => void;
 
-  // Capture state, derived from `pipelineStatus` alone
+  // Capture state, derived from the applied snapshots alone
   /** The applied snapshot's capture phase. */
   captureStatus: CapturePhase;
-  /** `captureStatus` is `running`. */
+  /**
+   * Recording, as the window tells the user (the assertive announcement,
+   * the tray indicator, the timer): the shown capture runs, or stops after
+   * this window saw it running (`captureStatus` is `stopping` and
+   * `captureStartTime` is kept). Off only at idle, and never for a start
+   * cancelled before it ran.
+   */
   isCapturing: boolean;
   /** When this renderer first saw the shown capture running (display clock). */
   captureStartTime: number | null;
@@ -3747,31 +3760,29 @@ export interface AudioGraphStore {
    */
   stopPending: number | null;
   /**
-   * The stop-everything whose outcome is unknown, reused when that Stop is
-   * pressed again within the same attachment epoch.
-   */
-  stopOperation: StopOperation | null;
-  /** The sequence number of this realm's latest stop-everything in its epoch. */
-  stopSeq: number;
-  /**
    * This realm's attachment to capture control. Start is unavailable until
    * it is `ready`; a `failed` one is retried by the next Start.
    */
   captureAttach: "detached" | "attaching" | "ready" | "failed";
-  /** The epoch the attachment issued; this realm's starts carry it. */
+  /** The epoch the attachment issued; this realm's commands carry it. */
   captureEpoch: number | null;
   /** This realm's token, sent with every attach, so a repeated one is known. */
   captureRealm: string | null;
-  /** The sequence number of this realm's latest start. */
-  captureSeq: number;
+  /**
+   * The number of this realm's latest ordered command within its
+   * attachment epoch (0 after each attach): every ordered command takes the
+   * next one.
+   */
+  commandSeq: number;
   /** Attach this realm to capture control; idempotent once ready. */
   attachCapture: () => void;
   /** Start a capture; resolves to its id, or null if none was sent. */
   startCapture: () => Promise<CaptureId | null>;
   /**
-   * Stop the newest capture this renderer knows of, or, knowing none, every
-   * capture (`stop_capture` with no id and a numbered operation of this
-   * realm's attachment epoch, attaching first when there is none).
+   * Stop every capture this window started before the press, and every
+   * capture of an earlier attachment: `stop_capture` with the next command
+   * id, attaching first when there is no attachment. A capture started
+   * later has a bigger id and never ends by it.
    */
   stopCapture: () => Promise<void>;
   /**
@@ -3794,6 +3805,12 @@ export interface AudioGraphStore {
   startTranscribe: (captureId: CaptureId) => Promise<void>;
   /** Stop the applied snapshot's transcription, by capture and generation. */
   stopTranscribe: () => Promise<void>;
+  /**
+   * Finalize the current session and begin a new one (`new_session_cmd`,
+   * an ordered command). The session view resets when a snapshot shows the
+   * rotation, not when this replies.
+   */
+  newSession: () => Promise<void>;
 
   // Error state
   error: string | null;

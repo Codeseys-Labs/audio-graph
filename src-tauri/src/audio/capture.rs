@@ -165,10 +165,6 @@ pub enum CaptureFailureReason {
     StartupTimeout,
     WorkerExited,
     Cancelled,
-    /// The start's renderer was superseded: another renderer attached since
-    /// it was issued its epoch. Distinct from `Cancelled`, which acknowledges
-    /// a deliberate Stop.
-    StaleAttachment,
     /// A repeated delivery of a start whose outcome is not known yet.
     StillPreparing,
     AlreadyRunning,
@@ -187,7 +183,6 @@ impl CaptureFailureReason {
             Self::StartupTimeout => "startup_timeout",
             Self::WorkerExited => "worker_exited",
             Self::Cancelled => "cancelled",
-            Self::StaleAttachment => "stale_attachment",
             Self::StillPreparing => "still_preparing",
             Self::AlreadyRunning => "already_running",
             Self::PreviousCaptureStopping => "previous_capture_stopping",
@@ -1839,8 +1834,13 @@ pub struct AudioCaptureManager {
     /// Every capture up to and including this id is ended or refused: a start
     /// at or below it never registers. Raised by Stop and by attach.
     cancelled_through: CaptureId,
-    /// The newest start that registered; a start must be newer.
-    last_registered: CaptureId,
+    /// The newest command executed from the current attachment, of any kind
+    /// (a start's id is its command id): a command must be newer, or be a
+    /// repeated delivery of this one.
+    last_command: CaptureId,
+    /// The command that last started each realtime mode, by
+    /// [`RealtimeMode`]: a late stop leaves a mode a newer start turned on.
+    realtime_started_by: [CaptureId; 3],
     /// The committed aggregate that owns `sources` (or last owned them).
     capture_id: CaptureId,
     /// Set by app shutdown; no start may commit afterwards.
@@ -1853,17 +1853,40 @@ pub struct AudioCaptureManager {
     /// reads as stopping, and no transcription or realtime start attaches
     /// to it.
     ending: Option<CaptureId>,
-    /// The latest stop-everything of the current attachment: its sequence
-    /// number and what it ended through. An older one is stale.
-    stop_operation: Option<(u64, CaptureId)>,
 }
 
-/// A stop-everything as a renderer numbers it: its sequence within the
-/// attachment `epoch`, reused by that Stop's own retry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub struct StopOperation {
-    pub epoch: u64,
-    pub seq: u64,
+/// How [`AudioCaptureManager::admit_command`] admitted an ordered command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandAdmission {
+    /// Newer than every command executed from its attachment: execute it.
+    New,
+    /// A repeated delivery of the newest one executed.
+    Repeated,
+}
+
+/// How [`AudioCaptureManager::admit_stop`] admitted a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopAdmission {
+    /// New, or a repeated delivery of the newest command executed.
+    InOrder,
+    /// Older than a command already executed: it acts only on what an
+    /// older command started.
+    Late,
+}
+
+/// A realtime mode, as its start and stop commands name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RealtimeMode {
+    Gemini,
+    Converse,
+    OpenaiRealtime,
+}
+
+/// Why [`AudioCaptureManager::register_capture_start`] admitted nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartAdmissionError {
+    Refused(CaptureFailureReason),
+    Stale(crate::error::StaleCommandReason),
 }
 
 /// Why an attach changed nothing.
@@ -1985,12 +2008,12 @@ impl AudioCaptureManager {
             attached_realm: None,
             superseded_realms: std::collections::HashSet::new(),
             cancelled_through: CaptureId::default(),
-            last_registered: CaptureId::default(),
+            last_command: CaptureId::default(),
+            realtime_started_by: [CaptureId::default(); 3],
             capture_id: CaptureId::default(),
             shutting_down: false,
             uncertain_capture_start: None,
             ending: None,
-            stop_operation: None,
         }
     }
 
@@ -2098,7 +2121,6 @@ impl AudioCaptureManager {
             self.superseded_realms.insert(previous);
         }
         self.epoch += 1;
-        self.stop_operation = None;
         self.cancel_through(CaptureId {
             epoch: self.epoch,
             seq: 0,
@@ -2106,20 +2128,87 @@ impl AudioCaptureManager {
         Ok(self.epoch)
     }
 
-    /// Register start `id` before it waits for the session lifecycle, so a
-    /// Stop, attach or shutdown from then on cancels it. Commands are
-    /// delivered at least once, so identity comes first: a repeated delivery
-    /// of the live capture's start, or of the start still preparing, is
-    /// recognised whatever its other arguments. Otherwise a start of an
-    /// earlier renderer's epoch is refused as `stale_attachment`, and one at
-    /// or below either watermark (newer than every cancelled id and every
-    /// start already registered) as `cancelled`. A start that passes those
-    /// is retired (it can never run later) and refused as `already_running`
+    /// Admit ordered command `command` of the attachment that numbered it.
+    /// A command executes only if it is newer than every command executed
+    /// from its attachment; a repeated delivery of the newest one is told
+    /// apart, and anything older, or of a superseded attachment, is stale.
+    pub(crate) fn admit_command(
+        &mut self,
+        command: CaptureId,
+    ) -> Result<CommandAdmission, crate::error::StaleCommandReason> {
+        use crate::error::StaleCommandReason;
+        if command.epoch != self.epoch {
+            return Err(StaleCommandReason::StaleAttachment);
+        }
+        match command.cmp(&self.last_command) {
+            std::cmp::Ordering::Less => Err(StaleCommandReason::OutOfOrder),
+            std::cmp::Ordering::Equal => Ok(CommandAdmission::Repeated),
+            std::cmp::Ordering::Greater => {
+                self.last_command = command;
+                Ok(CommandAdmission::New)
+            }
+        }
+    }
+
+    /// Admit stop command `command`. A stop is never refused for its order:
+    /// one overtaken by a later command of its window must still end what it
+    /// was sent to end, and every stop acts only on what an older command
+    /// started (a capture at or below its id, its addressed transcription, a
+    /// realtime mode an older start turned on), so a late one can never end
+    /// anything started after it. Only a stop of a superseded attachment is
+    /// stale.
+    pub(crate) fn admit_stop(
+        &mut self,
+        command: CaptureId,
+    ) -> Result<StopAdmission, crate::error::StaleCommandReason> {
+        match self.admit_command(command) {
+            Ok(_) => Ok(StopAdmission::InOrder),
+            Err(crate::error::StaleCommandReason::OutOfOrder) => Ok(StopAdmission::Late),
+            Err(reason) => Err(reason),
+        }
+    }
+
+    /// Admit the start of realtime `mode` as ordered command `command`.
+    pub(crate) fn admit_realtime_start(
+        &mut self,
+        mode: RealtimeMode,
+        command: CaptureId,
+    ) -> Result<CommandAdmission, crate::error::StaleCommandReason> {
+        let admission = self.admit_command(command)?;
+        if admission == CommandAdmission::New {
+            self.realtime_started_by[mode as usize] = command;
+        }
+        Ok(admission)
+    }
+
+    /// Admit the stop of realtime `mode` as ordered command `command`;
+    /// returns whether it acts: a late stop leaves a mode a newer start
+    /// turned on.
+    pub(crate) fn admit_realtime_stop(
+        &mut self,
+        mode: RealtimeMode,
+        command: CaptureId,
+    ) -> Result<bool, crate::error::StaleCommandReason> {
+        Ok(match self.admit_stop(command)? {
+            StopAdmission::Late => self.realtime_started_by[mode as usize] < command,
+            StopAdmission::InOrder => true,
+        })
+    }
+
+    /// Register start `id` (its command id) before it waits for the session
+    /// lifecycle, so a Stop, attach or shutdown from then on cancels it.
+    /// Commands are delivered at least once, so identity comes first: a
+    /// repeated delivery of the live capture's start, or of the start still
+    /// preparing, is recognised whatever its other arguments. Otherwise the
+    /// start is admitted as a command ([`Self::admit_command`]): a stale one
+    /// registers nothing, and a repeated delivery of a start that already
+    /// ended or was refused is refused as `cancelled`. A new start is
+    /// retired (it can never run later) and refused as `already_running`
     /// while another start is preparing.
     pub(crate) fn register_capture_start(
         &mut self,
         id: CaptureId,
-    ) -> Result<CaptureRegistration, CaptureFailureReason> {
+    ) -> Result<CaptureRegistration, StartAdmissionError> {
         if self.owned_capture_id() == Some(id) {
             return Ok(CaptureRegistration::Live);
         }
@@ -2129,17 +2218,28 @@ impl AudioCaptureManager {
             return Ok(CaptureRegistration::Preparing(pending.settled.subscribe()));
         }
         if self.shutting_down {
-            return Err(CaptureFailureReason::Cancelled);
+            return Err(StartAdmissionError::Refused(
+                CaptureFailureReason::Cancelled,
+            ));
         }
-        if id.epoch != self.epoch {
-            return Err(CaptureFailureReason::StaleAttachment);
+        match self.admit_command(id) {
+            Err(reason) => return Err(StartAdmissionError::Stale(reason)),
+            Ok(CommandAdmission::Repeated) => {
+                return Err(StartAdmissionError::Refused(
+                    CaptureFailureReason::Cancelled,
+                ));
+            }
+            Ok(CommandAdmission::New) => {}
         }
-        if id <= self.cancelled_through || id <= self.last_registered {
-            return Err(CaptureFailureReason::Cancelled);
+        if id <= self.cancelled_through {
+            return Err(StartAdmissionError::Refused(
+                CaptureFailureReason::Cancelled,
+            ));
         }
-        self.last_registered = id;
         if self.pending_start.is_some() {
-            return Err(CaptureFailureReason::AlreadyRunning);
+            return Err(StartAdmissionError::Refused(
+                CaptureFailureReason::AlreadyRunning,
+            ));
         }
         let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
         let settled = Arc::new(tokio::sync::watch::Sender::new(None));
@@ -2181,34 +2281,12 @@ impl AudioCaptureManager {
         }
     }
 
-    /// The newest capture id the manager knows: what a Stop that names no id
-    /// (shutdown, or a tray without a renderer) ends through.
+    /// The newest capture id the manager knows: what a Stop that names no
+    /// command (shutdown, or the tray) ends through.
     pub(crate) fn newest_capture_id(&self) -> CaptureId {
-        self.last_registered
+        self.last_command
             .max(self.capture_id)
             .max(self.cancelled_through)
-    }
-
-    /// What stop-everything `operation` ends through: the newest capture id
-    /// known when it first arrived. Its repeated delivery names the same
-    /// captures; one of another attachment, or older than the latest of this
-    /// one, is stale (`None`) and must change nothing.
-    pub(crate) fn stop_everything_through(
-        &mut self,
-        operation: StopOperation,
-    ) -> Option<CaptureId> {
-        if operation.epoch != self.epoch {
-            return None;
-        }
-        match self.stop_operation {
-            Some((seq, through)) if seq == operation.seq => Some(through),
-            Some((seq, _)) if operation.seq < seq => None,
-            _ => {
-                let through = self.newest_capture_id();
-                self.stop_operation = Some((operation.seq, through));
-                Some(through)
-            }
-        }
     }
 
     /// Every start id at or below this can no longer begin, and none is
@@ -2216,7 +2294,7 @@ impl AudioCaptureManager {
     /// capture that is live (preparing and not cancelled, or committed and
     /// not being torn down).
     pub(crate) fn retired_through(&self) -> CaptureId {
-        let retired = self.last_registered.max(self.cancelled_through);
+        let retired = self.last_command.max(self.cancelled_through);
         let owned = self
             .owned_capture_id()
             .filter(|id| self.ending != Some(*id));
@@ -3385,10 +3463,24 @@ pub(crate) mod scripted {
         }
 
         /// Give the synthetic handles' aggregate a registered start's id, as
-        /// a committed start would.
+        /// a committed start of that attachment would.
         pub(crate) fn set_synthetic_capture_id(&mut self, id: CaptureId) {
-            self.last_registered = self.last_registered.max(id);
+            self.epoch = self.epoch.max(id.epoch);
+            self.last_command = self.last_command.max(id);
             self.capture_id = id;
+        }
+
+        /// The next command id of the current attachment, as its renderer
+        /// numbers the next press.
+        pub(crate) fn next_command(&self) -> CaptureId {
+            CaptureId {
+                epoch: self.epoch,
+                seq: if self.last_command.epoch == self.epoch {
+                    self.last_command.seq + 1
+                } else {
+                    1
+                },
+            }
         }
     }
 }
@@ -3672,8 +3764,18 @@ mod handle_lifecycle_tests {
         }
     }
 
-    fn refusal(mgr: &mut AudioCaptureManager, start: CaptureId) -> Option<CaptureFailureReason> {
+    fn refusal(mgr: &mut AudioCaptureManager, start: CaptureId) -> Option<StartAdmissionError> {
         mgr.register_capture_start(start).err()
+    }
+
+    fn cancelled_start() -> Option<StartAdmissionError> {
+        Some(StartAdmissionError::Refused(
+            CaptureFailureReason::Cancelled,
+        ))
+    }
+
+    fn stale(reason: crate::error::StaleCommandReason) -> Option<StartAdmissionError> {
+        Some(StartAdmissionError::Stale(reason))
     }
 
     #[test]
@@ -3683,10 +3785,7 @@ mod handle_lifecycle_tests {
         // A Stop that reaches the manager before its start: the start is
         // refused when it arrives, and a newer one is not.
         assert!(!mgr.cancel_through(id(1, 1)));
-        assert_eq!(
-            refusal(&mut mgr, id(1, 1)),
-            Some(CaptureFailureReason::Cancelled)
-        );
+        assert_eq!(refusal(&mut mgr, id(1, 1)), cancelled_start());
         let ticket = registered(&mut mgr, id(1, 3));
         // A stale Stop for an older start leaves this one alone.
         assert!(!mgr.cancel_through(id(1, 2)));
@@ -3694,11 +3793,13 @@ mod handle_lifecycle_tests {
         assert!(mgr.cancel_through(id(1, 3)));
         assert!(cancelled(&ticket));
         mgr.release_capture_start(ticket.id);
-        // Not newer than the last registered start.
+        // Older than a command already executed.
         assert_eq!(
             refusal(&mut mgr, id(1, 2)),
-            Some(CaptureFailureReason::Cancelled)
+            stale(crate::error::StaleCommandReason::OutOfOrder)
         );
+        // A repeated delivery of the start that was cancelled.
+        assert_eq!(refusal(&mut mgr, id(1, 3)), cancelled_start());
         let next = registered(&mut mgr, id(1, 4));
         mgr.release_capture_start(next.id);
     }
@@ -3712,11 +3813,11 @@ mod handle_lifecycle_tests {
         assert_eq!(mgr.attach("realm-b"), Ok(2));
         assert!(cancelled(&pending));
         mgr.release_capture_start(pending.id);
-        // The old renderer's later starts, sent before it went away: refused
-        // as superseded, not as a deliberate Stop's cancellation.
+        // The old renderer's later starts, sent before it went away: stale,
+        // not a deliberate Stop's cancellation.
         assert_eq!(
             refusal(&mut mgr, id(1, 7)),
-            Some(CaptureFailureReason::StaleAttachment)
+            stale(crate::error::StaleCommandReason::StaleAttachment)
         );
         let fresh = registered(&mut mgr, id(2, 1));
         assert!(!cancelled(&fresh));
@@ -3724,10 +3825,10 @@ mod handle_lifecycle_tests {
     }
 
     /// A reload leaves the old page's in-flight commands to arrive late: its
-    /// attach, delivered again, is refused and fences nothing, and so is its
-    /// stop-everything.
+    /// attach, delivered again, is refused and fences nothing, and every
+    /// other command of it is stale.
     #[test]
-    fn a_late_attach_or_stop_everything_from_a_superseded_realm_changes_nothing() {
+    fn a_late_attach_or_command_from_a_superseded_realm_changes_nothing() {
         let mut mgr = AudioCaptureManager::new();
         assert_eq!(mgr.attach("realm-a"), Ok(1));
         assert_eq!(mgr.attach("realm-b"), Ok(2));
@@ -3735,33 +3836,74 @@ mod handle_lifecycle_tests {
         assert_eq!(mgr.attach("realm-a"), Err(AttachRefusal::Superseded));
         assert!(!cancelled(&pending), "the current realm's start survives");
         assert_eq!(
-            mgr.stop_everything_through(StopOperation { epoch: 1, seq: 1 }),
-            None
+            mgr.admit_command(id(1, 9)),
+            Err(crate::error::StaleCommandReason::StaleAttachment)
         );
         assert_eq!(mgr.attach("realm-b"), Ok(2));
         mgr.release_capture_start(pending.id);
     }
 
-    /// Stop-everything is ordered within the attachment: its repeat ends what
-    /// its first delivery did, however many others came between, and an
-    /// older one is stale.
+    /// Every command of an attachment, of any kind, is ordered: a repeated
+    /// delivery of the newest one executed is told apart, and an older one
+    /// never executes, however late its first delivery.
     #[test]
-    fn a_stop_everything_is_ordered_within_its_attachment() {
+    fn commands_are_ordered_within_their_attachment() {
+        use crate::error::StaleCommandReason::OutOfOrder;
         let mut mgr = AudioCaptureManager::new();
         assert_eq!(mgr.attach("realm-a"), Ok(1));
-        let operation = |seq| StopOperation { epoch: 1, seq };
         let first = registered(&mut mgr, id(1, 1));
-        assert_eq!(mgr.stop_everything_through(operation(1)), Some(id(1, 1)));
+        assert_eq!(mgr.admit_command(id(1, 2)), Ok(CommandAdmission::New));
+        assert_eq!(mgr.admit_command(id(1, 2)), Ok(CommandAdmission::Repeated));
+        assert_eq!(mgr.admit_command(id(1, 1)), Err(OutOfOrder));
+        // The start still preparing is recognised by identity first.
+        assert!(matches!(
+            mgr.register_capture_start(id(1, 1)),
+            Ok(CaptureRegistration::Preparing(_))
+        ));
         mgr.release_capture_start(first.id);
-        for seq in 2..40 {
-            assert_eq!(mgr.stop_everything_through(operation(seq)), Some(id(1, 1)));
-        }
-        let later = registered(&mut mgr, id(1, 2));
-        assert_eq!(mgr.stop_everything_through(operation(1)), None);
-        assert_eq!(mgr.stop_everything_through(operation(39)), Some(id(1, 1)));
-        assert!(!cancelled(&later), "no replay reaches the later start");
-        assert_eq!(mgr.stop_everything_through(operation(40)), Some(id(1, 2)));
+        assert_eq!(refusal(&mut mgr, id(1, 1)), stale(OutOfOrder));
+        // Number 4 arrives first; 3, sent before it, never executes.
+        let later = registered(&mut mgr, id(1, 4));
+        assert_eq!(mgr.admit_command(id(1, 3)), Err(OutOfOrder));
+        assert!(!cancelled(&later));
         mgr.release_capture_start(later.id);
+    }
+
+    /// A stop is never refused for its order, and acts only on what an older
+    /// command started: a late realtime stop leaves a mode a newer start
+    /// turned on. Only a superseded attachment's stop is stale.
+    #[test]
+    fn a_late_stop_acts_only_on_what_an_older_command_started() {
+        use crate::error::StaleCommandReason;
+        let mut mgr = AudioCaptureManager::new();
+        assert_eq!(mgr.attach("realm-a"), Ok(1));
+        assert_eq!(
+            mgr.admit_realtime_start(RealtimeMode::Gemini, id(1, 2)),
+            Ok(CommandAdmission::New)
+        );
+        assert_eq!(mgr.admit_command(id(1, 3)), Ok(CommandAdmission::New));
+        assert_eq!(mgr.admit_stop(id(1, 1)), Ok(StopAdmission::Late));
+        // Sent before the Gemini start: Gemini stays; Converse was not
+        // started after it.
+        assert_eq!(
+            mgr.admit_realtime_stop(RealtimeMode::Gemini, id(1, 1)),
+            Ok(false)
+        );
+        assert_eq!(
+            mgr.admit_realtime_stop(RealtimeMode::Converse, id(1, 1)),
+            Ok(true)
+        );
+        // Sent after it, however late: it acts.
+        assert_eq!(mgr.admit_command(id(1, 5)), Ok(CommandAdmission::New));
+        assert_eq!(
+            mgr.admit_realtime_stop(RealtimeMode::Gemini, id(1, 4)),
+            Ok(true)
+        );
+        assert_eq!(mgr.attach("realm-b"), Ok(2));
+        assert_eq!(
+            mgr.admit_stop(id(1, 6)),
+            Err(StaleCommandReason::StaleAttachment)
+        );
     }
 
     #[test]
@@ -3820,10 +3962,7 @@ mod handle_lifecycle_tests {
         assert!(settled.has_changed().unwrap());
         assert_eq!(*settled.borrow(), Some(CaptureSettlement::Refused(refused)));
         // Never run, so a later delivery is refused.
-        assert_eq!(
-            refusal(&mut mgr, id(1, 1)),
-            Some(CaptureFailureReason::Cancelled)
-        );
+        assert_eq!(refusal(&mut mgr, id(1, 1)), cancelled_start());
     }
 
     #[test]
@@ -3833,14 +3972,13 @@ mod handle_lifecycle_tests {
         let first = registered(&mut mgr, id(1, 1));
         assert_eq!(
             refusal(&mut mgr, id(1, 2)),
-            Some(CaptureFailureReason::AlreadyRunning)
+            Some(StartAdmissionError::Refused(
+                CaptureFailureReason::AlreadyRunning
+            ))
         );
         mgr.release_capture_start(first.id);
         // The refused id was retired: its repeated delivery is refused too.
-        assert_eq!(
-            refusal(&mut mgr, id(1, 2)),
-            Some(CaptureFailureReason::Cancelled)
-        );
+        assert_eq!(refusal(&mut mgr, id(1, 2)), cancelled_start());
         let next = registered(&mut mgr, id(1, 3));
         mgr.release_capture_start(next.id);
     }

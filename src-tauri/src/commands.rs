@@ -2431,6 +2431,36 @@ fn capture_attach_impl(realm: &str, state: &AppState) -> AppResult<CaptureAttach
     Ok(CaptureAttachment { epoch, snapshot })
 }
 
+/// The refusal of a stale ordered command, with the snapshot now.
+fn stale_command(state: &AppState, reason: crate::error::StaleCommandReason) -> AppError {
+    AppError::StaleCommand(Box::new(crate::error::StaleCommand {
+        reason,
+        snapshot: state.status.snapshot(),
+    }))
+}
+
+/// Admit an ordered command through `admit` (see
+/// [`crate::audio::AudioCaptureManager::admit_command`] and its stop and
+/// realtime forms); a stale one is refused with the snapshot and must change
+/// nothing.
+fn admit<T>(
+    state: &AppState,
+    admit: impl FnOnce(
+        &mut crate::audio::AudioCaptureManager,
+    ) -> Result<T, crate::error::StaleCommandReason>,
+) -> AppResult<T> {
+    let admission = admit(
+        &mut state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    admission.map_err(|reason| {
+        log::info!("A stale command changed nothing");
+        stale_command(state, reason)
+    })
+}
+
 /// Start capture `id`: every selected source as one aggregate.
 ///
 /// Every source must acknowledge its rsac build -> start -> subscribe before
@@ -2440,10 +2470,13 @@ fn capture_attach_impl(realm: &str, state: &AppState) -> AppResult<CaptureAttach
 /// transcription gates stay idle. The start is published as pending when it
 /// registers. Every error means `id` did not commit and never will; a refusal
 /// names the failing source by its position in `sources`. Success and refusal
-/// both carry the snapshot after the start. Commands are delivered at least
-/// once: a repeated delivery of the live capture's start returns `repeated`
-/// and changes nothing, and one of the start still preparing returns that
-/// start's outcome.
+/// both carry the snapshot after the start. A start is an ordered command
+/// whose id is its command id: one older than a command already executed
+/// from its attachment, or of a superseded attachment, is refused as
+/// `stale_command`. Commands are delivered at least once: a repeated
+/// delivery of the live capture's start returns `repeated` and changes
+/// nothing, and one of the start still preparing returns that start's
+/// outcome.
 #[tauri::command]
 pub async fn start_capture(
     id: events::CaptureId,
@@ -2550,7 +2583,14 @@ async fn commit_capture_start(
         publish_capture_state(&state.status, &manager, |_| false);
         registration
     }
-    .map_err(|reason| CaptureStartError::Refused(CaptureStartFailure::refused(reason, count)))?;
+    .map_err(|error| match error {
+        crate::audio::capture::StartAdmissionError::Refused(reason) => {
+            CaptureStartError::Refused(CaptureStartFailure::refused(reason, count))
+        }
+        crate::audio::capture::StartAdmissionError::Stale(reason) => {
+            CaptureStartError::Failed(stale_command(state, reason))
+        }
+    })?;
     let ticket = match registration {
         CaptureRegistration::Registered(ticket) => ticket,
         CaptureRegistration::Live => return Ok(StartOutcome::Repeated),
@@ -2829,49 +2869,36 @@ pub(crate) fn close_unmatched_capture_start(
     Ok(())
 }
 
-/// What a Stop ends: every capture up to and including an id; for a
-/// renderer's stop-everything (a window that knows no id), everything up to
-/// the newest id the backend knew when `operation` first arrived; for the
-/// tray, everything up to the newest id now.
+/// What a Stop ends: for a renderer's Stop, every capture up to and
+/// including its command id (everything its attachment started before it,
+/// and every capture of an earlier attachment); for the tray, everything up
+/// to the newest id now.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum StopTarget {
-    Through(events::CaptureId),
-    Everything(crate::audio::capture::StopOperation),
+    Command(events::CaptureId),
     Tray,
 }
 
-/// Stop every capture up to and including `id`; with no `id`, stop
-/// everything for stop-everything `operation`, whose repeated delivery ends
-/// the same captures and never a later one. An operation of another
-/// attachment, or older than the latest of this one, is stale: it changes
-/// nothing and answers `not_running`.
+/// Stop every capture up to and including ordered command `command`: a
+/// later capture has a bigger id and keeps running. A stale command (older
+/// than one already executed from its attachment, or of a superseded
+/// attachment) is refused as `stale_command` and changes nothing; a repeated
+/// delivery ends the same captures again, a no-op.
 ///
 /// The cancel watermark is raised and the committed aggregate it covers
 /// published as stopping before the lifecycle lock is awaited, so a start at
 /// or below the target that has not registered yet is refused when it
 /// arrives, and a pending one is cancelled. Under the lifecycle lock the
-/// committed aggregate is stopped if its id is at or below the target; a
-/// newer capture keeps running, so a stale Stop is a successful no-op, and so
-/// is a repeated delivery. The capture reads as stopping until its teardown
-/// finishes, which also stops transcription and the realtime modes. The
-/// reply carries the snapshot after the Stop; a Stop that did not complete
-/// cleanly fails with it.
+/// committed aggregate is stopped if its id is at or below the target. The
+/// capture reads as stopping until its teardown finishes, which also stops
+/// transcription and the realtime modes. The reply carries the snapshot
+/// after the Stop; a Stop that did not complete cleanly fails with it.
 #[tauri::command]
 pub async fn stop_capture(
-    id: Option<events::CaptureId>,
-    operation: Option<crate::audio::capture::StopOperation>,
+    command: events::CaptureId,
     state: State<'_, AppState>,
 ) -> AppResult<CommandReply<StopOutcome>> {
-    let target = match (id, operation) {
-        (Some(id), _) => StopTarget::Through(id),
-        (None, Some(operation)) => StopTarget::Everything(operation),
-        (None, None) => {
-            return Err(AppError::Unknown(
-                "A stop of everything needs an operation id".to_string(),
-            ));
-        }
-    };
-    stop_capture_impl(target, state.inner()).await
+    stop_capture_impl(StopTarget::Command(command), state.inner()).await
 }
 
 /// The tray's Stop: a backend action, so it works with no window, a hidden
@@ -2920,14 +2947,15 @@ async fn stop_capture_impl(
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let through = match &target {
-            StopTarget::Through(id) => Some(*id),
-            StopTarget::Everything(operation) => manager.stop_everything_through(*operation),
-            StopTarget::Tray => Some(manager.newest_capture_id()),
-        };
-        let Some(through) = through else {
-            log::info!("A stale stop-everything changed nothing");
-            drop(manager);
-            return Ok(CommandReply::new(StopOutcome::NotRunning, state));
+            StopTarget::Command(command) => match manager.admit_stop(*command) {
+                Ok(_) => *command,
+                Err(reason) => {
+                    drop(manager);
+                    log::info!("A stale Stop changed nothing");
+                    return Err(stale_command(state, reason));
+                }
+            },
+            StopTarget::Tray => manager.newest_capture_id(),
         };
         let cancelled = manager.cancel_through(through);
         if cancelled {
@@ -3376,28 +3404,56 @@ mod speech_spawn_fault {
     }
 }
 
-/// Start transcription `expected_generation` (streaming processed audio →
-/// ASR) for capture `capture_id`.
+/// Test-only: run `hook` on this thread just before the next transcription
+/// start publishes, as a Stop accepted at that moment would.
+#[cfg(test)]
+mod transcription_publish_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NEXT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn arm(hook: impl FnOnce() + 'static) {
+        NEXT.with(|next| *next.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = NEXT.with(|next| next.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+/// Start transcription (streaming processed audio → ASR) for capture
+/// `capture_id`, as ordered command `command`.
 ///
-/// Refused unless `capture_id` is the live acknowledged capture, so a delayed
-/// start continuation cannot attach transcription to a replacement capture.
-/// It starts only the generation after the last one issued: a delivery of a
-/// generation already issued — repeated, or late after that transcription
-/// was stopped — answers `repeated` and changes nothing, and so does one
-/// while a transcription of this capture runs. A failure after the start
-/// was published is undone and answers `transcription_refused` /
-/// `start_failed` with the snapshot after the undo. Spawns a speech
-/// processor thread that reads from the processed audio channel (pipeline
-/// output), accumulates chunks into ~2s segments, then runs ASR +
-/// diarization + entity extraction.
+/// A stale command is refused as `stale_command`, and a repeated delivery of
+/// it answers `repeated` and starts nothing, whatever its first delivery's
+/// outcome: a delivery never starts a transcription its first delivery did
+/// not. Refused unless `capture_id` is the live acknowledged capture, so a
+/// delayed start continuation cannot attach transcription to a replacement
+/// capture; one while a transcription of this capture runs answers
+/// `repeated`. A failure after the start was published is undone and
+/// answers `transcription_refused` / `start_failed` with the snapshot after
+/// the undo. Spawns a speech processor thread that reads from the processed
+/// audio channel (pipeline output), accumulates chunks into ~2s segments,
+/// then runs ASR + diarization + entity extraction.
 #[tauri::command]
 pub async fn start_transcribe(
     capture_id: events::CaptureId,
-    expected_generation: u64,
+    command: events::CaptureId,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<CommandReply<StartOutcome>> {
     log::info!("start_transcribe called");
+    // Ordered on arrival, before waiting for the lifecycle: a command sent
+    // later and admitted first makes this one stale.
+    if admit(state.inner(), |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(CommandReply::new(StartOutcome::Repeated, state.inner()));
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state.inner())?;
 
@@ -3420,24 +3476,12 @@ pub async fn start_transcribe(
             crate::error::TranscriptionRefusalReason::CaptureNotRunning,
         ));
     }
-
-    // A repeated or late delivery: its generation was already issued, or a
-    // transcription of this capture runs.
-    let (issued, running) = state.status.read(|status| {
-        (
-            status.transcription_generation(),
-            status
-                .transcription()
-                .is_some_and(|transcription| transcription.capture == capture_id),
-        )
-    });
-    if expected_generation <= issued || running {
+    if state.status.read(|status| {
+        status
+            .transcription()
+            .is_some_and(|transcription| transcription.capture == capture_id)
+    }) {
         return Ok(CommandReply::new(StartOutcome::Repeated, state.inner()));
-    }
-    if expected_generation != issued + 1 {
-        return Err(AppError::Unknown(
-            "Unknown transcription generation".to_string(),
-        ));
     }
 
     // Pre-flight validation: verify the selected providers are ready before
@@ -3680,7 +3724,7 @@ pub async fn start_transcribe(
     //    accumulates chunks into ~2s segments, and runs ASR inline.
     // Every failing exit from here on is undone and answered as the closed
     // `start_failed`, carrying the snapshot after the undo.
-    let spawned = (|| -> AppResult<()> {
+    let spawned = (|| -> AppResult<bool> {
         let mut sp_handle = state
             .speech_processor_thread
             .lock()
@@ -3732,14 +3776,29 @@ pub async fn start_transcribe(
         // The transcription and its stages are published here too, in one
         // step, so the flag the speech thread polls is already set when it
         // starts; a failure before the thread runs undoes both (`rollback`).
-        state.status.publish(|status| {
+        // A Stop accepted since the capture check above already published
+        // the capture as stopping: the transcription is not begun.
+        #[cfg(test)]
+        transcription_publish_hook::run();
+        let begun = state.status.publish_if(|status| {
+            let running = events::CaptureState {
+                id: capture.id,
+                phase: events::CapturePhase::Running,
+            };
+            if status.capture_state() != running {
+                return false;
+            }
             status.begin_transcription(capture.id);
             let stages = status.stages_mut();
             stages.asr = StageStatus::Running { processed_count: 0 };
             stages.diarization = StageStatus::Running { processed_count: 0 };
             stages.entity_extraction = StageStatus::Running { processed_count: 0 };
             stages.graph = StageStatus::Running { processed_count: 0 };
+            true
         });
+        if begun.is_none() {
+            return Ok(false);
+        }
 
         if sp_handle.is_none() {
             // Bug 1 fix: read from per-consumer channel, not shared processed_rx
@@ -3882,16 +3941,28 @@ pub async fn start_transcribe(
             *sp_handle = Some(handle);
             log::info!("Speech processor thread spawned for transcribe");
         }
-        Ok(())
+        Ok(true)
     })();
-    if spawned.is_err() {
-        log::warn!("A transcription start could not run its speech thread; it was undone");
-        return Err(AppError::TranscriptionRefused(Box::new(
-            crate::error::TranscriptionRefusal {
-                reason: crate::error::TranscriptionRefusalReason::StartFailed,
-                snapshot: rollback.undo(),
-            },
-        )));
+    match spawned {
+        Ok(true) => {}
+        Ok(false) => {
+            log::info!("Capture began stopping before transcription started; nothing started");
+            return Err(AppError::TranscriptionRefused(Box::new(
+                crate::error::TranscriptionRefusal {
+                    reason: crate::error::TranscriptionRefusalReason::CaptureLost,
+                    snapshot: rollback.undo(),
+                },
+            )));
+        }
+        Err(_) => {
+            log::warn!("A transcription start could not run its speech thread; it was undone");
+            return Err(AppError::TranscriptionRefused(Box::new(
+                crate::error::TranscriptionRefusal {
+                    reason: crate::error::TranscriptionRefusalReason::StartFailed,
+                    snapshot: rollback.undo(),
+                },
+            )));
+        }
     }
 
     rollback.armed = false;
@@ -3935,8 +4006,9 @@ pub async fn start_transcribe(
 }
 
 /// Stop transcription `generation` of capture `capture_id` without stopping
-/// capture. A stop of any other transcription (a late or repeated delivery)
-/// changes nothing and answers `not_running`.
+/// capture, as ordered command `command`. A stale command is refused as
+/// `stale_command`; a stop of any other transcription (a late or repeated
+/// delivery) changes nothing and answers `not_running`.
 ///
 /// The snapshot stops saying transcription runs first, which clears the flag
 /// the speech processor polls so it exits on its next `recv_timeout` cycle
@@ -3945,8 +4017,11 @@ pub async fn start_transcribe(
 pub async fn stop_transcribe(
     capture_id: events::CaptureId,
     generation: u64,
+    command: events::CaptureId,
     state: State<'_, AppState>,
 ) -> AppResult<CommandReply<StopOutcome>> {
+    // Addressed: however late, it stops only that transcription.
+    admit(state.inner(), |manager| manager.admit_stop(command))?;
     stop_transcribe_impl(
         state.inner(),
         events::Transcription {
@@ -8232,8 +8307,19 @@ fn persist_gemini_turn_usage(
 /// Local transcription and Gemini notes can run simultaneously because the
 /// dispatcher fans out to separate registered consumers.
 #[tauri::command]
-pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn start_gemini(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("start_gemini called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state.inner(), |manager| {
+        manager.admit_realtime_start(crate::audio::capture::RealtimeMode::Gemini, command)
+    })? == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state.inner())?;
 
@@ -8666,8 +8752,18 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
 /// Disconnects the client, signals worker threads to stop via the
 /// `is_gemini_active` flag, and cleans up thread handles.
 #[tauri::command]
-pub async fn stop_gemini(state: State<'_, AppState>, _app: tauri::AppHandle) -> AppResult<()> {
+pub async fn stop_gemini(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("stop_gemini called");
+    if !admit(state.inner(), |manager| {
+        manager.admit_realtime_stop(crate::audio::capture::RealtimeMode::Gemini, command)
+    })? {
+        log::info!("A late stop left a newer realtime start running");
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
 
     // 1. Set active flag to false (signals worker threads to exit)
@@ -8900,8 +8996,19 @@ fn run_converse_audio_sender(
 /// `converse_capture_gate`, and a converse-event driver thread. Idempotent
 /// guards prevent double-start and require capture to be running.
 #[tauri::command]
-pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn start_converse(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("start_converse called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state.inner(), |manager| {
+        manager.admit_realtime_start(crate::audio::capture::RealtimeMode::Converse, command)
+    })? == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state.inner())?;
 
@@ -9326,8 +9433,18 @@ async fn stop_converse_runtime(state: &AppState, join_context: &'static str) -> 
 /// Stop the native converse session: disconnect the client, signal the worker
 /// threads via `is_converse_active`, flush playback, and join the threads.
 #[tauri::command]
-pub async fn stop_converse(state: State<'_, AppState>, _app: tauri::AppHandle) -> AppResult<()> {
+pub async fn stop_converse(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("stop_converse called");
+    if !admit(state.inner(), |manager| {
+        manager.admit_realtime_stop(crate::audio::capture::RealtimeMode::Converse, command)
+    })? {
+        log::info!("A late stop left a newer realtime start running");
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
 
     stop_converse_runtime(state.inner(), "stop_converse").await?;
@@ -9478,10 +9595,18 @@ fn run_openai_realtime_audio_sender(
 /// and Gemini-converse pipelines.
 #[tauri::command]
 pub async fn start_openai_realtime(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<()> {
     log::info!("start_openai_realtime called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state.inner(), |manager| {
+        manager.admit_realtime_start(crate::audio::capture::RealtimeMode::OpenaiRealtime, command)
+    })? == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state.inner())?;
 
@@ -9890,10 +10015,17 @@ async fn stop_openai_realtime_runtime(
 /// worker threads, flush playback, and join the threads.
 #[tauri::command]
 pub async fn stop_openai_realtime(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
     log::info!("stop_openai_realtime called");
+    if !admit(state.inner(), |manager| {
+        manager.admit_realtime_stop(crate::audio::capture::RealtimeMode::OpenaiRealtime, command)
+    })? {
+        log::info!("A late stop left a newer realtime start running");
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
 
     stop_openai_realtime_runtime(state.inner(), "stop_openai_realtime").await?;
@@ -12084,9 +12216,17 @@ pub fn clear_all_usage() -> AppResult<()> {
 /// Returns the new session ID.
 #[tauri::command]
 pub async fn new_session_cmd(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
+    // Ordered command: a repeated delivery rotates nothing and names the
+    // current session.
+    if admit(state.inner(), |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(state.current_session_id());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_idle_for_rotation(state.inner())?;
     ensure_audio_pipeline_workers(state.inner(), &app)?;
@@ -13857,6 +13997,7 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
         | AppError::CaptureStopFailed(_)
         | AppError::TranscriptionRefused(_)
         | AppError::CaptureAttachSuperseded
+        | AppError::StaleCommand(_)
         | AppError::Unknown(_) => RuntimeDiagnostic::internal(context),
     }
 }
@@ -21088,7 +21229,7 @@ mod tests {
             }
             let err = start_transcribe(
                 events::CaptureId::default(),
-                1,
+                next_command(&state),
                 manager.state(),
                 app.clone(),
             )
@@ -21277,8 +21418,15 @@ mod tests {
             .unwrap()
             .insert_synthetic_handle("system", false);
         publish_manager_capture(&state);
+        // Every ordered command takes the next number of the manager's
+        // attachment epoch (0: none attached).
+        let issued = std::cell::Cell::new(0u64);
+        let command = || {
+            issued.set(issued.get() + 1);
+            json!({ "epoch": 0, "seq": issued.get() })
+        };
         let synthetic_capture =
-            json!({ "captureId": { "epoch": 0, "seq": 0 }, "expectedGeneration": 1 });
+            || json!({ "captureId": { "epoch": 0, "seq": 0 }, "command": command() });
         let mut settings = AppSettings {
             asr_provider: crate::settings::AsrProvider::LocalWhisper,
             llm_provider: LlmProvider::Api {
@@ -21292,25 +21440,25 @@ mod tests {
         for (command, args, provider_id, display_name) in [
             (
                 "start_transcribe",
-                synthetic_capture.clone(),
+                synthetic_capture(),
                 "asr.local_whisper",
                 "Local Whisper",
             ),
             (
                 "start_gemini",
-                json!({}),
+                json!({ "command": command() }),
                 "realtime_agent.gemini_live",
                 "Gemini Live",
             ),
             (
                 "start_converse",
-                json!({}),
+                json!({ "command": command() }),
                 "realtime_agent.gemini_live",
                 "Gemini Live",
             ),
             (
                 "start_openai_realtime",
-                json!({}),
+                json!({ "command": command() }),
                 "realtime_agent.openai_realtime",
                 "OpenAI Realtime voice agent",
             ),
@@ -21328,12 +21476,16 @@ mod tests {
 
         let stopped = invoke(
             "stop_transcribe",
-            json!({ "captureId": { "epoch": 0, "seq": 0 }, "generation": 0 }),
+            json!({ "captureId": { "epoch": 0, "seq": 0 }, "generation": 0, "command": command() }),
         )
         .expect("stop_transcribe");
         assert_eq!(stopped["outcome"], "not_running");
-        for command in ["stop_gemini", "stop_converse", "stop_openai_realtime"] {
-            assert_eq!(invoke(command, json!({})), Ok(Value::Null), "{command}");
+        for command_name in ["stop_gemini", "stop_converse", "stop_openai_realtime"] {
+            assert_eq!(
+                invoke(command_name, json!({ "command": command() })),
+                Ok(Value::Null),
+                "{command_name}"
+            );
         }
         let cancellation = CancellationToken::new();
         state
@@ -21367,7 +21519,7 @@ mod tests {
             persist(&settings);
             let row = format!("start_transcribe with {:?}", settings.llm_provider);
             assert_eq!(
-                invoke("start_transcribe", synthetic_capture.clone()),
+                invoke("start_transcribe", synthetic_capture()),
                 Err(json!({
                     "code": "credential_missing",
                     "message": { "key": "deepgram_api_key" }
@@ -25911,12 +26063,13 @@ mod tests {
         StopTarget::Tray
     }
 
-    /// The generation a new transcription start names: the next one.
-    fn next_generation(state: &AppState) -> u64 {
+    /// The command id the renderer's next press sends.
+    fn next_command(state: &AppState) -> CaptureId {
         state
-            .status
-            .read(|status| status.transcription_generation())
-            + 1
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next_command()
     }
 
     /// Stop the transcription the snapshot shows, as the renderer's Stop
@@ -26052,11 +26205,19 @@ mod tests {
     }
 
     /// Attach as a new renderer realm does; returns a function numbering its
-    /// starts.
+    /// starts, with room after each for the commands pressed after it.
     fn attach(state: &AppState) -> impl Fn(u64) -> CaptureId {
         let attached = capture_attach_impl(&fresh_realm(), state).expect("attach");
         let epoch = attached.epoch;
-        move |seq| CaptureId { epoch, seq }
+        move |n| CaptureId { epoch, seq: n * 10 }
+    }
+
+    /// The command id of the press right after command `previous`.
+    fn after(previous: CaptureId) -> CaptureId {
+        CaptureId {
+            seq: previous.seq + 1,
+            ..previous
+        }
     }
 
     fn capture_requests(source_ids: &[&str]) -> Vec<CaptureSourceRequest> {
@@ -26112,8 +26273,18 @@ mod tests {
         refusal.failure
     }
 
+    /// The refusal of a stale command.
+    fn stale_refusal(error: AppError) -> crate::error::StaleCommand {
+        match error {
+            AppError::StaleCommand(stale) => *stale,
+            other => panic!("expected a stale command refusal, got {other:?}"),
+        }
+    }
+
+    /// The window's Stop pressed right after start `id` was sent: it ends
+    /// every capture up to its own command id.
     async fn stop(state: &AppState, id: CaptureId) -> CommandReply<StopOutcome> {
-        stop_capture_impl(StopTarget::Through(id), state)
+        stop_capture_impl(StopTarget::Command(after(id)), state)
             .await
             .expect("the Stop succeeds")
     }
@@ -26202,9 +26373,10 @@ mod tests {
             // Start before Stop: the Stop for this capture ends it whole.
             let stopped = stop(&state, id(1)).await;
             assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            // Idle, with every id through the Stop's own command retired.
             assert_eq!(
                 stopped.snapshot.capture_state(),
-                capture_in(id(1), CapturePhase::Idle)
+                capture_in(after(id(1)), CapturePhase::Idle)
             );
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (1, 1));
@@ -26546,15 +26718,15 @@ mod tests {
             let stopped = stop(&state, id(1)).await;
             assert_eq!(stopped.outcome, StopOutcome::NotRunning);
             assert!(stopped.snapshot.retired_through() >= id(1));
-            let failure = refused_start(
+            // The start, sent before that Stop, arrives after it: older than
+            // a command already executed.
+            let stale = stale_refusal(
                 start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
                     .await
                     .unwrap_err(),
-                id(1),
             );
-            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
-            assert_eq!(failure.source_index, None);
-            assert_eq!(failure.sources, [CaptureSourceOutcome::NotAttempted]);
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert!(stale.snapshot.retired_through() >= id(1));
             assert!(controls.workers.try_recv().is_err(), "no worker spawned");
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (0, 0));
@@ -26591,7 +26763,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            // A delayed Stop for the first capture lands now.
+            // A delayed Stop for the first capture lands now: it ends only
+            // what is numbered at or below it, not the second capture.
             let stale = stop(&state, id(1)).await;
             assert_eq!(stale.outcome, StopOutcome::NotRunning);
             assert_eq!(
@@ -26675,14 +26848,14 @@ mod tests {
 
             stop(&state, id(1)).await;
             // Once ended, a late delivery of that start is refused: it can
-            // never run, so Ended is true.
-            let late = refused_start(
+            // never run.
+            let late = stale_refusal(
                 start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
                     .await
                     .unwrap_err(),
-                id(1),
             );
-            assert_eq!(late.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(late.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert!(late.snapshot.retired_through() >= id(1));
             assert_eq!(controls.workers.try_iter().count(), 0);
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (1, 1));
@@ -26775,7 +26948,7 @@ mod tests {
             }
             assert_capture_running(&state, id(1));
             assert_eq!(capture_lifecycle_rows(&state), (1, 0));
-            let stopped = stop(&state, id(1)).await;
+            let stopped = stop(&state, id(3)).await;
             assert!(stopped.snapshot.retired_through() >= id(3));
         });
     }
@@ -26831,7 +27004,7 @@ mod tests {
                 assert_eq!(repeated.outcome, StartOutcome::Repeated);
                 assert_eq!(
                     repeated.snapshot.capture_state(),
-                    capture_in(id(1), CapturePhase::Idle)
+                    capture_in(after(id(1)), CapturePhase::Idle)
                 );
                 assert_capture_idle(&state);
             },
@@ -26898,14 +27071,16 @@ mod tests {
             let id = attach(&state);
             // An unloaded page's attach lands after this page's.
             let overtaking = capture_attach_impl(&fresh_realm(), &state).expect("attach");
-            let failure = refused_start(
+            let stale = stale_refusal(
                 start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
                     .await
                     .unwrap_err(),
-                id(1),
             );
-            assert_eq!(failure.reason, CaptureFailureReason::StaleAttachment);
-            assert_eq!(failure.sources, [CaptureSourceOutcome::NotAttempted]);
+            assert_eq!(
+                stale.reason,
+                crate::error::StaleCommandReason::StaleAttachment
+            );
+            assert_eq!(stale.snapshot.capture_state().phase, CapturePhase::Idle);
             assert!(controls.workers.try_recv().is_err(), "no worker spawned");
             // Once re-attached, the page's start registers.
             let fresh = attach(&state);
@@ -27077,8 +27252,8 @@ mod tests {
     #[test]
     fn capture_ipc_shapes_match_the_committed_fixture() {
         use crate::error::{
-            CaptureStartRefusal, CaptureStopFailure, TranscriptionRefusal,
-            TranscriptionRefusalReason,
+            CaptureStartRefusal, CaptureStopFailure, StaleCommand, StaleCommandReason,
+            TranscriptionRefusal, TranscriptionRefusalReason,
         };
         let capture = CaptureId { epoch: 2, seq: 3 };
         let mut snapshot = PipelineStatus::new("fixture-session".to_string());
@@ -27126,6 +27301,21 @@ mod tests {
                 | TranscriptionRefusalReason::StartFailed => {}
             }
         }
+        let stale = |reason| {
+            error(AppError::StaleCommand(Box::new(StaleCommand {
+                reason,
+                snapshot: snapshot.clone(),
+            })))
+        };
+        let stale_reasons = [
+            StaleCommandReason::StaleAttachment,
+            StaleCommandReason::OutOfOrder,
+        ];
+        for reason in stale_reasons {
+            match reason {
+                StaleCommandReason::StaleAttachment | StaleCommandReason::OutOfOrder => {}
+            }
+        }
         let shapes = serde_json::json!({
             "snapshot": snapshot,
             "start_replies": [
@@ -27147,6 +27337,7 @@ mod tests {
                 ))),
                 "transcription_refused": reasons.map(transcription_refused),
                 "capture_attach_superseded": error(AppError::CaptureAttachSuperseded),
+                "stale_command": stale_reasons.map(stale),
             },
         });
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -27236,15 +27427,16 @@ mod tests {
             );
             assert_eq!(
                 stopped.snapshot.capture_state(),
-                capture_in(id, CapturePhase::Idle)
+                capture_in(after(id), CapturePhase::Idle)
             );
             // A late delivery of the ended start: refused, and its snapshot
             // shows the start can no longer begin.
-            let late = capture_start_refusal(
+            let late = stale_refusal(
                 start_capture_impl(id, capture_requests(&["system"]), &state, &app)
                     .await
                     .unwrap_err(),
             );
+            assert_eq!(late.reason, crate::error::StaleCommandReason::OutOfOrder);
             let refused = trace.reply(&late.snapshot);
             assert!(refused.retired_through() >= id);
             trace.settle("start-commit-stop", |_, _| true);
@@ -27340,7 +27532,7 @@ mod tests {
             let lifecycle = state.session_lifecycle.lock().await;
             let stop_a = tokio::spawn({
                 let state = Arc::clone(&state);
-                async move { stop_capture_impl(StopTarget::Through(a), &state).await }
+                async move { stop_capture_impl(StopTarget::Command(after(a)), &state).await }
             });
             let mut turns = 0;
             while shown_capture(&state) != capture_in(a, CapturePhase::Stopping) {
@@ -27435,7 +27627,7 @@ mod tests {
             assert!(!capturing && !transcribing);
             assert_eq!(
                 stopped.snapshot.capture_state(),
-                capture_in(id(1), CapturePhase::Idle)
+                capture_in(after(id(1)), CapturePhase::Idle)
             );
             assert_capture_idle(&state);
         });
@@ -27492,7 +27684,7 @@ mod tests {
 
     /// A repeated or late delivery of any capture-control command changes
     /// nothing: after every command, each earlier one is delivered again
-    /// (#141 re-check 5, item 3).
+    /// (#141 re-check 5, item 3). Commands are numbered per attachment.
     #[test]
     #[cfg_attr(
         target_os = "macos",
@@ -27510,31 +27702,22 @@ mod tests {
             let mut delivered: Vec<Delivery> = Vec::new();
             let (realm_a, realm_b) = (fresh_realm(), fresh_realm());
             let epoch_of = |realm: &str| capture_attach_impl(realm, &state).unwrap().epoch;
+            let commands = |epoch| {
+                let id = move |seq| CaptureId { epoch, seq };
+                vec![
+                    Delivery::Start(id(1)),
+                    Delivery::Stop(StopTarget::Command(id(2))),
+                    Delivery::Start(id(3)),
+                    Delivery::Stop(StopTarget::Command(id(4))),
+                ]
+            };
             let mut script = vec![Delivery::Attach(realm_a.clone())];
             for step in 0.. {
                 if step == 1 {
-                    let epoch = epoch_of(&realm_a);
-                    let id = |seq| CaptureId { epoch, seq };
-                    script = vec![
-                        Delivery::Start(id(1)),
-                        Delivery::Stop(StopTarget::Everything(
-                            crate::audio::capture::StopOperation { epoch, seq: 1 },
-                        )),
-                        Delivery::Start(id(2)),
-                        Delivery::Stop(StopTarget::Through(id(2))),
-                        Delivery::Attach(realm_b.clone()),
-                    ];
+                    script = commands(epoch_of(&realm_a));
+                    script.push(Delivery::Attach(realm_b.clone()));
                 } else if step == 6 {
-                    let epoch = epoch_of(&realm_b);
-                    let id = |seq| CaptureId { epoch, seq };
-                    script = vec![
-                        Delivery::Start(id(1)),
-                        Delivery::Stop(StopTarget::Everything(
-                            crate::audio::capture::StopOperation { epoch, seq: 1 },
-                        )),
-                        Delivery::Start(id(2)),
-                        Delivery::Stop(StopTarget::Through(id(2))),
-                    ];
+                    script = commands(epoch_of(&realm_b));
                 } else if script.is_empty() {
                     break;
                 }
@@ -27554,6 +27737,68 @@ mod tests {
             assert_eq!(delivered.len(), 10);
             assert_eq!(capture_lifecycle_rows(&state), (4, 4));
             assert_capture_idle(&state);
+        });
+    }
+
+    /// A command's first delivery can come after later commands of its
+    /// window. A Stop sent before start B, first delivered while B runs,
+    /// ends only what is numbered at or below it: B keeps running (#141
+    /// re-check 6, finding 1). A Stop overtaken by a later command that
+    /// started nothing still ends the capture it was sent to end.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_late_stop_ends_only_what_was_started_before_it() {
+        capture_scenario("late-first-stop", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            // The window pressed Stop (command 1, its reply lost), then
+            // Start B (command 2); Rust sees B first.
+            let late_stop = CaptureId { seq: 1, ..id(1) };
+            let b = after(late_stop);
+            start_capture_impl(b, capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("B starts");
+            let before = backend_state(&state);
+            let late = stop_capture_impl(StopTarget::Command(late_stop), &state)
+                .await
+                .expect("a late Stop is answered");
+            assert_eq!(late.outcome, StopOutcome::NotRunning);
+            assert_eq!(
+                late.snapshot.capture_state(),
+                capture_in(b, CapturePhase::Running)
+            );
+            assert_eq!(
+                backend_state(&state),
+                before,
+                "the late Stop changed nothing"
+            );
+            assert_capture_running(&state, b);
+
+            // Stop pressed after B (its reply lost), then a command that
+            // starts nothing (Stop Transcription), delivered first.
+            let stop_b = after(b);
+            assert_eq!(
+                state
+                    .capture_manager
+                    .lock()
+                    .unwrap()
+                    .admit_command(after(stop_b)),
+                Ok(crate::audio::capture::CommandAdmission::New)
+            );
+            let stopped = stop_capture_impl(StopTarget::Command(stop_b), &state)
+                .await
+                .expect("the overtaken Stop runs");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
         });
     }
 
@@ -27601,16 +27846,16 @@ mod tests {
             );
             assert_eq!(
                 repeated.snapshot.capture_state(),
-                capture_in(id(1), CapturePhase::Idle)
+                capture_in(after(id(1)), CapturePhase::Idle)
             );
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (1, 1));
 
             // The realm's next start is not fenced by the repeated attach.
-            start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+            start_capture_impl(id(3), capture_requests(&["system"]), &state, &app)
                 .await
                 .expect("the realm starts again");
-            stop(&state, id(2)).await;
+            stop(&state, id(3)).await;
             assert_eq!(capture_lifecycle_rows(&state), (2, 2));
         });
     }
@@ -27722,7 +27967,7 @@ mod tests {
             assert_eq!(
                 payload,
                 serde_json::json!({
-                    "capture_id": { "epoch": id(1).epoch, "seq": 1 },
+                    "capture_id": { "epoch": id(1).epoch, "seq": id(1).seq },
                     "source_kind": "application",
                     "error": "capture thread panicked",
                     "recoverable": false,
@@ -27742,7 +27987,7 @@ mod tests {
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
-    fn a_start_at_or_below_either_watermark_is_refused_before_anything_is_prepared() {
+    fn a_start_older_than_an_executed_command_is_refused_before_anything_is_prepared() {
         capture_scenario("start-capture-watermarks", |state, app| async move {
             let controls = script_capture(
                 &state,
@@ -27752,12 +27997,12 @@ mod tests {
             );
             let id = attach(&state);
             let refused = |error: AppError, seq: u64| {
-                let failure = refused_start(error, id(seq));
-                assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
-                assert_eq!(failure.sources, [CaptureSourceOutcome::NotAttempted]);
+                let stale = stale_refusal(error);
+                assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+                assert!(stale.snapshot.retired_through() >= id(seq));
             };
 
-            // At or below the cancel watermark a Stop raised.
+            // Sent before a Stop that already executed.
             stop(&state, id(5)).await;
             for seq in [3, 5] {
                 refused(
@@ -27772,10 +28017,10 @@ mod tests {
 
             start_capture_impl(id(6), capture_requests(&["system"]), &state, &app)
                 .await
-                .expect("above both watermarks");
+                .expect("newer than every executed command");
             assert_eq!(controls.workers.try_iter().count(), 1);
-            // At or below the last registered start, while it runs: the live
-            // id itself is a repeated delivery, an older one is refused.
+            // While it runs: the live id itself is a repeated delivery, an
+            // older one is refused.
             assert_eq!(
                 start_capture_impl(id(6), capture_requests(&["system"]), &state, &app)
                     .await
@@ -27783,11 +28028,15 @@ mod tests {
                     .outcome,
                 StartOutcome::Repeated
             );
-            refused(
+            let stale = stale_refusal(
                 start_capture_impl(id(4), capture_requests(&["system"]), &state, &app)
                     .await
                     .unwrap_err(),
-                4,
+            );
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert_eq!(
+                stale.snapshot.capture_state(),
+                capture_in(id(6), CapturePhase::Running)
             );
             assert!(controls.workers.try_recv().is_err(), "no worker spawned");
             assert_capture_running(&state, id(6));
@@ -28560,7 +28809,12 @@ mod tests {
                     .await
                     .unwrap();
 
-                let refused = start_transcribe(id(1), 1, manager.state::<AppState>(), app.clone())
+                let refused = start_transcribe(
+                    id(1),
+                    next_command(state.inner()),
+                    manager.state::<AppState>(),
+                    app.clone(),
+                )
                     .await
                     .unwrap_err();
                 assert!(
@@ -28673,9 +28927,14 @@ mod tests {
                 });
                 held.recv_timeout(SCRIPTED_BOUND).unwrap();
 
-                start_transcribe(id(1), 1, manager.state::<AppState>(), app.clone())
-                    .await
-                    .expect("transcription attached before the loss was observed");
+                start_transcribe(
+                    id(1),
+                    next_command(state.inner()),
+                    manager.state::<AppState>(),
+                    app.clone(),
+                )
+                .await
+                .expect("transcription attached before the loss was observed");
                 let (source_id, finished) = holder.join().unwrap();
                 assert_eq!(source_id, "system");
                 assert!(state.is_transcribing.load(Ordering::SeqCst));
@@ -28773,7 +29032,7 @@ mod tests {
         let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
         let mut start = std::pin::pin!(start_transcribe(
             capture_id,
-            next_generation(&state),
+            next_command(&state),
             manager.state::<AppState>(),
             app.clone()
         ));
@@ -29360,7 +29619,7 @@ mod tests {
                 *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
                 let ready = crate::speech::test_probe::measure_first_job();
                 let start = std::time::Instant::now();
-                start_transcribe(live, next_generation(&state), manager.state(), app.clone())
+                start_transcribe(live, next_command(&state), manager.state(), app.clone())
                     .await
                     .unwrap();
                 let job = ready.recv_timeout(Duration::from_secs(90)).unwrap();
@@ -29477,7 +29736,7 @@ mod tests {
         let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
         start_transcribe(
             capture_id,
-            next_generation(&state),
+            next_command(&state),
             manager.state(),
             app.clone(),
         )
@@ -29572,7 +29831,7 @@ mod tests {
             let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
             start_transcribe(
                 capture_id,
-                next_generation(&state),
+                next_command(&state),
                 manager.state(),
                 app.clone(),
             )
@@ -29593,7 +29852,7 @@ mod tests {
             let new = Control::arm();
             start_transcribe(
                 capture_id,
-                next_generation(&state),
+                next_command(&state),
                 manager.state(),
                 app.clone(),
             )
@@ -29660,9 +29919,10 @@ mod tests {
             epoch: live.epoch + 1,
             seq: 0,
         };
-        let refused = start_transcribe(replaced, 1, manager.state(), app.clone())
-            .await
-            .unwrap_err();
+        let refused =
+            start_transcribe(replaced, next_command(&state), manager.state(), app.clone())
+                .await
+                .unwrap_err();
         assert!(
             matches!(&refused, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::CaptureNotRunning),
             "{refused:?}"
@@ -29673,8 +29933,8 @@ mod tests {
         // The real start, verified to the end: both lanes current.
         *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
         let control = Control::arm();
-        let generation = next_generation(&state);
-        start_transcribe(live, generation, manager.state(), app.clone())
+        let first = next_command(&state);
+        start_transcribe(live, first, manager.state(), app.clone())
             .await
             .unwrap();
         control.wait(Phase::BeforeRead);
@@ -29684,25 +29944,46 @@ mod tests {
         control.wait(Phase::Done);
         assert_eq!(coverage(&state), (None, None));
 
-        // Delivered again: the same success, and nothing restarted. Beginning
-        // a new coverage check would mark both lanes behind again.
-        start_transcribe(live, generation, manager.state(), app.clone())
+        // Delivered again, and pressed again while it runs: the same
+        // success, and nothing restarted. Beginning a new coverage check
+        // would mark both lanes behind again.
+        let repeated = start_transcribe(live, first, manager.state(), app.clone())
             .await
             .expect("a repeated delivery of the running start");
+        assert_eq!(repeated.outcome, StartOutcome::Repeated);
+        let second = next_command(&state);
+        let pressed = start_transcribe(live, second, manager.state(), app.clone())
+            .await
+            .expect("a press while it runs");
+        assert_eq!(pressed.outcome, StartOutcome::Repeated);
         assert_eq!(coverage(&state), (None, None));
         assert!(state.is_transcribing.load(Ordering::SeqCst));
 
-        stop_shown_transcription(&state).await.unwrap();
+        let shown = state
+            .status
+            .read(|status| status.transcription())
+            .expect("transcribing");
+        stop_transcribe(
+            shown.capture,
+            shown.generation,
+            next_command(&state),
+            manager.state(),
+        )
+        .await
+        .unwrap();
 
-        // Delivered late, after that transcription was stopped: it names a
-        // generation already issued, so it starts nothing (#141 re-check 5,
-        // item 3).
+        // Either start delivered again after the Stop: older than a command
+        // already executed, so it starts nothing (#141 re-check 6, finding 4).
         state.status.record();
         let before = serde_json::to_value(state.status.snapshot()).unwrap();
-        let late = start_transcribe(live, generation, manager.state(), app.clone())
-            .await
-            .expect("a late delivery");
-        assert_eq!(late.outcome, StartOutcome::Repeated);
+        for late in [second, first] {
+            let stale = stale_refusal(
+                start_transcribe(live, late, manager.state(), app.clone())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+        }
         assert!(state.status.recorded().is_empty(), "nothing is published");
         assert_eq!(
             serde_json::to_value(state.status.snapshot()).unwrap(),
@@ -29710,6 +29991,53 @@ mod tests {
         );
         assert!(!state.is_transcribing.load(Ordering::SeqCst));
         assert_eq!(coverage(&state), (None, None));
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transcription start refused by its credential preflight, delivered
+    /// again once the credential is restored, starts nothing: only a new
+    /// press can (#141 re-check 6, finding 4).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_transcription_start_delivered_again_never_starts_what_its_first_delivery_did_not() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("transcription-credential-replay");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "credential").unwrap().id;
+        let restored = state.app_settings.read().unwrap().asr_provider.clone();
+        state.app_settings.write().unwrap().asr_provider = deepgram_without_credentials();
+
+        let command = next_command(&state);
+        let missing = start_transcribe(live, command, manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, AppError::CredentialMissing { .. }),
+            "{missing:?}"
+        );
+
+        state.app_settings.write().unwrap().asr_provider = restored;
+        state.status.record();
+        let replayed = start_transcribe(live, command, manager.state(), app.clone())
+            .await
+            .expect("a repeated delivery");
+        assert_eq!(replayed.outcome, StartOutcome::Repeated);
+        assert_eq!(replayed.snapshot.transcription(), None);
+        assert!(state.status.recorded().is_empty(), "nothing is published");
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -29741,7 +30069,7 @@ mod tests {
         let before = stages(&state);
 
         speech_spawn_fault::arm();
-        let refused = start_transcribe(live, next_generation(&state), manager.state(), app.clone())
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
             .await
             .unwrap_err();
         assert!(
@@ -29759,6 +30087,70 @@ mod tests {
                 .unwrap()
                 .coverage_check_pending()
         );
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Stop accepted between the transcription start's last capture check
+    /// and its publish: the capture already reads as stopping, so the
+    /// transcription is not begun, not even briefly (#141 re-check 6, E).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_accepted_just_before_the_transcription_publish_begins_nothing() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("transcription-stop-race");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "stop-race").unwrap().id;
+        state.status.record();
+        transcription_publish_hook::arm({
+            let (capture_manager, status) =
+                (Arc::clone(&state.capture_manager), state.status.clone());
+            move || {
+                let mut manager = capture_manager.lock().unwrap();
+                let through = manager.newest_capture_id();
+                assert!(manager.accept_stop_through(through));
+                publish_capture_state(&status, &manager, |status| {
+                    status.end_transcription();
+                    true
+                });
+            }
+        });
+
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        let AppError::TranscriptionRefused(refusal) = refused else {
+            panic!("a closed refusal, got {refused:?}");
+        };
+        assert_eq!(
+            refusal.reason,
+            crate::error::TranscriptionRefusalReason::CaptureLost
+        );
+        assert_eq!(
+            refusal.snapshot.capture_state(),
+            capture_in(live, CapturePhase::Stopping)
+        );
+        assert!(
+            state
+                .status
+                .recorded()
+                .iter()
+                .all(|snapshot| snapshot.transcription().is_none()),
+            "no snapshot ever showed the transcription"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
         assert!(state.speech_processor_thread.lock().unwrap().is_none());
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();
@@ -29796,7 +30188,7 @@ mod tests {
         let mut trace = ConformanceTrace::start(&state);
 
         speech_spawn_fault::arm();
-        let refused = start_transcribe(live, next_generation(&state), manager.state(), app.clone())
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
             .await
             .unwrap_err();
         let wire = serde_json::to_string(&refused).unwrap();
@@ -29815,7 +30207,7 @@ mod tests {
 
         *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
         let control = Control::arm();
-        let started = start_transcribe(live, next_generation(&state), manager.state(), app.clone())
+        let started = start_transcribe(live, next_command(&state), manager.state(), app.clone())
             .await
             .expect("the start succeeds");
         control.wait(Phase::BeforeRead);
@@ -29883,7 +30275,7 @@ mod tests {
         let live = acknowledged_capture(&state, "slot").unwrap().id;
         let result = start_transcribe(
             live,
-            next_generation(&state),
+            next_command(&state),
             manager.state(),
             crate::speech::shared_test_app_handle(),
         )
@@ -30105,7 +30497,7 @@ mod tests {
         let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
         start_transcribe(
             capture_id,
-            next_generation(&state),
+            next_command(&state),
             manager.state::<AppState>(),
             app.clone(),
         )

@@ -68,28 +68,28 @@ interface BackendState {
   retired: CaptureId;
   transcription: TranscriptionSnapshot | null;
   generation: number;
+  /** The command id of the last transcription start executed. */
+  transcribeCommand: CaptureId | null;
   last: PipelineStatus | null;
 }
 
-let backend: BackendState = {
-  attachments: 0,
-  capture: { id: ORIGIN, phase: "idle" },
-  retired: ORIGIN,
-  transcription: null,
-  generation: 0,
-  last: null,
-};
-
-/** A fresh backend: idle, nothing attached. Revisions keep increasing. */
-export function resetCaptureBackend(): void {
-  backend = {
+function freshBackend(): BackendState {
+  return {
     attachments: 0,
     capture: { id: ORIGIN, phase: "idle" },
     retired: ORIGIN,
     transcription: null,
     generation: 0,
+    transcribeCommand: null,
     last: null,
   };
+}
+
+let backend: BackendState = freshBackend();
+
+/** A fresh backend: idle, nothing attached. Revisions keep increasing. */
+export function resetCaptureBackend(): void {
+  backend = freshBackend();
 }
 
 function older(a: CaptureId, b: CaptureId): CaptureId {
@@ -102,12 +102,14 @@ function publish(): PipelineStatus {
   backend.last = statusFor(id, phase, {
     retired_through: older(backend.retired, retiredWith(id, phase)),
     transcription: backend.transcription,
-    transcription_generation: backend.generation,
   });
   return backend.last;
 }
 
-function idArg(args: unknown, key: "id" | "captureId"): CaptureId | null {
+function idArg(
+  args: unknown,
+  key: "id" | "captureId" | "command",
+): CaptureId | null {
   if (typeof args !== "object" || args === null || !(key in args)) {
     throw new Error(`a capture command without ${key}`);
   }
@@ -126,7 +128,8 @@ function newer(a: CaptureId, b: CaptureId): CaptureId {
 /**
  * The reply to `cmd` from a backend that commits every start and completes
  * every Stop, or `undefined` when `cmd` is not a capture control command.
- * Each attach issues a new epoch.
+ * Each attach issues a new epoch. It does not order commands: every one is
+ * executed as it arrives.
  */
 export function captureBackendReply(cmd: string, args?: unknown): unknown {
   switch (cmd) {
@@ -147,22 +150,24 @@ export function captureBackendReply(cmd: string, args?: unknown): unknown {
       return { outcome: "started", snapshot: publish() };
     }
     case "stop_capture": {
-      // A stop-everything (no id) ends everything up to the newest id.
-      const id =
-        idArg(args, "id") ?? newer(backend.retired, backend.capture.id);
-      backend.retired = newer(backend.retired, id);
+      // Ends every capture at or below its command id; idle then shows the
+      // newest retired id, the Stop's own.
+      const command = idArg(args, "command");
+      if (command === null) throw new Error("stop_capture without a command");
+      backend.retired = newer(backend.retired, command);
       if (
         backend.capture.phase === "idle" ||
-        compareCaptureIds(backend.capture.id, id) > 0
+        compareCaptureIds(backend.capture.id, command) > 0
       ) {
         return { outcome: "not_running", snapshot: publish() };
       }
-      backend.capture = { id: backend.capture.id, phase: "idle" };
+      backend.capture = { id: backend.retired, phase: "idle" };
       backend.transcription = null;
       return { outcome: "stopped", snapshot: publish() };
     }
     case "start_transcribe": {
       const id = idArg(args, "captureId");
+      const command = idArg(args, "command");
       if (
         id === null ||
         backend.capture.phase !== "running" ||
@@ -173,14 +178,18 @@ export function captureBackendReply(cmd: string, args?: unknown): unknown {
           message: { reason: "capture_not_running", snapshot: publish() },
         };
       }
-      const expected: unknown =
-        typeof args === "object" && args !== null
-          ? Reflect.get(args, "expectedGeneration")
-          : undefined;
-      if (expected !== backend.generation + 1) {
+      // A repeated delivery of the last start, or a new one while this
+      // capture transcribes, starts nothing.
+      if (
+        (command !== null &&
+          backend.transcribeCommand !== null &&
+          compareCaptureIds(command, backend.transcribeCommand) === 0) ||
+        backend.transcription !== null
+      ) {
         return { outcome: "repeated", snapshot: backend.last ?? publish() };
       }
-      backend.generation = expected;
+      backend.transcribeCommand = command;
+      backend.generation += 1;
       backend.transcription = { capture: id, generation: backend.generation };
       return { outcome: "started", snapshot: publish() };
     }

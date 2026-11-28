@@ -10,6 +10,7 @@ import shapes from "../test/fixtures/capture-ipc-shapes.json";
 import {
   CAPTURE_FAILURE_REASONS,
   type PipelineStatus,
+  type StaleCommandReason,
   type TranscriptionRefusalReason,
 } from "../types";
 import { isAppErrorPayload } from "../utils/errorToMessage";
@@ -18,8 +19,11 @@ import {
   isCaptureAttachment,
   isCaptureCommandReply,
   isPipelineStatus,
+  isStartFailure,
+  isStopFailure,
   START_OUTCOMES,
   STOP_OUTCOMES,
+  staleCommandReason,
 } from "./captureFacts";
 
 /** Every key the renderer's snapshot type names, and only those. */
@@ -28,7 +32,6 @@ const SNAPSHOT_KEYS: Record<keyof PipelineStatus, true> = {
   capture_state: true,
   retired_through: true,
   transcription: true,
-  transcription_generation: true,
   realtime: true,
   session: true,
   backpressure: true,
@@ -49,6 +52,11 @@ const TRANSCRIPTION_REFUSAL_REASONS: Record<TranscriptionRefusalReason, true> =
     capture_lost: true,
     start_failed: true,
   };
+
+const STALE_COMMAND_REASONS: Record<StaleCommandReason, true> = {
+  stale_attachment: true,
+  out_of_order: true,
+};
 
 describe("the capture IPC shapes the backend sends", () => {
   it("names exactly the snapshot fields the renderer's type declares, and the store accepts it", () => {
@@ -83,6 +91,8 @@ describe("the capture IPC shapes the backend sends", () => {
       expect(isAppErrorPayload(refusal)).toBe(true);
       expect(refusal.code).toBe("capture_start_failed");
       expect(errorSnapshot(refusal)).not.toBeNull();
+      // A closed refusal: it settles the start it answers.
+      expect(isStartFailure(refusal)).toBe(true);
       expect(CAPTURE_FAILURE_REASONS).toContain(refusal.message.reason);
       const index = refusal.message.source_index;
       expect(index === null || typeof index === "number").toBe(true);
@@ -90,6 +100,17 @@ describe("the capture IPC shapes the backend sends", () => {
     }
     expect(errors.capture_stop_failed.code).toBe("capture_stop_failed");
     expect(errorSnapshot(errors.capture_stop_failed)).not.toBeNull();
+    expect(isStopFailure(errors.capture_stop_failed)).toBe(true);
+    // Every ordered command's refusal when it was not executed, one per
+    // closed reason, each settling the command it answers.
+    expect(
+      errors.stale_command.map((refusal) => refusal.message.reason).sort(),
+    ).toEqual(Object.keys(STALE_COMMAND_REASONS).sort());
+    for (const refusal of errors.stale_command) {
+      expect(refusal.code).toBe("stale_command");
+      expect(errorSnapshot(refusal)).not.toBeNull();
+      expect(staleCommandReason(refusal)).toBe(refusal.message.reason);
+    }
     expect(
       errors.transcription_refused
         .map((refusal) => refusal.message.reason)

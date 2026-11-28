@@ -9,14 +9,16 @@ import {
   isCaptureAttachment,
   isCaptureCommandReply,
   isPipelineStatus,
+  isStartFailure,
+  isStopFailure,
   NO_PIPELINE_STATUS,
   replySnapshot,
   START_OUTCOMES,
   STOP_OUTCOMES,
   sessionAdmits,
   snapshotView,
+  staleCommandReason,
   startSettledBy,
-  stopTarget,
 } from "./captureFacts";
 
 const id = (epoch: number, seq: number): CaptureId => ({ epoch, seq });
@@ -44,7 +46,6 @@ describe("snapshotView", () => {
     );
     expect(view).toEqual({
       captureStatus: "running",
-      isCapturing: true,
       isTranscribing: true,
       backpressuredSources: ["1.2/2"],
       isGeminiActive: true,
@@ -55,7 +56,6 @@ describe("snapshotView", () => {
   it("is idle for the placeholder before any snapshot", () => {
     expect(snapshotView(NO_PIPELINE_STATUS)).toMatchObject({
       captureStatus: "idle",
-      isCapturing: false,
       isTranscribing: false,
       isGeminiActive: false,
       activeGeminiCommand: null,
@@ -95,37 +95,6 @@ describe("startSettledBy", () => {
         start,
       ),
     ).toBe(false);
-  });
-});
-
-describe("stopTarget", () => {
-  it("addresses the newest known id, or none", () => {
-    const base = {
-      pipelineStatus: NO_PIPELINE_STATUS,
-      startPending: null,
-      unknownStart: null,
-    };
-    expect(stopTarget(base)).toBeNull();
-    expect(
-      stopTarget({ ...base, pipelineStatus: statusFor(id(1, 1), "idle") }),
-    ).toBeNull();
-    expect(
-      stopTarget({ ...base, pipelineStatus: statusFor(id(1, 1), "stopping") }),
-    ).toEqual(id(1, 1));
-    expect(
-      stopTarget({
-        pipelineStatus: statusFor(id(1, 1), "running"),
-        startPending: id(1, 2),
-        unknownStart: null,
-      }),
-    ).toEqual(id(1, 2));
-    expect(
-      stopTarget({
-        pipelineStatus: statusFor(id(2, 1), "running"),
-        startPending: null,
-        unknownStart: id(1, 4),
-      }),
-    ).toEqual(id(2, 1));
   });
 });
 
@@ -212,11 +181,6 @@ describe("reply guards", () => {
     );
     const { asr: _asr, ...noStage } = status;
     expect(isPipelineStatus(noStage)).toBe(false);
-    const { transcription_generation: _generation, ...noGeneration } = status;
-    expect(isPipelineStatus(noGeneration)).toBe(false);
-    expect(isPipelineStatus({ ...status, transcription_generation: -1 })).toBe(
-      false,
-    );
 
     // Outcomes are a closed set per command; anything else tells nothing.
     for (const outcome of ["started", "repeated"]) {
@@ -262,5 +226,76 @@ describe("reply guards", () => {
     expect(
       errorSnapshot({ code: "session_invalid", message: { reason: "x" } }),
     ).toBeNull();
+  });
+});
+
+describe("refusal guards", () => {
+  const status = snapshot();
+  const refusal = (code: string, message: unknown) => ({ code, message });
+
+  it("read a stale_command refusal's closed reason beside a readable snapshot, and nothing else", () => {
+    for (const reason of ["stale_attachment", "out_of_order"] as const) {
+      expect(
+        staleCommandReason(
+          refusal("stale_command", { reason, snapshot: status }),
+        ),
+      ).toBe(reason);
+    }
+    expect(
+      staleCommandReason(
+        refusal("stale_command", { reason: "superseded", snapshot: status }),
+      ),
+    ).toBeNull();
+    expect(
+      staleCommandReason(
+        refusal("stale_command", { reason: "out_of_order", snapshot: {} }),
+      ),
+    ).toBeNull();
+    expect(
+      staleCommandReason(
+        refusal("capture_start_failed", {
+          reason: "stale_attachment",
+          snapshot: status,
+        }),
+      ),
+    ).toBeNull();
+    expect(staleCommandReason(new Error("IPC transport failure"))).toBeNull();
+  });
+
+  it("settle a start or a Stop only by the refusal the contract names for it", () => {
+    expect(
+      isStartFailure(
+        refusal("capture_start_failed", {
+          reason: "device_unavailable",
+          source_index: 0,
+          sources: [],
+          snapshot: status,
+        }),
+      ),
+    ).toBe(true);
+    // `stale_attachment` is a stale_command reason now, not a start failure.
+    for (const reason of ["stale_attachment", "toString", "garbled"]) {
+      expect(
+        isStartFailure(
+          refusal("capture_start_failed", { reason, snapshot: status }),
+        ),
+      ).toBe(false);
+    }
+    expect(
+      isStartFailure(
+        refusal("capture_start_failed", { reason: "cancelled", snapshot: {} }),
+      ),
+    ).toBe(false);
+    // An unrecognised code tells nothing, whatever snapshot it carries.
+    expect(
+      isStartFailure(refusal("capture_reconfigured", { snapshot: status })),
+    ).toBe(false);
+    expect(
+      isStopFailure(refusal("capture_stop_failed", { snapshot: status })),
+    ).toBe(true);
+    expect(isStopFailure(refusal("capture_stop_failed", {}))).toBe(false);
+    expect(
+      isStopFailure(refusal("capture_reconfigured", { snapshot: status })),
+    ).toBe(false);
   });
 });

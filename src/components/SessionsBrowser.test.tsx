@@ -756,6 +756,12 @@ describe("SessionsBrowser component", () => {
         captureStartTime: Date.now(),
         transcriptSegments: [LIVE_SEGMENT],
         loadedSessionId: null,
+        // This realm is attached, and started the live capture as its
+        // first command.
+        captureAttach: "ready",
+        captureEpoch: LIVE_CAPTURE.epoch,
+        captureRealm: "test-realm",
+        commandSeq: LIVE_CAPTURE.seq,
       });
     }
 
@@ -774,7 +780,6 @@ describe("SessionsBrowser component", () => {
         unknownStop: false,
         startPending: null,
         stopPending: null,
-        stopOperation: null,
         selectedSourceIds: [],
         captureStartTime: null,
         transcriptSegments: [],
@@ -851,10 +856,10 @@ describe("SessionsBrowser component", () => {
         fireEvent.click(screen.getByRole("button", { name: "Stop" }));
       });
 
+      // Its next command: it ends the live capture and everything before.
       await waitFor(() =>
         expect(mockedInvoke).toHaveBeenCalledWith("stop_capture", {
-          id: LIVE_CAPTURE,
-          operation: null,
+          command: { epoch: LIVE_CAPTURE.epoch, seq: LIVE_CAPTURE.seq + 1 },
         }),
       );
     });

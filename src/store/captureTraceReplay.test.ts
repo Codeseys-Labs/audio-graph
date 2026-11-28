@@ -26,8 +26,33 @@ const traces = Object.entries(
   }),
 );
 
-/** What the window must show for a snapshot, derived independently. */
-function expectedDisplay(status: PipelineStatus) {
+/**
+ * Whether the window shows the last of `applied` (the snapshots it applied,
+ * in order) as recording: a running capture, or one stopping that it showed
+ * recording. A start cancelled before it ran, or a capture first applied
+ * stopping, is not.
+ */
+function recordingAfter(applied: PipelineStatus[]): boolean {
+  let recording = false;
+  let previous: PipelineStatus | null = null;
+  for (const status of applied) {
+    const { id, phase } = status.capture_state;
+    recording =
+      phase === "running" ||
+      (phase === "stopping" &&
+        recording &&
+        previous !== null &&
+        compareCaptureIds(previous.capture_state.id, id) === 0);
+    previous = status;
+  }
+  return recording;
+}
+
+/**
+ * What the window must show for a snapshot, derived independently;
+ * `recording` from {@link recordingAfter}.
+ */
+function expectedDisplay(status: PipelineStatus, recording: boolean) {
   const { id, phase } = status.capture_state;
   const modes = (["gemini", "converse", "openai_realtime"] as const).filter(
     (mode) => status.realtime[mode],
@@ -35,7 +60,7 @@ function expectedDisplay(status: PipelineStatus) {
   return {
     phase,
     id,
-    isCapturing: phase === "running",
+    isCapturing: recording,
     isTranscribing: status.transcription !== null,
     backpressure: status.backpressure
       .filter((entry) => compareCaptureIds(entry.capture, id) === 0)
@@ -116,7 +141,7 @@ describe("capture conformance traces", () => {
               trace.deliveries[index - 1].revision,
             );
           }
-          const state = JSON.stringify(expectedDisplay(status));
+          const state = JSON.stringify(expectedDisplay(status, false));
           expect(seen.get(status.revision) ?? state).toBe(state);
           seen.set(status.revision, state);
         });
@@ -146,25 +171,30 @@ describe("capture conformance traces", () => {
             useAudioGraphStore.getInitialState(),
             true,
           );
+          // The store applies a delivery only above the last applied revision.
+          const applied: PipelineStatus[] = [];
           for (const status of deliveries) {
             useAudioGraphStore.getState().setPipelineStatus(status);
+            const last = applied.at(-1);
+            if (last === undefined || status.revision > last.revision) {
+              applied.push(status);
+            }
           }
-          const newest = deliveries.reduce<PipelineStatus | null>(
-            (best, status) =>
-              best === null || status.revision > best.revision ? status : best,
-            null,
-          );
-          if (newest !== null) {
+          const newest = applied.at(-1);
+          if (newest !== undefined) {
             expect(shownDisplay(useAudioGraphStore.getState())).toEqual(
-              expectedDisplay(newest),
+              expectedDisplay(newest, recordingAfter(applied)),
             );
           }
           vi.mocked(invoke).mockImplementation(async (cmd) =>
             cmd === "get_pipeline_status" ? trace.final : undefined,
           );
           await useAudioGraphStore.getState().reconcileCapture();
+          if (newest === undefined || trace.final.revision > newest.revision) {
+            applied.push(trace.final);
+          }
           expect(shownDisplay(useAudioGraphStore.getState())).toEqual(
-            expectedDisplay(trace.final),
+            expectedDisplay(trace.final, recordingAfter(applied)),
           );
         });
       }

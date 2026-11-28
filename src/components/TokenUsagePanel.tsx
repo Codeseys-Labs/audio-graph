@@ -262,9 +262,7 @@ function TokenUsagePanel() {
   // New Session is locked while capture holds the store (the backend refuses
   // a rotation then too).
   const liveCapture = useAudioGraphStore(liveCaptureHoldsStore);
-  const reconcileCapture = useAudioGraphStore(
-    (state) => state.reconcileCapture,
-  );
+  const newSession = useAudioGraphStore((state) => state.newSession);
   // The applied snapshot's session epoch; `null` before the first snapshot.
   const sessionEpoch = useAudioGraphStore((state) =>
     state.pipelineStatus.revision < 0
@@ -479,23 +477,14 @@ function TokenUsagePanel() {
 
   // Finalize the current session on-disk and seed a fresh one. The session
   // view and the Session panel reset when the backend's snapshot shows the
-  // rotation (above), read here right away rather than on the next event.
-  // Lifetime stays as-is — previous sessions still contribute to it.
+  // rotation (above), read right after; a failed rotation leaves the visible
+  // usage bound to the current session, and the store shows why. Lifetime
+  // stays as-is — previous sessions still contribute to it.
   const handleNewSession = useCallback(() => {
     if (newSessionPending) return;
     setNewSessionPending(true);
-    void (async () => {
-      try {
-        await invoke<string>("new_session_cmd");
-      } catch (err) {
-        // Keep the visible usage bound to the current session when rotation
-        // fails; clearing it would falsely imply a new backend session exists.
-        console.error("Failed to start a new session:", err);
-        return;
-      }
-      await reconcileCapture();
-    })().finally(() => setNewSessionPending(false));
-  }, [newSessionPending, reconcileCapture]);
+    void newSession().finally(() => setNewSessionPending(false));
+  }, [newSessionPending, newSession]);
 
   const hasSession =
     session.turns > 0 || session.llmTurns > 0 || combinedTotal(session) > 0;

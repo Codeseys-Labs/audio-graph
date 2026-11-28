@@ -1711,6 +1711,9 @@
     "captureAttach": {
       "failed": "AudioGraph couldn't connect to audio capture. Press Start to try again."
     },
+    "captureControl": {
+      "takenOver": "Another AudioGraph window took control of capture, so nothing was done. Press again to retry."
+    },
     "transcriptionRefused": {
       "capture_not_running": "Cannot start transcription: capture is not running.",
       "capture_lost": "Cannot start transcription: capture stopped while transcription was starting.",
@@ -1726,7 +1729,6 @@
       "startup_timeout": "The audio device didn't respond in time. Try again, or choose another source.",
       "worker_exited": "Audio capture stopped while it was starting. Try again.",
       "cancelled": "Capture start was cancelled.",
-      "stale_attachment": "This window lost its connection to audio capture. Press Start to try again.",
       "still_preparing": "Capture is still starting. Wait a moment for it to finish.",
       "already_running": "Capture is already running.",
       "previous_capture_stopping": "The previous capture is still stopping. Try again in a moment.",

@@ -1,15 +1,17 @@
-import type {
-  AudioGraphStore,
-  CaptureAttachment,
-  CaptureCommandReply,
-  CaptureId,
-  CapturePhase,
-  PipelineStatus,
-  RealtimeModes,
-  RealtimeStartCommand,
-  StageStatus,
-  StartOutcome,
-  StopOutcome,
+import {
+  type AudioGraphStore,
+  CAPTURE_FAILURE_REASONS,
+  type CaptureAttachment,
+  type CaptureCommandReply,
+  type CaptureId,
+  type CapturePhase,
+  type PipelineStatus,
+  type RealtimeModes,
+  type RealtimeStartCommand,
+  type StageStatus,
+  type StaleCommandReason,
+  type StartOutcome,
+  type StopOutcome,
 } from "../types";
 
 /**
@@ -17,9 +19,9 @@ import type {
  * publishes one revisioned snapshot of everything the window shows about
  * capture, transcription, the realtime modes and the session; the store
  * applies a snapshot only when its revision is above the last one applied
- * and derives every flag from the applied one alone. A command's own outcome
- * only settles its spinner, or marks the state unknown when its reply is
- * lost.
+ * and derives every flag from the applied ones alone. A command's own
+ * outcome only settles its spinner, or marks the state unknown when its
+ * reply is lost or tells nothing.
  */
 
 /** Orders capture ids: epoch first, then sequence. */
@@ -35,7 +37,6 @@ export const NO_PIPELINE_STATUS: PipelineStatus = {
   capture_state: { id: { epoch: 0, seq: 0 }, phase: "idle" },
   retired_through: { epoch: 0, seq: 0 },
   transcription: null,
-  transcription_generation: 0,
   realtime: { gemini: false, converse: false, openai_realtime: false },
   session: { id: "", epoch: 0 },
   backpressure: [],
@@ -61,7 +62,6 @@ const REALTIME_MODES = ["gemini", "converse", "openai_realtime"] as const;
 /** Every store flag one snapshot determines. */
 export interface SnapshotView {
   captureStatus: CapturePhase;
-  isCapturing: boolean;
   isTranscribing: boolean;
   backpressuredSources: string[];
   isGeminiActive: boolean;
@@ -73,7 +73,6 @@ export function snapshotView(status: PipelineStatus): SnapshotView {
   const modes = REALTIME_MODES.filter((mode) => status.realtime[mode]);
   return {
     captureStatus: phase,
-    isCapturing: phase === "running",
     isTranscribing: status.transcription !== null,
     // Only the shown capture's sources: an entry for another capture
     // describes a capture the window does not show.
@@ -98,30 +97,6 @@ export function startSettledBy(status: PipelineStatus, id: CaptureId): boolean {
     (shown.phase !== "idle" && compareCaptureIds(shown.id, id) === 0) ||
     compareCaptureIds(status.retired_through, id) >= 0
   );
-}
-
-/**
- * The newest capture id this renderer knows of, which a Stop addresses: the
- * shown capture unless idle, a start in flight, or a start whose reply was
- * lost. `null` when there is none.
- */
-export function stopTarget(
-  state: Pick<
-    AudioGraphStore,
-    "pipelineStatus" | "startPending" | "unknownStart"
-  >,
-): CaptureId | null {
-  const { id, phase } = state.pipelineStatus.capture_state;
-  let newest = phase === "idle" ? null : id;
-  for (const candidate of [state.startPending, state.unknownStart]) {
-    if (
-      candidate !== null &&
-      (newest === null || compareCaptureIds(candidate, newest) > 0)
-    ) {
-      newest = candidate;
-    }
-  }
-  return newest;
 }
 
 /** What the capture toggle offers. */
@@ -271,7 +246,6 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
     !("capture_state" in value) ||
     !("retired_through" in value) ||
     !("transcription" in value) ||
-    !("transcription_generation" in value) ||
     !("realtime" in value) ||
     !("session" in value) ||
     !("backpressure" in value)
@@ -283,7 +257,6 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
     capture_state,
     retired_through,
     transcription,
-    transcription_generation,
     realtime,
     session,
     backpressure,
@@ -304,7 +277,6 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
         "generation" in transcription &&
         isCaptureId(transcription.capture) &&
         isCount(transcription.generation))) &&
-    isCount(transcription_generation) &&
     typeof realtime === "object" &&
     realtime !== null &&
     REALTIME_MODES.every(
@@ -405,4 +377,58 @@ export function errorSnapshot(error: unknown): PipelineStatus | null {
   if (typeof message !== "object" || message === null) return null;
   if (!("snapshot" in message)) return null;
   return isPipelineStatus(message.snapshot) ? message.snapshot : null;
+}
+
+/** The message of a refusal coded `code` that carries a readable snapshot. */
+function refusalMessage(error: unknown, code: string): object | null {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("code" in error) ||
+    error.code !== code ||
+    !("message" in error)
+  ) {
+    return null;
+  }
+  const { message } = error;
+  return typeof message === "object" &&
+    message !== null &&
+    "snapshot" in message &&
+    isPipelineStatus(message.snapshot)
+    ? message
+    : null;
+}
+
+/**
+ * The reason of a `stale_command` refusal: the backend did not execute the
+ * ordered command, and its snapshot says what it holds now. Null for any
+ * other error, a reason outside the closed set included.
+ */
+export function staleCommandReason(error: unknown): StaleCommandReason | null {
+  const message = refusalMessage(error, "stale_command");
+  if (message === null || !("reason" in message)) return null;
+  const { reason } = message;
+  return reason === "stale_attachment" || reason === "out_of_order"
+    ? reason
+    : null;
+}
+
+/**
+ * A start refusal that tells the start's outcome: `capture_start_failed`
+ * with a reason in the closed set, beside a readable snapshot. Any other
+ * code or reason tells nothing, whatever snapshot it carries.
+ */
+export function isStartFailure(error: unknown): boolean {
+  const message = refusalMessage(error, "capture_start_failed");
+  if (message === null || !("reason" in message)) return false;
+  const { reason } = message;
+  return CAPTURE_FAILURE_REASONS.some((known) => known === reason);
+}
+
+/**
+ * A stop refusal that tells the Stop's outcome: `capture_stop_failed`
+ * beside a readable snapshot.
+ */
+export function isStopFailure(error: unknown): boolean {
+  return refusalMessage(error, "capture_stop_failed") !== null;
 }

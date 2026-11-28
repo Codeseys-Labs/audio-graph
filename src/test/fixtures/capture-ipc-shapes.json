@@ -19,7 +19,6 @@
       },
       "generation": 1
     },
-    "transcription_generation": 1,
     "realtime": {
       "gemini": true,
       "converse": false,
@@ -84,7 +83,6 @@
           },
           "generation": 1
         },
-        "transcription_generation": 1,
         "realtime": {
           "gemini": true,
           "converse": false,
@@ -149,7 +147,6 @@
           },
           "generation": 1
         },
-        "transcription_generation": 1,
         "realtime": {
           "gemini": true,
           "converse": false,
@@ -216,7 +213,6 @@
           },
           "generation": 1
         },
-        "transcription_generation": 1,
         "realtime": {
           "gemini": true,
           "converse": false,
@@ -281,7 +277,6 @@
           },
           "generation": 1
         },
-        "transcription_generation": 1,
         "realtime": {
           "gemini": true,
           "converse": false,
@@ -347,7 +342,6 @@
         },
         "generation": 1
       },
-      "transcription_generation": 1,
       "realtime": {
         "gemini": true,
         "converse": false,
@@ -422,7 +416,6 @@
               },
               "generation": 1
             },
-            "transcription_generation": 1,
             "realtime": {
               "gemini": true,
               "converse": false,
@@ -500,7 +493,6 @@
               },
               "generation": 1
             },
-            "transcription_generation": 1,
             "realtime": {
               "gemini": true,
               "converse": false,
@@ -568,7 +560,6 @@
             },
             "generation": 1
           },
-          "transcription_generation": 1,
           "realtime": {
             "gemini": true,
             "converse": false,
@@ -637,7 +628,6 @@
               },
               "generation": 1
             },
-            "transcription_generation": 1,
             "realtime": {
               "gemini": true,
               "converse": false,
@@ -705,7 +695,6 @@
               },
               "generation": 1
             },
-            "transcription_generation": 1,
             "realtime": {
               "gemini": true,
               "converse": false,
@@ -773,7 +762,6 @@
               },
               "generation": 1
             },
-            "transcription_generation": 1,
             "realtime": {
               "gemini": true,
               "converse": false,
@@ -820,6 +808,142 @@
     ],
     "capture_attach_superseded": {
       "code": "capture_attach_superseded"
-    }
+    },
+    "stale_command": [
+      {
+        "code": "stale_command",
+        "message": {
+          "reason": "stale_attachment",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "stale_command",
+        "message": {
+          "reason": "out_of_order",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ]
   }
 }

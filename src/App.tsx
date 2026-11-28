@@ -781,6 +781,8 @@ function App() {
   // and must be announced *assertively* — distinct from that polite region. We
   // only write on an actual `isCapturing` edge (guarded by a ref) so the
   // region stays empty on mount and doesn't re-announce on unrelated renders.
+  // `isCapturing` stays on while a capture this window saw running stops, so
+  // "Recording stopped" is announced at idle, once the workers are torn down.
   const [recordingAnnouncement, setRecordingAnnouncement] = useState("");
   const prevCapturingRef = useRef(isCapturing);
   useEffect(() => {

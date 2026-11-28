@@ -10,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import i18n from "./i18n";
 import { useAudioGraphStore } from "./store";
+import { NO_PIPELINE_STATUS } from "./store/captureFacts";
+import { statusFor } from "./test/captureBackend";
+import type { CapturePhase } from "./types";
 
 // App mounts several heavy/async children (settings & sessions modals) that
 // are irrelevant to the B20 hand-off orchestration under test. Stub them so
@@ -1359,6 +1362,63 @@ describe("App — a11y batch (seed 4f2e)", () => {
     await waitFor(() =>
       expect(assertive?.textContent).toMatch(/recording stopped/i),
     );
+  });
+
+  it("says recording until the capture this window saw running is idle, and never for a start cancelled before it ran (#141)", async () => {
+    // The rail's refresh when a capture ends answers like an empty index.
+    const probe = mockedInvoke.getMockImplementation();
+    mockedInvoke.mockImplementation(async (cmd, args) =>
+      cmd === "list_sessions" ? [] : probe?.(cmd, args),
+    );
+    useAudioGraphStore.setState({
+      pipelineStatus: NO_PIPELINE_STATUS,
+      captureStatus: "idle",
+      captureStartTime: null,
+    });
+    render(<App />);
+    const assertive = document.querySelector(
+      '[role="status"][aria-live="assertive"]',
+    );
+    const tray = () =>
+      mockedInvoke.mock.calls
+        .filter(([cmd]) => cmd === "update_tray_capturing")
+        .map(([, args]) => args as { capturing: boolean });
+    const apply = async (seq: number, phase: CapturePhase) => {
+      await act(async () => {
+        useAudioGraphStore
+          .getState()
+          .setPipelineStatus(statusFor({ epoch: 1, seq }, phase));
+      });
+    };
+
+    // Pending, then cancelled before it ran: never recording.
+    for (const phase of ["pending", "stopping", "idle"] as const) {
+      await apply(1, phase);
+    }
+    expect(assertive?.textContent).toBe("");
+    expect(tray().some(({ capturing }) => capturing)).toBe(false);
+
+    await apply(2, "running");
+    await waitFor(() =>
+      expect(assertive?.textContent).toMatch(/recording started/i),
+    );
+    await waitFor(() => expect(tray().at(-1)?.capturing).toBe(true));
+    // Stopping: its workers may not have received Stop yet. Nothing is
+    // announced, and the tray still shows recording, with its Stop item.
+    const pushesBeforeStopping = tray().length;
+    await apply(2, "stopping");
+    expect(assertive?.textContent).toMatch(/recording started/i);
+    expect(
+      tray()
+        .slice(pushesBeforeStopping)
+        .every(({ capturing }) => capturing),
+    ).toBe(true);
+    // Idle, showing the Stop's own id: now it has stopped.
+    await apply(3, "idle");
+    await waitFor(() =>
+      expect(assertive?.textContent).toMatch(/recording stopped/i),
+    );
+    await waitFor(() => expect(tray().at(-1)?.capturing).toBe(false));
   });
 
   it("announces workspace phase transitions politely (critique B7)", async () => {
