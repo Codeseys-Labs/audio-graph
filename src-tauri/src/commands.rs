@@ -29254,17 +29254,18 @@ mod tests {
             )
             .unwrap();
             drop(appender);
+            let live = acknowledged_capture(&state, "benchmark").unwrap().id;
             let mut samples = vec![];
             for _ in 0..5 {
                 *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
                 let ready = crate::speech::test_probe::measure_first_job();
                 let start = std::time::Instant::now();
-                start_transcribe(manager.state(), app.clone())
+                start_transcribe(live, next_generation(&state), manager.state(), app.clone())
                     .await
                     .unwrap();
                 let job = ready.recv_timeout(Duration::from_secs(90)).unwrap();
                 samples.push(job.duration_since(start).as_micros());
-                stop_transcribe_impl(&state, &app).await.unwrap();
+                stop_shown_transcription(&state).await.unwrap();
             }
             samples.sort_unstable();
             println!(
