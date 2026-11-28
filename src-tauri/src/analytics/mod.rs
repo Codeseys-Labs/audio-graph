@@ -1523,23 +1523,24 @@ mod tests {
         std::sync::Arc::new(sentry::Client::from_config(options))
     }
 
+    fn captured_event(capture: impl FnOnce(&Mutex<Vec<Event<'static>>>)) -> Event<'static> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let client = capturing_client(Arc::clone(&events));
+        let hub = sentry::Hub::new(Some(Arc::clone(&client)), Default::default());
+        sentry::Hub::run(Arc::new(hub), || capture(&events));
+        client.close(Some(CLOSE_TIMEOUT));
+        let mut events = events.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(events.len(), 1, "expected one event on the private hub");
+        events.pop().unwrap()
+    }
+
     // `capture_diagnostic` must set exactly the allowlisted tags on a per-capture
     // scope, and a secret-shaped provider must be scrubbed/dropped by
     // `scrub_event` — while the good structured tags (name/category/kind/
     // http_status/recoverable) survive intact and the message is the event name.
     #[test]
     fn capture_diagnostic_sets_allowlisted_tags_and_drops_secret_provider() {
-        // `capture_diagnostic` captures through `Hub::current()` (via
-        // `sentry::with_scope`) and needs a bound client. Do the bind + capture
-        // on a DEDICATED worker thread with its OWN thread-local hub, so we never
-        // bind a client on the shared test-runner thread's `Hub::current()` /
-        // `Hub::main()` and leak state into sibling global-state tests. The
-        // worker returns the single captured (post-scrub) event; assertions run
-        // back on the test thread.
-        let ev = std::thread::spawn(|| {
-            let events = std::sync::Arc::new(Mutex::new(Vec::<Event<'static>>::new()));
-            let client = capturing_client(std::sync::Arc::clone(&events));
-            sentry::Hub::current().bind_client(Some(std::sync::Arc::clone(&client)));
+        let ev = captured_event(|_| {
             capture_diagnostic(DiagEvent {
                 name: "asr.stream.error",
                 category: Category::Asr,
@@ -1551,17 +1552,7 @@ mod tests {
                 http_status: Some(503),
                 recoverable: Some(true),
             });
-            client.close(Some(CLOSE_TIMEOUT));
-            let mut captured = events.lock().unwrap_or_else(|p| p.into_inner());
-            assert_eq!(
-                captured.len(),
-                1,
-                "exactly one diagnostic should be captured"
-            );
-            captured.pop().unwrap()
-        })
-        .join()
-        .expect("capture worker thread should not panic");
+        });
 
         // Message is the event name, scrubbed to sentinels (id names carry no
         // secret, so the scrubber collapses prose to the omitted marker — the
@@ -1590,27 +1581,16 @@ mod tests {
             "secret provider leaked: {json}"
         );
         assert_eq!(ev.level, sentry::Level::Error, "level must be preserved");
-
-        // No cleanup needed: the bind happened on a dropped worker thread's own
-        // thread-local hub, and PROCESS_HUB / the module statics were never
-        // touched — so sibling global-state tests still start from a clean
-        // baseline (this test's `Hub::current()` never materialized on the
-        // shared test-runner thread).
     }
 
     // The AUDIO-GRAPH-3 regression gate: an info-level telemetry beacon
     // (`add_diagnostic_breadcrumb`) must NOT create its own Sentry event, and
     // must instead attach as a breadcrumb that rides along on the NEXT real error
     // event captured on the same scope — so info beacons enrich errors instead of
-    // burying them under their own issues. Same dedicated-worker-thread hub
-    // hygiene as the sibling capture test.
+    // burying them under their own issues.
     #[test]
     fn info_beacon_becomes_breadcrumb_not_event_and_enriches_next_error() {
-        let ev = std::thread::spawn(|| {
-            let events = std::sync::Arc::new(Mutex::new(Vec::<Event<'static>>::new()));
-            let client = capturing_client(std::sync::Arc::clone(&events));
-            sentry::Hub::current().bind_client(Some(std::sync::Arc::clone(&client)));
-
+        let ev = captured_event(|events| {
             // 1. Info beacon → breadcrumb. This must NOT produce an event.
             add_diagnostic_breadcrumb(DiagEvent {
                 name: "llm.openrouter.routed",
@@ -1640,17 +1620,7 @@ mod tests {
                 http_status: Some(503),
                 recoverable: None,
             });
-            client.close(Some(CLOSE_TIMEOUT));
-            let mut captured = events.lock().unwrap_or_else(|p| p.into_inner());
-            assert_eq!(
-                captured.len(),
-                1,
-                "exactly one issue-event (the error) should be captured"
-            );
-            captured.pop().unwrap()
-        })
-        .join()
-        .expect("capture worker thread should not panic");
+        });
 
         // The captured event is the ERROR (its own fingerprint), and it carries
         // the info beacon as a surviving diagnostic breadcrumb.
@@ -1731,6 +1701,10 @@ mod tests {
     // unbinding the calling thread's hub.
     #[test]
     fn off_is_thread_global_worker_hub_cannot_send_after_off() {
+        crate::user_data::in_private_test_process(check_worker_after_off);
+    }
+
+    fn check_worker_after_off() {
         let count = std::sync::Arc::new(AtomicUsize::new(0));
         let client = counting_client(std::sync::Arc::clone(&count));
 
@@ -1744,16 +1718,6 @@ mod tests {
             *slot = Some(std::sync::Arc::clone(&client));
         }
         sentry::Hub::main().bind_client(Some(std::sync::Arc::clone(&client)));
-        // Also bind on THIS thread's hub for the "while ON" sanity send below.
-        // Under `--test-threads=1` libtest runs each test on a fresh thread, so
-        // `Hub::current()` equals `Hub::main()` ONLY when this test is the first
-        // to touch Sentry (pinning the process hub to its thread). A sibling test
-        // that touches Sentry first breaks that identity; binding the current
-        // thread's hub makes the sanity send deterministic. This does NOT affect
-        // the post-OFF regression proof below: the worker snapshots the client
-        // from the PROCESS hub, and OFF closes the shared transport globally.
-        sentry::Hub::current().bind_client(Some(std::sync::Arc::clone(&client)));
-
         // Sanity: while ON, the calling thread's hub can send.
         sentry::Hub::current().capture_event(sentry::protocol::Event {
             message: Some("while-on".into()),
@@ -1770,10 +1734,8 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let worker_hub = sentry::Hub::current();
-            assert!(
-                worker_hub.client().is_some(),
-                "worker hub should have snapshotted the bound client before OFF"
-            );
+            let snapshot = worker_hub.client().expect("worker snapshots the ON client");
+            assert!(Arc::ptr_eq(&snapshot, &client));
             ready_tx.send(()).unwrap();
             go_rx.recv().unwrap();
             // Post-OFF send on the PRE-OFF snapshotted hub: a no-op under the fix.
@@ -1799,30 +1761,6 @@ mod tests {
             before_off,
             "worker thread's pre-OFF hub still sent after OFF — disable is not thread-global"
         );
-
-        // Cleanup so later tests in the same binary start clean.
-        reset_analytics_statics_and_hub();
-    }
-
-    /// Reset the module statics + process hub to a clean OFF baseline so the
-    /// global-state tests don't leak into one another (they share `GUARD`,
-    /// `CLIENT`, and `Hub::main`). Must run under `--test-threads=1`.
-    fn reset_analytics_statics_and_hub() {
-        sentry::Hub::main().bind_client(None);
-        {
-            let mut slot = match client_cell().lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *slot = None;
-        }
-        {
-            let mut slot = match guard_cell().lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *slot = None;
-        }
     }
 
     fn client_static_is_some() -> bool {
@@ -1851,9 +1789,10 @@ mod tests {
     /// lives entirely in this runtime pair, so we exercise it directly.
     #[test]
     fn set_analytics_enabled_runtime_round_trip_reinits_and_tears_down() {
-        // Start from a known-clean baseline (other global-state tests share the
-        // same statics + process hub).
-        reset_analytics_statics_and_hub();
+        crate::user_data::in_private_test_process(check_runtime_round_trip);
+    }
+
+    fn check_runtime_round_trip() {
         assert!(
             !client_static_is_some(),
             "precondition: no live client before the round-trip"
@@ -1922,27 +1861,18 @@ mod tests {
             sentry::Hub::main().client().is_none(),
             "second OFF must unbind the process hub"
         );
-
-        // Leave the shared statics + hub clean for sibling tests.
-        reset_analytics_statics_and_hub();
     }
 
     // The flush primitives added for the FLUSH-TIMING fix must be safe, panic-
     // free no-ops when analytics is disabled / never inited / OFF (no live
     // client) — this is what makes them safe to call unconditionally from the
-    // startup-capture path and the exit handlers. Mirrors the global-state
-    // hygiene of the toggle tests: start from a clean OFF baseline and restore
-    // it. Must run under `--test-threads=1`.
+    // startup-capture path and the exit handlers.
     #[test]
     fn flush_helpers_are_safe_no_ops_when_no_client_bound() {
-        // Clean OFF baseline: no captured client, nothing bound on the hub.
-        reset_analytics_statics_and_hub();
-        // `live_client` falls back to `Hub::current().client()`, and a sibling
-        // test may have left a client bound on THIS thread's current hub (which
-        // is not `Hub::main()`). Unbind it too, or the flush helpers would take
-        // the live-client path instead of the `None => true` no-op branch we
-        // mean to exercise here.
-        sentry::Hub::current().bind_client(None);
+        crate::user_data::in_private_test_process(check_no_client_flush);
+    }
+
+    fn check_no_client_flush() {
         assert!(
             !client_static_is_some(),
             "precondition: no live client before the no-op flush checks"
@@ -1975,8 +1905,5 @@ mod tests {
         // thread when there's no client (it early-returns before spawning). We
         // can only assert it returns without panicking here.
         flush_after_capture();
-
-        // Restore the clean baseline for sibling global-state tests.
-        reset_analytics_statics_and_hub();
     }
 }

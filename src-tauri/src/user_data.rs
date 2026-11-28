@@ -235,6 +235,39 @@ pub fn scheduler_queue_path(session_id: &str) -> Result<PathBuf, String> {
     Ok(projections_dir()?.join(format!("{session_id}.scheduler_queue.json")))
 }
 
+/// Run a libtest case alone with its own data root. A mutex around environment
+/// writers cannot isolate readers or background workers from other tests.
+#[cfg(test)]
+pub(crate) fn in_private_test_process(check: impl FnOnce()) {
+    const CHILD: &str = "AUDIOGRAPH_PRIVATE_TEST_CASE";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named libtest case");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        check();
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("audio-graph-test-{}", uuid::Uuid::new_v4()));
+    let root = dir.join("store");
+    fs::create_dir_all(&root).expect("create isolated data root");
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name, "--format", "pretty"])
+        .env(CHILD, name)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
+        .env(DATA_DIR_ENV, &root)
+        .output()
+        .expect("run isolated test");
+    // The child and its background threads have exited before we remove the fixture.
+    let cleanup = fs::remove_dir_all(dir);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "isolated {name} did not pass: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    cleanup.expect("remove isolated data root");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
