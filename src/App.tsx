@@ -150,6 +150,7 @@ import SystemDrawer from "./components/SystemDrawer";
 // currently closed. Renders nothing until its own shortcut opens it.
 import SettingsFindPalette from "./components/settings/SettingsFindPalette";
 import { ONBOARDING_HANDOFF_SEEN_KEY } from "./constants/storageKeys";
+import type { RuntimeDiagnostic } from "./generated/runtimeDiagnostic";
 import { useConverseFrontLeg } from "./hooks/useConverseFrontLeg";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useNativeCapture } from "./hooks/useNativeCapture";
@@ -968,15 +969,20 @@ function App() {
   const runCredentialProbe = useCallback(async () => {
     setProbeCompleted(false);
     try {
-      const { presence, legacy_file_warning: warning } = await invoke<{
+      const {
+        presence,
+        legacy_file_warning: warning,
+        keychain_unavailable: keychainUnavailable,
+      } = await invoke<{
         presence: CredentialPresence[];
-        legacy_file_warning:
-          | import("./generated/runtimeDiagnostic").RuntimeDiagnostic
-          | null;
+        legacy_file_warning: RuntimeDiagnostic | null;
+        keychain_unavailable: RuntimeDiagnostic | null;
       }>("load_credential_presence_cmd", { includeDiagnostics: true });
       const store = useAudioGraphStore.getState();
       const warningId = "legacy-credential-file";
+      const keychainNoticeId = "keychain-unavailable";
       store.dismissNotification(warningId);
+      store.dismissNotification(keychainNoticeId);
       if (warning) {
         store.notify({
           id: warningId,
@@ -984,6 +990,20 @@ function App() {
           severity: "warning",
           message: t("onboarding.legacyFileWarning", {
             reason: t(runtimeDiagnosticPresentation(warning).translationKey),
+          }),
+        });
+      }
+      // File-fallback mode with an unavailable keychain: the keys may still be
+      // in the keychain, so an empty file is not a first run.
+      if (keychainUnavailable) {
+        store.notify({
+          id: keychainNoticeId,
+          sticky: true,
+          severity: "warning",
+          message: t("onboarding.keychainUnavailable", {
+            reason: t(
+              runtimeDiagnosticPresentation(keychainUnavailable).translationKey,
+            ),
           }),
         });
       }
@@ -1019,6 +1039,7 @@ function App() {
       // belong to an acknowledged session/draft audit scope (ADR-0028).
       setExpressSetupVisible(
         !warning &&
+          !keychainUnavailable &&
           !hasConfiguredDurableNotesRoute(
             settings,
             presence,

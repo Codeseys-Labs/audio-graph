@@ -1235,6 +1235,35 @@ describe("App — probe-failure Get-started fallback (fbf0 / A3)", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["en", /system keychain is unavailable/i],
+    ["pt", /chaveiro do sistema está indisponível/i],
+  ])("shows the %s keychain notice, not first-run setup, when file fallback cannot reach the keychain", async (language, notice) => {
+    await i18n.changeLanguage(language);
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_credential_presence_cmd")
+        return {
+          presence: [],
+          legacy_file_warning: null,
+          keychain_unavailable: {
+            kind: "credential",
+            detail: {
+              code: "locked",
+              retryable: true,
+              recovery_action: "unlock_store",
+            },
+          },
+        };
+      if (cmd === "load_settings_cmd") return startupSettings();
+      if (cmd === "get_model_status") return readyModels;
+      return undefined;
+    });
+    render(<App />);
+    expect(await screen.findByText(notice)).toBeInTheDocument();
+    await waitForStartupProbeToSettle();
+    expect(document.getElementById("express-setup-title")).toBeNull();
+  });
+
   it("shows a repair hint (not the first-run card) when saved credentials are unreadable", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") {
