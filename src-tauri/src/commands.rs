@@ -27068,6 +27068,106 @@ mod tests {
         }
     }
 
+    /// The wire shape of the snapshot and of every capture-control reply and
+    /// refusal, as the renderer receives them across the Tauri boundary. The
+    /// committed fixture is what `captureIpcContract.test.ts` runs through the
+    /// store's validators, so a field renamed or added on one side only fails
+    /// this test or that one. `AUDIOGRAPH_EXPORT_CAPTURE_TRACES=1` rewrites
+    /// the fixture.
+    #[test]
+    fn capture_ipc_shapes_match_the_committed_fixture() {
+        use crate::error::{
+            CaptureStartRefusal, CaptureStopFailure, TranscriptionRefusal,
+            TranscriptionRefusalReason,
+        };
+        let capture = CaptureId { epoch: 2, seq: 3 };
+        let mut snapshot = PipelineStatus::new("fixture-session".to_string());
+        snapshot.bump_revision();
+        snapshot.set_capture(
+            capture_in(capture, CapturePhase::Running),
+            CaptureId { epoch: 2, seq: 2 },
+        );
+        snapshot.begin_transcription(capture);
+        snapshot.set_backpressure(capture, 0, true);
+        snapshot.realtime_mut().gemini = true;
+        let saving = snapshot.transcript_saving_mut();
+        saving.transcript_not_saving = Some(events::TranscriptSavingFailure::StorageFull);
+        saving.transcript_captions_lost = true;
+        saving.transcript_crash_safety_unverified = true;
+
+        let error = |error: AppError| serde_json::to_value(&error).unwrap();
+        let refusal = |failure| {
+            error(AppError::CaptureStartFailed(Box::new(
+                CaptureStartRefusal {
+                    failure,
+                    snapshot: snapshot.clone(),
+                },
+            )))
+        };
+        let transcription_refused = |reason| {
+            error(AppError::TranscriptionRefused(Box::new(
+                TranscriptionRefusal {
+                    reason,
+                    snapshot: snapshot.clone(),
+                },
+            )))
+        };
+        // Every transcription refusal reason appears: a new one fails to
+        // compile here until the fixture names it.
+        let reasons = [
+            TranscriptionRefusalReason::CaptureNotRunning,
+            TranscriptionRefusalReason::CaptureLost,
+            TranscriptionRefusalReason::StartFailed,
+        ];
+        for reason in reasons {
+            match reason {
+                TranscriptionRefusalReason::CaptureNotRunning
+                | TranscriptionRefusalReason::CaptureLost
+                | TranscriptionRefusalReason::StartFailed => {}
+            }
+        }
+        let shapes = serde_json::json!({
+            "snapshot": snapshot,
+            "start_replies": [
+                CommandReply { outcome: StartOutcome::Started, snapshot: snapshot.clone() },
+                CommandReply { outcome: StartOutcome::Repeated, snapshot: snapshot.clone() },
+            ],
+            "stop_replies": [
+                CommandReply { outcome: StopOutcome::Stopped, snapshot: snapshot.clone() },
+                CommandReply { outcome: StopOutcome::NotRunning, snapshot: snapshot.clone() },
+            ],
+            "attachment": CaptureAttachment { epoch: 2, snapshot: snapshot.clone() },
+            "errors": {
+                "capture_start_failed": [
+                    refusal(CaptureStartFailure::refused(CaptureFailureReason::AlreadyRunning, 1)),
+                    refusal(CaptureStartFailure::invalid_source(1, 2)),
+                ],
+                "capture_stop_failed": error(AppError::CaptureStopFailed(Box::new(
+                    CaptureStopFailure { snapshot: snapshot.clone() },
+                ))),
+                "transcription_refused": reasons.map(transcription_refused),
+                "capture_attach_superseded": error(AppError::CaptureAttachSuperseded),
+            },
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/test/fixtures/capture-ipc-shapes.json");
+        let text = serde_json::to_string_pretty(&shapes).unwrap() + "\n";
+        if std::env::var_os("AUDIOGRAPH_EXPORT_CAPTURE_TRACES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let committed = std::fs::read_to_string(&path)
+            .expect("the committed capture IPC fixture")
+            .replace("\r\n", "\n");
+        assert!(
+            committed == text,
+            "the capture IPC shapes changed: regenerate {} with \
+             AUDIOGRAPH_EXPORT_CAPTURE_TRACES=1, then make src/types/index.ts \
+             and the store's validators accept them",
+            path.display()
+        );
+    }
+
     /// Registration publishes pending, the commit running, Stop stopping and
     /// then idle; a late repeat of the start is refused with a snapshot.
     #[test]

@@ -1,0 +1,825 @@
+{
+  "snapshot": {
+    "revision": 1,
+    "capture_state": {
+      "id": {
+        "epoch": 2,
+        "seq": 3
+      },
+      "phase": "running"
+    },
+    "retired_through": {
+      "epoch": 2,
+      "seq": 2
+    },
+    "transcription": {
+      "capture": {
+        "epoch": 2,
+        "seq": 3
+      },
+      "generation": 1
+    },
+    "transcription_generation": 1,
+    "realtime": {
+      "gemini": true,
+      "converse": false,
+      "openai_realtime": false
+    },
+    "session": {
+      "id": "fixture-session",
+      "epoch": 0
+    },
+    "backpressure": [
+      {
+        "capture": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "source_index": 0
+      }
+    ],
+    "transcript_not_saving": "storage_full",
+    "transcript_captions_lost": true,
+    "transcript_crash_safety_unverified": true,
+    "capture": {
+      "type": "Running",
+      "processed_count": 0
+    },
+    "pipeline": {
+      "type": "Idle"
+    },
+    "asr": {
+      "type": "Idle"
+    },
+    "diarization": {
+      "type": "Idle"
+    },
+    "entity_extraction": {
+      "type": "Idle"
+    },
+    "graph": {
+      "type": "Idle"
+    }
+  },
+  "start_replies": [
+    {
+      "outcome": "started",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running"
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "transcription_generation": 1,
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Idle"
+        },
+        "diarization": {
+          "type": "Idle"
+        },
+        "entity_extraction": {
+          "type": "Idle"
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    },
+    {
+      "outcome": "repeated",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running"
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "transcription_generation": 1,
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Idle"
+        },
+        "diarization": {
+          "type": "Idle"
+        },
+        "entity_extraction": {
+          "type": "Idle"
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    }
+  ],
+  "stop_replies": [
+    {
+      "outcome": "stopped",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running"
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "transcription_generation": 1,
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Idle"
+        },
+        "diarization": {
+          "type": "Idle"
+        },
+        "entity_extraction": {
+          "type": "Idle"
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    },
+    {
+      "outcome": "not_running",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running"
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "transcription_generation": 1,
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Idle"
+        },
+        "diarization": {
+          "type": "Idle"
+        },
+        "entity_extraction": {
+          "type": "Idle"
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    }
+  ],
+  "attachment": {
+    "epoch": 2,
+    "snapshot": {
+      "revision": 1,
+      "capture_state": {
+        "id": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "phase": "running"
+      },
+      "retired_through": {
+        "epoch": 2,
+        "seq": 2
+      },
+      "transcription": {
+        "capture": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "generation": 1
+      },
+      "transcription_generation": 1,
+      "realtime": {
+        "gemini": true,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "fixture-session",
+        "epoch": 0
+      },
+      "backpressure": [
+        {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "source_index": 0
+        }
+      ],
+      "transcript_not_saving": "storage_full",
+      "transcript_captions_lost": true,
+      "transcript_crash_safety_unverified": true,
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    }
+  },
+  "errors": {
+    "capture_start_failed": [
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "already_running",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "transcription_generation": 1,
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "invalid_source",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "not_attempted"
+            },
+            {
+              "status": "failed",
+              "reason": "invalid_source"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "transcription_generation": 1,
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ],
+    "capture_stop_failed": {
+      "code": "capture_stop_failed",
+      "message": {
+        "snapshot": {
+          "revision": 1,
+          "capture_state": {
+            "id": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "phase": "running"
+          },
+          "retired_through": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "transcription": {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "generation": 1
+          },
+          "transcription_generation": 1,
+          "realtime": {
+            "gemini": true,
+            "converse": false,
+            "openai_realtime": false
+          },
+          "session": {
+            "id": "fixture-session",
+            "epoch": 0
+          },
+          "backpressure": [
+            {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "source_index": 0
+            }
+          ],
+          "transcript_not_saving": "storage_full",
+          "transcript_captions_lost": true,
+          "transcript_crash_safety_unverified": true,
+          "capture": {
+            "type": "Running",
+            "processed_count": 0
+          },
+          "pipeline": {
+            "type": "Idle"
+          },
+          "asr": {
+            "type": "Idle"
+          },
+          "diarization": {
+            "type": "Idle"
+          },
+          "entity_extraction": {
+            "type": "Idle"
+          },
+          "graph": {
+            "type": "Idle"
+          }
+        }
+      }
+    },
+    "transcription_refused": [
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "capture_not_running",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "transcription_generation": 1,
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "capture_lost",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "transcription_generation": 1,
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "start_failed",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running"
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "transcription_generation": 1,
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Idle"
+            },
+            "diarization": {
+              "type": "Idle"
+            },
+            "entity_extraction": {
+              "type": "Idle"
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ],
+    "capture_attach_superseded": {
+      "code": "capture_attach_superseded"
+    }
+  }
+}

@@ -1,0 +1,106 @@
+/**
+ * The capture IPC contract across the Tauri boundary (#141): every shape the
+ * backend sends for capture control, serialized by the Rust types themselves
+ * (`capture_ipc_shapes_match_the_committed_fixture` writes and checks the
+ * fixture), must pass the validators the store applies it with. A field
+ * renamed or added on one side only fails here or in that Rust test.
+ */
+import { describe, expect, it } from "vitest";
+import shapes from "../test/fixtures/capture-ipc-shapes.json";
+import {
+  CAPTURE_FAILURE_REASONS,
+  type PipelineStatus,
+  type TranscriptionRefusalReason,
+} from "../types";
+import { isAppErrorPayload } from "../utils/errorToMessage";
+import {
+  errorSnapshot,
+  isCaptureAttachment,
+  isCaptureCommandReply,
+  isPipelineStatus,
+  START_OUTCOMES,
+  STOP_OUTCOMES,
+} from "./captureFacts";
+
+/** Every key the renderer's snapshot type names, and only those. */
+const SNAPSHOT_KEYS: Record<keyof PipelineStatus, true> = {
+  revision: true,
+  capture_state: true,
+  retired_through: true,
+  transcription: true,
+  transcription_generation: true,
+  realtime: true,
+  session: true,
+  backpressure: true,
+  transcript_not_saving: true,
+  transcript_crash_safety_unverified: true,
+  transcript_captions_lost: true,
+  capture: true,
+  pipeline: true,
+  asr: true,
+  diarization: true,
+  entity_extraction: true,
+  graph: true,
+};
+
+const TRANSCRIPTION_REFUSAL_REASONS: Record<TranscriptionRefusalReason, true> =
+  {
+    capture_not_running: true,
+    capture_lost: true,
+    start_failed: true,
+  };
+
+describe("the capture IPC shapes the backend sends", () => {
+  it("names exactly the snapshot fields the renderer's type declares, and the store accepts it", () => {
+    expect(Object.keys(shapes.snapshot).sort()).toEqual(
+      Object.keys(SNAPSHOT_KEYS).sort(),
+    );
+    expect(isPipelineStatus(shapes.snapshot)).toBe(true);
+  });
+
+  it("accepts every start and stop reply, each outcome in its closed set", () => {
+    expect(shapes.start_replies.map((reply) => reply.outcome).sort()).toEqual(
+      Object.keys(START_OUTCOMES).sort(),
+    );
+    for (const reply of shapes.start_replies) {
+      expect(isCaptureCommandReply(reply, START_OUTCOMES)).toBe(true);
+    }
+    expect(shapes.stop_replies.map((reply) => reply.outcome).sort()).toEqual(
+      Object.keys(STOP_OUTCOMES).sort(),
+    );
+    for (const reply of shapes.stop_replies) {
+      expect(isCaptureCommandReply(reply, STOP_OUTCOMES)).toBe(true);
+    }
+  });
+
+  it("accepts the attach reply", () => {
+    expect(isCaptureAttachment(shapes.attachment)).toBe(true);
+  });
+
+  it("reads the snapshot and the closed reason of every refusal", () => {
+    const { errors } = shapes;
+    for (const refusal of errors.capture_start_failed) {
+      expect(isAppErrorPayload(refusal)).toBe(true);
+      expect(refusal.code).toBe("capture_start_failed");
+      expect(errorSnapshot(refusal)).not.toBeNull();
+      expect(CAPTURE_FAILURE_REASONS).toContain(refusal.message.reason);
+      const index = refusal.message.source_index;
+      expect(index === null || typeof index === "number").toBe(true);
+      expect(refusal.message.sources.length).toBeGreaterThan(0);
+    }
+    expect(errors.capture_stop_failed.code).toBe("capture_stop_failed");
+    expect(errorSnapshot(errors.capture_stop_failed)).not.toBeNull();
+    expect(
+      errors.transcription_refused
+        .map((refusal) => refusal.message.reason)
+        .sort(),
+    ).toEqual(Object.keys(TRANSCRIPTION_REFUSAL_REASONS).sort());
+    for (const refusal of errors.transcription_refused) {
+      expect(refusal.code).toBe("transcription_refused");
+      expect(errorSnapshot(refusal)).not.toBeNull();
+    }
+    expect(errors.capture_attach_superseded).toEqual({
+      code: "capture_attach_superseded",
+    });
+  });
+});
