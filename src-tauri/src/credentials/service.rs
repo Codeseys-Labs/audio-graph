@@ -7781,8 +7781,12 @@ mod tests {
     /// it reaches, never the other's receipt.
     #[test]
     fn the_two_service_interleavings_found_in_review_settle_one_way() {
-        let fenced =
-            run_two_service_schedule(FIRST_SCRIPTS[0], 1, SecondAction::RecoverTwice, usize::MAX);
+        let fenced = run_two_service_schedule(
+            FirstScript::Commit(&[]),
+            1,
+            SecondAction::RecoverTwice,
+            usize::MAX,
+        );
         assert!(fenced.first_paused);
         assert_eq!(
             fenced.first_refusal.map(|refusal| refusal.error.code),
@@ -7791,8 +7795,12 @@ mod tests {
         assert_eq!(fenced.settled, Some(CredentialMutationResultCode::NoChange));
         assert_eq!(fenced.settings_revision, 1);
 
-        let stale_mark =
-            run_two_service_schedule(FIRST_SCRIPTS[5], 1, SecondAction::RecoverOnce, 2);
+        let stale_mark = run_two_service_schedule(
+            FirstScript::Commit(CLEANUP_PENDING),
+            1,
+            SecondAction::RecoverOnce,
+            2,
+        );
         assert!(stale_mark.first_paused && stale_mark.second_paused);
         assert!(
             matches!(
