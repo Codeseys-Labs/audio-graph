@@ -1531,10 +1531,12 @@ mod tests {
     #[cfg(any(unix, windows))]
     #[test]
     fn historical_surfaces_refuse_linked_legacy_artifacts_and_parents() {
-        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("indexed-artifact-link");
-        let root = dir.join("store");
-        let _home = HomeGuard::set(&root);
+        crate::user_data::in_private_test_process(check_linked_legacy_artifacts);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn check_linked_legacy_artifacts() {
+        let root = crate::user_data::resolve_data_root().unwrap();
         let id = "linked-legacy";
         let artifacts = seed_legacy_artifacts(id);
         register_session(id).unwrap();
@@ -1550,7 +1552,7 @@ mod tests {
             fs::rename(target, transcript).unwrap();
         }
         let managed_parent = artifacts.1.parent().unwrap();
-        let relocated_parent = dir.join("relocated-graphs");
+        let relocated_parent = root.parent().unwrap().join("relocated-graphs");
         fs::rename(managed_parent, &relocated_parent).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&relocated_parent, managed_parent).unwrap();
@@ -1570,7 +1572,6 @@ mod tests {
         fs::remove_file(managed_parent).unwrap();
         #[cfg(windows)]
         fs::remove_dir(managed_parent).unwrap();
-        fs::remove_dir_all(dir).unwrap();
     }
 
     fn seed_control_plane(
@@ -2641,19 +2642,15 @@ mod tests {
 
     #[test]
     fn diarization_log_is_a_default_session_artifact_path() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let dir = unique_tempdir("diarization-artifact");
-        let _home = HomeGuard::set(&dir);
-        let paths = default_session_artifact_paths("artifact-session-1");
-        let expected = crate::user_data::diarization_events_path("artifact-session-1")
-            .expect("diarization path");
-        assert!(
-            paths.contains(&expected),
-            "diarization speaker log must be in the cleanup/delete artifact set"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
+        crate::user_data::in_private_test_process(|| {
+            let paths = default_session_artifact_paths("artifact-session-1");
+            let expected = crate::user_data::diarization_events_path("artifact-session-1")
+                .expect("diarization path");
+            assert!(
+                paths.contains(&expected),
+                "diarization speaker log must be in the cleanup/delete artifact set"
+            );
+        });
     }
 
     #[test]

@@ -3831,7 +3831,7 @@ mod tests {
         // unknown operation type and a model-chosen operation id.
         let reply = |value: &str| {
             let patch = serde_json::json!({
-                "operations": [{ "type": value, "id": "quokka-operation" }]
+                "operations": [{ "type": value, "id": "quokka-operation-sorrel" }]
             });
             serde_json::json!({
                 "choices": [{
@@ -3842,8 +3842,8 @@ mod tests {
             .to_string()
         };
         let (base, requests) = rt.block_on(spawn_capturing_mock(vec![
-            reply("numbat-draft"),
-            reply("bilby-repair"),
+            reply("numbat-draft-myrtle"),
+            reply("bilby-repair-willow"),
         ]));
         let executor = LlmExecutor::new(
             Arc::new(Mutex::new(None)),
@@ -3884,7 +3884,11 @@ mod tests {
                 .iter()
                 .any(|record| record.message.contains("Projection patch route output"))
         );
-        assert_process_logs_exclude(&["numbat-draft", "bilby-repair", "quokka-operation"]);
+        assert_process_logs_exclude(&[
+            "numbat-draft-myrtle",
+            "bilby-repair-willow",
+            "quokka-operation-sorrel",
+        ]);
     }
 
     #[test]

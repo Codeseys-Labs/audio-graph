@@ -5373,10 +5373,12 @@ mod local_memory_repository_tests {
 
         writer.append(&first).unwrap();
         writer.append(&second).unwrap();
-        assert!(
-            writer.shutdown_with_timeout(std::time::Duration::from_secs(2)),
-            "repository writer should drain and join"
-        );
+        writer.shutdown();
+        writer
+            .handle
+            .expect("transcript worker")
+            .join()
+            .expect("worker drained");
 
         assert_eq!(
             repo.load_transcript_events(session_id)

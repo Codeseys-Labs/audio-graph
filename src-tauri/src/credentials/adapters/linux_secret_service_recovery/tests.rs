@@ -15,7 +15,7 @@ use zbus::{Connection, MessageStream};
 
 const BUS: &str = "org.freedesktop.DBus";
 const SERVICE_NAME: &str = "org.freedesktop.secrets";
-const PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/locator_canary";
+const PROMPT_PATH: &str = "/org/freedesktop/secrets/prompt/private_thyme_locator_canary";
 const WINDOW: &str = "parent window canary";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
