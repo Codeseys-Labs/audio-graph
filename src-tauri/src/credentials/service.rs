@@ -7545,6 +7545,18 @@ mod tests {
             settings_revision, expected_settings,
             "the settled receipt {settled:?} disagrees with the settings: {context}"
         );
+        let set = journal.set_state(&deepgram);
+        assert_eq!(
+            (
+                set.and_then(|set| set.revision.clone()),
+                set.is_some_and(|set| set.record_state == CredentialSetRecordState::Tombstoned),
+            ),
+            (
+                store.active_revision(&deepgram),
+                store.active_record_is_tombstone(&deepgram),
+            ),
+            "the journal and the active record disagree: {context}"
+        );
         match settler.resolve_for_use_scoped(deepgram_use_request()) {
             Ok(CredentialResolution::Stored(_)) => {}
             Err(refusal) if refusal.error.code == CredentialErrorCode::Missing => {}

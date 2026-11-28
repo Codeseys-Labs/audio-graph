@@ -92,12 +92,14 @@ pub(crate) struct FaultPlan {
 
 struct FaultPlanState {
     pending: VecDeque<PlannedFault>,
-    /// The first pending fault reached its call and fails once the call
-    /// took effect.
-    armed: bool,
+    /// The call, by its index in `calls`, at which the first pending fault
+    /// fails once the call took effect.
+    armed: Option<usize>,
     /// Each fault that fired, with the index of its call in `calls`.
     fired: Vec<(PlannedFault, usize)>,
     calls: Vec<TracedCall>,
+    /// The thread that made each call in `calls`.
+    callers: Vec<std::thread::ThreadId>,
     /// Faults and the trace concern only this thread's calls, when set.
     thread: Option<std::thread::ThreadId>,
     open_sessions: usize,
@@ -109,9 +111,10 @@ impl FaultPlan {
         Arc::new(Self {
             state: Mutex::new(FaultPlanState {
                 pending: faults.into_iter().collect(),
-                armed: false,
+                armed: None,
                 fired: Vec::new(),
                 calls: Vec::new(),
+                callers: Vec::new(),
                 thread: None,
                 open_sessions: 0,
                 free_point: None,
@@ -133,6 +136,7 @@ impl FaultPlan {
     /// them with its call's index there.
     pub(crate) fn take_trace(&self) -> (Vec<TracedCall>, Vec<(PlannedFault, usize)>) {
         let mut state = self.lock();
+        state.callers.clear();
         (
             std::mem::take(&mut state.calls),
             std::mem::take(&mut state.fired),
@@ -148,7 +152,7 @@ impl FaultPlan {
     pub(crate) fn disarm(&self) {
         let mut state = self.lock();
         state.pending.clear();
-        state.armed = false;
+        state.armed = None;
     }
 
     fn lock(&self) -> MutexGuard<'_, FaultPlanState> {
@@ -188,6 +192,8 @@ impl FaultPlan {
             point,
             took_effect: false,
         });
+        state.callers.push(std::thread::current().id());
+        let index = state.calls.len() - 1;
         let Some(head) = state.pending.front_mut() else {
             return Ok(());
         };
@@ -199,26 +205,32 @@ impl FaultPlan {
             return Ok(());
         }
         if head.after_effect {
-            state.armed = true;
+            state.armed = Some(index);
             return Ok(());
         }
-        Err(state.fire())
+        Err(state.fire(index))
     }
 
-    /// After the call at `point` took effect.
+    /// After the call at `point` took effect: this thread's latest call
+    /// there, whichever calls other threads made in between.
     fn after(&self, point: FaultPoint) -> Result<(), CredentialStoreFailure> {
         let mut state = self.lock();
         if !state.concerns_this_thread() {
             return Ok(());
         }
-        if let Some(call) = state.calls.last_mut() {
-            call.took_effect = true;
-        }
-        if !state.armed || state.pending.front().is_none_or(|head| head.point != point) {
+        let caller = std::thread::current().id();
+        let Some(index) = (0..state.calls.len())
+            .rev()
+            .find(|&index| state.callers[index] == caller && state.calls[index].point == point)
+        else {
+            return Ok(());
+        };
+        state.calls[index].took_effect = true;
+        if state.armed != Some(index) {
             return Ok(());
         }
-        state.armed = false;
-        Err(state.fire())
+        state.armed = None;
+        Err(state.fire(index))
     }
 }
 
@@ -228,12 +240,12 @@ impl FaultPlanState {
             .is_none_or(|thread| thread == std::thread::current().id())
     }
 
-    fn fire(&mut self) -> CredentialStoreFailure {
+    /// Fires the first pending fault at the call with `index` in `calls`.
+    fn fire(&mut self, index: usize) -> CredentialStoreFailure {
         let fault = self
             .pending
             .pop_front()
             .expect("only the first pending fault fires");
-        let index = self.calls.len() - 1;
         self.fired.push((fault, index));
         fault.failure
     }
