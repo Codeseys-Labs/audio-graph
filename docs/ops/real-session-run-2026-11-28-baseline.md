@@ -15,7 +15,7 @@ E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minu
 | Machine | Windows 11 (`win32 10.0.22631`), x64 |
 | Audio | Dwarkesh Patel podcast, episode with Andrej Karpathy, first 34 min downloaded to `%TEMP%` and played with `ffplay`. Default output: a virtual output device, muted at 5 % volume during the run; loopback still received the full signal. Restored to unmuted, 100 % |
 | Source | `System Default` (`SystemDefault`), the only source selected |
-| Data root | `AUDIOGRAPH_DATA_DIR` = an isolated folder under `%TEMP%` (see "Left on the machine"). Settings and credentials stayed in their normal locations; the driver did not save them, and the app's own startup reads them |
+| Data root | `AUDIOGRAPH_DATA_DIR` = an isolated folder under `%TEMP%` (see "Left on the machine"). Settings and credentials stayed in their normal locations; the driver did not save them; the app's own startup reads them, and E1 did not measure whether that startup wrote them |
 | Driver | WebdriverIO with `@wdio/tauri-service`'s embedded provider; one sample every 20 s, speakers named at 8 min, Stop at 25 min |
 | Runs | A 3-minute smoke (`smoke`), then the 25-minute run (`long`), then a relaunch on the same data root that reopened `long` to time its lenses (`relaunch`) |
 

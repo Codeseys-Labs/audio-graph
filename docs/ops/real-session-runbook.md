@@ -79,7 +79,7 @@ for (const [, name, body] of readFileSync(doc, "utf-8").replace(/\r\n/g, "\n").m
 if (seen.size !== names.size) throw new Error("missing kit blocks");
 console.log(`wrote ${seen.size} kit files`);
 ' docs/ops/real-session-runbook.md "$(cygpath -w "$KIT")"
-python -m venv "$KIT/venv"
+python -m venv "$(cygpath -w "$KIT/venv")"
 "$KIT/venv/Scripts/python.exe" -m pip install -q comtypes==1.5.0 numpy==2.2.6 pycaw==20260927 SoundCard==0.4.6 "yt-dlp[default]==2026.10.21"
 echo "KIT=$KIT"
 ```
@@ -102,7 +102,7 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 
 `run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted.
 
-The exit status is the first non-zero of: the live WebdriverIO run, the relaunch WebdriverIO run, the audio restore, then the script itself. `evidence/run.json` records each of them.
+A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
 ## 5. What `run.sh` does
 
@@ -126,7 +126,7 @@ The exit status is the first non-zero of: the live WebdriverIO run, the relaunch
 5. **Audio download.** In a subshell that must `cd` into `download\` and confirm it is there, downloads the Dwarkesh Patel episode with Andrej Karpathy (`lXUZvyajciY`, two speakers) with a relative output name, cuts the first 6 (smoke) or 34 (long) minutes, deletes the full file, and checks the cut is at least the capture length plus 2 minutes.
 6. **Output device.** Saves the default output endpoint's id, mute bit and volume to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
 7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the app log in place (section 7).
-8. **Relaunch phase.** Only if the live phase passed: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
+8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
 9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player by its recorded PID, only if that PID is an `ffplay` process, and waits for it; closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute) and reads it back, warning loudly if that fails; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
 
 ## 6. What the driver does
@@ -151,7 +151,7 @@ The exit status is the first non-zero of: the live WebdriverIO run, the relaunch
 2. Reads the stored session's index row, clusters, notes and materialized graph counts.
 3. Reviews the four lenses as in step 8, then closes the app the same way.
 
-Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. If `wdio-<phase>.log` then shows a teardown error after the spec passed, the `done` record in `metrics.jsonl` is the authority for the checks and the teardown error is a harness note. This close path was not exercised in E1.
+Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. If `wdio-<phase>.log` then shows a teardown error after the spec passed, the `done` record in `metrics.jsonl` is the authority for the checks and the teardown error is a harness note (section 4). This close path was not exercised in E1.
 
 ## 7. Reading the checks
 
@@ -165,10 +165,10 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | The same for live graph nodes and materialized graph nodes |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
-| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration (#607). After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after scrolling to the top (#611). The Graph lens counts equal the materialized graph counts |
+| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after scrolling to the top (#611). The Graph lens counts equal the materialized graph counts |
 | h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
 
-Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
+A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
 **The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; and receiver disconnects (one is the normal close at Stop). It refuses a log that starts before the phase.
 
@@ -316,6 +316,9 @@ stop_owned_app() {
   for pid in $pids; do ps1 "Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue; Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue" || true; done
   [[ -z "$(owned_app_pids)" ]] && echo forced || echo still_running
 }
+# The spec closes the app itself, so WebdriverIO's own teardown can fail after
+# a complete phase. The phase's "done" record decides; the exit status is kept.
+phase_done() { grep -q "\"kind\":\"done\",\"phase\":\"$1\"" "$EV/metrics.jsonl" 2>/dev/null; }
 stop_player() {
   local pid
   pid=$(sed -n 's/.*"playerPid":\([0-9]*\).*/\1/p' "$RUN/private/state.json" 2>/dev/null | tail -1)
@@ -344,9 +347,20 @@ cleanup() {
     "$MODE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
-  [[ -f "$EV/metrics.jsonl" ]] && bun "$KITW\\summarize.ts" "$RUNW" > "$EV/summary.json"
+  [[ -f "$EV/metrics.jsonl" ]] && bun "$KITW\\summarize.ts" "$RUNW" > "$EV/summary.json" || { rm -f "$EV/summary.json"; note "SUMMARIZE FAILED"; }
   note "evidence in $RUNW\\evidence (export only summary.json)"
-  for s in "${WDIO_LIVE:-0}" "${WDIO_RELAUNCH:-0}" "${RESTORE_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
+  local p w
+  for p in live relaunch; do
+    [[ $p == live ]] && w=$WDIO_LIVE || w=$WDIO_RELAUNCH
+    [[ -z "$w" ]] && continue
+    if ! phase_done "$p"; then
+      note "$p phase did not finish (wdio exit $w)"
+      exit $(( w == 0 ? 1 : w ))
+    fi
+    [[ "$w" == 0 ]] || note "$p phase finished, but WebdriverIO exited $w (teardown after the app closed); see wdio-$p.log"
+  done
+  [[ -f "$EV/summary.json" || ! -f "$EV/metrics.jsonl" ]] || { note "summary.json was not written"; exit 1; }
+  for s in "${RESTORE_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
   exit 0
 }
 FP_BEFORE=$(fingerprint)
@@ -403,14 +417,14 @@ run_phase() {
 WDIO_LIVE=$(run_phase live)
 echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
 "$PY" "$KITW\\audio.py" same "$SNAPW" > /dev/null || note "the default output device changed during the run"
-bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || note "log scan failed for the live phase"
+bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
 
 # ── Phase 2: relaunch on the same data root, read the stored session ───────
-[[ "$WDIO_LIVE" == 0 ]] || die "live phase failed (wdio exit $WDIO_LIVE); relaunch skipped, see $EV/wdio-live.log"
+phase_done live || die "live phase did not finish (wdio exit $WDIO_LIVE); relaunch skipped, see $EV/wdio-live.log"
 RELAUNCH_START_MS=$(( $(date +%s) * 1000 ))
 WDIO_RELAUNCH=$(run_phase relaunch)
 echo "{\"phase\":\"relaunch\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
-bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-relaunch.json" || note "log scan failed for the relaunch phase"
+bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-relaunch.json" || { rm -f "$EV/log-relaunch.json"; note "LOG SCAN FAILED for the relaunch phase"; }
 ```
 
 <!-- kit: audio.py -->
@@ -1215,6 +1229,8 @@ const half = liveSamples[Math.floor(liveSamples.length / 2)];
 const grew = (f: (r: Rec) => number | undefined) =>
   liveSamples.every((r, i) => i === 0 || (f(r) ?? 0) >= (f(liveSamples[i - 1]) ?? 0)) && (f(liveSamples.at(-1) ?? {}) ?? 0) > (f(half ?? {}) ?? 0);
 const verdict = (ok: boolean | null) => (ok === null ? "not_testable" : ok ? "pass" : "fail");
+// A check that reads the +120 s sample, the relaunch or the log has no evidence without them.
+const needs = (ok: boolean, ...evidence: unknown[]) => (evidence.every((x) => x !== null && x !== undefined) ? ok : null);
 
 // a. Live transcript, saved
 const first = one(live, "firstTranscript")?.msFromStart ?? null;
@@ -1286,6 +1302,16 @@ const rowAfterStop = last?.sessions?.row ?? null;
 const rowAfterRelaunch = one(relaunch, "relaunchRow")?.sessions?.row ?? null;
 const phases = lines("phases.jsonl");
 const closedNormally = one(live, "appClose")?.result === "graceful";
+const relaunchRow = one(relaunch, "relaunchRow");
+// The relaunch reads the same stored session from a fresh process; its counts must match the live end state.
+const sameAfterRelaunch = relaunchRow
+  ? {
+      segments: rowAfterRelaunch?.segments === last?.sessions?.row?.segments && lens(relaunch, "transcript")?.access?.saved === last?.saved?.segments,
+      notes: relaunchRow.notes?.notes === last?.notes?.notes,
+      materializedNodes: relaunchRow.materializedGraph?.nodes === last?.materializedGraph?.nodes,
+      materializedEdges: relaunchRow.materializedGraph?.edges === last?.materializedGraph?.edges,
+    }
+  : null;
 const g = {
   rowAfterStop,
   rowAfterRelaunch,
@@ -1295,6 +1321,7 @@ const g = {
   lensesAfterRelaunch: lensSummary(relaunch),
   firstSegmentAccess: access,
   graphLensCounts: { nodes: lens(live, "graph")?.graphNodes ?? null, edges: lens(live, "graph")?.graphEdges ?? null },
+  sameAfterRelaunch,
 };
 const lensesOk = (rs: Rec[]) => ["transcript", "notes", "graph", "timeline"].every((l) => lens(rs, l)?.state === "loaded" && (lens(rs, l)?.notices ?? []).length === 0);
 const gOk =
@@ -1304,7 +1331,8 @@ const gOk =
   lensesOk(live) &&
   lensesOk(relaunch) &&
   access?.firstSavedMounted === true &&
-  g.graphLensCounts.nodes === e.materializedNodes;
+  g.graphLensCounts.nodes === e.materializedNodes &&
+  Object.values(sameAfterRelaunch ?? {}).every(Boolean);
 
 // h. Errors and stuck state
 const logLive = json("log-live.json");
@@ -1333,14 +1361,14 @@ console.log(
       run: json("run.json"),
       redactedStrings: m.filter((r) => JSON.stringify(r).includes("<redacted>")).length,
       checks: {
-        a: { result: verdict(first !== null && (segs ?? 0) > 0 && saved === segs), ...a },
+        a: { result: verdict(needs(first !== null && (segs ?? 0) > 0 && saved === segs, post(120))), ...a },
         b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
         c: { result: verdict(cOk), ...c },
         d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
         e: { result: verdict((e.liveNodes ?? 0) > 0 && e.keptGrowing), ...e },
-        f: { result: verdict(f.toReadyMs !== null && f.lastSegmentSaved === true), ...f },
-        g: { result: verdict(gOk), ...g },
-        h: { result: verdict(hOk), ...h },
+        f: { result: verdict(needs(f.toReadyMs !== null && f.lastSegmentSaved === true, stop, post(120))), ...f },
+        g: { result: verdict(needs(gOk, post(120), relaunchRow)), ...g },
+        h: { result: verdict(needs(hOk, post(120), logLive)), ...h },
       },
     },
     null,
