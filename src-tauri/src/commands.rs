@@ -29281,7 +29281,7 @@ mod tests {
     }
 
     #[test]
-    fn live_transcript_readers_name_a_renamed_speaker() {
+    fn live_transcript_names_a_renamed_speaker() {
         let state = AppState::new();
         seed_renamed_speaker(&state);
 
@@ -29300,7 +29300,12 @@ mod tests {
                 .all(|segment| segment.speaker_label.as_deref() == Some("Speaker 1")),
             "the stored segments keep their ingestion-time label"
         );
+    }
 
+    #[test]
+    fn chat_sends_a_renamed_speaker_by_name() {
+        let state = AppState::new();
+        seed_renamed_speaker(&state);
         let chat = prepare_chat_request(
             &state,
             "who asked?".to_string(),
@@ -29308,6 +29313,12 @@ mod tests {
         )
         .expect("prepare the chat request");
         assert!(chat.graph_context.contains(RENAMED_TRANSCRIPT));
+    }
+
+    #[test]
+    fn card_answer_sends_a_renamed_speaker_by_name() {
+        let state = AppState::new();
+        seed_renamed_speaker(&state);
         let card = prepare_card_answer_request(&state, &[], "who asked?")
             .expect("prepare the card answer");
         assert!(card.graph_context.contains(RENAMED_TRANSCRIPT));
@@ -29333,15 +29344,10 @@ mod tests {
         assert!(!sent.contains("Speaker 1"));
     }
 
-    #[test]
-    fn stored_session_readers_name_a_renamed_speaker() {
+    /// A stored session whose two turns' speaker the user named `Ada`: the
+    /// transcript log keeps `Speaker 1`, the speaker log holds the rename.
+    fn seed_stored_renamed_session(session_id: &str) {
         use crate::timeline::test_support::{anonymous_turn, rename};
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("load-session-renamed-speaker");
-        let _guard = HomeGuard::set(&dir);
-        let session_id = "load-session-renamed-speaker";
         let repository = FileMemoryRepository::user_data();
         let turns = [
             anonymous_turn("turn-1", "system", 1.0),
@@ -29364,19 +29370,27 @@ mod tests {
         repository
             .append_speaker_relabel_batch(session_id, &batch)
             .expect("append the rename");
+    }
 
-        let labels = |segments: &[TranscriptSegment]| -> Vec<Option<String>> {
-            segments
-                .iter()
-                .map(|segment| segment.speaker_label.clone())
-                .collect()
-        };
-        let ada = [Some("Ada".to_string()), Some("Ada".to_string())];
+    fn speaker_labels(segments: &[TranscriptSegment]) -> Vec<Option<&str>> {
+        segments
+            .iter()
+            .map(|segment| segment.speaker_label.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn load_session_names_a_renamed_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session_id = "load-session-renamed-speaker";
+        seed_stored_renamed_session(session_id);
+
         let loaded = load_session_impl(session_id.to_string()).expect("load the session");
-        assert_eq!(labels(&loaded.transcript), ada);
-        let transcript =
-            load_session_transcript_impl(session_id.to_string()).expect("load the transcript");
-        assert_eq!(labels(&transcript), ada);
+        assert_eq!(speaker_labels(&loaded.transcript), [Some("Ada"); 2]);
         assert!(
             loaded
                 .transcript_events
@@ -29384,6 +29398,23 @@ mod tests {
                 .all(|event| event.speaker_label.as_deref() == Some("Speaker 1")),
             "the canonical events keep their ingestion-time label"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_session_transcript_names_a_renamed_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-transcript-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session_id = "load-session-transcript-renamed-speaker";
+        seed_stored_renamed_session(session_id);
+
+        let transcript =
+            load_session_transcript_impl(session_id.to_string()).expect("load the transcript");
+        assert_eq!(speaker_labels(&transcript), [Some("Ada"); 2]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
