@@ -517,10 +517,15 @@ mod open_lifecycle {
         counts: Arc<Counts>,
         ring: HeapCons<i16>,
         mode: String,
+        drop_gate: Option<(Sender<()>, Receiver<()>)>,
     }
 
     impl Drop for Stream {
         fn drop(&mut self) {
+            if let Some((entered, release)) = &self.drop_gate {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
             self.counts
                 .samples
                 .fetch_add(self.ring.occupied_len(), Ordering::SeqCst);
@@ -560,6 +565,7 @@ mod open_lifecycle {
                     );
                     let stream = Stream {
                         counts: observed.clone(),
+                        drop_gate: (mode == "hold play").then(|| (entered.clone(), gate.clone())),
                         ring,
                         mode,
                     };
@@ -673,6 +679,14 @@ mod open_lifecycle {
             );
             assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
             device.release.send(()).unwrap();
+            if mode == "hold play" {
+                device.entered.recv_timeout(HANG).unwrap();
+                assert_eq!(
+                    player.open_default(PlaybackConfig::default()),
+                    Err(PlaybackError::Busy)
+                );
+                device.release.send(()).unwrap();
+            }
             idle(&player);
             assert_eq!(
                 device.counts.played.load(Ordering::SeqCst),

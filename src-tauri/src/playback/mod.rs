@@ -269,14 +269,16 @@ impl OpenAttempt {
     fn finish(&self, publish: impl FnOnce() -> Result<(), PlaybackError>) {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if let OpenPhase::Preparing(reply) = &*phase {
-            let result = if Instant::now() >= self.deadline {
-                Err(PlaybackError::Timeout)
+            if Instant::now() >= self.deadline {
+                let _ = reply.send(Err(PlaybackError::Timeout));
+                *phase = OpenPhase::Revoked;
             } else {
-                publish()
-            };
-            let _ = reply.send(result);
+                let _ = reply.send(publish());
+                *phase = OpenPhase::Finished;
+            }
         }
-        *phase = OpenPhase::Finished;
+        // A revoked attempt stays busy until the worker drops its stream and
+        // then its last strong reference to the attempt. Drop can enter the driver.
     }
 
     fn finished(&self) -> bool {
