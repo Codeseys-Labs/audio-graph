@@ -54,7 +54,7 @@ E3 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). This is t
 
 | Defect | Verdict | Evidence |
 |---|---|---|
-| #611 (fixed by #615): earlier segments past the 200-row window | **Fixed** | 382 saved segments. After reload the Transcript lens mounted the latest 200, with one "Show 182 earlier segments" control. A read-only add-on launch on the run's data root pressed it once: all 382 rows mounted, the first saved segment (matched by id) present with text, no control left. The kit itself cannot see this (#630) |
+| #611 (fixed by #615): earlier segments past the 200-row window | **Fixed** | 382 saved segments. After reload the Transcript lens mounted the latest 200, with one "Show 182 earlier segments" control. A read-only add-on launch on the run's data root pressed it once: all 382 rows mounted, the first saved segment (matched by id) present with text, no control left. The kit itself cannot see this (#630). Not measured in the live process: there the Sessions Transcript lens never opened (#629). The live capture view itself, by design after #615, keeps only the latest segments and points to Sessions for the full transcript, so reachability is a Sessions-lens property |
 | #610 (fixed by #619): renamed speakers in labels | **Fixed** | Rename at 8.2 min. Question notifications after it: 9 with a run label, 0 with the renamed speakers' anonymous labels. All 13 anonymous ones came before the rename. Saved transcript after reload: 279 `E1 Host` and 103 `E1 Guest` chips over all 382 rows, 0 `Speaker N`, including segments from before the rename. Notes: see c |
 | #608: final spans projected after Stop | **Fixed** | At the last live sample, 21 s before Stop, notes and graph jobs were in flight. By Stop + 5 s both lanes were idle at the same patch sequence (364), nothing pending. No lens showed "behind the transcript", after Stop or after the relaunch |
 | #607: session row finalized at Stop | **Fixed** | Stop + 120 s, app still running: row `complete`, end time and duration set. After the relaunch: still `complete` with duration. One row for the session |
@@ -131,7 +131,7 @@ The relaunch logged only the credential-store warning. The app also logged quest
 - More than one source, a microphone, or another provider route than Deepgram → OpenRouter.
 - Speaker separation with more than two speakers, or overlapping speech.
 - Whether #629 reproduces: it was seen once, in this run.
-- The kit's own first-segment step on a long session (#630); the reachability result above comes from a separate read-only check outside the kit.
+- The kit's own first-segment step on a long session (#630); the reachability result above comes from a separate read-only check outside the kit, after the relaunch only. First-segment reachability in the live process was not measured (#629).
 - A run longer than 25 minutes, or a Stop while the provider is reconnecting.
 - macOS or Linux.
 
