@@ -2995,14 +2995,11 @@ async fn stop_capture_impl(
             log::info!("Stop cancelled a capture start still in progress");
         }
         // Stopping from the moment the Stop is accepted: nothing joins or
-        // waits before this publish, and transcription ends with it.
+        // waits before this publish. Transcription stays on until the
+        // teardown has drained the audio already queued for it (see
+        // `end_capture`), so that audio is still transcribed.
         let stopping = manager.accept_stop_through(through);
-        publish_capture_state(&state.status, &manager, |status| {
-            if stopping {
-                status.end_transcription();
-            }
-            stopping
-        });
+        publish_capture_state(&state.status, &manager, |_| stopping);
         (through, cancelled || stopping)
     };
     let _session_lifecycle = state.session_lifecycle.lock().await;
@@ -3069,8 +3066,10 @@ async fn reconcile_lost_capture_source(
 
 /// The last source of capture `id` is gone: stop transcription and the
 /// realtime modes, close the movement ledger, and publish the capture idle.
-/// It reads as stopping, transcribing nothing, from the start of the
-/// teardown. Returns the number of cleanup steps that failed.
+/// It reads as stopping from the start of the teardown. Transcription ends
+/// once the audio pipeline's drain barrier has delivered every chunk queued
+/// before it, so audio captured before the Stop is still transcribed.
+/// Returns the number of cleanup steps that failed.
 async fn end_capture(state: &AppState, id: events::CaptureId) -> Result<(), usize> {
     {
         let mut cleanup_error_count = 0usize;
@@ -3080,16 +3079,16 @@ async fn end_capture(state: &AppState, id: events::CaptureId) -> Result<(), usiz
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             manager.begin_ending(id);
-            // No more audio flows, so transcription stops with the capture.
-            publish_capture_state(&state.status, &manager, |status| {
-                status.end_transcription();
-                true
-            });
+            publish_capture_state(&state.status, &manager, |_| true);
         }
+        #[cfg(test)]
+        end_capture_test::before_drain(state);
         if let Err(error) = reset_audio_pipeline_session(state).await {
             cleanup_error_count += 1;
             log::error!("Audio pipeline session reset failed during capture stop: {error}");
         }
+        // No more audio flows, so transcription stops with the capture.
+        state.status.publish(|status| status.end_transcription());
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -3260,6 +3259,30 @@ async fn end_capture(state: &AppState, id: events::CaptureId) -> Result<(), usiz
 
     log::info!("Ended a capture");
     Ok(())
+}
+
+/// Test-only: run a hook in the next [`end_capture`] after it published the
+/// capture stopping and before the audio pipeline's drain barrier.
+#[cfg(test)]
+mod end_capture_test {
+    use super::AppState;
+    use std::sync::Mutex;
+
+    static BEFORE_DRAIN: Mutex<Option<fn(&AppState)>> = Mutex::new(None);
+
+    pub(super) fn arm_before_drain(hook: fn(&AppState)) {
+        *BEFORE_DRAIN.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    pub(super) fn before_drain(state: &AppState) {
+        let hook = BEFORE_DRAIN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(state);
+        }
+    }
 }
 
 /// Sync the system tray recording indicator with the frontend's capture state
@@ -28085,10 +28108,13 @@ mod tests {
                 during.capture_state(),
                 capture_in(id(1), CapturePhase::Stopping)
             );
-            assert_eq!(during.transcription(), None);
+            // Transcription stays on through the joins: it ends once the
+            // teardown has drained the audio queued for it.
+            assert!(during.transcription().is_some());
             // Still capturing until the teardown joins the workers: the
             // window hides to the tray and no rotation starts meanwhile.
-            assert!(capturing && !transcribing);
+            assert!(capturing && transcribing);
+            assert_eq!(stopped.snapshot.transcription(), None);
             assert_eq!(
                 stopped.snapshot.capture_state(),
                 capture_in(after(id(1)), CapturePhase::Idle)
@@ -31619,6 +31645,141 @@ mod tests {
             state.status.recorded().is_empty(),
             "non-final stop publishes nothing"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two processed chunks queued for transcription before the capture
+    /// ends, with no dispatcher running yet to deliver them.
+    fn queue_speech_chunks(state: &AppState) {
+        for _ in 0..2 {
+            state
+                .processed_tx
+                .send(ProcessedPipelineMessage::Chunk(ProcessedAudioChunk {
+                    source_id: Arc::from("system"),
+                    data: vec![0.0; 4],
+                    sample_rate: 16_000,
+                    num_frames: 4,
+                    timestamp: Some(Duration::from_millis(10)),
+                    metadata: Default::default(),
+                }))
+                .expect("queue a processed chunk");
+        }
+    }
+
+    /// Whether transcription was still on when the teardown's drain began.
+    static TRANSCRIBING_AT_DRAIN: AtomicBool = AtomicBool::new(false);
+
+    /// The teardown's pre-drain hook: the capture already reads stopping;
+    /// record whether transcription is still on, and only now start the
+    /// audio spine, which dispatches what was queued before the capture
+    /// ended.
+    fn start_the_spine_while_stopping(state: &AppState) {
+        assert_eq!(
+            state.status.snapshot().capture_state().phase,
+            events::CapturePhase::Stopping
+        );
+        TRANSCRIBING_AT_DRAIN.store(
+            state.is_transcribing.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        ensure_audio_pipeline_workers(state, &crate::speech::shared_test_app_handle())
+            .expect("start the audio spine");
+    }
+
+    /// Audio queued for transcription before a Stop is still delivered to
+    /// it: transcription ends after the pipeline's drain barrier, not when
+    /// the Stop is accepted (the capped review of `5c32e49`, blocker 1).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    // `_lock` is deliberately held across `.await`s to serialize process-global
+    // HOME mutation across tests on the single-threaded runtime.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_transcribes_the_audio_queued_before_it() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-drains-queued-speech");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        state
+            .capture_manager
+            .lock()
+            .expect("capture manager")
+            .insert_synthetic_handle("system", false);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
+        set_running_capture_pipeline_status(&state);
+        queue_speech_chunks(&state);
+        end_capture_test::arm_before_drain(start_the_spine_while_stopping);
+
+        stop_capture_impl(test_stop_everything(&state), &state)
+            .await
+            .expect("the Stop succeeds");
+
+        assert_eq!(
+            state.speech_audio_rx.try_iter().count(),
+            2,
+            "both chunks queued before the Stop reach transcription"
+        );
+        assert!(
+            TRANSCRIBING_AT_DRAIN.load(Ordering::SeqCst),
+            "transcription stays on until the drain"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.status.snapshot().transcription().is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same when the last source is lost instead of stopped.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    // `_lock` is deliberately held across `.await`s to serialize process-global
+    // HOME mutation across tests on the single-threaded runtime.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_lost_last_source_transcribes_the_audio_queued_before_it() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("source-loss-drains-queued-speech");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let lost = state
+            .capture_manager
+            .lock()
+            .expect("capture manager")
+            .insert_synthetic_handle("system", true);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
+        set_running_capture_pipeline_status(&state);
+        queue_speech_chunks(&state);
+        end_capture_test::arm_before_drain(start_the_spine_while_stopping);
+
+        reconcile_lost_capture_source("system", &lost, &state)
+            .await
+            .expect("reconciling the last source succeeds");
+
+        assert_eq!(
+            state.speech_audio_rx.try_iter().count(),
+            2,
+            "both chunks queued before the loss reach transcription"
+        );
+        assert!(
+            TRANSCRIBING_AT_DRAIN.load(Ordering::SeqCst),
+            "transcription stays on until the drain"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
 
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(&dir);

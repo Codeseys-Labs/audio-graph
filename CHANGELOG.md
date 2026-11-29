@@ -131,7 +131,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the recording indicator, the tray icon and the "Recording stopped"
   announcement wait until capture is idle; the snapshot says whether a
   stopping capture was recording, so a page reloaded during the teardown shows
-  it too. Every capture command carries the
+  it too. Audio captured before the Stop, or before the last source was lost,
+  is still transcribed. Every capture command carries the
   window's next command number: a late or repeated delivery of any of them,
   including a reloaded page's, never starts or ends anything a newer command
   of that window did not, and a Stop delivered late still ends what it was
@@ -148,7 +149,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays unknown until a status read that began after it, and an earlier
   Stop's reply never clears a later one's. The status is read every few
   seconds while a Stop is in flight. When the window shows another session,
-  or the snapshot also starts a new one, an ended capture lands without a
+  the snapshot also starts a new one, or the page was loaded after that
+  capture started (a reload during Stop), an ended capture lands without a
   "Finalizing…" row claiming its data is loaded. A partial transcript
   buffered before a new session is dropped, and the sample session opened
   before the first status read stays when nothing is recording. Stop ends

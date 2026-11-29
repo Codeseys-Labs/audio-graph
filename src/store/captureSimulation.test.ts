@@ -147,12 +147,21 @@ const productionRealm: RealmFactory = async (realm) => {
     useNativeCapture();
   });
   const store = () => useAudioGraphStore.getState();
-  // Each landing writes a new optimistic "Finalizing…" row.
+  // Each landing navigates to the ended session's Notes; a landing whose
+  // live data this realm held also writes an optimistic "Finalizing…" row.
   const landings: string[] = [];
+  const rows: string[] = [];
   const unsubscribe = useAudioGraphStore.subscribe((state, previous) => {
+    if (
+      state.nav !== previous.nav &&
+      state.nav.dest === "sessions" &&
+      state.nav.sessionId !== null
+    ) {
+      landings.push(state.nav.sessionId);
+    }
     const row = state.pendingFinalizingSession;
     if (row !== null && row !== previous.pendingFinalizingSession) {
-      landings.push(row.id);
+      rows.push(row.id);
     }
   });
   return {
@@ -175,6 +184,7 @@ const productionRealm: RealmFactory = async (realm) => {
         transcriptIds: state.transcriptSegments.map((segment) => segment.id),
         notesSession: state.materializedNotes?.session_id ?? null,
         landings: [...landings],
+        rows: [...rows],
         stopUnsent: state.stopsPending.some((stop) => stop.command === null),
       };
     },
@@ -1363,6 +1373,46 @@ describe("capture snapshot simulation: the re-check 7 findings", () => {
       ),
     );
     sim.close();
+  });
+});
+
+describe("capture snapshot simulation: the capped review of 5c32e49", () => {
+  it("blocker 2: a page reloaded during Stop lands on the ended session without a Finalizing row it has no data for", async () => {
+    const { sim, take, started } = await manual({
+      starts: 1,
+      stops: 1,
+      reloads: 1,
+    });
+    await started();
+    // The first page's Stop is accepted; its teardown is held.
+    await take("press Stop");
+    await take("deliver stop_capture");
+    // Reloaded while the teardown runs: the new page's first snapshot shows
+    // the capture stopping, and the teardown ends it afterwards.
+    await take("reload");
+    await take("subscribe");
+    await take("deliver capture_attach");
+    await take("reply capture_attach");
+    expect(sim.view().captureStatus).toBe("stopping");
+    await take("teardown");
+    await sim.drain();
+    const view = sim.view();
+    expect(view.captureStatus).toBe("idle");
+    expect(view.landings).toEqual(["session-0"]);
+    expect(view.rows).toEqual([]);
+    expect(useAudioGraphStore.getState().pendingFinalizingSession).toBeNull();
+    expect(await sim.invariantFailures()).toEqual([]);
+  });
+
+  it("blocker 2: the page that started and stopped the capture lands with its row", async () => {
+    const { sim, take, started } = await manual({ starts: 1, stops: 1 });
+    await started();
+    await take("press Stop");
+    await sim.drain();
+    const view = sim.view();
+    expect(view.landings).toEqual(["session-0"]);
+    expect(view.rows).toEqual(["session-0"]);
+    expect(await sim.invariantFailures()).toEqual([]);
   });
 });
 

@@ -3218,15 +3218,18 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // A committed capture ended since the applied snapshot, however it
     // ended: this window's Stop, the tray's, or its last source lost. The
     // window lands on its session once, from the snapshots alone, whatever
-    // it saw of that capture before. Its data is resident only if the store
-    // showed that live session and this snapshot does not reset it.
+    // it saw of that capture before. Its data is resident only if this realm
+    // started that capture (its attachment epoch: a realm loaded while the
+    // capture ran or stopped never held all of its data), the store showed
+    // that live session, and this snapshot does not reset it.
     const ended = captureEndedSince(previous, status);
     const landing =
       ended !== null
         ? captureEndLanding(
             state,
             ended.session_id,
-            !rotated &&
+            ended.id.epoch === state.captureEpoch &&
+              !rotated &&
               !state.samplePreviewActive &&
               state.loadedSessionId === null &&
               previous.session.id === ended.session_id,

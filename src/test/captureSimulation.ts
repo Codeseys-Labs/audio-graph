@@ -731,8 +731,9 @@ export class ModelBackend {
     const through = "through" in target ? target.through : this.newest();
     // Accepted: no start at or below it registers from now on, a pending
     // one is cancelled (stopping, uncommitted), and the committed capture
-    // it covers reads as stopping, without transcription, before anything
-    // is torn down.
+    // it covers reads as stopping before anything is torn down. Its
+    // transcription stays until the teardown drained the queued audio, as
+    // Rust's `end_capture` does.
     this.watermark = maxId(this.watermark, through);
     const pending = this.pending;
     const cancels =
@@ -747,7 +748,6 @@ export class ModelBackend {
     const accepts = phase === "running" && compareIds(shown, through) <= 0;
     if (accepts) {
       this.capture = { id: shown, phase: "stopping", committed: true };
-      this.transcription = null;
       this.teardown = { id: shown, waiters: [] };
     }
     this.publishIfChanged();
@@ -1099,10 +1099,15 @@ export interface RendererView {
   /** The session whose materialized notes are shown, if any. */
   notesSession: string | null;
   /**
-   * The sessions the window landed on after a capture ended (each with an
-   * optimistic "Finalizing…" row), in order, since this realm loaded.
+   * The sessions the window landed on (navigated to) after a capture ended,
+   * in order, since this realm loaded.
    */
   landings: string[];
+  /**
+   * The sessions given an optimistic "Finalizing…" row, in order: only
+   * landings whose live data this realm held.
+   */
+  rows: string[];
   /** A Stop was pressed and is not numbered yet (it waits for an attach). */
   stopUnsent: boolean;
 }
