@@ -573,6 +573,9 @@ describe("TokenUsagePanel", () => {
     //   3. Post-rotation get_current_session_usage returns a zeroed record
     //      for the new session.
     let postRotation = false;
+    // The New Session press is counted before its rotation is sent.
+    const issuedBefore = useAudioGraphStore.getState().sessionRotationsIssued;
+    let issuedAtSend: number | null = null;
     mocked.mockImplementation(async (cmd: string) => {
       switch (cmd) {
         case "get_current_session_usage":
@@ -619,6 +622,7 @@ describe("TokenUsagePanel", () => {
           } satisfies LifetimeUsage;
         case "new_session_cmd":
           postRotation = true;
+          issuedAtSend = useAudioGraphStore.getState().sessionRotationsIssued;
           return "fresh-session";
         case "get_pipeline_status":
           return postRotation ? rotated : undefined;
@@ -653,6 +657,9 @@ describe("TokenUsagePanel", () => {
     expect(mocked).toHaveBeenCalledWith("new_session_cmd", {
       command: { epoch: 1, seq: 1 },
     });
+    // The window now takes results only for the session it rotated to.
+    expect(useAudioGraphStore.getState().liveSessionId).toBe("fresh-session");
+    expect(issuedAtSend).toBe(issuedBefore + 1);
     expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
     expect(useAudioGraphStore.getState().transcriptSegments).toEqual([]);
     expect(useAudioGraphStore.getState().chatMessages).toEqual([]);

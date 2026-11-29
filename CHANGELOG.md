@@ -155,7 +155,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffered before a new session is dropped, and the sample session opened
   before the first status read stays when nothing is recording. Stop ends
   every source of a multi-source capture together, within one bound.
+- Clearing the chat now cancels chat requests still in flight. A cleared
+  question's reply is never shown, and its request is not sent when the
+  cancellation reaches it before dispatch; a request already being sent can
+  still reach the provider. Card answers run on. A
+  Clear that resumes after a newer one never cancels a chat started after
+  that newer Clear, and a Clear that cancels a chat speaking aloud stops its
+  playback before it returns. A chat whose stream goes quiet for 10 minutes
+  ends with a timeout, and a card answer whose save stalls frees its slot and
+  fails after 15 seconds; once abandoned it writes nothing, even after
+  waiting for another card's save; Approve, Dismiss and Clear on proposal
+  cards no longer run on the window's main thread, so a stuck save cannot
+  stop the window responding. Notes synthesis no longer holds up capture
+  stop, New Session or chat while the model runs, and drops notes made for a
+  session that rotated meanwhile, or still in flight when New Session is
+  pressed. At most two blocking model calls may be outstanding at once
+  (#550).
 - The Transcript view no longer hides everything before the last 200 segments, live or when a saved session is reloaded in Sessions. A notice says how many earlier segments are not shown, and a "Show earlier" button reveals them 200 at a time while keeping your place; a live session no longer scrolls under you while you read earlier text (#611).
+- After you rename a speaker, these use the new name instead of `Speaker N`
+  (#610): question notifications and their cards, the Notes panel's
+  Participants, the transcript the app returns live and for a stored session,
+  the transcript export, and the transcript sent with chat, notes synthesis,
+  card answers and live graph extraction. Notes, cards and chat answers written
+  before the rename keep the label they were written with (#257).
 - Keychain failures from the legacy credential backend now name the fix. On
   Linux a locked Secret Service collection, or an unlock prompt dismissed
   while reading, reports a locked store with an unlock step. A prompt dismissed

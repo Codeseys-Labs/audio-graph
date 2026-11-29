@@ -62,6 +62,7 @@ function resetStore() {
     agentStatus: null,
     agentProposals: [],
     liveAssistCards: [],
+    liveSessionId: null,
     speakers: [],
     backpressuredSources: [],
     persistenceQueueBackpressure: {},

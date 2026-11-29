@@ -3650,8 +3650,13 @@ export interface AudioGraphStore {
    */
   answerQuestionCard: (proposalId: string, auto?: boolean) => Promise<void>;
   clearTranscript: () => void;
-  /** Clear every frontend projection owned by the current session view. */
-  resetSessionView: () => void;
+  /**
+   * Clear every frontend projection owned by the current session view; a
+   * rotation names the live session it rotated to.
+   */
+  resetSessionView: (liveSessionId?: string) => void;
+  /** Count a New Session press, before its rotation is sent (#550). */
+  issueNewSession: () => void;
   loadSampleSessionPreview: (language?: string) => void;
   /**
    * Fetch the session seek-timeline for `sessionId` from the backend fold and
@@ -4064,6 +4069,19 @@ export interface AudioGraphStore {
    * ledger. Set by `loadSession`, cleared when a fresh live capture starts.
    */
   loadedSessionId: string | null;
+  /**
+   * The live session this window rotated to with New Session, or `null`
+   * while it has not rotated (its live session is the one the app started
+   * with). Results the backend tags with their session (an answered card,
+   * synthesized notes) are taken only for this session (#550).
+   */
+  liveSessionId: string | null;
+  /**
+   * The New Session presses this window has issued. A notes synthesis in
+   * flight at one is retired: its result is dropped whenever it arrives,
+   * even before the rotation's reply names the new session (#550).
+   */
+  sessionRotationsIssued: number;
   /**
    * The optimistic "finalizing" row for the just-stopped session (SHELL-R2,
    * plan §R2, ADR-0046), or `null` when no capture has stopped yet this session

@@ -128,6 +128,103 @@ impl ChatHistory {
     }
 }
 
+/// The chat requests in flight, from both chat commands, each with the
+/// chat-history generation it read. Clearing the chat cancels those of an
+/// older generation, never one that already read the cleared history's
+/// (#550). Card answers are not chat requests and are not here.
+#[derive(Clone, Default)]
+pub struct ChatRequests {
+    inner: Arc<Mutex<ChatRequestEntries>>,
+}
+
+#[derive(Default)]
+struct ChatRequestEntries {
+    next_key: u64,
+    entries: HashMap<u64, ChatRequestEntry>,
+}
+
+struct ChatRequestEntry {
+    generation: u64,
+    speaks: bool,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// What clearing the chat cancelled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClearedChats {
+    pub cancelled: usize,
+    /// One of them speaks its reply aloud.
+    pub speaking: bool,
+}
+
+impl ChatRequests {
+    /// Register `cancel` for a request that read the history at
+    /// `generation`, and `speaks` its reply aloud or not. Returns the key
+    /// [`Self::finish`] removes it by.
+    pub fn register(
+        &self,
+        generation: u64,
+        speaks: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> u64 {
+        let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let key = registry.next_key;
+        registry.next_key += 1;
+        registry.entries.insert(
+            key,
+            ChatRequestEntry {
+                generation,
+                speaks,
+                cancel,
+            },
+        );
+        key
+    }
+
+    pub fn finish(&self, key: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .remove(&key);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .is_empty()
+    }
+
+    /// Cancel and drop every request that read a generation older than
+    /// `generation`, the one a clear set. One that read it, or a newer one a
+    /// later clear set, is a chat after that clear and runs: a clear that
+    /// resumes after a newer one never cancels the newer one's chats.
+    pub fn cancel_older_generations(&self, generation: u64) -> ClearedChats {
+        let cancelled: Vec<ChatRequestEntry> = {
+            let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let stale: Vec<u64> = registry
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.generation < generation)
+                .map(|(key, _)| *key)
+                .collect();
+            stale
+                .into_iter()
+                .filter_map(|key| registry.entries.remove(&key))
+                .collect()
+        };
+        for entry in &cancelled {
+            entry.cancel.cancel();
+        }
+        ClearedChats {
+            cancelled: cancelled.len(),
+            speaking: cancelled.iter().any(|entry| entry.speaks),
+        }
+    }
+}
+
 /// Live projection job thread handles, keyed by `(kind, job_id)`
 /// (audio-graph-9cc1 / ADR-0045 decision 4, drain half).
 ///
@@ -221,19 +318,13 @@ pub struct AppState {
     /// entry on every exit path via an RAII guard, matched by BOTH `kind` and
     /// `job_id` — a same-kind follow-up job spawned before the finishing job's
     /// guard runs must never be mistaken for it and joined/dropped early.
-    /// `stop_capture_impl` drains this registry at Stop (see
-    /// `PROJECTION_JOB_FLUSH_TIMEOUT` in `commands.rs`), so a projection job
-    /// thread — Notes or Graph — can no longer outlive Stop the way the prior
-    /// fire-and-forget spawn allowed. This specifically closes the drain gap
-    /// for the Graph lane, whose backlog is unbounded by design during
-    /// continuous speech (ADR-0045 decision 4).
-    ///
-    /// Kept separate from `retired_session_workers`: that vec fences
-    /// Start/New Session while non-empty, but a live (not-yet-timed-out)
-    /// projection job is ordinary in-flight work, not a stop-time straggler.
-    /// Only handles that exceed the flush timeout spill into
-    /// `retired_session_workers`.
+    /// A transcribing user Stop gives these jobs a shared foreground grace.
+    /// Unfinished handles stay registered until the workers exit. The scheduler
+    /// gates patch publication by session and job id across resume and rotation.
+    /// Other shutdown paths drain the registry and retire timed-out handles.
     pub projection_job_workers: ProjectionJobRegistry,
+    // The Stop pass uses the same admitted provider and policy as this capture.
+    pub(crate) capture_projection_dispatch: Mutex<Option<crate::speech::ProjectionDispatchContext>>,
 
     /// Set at Stop, before the projection job registry above is drained
     /// (ADR-0045 decision 4). This seed only sets the flag; the deferred-retry
@@ -284,12 +375,20 @@ pub struct AppState {
     /// Priority executor for LLM-backed chat and background entity extraction.
     pub llm_executor: LlmExecutor,
 
+    /// Blocking executor calls outstanding from the commands, timed-out ones
+    /// still parked included; capped so repeated timeouts cannot pile up work
+    /// (#550).
+    pub blocking_llm_calls: Arc<crate::commands::BlockingLlmCalls>,
+
     /// Registry of in-flight streaming-chat requests keyed by `request_id`.
     /// `start_streaming_chat` inserts a `(request_id, CancellationToken)`
     /// pair; the stream task removes it on completion;
     /// `cancel_streaming_chat` removes-and-fires-the-token in one step
     /// (plan A3 / ADR-0006).
     pub stream_registry: StreamRegistry,
+
+    /// The chat requests in flight, which clearing the chat cancels (#550).
+    pub chat_requests: ChatRequests,
 
     /// TTS audio playback (Wave B / audio-graph-8d75 / ADR-0004 consumer).
     /// Owns a dedicated `std::thread` running the cpal `Stream`. Exposed as
@@ -326,6 +425,12 @@ pub struct AppState {
     /// and card write land. Unlike a `stream_registry` entry, cancelling the
     /// stream does not clear it; the answer task does, once it has finished.
     pub card_answer_in_flight: Arc<AtomicBool>,
+    /// The cards whose answer write has not returned yet. A write that
+    /// outlives its bound frees `card_answer_in_flight` (so rotation and
+    /// other cards proceed) but keeps its card here until it returns, and a
+    /// new attempt for that card is refused as `Busy` meanwhile, so two
+    /// writes of one card never run at once.
+    pub card_answer_writers: Arc<Mutex<HashSet<String>>>,
 
     // ── Audio capture infrastructure ────────────────────────────────────
     /// The capture manager (behind Mutex because AudioCaptureManager has &mut self methods).
@@ -601,6 +706,7 @@ pub(crate) use projection_apply::{PendingProjectionApply, ProjectionApplyCommand
 #[derive(Clone)]
 pub struct ProjectionRuntimeHandle {
     session_id: Arc<RwLock<String>>,
+    app_settings: Arc<RwLock<crate::settings::AppSettings>>,
     rotation_in_progress: Arc<AtomicBool>,
     pub(crate) transcript_publication: Arc<RwLock<()>>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
@@ -614,6 +720,7 @@ impl ProjectionRuntimeHandle {
         let session_id = session_id.into();
         Self {
             session_id: Arc::new(RwLock::new(session_id.clone())),
+            app_settings: Arc::default(),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
             transcript_publication: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(TranscriptLedger::new(session_id.clone()))),
@@ -622,6 +729,18 @@ impl ProjectionRuntimeHandle {
             ))),
             projection_event_writer: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Stop may admit a final job after the user has saved new settings.
+    /// Refuse during a settings write and when the captured provider has changed.
+    pub(crate) fn allows_stop_projection(&self, provider: &crate::settings::LlmProvider) -> bool {
+        self.app_settings.try_read().is_ok_and(|settings| {
+            settings.llm_provider == *provider
+                && (!provider.requires_cloud_content_transfer()
+                    || settings
+                        .privacy_mode
+                        .allows_session_cloud_content_transfer())
+        })
     }
 
     pub fn current_session_id(&self) -> String {
@@ -966,6 +1085,7 @@ impl AppState {
             projection_schedulers: Arc::new(Mutex::new(projection_schedulers)),
             projection_event_writer: Arc::new(Mutex::new(projection_event_writer)),
             projection_job_workers: Arc::new(Mutex::new(Vec::new())),
+            capture_projection_dispatch: Mutex::new(None),
             projection_lane_stopping: Arc::new(AtomicBool::new(false)),
             graph_snapshot: Arc::new(RwLock::new(GraphSnapshot::default())),
             graph_autosave_thread: Arc::new(Mutex::new(None)),
@@ -979,7 +1099,9 @@ impl AppState {
             openrouter_client,
             mistralrs_engine,
             llm_executor,
+            blocking_llm_calls: Arc::default(),
             stream_registry: StreamRegistry::new(),
+            chat_requests: ChatRequests::default(),
             audio_player: crate::playback::AudioPlayer::new(),
             chat_history: Arc::new(RwLock::new(ChatHistory::default())),
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
@@ -987,6 +1109,7 @@ impl AppState {
             agent_auto_answer_session_count: Arc::new(AtomicU64::new(0)),
             agent_auto_answer_last_dispatch_ms: Arc::new(AtomicU64::new(0)),
             card_answer_in_flight: Arc::new(AtomicBool::new(false)),
+            card_answer_writers: Arc::new(Mutex::new(HashSet::new())),
             capture_manager: Arc::new(Mutex::new(AudioCaptureManager::new())),
             pipeline_tx,
             pipeline_rx,
@@ -1031,9 +1154,28 @@ impl AppState {
         }
     }
 
+    /// The live session's id and epoch, read together from the status
+    /// snapshot: a rotation changes both in one publish, so this pair names
+    /// exactly one session.
+    pub fn current_session(&self) -> (String, u64) {
+        self.status.read(|status| {
+            let session = status.session();
+            (session.id.clone(), session.epoch)
+        })
+    }
+
+    /// Whether an answer write of `card_id` has not returned yet.
+    pub fn card_answer_writer_active(&self, card_id: &str) -> bool {
+        self.card_answer_writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(card_id)
+    }
+
     pub fn projection_runtime_handle(&self) -> ProjectionRuntimeHandle {
         ProjectionRuntimeHandle {
             session_id: self.session_id.clone(),
+            app_settings: self.app_settings.clone(),
             rotation_in_progress: self.rotation_in_progress.clone(),
             transcript_publication: self.transcript_publication.clone(),
             transcript_ledger: self.transcript_ledger.clone(),
@@ -1186,6 +1328,7 @@ impl AppState {
             // channel left is `reseed_coverage_heads`, fed by
             // `derive_coverage_heads` over the accepted `projection_patches`
             // log, not this snapshot.
+            schedulers.supersede_stop_pass();
             crate::persistence::save_scheduler_queue_state(&prev, &schedulers.snapshot_queue());
             schedulers.reset(new_session_id);
         }
@@ -1195,6 +1338,10 @@ impl AppState {
         // a Stop would carry the latched `true` forward into the new
         // session, permanently disabling the deferred-retry lane (ADR-0045
         // decision 3) that is documented to poll this flag.
+        self.capture_projection_dispatch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         self.projection_lane_stopping.store(false, Ordering::SeqCst);
         {
             let mut transcript = match self.transcript_buffer.write() {
