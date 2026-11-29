@@ -113,7 +113,7 @@ fn default_soniox_model() -> String {
 // AWS credential source
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum AwsCredentialSource {
     #[serde(rename = "default_chain")]
@@ -505,7 +505,7 @@ fn default_temperature() -> f32 {
 // LLM provider
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type")]
 pub enum LlmProvider {
     #[serde(rename = "local_llama")]

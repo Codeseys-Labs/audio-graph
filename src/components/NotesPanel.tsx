@@ -18,6 +18,7 @@ import { useTranslation } from "react-i18next";
 import {
   useReviewSessionId,
   useSessionView,
+  useTranscriptView,
 } from "../session/SessionViewProvider";
 import { useActiveGraphSnapshot } from "../session/useActiveGraphSnapshot";
 import { useAudioGraphStore } from "../store";
@@ -27,6 +28,7 @@ import type {
   MaterializedNote,
   ProjectionPatch,
 } from "../types";
+import { joinSpeakerTimelineToTranscript } from "../utils/speakerTimeline";
 import Button from "./Button";
 import Icon from "./Icon";
 import IconButton from "./IconButton";
@@ -118,6 +120,8 @@ function NotesPanelView({
     materializedNotes,
     sessionProjectionEvents: projectionEvents,
   } = useSessionView();
+  // The speaker timeline the transcript lens joins; see `LiveTranscript`.
+  const { diarizationSpanRevisions } = useTranscriptView();
   // Merged snapshot, not raw `graphSnapshot` — see the comment in
   // `useNotesSynthesis`. Entity chips (Questions/Tasks/Decisions/
   // Topics) and the Person-node participant fallback below must read the
@@ -178,10 +182,14 @@ function NotesPanelView({
         )
         .sort(byMention);
 
-    // Participants: prefer diarized speakers from the transcript; fall back to
-    // Person nodes from the graph.
+    // Participants: prefer diarized speakers from the transcript, under the
+    // names the speaker timeline gives them; fall back to Person nodes from
+    // the graph.
     const speakers = new Set<string>();
-    for (const seg of segments) {
+    for (const seg of joinSpeakerTimelineToTranscript(
+      segments,
+      diarizationSpanRevisions,
+    )) {
       if (seg.speaker_label) speakers.add(seg.speaker_label);
     }
     const participants =
@@ -194,7 +202,7 @@ function NotesPanelView({
       decisions: ofType("Decision"),
       topics: ofType("Topic", "Organization", "Product", "Event"),
     };
-  }, [segments, graph]);
+  }, [segments, diarizationSpanRevisions, graph]);
 
   // Issue #255 (ADR-0025 §2): a soft-invalidated note (`valid_until_ms`
   // set by an `invalidate_note` op) is hidden from the live panel but
