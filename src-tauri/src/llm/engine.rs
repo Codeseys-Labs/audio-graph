@@ -814,6 +814,14 @@ fn run_streaming_inference(
     )
 }
 
+#[cfg(any(test, feature = "llm-llama"))]
+fn generation_positions(prompt_len: i32, max_tokens: u32) -> std::ops::Range<i32> {
+    // max_tokens is an upper bound. Keep the whole sequence length representable
+    // by llama.cpp, including the positions already occupied by the prompt.
+    let budget = i32::try_from(max_tokens).unwrap_or(i32::MAX);
+    prompt_len..prompt_len.saturating_add(budget)
+}
+
 #[cfg(feature = "llm-llama")]
 #[allow(clippy::type_complexity)]
 fn run_inference_inner(
@@ -859,7 +867,7 @@ fn run_inference_inner(
     let mut decoder = encoding_rs::UTF_8.new_decoder();
 
     // The prompt occupies KV positions [0, prompt_len); each generated token
-    // continues from there. Deriving the absolute position from the loop index
+    // continues from there. Using the absolute position
     // (rather than a stale/zero batch position) is required — appending at a
     // position that collides with the prompt's KV entries makes `llama_decode`
     // fail with ret=-1.
@@ -871,7 +879,7 @@ fn run_inference_inner(
 
     // Leaving the loop any way but the stop token means the budget ran out.
     let mut finish_reason = FinishReason::Length;
-    for i in 0..max_tokens as i32 {
+    for position in generation_positions(prompt_len, max_tokens) {
         if cancel.is_some_and(|token| token.is_cancelled()) {
             return Ok(InferenceRun::Cancelled { full_text: output });
         }
@@ -902,7 +910,7 @@ fn run_inference_inner(
 
         batch.clear();
         batch
-            .add(new_token, prompt_len + i, &[0], true)
+            .add(new_token, position, &[0], true)
             .map_err(|_| engine_failure(Code::Internal))?;
 
         ctx.decode(&mut batch)
@@ -1043,17 +1051,13 @@ mod model_backed_tests {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "llm-llama"))]
-const LLAMA_UNAVAILABLE: &str = "Local llama.cpp LLM is not included in this build (cloud-only). Use a cloud \
-     LLM provider, or rebuild with the `local-ml` / `llm-llama` feature.";
-
-#[cfg(not(feature = "llm-llama"))]
 #[derive(Clone)]
 pub struct LlmEngine;
 
 #[cfg(not(feature = "llm-llama"))]
 impl LlmEngine {
     pub fn new(_model_path: &str) -> Result<Self, String> {
-        Err(LLAMA_UNAVAILABLE.to_string())
+        Err(engine_failure(Code::Unsupported).to_string())
     }
     pub fn is_loaded(&self) -> bool {
         false
@@ -1087,6 +1091,30 @@ impl LlmEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_positions_clamp_large_budgets_without_wrapping() {
+        assert_eq!(generation_positions(3, 2).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(generation_positions(3, 0).next(), None);
+        for limit in [1 << 31, u32::MAX, i32::MAX as u32] {
+            assert_eq!(generation_positions(3, limit).next(), Some(3));
+            assert_eq!(
+                generation_positions(i32::MAX - 2, limit)
+                    .take(3)
+                    .collect::<Vec<_>>(),
+                [i32::MAX - 2, i32::MAX - 1]
+            );
+        }
+    }
+
+    #[cfg(not(feature = "llm-llama"))]
+    #[test]
+    fn cloud_only_constructor_reports_unsupported() {
+        assert_eq!(
+            LlmEngine::new("meadow").err().as_deref(),
+            Some("runtime/unsupported")
+        );
+    }
 
     #[test]
     fn malformed_extraction_output_never_leaves_the_engine() {
