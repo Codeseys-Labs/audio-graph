@@ -99,7 +99,7 @@ impl AsrSessionStop {
         self.0.store(0, Ordering::SeqCst);
     }
 
-    async fn wait_for_backoff(&self, delay: Duration) {
+    async fn wait_for_stop_or_timeout(&self, delay: Duration) {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         while self.reason().is_none() {

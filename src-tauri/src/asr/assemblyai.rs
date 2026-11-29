@@ -1094,7 +1094,7 @@ async fn session_task_with_backoff(
                     });
 
                     stop_signal
-                        .wait_for_backoff(backoff_duration(backoff))
+                        .wait_for_stop_or_timeout(backoff_duration(backoff))
                         .await;
                     if stop_signal.reason().is_some() {
                         continue;
