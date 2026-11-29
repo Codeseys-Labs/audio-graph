@@ -23762,15 +23762,20 @@ mod tests {
         let readiness = apply_local_model_readiness_from_dir(descriptor, &models_dir, base);
 
         assert_eq!(readiness.status, ProviderReadinessStatus::Unchecked);
-        assert!(readiness.message.contains("Local model files ready: 1/3"));
+        assert!(matches!(
+            readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 1,
+                total: 3,
+                ..
+            }
+        ));
         let runtime = readiness.runtime.expect("moonshine runtime readiness");
         assert_eq!(runtime.status, ProviderRuntimeReadinessStatus::LoadFailed);
         assert_eq!(
             runtime.model_id.as_deref(),
             Some(crate::models::MOONSHINE_SMALL_STREAMING_EN)
         );
-        assert!(runtime.message.contains("native runtime load failed"));
-        assert!(runtime.message.contains("not linked"));
         assert_eq!(
             descriptor.status,
             crate::provider_registry::ProviderStatus::Planned
@@ -23818,7 +23823,20 @@ mod tests {
             missing_runtime.status,
             ProviderRuntimeReadinessStatus::ModelMissing
         );
-        assert!(missing_readiness.message.contains("Missing:"));
+        assert_eq!(
+            missing_readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 0,
+                total: 3,
+                missing: vec![
+                    crate::models::MOONSHINE_SMALL_STREAMING_EN.to_string(),
+                    crate::models::MOONSHINE_MEDIUM_STREAMING_EN.to_string(),
+                    crate::models::MOONSHINE_TINY_STREAMING_EN.to_string()
+                ],
+                invalid: Vec::new(),
+                planned: true,
+            }
+        );
 
         let invalid_models_dir = std::env::temp_dir().join(format!(
             "audiograph-moonshine-invalid-probe-skip-{}",
@@ -23855,11 +23873,18 @@ mod tests {
             invalid_runtime.status,
             ProviderRuntimeReadinessStatus::ModelMissing
         );
-        assert!(invalid_readiness.message.contains("Invalid:"));
-        assert!(
-            invalid_readiness
-                .message
-                .contains(crate::models::MOONSHINE_SMALL_STREAMING_EN)
+        assert_eq!(
+            invalid_readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 0,
+                total: 3,
+                missing: vec![
+                    crate::models::MOONSHINE_MEDIUM_STREAMING_EN.to_string(),
+                    crate::models::MOONSHINE_TINY_STREAMING_EN.to_string()
+                ],
+                invalid: vec![crate::models::MOONSHINE_SMALL_STREAMING_EN.to_string()],
+                planned: true,
+            }
         );
 
         let _ = std::fs::remove_dir_all(missing_models_dir);
@@ -23895,21 +23920,26 @@ mod tests {
                 assert_eq!(summary.ready, 1);
                 assert_eq!(probe_models_dir, models_dir.as_path());
                 Some(LocalRuntimeProbeOutcome::LoadFailed {
-                    message: "failed to load Moonshine shared library".to_string(),
                     model_id: Some(crate::models::MOONSHINE_SMALL_STREAMING_EN.to_string()),
                 })
             },
         );
 
         assert_eq!(readiness.status, ProviderReadinessStatus::Unchecked);
-        assert!(readiness.message.contains("Local model files ready: 1/3"));
+        assert!(matches!(
+            readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 1,
+                total: 3,
+                ..
+            }
+        ));
         let runtime = readiness.runtime.expect("moonshine runtime readiness");
         assert_eq!(runtime.status, ProviderRuntimeReadinessStatus::LoadFailed);
         assert_eq!(
             runtime.model_id.as_deref(),
             Some(crate::models::MOONSHINE_SMALL_STREAMING_EN)
         );
-        assert!(runtime.message.contains("shared library"));
         assert_eq!(
             descriptor.status,
             crate::provider_registry::ProviderStatus::Planned,
@@ -24129,7 +24159,19 @@ mod tests {
             missing_runtime.status,
             ProviderRuntimeReadinessStatus::ModelMissing
         );
-        assert!(missing_readiness.message.contains("Missing:"));
+        assert_eq!(
+            missing_readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 0,
+                total: 2,
+                missing: vec![
+                    crate::models::DIAR_SEG_PYANNOTE_DIR.to_string(),
+                    crate::models::DIAR_EMB_TITANET_FILENAME.to_string()
+                ],
+                invalid: Vec::new(),
+                planned: true,
+            }
+        );
 
         let invalid_models_dir = std::env::temp_dir().join(format!(
             "audiograph-clustering-invalid-probe-skip-{}",
@@ -24169,7 +24211,19 @@ mod tests {
             invalid_runtime.status,
             ProviderRuntimeReadinessStatus::ModelMissing
         );
-        assert!(invalid_readiness.message.contains("Invalid:"));
+        assert_eq!(
+            invalid_readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 0,
+                total: 2,
+                missing: Vec::new(),
+                invalid: vec![
+                    crate::models::DIAR_SEG_PYANNOTE_DIR.to_string(),
+                    crate::models::DIAR_EMB_TITANET_FILENAME.to_string()
+                ],
+                planned: true,
+            }
+        );
 
         let _ = std::fs::remove_dir_all(missing_models_dir);
         let _ = std::fs::remove_dir_all(invalid_models_dir);
@@ -24202,20 +24256,25 @@ mod tests {
                 assert_eq!(summary.total, 2);
                 assert_eq!(probe_models_dir, models_dir.as_path());
                 Some(LocalRuntimeProbeOutcome::LoadFailed {
-                    message: "failed to load sherpa-onnx diarization".to_string(),
                     model_id: Some(model_id.clone()),
                 })
             },
         );
 
         assert_eq!(readiness.status, ProviderReadinessStatus::Unchecked);
-        assert!(readiness.message.contains("Local model files ready: 2/2"));
+        assert!(matches!(
+            readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 2,
+                total: 2,
+                ..
+            }
+        ));
         let runtime = readiness
             .runtime
             .expect("clustering diarization runtime readiness");
         assert_eq!(runtime.status, ProviderRuntimeReadinessStatus::LoadFailed);
         assert_eq!(runtime.model_id.as_deref(), Some(model_id.as_str()));
-        assert!(runtime.message.contains("sherpa-onnx"));
 
         let healthy_base = base_provider_readiness(
             descriptor,
@@ -24269,18 +24328,20 @@ mod tests {
         let readiness = apply_local_model_readiness_from_dir(descriptor, &models_dir, base);
 
         assert_eq!(readiness.status, ProviderReadinessStatus::Unchecked);
-        assert!(readiness.message.contains("Local model files ready: 2/2"));
+        assert!(matches!(
+            readiness.note,
+            ProviderReadinessNote::LocalModels {
+                ready: 2,
+                total: 2,
+                ..
+            }
+        ));
         let runtime = readiness
             .runtime
             .expect("clustering diarization runtime readiness");
         assert_eq!(runtime.status, ProviderRuntimeReadinessStatus::LoadFailed);
         let model_id = diarization_clustering_runtime_model_id();
         assert_eq!(runtime.model_id.as_deref(), Some(model_id.as_str()));
-        assert!(
-            runtime
-                .message
-                .contains("Clustering diarization runtime load failed")
-        );
 
         let _ = std::fs::remove_dir_all(models_dir);
     }
