@@ -54,6 +54,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useReviewStore } from "../session/reviewStore";
 import { SessionViewProvider } from "../session/SessionViewProvider";
@@ -714,10 +715,17 @@ function ReviewLockedNotice({ message }: { message: string }) {
  */
 const SynthesisContext = createContext<NotesSynthesisController | null>(null);
 
-function ResidentSynthesisScope({ children }: { children: ReactNode }) {
+function ResidentSynthesisScope({
+  headerActions,
+  children,
+}: {
+  headerActions: HTMLDivElement | null;
+  children: ReactNode;
+}) {
   const synthesis = useNotesSynthesis();
   return (
     <SynthesisContext.Provider value={synthesis}>
+      {headerActions && createPortal(<SummaryMenu />, headerActions)}
       {children}
     </SynthesisContext.Provider>
   );
@@ -818,6 +826,9 @@ function SessionDetail({
     liveRunning ? "transcript" : "notes",
   );
   const [askOpen, setAskOpen] = useState(false);
+  const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(
+    null,
+  );
 
   // What reads the BACKEND's current buffers or the global store, and so needs
   // the global store to hold THIS row's data: Ask and "Generate prose summary"
@@ -940,7 +951,21 @@ function SessionDetail({
   const canAsk = askAvailable(lens) && globalHoldsRow;
   const sessionIdForRoute = samplePreviewActive ? null : (row?.id ?? null);
 
-  const detail = (
+  const lensBody =
+    lens === "route" ? (
+      <SessionDataRoutePanel sessionId={sessionIdForRoute} />
+    ) : reviewLensId !== null ? (
+      <SessionViewProvider
+        reviewSessionId={reviewLensId}
+        reviewLens={lens === "transcript" ? null : lens}
+      >
+        <LensBody lens={lens} reviewed />
+      </SessionViewProvider>
+    ) : (
+      <LensBody lens={lens} reviewed={false} />
+    );
+
+  return (
     <section
       aria-label={t("sessions.detail")}
       className="flex flex-1 min-w-0 flex-col overflow-hidden"
@@ -958,7 +983,10 @@ function SessionDetail({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-(--space-3) shrink-0">
+        <div
+          ref={setHeaderActions}
+          className="flex items-center gap-(--space-3) shrink-0"
+        >
           <button
             type="button"
             className="ag-btn-micro"
@@ -969,7 +997,6 @@ function SessionDetail({
           >
             <Icon name="chat" size={14} /> {t("sessions.ask")}
           </button>
-          {synthesisOffered && <SummaryMenu />}
         </div>
       </div>
 
@@ -1010,19 +1037,14 @@ function SessionDetail({
           aria-labelledby={`sessions-lens-tab-${lens}`}
           className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
         >
-          {lens !== "route" &&
-            (reviewLensId !== null ? (
-              <SessionViewProvider
-                reviewSessionId={reviewLensId}
-                reviewLens={lens === "transcript" ? null : lens}
-              >
-                <LensBody lens={lens} reviewed />
-              </SessionViewProvider>
-            ) : (
-              <LensBody lens={lens} reviewed={false} />
-            ))}
-          {lens === "route" && (
-            <SessionDataRoutePanel sessionId={sessionIdForRoute} />
+          {/* Loading the row removes the resident controller. Keep its scope
+              below the tabs so a press and release still hit the same button. */}
+          {synthesisOffered ? (
+            <ResidentSynthesisScope headerActions={headerActions}>
+              {lensBody}
+            </ResidentSynthesisScope>
+          ) : (
+            lensBody
           )}
         </div>
         {canAsk && askOpen && (
@@ -1032,11 +1054,6 @@ function SessionDetail({
         )}
       </div>
     </section>
-  );
-  return synthesisOffered ? (
-    <ResidentSynthesisScope>{detail}</ResidentSynthesisScope>
-  ) : (
-    detail
   );
 }
 

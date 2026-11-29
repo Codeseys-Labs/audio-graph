@@ -106,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the selected Sessions lens open when the just-stopped session finishes loading during a tab click (#629).
 - Capture starts as one all-or-nothing aggregate (#141). Every selected source
   must acknowledge before capture reports Running. One failing source stops
   and joins the others, and leaves no movement-ledger row and no capture or
