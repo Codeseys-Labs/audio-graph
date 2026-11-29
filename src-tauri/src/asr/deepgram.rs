@@ -38,7 +38,9 @@ use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsReader, AsrWsWriteGuard, AsrWsWriter};
 use crate::events::{DiarizationSpanRevisionPayload, DiarizationSpanStability};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{
@@ -308,6 +310,8 @@ const KEEPALIVE_PAYLOAD: &str = r#"{"type":"KeepAlive"}"#;
 /// because: p99 = Xms over N stop-captures on dates …" comment, the same way
 /// `TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT` was tuned.
 const DEEPGRAM_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(900);
+const DEEPGRAM_STOP_BUDGET: Duration =
+    DEEPGRAM_CLOSE_DRAIN_TIMEOUT.saturating_add(Duration::from_millis(500));
 
 enum AudioCmd {
     /// Raw i16 LE PCM bytes ready to send as a binary frame.
@@ -641,7 +645,7 @@ impl DeepgramStreamingClient {
         // already inside a *different* tokio runtime; see the
         // `session_done_rx` field doc comment.
         if let Some(done_rx) = self.session_done_rx.take() {
-            match done_rx.recv_timeout(DEEPGRAM_CLOSE_DRAIN_TIMEOUT + Duration::from_millis(500)) {
+            match done_rx.recv_timeout(DEEPGRAM_STOP_BUDGET) {
                 Ok(()) => {
                     log::debug!("DeepgramStreamingClient: session task finished draining");
                 }
@@ -1220,14 +1224,14 @@ async fn session_task_with_backoff(
         run_io_entries,
     } = ctx;
 
-    let mut writer = initial_writer;
-    let mut reader = initial_reader;
+    let mut socket = Some((initial_writer, initial_reader));
     let mut reconnect_attempts: u32 = 0;
     let flux = uses_flux_endpoint(&config.model);
     let mut reopened = false;
+    let mut answers_pings = false;
     let write_guard = AsrWsWriteGuard::new("asr.deepgram", config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -1261,8 +1265,11 @@ async fn session_task_with_backoff(
             &write_guard,
             Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
             on_flux_connected,
+            &mut answers_pings,
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         // Any fresh disconnect resets to the "actively down" state so
         // `send_audio()` correctly starts rejecting while we recover.
@@ -1384,16 +1391,17 @@ async fn session_task_with_backoff(
                     // v1 accepts its query parameters on upgrade. Flux also
                     // confirms each session with a Connected frame.
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             reopened = true;
                             if !flux {
                                 connected.store(true, Ordering::SeqCst);
@@ -1457,7 +1465,7 @@ async fn drain_after_terminal(
         tokio::select! {
             _ = &mut sleep => {
                 log::info!(
-                    "Deepgram: close-drain deadline ({deadline:?}) elapsed before server Close"
+                    "Deepgram: close-drain deadline elapsed before server Close"
                 );
                 return None;
             }
@@ -1517,7 +1525,7 @@ async fn run_io(
     event_tx: &crossbeam_channel::Sender<DeepgramEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
         writer,
@@ -1529,6 +1537,7 @@ async fn run_io(
         write_guard,
         Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
         None::<fn()>,
+        &mut false,
     )
     .await
 }
@@ -1541,12 +1550,15 @@ async fn run_io_with_keepalive_interval(
     event_tx: &crossbeam_channel::Sender<DeepgramEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_flux_connected: Option<impl FnOnce()>,
+    answers_pings: &mut bool,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::learn_control_pong(answers_pings);
     let mut last_outbound = tokio::time::Instant::now();
     let setup_wait = stop_signal.wait_for_stop_or_timeout(super::SESSION_SETUP_TIMEOUT);
     tokio::pin!(setup_wait);
@@ -1628,16 +1640,17 @@ async fn run_io_with_keepalive_interval(
                         // flush, silently dropping the last utterance's
                         // words — live-evidenced by protected-provider-smoke
                         // run 32404655072).
-                        let _ = write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                        if matches!(write_guard.send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new()).await,
+                            Err(super::transport::AsrTransportWriteError::Abandoned(_))) {
+                            return DisconnectKind::UserRequested;
+                        }
                         let terminal = drain_after_terminal(
                             reader,
                             event_tx,
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = writer.close().await;
+                        write_guard.close_after_drain(writer, DEEPGRAM_STOP_BUDGET).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1652,16 +1665,17 @@ async fn run_io_with_keepalive_interval(
                         // window as the explicit Stop arm above: the
                         // CloseStream flush defect applies here too
                         // (audio-graph-653a).
-                        let _ = write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                        if matches!(write_guard.send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new()).await,
+                            Err(super::transport::AsrTransportWriteError::Abandoned(_))) {
+                            return DisconnectKind::WriterEnded;
+                        }
                         let terminal = drain_after_terminal(
                             reader,
                             event_tx,
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = writer.close().await;
+                        write_guard.close_after_drain(writer, DEEPGRAM_STOP_BUDGET).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1673,13 +1687,20 @@ async fn run_io_with_keepalive_interval(
             }
 
             // Reader side: inbound frame from Deepgram.
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), !awaiting_flux) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     // Reader stream ended without a Close frame — treat as a
                     // network-layer drop.
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received_ws(&result);
                 match result {
                     Ok(Message::Text(text)) => {
                         if let Some(message) = process_server_message_with_acceptance(&text, event_tx, &mut on_flux_connected) {
@@ -1727,7 +1748,7 @@ async fn run_io_with_keepalive_interval(
             }
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), write_guard.close(writer)).await;
     if stop_signal.reason() == Some(AsrStopReason::UserRequested) {
         DisconnectKind::UserRequested
     } else {
@@ -2217,6 +2238,9 @@ fn f32_to_i16_le_bytes(samples: &[f32]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[path = "stop_drain.rs"]
+    mod stop_drain;
+
     #[test]
     fn exact_credit_exhaustion_is_terminal() {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -2454,6 +2478,7 @@ mod tests {
                     &write_guard,
                     keepalive_interval,
                     None::<fn()>,
+                    &mut false,
                 )
                 .await;
                 let diagnostic = match disconnect {
@@ -3685,6 +3710,7 @@ mod tests {
                     &write_guard,
                     Duration::from_millis(20),
                     None::<fn()>,
+                    &mut false,
                 )
                 .await
             }
@@ -4528,6 +4554,165 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_audio_write_reconnects_and_sends_only_the_next_chunk() {
+        exercise_stalled_write(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_ends_worker_inside_stalled_audio_write() {
+        exercise_stalled_write(true).await;
+    }
+
+    async fn exercise_stalled_write(stop: bool) {
+        let (client, _nonreading_peer) = ws_fixture::backpressured_pair().await;
+        let (writer, reader) = client.split();
+        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+        audio.send(AudioCmd::Chunk(vec![0; 1024 * 1024])).unwrap();
+        audio.send(AudioCmd::Chunk(b"meadow".to_vec())).unwrap();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let stop_signal = Arc::new(AsrSessionStop::default());
+        let recovery = if stop {
+            None
+        } else {
+            Some(
+                ws_fixture::spawn_scripted_server(vec![
+                    ws_fixture::ServerStep::expect_binary(b"meadow".to_vec()),
+                    ws_fixture::ServerStep::send_text(
+                        r#"{"type":"Error","code":"ASR_PAYMENT_REQUIRED"}"#,
+                    ),
+                ])
+                .await,
+            )
+        };
+        let recovery_url = recovery.as_ref().map(|(url, _)| url.clone());
+        let worker = session_task_with_backoff(
+            DeepgramSessionCtx {
+                writer,
+                reader,
+                audio_rx,
+                event_tx,
+                config: test_config("nova-3"),
+                connected: Arc::default(),
+                disconnected_emitted: Arc::default(),
+                stop_signal: stop_signal.clone(),
+                pending_chunks: pending.clone(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(move |config| {
+                    let url = recovery_url.clone().expect("Stop must end the worker");
+                    Box::pin(async move { open_ws_url(&config, &url).await })
+                })),
+            },
+            |_| Duration::ZERO,
+            tokio::time::Instant::now,
+        );
+        tokio::pin!(worker);
+        // The next queued command is immediately ready. Polling until the
+        // first is consumed, but the second is untouched, locates the stall.
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
+        if stop {
+            stop_signal.request(AsrStopReason::UserRequested);
+            audio.send(AudioCmd::Stop).unwrap();
+        }
+        let watchdog = if stop {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(6)
+        };
+        tokio::time::timeout(watchdog, worker)
+            .await
+            .expect("stalled worker did not finish");
+        let events: Vec<_> = events.try_iter().collect();
+        if let Some((_, recovered)) = recovery {
+            recovered.await.unwrap();
+            assert_eq!(pending.load(Ordering::SeqCst), 0);
+            assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected,
+                DeepgramEvent::Reconnecting { attempt: 1, reason: AsrReconnectReason::ConnectionLost, .. },
+                DeepgramEvent::Reconnected, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }]
+                if *message == websocket_diagnostic(Code::CapacityExhausted)));
+        } else {
+            assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected]));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inbound_silence_despite_writable_audio_runs_the_reconnect_ladder() {
+        exercise_quiet_peer(true).await;
+    }
+
+    #[tokio::test]
+    async fn silent_peer_that_never_answers_probes_stays_connected_until_stop() {
+        exercise_quiet_peer(false).await;
+    }
+
+    async fn exercise_quiet_peer(answers_once: bool) {
+        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        audio.send(AudioCmd::Chunk(b"river".to_vec())).unwrap();
+        let counter = pending.clone();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (url, peer) = ws_fixture::spawn_server(move |mut socket| async move {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == b"river"));
+            let mut answer = answers_once;
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Ping(_))) if answer => { socket.flush().await.unwrap(); answer = false; }
+                    Some(Ok(Message::Ping(_))) => break,
+                    Some(Ok(Message::Text(_))) => {} // Deepgram idle keepalive
+                    _ => panic!("expected liveness probe"),
+                }
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            audio.send(AudioCmd::Chunk(b"grove".to_vec())).unwrap();
+            if !answers_once {
+                // Remain silent past the ten-second grace. Stop must still reach this socket.
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                let _ = audio.send(AudioCmd::Stop);
+            }
+            // No further poll: tungstenite must not flush its automatic Pong.
+            released.await.unwrap();
+        }).await;
+        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+        let worker = session_task_with_backoff(
+            DeepgramSessionCtx {
+                writer,
+                reader,
+                audio_rx,
+                event_tx,
+                pending_chunks: pending.clone(),
+                config: test_config("nova-3"),
+                connected: Arc::default(),
+                stop_signal: Arc::default(),
+                disconnected_emitted: Arc::default(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(|_| {
+                    Box::pin(async { Err(websocket_diagnostic(Code::CredentialRejected)) })
+                })),
+            },
+            |_| Duration::ZERO,
+            tokio::time::Instant::now,
+        );
+        tokio::time::timeout(Duration::from_secs(55), worker)
+            .await
+            .expect("silent peer was never detected");
+        release.send(()).unwrap();
+        peer.await.unwrap();
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
+        if !answers_once {
+            assert!(matches!(
+                events.try_iter().collect::<Vec<_>>().as_slice(),
+                [DeepgramEvent::Disconnected]
+            ));
+            return;
+        }
+        assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [
+            DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, reason: AsrReconnectReason::ConnectionLost, .. },
+            DeepgramEvent::Error { message }] if *message == websocket_diagnostic(Code::CredentialRejected)));
     }
 
     #[tokio::test(flavor = "current_thread")]

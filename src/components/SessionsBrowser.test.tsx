@@ -524,6 +524,62 @@ describe("SessionsBrowser component", () => {
   // (the `App.test.tsx` degradation-notice pattern) proving the typed
   // `artifact_too_large` refusal renders as a plain notice — never a blank
   // panel — and that the transcript lens next to it is unaffected.
+  // #611: the Transcript lens mounts only the tail window of a long session;
+  // the earlier segments must stay reachable from the first one.
+  it("lets the Transcript lens reach every saved segment of a session longer than the render window", async () => {
+    seed([makeSession({ id: "long-one", title: "Long One" })]);
+    const transcript = Array.from({ length: 388 }, (_, i) => ({
+      id: `seg-${i}`,
+      source_id: "system-default",
+      speaker_id: null,
+      speaker_label: null,
+      text: `saved line ${i}`,
+      start_time: i,
+      end_time: i + 1,
+      confidence: 1,
+    }));
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_sessions")
+        return useAudioGraphStore.getState().sessions;
+      if (cmd === "load_session") {
+        return {
+          transcript,
+          graph: {
+            nodes: [],
+            links: [],
+            stats: { total_nodes: 0, total_edges: 0, total_episodes: 0 },
+          },
+        };
+      }
+      if (cmd === "load_session_notes_artifacts_cmd") {
+        return { notes: null, projection_events: [] };
+      }
+      if (cmd === "load_session_graph_artifact_cmd") return null;
+      if (cmd === "build_session_timeline_cmd")
+        return { entries: [], total_count: 0 };
+      return null;
+    });
+    render(<SessionsBrowser />);
+
+    fireEvent.click(await screen.findByTestId("session-select-long-one"));
+    fireEvent.click(await screen.findByRole("tab", { name: /^transcript$/i }));
+
+    expect(await screen.findByText("saved line 387")).toBeInTheDocument();
+    expect(screen.queryByText("saved line 0")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("188 earlier segments are not shown."),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show 188 earlier segments" }),
+    );
+    expect(screen.getByText("saved line 0")).toBeInTheDocument();
+    expect(screen.getByText("saved line 387")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/earlier segments? (is|are) not shown/i),
+    ).not.toBeInTheDocument();
+  });
+
   it("renders the artifact refusal notice when the Notes lens's fetch is refused by the byte ceiling", async () => {
     seed([makeSession({ id: "too-big", title: "Too Big" })]);
     mockedInvoke.mockImplementation(async (cmd: string) => {

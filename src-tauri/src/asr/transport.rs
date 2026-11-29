@@ -5,7 +5,7 @@
 //! content-egress check at the write primitive so provider session tasks cannot
 //! accidentally bypass the runtime privacy guard.
 
-use std::fmt;
+use std::{fmt, future::Future, time::Duration};
 
 use futures_util::SinkExt;
 use tokio::net::TcpStream;
@@ -15,12 +15,118 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error, websocket_write_error,
+    AsrSessionStop, ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error,
+    websocket_write_error,
 };
 
 pub(super) type AsrWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(super) type AsrWsWriter = futures_util::stream::SplitSink<AsrWsStream, Message>;
 pub(super) type AsrWsReader = futures_util::stream::SplitStream<AsrWsStream>;
+
+// 200 steady-state chunks at 32 ms hold 6.4 seconds. Detect a stalled
+// send before that queue fills at the normal capture cadence.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+// Shared across every queued tail chunk and the terminator. Deepgram's caller
+// allows 1.4 s including a 900 ms final-results drain, leaving 100 ms slack.
+const STOP_WRITE_GRACE: Duration = Duration::from_millis(400);
+
+// Silence is valid audio. Use the provider heartbeat or a WebSocket Ping
+// (RFC 6455 §5.5.2) independently of transcript and setup events.
+const INBOUND_IDLE: Duration = Duration::from_secs(15);
+const PROBE_GRACE: Duration = Duration::from_secs(10);
+
+// Distinguish a reply to our probe from ordinary keepalive or unsolicited Pongs.
+pub(super) const PROBE_PAYLOAD: &[u8] = b"asr";
+
+pub(super) struct PeerLiveness<'a> {
+    answers_pings: Option<&'a mut bool>,
+    sent_probe: bool,
+    pub deadline: tokio::time::Instant,
+    probe_outstanding: bool,
+}
+
+impl<'a> PeerLiveness<'a> {
+    pub fn new() -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + INBOUND_IDLE,
+            probe_outstanding: false,
+            sent_probe: false,
+            answers_pings: None,
+        }
+    }
+
+    // Deepgram and OpenAI promise no inbound cadence during silence. Learn
+    // control-Pong support on this client before enforcing probe expiry.
+    pub fn learn_control_pong(answers_pings: &'a mut bool) -> Self {
+        Self {
+            answers_pings: Some(answers_pings),
+            ..Self::new()
+        }
+    }
+
+    pub fn received_ws(&mut self, frame: &Result<Message, tungstenite::Error>) {
+        if self.sent_probe
+            && matches!(frame, Ok(Message::Pong(payload)) if payload.as_ref() == PROBE_PAYLOAD)
+            && let Some(confirmed) = &mut self.answers_pings
+        {
+            **confirmed = true;
+            self.sent_probe = false;
+        }
+        self.received();
+    }
+
+    pub fn received(&mut self) {
+        self.deadline = tokio::time::Instant::now() + INBOUND_IDLE;
+        self.probe_outstanding = false;
+    }
+
+    // While an outbound write was pending, both a frame and the timer may
+    // have become ready. Keep the outer command/reader select fair.
+    pub async fn read_or_probe<T>(
+        &self,
+        read: impl Future<Output = T>,
+        enabled: bool,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            frame = read => Some(frame),
+            _ = tokio::time::sleep_until(self.deadline), if enabled => None,
+        }
+    }
+
+    // Keepalive and idle probes both establish whether this socket echoes Pings.
+    // Sending another keepalive does not extend the deadline for an inbound reply.
+    pub async fn send_tracked_ping(
+        &mut self,
+        ping: impl Future<Output = Result<(), AsrTransportWriteError>>,
+    ) -> Result<(), AsrTransportWriteError> {
+        ping.await?;
+        self.sent_probe = true;
+        Ok(())
+    }
+
+    pub async fn probe(
+        &mut self,
+        ping: impl Future<Output = Result<(), AsrTransportWriteError>>,
+    ) -> Result<(), RuntimeDiagnostic> {
+        if self.probe_outstanding {
+            return Err(super::websocket_diagnostic(
+                super::RuntimeErrorCode::NetworkUnreachable,
+            ));
+        }
+        self.send_tracked_ping(ping)
+            .await
+            .map_err(|error| websocket_write_error(&error))?;
+        self.probe_outstanding = self.answers_pings.as_deref().copied().unwrap_or(true);
+        let interval = if self.probe_outstanding {
+            PROBE_GRACE
+        } else {
+            INBOUND_IDLE
+        };
+        self.deadline = tokio::time::Instant::now() + interval;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AsrTransportPayloadKind {
@@ -42,6 +148,8 @@ impl AsrTransportPayloadKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AsrTransportWriteError {
     Policy,
+    /// The sink may already have accepted part or all of this frame.
+    Abandoned(super::RuntimeErrorCode),
     Write {
         provider: &'static str,
         payload_kind: AsrTransportPayloadKind,
@@ -58,7 +166,7 @@ impl AsrTransportWriteError {
 impl fmt::Display for AsrTransportWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Policy => fmt::Display::fmt(&websocket_write_error(self), f),
+            Self::Policy | Self::Abandoned(_) => fmt::Display::fmt(&websocket_write_error(self), f),
             Self::Write {
                 provider,
                 payload_kind,
@@ -75,14 +183,100 @@ impl fmt::Display for AsrTransportWriteError {
 impl std::error::Error for AsrTransportWriteError {}
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct AsrWsWriteGuard {
+pub(super) struct AsrWsWriteGuard<'a> {
     provider: &'static str,
     policy: ProviderContentEgressPolicy,
+    stop: Option<&'a AsrSessionStop>,
 }
 
-impl AsrWsWriteGuard {
+impl<'a> AsrWsWriteGuard<'a> {
     pub(super) const fn new(provider: &'static str, policy: ProviderContentEgressPolicy) -> Self {
-        Self { provider, policy }
+        Self {
+            provider,
+            policy,
+            stop: None,
+        }
+    }
+
+    pub(super) fn interruptible(self, stop: &'a AsrSessionStop) -> Self {
+        Self {
+            stop: Some(stop),
+            ..self
+        }
+    }
+
+    async fn write(
+        self,
+        kind: AsrTransportPayloadKind,
+        operation: impl Future<Output = Result<(), tungstenite::Error>>,
+    ) -> Result<(), AsrTransportWriteError> {
+        if let Some((super::AsrStopReason::UserRequested, at)) =
+            self.stop.and_then(AsrSessionStop::requested)
+        {
+            let deadline = at + STOP_WRITE_GRACE;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AsrTransportWriteError::Abandoned(
+                    super::RuntimeErrorCode::Cancelled,
+                ));
+            }
+            return tokio::time::timeout_at(deadline, operation)
+                .await
+                .map_err(|_| AsrTransportWriteError::Abandoned(super::RuntimeErrorCode::Cancelled))?
+                .map_err(|error| self.write_error(kind, error));
+        }
+        let stopped = async {
+            match self.stop {
+                Some(stop) => stop.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            // A writable socket can still send its graceful terminator on Stop.
+            result = tokio::time::timeout(WRITE_TIMEOUT, operation) => match result {
+                Ok(result) => result.map_err(|error| self.write_error(kind, error)),
+                Err(_) => Err(AsrTransportWriteError::Abandoned(super::RuntimeErrorCode::NetworkUnreachable)),
+            },
+            _ = stopped => {
+                let code = match self.stop.and_then(AsrSessionStop::reason) {
+                    Some(super::AsrStopReason::BacklogTimeout) => super::RuntimeErrorCode::Timeout,
+                    _ => super::RuntimeErrorCode::Cancelled,
+                };
+                Err(AsrTransportWriteError::Abandoned(code))
+            }
+        }
+    }
+
+    pub(super) async fn close(
+        self,
+        writer: &mut AsrWsWriter,
+    ) -> Result<(), AsrTransportWriteError> {
+        self.write(AsrTransportPayloadKind::Terminal, writer.close())
+            .await
+    }
+
+    // Flush the Close response queued by the reader after the final-results drain.
+    // This grace is exclusive to the closing handshake. Audio and the provider
+    // terminator still share the original Stop write deadline.
+    pub(super) async fn close_after_drain(
+        self,
+        writer: &mut AsrWsWriter,
+        shutdown_budget: Duration,
+    ) {
+        let now = tokio::time::Instant::now();
+        let grace = Duration::from_millis(50);
+        if let Some((super::AsrStopReason::UserRequested, at)) =
+            self.stop.and_then(AsrSessionStop::requested)
+        {
+            let deadline = (now + grace).min(at + shutdown_budget);
+            if now < deadline {
+                let _ = tokio::time::timeout_at(deadline, writer.close()).await;
+            }
+        } else {
+            // Preserve the regular guard: backlog Stop can complete an immediately
+            // writable Close, and interrupts one that would wait.
+            let _ = tokio::time::timeout(grace, self.close(writer)).await;
+        }
     }
 
     pub(super) async fn send_text(
@@ -92,10 +286,8 @@ impl AsrWsWriteGuard {
         text: String,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        writer
-            .send(Message::Text(text.into()))
+        self.write(payload_kind, writer.send(Message::Text(text.into())))
             .await
-            .map_err(|error| self.write_error(payload_kind, error))
     }
 
     pub(super) async fn send_binary(
@@ -105,10 +297,8 @@ impl AsrWsWriteGuard {
         bytes: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        writer
-            .send(Message::Binary(bytes.into()))
+        self.write(payload_kind, writer.send(Message::Binary(bytes.into())))
             .await
-            .map_err(|error| self.write_error(payload_kind, error))
     }
 
     /// Send a WebSocket `Ping` control frame as an idle keepalive.
@@ -123,10 +313,11 @@ impl AsrWsWriteGuard {
         writer: &mut AsrWsWriter,
         payload: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
-        writer
-            .send(Message::Ping(payload.into()))
-            .await
-            .map_err(|error| self.write_error(AsrTransportPayloadKind::Terminal, error))
+        self.write(
+            AsrTransportPayloadKind::Terminal,
+            writer.send(Message::Ping(payload.into())),
+        )
+        .await
     }
 
     fn check(self, payload_kind: AsrTransportPayloadKind) -> Result<(), AsrTransportWriteError> {
@@ -157,6 +348,88 @@ mod tests {
     use super::*;
     use crate::asr::ws_fixture::{self, ClientFrame, ServerStep};
     use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn interrupting_a_pending_write_preserves_the_stop_reason() {
+        use super::super::{AsrStopReason, RuntimeErrorCode};
+        for (reason, code) in [
+            (AsrStopReason::UserRequested, RuntimeErrorCode::Cancelled),
+            (AsrStopReason::BacklogTimeout, RuntimeErrorCode::Timeout),
+        ] {
+            let stop = AsrSessionStop::default();
+            let guard = AsrWsWriteGuard::new("asr.test", ProviderContentEgressPolicy::allow())
+                .interruptible(&stop);
+            let write = guard.write(AsrTransportPayloadKind::Audio, std::future::pending());
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            stop.request(reason);
+            assert_eq!(write.await, Err(AsrTransportWriteError::Abandoned(code)));
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_reply_is_read_before_expired_probe() {
+        let mut peer = PeerLiveness::new();
+        peer.probe(std::future::ready(Ok(()))).await.unwrap();
+        peer.deadline = tokio::time::Instant::now();
+        tokio::time::sleep_until(peer.deadline + Duration::from_millis(5)).await;
+        let frame = Message::Pong(Vec::new().into());
+        assert_eq!(
+            peer.read_or_probe(std::future::ready(frame.clone()), true)
+                .await,
+            Some(frame)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_probe_reply_enables_silence_expiry_across_reconnects() {
+        let mut confirmed = false;
+        let pong = Ok(Message::Pong(PROBE_PAYLOAD.to_vec().into()));
+        {
+            let mut first = PeerLiveness::learn_control_pong(&mut confirmed);
+            first.received_ws(&pong); // unsolicited
+            first.probe(std::future::ready(Ok(()))).await.unwrap();
+            first.received_ws(&Ok(Message::Pong(Vec::new().into()))); // ordinary keepalive
+            for _ in 0..8 {
+                first.probe(std::future::ready(Ok(()))).await.unwrap();
+            }
+            first.received_ws(&pong);
+        }
+        let mut reopened = PeerLiveness::learn_control_pong(&mut confirmed);
+        reopened.probe(std::future::ready(Ok(()))).await.unwrap();
+        assert_eq!(
+            reopened.probe(std::future::ready(Ok(()))).await,
+            Err(super::super::websocket_diagnostic(
+                super::super::RuntimeErrorCode::NetworkUnreachable
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn pong_rearms_the_idle_probe_without_a_transcript() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            for _ in 0..2 {
+                assert!(matches!(socket.next().await, Some(Ok(Message::Ping(_)))));
+                socket.flush().await.unwrap(); // tungstenite's automatic Pong
+            }
+        })
+        .await;
+        let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+        let guard = AsrWsWriteGuard::new("asr.test", ProviderContentEgressPolicy::allow());
+        let mut peer_liveness = PeerLiveness::new();
+        for _ in 0..2 {
+            peer_liveness
+                .probe(guard.send_ping(&mut writer, Vec::new()))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), reader.next())
+                .await
+                .unwrap();
+            assert!(matches!(reply, Some(Ok(Message::Pong(_)))));
+            peer_liveness.received();
+        }
+        peer.await.unwrap();
+    }
 
     #[test]
     fn write_errors_keep_the_typed_class_and_drop_native_details() {

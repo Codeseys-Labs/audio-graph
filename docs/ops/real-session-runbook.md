@@ -1,0 +1,1391 @@
+# Real-session runbook (Windows)
+
+This is the procedure for playing a long, two-speaker podcast through the desktop app on Windows and recording content-free results. It serves [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605): short confirmation runs after fixes, and the final run (E3). The first report, E1, is [`real-session-run-2026-11-28-baseline.md`](real-session-run-2026-11-28-baseline.md). E1 used an earlier version of this procedure; section 9 lists the differences.
+
+The run drives the real compiled app through its own UI with the embedded WebdriverIO provider, plays the podcast as system audio, and writes one JSON line per observation. The kit's own scripts do the whole run, so it can be repeated exactly. They are in the appendix and are extracted from this file, not committed separately.
+
+## Rules
+
+- Provider calls go through the app's own credential store. Nothing in this procedure opens `credentials.yaml`, `credentials-state.yaml`, `config.yaml`, `settings.json` or the OS keychain, and nothing prints, copies or exports a key.
+- Reports, issues and commits carry no transcript text, no audio and no key material: counts, durations, closed error codes, provider names and pass or fail only. The one file meant to leave the machine is `evidence/summary.json` (section 7).
+- Every path the run writes is derived from one fresh directory under `%TEMP%`, outside the checkout. The only exception is the driver directory inside the checkout (section 5), which the run creates new and removes.
+- The podcast audio lives only in the run's own `download\` directory and is deleted when the run ends, however it ends.
+- The output device is put back exactly as it was, on the same endpoint, when the run ends.
+
+### What the run promises about settings and credentials
+
+The driver calls no settings or credential command and never opens Settings. The app itself calls `load_settings_cmd` at startup (the credential probe in `src/App.tsx` and the settings load in `src/store/index.ts`). That command loads the whole settings object, can save it during a legacy credential migration, and reads credentials. So the run cannot promise that settings and credential files stay unchanged. It promises:
+
+1. The driver adds no settings or credential call of its own beyond what launching the app does.
+2. `run.sh` records the name, size and modification time (never the contents) of the files in `%APPDATA%\com.rsac.audiograph\` and `%APPDATA%\audio-graph\` before and after, and reports only `config_files_unchanged: true|false` in `evidence/run.json`. On the E1 machine the app rewrites `credentials-state.yaml` at every launch, so `false` is the expected reading there; it says the app wrote, not that the driver did.
+3. The real session root `~\.audiograph` is untouched, checked with the metadata fingerprint in `e2e/dataRoot.ts` (`real_root_unchanged`).
+
+The providers are recorded from what the UI already shows: the planned-route chip on the strip ("planned: Deepgram → OpenRouter"). The strip does not show models. If a report needs the model, read it by eye in Settings before the run, without saving, and write it into the report by hand.
+
+## 1. Shell and tools
+
+The commands assume:
+
+| Tool | Used for |
+|---|---|
+| Git Bash from Git for Windows (bash 5 with `cygpath`, `sed`, `awk`, `find`, `sha256sum`, `date`) | every command block below |
+| Windows PowerShell (`powershell.exe`) | temp-path, process and window lookups |
+| Git | locating the checkout |
+| Bun 1.3 or later | build, WebdriverIO, the kit's TypeScript helpers |
+| Node | the JavaScript runtime `yt-dlp` needs; without it YouTube answers `HTTP Error 403: Forbidden` |
+| Python 3.10 or later | the kit's audio helper and `yt-dlp`, in a kit-local virtual environment |
+| `ffmpeg`, `ffprobe`, `ffplay` on `PATH` | cutting and playing the audio, the loopback test tone |
+| `jq` (optional) | the queries in section 7 |
+
+The app must run in English: the driver matches English UI strings (button names, states and notices).
+
+## 2. Build
+
+The saved settings select Deepgram streaming ASR with provider diarization and an OpenRouter LLM. Speaker identification (the `identity` module) is not feature-gated, so the cloud build covers every check. The `diarization` (Sortformer) and `diarization-clustering` features are needed only for local diarization modes; `diarization.mode: provider` does not use them.
+
+The WebDriver plugins are linked only with the `wdio-e2e` feature and the `tauri.e2e.conf.json` overlay, exactly as `.github/workflows/tauri-shell-e2e.yml` builds the app under test. From the checkout root:
+
+```bash
+bun install --frozen-lockfile
+VITE_WDIO_E2E=1 bun run tauri build --no-bundle --ci --config src-tauri/tauri.e2e.conf.json -- --locked --no-default-features --features cloud,wdio-e2e
+# -> src-tauri/target/release/audio-graph.exe
+```
+
+A cold build took 12 minutes on the E1 machine. Do not set `AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST` for this build: `build.rs` panics when it is set outside the debug profile. It is only for `cargo test` binaries.
+
+## 3. The kit
+
+The kit is the six files in the appendix plus a Python virtual environment. It lives in its own new directory under `%TEMP%`, outside the checkout, and can serve any number of runs. From the checkout root:
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+TEMPU=$(cygpath -u "$(powershell -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')")
+[[ -d "$TEMPU" ]] || { echo "no temp directory"; exit 1; }
+KIT="${TEMPU%/}/audiograph-real-session-kit-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir "$KIT" || exit 1
+bun -e '
+const { readFileSync, writeFileSync } = require("node:fs");
+const path = require("node:path");
+const [doc, dir] = process.argv.slice(-2);
+if (path.resolve(dir).toLowerCase().startsWith(process.cwd().toLowerCase() + path.sep)) throw new Error("kit directory is inside the checkout");
+const names = new Set(["run.sh", "audio.py", "wdio.conf.ts", "session.e2e.ts", "logscan.ts", "summarize.ts"]);
+const block = /<!-- kit: ([\w.]+) -->\n\x60{3}\w*\n([\s\S]*?)\n\x60{3}\n/g;
+const seen = new Set();
+for (const [, name, body] of readFileSync(doc, "utf-8").replace(/\r\n/g, "\n").matchAll(block)) {
+  if (!names.has(name) || seen.has(name)) throw new Error(`unexpected kit block ${name}`);
+  seen.add(name);
+  writeFileSync(path.join(dir, name), `${body}\n`, { flag: "wx" });
+}
+if (seen.size !== names.size) throw new Error("missing kit blocks");
+console.log(`wrote ${seen.size} kit files`);
+' docs/ops/real-session-runbook.md "$(cygpath -w "$KIT")"
+python -m venv "$(cygpath -w "$KIT/venv")"
+"$KIT/venv/Scripts/python.exe" -m pip install -q comtypes==1.5.0 numpy==2.2.6 pycaw==20260927 SoundCard==0.4.6 "yt-dlp[default]==2026.10.21"
+echo "KIT=$KIT"
+```
+
+The extractor writes only the six named files, refuses to overwrite, and refuses a kit directory inside the checkout. If YouTube changes and the pinned `yt-dlp` stops working, update only that pin.
+
+## 4. Runs
+
+Close every AudioGraph window first: `run.sh` refuses to start while any `audio-graph.exe` runs, because the app's log file and single-instance lock are shared with it. If the running copy belongs to another agent's test, wait until it has been gone for a minute; never close it from here. To see whose it is:
+
+```bash
+powershell -NoProfile -Command "Get-Process audio-graph -ErrorAction SilentlyContinue | Select-Object Id, StartTime, Path"
+```
+
+Only a path under this checkout's `src-tauri\target\release\` is this run's build. The check runs only at start. A copy launched mid-run would share the log file and rotate it, so the log counts in `log-*.json` would describe the wrong launch; section 7 says how to spot that.
+
+Each command is complete. Run it from the checkout root in a fresh Git Bash; set `KIT` to the path the kit step printed.
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+KIT='/c/Users/<you>/AppData/Local/Temp/audiograph-real-session-kit-<stamp>'
+bash "$KIT/run.sh" preflight      # checks only, creates nothing
+bash "$KIT/run.sh" smoke          # 3-minute capture, about 10 minutes end to end
+bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to end
+```
+
+`run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted.
+
+A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
+
+## 5. What `run.sh` does
+
+1. **Preflight.** Checks the environment rules above; that it runs at the root of an audio-graph checkout with `node_modules` installed; every tool in section 1; the kit's virtual environment and modules; the built app; that no `audio-graph.exe` runs; that `%TEMP%` (resolved with `[IO.Path]::GetTempPath()`) exists and is outside the checkout; and that the kit is outside the checkout. `preflight` stops here.
+2. **Run directory.** Creates `%TEMP%\audiograph-real-session-<UTC stamp>-<mode>\` with `mkdir` (never reuses one), resolves it, and checks it is under `%TEMP%` and outside the checkout. Every other path comes from it:
+
+   | Path | Holds | Leaves the machine |
+   |---|---|---|
+   | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
+   | `download\` | the podcast audio | deleted at the end |
+   | `private\` | the output endpoint snapshot (device id), the session id, the player PID | never |
+   | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
+   | `evidence\summary.json` | the check table | **yes, this is the export** |
+   | `evidence\log-*.json` | counts from the app log | through `summary.json` |
+   | `evidence\run.json`, `phases.jsonl`, `audio-*.json`, `loopback.json` | run status, close and restore outcomes, levels | through `summary.json` |
+   | `evidence\wdio-*.log`, `evidence\wdio\`, `download.log` | WebdriverIO and `yt-dlp` output; may hold exception messages | never |
+
+   The data root must be exactly `<run>\data`, an absolute Windows path, outside the checkout and not the real root. `wdio.conf.ts` checks the same again before it starts the app.
+3. **Before anything changes.** Records the real-root fingerprint and the settings-file metadata, then installs the cleanup handler (step 9) for exit, Ctrl+C and termination.
+4. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
+5. **Audio download.** In a subshell that must `cd` into `download\` and confirm it is there, downloads the Dwarkesh Patel episode with Andrej Karpathy (`lXUZvyajciY`, two speakers) with a relative output name, cuts the first 6 (smoke) or 34 (long) minutes, deletes the full file, and checks the cut is at least the capture length plus 2 minutes.
+6. **Output device.** Saves the default output endpoint's id, mute bit and volume to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
+7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the app log in place (section 7).
+8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
+9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player by its recorded PID, only if that PID is an `ffplay` process, and waits for it; closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute) and reads it back, warning loudly if that fails; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
+
+## 6. What the driver does
+
+`session.e2e.ts` runs twice. Every IPC result and every piece of page text is reduced inside the WebView to numbers, booleans and enumerated labels before it crosses to the driver. `record()` then replaces any string that does not match an allow-listed shape (timestamps, lower-case ids and codes, enum names, `Speaker N`, the two run labels, the route chip's provider names) with `<redacted>` and counts it in `summary.json` as `redactedStrings`. Device names, endpoint ids, session ids, toast, alert, status and error text never reach `metrics.jsonl`.
+
+**Live phase**
+
+1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
+2. Records the planned-route chip. Aborts if the strip says the route is not configured.
+3. Calls `list_audio_sources`; requires exactly one source whose type is exactly `SystemDefault` and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row.
+4. Starts `ffplay` on the cut audio, waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
+5. Every 15 s (smoke) or 20 s (long), takes a sample: transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, the session's speaker clusters, notes counts (and whether any note names a run label, a `Speaker N`, or a renamed cluster's anonymous label), materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
+6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. If two clusters never appear, check c is recorded as not testable.
+7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready"; a timeout is recorded as such. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript.
+8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens it scrolls to the top and records whether the first saved segment is mounted.
+9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s. With capture stopped the app exits normally, which runs its exit-time session finalization.
+
+**Relaunch phase**
+
+1. Starts the same binary on the same data root, waits for the shell, installs the observer.
+2. Reads the stored session's index row, notes and materialized graph counts. Its cluster read returns an error, because speaker clusters are listed only for the active session; that is expected.
+3. Reviews the four lenses as in step 8, then closes the app the same way.
+
+Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `evidence/wdio/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
+
+## 7. Reading the checks
+
+After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_testable`) and the numbers for each check. Re-create it at any time with `bun "$(cygpath -w "$KIT")\\summarize.ts" "<run directory, Windows path>"`.
+
+| Check | Passes when |
+|---|---|
+| a. Live transcript, saved | A transcript row appears within 180 s of Start, and 120 s after Stop the saved transcript has as many segments as the live one. Reported: time to first row, segments, minutes covered |
+| b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
+| c. Speaker identification | Two eligible clusters appeared (otherwise not testable); both renames read "Renamed to <name>" and read back with that label and `user_confirmed`; the first sample after the rename shows both names on transcript chips; the live graph and the materialized graph each carry both names; the relaunched Transcript lens shows both names; no question notification uses a renamed cluster's anonymous label after the rename; no note cites a renamed cluster's anonymous label 120 s after Stop. Exercised: **Rename** only. Not exercised: **This is me** (needs a display name in Settings and a microphone source), **Same as…**, **Not this person** |
+| d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
+| e. Knowledge graph | The same for live graph nodes and materialized graph nodes |
+| f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
+| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after scrolling to the top (#611). The Graph lens counts equal the materialized graph counts |
+| h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
+
+**Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, d and e verdicts depend on the window: a second speaker may say little, and growth past mid-capture is measured over 90 seconds. Read b, d and e from a long run; do not report a smoke's b, d or e as an app result, and do not lower the thresholds to make a short run pass.
+
+A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
+
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+
+Queries over the scrubbed metrics, if you need more than the summary:
+
+```bash
+RUN='/c/Users/<you>/AppData/Local/Temp/audiograph-real-session-<stamp>-long'
+M="$RUN/evidence/metrics.jsonl"
+jq -c 'select(.kind=="sample") | [(.t|floor), .stage, .transcript.segments, .graph.nodes, .notes.notes, .materializedGraph.nodes, .dom.liveState]' "$M"
+jq -c 'select(.kind=="lens") | {phase, lens, state, notices, loadMs}' "$M"
+jq -c 'select(.kind=="nameResult")' "$M"
+```
+
+## 8. Cleanup and what is left
+
+`run.sh` cleans up after itself (section 5, step 9). Afterwards, check its last lines and `evidence/run.json`:
+
+- `audio_restore` is 0. If not, the terminal says `AUDIO NOT RESTORED`; set the output device back by hand.
+- `ffplay_processes_left` is 0 and `app_close_at_cleanup` is `none` (the phases already closed the app) or `graceful`.
+- `real_root_unchanged` is `true`.
+- `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
+
+Left on the machine by design: the run directory (data root, private, evidence), the kit, and one archived app log per launch in `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript.
+
+## 9. Changes since E1
+
+E1 ran an earlier driver. Its numbers stand, but these differences matter when comparing runs:
+
+- E1 read provider types, models and the diarization setting with `load_settings_cmd`. Now the providers come from the route chip and the driver makes no settings call.
+- E1 exported device names, cluster objects and short panel text, and copied the trace-level app log into its evidence folder. Now everything is reduced in the page, scrubbed, and the log is counted in place.
+- E1 counted toasts only when a 20 s sample happened to see them. Now an observer counts every notification from before Start.
+- E1 waited a fixed 4 s per lens, so the Notes and Graph lenses were still loading; it re-timed them with a separate relaunch. Now each lens is polled to a terminal state, and the relaunch is part of every run.
+- E1 graded Stop on the time to Ready and on the segment count after Stop. Now f also requires the last live segment to be in the saved transcript, by id.
+- E1 did not check the session row after a relaunch, access to the first saved segment, or post-Stop stage states as pass conditions. Now g and h do.
+- E1 restored the output device to unmuted at 100 % on whatever endpoint was default at the end. Now the exact saved endpoint is restored to its saved state.
+- E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
+
+## Appendix: kit files
+
+The extractor in section 3 writes each block below to the kit directory under the name in the comment above it.
+
+<!-- kit: run.sh -->
+```bash
+#!/usr/bin/env bash
+# Real-session run (#605). From the checkout root, in Git Bash:
+#   bash "$KIT/run.sh" preflight   checks only; creates nothing
+#   bash "$KIT/run.sh" smoke       3-minute capture
+#   bash "$KIT/run.sh" long        25-minute capture
+# Optional: RS_MUTE=0 keeps the output unmuted (volume 5 %) during the run.
+set -Eeuo pipefail
+
+MODE=${1:-}
+case "$MODE" in
+  preflight) ;;
+  smoke) CAPTURE_MIN=3 NAME_AT_MIN=1.5 SAMPLE_S=15 AUDIO_MIN=6 ;;
+  long) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 AUDIO_MIN=34 ;;
+  *) echo "usage: bash run.sh preflight|smoke|long" >&2; exit 64 ;;
+esac
+EPISODE_URL="https://www.youtube.com/watch?v=lXUZvyajciY"
+
+die() { echo "run.sh: $*" >&2; exit 1; }
+note() { echo "run.sh: $*" >&2; }
+ps1() { powershell -NoProfile -NonInteractive -Command "$1" | tr -d '\r'; }
+lower_win() { cygpath -w -l "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\\$//'; }
+# inside CHILD PARENT: CHILD is PARENT or below it (both must exist).
+inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" || "$c" == "$p"\\* ]]; }
+
+# ── Preflight: environment, checkout, tools, temp root ─────────────────────
+[[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (even empty would mean the real data root); unset it"
+for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
+  [[ "$v" == RS_MUTE ]] || die "$v is set; the run derives every path itself, unset it"
+done
+RS_MUTE=${RS_MUTE:-1}
+[[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
+
+KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+# Native tools (bun, python) get Windows paths; not every bash converts /c/... for them.
+KITW=$(cygpath -w "$KIT")
+CHECKOUT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run from inside the audio-graph checkout"
+CHECKOUT=$(cd "$CHECKOUT" && pwd -P)
+[[ "$(pwd -P)" == "$CHECKOUT" ]] || die "run from the checkout root ($CHECKOUT)"
+[[ -f "$CHECKOUT/src-tauri/tauri.e2e.conf.json" && -f "$CHECKOUT/e2e/dataRoot.ts" && -d "$CHECKOUT/node_modules/@wdio/tauri-service" ]] \
+  || die "not an audio-graph checkout with bun install done"
+inside "$KIT" "$CHECKOUT" && die "the kit directory is inside the checkout"
+for tool in bun node ffmpeg ffprobe ffplay powershell cygpath git; do
+  command -v "$tool" >/dev/null || die "missing tool: $tool"
+done
+PY="$KIT/venv/Scripts/python.exe"
+[[ -x "$PY" && -x "$KIT/venv/Scripts/yt-dlp.exe" ]] || die "kit venv missing; see the runbook's kit step"
+"$PY" -c "import pycaw.pycaw, soundcard, numpy" || die "kit venv lacks pycaw, soundcard or numpy"
+APP="$CHECKOUT/src-tauri/target/release/audio-graph.exe"
+[[ -f "$APP" ]] || die "build the app first (runbook section 2)"
+APPW=$(cygpath -w -l "$APP")
+[[ "$(ps1 '@(Get-Process audio-graph -ErrorAction SilentlyContinue).Count')" == 0 ]] \
+  || die "an audio-graph process is running; close it (it shares the log file and the single-instance lock)"
+TEMPW=$(ps1 '[IO.Path]::GetTempPath()')
+[[ -n "$TEMPW" ]] || die "could not resolve %TEMP%"
+TEMPU=$(cygpath -u "$TEMPW")
+[[ -d "$TEMPU" ]] || die "%TEMP% ($TEMPW) is not a directory"
+inside "$TEMPU" "$CHECKOUT" && die "%TEMP% is inside the checkout"
+PROFILEW=$(ps1 "[Environment]::GetFolderPath('UserProfile')")
+REAL_ROOT="$(cygpath -u "$PROFILEW")/.audiograph"
+APPDATAU=$(cygpath -u "$(ps1 "[Environment]::GetFolderPath('ApplicationData')")")
+LOG="$APPDATAU/audio-graph/logs/audio-graph.log"
+if [[ "$MODE" == preflight ]]; then
+  note "preflight passed: checkout $CHECKOUT, temp $TEMPW, app present, no app running"
+  exit 0
+fi
+
+# ── Run directory: fresh, under %TEMP%, outside the checkout ───────────────
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+RUN="$TEMPU/audiograph-real-session-$STAMP-$MODE"
+mkdir "$RUN" || die "$RUN already exists"
+RUN=$(cd "$RUN" && pwd -P)
+inside "$RUN" "$TEMPU" || die "run directory escaped %TEMP%"
+inside "$RUN" "$CHECKOUT" && die "run directory is inside the checkout"
+mkdir "$RUN/data" "$RUN/download" "$RUN/evidence" "$RUN/private"
+RUNW=$(cygpath -w -l "$RUN")
+DATAW="$RUNW\\data"
+[[ "$DATAW" =~ ^[A-Za-z]:\\ ]] || die "data root is not an absolute Windows path"
+inside "$RUN/data" "$CHECKOUT" && die "data root is inside the checkout"
+[[ "$(lower_win "$RUN/data")" != "$(cygpath -w "$REAL_ROOT" | tr '[:upper:]' '[:lower:]')" ]] || die "data root is the real root"
+DRV="$CHECKOUT/e2e/real-session-$STAMP"
+RUN_START_MS=$(( $(date +%s) * 1000 ))
+EV="$RUN/evidence"
+note "run directory $RUNW"
+
+SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
+cfg_meta() {
+  find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
+    | sort | sha256sum | cut -c1-64
+}
+fingerprint() { (cd "$CHECKOUT" && bun -e 'import {realDataFingerprint} from "./e2e/dataRoot.ts"; console.log(realDataFingerprint())'); }
+owned_app_pids() {
+  ps1 "Get-CimInstance Win32_Process -Filter \"Name='audio-graph.exe'\" | Where-Object { \$_.ExecutablePath -eq '$APPW' } | ForEach-Object { \$_.ProcessId }"
+}
+stop_owned_app() {
+  local pids; pids=$(owned_app_pids)
+  [[ -z "$pids" ]] && { echo none; return; }
+  for pid in $pids; do
+    ps1 "\$p = Get-Process -Id $pid -ErrorAction SilentlyContinue; if (\$p) { [void]\$p.CloseMainWindow(); Wait-Process -Id $pid -Timeout 30 -ErrorAction SilentlyContinue }" || true
+  done
+  pids=$(owned_app_pids)
+  [[ -z "$pids" ]] && { echo graceful; return; }
+  for pid in $pids; do ps1 "Stop-Process -Id $pid -Force -ErrorAction SilentlyContinue; Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue" || true; done
+  [[ -z "$(owned_app_pids)" ]] && echo forced || echo still_running
+}
+# The spec closes the app itself, so WebdriverIO's own teardown can fail after
+# a complete phase. The phase's "done" record decides; the exit status is kept.
+phase_done() { grep -q "\"kind\":\"done\",\"phase\":\"$1\"" "$EV/metrics.jsonl" 2>/dev/null; }
+stop_player() {
+  local pid
+  pid=$(sed -n 's/.*"playerPid":\([0-9]*\).*/\1/p' "$RUN/private/state.json" 2>/dev/null | tail -1)
+  [[ -n "$pid" ]] && ps1 "\$p = Get-Process -Id $pid -ErrorAction SilentlyContinue; if (\$p -and \$p.ProcessName -eq 'ffplay') { Stop-Process -Id $pid -Force; Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue }" || true
+}
+
+cleanup() {
+  local status=$? app_close player_left
+  set +e
+  trap - EXIT INT TERM
+  [[ -n "$TONE_PID" ]] && { kill "$TONE_PID" 2>/dev/null; wait "$TONE_PID" 2>/dev/null; }
+  stop_player
+  app_close=$(stop_owned_app)
+  player_left=$(ps1 '@(Get-Process ffplay -ErrorAction SilentlyContinue).Count')
+  if [[ -f "$RUN/private/endpoint.json" ]]; then
+    "$PY" "$KITW\\audio.py" restore "$(cygpath -w "$RUN/private/endpoint.json")" > "$EV/audio-restore.json"
+    RESTORE_STATUS=$?
+    [[ "$RESTORE_STATUS" == 0 ]] || note "AUDIO NOT RESTORED (exit $RESTORE_STATUS); restore the output device by hand"
+  fi
+  for f in "${DRV_FILES[@]}"; do rm -f -- "$f"; done
+  [[ -d "$DRV" ]] && { rmdir -- "$DRV" || note "left $DRV: it holds files this run did not create"; }
+  if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
+  local fp_after cfg_after
+  fp_after=$(fingerprint); cfg_after=$(cfg_meta)
+  printf '{"mode":"%s","setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+    "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
+    > "$EV/run.json"
+  [[ -f "$EV/metrics.jsonl" ]] && bun "$KITW\\summarize.ts" "$RUNW" > "$EV/summary.json" || { rm -f "$EV/summary.json"; note "SUMMARIZE FAILED"; }
+  note "evidence in $RUNW\\evidence (export only summary.json)"
+  local p w
+  for p in live relaunch; do
+    [[ $p == live ]] && w=$WDIO_LIVE || w=$WDIO_RELAUNCH
+    [[ -z "$w" ]] && continue
+    if ! phase_done "$p"; then
+      note "$p phase did not finish (wdio exit $w)"
+      exit $(( w == 0 ? 1 : w ))
+    fi
+    [[ "$w" == 0 ]] || note "$p phase finished, but WebdriverIO exited $w (teardown after the app closed); see wdio-$p.log"
+  done
+  [[ -f "$EV/summary.json" || ! -f "$EV/metrics.jsonl" ]] || { note "summary.json was not written"; exit 1; }
+  for s in "${RESTORE_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
+  exit 0
+}
+FP_BEFORE=$(fingerprint)
+CFG_BEFORE=$(cfg_meta)
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ── Driver files: a new directory in the checkout, never an existing one ───
+mkdir "$DRV" || die "$DRV already exists"
+for f in wdio.conf.ts session.e2e.ts; do
+  [[ -e "$DRV/$f" ]] && die "refusing to overwrite $DRV/$f"
+  cp -- "$KIT/$f" "$DRV/$f"
+  DRV_FILES+=("$DRV/$f")
+done
+
+# ── Audio: download into this run's own directory ──────────────────────────
+(
+  cd "$RUN/download" || exit 1
+  [[ "$(pwd -P)" == "$RUN/download" ]] || exit 1
+  "$KIT/venv/Scripts/yt-dlp.exe" --no-warnings --no-progress --js-runtimes node \
+    -f "140-2/140/bestaudio[ext=m4a]" -o "full.%(ext)s" "$EPISODE_URL"
+) > "$EV/download.log" 2>&1 || die "download failed; see $EV/download.log"
+[[ -f "$RUN/download/full.m4a" ]] || die "download produced no full.m4a"
+ffmpeg -v error -n -i "$(cygpath -w "$RUN/download/full.m4a")" -t "$((AUDIO_MIN * 60))" -c copy "$(cygpath -w "$RUN/download/podcast.m4a")"
+rm -f -- "$RUN/download/full.m4a"
+AUDIO_S=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$(cygpath -w "$RUN/download/podcast.m4a")" | cut -d. -f1)
+(( AUDIO_S >= CAPTURE_MIN * 60 + 120 )) || die "audio is $AUDIO_S s, shorter than the capture plus 2 minutes"
+
+# ── Audio: snapshot, lower, prove loopback still hears it ──────────────────
+SNAPW=$(cygpath -w "$RUN/private/endpoint.json")
+"$PY" "$KITW\\audio.py" snapshot "$SNAPW" > "$EV/audio-before.json" || die "could not read the output endpoint"
+"$PY" "$KITW\\audio.py" lower "$SNAPW" "$RS_MUTE" > "$EV/audio-lowered.json" || die "could not lower the output endpoint"
+ffplay -v quiet -nodisp -autoexit -f lavfi -i "sine=frequency=440:duration=6" &
+TONE_PID=$!
+sleep 1.5
+"$PY" "$KITW\\audio.py" loopback 3 > "$EV/loopback.json" || die "loopback recording failed"
+wait "$TONE_PID" || true
+TONE_PID=
+RMS=$(sed -n 's/.*"rms": \([0-9.]*\).*/\1/p' "$EV/loopback.json")
+awk -v r="$RMS" 'BEGIN { exit !(r >= 0.005) }' \
+  || die "loopback is silent with the output lowered (rms $RMS); rerun with RS_MUTE=0, or use another output device"
+
+# ── Phase 1: live session ──────────────────────────────────────────────────
+run_phase() {
+  local phase=$1 status
+  set +e
+  env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
+    RS_AUDIO="$(cygpath -w "$RUN/download/podcast.m4a")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
+    bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
+  status=$?
+  set -e
+  echo "$status"
+}
+WDIO_LIVE=$(run_phase live)
+echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
+"$PY" "$KITW\\audio.py" same "$SNAPW" > /dev/null || note "the default output device changed during the run"
+bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
+
+# ── Phase 2: relaunch on the same data root, read the stored session ───────
+phase_done live || die "live phase did not finish (wdio exit $WDIO_LIVE); relaunch skipped, see $EV/wdio-live.log"
+RELAUNCH_START_MS=$(( $(date +%s) * 1000 ))
+WDIO_RELAUNCH=$(run_phase relaunch)
+echo "{\"phase\":\"relaunch\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
+bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-relaunch.json" || { rm -f "$EV/log-relaunch.json"; note "LOG SCAN FAILED for the relaunch phase"; }
+```
+
+<!-- kit: audio.py -->
+```python
+"""Default-output endpoint helper for the real-session run (#605).
+
+  audio.py snapshot FILE      save the default endpoint's id, mute bit and volume
+  audio.py same FILE          exit 0 if the default endpoint is still the saved one
+  audio.py lower FILE MUTE    on the saved endpoint: volume 5 %, then mute if MUTE=1
+  audio.py restore FILE       on the saved endpoint: saved volume first, then saved mute
+  audio.py loopback SECONDS   record default-output loopback, print its level
+
+Prints only booleans and numbers. The endpoint id stays in FILE. Exit codes:
+0 ok, 2 read-back mismatch, 3 saved endpoint not found, 4 default endpoint
+changed, 5 FILE already exists, 64 usage.
+"""
+import json
+import os
+import sys
+import warnings
+
+from pycaw.pycaw import AudioUtilities
+
+# pycaw warns on every endpoint property it cannot read; those lines carry device pointers, not results.
+warnings.filterwarnings("ignore")
+
+
+def state(dev):
+    vol = dev.EndpointVolume
+    return {"muted": bool(vol.GetMute()), "scalar": round(float(vol.GetMasterVolumeLevelScalar()), 4)}
+
+
+def saved_endpoint(path):
+    with open(path, encoding="utf-8") as f:
+        snap = json.load(f)
+    for dev in AudioUtilities.GetAllDevices():
+        if dev.id == snap["id"]:
+            return snap, dev
+    print(json.dumps({"ok": False, "reason": "saved_endpoint_missing"}))
+    sys.exit(3)
+
+
+def apply(dev, scalar, muted):
+    vol = dev.EndpointVolume
+    vol.SetMasterVolumeLevelScalar(scalar, None)
+    vol.SetMute(1 if muted else 0, None)
+    now = state(dev)
+    ok = now["muted"] == muted and abs(now["scalar"] - scalar) <= 0.005
+    print(json.dumps({"ok": ok, **now, "default_is_saved": AudioUtilities.GetSpeakers().id == dev.id}))
+    sys.exit(0 if ok else 2)
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(64)
+    cmd = argv[1]
+    if cmd == "snapshot" and len(argv) == 3:
+        if os.path.exists(argv[2]):
+            sys.exit(5)
+        dev = AudioUtilities.GetSpeakers()
+        snap = {"id": dev.id, **state(dev)}
+        with open(argv[2], "x", encoding="utf-8") as f:
+            json.dump(snap, f)
+        print(json.dumps({"ok": True, "muted": snap["muted"], "scalar": snap["scalar"]}))
+    elif cmd == "same" and len(argv) == 3:
+        snap, dev = saved_endpoint(argv[2])
+        same = AudioUtilities.GetSpeakers().id == dev.id
+        print(json.dumps({"ok": same}))
+        sys.exit(0 if same else 4)
+    elif cmd == "lower" and len(argv) == 4 and argv[3] in ("0", "1"):
+        snap, dev = saved_endpoint(argv[2])
+        if AudioUtilities.GetSpeakers().id != dev.id:
+            sys.exit(4)
+        apply(dev, 0.05, argv[3] == "1")
+    elif cmd == "restore" and len(argv) == 3:
+        snap, dev = saved_endpoint(argv[2])
+        apply(dev, snap["scalar"], snap["muted"])
+    elif cmd == "loopback" and len(argv) == 3:
+        import numpy as np
+        import soundcard as sc
+
+        # soundcard re-enables its own warnings on import; its discontinuity notes are not results.
+        warnings.filterwarnings("ignore")
+        speaker = sc.default_speaker()
+        mic = sc.get_microphone(speaker.id, include_loopback=True)
+        with mic.recorder(samplerate=48000) as rec:
+            data = rec.record(numframes=int(48000 * float(argv[2])))
+        print(json.dumps({
+            "rms": round(float(np.sqrt(np.mean(np.square(data)))), 5),
+            "peak": round(float(np.max(np.abs(data))), 4),
+        }))
+    else:
+        sys.exit(64)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
+```
+
+<!-- kit: wdio.conf.ts -->
+```ts
+/**
+ * Real-session WebdriverIO config (#605). run.sh copies it into a fresh
+ * e2e/real-session-<stamp>/ directory and passes every path in RS_* variables.
+ * It refuses to start unless the data root is the run's own data directory.
+ */
+import { join } from "node:path";
+import type { TauriCapabilities } from "@wdio/tauri-service";
+
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set; launch through run.sh`);
+  return value;
+}
+const lower = (p: string) => p.toLowerCase().replace(/\\+$/, "");
+const run = required("RS_RUN");
+const data = required("RS_DATA");
+const checkout = required("RS_CHECKOUT");
+const app = required("RS_APP");
+// An empty or relative AUDIOGRAPH_DATA_DIR makes the app fall back to the
+// real ~\.audiograph (src-tauri/src/user_data.rs), so check the exact value.
+if (!/^[A-Za-z]:\\/.test(data) || lower(data) !== lower(`${run}\\data`)) {
+  throw new Error("RS_DATA must be the run directory's data folder");
+}
+if (lower(data).startsWith(`${lower(checkout)}\\`)) {
+  throw new Error("RS_DATA is inside the checkout");
+}
+
+const caps: TauriCapabilities = {
+  browserName: "tauri",
+  "tauri:options": { application: app },
+};
+
+export const config: WebdriverIO.Config = {
+  runner: "local",
+  onPrepare() {
+    process.env.AUDIOGRAPH_DATA_DIR = data;
+  },
+  specs: ["./session.e2e.ts"],
+  maxInstances: 1,
+  services: [
+    [
+      "@wdio/tauri-service",
+      {
+        appBinaryPath: app,
+        env: { AUDIOGRAPH_DATA_DIR: data },
+        driverProvider: "embedded",
+        startTimeout: 120000,
+        // Off: captured app lines would land in the evidence folder verbatim.
+        // logscan.ts reads the app's own log in place instead.
+        captureBackendLogs: false,
+        captureFrontendLogs: false,
+      },
+    ],
+  ],
+  capabilities: [caps],
+  framework: "mocha",
+  reporters: ["spec"],
+  mochaOpts: { ui: "bdd", timeout: 3 * 60 * 60 * 1000 },
+  outputDir: join(run, "evidence", "wdio"),
+  logLevel: "warn",
+  bail: 1,
+  waitforTimeout: 15000,
+  connectionRetryTimeout: 120000,
+  connectionRetryCount: 1,
+};
+```
+
+<!-- kit: session.e2e.ts -->
+```ts
+/**
+ * Real-session driver (#605). run.sh copies it into a fresh
+ * e2e/real-session-<stamp>/ directory, runs it twice (RS_PHASE=live, then
+ * RS_PHASE=relaunch on the same data root) and deletes it afterwards.
+ *
+ * Content rule: every IPC result and every piece of page text is reduced
+ * inside the WebView to numbers, booleans and enumerated labels before it is
+ * returned. `record()` then drops any string that does not match an
+ * allow-listed shape. No transcript, note, node, notice or error text reaches
+ * metrics.jsonl. The driver calls no settings or credential command.
+ */
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// The callbacks passed to browser.execute run inside the WebView.
+// biome-ignore lint/suspicious/noExplicitAny: WebView globals, no DOM lib here
+declare const document: any;
+// biome-ignore lint/suspicious/noExplicitAny: WebView globals, no DOM lib here
+declare const window: any;
+// biome-ignore lint/suspicious/noExplicitAny: WebView globals, no DOM lib here
+declare const CSS: any;
+
+function required(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is not set; launch through run.sh`);
+  return value;
+}
+const RUN = required("RS_RUN");
+const PHASE = required("RS_PHASE");
+const APP = required("RS_APP");
+const METRICS = join(RUN, "evidence", "metrics.jsonl");
+const STATE = join(RUN, "private", "state.json");
+const LABELS = ["E1 Host", "E1 Guest"];
+const t0 = Date.now();
+
+// ── Recording: allow-listed string shapes only ─────────────────────────────
+const SAFE_STRING = [
+  /^\d{4}-\d\d-\d\dT[\d:.]+Z$/, // timestamps
+  /^[a-z][A-Za-z0-9_:+-]{0,63}$/, // record keys, enum ids, phases, closed codes
+  /^[A-Z][A-Za-z]{0,31}$/, // enum names (SystemDefault, Running, Person)
+  /^Speaker \d{1,3}$/, // anonymous diarizer labels
+  /^(E1 Host|E1 Guest)$/,
+  /^[A-Za-z0-9 .()]{1,32} → [A-Za-z0-9 .()]{1,32}$/, // planned-route provider names
+];
+let redactions = 0;
+function scrub(value: unknown): unknown {
+  if (typeof value === "string") {
+    if (SAFE_STRING.some((re) => re.test(value))) return value;
+    redactions += 1;
+    return "<redacted>";
+  }
+  if (Array.isArray(value)) return value.map(scrub);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [scrub(k) as string, scrub(v)]),
+    );
+  }
+  return value;
+}
+function record(kind: string, data: Record<string, unknown> = {}): void {
+  const line = scrub({ kind, phase: PHASE, at: new Date().toISOString(), t: (Date.now() - t0) / 1000, ...data });
+  appendFileSync(METRICS, `${JSON.stringify(line)}\n`);
+}
+
+// Session id and player pid are not content, but they stay out of metrics.
+function readState(): Record<string, unknown> {
+  try {
+    return JSON.parse(readFileSync(STATE, "utf-8"));
+  } catch {
+    return {};
+  }
+}
+function writeState(patch: Record<string, unknown>): void {
+  writeFileSync(STATE, JSON.stringify({ ...readState(), ...patch }));
+}
+
+// ── In-page probes ─────────────────────────────────────────────────────────
+interface ProbeArgs {
+  sessionId: string | null;
+  labels: string[];
+  renamedAnon: string[];
+  checkSaved: boolean;
+}
+/** One sample: every IPC read and the DOM, reduced inside the WebView. */
+async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
+  return (await browser.tauri.execute(async ({ core }, a: ProbeArgs) => {
+    const anon = /^Speaker \d+$/;
+    const cat = (l: unknown) =>
+      typeof l !== "string" ? "none" : anon.test(l) || a.labels.includes(l) ? l : "other";
+    const nums = (o: unknown) =>
+      Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => typeof v === "number"));
+    const code = (e: unknown) => {
+      const c = e !== null && typeof e === "object" ? (e as { code?: unknown }).code : null;
+      return typeof c === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(c) ? c : "unclassified";
+    };
+    // biome-ignore lint/suspicious/noExplicitAny: IPC payloads are reduced below
+    const call = async (cmd: string, args?: Record<string, unknown>): Promise<{ v?: any; error?: string }> => {
+      try {
+        return { v: await core.invoke(cmd, args) };
+      } catch (e) {
+        return { error: code(e) };
+      }
+    };
+    const out: Record<string, unknown> = {};
+    const tr = await call("get_transcript", {});
+    if (tr.error) out.transcript = { error: tr.error };
+    else {
+      const by: Record<string, { segments: number; seconds: number }> = {};
+      let lastEnd = 0;
+      for (const s of tr.v) {
+        const k = cat(s.speaker_label ?? s.speaker_id);
+        by[k] ??= { segments: 0, seconds: 0 };
+        by[k].segments += 1;
+        by[k].seconds += Math.max(0, s.end_time - s.start_time);
+        lastEnd = Math.max(lastEnd, s.end_time);
+      }
+      for (const v of Object.values(by)) v.seconds = Math.round(v.seconds);
+      out.transcript = { segments: tr.v.length, speakers: Object.keys(by).length, bySpeaker: by, lastEnd };
+      if (a.checkSaved && a.sessionId) {
+        const saved = await call("load_session_transcript", { sessionId: a.sessionId });
+        out.saved = saved.error
+          ? { error: saved.error }
+          : {
+              segments: saved.v.length,
+              lastSegmentSaved: tr.v.length > 0 && saved.v.some((s: { id: string }) => s.id === tr.v[tr.v.length - 1].id),
+            };
+      }
+    }
+    const g = await call("get_graph_snapshot");
+    if (g.error) out.graph = { error: g.error };
+    else {
+      const types: Record<string, number> = {};
+      for (const n of g.v.nodes) {
+        const k = /^[A-Z][a-z]{1,20}$/.test(n.entity_type ?? "") ? n.entity_type : "other";
+        types[k] = (types[k] ?? 0) + 1;
+      }
+      out.graph = {
+        nodes: g.v.nodes.length,
+        links: g.v.links.length,
+        types,
+        labelNodes: a.labels.map((l) => g.v.nodes.some((n: { name?: string }) => n.name === l)),
+        anonSpeakerNodes: g.v.nodes.filter((n: { name?: string }) => anon.test(n.name ?? "")).length,
+      };
+    }
+    const p = await call("get_pipeline_status");
+    if (p.error) out.stages = { error: p.error };
+    else {
+      const stages: Record<string, unknown> = {};
+      for (const k of ["capture", "pipeline", "asr", "diarization", "entity_extraction", "graph"]) {
+        stages[k] = { type: /^[A-Z][A-Za-z]+$/.test(p.v[k]?.type ?? "") ? p.v[k].type : "other", count: p.v[k]?.processed_count ?? null };
+      }
+      stages.transcript_not_saving = typeof p.v.transcript_not_saving === "string" ? p.v.transcript_not_saving : null;
+      out.stages = stages;
+    }
+    const rt = await call("get_projection_runtime_status_cmd");
+    out.runtime = rt.error
+      ? { error: rt.error }
+      : {
+          transcript_span_count: rt.v.transcript_span_count,
+          materialized: nums(rt.v.materialized),
+          notes: { ...nums(rt.v.schedulers?.notes), ...nums(rt.v.schedulers?.notes?.metrics) },
+          graph: { ...nums(rt.v.schedulers?.graph), ...nums(rt.v.schedulers?.graph?.metrics) },
+        };
+    if (a.sessionId) {
+      const cl = await call("list_session_speaker_clusters", { sessionId: a.sessionId });
+      out.clusters = cl.error
+        ? { error: cl.error }
+        : cl.v.map((c: { cluster?: { provider?: string; speaker_id?: string }; label?: string; span_count?: number; state?: string }) => ({
+            speaker: cat(c.cluster?.speaker_id),
+            provider: /^[a-z_]{1,32}$/.test(c.cluster?.provider ?? "") ? c.cluster?.provider : "other",
+            label: cat(c.label),
+            spans: c.span_count ?? null,
+            state: /^[a-z_]{1,32}$/.test(c.state ?? "") ? c.state : "other",
+          }));
+      const na = await call("load_session_notes_artifacts_cmd", { sessionId: a.sessionId });
+      if (na.error) out.notes = { error: na.error };
+      else {
+        const notes: { title?: string; body?: string }[] = na.v.notes?.notes ?? [];
+        const text = (n: { title?: string; body?: string }) => `${n.title ?? ""}\n${n.body ?? ""}`;
+        out.notes = {
+          notes: notes.length,
+          lastSequence: na.v.notes?.last_sequence ?? null,
+          projectionEvents: na.v.projection_events?.length ?? 0,
+          basisUnavailable: Boolean(na.v.basis_unavailable),
+          coverage: typeof na.v.notes?.transcript_coverage === "string" ? na.v.notes.transcript_coverage : null,
+          mentionsLabel: a.labels.map((l) => notes.some((n) => text(n).includes(l))),
+          mentionsAnon: notes.filter((n) => /\bSpeaker \d+\b/.test(text(n))).length,
+          mentionsRenamedAnon: notes.filter((n) => a.renamedAnon.some((l) => new RegExp(`\\b${l}\\b`).test(text(n)))).length,
+        };
+      }
+      const mg = await call("load_session_graph_artifact_cmd", { sessionId: a.sessionId });
+      out.materializedGraph = mg.error
+        ? { error: mg.error }
+        : mg.v === null
+          ? null
+          : {
+              nodes: mg.v.nodes.length,
+              edges: mg.v.edges.length,
+              lastSequence: mg.v.last_sequence,
+              coverage: typeof mg.v.transcript_coverage === "string" ? mg.v.transcript_coverage : null,
+              labelNodes: a.labels.map((l) => mg.v.nodes.some((n: { name?: string }) => n.name === l)),
+            };
+      const ls = await call("list_sessions", {});
+      if (ls.error) out.sessions = { error: ls.error };
+      else {
+        const byStatus: Record<string, number> = {};
+        for (const r of ls.v) byStatus[/^[a-z]{1,16}$/.test(r.status) ? r.status : "other"] = (byStatus[r.status] ?? 0) + 1;
+        const row = ls.v.find((r: { id: string }) => r.id === a.sessionId);
+        out.sessions = {
+          byStatus,
+          row: row
+            ? { status: row.status, hasEndedAt: row.ended_at != null, hasDuration: row.duration_seconds != null, segments: row.segment_count, speakers: row.speaker_count, entities: row.entity_count }
+            : null,
+        };
+      }
+    }
+    const stateText = (document.querySelector(".workspace-switcher__state")?.textContent ?? "").trim();
+    const states: Record<string, string> = { Ready: "ready", "Live session": "live", "Loaded session": "loaded" };
+    const chips: Record<string, number> = {};
+    for (const el of document.querySelectorAll("[data-segment-id] .ag-label")) {
+      const k = cat((el.textContent ?? "").trim());
+      chips[k] = (chips[k] ?? 0) + 1;
+    }
+    const visibleToasts: Record<string, number> = {};
+    for (const el of document.querySelectorAll(".notifications .notification")) {
+      const sev = (String(el.className).match(/notification--(\w+)/) ?? [])[1] ?? "unknown";
+      visibleToasts[sev] = (visibleToasts[sev] ?? 0) + 1;
+    }
+    out.dom = {
+      liveState: states[stateText] ?? (stateText ? "other" : "absent"),
+      mountedSegments: document.querySelectorAll("[data-segment-id]").length,
+      chips,
+      visibleToasts,
+      alerts: document.querySelectorAll('[role="alert"]').length,
+      observedToasts: { ...(window.__rs?.counts ?? {}) },
+    };
+    return out;
+  }, args)) as Record<string, unknown>;
+}
+
+/** Count every notification node the page adds, by severity and kind. */
+async function installToastObserver(): Promise<void> {
+  await browser.execute((labels: string[]) => {
+    if (window.__rs) return;
+    const anon = /^Speaker \d+$/;
+    const rs = { counts: {} as Record<string, number>, renamed: [] as string[] };
+    window.__rs = rs;
+    const classify = (el: { className: unknown; querySelector(s: string): { textContent: string | null } | null; textContent: string | null }) => {
+      const sev = (String(el.className).match(/notification--(\w+)/) ?? [])[1] ?? "unknown";
+      const msg = (el.querySelector(".notification__message")?.textContent ?? el.textContent ?? "").trim();
+      const q = msg.match(/^Question from (.+)$/);
+      let kind = "other";
+      if (q) kind = rs.renamed.includes(q[1]) ? "question_renamed_anon" : anon.test(q[1]) ? "question_anon" : labels.includes(q[1]) ? "question_named" : "question_other";
+      const key = `${sev}:${kind}`;
+      rs.counts[key] = (rs.counts[key] ?? 0) + 1;
+    };
+    new window.MutationObserver((muts: { addedNodes: Iterable<{ nodeType: number; classList?: { contains(c: string): boolean }; querySelectorAll?(s: string): Iterable<never> }> }[]) => {
+      for (const m of muts) {
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          if (n.classList?.contains("notification")) classify(n as never);
+          for (const inner of n.querySelectorAll?.(".notification") ?? []) classify(inner);
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  }, LABELS);
+}
+
+/** Classify one Sessions-detail lens into a terminal state, without its text. */
+async function lensState(lens: string) {
+  return (await browser.execute((l: string, labels: string[]) => {
+    const panel = document.querySelector(`#sessions-lens-panel-${l}`);
+    if (!panel) return { state: "absent" };
+    const text: string = panel.textContent ?? "";
+    const NOTICES: Record<string, string> = {
+      loading_transcript: "Loading session transcript…",
+      transcript_unavailable: "This session's transcript is missing or could not be read.",
+      stale: "may be out of date: the latest refresh failed",
+      needs_load: "This view needs the session loaded first.",
+      basis_unavailable: "Part of the source for these notes and graph changes is unavailable.",
+      behind_transcript: "This view does not yet include all saved transcript revisions.",
+      projection_gap: "A saved projection change could not be recovered.",
+      empty_notes: "This session has no notes.",
+      view_unavailable: "This session could not be loaded.",
+      empty_transcript: "This session has no transcript.",
+    };
+    const notices = Object.entries(NOTICES).filter(([, s]) => text.includes(s)).map(([k]) => k);
+    const segments = panel.querySelectorAll("[data-segment-id]").length;
+    const canvas = panel.querySelectorAll("canvas").length;
+    const alerts = document.querySelectorAll('[role="alert"]').length;
+    const stats = text.match(/Nodes: (\d+)\s*\|\s*Edges: (\d+)/);
+    const chips: Record<string, number> = {};
+    for (const el of panel.querySelectorAll("[data-segment-id] .ag-label")) {
+      const t = (el.textContent ?? "").trim();
+      const k = /^Speaker \d+$/.test(t) || labels.includes(t) ? t : "other";
+      chips[k] = (chips[k] ?? 0) + 1;
+    }
+    let state = "blank";
+    if (/^\s*Loading/.test(text) || notices.includes("loading_transcript")) state = "loading";
+    else if (alerts > 0 || notices.some((n) => ["transcript_unavailable", "view_unavailable", "needs_load"].includes(n))) state = "error";
+    else if (notices.some((n) => n.startsWith("empty_"))) state = "empty";
+    else if (segments > 0 || canvas > 0 || text.trim().length > 0) state = "loaded";
+    return { state, notices, segments, chips, canvas, alerts, graphNodes: stats ? Number(stats[1]) : null, graphEdges: stats ? Number(stats[2]) : null };
+  }, lens, LABELS)) as unknown as { state: string } & Record<string, unknown>;
+}
+
+/** Scroll the transcript lens to its top and report whether the first saved segment is mounted. */
+async function firstSegmentAccess(sessionId: string) {
+  await browser.execute(() => {
+    const panel = document.querySelector("#sessions-lens-panel-transcript");
+    for (const el of panel?.querySelectorAll("*") ?? []) if (el.scrollHeight > el.clientHeight) el.scrollTop = 0;
+  });
+  await browser.pause(2000);
+  return (await browser.tauri.execute(async ({ core }, sid: string) => {
+    const saved = (await core.invoke("load_session_transcript", { sessionId: sid })) as { id: string }[];
+    const panel = document.querySelector("#sessions-lens-panel-transcript");
+    return {
+      saved: saved.length,
+      mounted: panel?.querySelectorAll("[data-segment-id]").length ?? 0,
+      firstSavedMounted: saved.length > 0 && Boolean(panel?.querySelector(`[data-segment-id="${CSS.escape(saved[0].id)}"]`)),
+    };
+  }, sessionId)) as Record<string, unknown>;
+}
+
+async function reviewLenses(sessionId: string): Promise<void> {
+  await (await $("#workspace-tab-sessions")).click();
+  const row = await $(`[data-testid="session-select-${sessionId}"]`);
+  await row.waitForDisplayed({ timeout: 30000 });
+  await row.click();
+  for (const lens of ["transcript", "notes", "graph", "timeline"]) {
+    const tab = await $(`#sessions-lens-tab-${lens}`);
+    if (!(await tab.isExisting())) {
+      record("lens", { lens, state: "absent" });
+      continue;
+    }
+    await tab.click();
+    const began = Date.now();
+    let s = await lensState(lens);
+    while (["loading", "blank", "absent"].includes(s.state) && Date.now() - began < 90000) {
+      await browser.pause(500);
+      s = await lensState(lens);
+    }
+    const state = s.state === "loading" ? "timeout" : s.state;
+    const extra = lens === "transcript" && state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
+    record("lens", { lens, ...s, state, loadMs: Date.now() - began, ...extra });
+  }
+}
+
+/** Close the app through its window, as a user would, and wait for the exit. */
+function closeAppNormally(): string {
+  const script = `$ids = @(Get-CimInstance Win32_Process -Filter "Name='audio-graph.exe'" | Where-Object { $_.ExecutablePath -eq '${APP}' } | ForEach-Object { $_.ProcessId }); if ($ids.Count -eq 0) { 'none'; exit }; foreach ($id in $ids) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() } }; foreach ($id in $ids) { Wait-Process -Id $id -Timeout 30 -ErrorAction SilentlyContinue }; if (@(Get-Process -Id $ids -ErrorAction SilentlyContinue).Count -eq 0) { 'graceful' } else { 'timeout' }`;
+  const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf-8" });
+  return r.status === 0 ? r.stdout.trim() : "error";
+}
+
+async function waitFor(pred: () => Promise<boolean>, timeoutMs: number, stepMs = 500): Promise<number | null> {
+  const began = Date.now();
+  while (Date.now() - began < timeoutMs) {
+    if (await pred()) return Date.now() - began;
+    await browser.pause(stepMs);
+  }
+  return null;
+}
+
+async function shellReady(): Promise<void> {
+  await $("#workspace-tab-capture").waitForDisplayed({ timeout: 90000 });
+  record("shell", { msFromDriverStart: Date.now() - t0 });
+  // The `wide` tier (>= 1280 px) pins the Speaker identity panel.
+  await browser.setWindowSize(1680, 1050).catch(() => record("note", { setWindowSize: "failed" }));
+  await installToastObserver();
+}
+
+// ── Phase: live ─────────────────────────────────────────────────────────────
+let player: ChildProcess | null = null;
+async function stopPlayer(): Promise<string> {
+  if (!player) return "none";
+  const p = player;
+  player = null;
+  if (p.exitCode !== null || p.signalCode !== null) return "already_exited";
+  const exited = once(p, "exit");
+  p.kill();
+  await Promise.race([exited, browser.pause(15000)]);
+  return p.exitCode !== null || p.signalCode !== null ? "stopped" : "still_running";
+}
+
+interface Cluster { speaker: string; label: string; spans: number; state: string }
+
+async function nameSpeakers(sessionId: string, clusters: Cluster[]): Promise<string[]> {
+  const top = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).sort((x, y) => y.spans - x.spans).slice(0, 2);
+  const panel = 'section[aria-label="Speaker identity"]';
+  const pinned = await (await $(panel)).isDisplayed().catch(() => false);
+  record("nameStart", { pinned, clusters });
+  if (!pinned) return [];
+  // The panel keys rows by "provider:timeline:speaker"; find each row in-page by its speaker id suffix.
+  for (const [i, c] of top.entries()) {
+    const index = (await browser.execute((sel: string, speaker: string) => {
+      const rows = Array.from(document.querySelectorAll(`${sel} li[data-cluster-key]`)) as { getAttribute(n: string): string }[];
+      return rows.findIndex((r) => r.getAttribute("data-cluster-key").endsWith(`:${speaker}`));
+    }, panel, c.speaker)) as unknown as number;
+    if (index < 0) {
+      record("nameResult", { speaker: c.speaker, result: "row_missing" });
+      continue;
+    }
+    const li = (await $$(`${panel} li[data-cluster-key]`))[index];
+    const began = Date.now();
+    await (await li.$("button=Rename")).click();
+    const input = await li.$("input");
+    await input.clearValue();
+    await input.setValue(LABELS[i]);
+    await (await li.$("button=Save name")).click();
+    let outcome = "none";
+    await waitFor(async () => {
+      outcome = (await browser.execute((sel: string, label: string) => {
+        const status = document.querySelector(`${sel} [role="status"]`)?.textContent ?? null;
+        if (document.querySelector(`${sel} [role="alert"]`)) return "alert";
+        if (status === null) return "none";
+        return status === `Renamed to ${label}` ? "renamed" : "other_status";
+      }, panel, LABELS[i])) as unknown as string;
+      return outcome !== "none";
+    }, 30000);
+    const after = ((await probe({ sessionId, labels: LABELS, renamedAnon: [], checkSaved: false })).clusters ?? []) as Cluster[];
+    const now = Array.isArray(after) ? after.find((x) => x.speaker === c.speaker) : undefined;
+    record("nameResult", {
+      speaker: c.speaker,
+      label: LABELS[i],
+      ms: Date.now() - began,
+      outcome,
+      verified: now?.label === LABELS[i] && now?.state === "user_confirmed",
+    });
+    await browser.pause(2000);
+  }
+  const renamed = top.map((c) => c.speaker);
+  await browser.execute((r: string[]) => {
+    if (window.__rs) window.__rs.renamed = r;
+  }, renamed);
+  return renamed;
+}
+
+describe(`real session (${PHASE})`, () => {
+  after(async () => {
+    record("playerStop", { result: await stopPlayer() });
+    record("appClose", { result: closeAppNormally() });
+  });
+
+  if (PHASE === "live") {
+    it("captures, names speakers, stops and reviews", async () => {
+      const CAPTURE_MIN = Number(required("RS_CAPTURE_MIN"));
+      const NAME_AT_MIN = Number(required("RS_NAME_AT_MIN"));
+      const SAMPLE_S = Number(required("RS_SAMPLE_S"));
+      await shellReady();
+      const route = (await browser.execute(() => {
+        for (const el of document.querySelectorAll('.ag-chip[data-tone="neutral"]')) {
+          const t = (el.textContent ?? "").trim();
+          if (t.startsWith("planned: ")) return t === "planned: not configured" ? { configured: false } : { configured: true, route: t.slice(9) };
+        }
+        return { configured: false };
+      })) as unknown as { configured: boolean; route?: string };
+      record("route", route);
+      if (!route.configured) throw new Error("no configured route on the strip");
+
+      // Exactly one selected source, and it is SystemDefault.
+      const pick = (await browser.tauri.execute(async ({ core }) => {
+        const sources = (await core.invoke("list_audio_sources")) as { name: string; source_type?: { type?: string } }[];
+        const system = sources.filter((s) => s.source_type?.type === "SystemDefault");
+        const rows = Array.from(document.querySelectorAll('[role="checkbox"]')) as { textContent: string | null }[];
+        const matches = system.length === 1 ? rows.map((r, i) => ((r.textContent ?? "").includes(system[0].name) ? i : -1)).filter((i) => i >= 0) : [];
+        return { sources: sources.length, systemSources: system.length, rowIndex: matches.length === 1 ? matches[0] : -1 };
+      })) as { sources: number; systemSources: number; rowIndex: number };
+      record("sources", pick);
+      if (pick.rowIndex < 0) throw new Error("expected exactly one SystemDefault source and one matching row");
+      const rows = await $$('[role="checkbox"]');
+      if ((await rows[pick.rowIndex].getAttribute("aria-checked")) !== "true") await rows[pick.rowIndex].click();
+      const selection = (await browser.execute((i: number) => {
+        const rs = Array.from(document.querySelectorAll('[role="checkbox"]')) as { getAttribute(n: string): string | null }[];
+        return { checked: rs.filter((r) => r.getAttribute("aria-checked") === "true").length, systemChecked: rs[i]?.getAttribute("aria-checked") === "true" };
+      }, pick.rowIndex)) as unknown as { checked: number; systemChecked: boolean };
+      record("selection", selection);
+      if (selection.checked !== 1 || !selection.systemChecked) throw new Error("SystemDefault must be the only selected source");
+
+      // Play, then Start.
+      player = spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
+      writeState({ playerPid: player.pid });
+      await browser.pause(3000);
+      const start = await $('button[aria-label="Start"]');
+      await start.waitForEnabled({ timeout: 30000 });
+      const startAt = Date.now();
+      await start.click();
+      // DOM only: polling every IPC read at 250 ms would load the app while it stops.
+      const dom = async () =>
+        (await browser.execute(() => {
+          const text = (document.querySelector(".workspace-switcher__state")?.textContent ?? "").trim();
+          const states: Record<string, string> = { Ready: "ready", "Live session": "live", "Loaded session": "loaded" };
+          return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length };
+        })) as unknown as { liveState: string; mountedSegments: number };
+      const toLive = await waitFor(async () => (await dom()).liveState === "live", 60000, 250);
+      record("live", { msFromStart: toLive });
+      if (toLive === null) throw new Error("never reached Live session");
+      const sessionId = (await browser.tauri.execute(({ core }) => core.invoke("get_session_id"))) as string;
+      writeState({ sessionId });
+      const firstMs = await waitFor(async () => ((await dom()).mountedSegments ?? 0) > 0, 180000, 250);
+      record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt });
+
+      let renamedAnon: string[] = [];
+      let named = false;
+      while (Date.now() - startAt < CAPTURE_MIN * 60000) {
+        const s = await probe({ sessionId, labels: LABELS, renamedAnon, checkSaved: false });
+        record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s });
+        if (player && player.exitCode !== null) record("note", { player: "exited_early" });
+        const minutes = (Date.now() - startAt) / 60000;
+        const clusters = (Array.isArray(s.clusters) ? s.clusters : []) as Cluster[];
+        const eligible = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).length;
+        if (!named && minutes >= NAME_AT_MIN && (eligible >= 2 || minutes >= CAPTURE_MIN - 2)) {
+          named = true;
+          if (eligible >= 2) renamedAnon = await nameSpeakers(sessionId, clusters);
+          else record("nameStart", { notTestable: "fewer_than_two_clusters", eligible });
+        }
+        await browser.pause(SAMPLE_S * 1000);
+      }
+
+      // Stop: pass needs the strip back at Ready and the last live segment saved.
+      const stopAt = Date.now();
+      await (await $('button[aria-label="Stop"]')).click();
+      const toReady = await waitFor(async () => (await dom()).liveState === "ready", 60000, 250);
+      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000 });
+      record("playerStop", { result: await stopPlayer() });
+      for (const waitS of [5, 15, 30, 60, 120]) {
+        await browser.pause(Math.max(0, waitS * 1000 - (Date.now() - stopAt)));
+        const s = await probe({ sessionId, labels: LABELS, renamedAnon, checkSaved: true });
+        record("sample", { stage: `post-stop+${waitS}s`, ...s });
+      }
+      await reviewLenses(sessionId);
+      record("done");
+    });
+  } else {
+    it("relaunches on the same data root and reviews the stored session", async () => {
+      const sessionId = readState().sessionId;
+      if (typeof sessionId !== "string") throw new Error("no session id from the live phase");
+      await shellReady();
+      const s = await probe({ sessionId, labels: LABELS, renamedAnon: [], checkSaved: false });
+      record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph });
+      await reviewLenses(sessionId);
+      record("done");
+    });
+  }
+});
+```
+
+<!-- kit: logscan.ts -->
+```ts
+/**
+ * Count the app log in place (#605): levels, WARN/ERROR by target and known
+ * message template, closed codes, ASR reconnects. Message bodies are never
+ * printed; a WARN or ERROR whose message matches no template counts as
+ * "unlisted" under its target.
+ *   bun logscan.ts <log path> <run start, epoch ms>
+ */
+import { readFileSync } from "node:fs";
+
+const [path, since] = process.argv.slice(2);
+if (!path || !since) {
+  console.error("usage: bun logscan.ts <log> <since-ms>");
+  process.exit(64);
+}
+const TEMPLATES: [string, RegExp][] = [
+  ["projection_apply_failed", /^Projection job apply failed/],
+  ["projection_generation_failed", /^Projection job generation failed/],
+  ["credential_store_warning", /^credential [a-z_]+: /],
+  ["asr_reconnecting", /^\w+ session: reconnecting \(attempt \d+\)/],
+  ["asr_keepalive_failed", /^[\w ]+: failed to send keepalive/],
+];
+const LINE = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{3}) (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$/;
+const bump = (o: Record<string, number>, k: string) => {
+  o[k] = (o[k] ?? 0) + 1;
+};
+const levels: Record<string, number> = {};
+const problems: Record<string, number> = {};
+const codes: Record<string, number> = {};
+let firstMs: number | null = null;
+let reconnectAttempts = 0;
+let receiverDisconnects = 0;
+let networkUnreachable = 0;
+for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
+  const m = raw.match(LINE);
+  if (!m) continue;
+  const [, day, time, level, target, msg] = m;
+  firstMs ??= new Date(`${day}T${time}`).getTime();
+  bump(levels, level);
+  if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
+  if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
+  if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
+  if (level !== "WARN" && level !== "ERROR") continue;
+  const template = TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
+  const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
+  bump(problems, `${level} ${target} ${template}${kind ? ` kind=${kind}` : ""}`);
+  for (const c of msg.matchAll(/\b(error_code|reason)=([a-z][a-z0-9_]{1,63})\b/g)) bump(codes, `${c[1]}=${c[2]}`);
+}
+if (firstMs === null || firstMs < Number(since) - 5000) {
+  console.error("log starts before this phase; it is not this run's log");
+  process.exit(2);
+}
+console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, receiverDisconnects, networkUnreachable }, null, 2));
+```
+
+<!-- kit: summarize.ts -->
+```ts
+/**
+ * Turn one run's evidence into the check table (#605). The output is the only
+ * file meant to leave the machine: it names each field it copies.
+ *   bun summarize.ts <run directory>
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+// biome-ignore lint/suspicious/noExplicitAny: metrics records are reduced and scrubbed by the driver
+type Rec = Record<string, any>;
+const run = process.argv[2];
+if (!run) {
+  console.error("usage: bun summarize.ts <run directory>");
+  process.exit(64);
+}
+const ev = join(run, "evidence");
+const json = (f: string) => (existsSync(join(ev, f)) ? JSON.parse(readFileSync(join(ev, f), "utf-8")) : null);
+const lines = (f: string): Rec[] =>
+  existsSync(join(ev, f)) ? readFileSync(join(ev, f), "utf-8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const m = lines("metrics.jsonl");
+const live = m.filter((r) => r.phase === "live");
+const relaunch = m.filter((r) => r.phase === "relaunch");
+const one = (rs: Rec[], kind: string) => rs.find((r) => r.kind === kind);
+const samples = live.filter((r) => r.kind === "sample");
+const liveSamples = samples.filter((r) => r.stage === "live");
+const post = (s: number) => samples.find((r) => r.stage === `post-stop+${s}s`);
+const last = post(120) ?? samples.at(-1);
+const lens = (rs: Rec[], name: string) => rs.find((r) => r.kind === "lens" && r.lens === name);
+const half = liveSamples[Math.floor(liveSamples.length / 2)];
+const grew = (f: (r: Rec) => number | undefined) =>
+  liveSamples.every((r, i) => i === 0 || (f(r) ?? 0) >= (f(liveSamples[i - 1]) ?? 0)) && (f(liveSamples.at(-1) ?? {}) ?? 0) > (f(half ?? {}) ?? 0);
+const verdict = (ok: boolean | null) => (ok === null ? "not_testable" : ok ? "pass" : "fail");
+// A check that reads the +120 s sample, the relaunch or the log has no evidence without them.
+const needs = (ok: boolean, ...evidence: unknown[]) => (evidence.every((x) => x !== null && x !== undefined) ? ok : null);
+
+// a. Live transcript, saved
+const first = one(live, "firstTranscript")?.msFromStart ?? null;
+const segs = last?.transcript?.segments ?? null;
+const saved = last?.saved?.segments ?? null;
+const a = { firstTranscriptMs: first, segments: segs, minutesCovered: last ? +(last.transcript.lastEnd / 60).toFixed(1) : null, savedSegments: saved };
+
+// b. Diarization
+const by: Record<string, { segments: number; seconds: number }> = last?.transcript?.bySpeaker ?? {};
+const total = Object.values(by).reduce((s, v) => s + v.seconds, 0) || 1;
+const shares = Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { ...v, share: +((100 * v.seconds) / total).toFixed(1) }]));
+const b = { labels: Object.keys(by).length, shares };
+
+// c. Speaker identification
+const names = live.filter((r) => r.kind === "nameResult");
+const nameAt = one(live, "nameResult")?.t ?? null;
+const afterName = nameAt === null ? [] : liveSamples.filter((r) => r.t > nameAt + 5);
+const firstAfter = afterName[0];
+const toastsAt = (r: Rec | undefined) => r?.dom?.observedToasts ?? {};
+// The observer starts counting renamed clusters' anonymous labels only after the rename.
+const qAnonAfter = Object.entries(toastsAt(last))
+  .filter(([k]) => k.endsWith(":question_renamed_anon"))
+  .reduce((s, [, v]) => s + (v as number), 0);
+const relaunchTranscript = lens(relaunch, "transcript");
+const namedChips = (chips: Record<string, number> | undefined) => (chips ? ["E1 Host", "E1 Guest"].every((l) => (chips[l] ?? 0) > 0) : null);
+const c = {
+  notTestable: one(live, "nameStart")?.notTestable ?? null,
+  renames: names.map((r) => ({ label: r.label, outcome: r.outcome, verified: r.verified, ms: r.ms })),
+  chipsNamedAfter: namedChips(firstAfter?.dom?.chips),
+  liveGraphNamed: last?.graph?.labelNodes ?? null,
+  materializedGraphNamed: last?.materializedGraph?.labelNodes ?? null,
+  reloadChipsNamed: namedChips(relaunchTranscript?.chips),
+  questionToastsWithRenamedAnonLabel: qAnonAfter,
+  notesNamingLabels: last?.notes?.mentionsLabel ?? null,
+  notesCitingRenamedAnonLabel: last?.notes?.mentionsRenamedAnon ?? null,
+  clustersAfterRelaunch: one(relaunch, "relaunchRow")?.clusters ?? null,
+};
+const cOk =
+  c.notTestable !== null
+    ? null
+    : names.length === 2 &&
+      names.every((r) => r.outcome === "renamed" && r.verified) &&
+      c.chipsNamedAfter === true &&
+      c.reloadChipsNamed === true &&
+      (c.liveGraphNamed ?? []).every(Boolean) &&
+      (c.materializedGraphNamed ?? []).every(Boolean) &&
+      qAnonAfter === 0 &&
+      c.notesCitingRenamedAnonLabel === 0;
+
+// d, e. Notes and graph
+const d = { notes: last?.notes?.notes ?? null, lastSequence: last?.notes?.lastSequence ?? null, keptGrowing: grew((r) => r.notes?.notes) };
+const e = {
+  liveNodes: last?.graph?.nodes ?? null,
+  liveLinks: last?.graph?.links ?? null,
+  materializedNodes: last?.materializedGraph?.nodes ?? null,
+  materializedEdges: last?.materializedGraph?.edges ?? null,
+  keptGrowing: grew((r) => r.graph?.nodes) && grew((r) => r.materializedGraph?.nodes),
+};
+
+// f. Stop
+const stop = one(live, "stop");
+const f = { toReadyMs: stop?.toReadyMs ?? null, lastSegmentSaved: last?.saved?.lastSegmentSaved ?? null, segmentsAtPlus5: post(5)?.transcript?.segments ?? null };
+
+// g. Reload
+const lensSummary = (rs: Rec[]) =>
+  Object.fromEntries(["transcript", "notes", "graph", "timeline"].map((l) => [l, { state: lens(rs, l)?.state ?? "absent", notices: lens(rs, l)?.notices ?? [], loadMs: lens(rs, l)?.loadMs ?? null }]));
+const access = lens(live, "transcript")?.access ?? null;
+const rowAfterStop = last?.sessions?.row ?? null;
+const rowAfterRelaunch = one(relaunch, "relaunchRow")?.sessions?.row ?? null;
+const phases = lines("phases.jsonl");
+const closedNormally = one(live, "appClose")?.result === "graceful";
+const relaunchRow = one(relaunch, "relaunchRow");
+// The relaunch reads the same stored session from a fresh process; its counts must match the live end state.
+const sameAfterRelaunch = relaunchRow
+  ? {
+      segments: rowAfterRelaunch?.segments === last?.sessions?.row?.segments && lens(relaunch, "transcript")?.access?.saved === last?.saved?.segments,
+      notes: relaunchRow.notes?.notes === last?.notes?.notes,
+      materializedNodes: relaunchRow.materializedGraph?.nodes === last?.materializedGraph?.nodes,
+      materializedEdges: relaunchRow.materializedGraph?.edges === last?.materializedGraph?.edges,
+    }
+  : null;
+const g = {
+  rowAfterStop,
+  rowAfterRelaunch,
+  liveAppClose: one(live, "appClose")?.result ?? null,
+  cleanupAppClose: phases.map((p) => p.app_close),
+  lensesAfterStop: lensSummary(live),
+  lensesAfterRelaunch: lensSummary(relaunch),
+  firstSegmentAccess: access,
+  graphLensCounts: { nodes: lens(live, "graph")?.graphNodes ?? null, edges: lens(live, "graph")?.graphEdges ?? null },
+  sameAfterRelaunch,
+};
+const lensesOk = (rs: Rec[]) => ["transcript", "notes", "graph", "timeline"].every((l) => lens(rs, l)?.state === "loaded" && (lens(rs, l)?.notices ?? []).length === 0);
+const gOk =
+  rowAfterStop?.status === "complete" &&
+  rowAfterStop?.hasDuration === true &&
+  (!closedNormally || rowAfterRelaunch?.status === "complete") &&
+  lensesOk(live) &&
+  lensesOk(relaunch) &&
+  access?.firstSavedMounted === true &&
+  g.graphLensCounts.nodes === e.materializedNodes &&
+  Object.values(sameAfterRelaunch ?? {}).every(Boolean);
+
+// h. Errors and stuck state
+const logLive = json("log-live.json");
+const stages = last?.stages ?? {};
+const errorToasts = Object.entries(toastsAt(last)).filter(([k]) => k.startsWith("error:")).reduce((s, [, v]) => s + (v as number), 0);
+const maxAlerts = Math.max(0, ...samples.map((r) => r.dom?.alerts ?? 0));
+const h = {
+  stagesAtPlus120: { entity_extraction: stages.entity_extraction?.type ?? null, graph: stages.graph?.type ?? null },
+  observedToasts: toastsAt(last),
+  errorToasts,
+  maxAlertsInSamples: maxAlerts,
+  logLive,
+  logRelaunch: json("log-relaunch.json"),
+};
+const hOk =
+  stages.entity_extraction?.type !== "Running" &&
+  stages.graph?.type !== "Running" &&
+  errorToasts === 0 &&
+  maxAlerts === 0 &&
+  (logLive?.levels?.ERROR ?? 0) === 0;
+
+console.log(
+  JSON.stringify(
+    {
+      route: one(live, "route")?.route ?? null,
+      run: json("run.json"),
+      redactedStrings: m.filter((r) => JSON.stringify(r).includes("<redacted>")).length,
+      checks: {
+        a: { result: verdict(needs(first !== null && (segs ?? 0) > 0 && saved === segs, post(120))), ...a },
+        b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
+        c: { result: verdict(cOk), ...c },
+        d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
+        e: { result: verdict((e.liveNodes ?? 0) > 0 && e.keptGrowing), ...e },
+        f: { result: verdict(needs(f.toReadyMs !== null && f.lastSegmentSaved === true, stop, post(120))), ...f },
+        g: { result: verdict(needs(gOk, post(120), relaunchRow)), ...g },
+        h: { result: verdict(needs(hOk, post(120), logLive)), ...h },
+      },
+    },
+    null,
+    2,
+  ),
+);
+```

@@ -34,7 +34,9 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsWriteGuard};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -176,7 +178,7 @@ pub struct AssemblyAIConfig {
     pub content_egress_policy: crate::asr::ProviderContentEgressPolicy,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AssemblyAiV3ParsedMessage {
     pub session_id: Option<String>,
     pub revisions: Vec<AssemblyAiV3ParsedRevision>,
@@ -304,6 +306,9 @@ impl AssemblyAiV3Parser {
     ) -> Result<AssemblyAiV3ParsedMessage, AssemblyAiV3ParseError> {
         let response: AssemblyAiV3Response =
             serde_json::from_str(text).map_err(|_| AssemblyAiV3ParseError::InvalidJson)?;
+        if response.message_type == "Heartbeat" {
+            return Ok(AssemblyAiV3ParsedMessage::default());
+        }
         self.response_sequence += 1;
 
         match response.message_type.as_str() {
@@ -872,6 +877,7 @@ fn assemblyai_v3_websocket_url(config: &AssemblyAIConfig) -> Result<url::Url, Ru
         query.append_pair("speech_model", DEFAULT_MODEL);
         query.append_pair("sample_rate", "16000");
         query.append_pair("encoding", "pcm_s16le");
+        query.append_pair("session_heartbeat", "true");
         if config.enable_diarization {
             query.append_pair("speaker_labels", "true");
         }
@@ -948,8 +954,7 @@ async fn session_task_with_backoff(
     backoff_duration: impl Fn(u64) -> Duration,
     now: impl Fn() -> tokio::time::Instant,
 ) {
-    let mut writer = ctx.writer;
-    let mut reader = ctx.reader;
+    let mut socket = Some((ctx.writer, ctx.reader));
     let mut audio_rx = ctx.audio_rx;
     let config = ctx.config;
     let event_tx = ctx.event_tx;
@@ -967,7 +972,7 @@ async fn session_task_with_backoff(
     let mut last_open_error = None;
     let write_guard = AsrWsWriteGuard::new("asr.assemblyai", config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -992,6 +997,8 @@ async fn session_task_with_backoff(
             }),
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         connected.store(false, Ordering::SeqCst);
         if crate::reconnect::should_reset_reconnect_budget(ready_at, &now) {
@@ -1101,16 +1108,17 @@ async fn session_task_with_backoff(
                     }
 
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             last_open_error = None;
                             log::info!(
                                 "AssemblyAI session: socket opened on attempt {attempt}; awaiting Begin"
@@ -1155,7 +1163,7 @@ async fn run_io(
     event_tx: &crossbeam_channel::Sender<AssemblyAIEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     on_begin: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
@@ -1180,12 +1188,14 @@ async fn run_io_with_keepalive_interval(
     event_tx: &crossbeam_channel::Sender<AssemblyAIEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_begin: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::new();
     let mut last_outbound = tokio::time::Instant::now();
 
     loop {
@@ -1238,25 +1248,34 @@ async fn run_io_with_keepalive_interval(
                     Some(AudioCmd::Stop) => {
                         // Graceful user-initiated close.
                         let terminate_msg = json!({ "type": "Terminate" });
-                        let _ = writer
-                            .send(Message::Text(terminate_msg.to_string().into()))
-                            .await;
-                        let _ = writer.close().await;
+                        if write_guard
+                            .send_text(writer, AsrTransportPayloadKind::Terminal, terminate_msg.to_string())
+                            .await.is_err() {
+                            return DisconnectKind::UserRequested;
+                        }
+                        let _ = write_guard.close(writer).await;
                         return DisconnectKind::UserRequested;
                     }
                     None => {
                         // Caller dropped the sender — end without reconnecting.
-                        let _ = writer.close().await;
+                        let _ = write_guard.close(writer).await;
                         return DisconnectKind::WriterEnded;
                     }
                 }
             }
 
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), true) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received();
                 match result {
                     Ok(Message::Text(text)) => {
                         if let Some(message) = handle_server_message_with_begin(&text, event_tx, &mut on_begin, stop_signal) {
@@ -1319,6 +1338,11 @@ fn handle_server_message_with_begin(
     };
 
     let message_type = parsed.get("type").and_then(Value::as_str);
+    // The receive loop already recorded this liveness signal. Its timing
+    // and audio counters do not belong in events, logs or setup acceptance.
+    if message_type == Some("Heartbeat") {
+        return None;
+    }
     if let Some(message_type) = AssemblyAiServerMessageType::from_wire(message_type) {
         if message_type == AssemblyAiServerMessageType::Termination
             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
@@ -1893,6 +1917,28 @@ mod tests {
     }
 
     #[test]
+    fn smoke_parser_ignores_heartbeat_before_termination() {
+        let mut parser = AssemblyAiV3Parser::new("mixed");
+        let pulse = parser
+            .parse_message(r#"{"type":"Heartbeat","total_duration_ms":5}"#, 1)
+            .unwrap();
+        assert!(
+            pulse.session_id.is_none()
+                && pulse.revisions.is_empty()
+                && pulse.speaker_revisions.is_empty()
+                && !pulse.terminated
+                && pulse.error.is_none()
+        );
+        assert_eq!(parser.response_sequence, 0);
+        assert!(
+            parser
+                .parse_message(r#"{"type":"Termination"}"#, 2)
+                .unwrap()
+                .terminated
+        );
+    }
+
+    #[test]
     fn emit_session_terminated_once_dedupes_and_re_arms() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let guard = Arc::new(AtomicBool::new(false));
@@ -1995,6 +2041,19 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_does_not_confirm_a_session_or_forward_provider_counters() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let result = handle_server_message_with_begin(
+            r#"{"type":"Heartbeat","total_audio_received_ms":100,"total_duration_ms":200}"#,
+            &tx,
+            &mut Some(|| panic!("Heartbeat cannot replace Begin")),
+            &AsrSessionStop::default(),
+        );
+        assert!(result.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn v3_websocket_url_uses_universal_35_binary_params() {
         let mut config = test_config();
         config.enable_diarization = true;
@@ -2009,6 +2068,10 @@ mod tests {
         assert_eq!(
             query.get("speech_model").map(String::as_str),
             Some(DEFAULT_MODEL)
+        );
+        assert_eq!(
+            query.get("session_heartbeat").map(String::as_str),
+            Some("true")
         );
         assert_eq!(query.get("sample_rate").map(String::as_str), Some("16000"));
         assert_eq!(query.get("encoding").map(String::as_str), Some("pcm_s16le"));

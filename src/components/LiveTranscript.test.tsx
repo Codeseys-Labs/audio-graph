@@ -1,11 +1,13 @@
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import { useAudioGraphStore } from "../store";
 import type {
   AsrPartialEvent,
@@ -90,6 +92,101 @@ function resetStore(
     isGeminiActive: false,
     ...overrides,
   });
+}
+
+function makeSegments(count: number, prefix = "seg"): TranscriptSegment[] {
+  return Array.from({ length: count }, (_, i) =>
+    segment({ id: `${prefix}-${i}`, text: `line ${i}`, start_time: i }),
+  );
+}
+
+/**
+ * jsdom has no layout, so give the log a deterministic geometry: every mounted
+ * segment is `rowHeight` tall, and `scrollTop` is a plain settable value.
+ */
+function stubScrollGeometry(log: HTMLElement, rowHeight = 100) {
+  let top = 0;
+  const rows = () => log.querySelectorAll("[data-segment-id]").length;
+  Object.defineProperty(log, "scrollHeight", {
+    configurable: true,
+    get: () => rows() * rowHeight,
+  });
+  Object.defineProperty(log, "clientHeight", {
+    configurable: true,
+    get: () => 400,
+  });
+  Object.defineProperty(log, "scrollTop", {
+    configurable: true,
+    get: () => top,
+    set: (value: number) => {
+      top = value;
+    },
+  });
+}
+
+const LOG_BASE_TOP = 50;
+const NOTICE_HEIGHT = 40;
+const ROW_HEIGHT = 100;
+
+function domRect(top: number, height: number): DOMRect {
+  return {
+    top,
+    bottom: top + height,
+    height,
+    left: 0,
+    right: 0,
+    width: 0,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  };
+}
+
+/**
+ * jsdom has no layout engine. This installs a SIMULATED layout on top of
+ * `stubScrollGeometry`: the log starts below a 50px header (plus the 40px
+ * window notice while it is in the DOM) and every row is 100px tall, so
+ * `getBoundingClientRect()` of the log and its rows follows from the DOM and
+ * `scrollTop`. Assertions made with it prove the component computes the right
+ * scroll offset for that model; they do NOT prove real browser layout (that is
+ * checked separately in a real browser, see the PR).
+ */
+function installLayout(log: HTMLElement) {
+  stubScrollGeometry(log, ROW_HEIGHT);
+  const logTop = () =>
+    LOG_BASE_TOP +
+    (document.querySelector('[data-testid="transcript-window-notice"]')
+      ? NOTICE_HEIGHT
+      : 0);
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this === log) return domRect(logTop(), 400);
+      const rows = Array.from(log.querySelectorAll("[data-segment-id]"));
+      const index = rows.indexOf(this);
+      return index === -1
+        ? domRect(0, 0)
+        : domRect(logTop() + index * ROW_HEIGHT - log.scrollTop, ROW_HEIGHT);
+    },
+  );
+}
+
+/** Where a mounted segment sits on screen in the simulated layout. */
+function rowTop(container: HTMLElement, id: string): number {
+  const row = container.querySelector(`[data-segment-id="${id}"]`);
+  if (!row) throw new Error(`segment ${id} is not mounted`);
+  return row.getBoundingClientRect().top;
+}
+
+function mountedSegmentIds(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll("[data-segment-id]")).map(
+    (el) => el.getAttribute("data-segment-id") ?? "",
+  );
+}
+
+function cleanupAndRender(segments: TranscriptSegment[]) {
+  cleanup();
+  resetStore({ transcriptSegments: segments });
+  return render(<LiveTranscript />);
 }
 
 describe("LiveTranscript", () => {
@@ -338,5 +435,413 @@ describe("LiveTranscript", () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
+  });
+
+  describe("earlier segments beyond the render window (#611)", () => {
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await i18n.changeLanguage("en");
+    });
+
+    it("mounts only the tail window and says how many earlier segments are hidden", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      const { container } = render(<LiveTranscript />);
+      const ids = mountedSegmentIds(container);
+      expect(ids).toHaveLength(200);
+      expect(ids[0]).toBe("seg-50");
+      expect(
+        screen.getByText("50 earlier segments are not shown."),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      ).toBeEnabled();
+    });
+
+    it("shows no notice when everything fits in the window", () => {
+      resetStore({ transcriptSegments: makeSegments(200) });
+      render(<LiveTranscript />);
+      expect(
+        screen.queryByText(/earlier segments? (is|are) not shown/i),
+      ).toBeNull();
+      expect(
+        screen.queryByRole("button", { name: /earlier segment/i }),
+      ).toBeNull();
+    });
+
+    it("reveals the first segment of a transcript longer than the window", () => {
+      resetStore({ transcriptSegments: makeSegments(388) });
+      const { container } = render(<LiveTranscript />);
+      expect(container.querySelector('[data-segment-id="seg-0"]')).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 188 earlier segments" }),
+      );
+      expect(mountedSegmentIds(container)).toHaveLength(388);
+      expect(screen.getByText("line 0")).toBeInTheDocument();
+      expect(
+        screen.queryByText(/earlier segments? (is|are) not shown/i),
+      ).toBeNull();
+    });
+
+    it("extends the window upward one step at a time", () => {
+      resetStore({ transcriptSegments: makeSegments(650) });
+      const { container } = render(<LiveTranscript />);
+      expect(
+        screen.getByText("450 earlier segments are not shown."),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      expect(mountedSegmentIds(container)).toHaveLength(400);
+      expect(mountedSegmentIds(container)[0]).toBe("seg-250");
+      expect(
+        screen.getByText("250 earlier segments are not shown."),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      expect(mountedSegmentIds(container)).toHaveLength(650);
+    });
+
+    it("keeps the reader's place when earlier segments are prepended and the notice stays", () => {
+      resetStore({ transcriptSegments: makeSegments(450) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      installLayout(log);
+      // seg-250 is the first mounted row; scroll so seg-260 is at the top.
+      log.scrollTop = 1000;
+      fireEvent.scroll(log);
+      const before = rowTop(container, "seg-260");
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      // 200 rows x 100px were added above: offset computed, row has not moved.
+      expect(log.scrollTop).toBe(1000 + 200 * ROW_HEIGHT);
+      expect(rowTop(container, "seg-260")).toBe(before);
+    });
+
+    it("keeps the reader's place on the final reveal, when the notice above the log disappears", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      installLayout(log);
+      // seg-100 at the top of the log, notice (40px) still above it.
+      log.scrollTop = 50 * ROW_HEIGHT;
+      fireEvent.scroll(log);
+      const before = rowTop(container, "seg-100");
+      expect(before).toBe(LOG_BASE_TOP + NOTICE_HEIGHT);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      expect(screen.queryByTestId("transcript-window-notice")).toBeNull();
+      // 50 rows were prepended AND the 40px notice went away: both are
+      // compensated, so the row is exactly where it was on screen.
+      expect(log.scrollTop).toBe(
+        50 * ROW_HEIGHT + 50 * ROW_HEIGHT - NOTICE_HEIGHT,
+      );
+      expect(rowTop(container, "seg-100")).toBe(before);
+    });
+
+    it("does not pull a reader of earlier text to the bottom when live segments arrive", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      installLayout(log);
+      log.scrollTop = 1000;
+      fireEvent.scroll(log);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      const before = log.scrollTop;
+      const rowBefore = rowTop(container, "seg-100");
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: [
+            ...makeSegments(250),
+            segment({ id: "seg-250", text: "line 250" }),
+          ],
+        });
+      });
+      expect(mountedSegmentIds(container)).toHaveLength(251);
+      expect(log.scrollTop).toBe(before);
+      expect(rowTop(container, "seg-100")).toBe(rowBefore);
+    });
+
+    it("stops the tail window sliding under a reader scrolled away from the bottom, and resumes at the bottom", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      stubScrollGeometry(log);
+      log.scrollTop = 1000;
+      fireEvent.scroll(log);
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: makeSegments(251),
+        });
+      });
+      // The first row the reader was looking at is still mounted.
+      expect(mountedSegmentIds(container)[0]).toBe("seg-50");
+      expect(mountedSegmentIds(container)).toHaveLength(201);
+      // Back at the bottom the bounded tail window resumes.
+      log.scrollTop = log.scrollHeight - 400;
+      fireEvent.scroll(log);
+      expect(mountedSegmentIds(container)).toHaveLength(200);
+      expect(mountedSegmentIds(container)[0]).toBe("seg-51");
+    });
+
+    it("keeps the widened window when the reader scrolls back to the bottom", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      stubScrollGeometry(log);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      log.scrollTop = log.scrollHeight - 400;
+      fireEvent.scroll(log);
+      expect(mountedSegmentIds(container)).toHaveLength(250);
+    });
+
+    it("moves keyboard focus to the log when the control is used up, and announces the reveal", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      render(<LiveTranscript />);
+      const button = screen.getByRole("button", {
+        name: "Show 50 earlier segments",
+      });
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      fireEvent.click(button);
+      expect(
+        screen.queryByRole("button", { name: /earlier segment/i }),
+      ).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("log"));
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "All earlier segments are shown",
+      );
+    });
+
+    it("announces how many segments are still hidden after a partial reveal and keeps the control", () => {
+      resetStore({ transcriptSegments: makeSegments(450) });
+      render(<LiveTranscript />);
+      const button = screen.getByRole("button", {
+        name: "Show 200 earlier segments",
+      });
+      button.focus();
+      fireEvent.click(button);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "200 earlier segments shown, 50 still hidden",
+      );
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+    });
+
+    it("silences the log's live region while earlier rows are inserted, then restores it", () => {
+      vi.useFakeTimers();
+      try {
+        resetStore({ transcriptSegments: makeSegments(450) });
+        render(<LiveTranscript />);
+        const log = screen.getByRole("log");
+        expect(log).toHaveAttribute("aria-live", "polite");
+        fireEvent.click(
+          screen.getByRole("button", { name: "Show 200 earlier segments" }),
+        );
+        expect(log).toHaveAttribute("aria-live", "off");
+        // The count is still spoken through the status region.
+        expect(screen.getByRole("status")).toHaveTextContent(
+          "200 earlier segments shown",
+        );
+        act(() => {
+          vi.advanceTimersByTime(1500);
+        });
+        expect(log).toHaveAttribute("aria-live", "polite");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("pins again after a widened transcript is replaced by a new session's segments", () => {
+      resetStore({ transcriptSegments: makeSegments(450, "a") });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      stubScrollGeometry(log);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      // New session: capture resets the transcript to unrelated segments.
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: makeSegments(250, "b"),
+        });
+      });
+      expect(mountedSegmentIds(container)).toHaveLength(200);
+      log.scrollTop = 1000;
+      fireEvent.scroll(log);
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: makeSegments(251, "b"),
+        });
+      });
+      // The window stopped sliding under the reader of the new session.
+      expect(mountedSegmentIds(container)[0]).toBe("b-50");
+      expect(mountedSegmentIds(container)).toHaveLength(201);
+    });
+
+    it("keeps a mounted segment in place when the store evicts the oldest at its 500 cap", () => {
+      resetStore({ transcriptSegments: makeSegments(500) });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      installLayout(log);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 100 earlier segments" }),
+      );
+      expect(mountedSegmentIds(container)).toHaveLength(500);
+      // Read segment 125 at the top of the log.
+      log.scrollTop = 125 * ROW_HEIGHT;
+      fireEvent.scroll(log);
+      const before = rowTop(container, "seg-125");
+      const scrollBefore = log.scrollTop;
+      act(() => {
+        useAudioGraphStore
+          .getState()
+          .addTranscriptSegment(segment({ id: "seg-500", text: "line 500" }));
+      });
+      // The real store evicted exactly segment 0.
+      const stored = useAudioGraphStore.getState().transcriptSegments;
+      expect(stored).toHaveLength(500);
+      expect(stored[0].id).toBe("seg-1");
+      // The widened window survived: still 500 rows, segment 125 mounted
+      // (master-after-first-round collapsed to 200 and dropped it).
+      expect(mountedSegmentIds(container)).toHaveLength(500);
+      expect(
+        container.querySelector('[data-segment-id="seg-125"]'),
+      ).not.toBeNull();
+      // Position: segment 0's row (100px) left the top, so the offset moved by
+      // exactly that, and the row stays where it was (simulated layout).
+      expect(log.scrollTop).toBe(scrollBefore - ROW_HEIGHT);
+      expect(rowTop(container, "seg-125")).toBe(before);
+    });
+
+    it("does not claim the whole transcript is shown when a live session exceeds the store's cap", () => {
+      resetStore();
+      render(<LiveTranscript />);
+      act(() => {
+        for (let i = 0; i < 550; i++) {
+          useAudioGraphStore
+            .getState()
+            .addTranscriptSegment(
+              segment({ id: `seg-${i}`, text: `line ${i}` }),
+            );
+        }
+      });
+      expect(useAudioGraphStore.getState().transcriptSegments).toHaveLength(
+        500,
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 100 earlier segments" }),
+      );
+      const status = screen.getByRole("status");
+      expect(status).not.toHaveTextContent("All earlier segments are shown");
+      expect(status).toHaveTextContent(
+        "The live view keeps only the latest 500 segments",
+      );
+      expect(status).toHaveTextContent("Read the full transcript in Sessions");
+      // The same fact stays visible once the control is used up.
+      expect(screen.getByTestId("transcript-window-notice")).toHaveTextContent(
+        "Read the full transcript in Sessions after you stop.",
+      );
+      expect(
+        screen.queryByRole("button", { name: /earlier segment/i }),
+      ).toBeNull();
+    });
+
+    it("replaces 'all shown' once the live session then grows to the store's cap", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("All earlier segments are shown");
+      // The session carries on until the store holds its cap of 500.
+      act(() => {
+        for (let i = 250; i < 500; i++) {
+          useAudioGraphStore
+            .getState()
+            .addTranscriptSegment(
+              segment({ id: `later-${i}`, text: `line ${i}` }),
+            );
+        }
+      });
+      expect(useAudioGraphStore.getState().transcriptSegments).toHaveLength(
+        500,
+      );
+      expect(status).not.toHaveTextContent("All earlier segments are shown");
+      expect(status).toHaveTextContent(
+        "The live view keeps only the latest 500 segments",
+      );
+    });
+
+    it("clears the show-earlier status when the live transcript is reset", () => {
+      resetStore({ transcriptSegments: makeSegments(450) });
+      render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "200 earlier segments shown, 50 still hidden",
+      );
+      // A new live session: capture resets the transcript.
+      act(() => {
+        useAudioGraphStore.setState({ transcriptSegments: [] });
+      });
+      expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    });
+
+    it("says in Portuguese that live history beyond the cap is only in Sessions", async () => {
+      await i18n.changeLanguage("pt");
+      resetStore({ transcriptSegments: makeSegments(500) });
+      render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Mostrar 200 segmentos anteriores",
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Mostrar 100 segmentos anteriores",
+        }),
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Leia a transcrição completa em Sessões depois de parar.",
+      );
+    });
+
+    it("speaks Portuguese, with singular and plural forms", async () => {
+      await i18n.changeLanguage("pt");
+      resetStore({ transcriptSegments: makeSegments(201) });
+      render(<LiveTranscript />);
+      expect(
+        screen.getByText("1 segmento anterior não está visível."),
+      ).toBeVisible();
+      cleanupAndRender(makeSegments(205));
+      expect(
+        screen.getByText("5 segmentos anteriores não estão visíveis."),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Mostrar 5 segmentos anteriores" }),
+      );
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Todos os segmentos anteriores estão visíveis",
+      );
+    });
   });
 });

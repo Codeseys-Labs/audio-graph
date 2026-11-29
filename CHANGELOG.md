@@ -118,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session that rotated meanwhile, or still in flight when New Session is
   pressed. At most two blocking model calls may be outstanding at once
   (#550).
+- The Transcript view no longer hides everything before the last 200 segments, live or when a saved session is reloaded in Sessions. A notice says how many earlier segments are not shown, and a "Show earlier" button reveals them 200 at a time while keeping your place; a live session no longer scrolls under you while you read earlier text (#611).
 - Keychain failures from the legacy credential backend now name the fix. On
   Linux a locked Secret Service collection, or an unlock prompt dismissed
   while reading, reports a locked store with an unlock step. A prompt dismissed
