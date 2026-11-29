@@ -23,7 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 ///
 /// Providers define when a reconnect has recovered. AssemblyAI waits for
 /// `Begin`, Soniox waits for a successful response, and OpenAI Realtime ASR
-/// waits for `session.updated`. Deepgram is ready when the transport opens.
+/// waits for `session.updated`. Deepgram v1 is ready at upgrade and Flux v2
+/// waits for its `Connected` frame.
 /// All four reset their budget only after a sustained healthy session.
 /// AWS Transcribe waits for a sustained healthy stream. Gemini and Aura
 /// reset when the transport reopens.

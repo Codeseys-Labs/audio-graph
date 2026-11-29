@@ -113,6 +113,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   synthesis no longer holds up capture stop, New Session or chat while the
   model runs, drops notes made for a session that rotated meanwhile, and at
   most two blocking model calls may be outstanding at once (#550).
+- Deleting a credential records its deletion before touching the keychain or
+  the legacy `credentials.yaml`, so a delete reported as done never comes back
+  on the next load. A delete the keychain refuses now reports a warning while
+  the key stays hidden, and an unwritable state file fails the delete with
+  nothing changed. In `keychain_with_file_fallback` mode an unavailable
+  keychain shows a notice instead of first-run setup, and every Settings
+  presence refresh shows or clears it. Rewrites of `credentials.yaml` and
+  `credentials-state.yaml` keep top-level fields this version does not know
+  (#546).
 - Notes and Graph now publish changes after their projection log confirms the
   write. Historical Review shows when an existing projection trails its
   transcript or needs repair after an interrupted write. Export includes

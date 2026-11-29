@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../../i18n";
 import { deferred } from "../../session/reviewTestUtils";
 import { useAudioGraphStore } from "../../store";
 import type {
@@ -29,6 +30,11 @@ import {
 //      preset must persist as a `strict_accelerator` routing policy through the
 //      existing buildOpenRouterRoutingPolicy path.
 const mockedInvoke = vi.mocked(invoke);
+
+/** Settings always reads presence with diagnostics; a healthy keychain has none. */
+function presenceAnswer(presence: CredentialPresence[]) {
+  return { presence, legacy_file_warning: null, keychain_unavailable: null };
+}
 
 /**
  * Minimal OpenRouter AppSettings so the controller's hydrate effect populates
@@ -87,15 +93,17 @@ function stubInvoke(
   mockedInvoke.mockImplementation(async (cmd: string) => {
     switch (cmd) {
       case "load_credential_presence_cmd":
-        return savedKey
-          ? [
-              {
-                key: "openrouter_api_key",
-                present: true,
-                source: "credentials_yaml",
-              },
-            ]
-          : [];
+        return presenceAnswer(
+          savedKey
+            ? [
+                {
+                  key: "openrouter_api_key",
+                  present: true,
+                  source: "credentials_yaml",
+                },
+              ]
+            : [],
+        );
       case "list_openrouter_model_endpoints_cmd":
         return ENDPOINTS;
       case "list_openrouter_providers_cmd":
@@ -341,7 +349,7 @@ describe("useSettingsController — handleSelectProductMode", () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       switch (cmd) {
         case "load_credential_presence_cmd":
-          return [];
+          return presenceAnswer([]);
         case "get_provider_readiness_cmd":
           return [];
         default:
@@ -1162,7 +1170,7 @@ describe("useSettingsController — a credential write fences readiness", () => 
       notify: vi.fn(() => "ntf-test"),
     } as never);
     answers = {
-      load_credential_presence_cmd: () => PRESENT,
+      load_credential_presence_cmd: () => presenceAnswer(PRESENT),
       // Key A verified under epoch 1.
       get_provider_readiness_cmd: () => [verdict("ready", 1)],
     };
@@ -1194,7 +1202,8 @@ describe("useSettingsController — a credential write fences readiness", () => 
     const replyForA = deferred<ProviderReadiness[]>();
     const presence = deferred<CredentialPresence[]>();
     answers.get_provider_readiness_cmd = () => replyForA.promise;
-    answers.load_credential_presence_cmd = () => presence.promise;
+    answers.load_credential_presence_cmd = () =>
+      presence.promise.then(presenceAnswer);
     act(() => {
       void view.result.current.refreshProviderReadiness();
     });
@@ -1295,5 +1304,120 @@ describe("useSettingsController — a credential write fences readiness", () => 
     // The key that did land is checked: its verdict replaces the old "ready".
     await waitFor(() => expect(shown()?.status).toBe("error"));
     expect(readinessCalls()).toBeGreaterThan(before);
+  });
+});
+
+describe("useSettingsController — keychain-unavailable notice", () => {
+  const LOCKED = {
+    kind: "credential",
+    detail: {
+      code: "locked",
+      retryable: true,
+      recovery_action: "unlock_store",
+    },
+  };
+  const noticeIds = () =>
+    useAudioGraphStore.getState().notifications.map(({ id }) => id);
+  const answerPresence = (keychainUnavailable: typeof LOCKED | null) =>
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_credential_presence_cmd") {
+        return {
+          presence: [
+            {
+              key: "openrouter_api_key",
+              present: true,
+              source: "file_fallback",
+            },
+          ],
+          legacy_file_warning: null,
+          keychain_unavailable: keychainUnavailable,
+        };
+      }
+      if (cmd === "get_provider_readiness_cmd") return [];
+      return undefined;
+    });
+
+  const seedNotice = (message: string) =>
+    useAudioGraphStore.setState({
+      notifications: [
+        {
+          id: "keychain-unavailable",
+          severity: "warning",
+          message,
+          sticky: true,
+          createdAt: 0,
+        },
+      ],
+    } as never);
+
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    const { notify, dismissNotification } =
+      useAudioGraphStore.getInitialState();
+    useAudioGraphStore.setState({
+      settings: openrouterSettings(),
+      saveSettings: vi.fn(async () => {}),
+      notify,
+      dismissNotification,
+    } as never);
+    seedNotice("keychain unavailable");
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    useAudioGraphStore.setState({ settings: null, notifications: [] } as never);
+  });
+
+  it("clears the notice once presence no longer reports the keychain unavailable", async () => {
+    answerPresence(null);
+    renderHook(() => useSettingsController());
+    await waitFor(() => expect(noticeIds()).toEqual([]));
+    expect(mockedInvoke).toHaveBeenCalledWith("load_credential_presence_cmd", {
+      includeDiagnostics: true,
+    });
+  });
+
+  it("keeps an unchanged notice, without announcing it again, while the keychain stays unavailable", async () => {
+    const message = i18n.t("onboarding.keychainUnavailable", {
+      reason: i18n.t("runtimeDiagnostics.credential.locked"),
+    });
+    seedNotice(message);
+    const seeded = useAudioGraphStore.getState().notifications;
+    answerPresence(LOCKED);
+    const view = renderHook(() => useSettingsController());
+    // Presence lands after the notice sync, so the sync has run by then.
+    await waitFor(() =>
+      expect(view.result.current.credentialPresence).toHaveProperty(
+        "openrouter_api_key",
+      ),
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("load_credential_presence_cmd", {
+      includeDiagnostics: true,
+    });
+    expect(useAudioGraphStore.getState().notifications).toBe(seeded);
+  });
+
+  it("refreshes a notice whose text no longer matches", async () => {
+    answerPresence(LOCKED);
+    renderHook(() => useSettingsController());
+    await waitFor(() =>
+      expect(
+        useAudioGraphStore
+          .getState()
+          .notifications.map(({ message }) => message),
+      ).toEqual([
+        i18n.t("onboarding.keychainUnavailable", {
+          reason: i18n.t("runtimeDiagnostics.credential.locked"),
+        }),
+      ]),
+    );
+    expect(noticeIds()).toEqual(["keychain-unavailable"]);
+  });
+
+  it("shows the notice when a refresh reports the keychain unavailable, though none was showing", async () => {
+    useAudioGraphStore.setState({ notifications: [] } as never);
+    answerPresence(LOCKED);
+    renderHook(() => useSettingsController());
+    await waitFor(() => expect(noticeIds()).toEqual(["keychain-unavailable"]));
   });
 });

@@ -206,22 +206,86 @@ pub(crate) fn validate_key(key: &str) -> Result<(), LegacyCredentialError> {
     }
 }
 
-fn read_yaml<T: serde::de::DeserializeOwned + Default>(
-    path: &Path,
-) -> Result<T, LegacyCredentialError> {
+/// The bytes of a YAML file, or `None` when there is no file.
+fn read_yaml_bytes(path: &Path) -> Result<Option<Vec<u8>>, LegacyCredentialError> {
     match fs::read(path) {
-        Ok(bytes) => {
-            serde_yaml::from_slice(&bytes).map_err(|_| LegacyCredentialError(Code::CorruptRecord))
-        }
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match fs::symlink_metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(io_error(&e)),
                 Ok(_) => Err(LegacyCredentialError(Code::StoreUnavailable)),
             }
         }
         Err(error) => Err(io_error(&error)),
     }
+}
+
+fn parse_yaml<T: serde::de::DeserializeOwned + Default>(
+    bytes: Option<&[u8]>,
+) -> Result<T, LegacyCredentialError> {
+    bytes.map_or_else(
+        || Ok(T::default()),
+        |bytes| {
+            serde_yaml::from_slice(bytes).map_err(|_| LegacyCredentialError(Code::CorruptRecord))
+        },
+    )
+}
+
+fn read_yaml<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, LegacyCredentialError> {
+    parse_yaml(read_yaml_bytes(path)?.as_deref())
+}
+
+/// The top-level entries of a YAML file that `known` does not name, as YAML to
+/// append to a rewrite, so a rewrite keeps what a newer version or a hand edit
+/// added. Known entries are skipped unparsed, so no secret is copied out.
+fn unknown_yaml_entries(
+    bytes: Option<&[u8]>,
+    known: &'static [&'static str],
+) -> Result<String, LegacyCredentialError> {
+    struct Unknown(&'static [&'static str]);
+
+    impl<'de> serde::de::Visitor<'de> for Unknown {
+        type Value = serde_yaml::Mapping;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a mapping")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(serde_yaml::Mapping::new())
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut unknown = serde_yaml::Mapping::new();
+            while let Some(name) = map.next_key::<serde_yaml::Value>()? {
+                if name.as_str().is_some_and(|name| !self.0.contains(&name)) {
+                    unknown.insert(name, map.next_value()?);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(unknown)
+        }
+    }
+
+    let Some(bytes) = bytes else {
+        return Ok(String::new());
+    };
+    let unknown = serde::Deserializer::deserialize_map(
+        serde_yaml::Deserializer::from_slice(bytes),
+        Unknown(known),
+    )
+    .map_err(|_| LegacyCredentialError(Code::CorruptRecord))?;
+    if unknown.is_empty() {
+        return Ok(String::new());
+    }
+    serde_yaml::to_string(&unknown).map_err(|_| LegacyCredentialError(Code::Internal))
 }
 
 fn harden_permissions(path: &Path) -> Result<(), LegacyCredentialError> {
@@ -357,6 +421,9 @@ pub struct CredentialSnapshot {
     pub source: &'static str,
     pub key_sources: BTreeMap<&'static str, &'static str>,
     pub legacy_file_warning: Option<LegacyCredentialError>,
+    /// Why file-fallback mode is reading the file instead of the keychain, so
+    /// an empty file does not read as a first run.
+    pub keychain_unavailable: Option<LegacyCredentialError>,
 }
 
 impl CredentialSnapshot {
@@ -367,6 +434,7 @@ impl CredentialSnapshot {
             source,
             key_sources,
             legacy_file_warning: None,
+            keychain_unavailable: None,
         }
     }
 
@@ -380,6 +448,7 @@ impl CredentialSnapshot {
             source,
             key_sources,
             legacy_file_warning: None,
+            keychain_unavailable: None,
         }
     }
 
@@ -400,6 +469,10 @@ struct CredentialMigrationState {
     /// Native writes supersede these legacy file entries until cleanup succeeds.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     superseded_keys: BTreeSet<String>,
+}
+
+impl CredentialMigrationState {
+    const FIELDS: &'static [&'static str] = &["migrated_keys", "deleted_keys", "superseded_keys"];
 }
 
 impl std::fmt::Debug for CredentialStore {
@@ -685,6 +758,15 @@ pub trait CredentialBackend {
         set_field(&mut store, key, None)?;
         self.save(&store)
     }
+
+    /// `Ok(Some(warning))` when the key is gone from every read but a store
+    /// still holds a copy the next attempt can remove.
+    fn delete_with_warning(
+        &self,
+        key: &str,
+    ) -> Result<Option<LegacyCredentialError>, LegacyCredentialError> {
+        self.delete(key).map(|()| None)
+    }
 }
 
 trait KeychainStore {
@@ -792,26 +874,29 @@ impl CredentialMigrationStateBackend {
         })
     }
 
-    fn save(&self, state: &CredentialMigrationState) -> Result<(), LegacyCredentialError> {
-        with_redacted_panic_scope(RedactedPanicOp::LegacyStateIo, || {
-            let path = self.resolved_path()?;
-            let yaml =
-                serde_yaml::to_string(state).map_err(|_| LegacyCredentialError(Code::Internal))?;
-            let tmp_path = path.with_extension("yaml.tmp");
+    fn save(
+        &self,
+        path: &Path,
+        state: &CredentialMigrationState,
+        unknown: &str,
+    ) -> Result<(), LegacyCredentialError> {
+        let mut yaml =
+            serde_yaml::to_string(state).map_err(|_| LegacyCredentialError(Code::Internal))?;
+        yaml.push_str(unknown);
+        let tmp_path = path.with_extension("yaml.tmp");
 
-            write_owner_only_temp_file(&tmp_path, &yaml)?;
-            // BEST-EFFORT ACL hardening on the presence-STATE file (this is not a
-            // secret — it records which keys are present, not their values). A
-            // non-zero icacls / chmod result here must NOT abort the state write:
-            // that regression spammed "Failed to finalize credential migration
-            // state" every session and could drop presence-state writes. We still
-            // attempt the hardening (security intent) and warn on failure.
-            harden_best_effort(&tmp_path);
-            rename_with_retry(&tmp_path, &path)?;
-            harden_best_effort(&path);
+        write_owner_only_temp_file(&tmp_path, &yaml)?;
+        // BEST-EFFORT ACL hardening on the presence-STATE file (this is not a
+        // secret — it records which keys are present, not their values). A
+        // non-zero icacls / chmod result here must NOT abort the state write:
+        // that regression spammed "Failed to finalize credential migration
+        // state" every session and could drop presence-state writes. We still
+        // attempt the hardening (security intent) and warn on failure.
+        harden_best_effort(&tmp_path);
+        rename_with_retry(&tmp_path, path)?;
+        harden_best_effort(path);
 
-            Ok(())
-        })
+        Ok(())
     }
 
     fn update(
@@ -819,9 +904,13 @@ impl CredentialMigrationStateBackend {
         f: impl FnOnce(&mut CredentialMigrationState) -> Result<(), LegacyCredentialError>,
     ) -> Result<(), LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::LegacyStateIo, || {
-            let mut state = self.load()?;
+            let path = self.resolved_path()?;
+            let existing = read_yaml_bytes(&path)?;
+            let mut state: CredentialMigrationState = parse_yaml(existing.as_deref())?;
+            let unknown =
+                unknown_yaml_entries(existing.as_deref(), CredentialMigrationState::FIELDS)?;
             f(&mut state)?;
-            self.save(&state)
+            self.save(&path, &state, &unknown)
         })
     }
 
@@ -833,6 +922,7 @@ impl CredentialMigrationStateBackend {
         })
     }
 
+    #[cfg(test)]
     fn mark_deleted(&self, key: &str) -> Result<(), LegacyCredentialError> {
         self.update(|state| {
             state.mark_deleted(key);
@@ -898,9 +988,15 @@ impl CredentialBackend for YamlCredentialBackend {
     fn save(&self, store: &CredentialStore) -> Result<(), LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::LegacyFileWrite, || {
             let path = self.resolved_path()?;
-            self.load()?;
-            let yaml =
+            let existing = read_yaml_bytes(&path)?;
+            // Never overwrite a file this version cannot read.
+            parse_yaml::<CredentialStore>(existing.as_deref())?;
+            let mut yaml =
                 serde_yaml::to_string(store).map_err(|_| LegacyCredentialError(Code::Internal))?;
+            yaml.push_str(&unknown_yaml_entries(
+                existing.as_deref(),
+                ALLOWED_CREDENTIAL_KEYS,
+            )?);
             let tmp_path = path.with_extension("yaml.tmp");
 
             // The secret bytes are written under an owner-only temp file (0o600 on
@@ -1095,16 +1191,19 @@ impl DefaultCredentialBackend<OsKeychainStore> {
 
 impl<S: KeychainStore> DefaultCredentialBackend<S> {
     // Always mask a superseded value in this snapshot. Retain the durable marker
-    // if either cleanup step fails, so the next read retries it.
-    fn finish_superseded(&self, key: &str) {
-        if self.yaml.clear_key(key).is_ok()
-            && let Err(error) = self.state.update(|state| {
-                state.superseded_keys.remove(key);
-                Ok(())
-            })
-        {
+    // if either cleanup step fails, so the next read retries it. Returns whether
+    // the file entry is gone.
+    fn finish_superseded(&self, key: &str) -> bool {
+        if self.yaml.clear_key(key).is_err() {
+            return false;
+        }
+        if let Err(error) = self.state.update(|state| {
+            state.superseded_keys.remove(key);
+            Ok(())
+        }) {
             log::warn!("Credential cleanup bookkeeping deferred: {error}");
         }
+        true
     }
 
     fn load_with_source(&self) -> Result<CredentialSnapshot, LegacyCredentialError> {
@@ -1161,9 +1260,16 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
                 for key in imported_keys {
                     key_sources.insert(key, "imported_file");
                 }
+                // A failed import still reads from the file: in pure keychain
+                // mode that is the legacy file, not a fallback.
+                let unimported = if self.fallback_to_yaml {
+                    "file_fallback"
+                } else {
+                    self.yaml.source_label()
+                };
                 for &key in ALLOWED_CREDENTIAL_KEYS {
                     if store.is_present(key)? {
-                        key_sources.entry(key).or_insert("file_fallback");
+                        key_sources.entry(key).or_insert(unimported);
                     }
                 }
                 // A user who hand-edits credentials.yaml for a key that has
@@ -1190,7 +1296,9 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
             Err(e) if self.fallback_to_yaml => {
                 log::warn!("OS credential store unavailable; using YAML credential fallback: {e}");
                 let store = self.load_filtered_yaml_fallback()?;
-                Ok(CredentialSnapshot::new(store, "file_fallback"))
+                let mut snapshot = CredentialSnapshot::new(store, "file_fallback");
+                snapshot.keychain_unavailable = Some(e);
+                Ok(snapshot)
             }
             Err(e) => Err(e),
         }
@@ -1405,31 +1513,45 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
     }
 
     fn delete(&self, key: &str) -> Result<(), LegacyCredentialError> {
+        self.delete_with_warning(key)?.map_or(Ok(()), Err)
+    }
+
+    /// The tombstone is written before either store is touched, so a delete
+    /// reported as done or partial never comes back on a later load: a failed
+    /// file cleanup stays masked and is retried through `superseded_keys`, and
+    /// a failed keychain delete leaves only a hidden copy, returned as the
+    /// warning. A failed tombstone write is an error with nothing changed.
+    fn delete_with_warning(
+        &self,
+        key: &str,
+    ) -> Result<Option<LegacyCredentialError>, LegacyCredentialError> {
         // The tombstone write (`mark_deleted`) is exactly what a racing probe's
         // stale-state write-back would erase, resurrecting the key. Serialize
-        // the keychain delete + tombstone against the probe (cred-review M1).
+        // the tombstone and both deletes against the probe (cred-review M1).
         let _io_guard = lock_credential_io();
         if self.file_backend {
-            return self.yaml.delete(key);
+            return self.yaml.delete(key).map(|()| None);
         }
+        validate_key(key)?;
+        self.state.update(|state| {
+            state.mark_deleted(key);
+            state.superseded_keys.insert(key.to_owned());
+            Ok(())
+        })?;
+        let file_cleared = self.finish_superseded(key);
         match self.keychain.delete(key) {
-            Ok(()) => {
-                self.state.update(|state| {
-                    state.mark_deleted(key);
-                    state.superseded_keys.insert(key.to_owned());
-                    Ok(())
-                })?;
-                self.finish_superseded(key);
-                Ok(())
-            }
+            Ok(()) => Ok(None),
+            // The file is this mode's store while the keychain is unavailable.
             Err(e) if self.fallback_to_yaml => {
                 log::warn!(
                     "OS credential store unavailable; deleting from YAML credential fallback: {e}"
                 );
-                self.yaml.delete(key)?;
-                self.state.mark_deleted(key)
+                Ok((!file_cleared).then_some(LegacyCredentialError(Code::LegacyCleanupRequired)))
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                log::warn!("Credential deleted; keychain cleanup deferred: {e}");
+                Ok(Some(e))
+            }
         }
     }
 }
@@ -1790,9 +1912,13 @@ fn save_typesafe_from_reader(
     }
 }
 
-pub fn delete_credential(key: &str) -> Result<(), LegacyCredentialError> {
+/// `Ok(Some(warning))`: the key is gone from every read, but a store kept a
+/// copy that another delete can remove.
+pub fn delete_credential_with_warning(
+    key: &str,
+) -> Result<Option<LegacyCredentialError>, LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::CredentialBoundary, || {
-        with_backend(|backend| backend.delete(key))
+        with_backend(|backend| backend.delete_with_warning(key))
     })
 }
 
@@ -1939,6 +2065,10 @@ mod tests {
             let snapshot = backend.load_with_source().unwrap();
             assert_eq!(snapshot.source, "file_fallback");
             assert_eq!(snapshot.store.present_count(), 0);
+            assert_eq!(
+                snapshot.keychain_unavailable,
+                Some(LegacyCredentialError(Code::StoreUnavailable))
+            );
             assert_eq!(backend.get("aws_region").unwrap(), None);
         }
         fs::write(&path, "canary-finch-prose").unwrap();
@@ -2234,7 +2364,7 @@ mod tests {
         let capture = crate::test_log_capture::ThreadLogCapture::start();
         let snapshot = backend.load_with_source().unwrap();
         assert_eq!(snapshot.source_for("openai_api_key"), "os_keychain");
-        assert_eq!(snapshot.source_for("aws_session_token"), "file_fallback");
+        assert_eq!(snapshot.source_for("aws_session_token"), "credentials_yaml");
         assert_eq!(
             snapshot.store.aws_session_token.as_deref(),
             Some("canary-elm-token")
@@ -2333,8 +2463,13 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         let capture = crate::test_log_capture::ThreadLogCapture::start();
         let backend = YamlCredentialBackend::with_path(&path);
-        // A privileged Unix runner can read mode 000. Exercise the denial where enforced.
-        if fs::File::open(&path).is_err() {
+        if fs::File::open(&path).is_ok() {
+            // Root reads mode 000, so check the read this runner can make.
+            assert_eq!(
+                backend.load().unwrap().aws_region.as_deref(),
+                Some("canary-oak-value")
+            );
+        } else {
             for err in [
                 backend.load().unwrap_err(),
                 backend.delete("aws_region").unwrap_err(),
@@ -2356,6 +2491,7 @@ mod tests {
     struct FakeKeychainStore {
         reject_import: Option<&'static str>,
         unreadable_key: Option<&'static str>,
+        undeletable_key: Option<&'static str>,
         values: Rc<RefCell<BTreeMap<String, String>>>,
     }
 
@@ -2411,6 +2547,9 @@ mod tests {
         fn delete_key(&self, key: &str) -> Result<(), LegacyCredentialError> {
             if !is_allowed_key(key) {
                 return Err(LegacyCredentialError(Code::InvalidCredentialSet));
+            }
+            if self.undeletable_key == Some(key) {
+                return Err(LegacyCredentialError(Code::Locked));
             }
             self.values.borrow_mut().remove(key);
             Ok(())
@@ -4291,5 +4430,342 @@ mod tests {
         fs::write(&path, "leftover").expect("seed leftover");
         remove_stale_temp(&path).expect("present stale tmp is removed");
         assert!(!path.exists());
+    }
+
+    const LARCH_FILE: &str = "openai_api_key: canary-larch-value\n";
+
+    /// A keychain-mode backend whose keychain and legacy file both hold the
+    /// same migrated `openai_api_key`.
+    fn delete_fixture(
+        fake: FakeKeychainStore,
+    ) -> (PathBuf, DefaultCredentialBackend<FakeKeychainStore>) {
+        let dir = std::env::temp_dir().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("credentials.yaml"), LARCH_FILE).unwrap();
+        fake.set_initial("openai_api_key", "canary-larch-value");
+        let backend = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(fake),
+            yaml: YamlCredentialBackend::with_path(dir.join("credentials.yaml")),
+            state: CredentialMigrationStateBackend::with_path(dir.join("state.yaml")),
+            file_backend: false,
+            fallback_to_yaml: false,
+        };
+        backend.state.mark_migrated("openai_api_key").unwrap();
+        (dir, backend)
+    }
+
+    #[test]
+    fn a_delete_that_cannot_record_its_tombstone_changes_nothing() {
+        let fake = FakeKeychainStore::default();
+        let (dir, backend) = delete_fixture(fake.clone());
+        let blocked = dir.join("state.yaml.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_closed(
+            backend.delete_with_warning("openai_api_key").unwrap_err(),
+            Code::LegacyCleanupRequired,
+            &["canary-larch"],
+        );
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(
+            fake.value("openai_api_key").as_deref(),
+            Some("canary-larch-value")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("credentials.yaml")).unwrap(),
+            LARCH_FILE
+        );
+        let snapshot = backend.load_with_source().unwrap();
+        assert_eq!(snapshot.source_for("openai_api_key"), "os_keychain");
+        assert_eq!(snapshot.keychain_unavailable, None);
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-larch"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_delete_whose_file_cleanup_fails_stays_deleted_and_finishes_later() {
+        let fake = FakeKeychainStore::default();
+        let (dir, backend) = delete_fixture(fake.clone());
+        let blocked = dir.join("credentials.yaml.tmp");
+        fs::create_dir(&blocked).unwrap();
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_eq!(backend.delete_with_warning("openai_api_key").unwrap(), None);
+        assert_eq!(fake.value("openai_api_key"), None);
+        assert_eq!(
+            fs::read_to_string(dir.join("credentials.yaml")).unwrap(),
+            LARCH_FILE
+        );
+        let snapshot = backend.load_with_source().unwrap();
+        assert_eq!(snapshot.source_for("openai_api_key"), "missing");
+        assert_eq!(backend.get("openai_api_key").unwrap(), None);
+        fs::remove_dir(&blocked).unwrap();
+        let snapshot = backend.load_with_source().unwrap();
+        assert_eq!(snapshot.source_for("openai_api_key"), "missing");
+        assert!(
+            !fs::read_to_string(dir.join("credentials.yaml"))
+                .unwrap()
+                .contains("canary-larch")
+        );
+        assert!(backend.state.load().unwrap().superseded_keys.is_empty());
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-larch"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_delete_the_keychain_refuses_is_partial_and_stays_deleted() {
+        let fake = FakeKeychainStore {
+            undeletable_key: Some("openai_api_key"),
+            ..Default::default()
+        };
+        let (dir, backend) = delete_fixture(fake.clone());
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_closed(
+            backend
+                .delete_with_warning("openai_api_key")
+                .unwrap()
+                .unwrap(),
+            Code::Locked,
+            &["canary-larch"],
+        );
+        // The keychain still holds the value, hidden by the tombstone.
+        assert_eq!(
+            fake.value("openai_api_key").as_deref(),
+            Some("canary-larch-value")
+        );
+        let snapshot = backend.load_with_source().unwrap();
+        assert_eq!(snapshot.source_for("openai_api_key"), "missing");
+        assert_eq!(backend.get("openai_api_key").unwrap(), None);
+        assert!(
+            !fs::read_to_string(dir.join("credentials.yaml"))
+                .unwrap()
+                .contains("canary-larch")
+        );
+        let unlocked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore {
+                values: fake.values.clone(),
+                ..Default::default()
+            }),
+            ..backend.clone()
+        };
+        assert_eq!(
+            unlocked.delete_with_warning("openai_api_key").unwrap(),
+            None
+        );
+        assert_eq!(fake.value("openai_api_key"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fallback_delete_stays_whole_or_undone_when_the_keychain_returns() {
+        let dir = std::env::temp_dir().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let yaml = YamlCredentialBackend::with_path(dir.join("credentials.yaml"));
+        let state = CredentialMigrationStateBackend::with_path(dir.join("state.yaml"));
+        fs::write(dir.join("credentials.yaml"), LARCH_FILE).unwrap();
+        let locked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(FakeUnavailableKeychainStore),
+            yaml: yaml.clone(),
+            state: state.clone(),
+            file_backend: false,
+            fallback_to_yaml: true,
+        };
+        let recovered = FakeKeychainStore::default();
+        recovered.set_initial("openai_api_key", "canary-larch-value");
+        let unlocked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(recovered),
+            yaml,
+            state,
+            file_backend: false,
+            fallback_to_yaml: true,
+        };
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        let blocked = dir.join("state.yaml.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert_closed(
+            locked.delete_with_warning("openai_api_key").unwrap_err(),
+            Code::LegacyCleanupRequired,
+            &["canary-larch"],
+        );
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(
+            locked.load().unwrap().openai_api_key.as_deref(),
+            Some("canary-larch-value")
+        );
+        assert_eq!(locked.delete_with_warning("openai_api_key").unwrap(), None);
+        assert_eq!(locked.load().unwrap().openai_api_key, None);
+        assert_eq!(unlocked.load().unwrap().openai_api_key, None);
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-larch"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rewrites_keep_unknown_top_level_entries_in_both_files() {
+        let dir = std::env::temp_dir().join(format!("canary-hazel-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let yaml_path = dir.join("credentials.yaml");
+        let state_path = dir.join("state.yaml");
+        // `aws_profile` is a known key whose plain scalar YAML reads as a
+        // number; it must keep loading as a string.
+        fs::write(
+            &yaml_path,
+            "openai_api_key: canary-hazel-old\naws_profile: 123456789012\nfuture_api_key: canary-hazel-future\nfuture_count: 3\nfuture_flag: true\nfuture_options:\n  region: canary-hazel-region\n",
+        )
+        .unwrap();
+        fs::write(
+            &state_path,
+            "migrated_keys: []\ndeleted_keys: []\nfuture_marker: canary-hazel-marker\n",
+        )
+        .unwrap();
+        let yaml = YamlCredentialBackend::with_path(&yaml_path);
+        let state = CredentialMigrationStateBackend::with_path(&state_path);
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_eq!(
+            yaml.load().unwrap().aws_profile.as_deref(),
+            Some("123456789012")
+        );
+        yaml.set("openai_api_key", "canary-hazel-new").unwrap();
+        assert_eq!(
+            yaml.load().unwrap().aws_profile.as_deref(),
+            Some("123456789012")
+        );
+        state.mark_deleted("openai_api_key").unwrap();
+        let file: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
+        assert_eq!(file["openai_api_key"].as_str(), Some("canary-hazel-new"));
+        assert_eq!(file["future_api_key"].as_str(), Some("canary-hazel-future"));
+        assert_eq!(
+            file["future_options"]["region"].as_str(),
+            Some("canary-hazel-region")
+        );
+        let marker: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            marker["future_marker"].as_str(),
+            Some("canary-hazel-marker")
+        );
+        assert!(state.load().unwrap().is_deleted("openai_api_key"));
+        // A keychain-mode delete clears the file entry through `clear_key`.
+        let keychain = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore::default()),
+            yaml: yaml.clone(),
+            state: state.clone(),
+            file_backend: false,
+            fallback_to_yaml: false,
+        };
+        keychain.delete("aws_profile").unwrap();
+        let file: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
+        assert!(file["aws_profile"].is_null());
+        assert_eq!(file["future_api_key"].as_str(), Some("canary-hazel-future"));
+        assert_eq!(file["future_count"].as_u64(), Some(3));
+        assert_eq!(file["future_flag"].as_bool(), Some(true));
+        assert_eq!(
+            file["future_options"]["region"].as_str(),
+            Some("canary-hazel-region")
+        );
+        let marker: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            marker["future_marker"].as_str(),
+            Some("canary-hazel-marker")
+        );
+        // An empty file has nothing to keep and still takes a write.
+        fs::write(&yaml_path, "").unwrap();
+        yaml.set("openai_api_key", "canary-hazel-new").unwrap();
+        assert_eq!(
+            yaml.load().unwrap().openai_api_key.as_deref(),
+            Some("canary-hazel-new")
+        );
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-hazel"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What healthy keychain, `keychain_with_file_fallback` and file mode load,
+    /// save, delete and re-save round trips leave on disk, and what the
+    /// snapshot and `get` show after each step. `check` sees every snapshot.
+    fn healthy_round_trip(check: impl Fn(&CredentialSnapshot)) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("round-trip-{}", uuid::Uuid::new_v4()));
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_else(|_| "<absent>".into());
+        let yaml_path = dir.join("credentials.yaml");
+        let state_path = dir.join("credentials-state.yaml");
+        let record = |label: &str, backend: &DefaultCredentialBackend<FakeKeychainStore>| {
+            let snapshot = backend.load_with_source().unwrap();
+            check(&snapshot);
+            let values: Vec<String> = ALLOWED_CREDENTIAL_KEYS
+                .iter()
+                .filter_map(|&key| {
+                    let value = snapshot.store.get(key).unwrap()?;
+                    Some(format!("{key}={value}"))
+                })
+                .collect();
+            let gets: Vec<String> = ALLOWED_CREDENTIAL_KEYS
+                .iter()
+                .filter_map(|&key| Some(format!("{key}={}", backend.get(key).unwrap()?)))
+                .collect();
+            format!(
+                "{label}\nsource: {}\npresence: {}\nlegacy_file_warning: {:?}\nvalues: {values:?}\nget: {gets:?}\nyaml:\n{}\nstate:\n{}",
+                snapshot.source,
+                serialize_smoke_presence(&snapshot),
+                snapshot.legacy_file_warning,
+                read(&yaml_path),
+                read(&state_path),
+            )
+        };
+        let mut steps = Vec::new();
+        for (mode, file_backend, fallback_to_yaml) in [
+            ("keychain", false, false),
+            ("keychain_with_file_fallback", false, true),
+            ("file", true, false),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            if !file_backend {
+                fs::write(&yaml_path, "gemini_api_key: round-trip-legacy\n").unwrap();
+            }
+            let fake = FakeKeychainStore::default();
+            let backend = DefaultCredentialBackend {
+                keychain: KeychainCredentialBackend::with_store(fake.clone()),
+                yaml: YamlCredentialBackend::with_path(&yaml_path),
+                state: CredentialMigrationStateBackend::with_path(&state_path),
+                file_backend,
+                fallback_to_yaml,
+            };
+            steps.push(record(&format!("{mode} load"), &backend));
+            assert_eq!(
+                backend
+                    .set_with_warning("openai_api_key", "round-trip-value")
+                    .unwrap(),
+                None
+            );
+            steps.push(record(&format!("{mode} save"), &backend));
+            backend.delete("openai_api_key").unwrap();
+            steps.push(record(&format!("{mode} delete"), &backend));
+            assert_eq!(
+                backend
+                    .set_with_warning("openai_api_key", "round-trip-again")
+                    .unwrap(),
+                None
+            );
+            steps.push(record(&format!("{mode} re-save"), &backend));
+            if !file_backend {
+                backend.delete("gemini_api_key").unwrap();
+                steps.push(record(&format!("{mode} delete imported"), &backend));
+            }
+            steps.push(format!("{mode} keychain: {:?}", fake.values.borrow()));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        steps
+    }
+
+    #[test]
+    fn a_healthy_round_trip_matches_master_on_disk_and_in_the_snapshot() {
+        // Recorded by running `healthy_round_trip(|_| {})` on `master` at
+        // da28706, before the #546 changes.
+        let recorded: String = healthy_round_trip(|snapshot| {
+            assert_eq!(snapshot.keychain_unavailable, None);
+        })
+        .iter()
+        .map(|step| format!("=====\n{step}\n"))
+        .collect();
+        assert_eq!(recorded, include_str!("healthy_round_trip.golden"));
     }
 }
