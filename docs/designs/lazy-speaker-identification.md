@@ -661,6 +661,21 @@ the timeline**, which the `1586` fix ensures.
   correction must not merge two people. This needs its own bug Seed and a regression test before
   this design lands.
 
+**Notes, placeholders** (#257, implemented): readers overlay the current name at read time.
+
+A generated note that cites a speaker by the placeholder this app made (`Speaker 1`) keeps those
+words in storage. `note_speakers::resolve_note_speakers` overlays the name on the live notes view
+and on a loaded session's notes, through the speaker timeline (§5.3). The stored text, the patch
+log and the basis do not change, so every later rename, merge and unbind resolves from the same
+words. A placeholder is resolved only when it is whole, names one speaker within the transcript
+the note covers, and was not said in that transcript. Otherwise the words stay as they are.
+
+This narrows the two rules below to what they protect: people's names and user text, which the
+overlay never matches. Re-projection, described next, is still the plan for an earlier *name* in
+a note and for a provider's one-turn correction. It is not implemented. It costs a model call per
+affected note, cannot run without a provider or after Stop, and cannot promise that the note
+survives or uses the name.
+
 **Notes** (`262a`; depends on `4796`): **re-project affected notes for every relabel scope**.
 
 - Do not add a name-token replacement operation. A literal mention of Priya in a quote, title,

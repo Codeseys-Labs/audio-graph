@@ -12381,6 +12381,7 @@ fn gather_projection_lens_state(
 ) -> AppResult<(
     crate::persistence::ProjectionHistory,
     crate::projections::MaterializedProjectionState,
+    StoredNoteSpeakers,
 )> {
     let repository = FileMemoryRepository::user_data();
     enforce_artifact_ceiling(
@@ -12411,8 +12412,42 @@ fn gather_projection_lens_state(
     } else {
         None
     };
-    let view = rebuild_projection_view(session_id, &history, &transcript, speakers)?;
-    Ok((history, view))
+    let view = rebuild_projection_view(session_id, &history, &transcript, speakers.clone())?;
+    let speakers = StoredNoteSpeakers {
+        transcript,
+        speakers: speakers.unwrap_or_default(),
+    };
+    Ok((history, view, speakers))
+}
+
+/// A stored session's transcript and full speaker history, renames after its
+/// last projection patch included.
+struct StoredNoteSpeakers {
+    transcript: Vec<crate::projections::TranscriptEvent>,
+    speakers: Vec<crate::projections::DiarizationSpanRevision>,
+}
+
+impl StoredNoteSpeakers {
+    /// Stored notes keep the speaker labels they were written with. Show the
+    /// names the user gave those speakers since (#257). A history that does
+    /// not replay leaves the stored words.
+    fn resolve(self, session_id: &str, notes: &mut crate::projections::MaterializedNotes) {
+        if self.speakers.iter().all(|span| span.identity.is_none()) {
+            return;
+        }
+        let ledger = crate::projections::TranscriptLedger::replay_source_prefix(
+            session_id,
+            &self.transcript,
+        );
+        let speakers = crate::projections::SpeakerTimeline::replay(session_id, self.speakers);
+        if let (Ok(ledger), Ok(speakers)) = (ledger, speakers) {
+            crate::note_speakers::resolve_note_speakers(notes, &ledger, &speakers);
+        } else {
+            log::warn!(
+                "load_session_notes_artifacts session_id={session_id} degrading_to=stored_note_speakers"
+            );
+        }
+    }
 }
 
 /// Rebuild in memory from bounded inputs. Historical views and export never
@@ -12508,8 +12543,11 @@ fn load_session_notes_artifacts_for_admitted_session(
         "materialized_notes",
     )?;
     let loaded_notes = repository.load_materialized_notes(session_id)?;
-    let (history, view) = gather_projection_lens_state(session_id)?;
-    let notes = choose_materialized_notes(loaded_notes, Some(&view), history.present);
+    let (history, view, speakers) = gather_projection_lens_state(session_id)?;
+    let mut notes = choose_materialized_notes(loaded_notes, Some(&view), history.present);
+    if let Some(notes) = &mut notes {
+        speakers.resolve(session_id, notes);
+    }
     let artifacts = SessionNotesArtifacts {
         basis_unavailable: history.basis_unavailable,
         notes,
@@ -12589,7 +12627,7 @@ fn load_session_graph_artifact_for_admitted_session(
         "materialized_graph",
     )?;
     let loaded_graph = repository.load_materialized_graph(session_id)?;
-    let (history, view) = gather_projection_lens_state(session_id)?;
+    let (history, view, _) = gather_projection_lens_state(session_id)?;
     let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present);
     if history.basis_unavailable.is_some() {
         return Ok(materialized_graph);
@@ -35637,6 +35675,89 @@ mod tests {
         let transcript =
             load_session_transcript_impl(session_id.to_string()).expect("load the transcript");
         assert_eq!(speaker_labels(&transcript), [Some("Ada"); 2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #257: a note written before a rename loads under the new name, for
+    /// every rename the session's speaker log holds. The saved notes and the
+    /// export keep the words the note was written with.
+    #[test]
+    fn load_session_notes_name_a_renamed_speaker() {
+        use crate::timeline::test_support::{anonymous_turn, rename};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-notes-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session = "load-session-notes-renamed-speaker";
+        let repository = FileMemoryRepository::user_data();
+        let (event, _, span) = anonymous_turn("turn-1", "system", 1.0);
+        let (mut other_event, _, mut other_span) = anonymous_turn("turn-2", "system", 3.0);
+        for (id, label) in [
+            (&mut other_event.speaker_id, &mut other_event.speaker_label),
+            (&mut other_span.speaker_id, &mut other_span.speaker_label),
+        ] {
+            *id = Some("2".to_string());
+            *label = Some("Speaker 2".to_string());
+        }
+        for (event, span) in [(&event, &span), (&other_event, &other_span)] {
+            repository
+                .append_transcript_event(session, event)
+                .expect("append transcript event");
+            repository
+                .append_diarization_span_revision(session, span)
+                .expect("append speaker revision");
+        }
+        let basis =
+            crate::projections::ProjectionBasis::from_transcript_events(&[event, other_event]);
+        let stored = "Speaker 1 asked, Speaker 2 answered.";
+        repository
+            .append_projection_patch(session, &report_note_patch(1, basis, stored))
+            .expect("append notes patch");
+        let load = || {
+            load_session_notes_artifacts_impl(session.to_string())
+                .expect("load the notes")
+                .notes
+                .expect("notes")
+        };
+        assert_eq!(load().notes[0].body, stored, "nobody is named yet");
+
+        let mut speakers = crate::projections::SpeakerTimeline::replay(
+            session,
+            [span.clone(), other_span.clone()],
+        )
+        .expect("replay the speakers");
+        let mut name = |span, name| {
+            let batch = rename(&mut speakers, span, name);
+            repository
+                .append_speaker_relabel_batch(session, &batch)
+                .expect("append the rename");
+        };
+        name(&span, "E1 Host");
+        let loaded = load();
+        repository
+            .save_materialized_notes(session, &loaded)
+            .expect("save the notes as loaded");
+        assert_eq!(loaded.notes[0].body, "E1 Host asked, Speaker 2 answered.");
+        assert_eq!(loaded.notes[0].blocks[0].text, loaded.notes[0].body);
+        name(&other_span, "E1 Guest");
+        name(&span, "E1 Anchor");
+        assert_eq!(
+            load().notes[0].body,
+            "E1 Anchor asked, E1 Guest answered.",
+            "a named view saved by mistake is never the source of the next one"
+        );
+        assert_eq!(
+            session_export_bundle(session)
+                .unwrap()
+                .notes
+                .clone()
+                .unwrap()
+                .notes[0]
+                .body,
+            stored
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

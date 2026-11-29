@@ -727,6 +727,19 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
     cluster: &crate::identity::ClusterRef,
     edit: crate::identity::ManualEdit,
 ) -> Result<usize, String> {
+    relabel_speaker_batch(state, app, session_id, cluster, edit, |notes| {
+        events::emit_or_log(app, events::MATERIALIZED_NOTES_UPDATE, notes);
+    })
+}
+
+fn relabel_speaker_batch(
+    state: &crate::state::AppState,
+    app: &AppHandle,
+    session_id: &str,
+    cluster: &crate::identity::ClusterRef,
+    edit: crate::identity::ManualEdit,
+    emit_notes: impl FnOnce(&MaterializedNotes),
+) -> Result<usize, String> {
     use crate::identity::relabel::RemapScope;
     let ledger = state
         .transcript_ledger
@@ -813,6 +826,18 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
         events::emit_or_log(app, events::GRAPH_DELTA, &delta);
     }
     events::emit_or_log(app, events::GRAPH_UPDATE, &snapshot);
+    // Notes follow the same committed batch as the graph above (#257).
+    publish_notes(
+        &state.projection_runtime_handle(),
+        &state.transcript_ledger,
+        &state.speaker_timeline,
+        session_id,
+        |notes| {
+            if !notes.notes.is_empty() {
+                emit_notes(notes);
+            }
+        },
+    );
     Ok(edges_retconned)
 }
 
@@ -4429,17 +4454,49 @@ fn record_projection_apply_result(
 
 fn emit_projection_runtime_events(dispatch: &ProjectionDispatchContext, patch: &ProjectionPatch) {
     dispatch.event_sink.emit_projection_patch(patch);
-    let materialized = dispatch
-        .projection_runtime
-        .materialized_projection_snapshot();
     match patch.kind {
-        ProjectionKind::Notes => dispatch
-            .event_sink
-            .emit_materialized_notes(&materialized.notes),
-        ProjectionKind::Graph => dispatch
-            .event_sink
-            .emit_materialized_graph(&materialized.graph),
+        ProjectionKind::Notes => publish_notes(
+            &dispatch.projection_runtime,
+            &dispatch.transcript_ledger,
+            &dispatch.speaker_timeline,
+            &dispatch.projection_runtime.current_session_id(),
+            |notes| dispatch.event_sink.emit_materialized_notes(notes),
+        ),
+        ProjectionKind::Graph => dispatch.event_sink.emit_materialized_graph(
+            &dispatch
+                .projection_runtime
+                .materialized_projection_snapshot()
+                .graph,
+        ),
     }
+}
+
+/// Send the live notes with current speaker names (#257). Reads the notes and
+/// the speakers under one ordering lock that is held until `emit` returns, so
+/// a notes patch and a rename that overlap leave the newer names on screen.
+///
+/// The caller must hold neither the ledger, the speaker timeline nor the
+/// materialized state: each is taken here, the ledger before the timeline.
+fn publish_notes(
+    runtime: &ProjectionRuntimeHandle,
+    transcript_ledger: &Mutex<crate::projections::TranscriptLedger>,
+    speaker_timeline: &Mutex<SpeakerTimeline>,
+    session_id: &str,
+    emit: impl FnOnce(&MaterializedNotes),
+) {
+    let _order = runtime
+        .notes_publication
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(mut notes) = runtime.materialized_notes_snapshot_for_session(session_id) else {
+        return;
+    };
+    {
+        let ledger = transcript_ledger.lock().unwrap_or_else(|p| p.into_inner());
+        let speakers = speaker_timeline.lock().unwrap_or_else(|p| p.into_inner());
+        crate::note_speakers::resolve_note_speakers(&mut notes, &ledger, &speakers);
+    }
+    emit(&notes);
 }
 
 fn finish_projection_scheduler_job(
@@ -12100,6 +12157,169 @@ mod tests_status {
         assert_eq!(cards[0].proposal.title, "Question from Ada");
         assert_eq!(cards[0].proposal.speaker_label.as_deref(), Some("Ada"));
 
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #257: one committed rename reaches the live graph and the live notes.
+    /// The stored note keeps its words, so a later rename resolves them again,
+    /// and a notes patch that lands afterwards publishes the names too.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn one_rename_reaches_the_live_graph_and_the_live_notes() {
+        use crate::graph::entities::{ExtractedEntity, ExtractionResult};
+        use crate::identity::{ClusterRef, ManualEdit};
+        use std::collections::BTreeSet;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = unique_tempdir("notes-after-rename");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let app_handle = super::shared_test_app_handle();
+        let session = app.current_session_id();
+        let diarization = RecordingDiarizationEventSink::default();
+        let ctx = DiarizationDispatchContext {
+            event_sink: &diarization,
+            speaker_timeline: &app.speaker_timeline,
+            transcript_ledger: &app.transcript_ledger,
+            knowledge_graph: &app.knowledge_graph,
+            graph_snapshot: &app.graph_snapshot,
+            session_id: &session,
+        };
+        let turn = |n: u64, speaker: &str| {
+            let (_, mut segment, _) = crate::timeline::test_support::anonymous_turn(
+                &format!("turn-{n}"),
+                "system",
+                n as f64 * 2.0,
+            );
+            segment.speaker_id = Some(format!("Speaker {speaker}"));
+            segment.speaker_label = segment.speaker_id.clone();
+            let mut payload = projection_asr_payload(&format!("span-{n}"), 1, "reed", true);
+            payload.transcript_segment_id = Some(segment.id.clone());
+            payload.speaker_id = segment.speaker_id.clone();
+            payload.speaker_label = segment.speaker_label.clone();
+            payload.start_time = segment.start_time;
+            payload.end_time = segment.end_time;
+            let span_id = payload.span_id.clone();
+            seed_projection_source(&app, payload);
+            super::emit_diarization_span_revision_for_transcript(
+                &ctx, "deepgram", &segment, &span_id, None, None,
+            );
+            let extraction = ExtractionResult {
+                entities: vec![ExtractedEntity {
+                    name: format!("Speaker {speaker}"),
+                    entity_type: "Person".to_string(),
+                    description: None,
+                }],
+                relations: vec![],
+            };
+            app.knowledge_graph.lock().unwrap().process_extraction(
+                &extraction,
+                n as f64,
+                &format!("Speaker {speaker}"),
+                &span_id,
+            );
+        };
+        turn(1, "1");
+        turn(2, "2");
+        let cluster = |speaker: &str| {
+            let timeline = app.speaker_timeline.lock().unwrap();
+            let span = timeline
+                .latest_spans
+                .iter()
+                .find(|span| span.speaker_id.as_deref() == Some(speaker))
+                .expect("a span of the speaker");
+            ClusterRef::origin(span).unwrap()
+        };
+        let (one, two) = (cluster("Speaker 1"), cluster("Speaker 2"));
+        let note_patch = |sequence: u64, body: &str| {
+            let job = ProjectionJob {
+                id: format!("job-{sequence}"),
+                session_id: session.clone(),
+                kind: ProjectionKind::Notes,
+                basis: app.transcript_ledger.lock().unwrap().current_basis(),
+                priority: crate::projections::ProjectionPriority::Realtime,
+                queued_at_ms: 1,
+            };
+            let mut patch = test_projection_patch(&job, sequence, super::current_unix_millis());
+            patch.operations = vec![ProjectionOperation::UpsertNote {
+                id: format!("note-{sequence}"),
+                title: "Decision".to_string(),
+                body: body.to_string(),
+                tags: vec![],
+                evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                heading_level: None,
+            }];
+            app.projection_runtime_handle()
+                .apply_runtime_projection_patch(&session, &job.basis, patch.clone())
+                .expect("apply the note");
+            patch
+        };
+        note_patch(1, "Speaker 1 asked, Speaker 2 answered.");
+
+        let published = std::cell::RefCell::new(Vec::new());
+        let rename = |cluster: &ClusterRef, name: &str| {
+            super::relabel_speaker_batch(
+                &app,
+                &app_handle,
+                &session,
+                cluster,
+                ManualEdit::Name(name.into()),
+                |notes| published.borrow_mut().push(notes.clone()),
+            )
+            .expect("rename the speaker");
+        };
+        let bodies = |notes: &MaterializedNotes| -> Vec<String> {
+            notes.notes.iter().map(|note| note.body.clone()).collect()
+        };
+        let graph_names = || -> BTreeSet<String> {
+            let graph = app.knowledge_graph.lock().unwrap();
+            graph.snapshot().nodes.into_iter().map(|n| n.name).collect()
+        };
+        let names =
+            |list: &[&str]| -> BTreeSet<String> { list.iter().map(|n| n.to_string()).collect() };
+
+        rename(&one, "E1 Host");
+        assert_eq!(graph_names(), names(&["E1 Host", "Speaker 2"]));
+        assert_eq!(
+            bodies(published.borrow().last().unwrap()),
+            ["E1 Host asked, Speaker 2 answered."]
+        );
+        rename(&two, "E1 Guest");
+        rename(&one, "E1 Anchor");
+        assert_eq!(graph_names(), names(&["E1 Anchor", "E1 Guest"]));
+        assert_eq!(
+            bodies(published.borrow().last().unwrap()),
+            ["E1 Anchor asked, E1 Guest answered."]
+        );
+        assert_eq!(published.borrow().len(), 3, "one notes view per rename");
+
+        let (generator, _) = FnProjectionPatchGenerator::new(|_, _, _, _, _| unreachable!());
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+        super::emit_projection_runtime_events(&dispatch, &note_patch(2, "Speaker 2 closed."));
+        assert_eq!(
+            bodies(sink.notes.lock().unwrap().last().unwrap()),
+            ["E1 Anchor asked, E1 Guest answered.", "E1 Guest closed."]
+        );
+        assert_eq!(
+            bodies(&app.materialized_projection_state.lock().unwrap().notes),
+            ["Speaker 1 asked, Speaker 2 answered.", "Speaker 2 closed."],
+            "the stored notes keep their words"
+        );
+        assert_eq!(
+            bodies(
+                &load_materialized_notes(&session)
+                    .expect("read the saved notes")
+                    .expect("saved notes")
+            ),
+            ["Speaker 1 asked, Speaker 2 answered.", "Speaker 2 closed."]
+        );
+
+        drop(dispatch);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
     }

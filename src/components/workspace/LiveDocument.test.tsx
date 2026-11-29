@@ -499,6 +499,36 @@ describe("LiveDocument (ticket W5, synthesis audio-graph-a6b5)", () => {
     expect(screen.getByText("alpha-prime")).toBeInTheDocument();
   });
 
+  it("shows a renamed speaker in place when the notes view is sent again at the same sequence (#257)", () => {
+    const { setMaterializedNotes } = useAudioGraphStore.getState();
+    const view = (speaker: string) =>
+      materializedNotes(
+        [
+          note({ id: "n1", title: `${speaker}'s plan`, heading_level: 2 }),
+          note({
+            id: "n2",
+            title: "Decision",
+            body: `${speaker} agreed\n- ${speaker} will write it up`,
+            tags: ["plan"],
+          }),
+        ],
+        1,
+      );
+    act(() => setMaterializedNotes(view("Speaker 1")));
+    render(<DocumentTileHarness />);
+    expect(screen.getByText("Speaker 1 agreed")).toBeInTheDocument();
+
+    for (const name of ["E1 Host", "E1 Anchor"]) {
+      act(() => setMaterializedNotes(view(name)));
+      expect(
+        screen.getByRole("heading", { name: `${name}'s plan` }),
+      ).toBeInTheDocument();
+      expect(screen.getByText(`${name} agreed`)).toBeInTheDocument();
+      expect(screen.getByText(`${name} will write it up`)).toBeInTheDocument();
+    }
+    expect(screen.queryByText(/Speaker 1|E1 Host/)).not.toBeInTheDocument();
+  });
+
   it("the document tile has exactly one accessibly-named region — LiveDocument renders no second header", () => {
     useAudioGraphStore.setState({
       materializedNotes: materializedNotes(

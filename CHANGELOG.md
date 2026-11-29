@@ -107,6 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Keep the selected Sessions lens open when the just-stopped session finishes loading during a tab click (#629).
+- Notes show a renamed speaker by name (#257). A note that cites the speaker as
+  `Speaker N` shows the user's name in the live notes, at the end of the session
+  and after a reload. The saved note keeps its words, so later renames resolve
+  too, and a reference that could mean anything else is left as it is.
 - Capture starts as one all-or-nothing aggregate (#141). Every selected source
   must acknowledge before capture reports Running. One failing source stops
   and joins the others, and leaves no movement-ledger row and no capture or

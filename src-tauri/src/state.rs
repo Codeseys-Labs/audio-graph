@@ -295,6 +295,8 @@ pub struct AppState {
 
     /// Fence caption side effects against replacement of the active session.
     pub(crate) transcript_publication: Arc<RwLock<()>>,
+    /// Orders the notes views sent to the webview: see `speech::publish_notes`.
+    pub(crate) notes_publication: Arc<Mutex<()>>,
     /// Canonical transcript span ledger for projection-basis checks.
     pub transcript_ledger: Arc<Mutex<TranscriptLedger>>,
 
@@ -709,6 +711,8 @@ pub struct ProjectionRuntimeHandle {
     app_settings: Arc<RwLock<crate::settings::AppSettings>>,
     rotation_in_progress: Arc<AtomicBool>,
     pub(crate) transcript_publication: Arc<RwLock<()>>,
+    /// Orders the notes views sent to the webview: see `speech::publish_notes`.
+    pub(crate) notes_publication: Arc<Mutex<()>>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
     materialized_projection_state: Arc<Mutex<MaterializedProjectionState>>,
     projection_event_writer: Arc<Mutex<Option<ProjectionEventWriter>>>,
@@ -723,6 +727,7 @@ impl ProjectionRuntimeHandle {
             app_settings: Arc::default(),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
             transcript_publication: Arc::default(),
+            notes_publication: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(TranscriptLedger::new(session_id.clone()))),
             materialized_projection_state: Arc::new(Mutex::new(MaterializedProjectionState::new(
                 session_id,
@@ -1079,6 +1084,7 @@ impl AppState {
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             transcript_event_writer: Arc::new(Mutex::new(transcript_event_writer)),
             transcript_publication: Arc::default(),
+            notes_publication: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(transcript_ledger)),
             speaker_timeline: Arc::new(Mutex::new(speaker_timeline)),
             materialized_projection_state: Arc::new(Mutex::new(materialized_projection_state)),
@@ -1178,6 +1184,7 @@ impl AppState {
             app_settings: self.app_settings.clone(),
             rotation_in_progress: self.rotation_in_progress.clone(),
             transcript_publication: self.transcript_publication.clone(),
+            notes_publication: self.notes_publication.clone(),
             transcript_ledger: self.transcript_ledger.clone(),
             materialized_projection_state: self.materialized_projection_state.clone(),
             projection_event_writer: self.projection_event_writer.clone(),

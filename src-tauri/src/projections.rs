@@ -777,6 +777,10 @@ pub struct SpeakerTimeline {
     pub latest_spans: Vec<DiarizationSpanRevision>,
     #[serde(skip)]
     forward_bindings: crate::identity::ForwardBindings,
+    /// Kept by [`Self::apply_event`] and [`Self::admit_batch`]. Empty in
+    /// `LedgerHistory` snapshots, which no note reader uses.
+    #[serde(skip)]
+    pub(crate) displayed_placeholders: crate::note_speakers::DisplayedPlaceholders,
 }
 
 impl PartialEq for SpeakerTimeline {
@@ -797,6 +801,7 @@ impl SpeakerTimeline {
             accepted_event_count: 0,
             latest_spans: Vec::new(),
             forward_bindings: Default::default(),
+            displayed_placeholders: Default::default(),
         }
     }
 
@@ -863,6 +868,7 @@ impl SpeakerTimeline {
         if pos.is_some() || event.identity.as_ref().is_some_and(|s| s.batch.is_some()) {
             self.forward_bindings.invalidate();
         }
+        self.displayed_placeholders.record(&event);
         let remap = if let Some(i) = pos {
             let current = &mut self.latest_spans[i];
             let remap = Self::detect_label_remap(current.speaker_label.as_deref(), &event);
@@ -975,6 +981,7 @@ impl SpeakerTimeline {
         persist()?;
         self.forward_bindings.invalidate();
         for (pos, span) in positions.into_iter().zip(&batch.revisions) {
+            self.displayed_placeholders.record(span);
             self.latest_spans[pos] = span.clone();
         }
         self.accepted_event_count = count;
@@ -4205,6 +4212,7 @@ impl<'a> LedgerHistory<'a> {
     fn materialize_speaker_timeline(&self) -> SpeakerTimeline {
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            displayed_placeholders: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: self.session_id.to_string(),
             accepted_event_count: self.speaker_accepted,
@@ -4226,6 +4234,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            displayed_placeholders: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
@@ -4271,6 +4280,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            displayed_placeholders: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
