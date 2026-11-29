@@ -124,9 +124,12 @@ hkdf = "0.12"
 zbus = { version = "6.5", default-features = false, features = ["default-rt", "proxy"] }
 zruntime = { version = "0.2", default-features = false, features = ["helper"] }
 # The legacy keychain backend reads the typed Secret Service error that keyring
-# boxes on Linux. The exact release keyring already resolves; no new package
-# and no new features.
+# boxes on Linux, and the D-Bus error inside it. The exact releases keyring
+# already resolves; no new package and no new features.
+# scripts/check-credential-error-types.py fails CI if either stops being the
+# copy keyring's Secret Service store uses.
 secret-service = { version = "=5.1.0", default-features = false }
+zbus5 = { package = "zbus", version = "=5.17.0", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.git", rev = "b50d4cb646c57fd0fd79452f71088d9a3e9521f7", default-features = false, features = ["feat_windows", "hotplug-recovery"] }
@@ -178,7 +181,10 @@ nix = { version = "0.31.3", features = ["fs", "user"] }
 # one already resolved in the lock (via keyring/native-tls/rsac), so these add
 # direct edges only, no new packages. The Keychain calls need none of
 # security-framework's default TLS features (ALPN, session tickets), so this
-# edge does not request them; native-tls and keyring still enable them.
+# edge does not request them; native-tls and keyring still enable them. The
+# legacy keychain backend also reads the `security_framework::base::Error` that
+# keyring boxes; scripts/check-credential-error-types.py fails CI if this stops
+# being keyring's copy.
 core-foundation = "=0.10.1"
 security-framework = { version = "=3.7.0", default-features = false }
 security-framework-sys = "=2.17.0"
@@ -454,8 +460,3 @@ aes = { version = "0.8", features = ["zeroize"] }
 cbc = { version = "0.1", features = ["zeroize"] }
 crypto-bigint = { version = "0.7.11", default-features = false, features = ["zeroize"] }
 hkdf = "0.12"
-
-# Builds the Secret Service D-Bus error variants in the legacy mapping tests.
-# The zbus 5 release secret-service already resolves; no new package or feature.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus5 = { package = "zbus", version = "=5.17.0", default-features = false }
