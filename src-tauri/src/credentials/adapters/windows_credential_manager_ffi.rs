@@ -886,6 +886,43 @@ pub(super) mod test_support {
         );
     }
 
+    /// The legacy backend mirrors this table; it must not drift from it. A write
+    /// with 1168 is left out: it cannot occur there, and only v2 names it.
+    #[test]
+    fn legacy_backend_agrees_on_the_four_named_codes() {
+        use crate::credentials::{Code, wincred_code};
+        let legacy = [5, 1168, 1223, 1312].map(wincred_code);
+        assert_eq!(
+            legacy,
+            [5, 1168, 1223, 1312].map(|code| match map_read_failure(code) {
+                ReadFailure::AccessDenied => Code::AccessDenied,
+                ReadFailure::Missing => Code::Missing,
+                ReadFailure::Cancelled => Code::Cancelled,
+                ReadFailure::Unavailable => Code::StoreUnavailable,
+                ReadFailure::Internal => Code::Internal,
+            })
+        );
+        assert_eq!(
+            legacy,
+            [5, 1168, 1223, 1312].map(|code| match map_delete_failure(code) {
+                DeleteFailure::AccessDenied => Code::AccessDenied,
+                DeleteFailure::Missing => Code::Missing,
+                DeleteFailure::Cancelled => Code::Cancelled,
+                DeleteFailure::Unavailable => Code::StoreUnavailable,
+                DeleteFailure::CommitUnknown => Code::CommitUnknown,
+            })
+        );
+        assert_eq!(
+            [5, 1223, 1312].map(wincred_code),
+            [5, 1223, 1312].map(|code| match map_write_failure(code) {
+                WriteFailure::AccessDenied => Code::AccessDenied,
+                WriteFailure::Cancelled => Code::Cancelled,
+                WriteFailure::Unavailable => Code::StoreUnavailable,
+                WriteFailure::CommitUnknown => Code::CommitUnknown,
+            })
+        );
+    }
+
     #[test]
     fn request_bounds_are_utf16_exact_and_binary_inclusive() {
         assert!(matches!(

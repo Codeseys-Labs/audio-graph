@@ -189,8 +189,8 @@ fn keyring_error(error: keyring::Error, op: KeychainOp) -> LegacyCredentialError
     })
 }
 
-/// Map the platform error keyring boxes. Windows has no typed route: its
-/// store keeps the Win32 code in a private type, so only the fallback applies.
+/// Map the platform error keyring boxes. On Windows the typed route is the
+/// vendored store's one re-export: upstream keeps the type private (#541).
 /// The downcasts match one exact type; scripts/check-credential-error-types.py
 /// keeps the app's copies the ones keyring's stores box.
 fn native_error(
@@ -208,6 +208,10 @@ fn native_error(
     #[cfg(target_os = "macos")]
     if let Some(error) = native.downcast_ref::<security_framework::base::Error>() {
         return LegacyCredentialError(keychain_status_code(error.code()));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(error) = native.downcast_ref::<windows_native_keyring_store::PlatformError>() {
+        return LegacyCredentialError(wincred_code(error.0));
     }
     LegacyCredentialError(fallback)
 }
@@ -299,6 +303,23 @@ fn keychain_status_code(status: i32) -> Code {
         -25291 | -25294 | -25295 | -25307 | -25312 | -25320 | -67585 => Code::StoreUnavailable,
         // errSecUnimplemented, errSecWrongSecVersion
         -4 | -25310 => Code::StoreUnsupported,
+        _ => Code::Internal,
+    }
+}
+
+/// Win32 errors from Credential Manager, named only where credential v2's
+/// Windows adapter names them. The number goes no further than this match. A
+/// failed write or delete with any other code stays `internal`: telling
+/// whether it landed needs the read back #598 adds.
+#[cfg(any(target_os = "windows", test))]
+fn wincred_code(code: u32) -> Code {
+    match code {
+        5 => Code::AccessDenied, // ERROR_ACCESS_DENIED
+        // ERROR_NOT_FOUND. The store reports it as `NoEntry`, which the call
+        // sites take as absent on a read and as done on a delete.
+        1168 => Code::Missing,
+        1223 => Code::Cancelled,        // ERROR_CANCELLED
+        1312 => Code::StoreUnavailable, // ERROR_NO_SUCH_LOGON_SESSION
         _ => Code::Internal,
     }
 }
@@ -2161,6 +2182,60 @@ mod tests {
                         .collect();
                     assert_closed(keyring_error(wrap(Box::new(native)), op), code, &canaries);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wincred_codes_map_only_the_four_named_errors() {
+        for (code, expected) in [
+            (5, Code::AccessDenied),
+            (1168, Code::Missing),
+            (1223, Code::Cancelled),
+            (1312, Code::StoreUnavailable),
+            (0, Code::Internal),
+            (31, Code::Internal),
+            (87, Code::Internal),
+            (u32::MAX, Code::Internal),
+        ] {
+            assert_eq!(wincred_code(code), expected, "Win32 error {code}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn credential_manager_failures_map_to_a_code_the_user_can_act_on() {
+        use windows_native_keyring_store::PlatformError;
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        // As the store wraps them: only 1312 arrives as `NoStorageAccess`.
+        type Wrap = fn(Box<dyn std::error::Error + Send + Sync>) -> keyring::Error;
+        let cases: [(u32, Wrap, Code); 5] = [
+            (5, keyring::Error::PlatformFailure, Code::AccessDenied),
+            (1223, keyring::Error::PlatformFailure, Code::Cancelled),
+            (87, keyring::Error::PlatformFailure, Code::Internal),
+            (31, keyring::Error::PlatformFailure, Code::Internal),
+            (
+                1312,
+                keyring::Error::NoStorageAccess,
+                Code::StoreUnavailable,
+            ),
+        ];
+        for (number, wrap, code) in cases {
+            for op in [KeychainOp::Read, KeychainOp::Write, KeychainOp::Delete] {
+                let native = PlatformError(number);
+                let os_text = std::io::Error::from_raw_os_error(number as i32).to_string();
+                let canaries = [
+                    number.to_string(),
+                    format!("{number:x}"),
+                    native.to_string(),
+                    format!("{native:?}"),
+                    os_text.split(" (os error").next().unwrap().to_owned(),
+                ];
+                assert_closed(
+                    keyring_error(wrap(Box::new(native)), op),
+                    code,
+                    &canaries.each_ref().map(String::as_str),
+                );
             }
         }
     }

@@ -7,3 +7,7 @@
 *.jpeg binary
 *.gif binary
 *.webp binary
+
+# Vendored source keeps upstream's bytes, CRLF line endings included, so it can
+# be compared with the published crate and hashed the same on every platform.
+src-tauri/vendor/** -text whitespace=cr-at-eol
