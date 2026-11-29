@@ -1036,7 +1036,8 @@ async fn write_audio_cmd(
             } else {
                 log::error!("OpenAI Realtime: failed to send commit: {message}");
             }
-            if policy_blocked || matches!(e, super::transport::AsrTransportWriteError::Abandoned) {
+            if policy_blocked || matches!(e, super::transport::AsrTransportWriteError::Abandoned(_))
+            {
                 if is_chunk {
                     pending_chunks.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1189,7 +1190,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
                         {
                             let message = websocket_write_error(&e);
                             log::debug!("OpenAI Realtime: terminal commit skipped: {message}");
-                            if matches!(e, super::transport::AsrTransportWriteError::Abandoned) {
+                            if matches!(e, super::transport::AsrTransportWriteError::Abandoned(_)) {
                                 return DisconnectKind::UserRequested;
                             }
                         }

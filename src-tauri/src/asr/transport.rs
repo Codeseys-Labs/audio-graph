@@ -86,7 +86,7 @@ impl AsrTransportPayloadKind {
 pub(super) enum AsrTransportWriteError {
     Policy,
     /// The sink may already have accepted part or all of this frame.
-    Abandoned,
+    Abandoned(super::RuntimeErrorCode),
     Write {
         provider: &'static str,
         payload_kind: AsrTransportPayloadKind,
@@ -103,7 +103,7 @@ impl AsrTransportWriteError {
 impl fmt::Display for AsrTransportWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Policy | Self::Abandoned => fmt::Display::fmt(&websocket_write_error(self), f),
+            Self::Policy | Self::Abandoned(_) => fmt::Display::fmt(&websocket_write_error(self), f),
             Self::Write {
                 provider,
                 payload_kind,
@@ -158,9 +158,15 @@ impl<'a> AsrWsWriteGuard<'a> {
             // A writable socket can still send its graceful terminator on Stop.
             result = tokio::time::timeout(WRITE_TIMEOUT, operation) => match result {
                 Ok(result) => result.map_err(|error| self.write_error(kind, error)),
-                Err(_) => Err(AsrTransportWriteError::Abandoned),
+                Err(_) => Err(AsrTransportWriteError::Abandoned(super::RuntimeErrorCode::NetworkUnreachable)),
             },
-            _ = stopped => Err(AsrTransportWriteError::Abandoned),
+            _ = stopped => {
+                let code = match self.stop.and_then(AsrSessionStop::reason) {
+                    Some(super::AsrStopReason::BacklogTimeout) => super::RuntimeErrorCode::Timeout,
+                    _ => super::RuntimeErrorCode::Cancelled,
+                };
+                Err(AsrTransportWriteError::Abandoned(code))
+            }
         }
     }
 
@@ -241,6 +247,24 @@ mod tests {
     use super::*;
     use crate::asr::ws_fixture::{self, ClientFrame, ServerStep};
     use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn interrupting_a_pending_write_preserves_the_stop_reason() {
+        use super::super::{AsrStopReason, RuntimeErrorCode};
+        for (reason, code) in [
+            (AsrStopReason::UserRequested, RuntimeErrorCode::Cancelled),
+            (AsrStopReason::BacklogTimeout, RuntimeErrorCode::Timeout),
+        ] {
+            let stop = AsrSessionStop::default();
+            let guard = AsrWsWriteGuard::new("asr.test", ProviderContentEgressPolicy::allow())
+                .interruptible(&stop);
+            let write = guard.write(AsrTransportPayloadKind::Audio, std::future::pending());
+            tokio::pin!(write);
+            assert!(futures_util::poll!(&mut write).is_pending());
+            stop.request(reason);
+            assert_eq!(write.await, Err(AsrTransportWriteError::Abandoned(code)));
+        }
+    }
 
     #[tokio::test]
     async fn pong_rearms_the_idle_probe_without_a_transcript() {

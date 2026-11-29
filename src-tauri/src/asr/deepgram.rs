@@ -1641,7 +1641,7 @@ async fn run_io_with_keepalive_interval(
                         // words — live-evidenced by protected-provider-smoke
                         // run 32404655072).
                         if matches!(write_guard.send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new()).await,
-                            Err(super::transport::AsrTransportWriteError::Abandoned)) {
+                            Err(super::transport::AsrTransportWriteError::Abandoned(_))) {
                             return DisconnectKind::UserRequested;
                         }
                         let terminal = drain_after_terminal(
@@ -1666,7 +1666,7 @@ async fn run_io_with_keepalive_interval(
                         // CloseStream flush defect applies here too
                         // (audio-graph-653a).
                         if matches!(write_guard.send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new()).await,
-                            Err(super::transport::AsrTransportWriteError::Abandoned)) {
+                            Err(super::transport::AsrTransportWriteError::Abandoned(_))) {
                             return DisconnectKind::WriterEnded;
                         }
                         let terminal = drain_after_terminal(
