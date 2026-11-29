@@ -27,6 +27,18 @@
 //! - **Cancel/barge-in** is an `Arc<AtomicBool>`. When set, the callback
 //!   drains the ring buffer and emits silence. Audible cut-off is bounded
 //!   by one callback period (~10–20 ms typical).
+//!
+//! Opens queue on the single worker in submission order. Each caller's
+//! two-second deadline includes its queue wait. Stop and barge-in revoke
+//! all unsettled opens. Resume only unmutes an already published stream.
+//!
+//! The worker checks permission immediately before calling play. Revocation
+//! can race that call. The ring stays private and empty until publication,
+//! so a revoked stream gets no application samples and is dropped on the worker.
+//! CPAL can also start callbacks during construction. A late stream can run
+//! silently until its handle is returned and dropped. If the driver never
+//! returns, playback stays unavailable for the rest of the process. New opens
+//! receive retryable Busy while that revoked request occupies the worker.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -209,11 +221,33 @@ fn log_stream_error(error: StreamError, operation: RuntimeOperation) {
 const DEFAULT_CAPACITY: usize = 192_000;
 
 /// Dropping the caller's wait revokes that request, including on unwind.
-struct OpenWaiter(Weak<OpenAttempt>);
+struct OpenWaiter {
+    attempt: Weak<OpenAttempt>,
+    rx: Receiver<Result<(), PlaybackError>>,
+    deadline: Instant,
+}
+
+impl OpenWaiter {
+    fn wait(self) -> Result<(), PlaybackError> {
+        // Only the queued command or worker owns the reply sender. A worker
+        // that disappears before replying is distinguishable from a slow driver.
+        match self.rx.recv_deadline(self.deadline) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => Err(PlaybackError::ThreadDead),
+            Err(RecvTimeoutError::Timeout) => {
+                // If publication won the race, its reply is already in the channel.
+                if let Some(attempt) = self.attempt.upgrade() {
+                    attempt.revoke(PlaybackError::Timeout);
+                }
+                self.rx.try_recv().unwrap_or(Err(PlaybackError::ThreadDead))
+            }
+        }
+    }
+}
 
 impl Drop for OpenWaiter {
     fn drop(&mut self) {
-        if let Some(attempt) = self.0.upgrade() {
+        if let Some(attempt) = self.attempt.upgrade() {
             attempt.revoke(PlaybackError::Cancelled);
         }
     }
@@ -240,6 +274,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 struct OpenAttempt {
     deadline: Instant,
     phase: Mutex<OpenPhase>,
+    on_worker: AtomicBool,
 }
 
 enum OpenPhase {
@@ -277,15 +312,16 @@ impl OpenAttempt {
                 *phase = OpenPhase::Finished;
             }
         }
-        // A revoked attempt stays busy until the worker drops its stream and
-        // then its last strong reference to the attempt. Drop can enter the driver.
+        // For an attempt already on the worker, revocation keeps admission
+        // busy through stream destruction. A revoked queued attempt is skipped.
     }
 
-    fn finished(&self) -> bool {
-        matches!(
-            *self.phase.lock().unwrap_or_else(|p| p.into_inner()),
-            OpenPhase::Finished
-        )
+    fn blocks_new_opens(&self) -> bool {
+        self.on_worker.load(Ordering::Acquire)
+            && matches!(
+                *self.phase.lock().unwrap_or_else(|p| p.into_inner()),
+                OpenPhase::Revoked
+            )
     }
 }
 
@@ -320,7 +356,7 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
 #[derive(Clone)]
 pub struct AudioPlayer {
     cmd_tx: Sender<AudioCommand>,
-    opening: Arc<Mutex<Weak<OpenAttempt>>>,
+    openings: Arc<Mutex<Vec<Weak<OpenAttempt>>>>,
     /// Producer side of the active ring buffer. Replaced on each
     /// `open_*` so each stream gets its own SPSC pair (mirrors what the
     /// audio thread is reading from).
@@ -359,7 +395,7 @@ impl AudioPlayer {
         (
             Self {
                 cmd_tx,
-                opening: Arc::default(),
+                openings: Arc::default(),
                 producer: Arc::default(),
                 cancel: Arc::default(),
                 capacity,
@@ -393,33 +429,41 @@ impl AudioPlayer {
         config: PlaybackConfig,
         operation: RuntimeOperation,
     ) -> Result<(), PlaybackError> {
-        self.open_with_timeout(device_name, config, operation, OPEN_TIMEOUT)
+        self.enqueue_open(device_name, config, operation, OPEN_TIMEOUT)?
+            .wait()
     }
 
-    fn open_with_timeout(
+    fn enqueue_open(
         &self,
         device_name: Option<String>,
         config: PlaybackConfig,
         operation: RuntimeOperation,
         timeout: Duration,
-    ) -> Result<(), PlaybackError> {
+    ) -> Result<OpenWaiter, PlaybackError> {
         validate_playback_config(config)?;
         let (reply, rx) = bounded(1);
         let deadline = Instant::now() + timeout;
         let attempt = Arc::new(OpenAttempt {
             deadline,
             phase: Mutex::new(OpenPhase::Preparing(reply)),
+            on_worker: AtomicBool::new(false),
         });
-        let waiter = OpenWaiter(Arc::downgrade(&attempt));
+        let waiter = OpenWaiter {
+            attempt: Arc::downgrade(&attempt),
+            rx,
+            deadline,
+        };
         {
-            let mut opening = self.opening.lock().unwrap_or_else(|p| p.into_inner());
-            if opening
-                .upgrade()
-                .is_some_and(|previous| !previous.finished())
+            let mut openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+            openings.retain(|entry| entry.strong_count() != 0);
+            if openings
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|open| open.blocks_new_opens())
             {
                 return Err(PlaybackError::Busy);
             }
-            *opening = waiter.0.clone();
+            openings.push(waiter.attempt.clone());
             self.cmd_tx
                 .send(AudioCommand::OpenStream {
                     device_name,
@@ -430,26 +474,14 @@ impl AudioPlayer {
                 })
                 .map_err(|_| PlaybackError::ThreadDead)?;
         }
-        // Only the queued command or worker owns the reply sender. A worker
-        // that disappears before replying is distinguishable from a slow driver.
-        match rx.recv_deadline(deadline) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Disconnected) => Err(PlaybackError::ThreadDead),
-            Err(RecvTimeoutError::Timeout) => {
-                // If publication won the race, its reply is already in the channel.
-                if let Some(attempt) = waiter.0.upgrade() {
-                    attempt.revoke(PlaybackError::Timeout);
-                }
-                rx.try_recv().unwrap_or(Err(PlaybackError::ThreadDead))
-            }
-        }
+        Ok(waiter)
     }
 
-    /// Stop the active stream and revoke an open before it publishes.
+    /// Stop the active stream and revoke all unsettled opens.
     pub fn stop(&self) -> Result<(), PlaybackError> {
         let mut producer = self.producer.lock().unwrap_or_else(|p| p.into_inner());
-        let opening = self.opening.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(attempt) = opening.upgrade() {
+        let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+        for attempt in openings.iter().filter_map(Weak::upgrade) {
             attempt.revoke(PlaybackError::Cancelled);
         }
         *producer = None;
@@ -495,8 +527,8 @@ impl AudioPlayer {
         self.cancel.store(true, Ordering::SeqCst);
         let mut slot = self.producer.lock().unwrap_or_else(|p| p.into_inner());
         {
-            let opening = self.opening.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(attempt) = opening.upgrade() {
+            let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+            for attempt in openings.iter().filter_map(Weak::upgrade) {
                 attempt.revoke(PlaybackError::Cancelled);
             }
             // An open which published while we were acquiring the slot may
@@ -594,6 +626,7 @@ fn audio_thread_main<S>(
                         if !attempt.may_start() {
                             return Err(PlaybackError::Cancelled);
                         }
+                        attempt.on_worker.store(true, Ordering::Release);
                         drop(active.take());
                         *producer.lock().unwrap_or_else(|p| p.into_inner()) = None;
                         let (prod, cons) = HeapRb::<i16>::new(capacity).split();
@@ -610,6 +643,8 @@ fn audio_thread_main<S>(
                         if !attempt.may_start() {
                             return Err(PlaybackError::Cancelled);
                         }
+                        // A revocation after the check can race entry into play.
+                        // finish still fences publication of the producer.
                         play(&built.stream)?;
                         let mut stream = Some(built.stream);
                         let mut prepared = Some(prepared);

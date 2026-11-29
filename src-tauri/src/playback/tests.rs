@@ -655,6 +655,38 @@ mod open_lifecycle {
     }
 
     #[test]
+    fn healthy_opens_queue_and_replace_in_order_while_expired_opens_are_skipped() {
+        let (player, device) = fixture();
+        let open = |name: &str, rate, timeout| {
+            player.enqueue_open(
+                Some(name.into()),
+                PlaybackConfig {
+                    source_sample_rate: rate,
+                    source_channels: 1,
+                },
+                RuntimeOperation::ProviderRequest,
+                timeout,
+            )
+        };
+        let first = open("hold build", 24_000, HANG).unwrap();
+        device.entered.recv_timeout(HANG).unwrap();
+        let expired = open("expired", 16_000, Duration::ZERO).unwrap();
+        assert_eq!(expired.wait(), Err(PlaybackError::Timeout));
+        let second = open("replacement", 48_000, OPEN_TIMEOUT).unwrap();
+        assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
+        device.release.send(()).unwrap();
+        first.wait().unwrap();
+        second.wait().unwrap();
+        assert_eq!(device.counts.built.load(Ordering::SeqCst), 2);
+        assert_eq!(device.counts.played.load(Ordering::SeqCst), 2);
+        assert_eq!(device.counts.live.load(Ordering::SeqCst), 1);
+        assert_eq!(player.sample_rates(), Some((48_000, 48_000)));
+        drop(player);
+        device.worker.join().unwrap();
+        assert_eq!(device.counts.live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn blocked_driver_cannot_hold_the_caller_or_overlap_a_later_open() {
         // Hold the driver indefinitely from its perspective. Only release it
         // after both caller outcomes are observed, so a blocking join fails.
@@ -697,35 +729,42 @@ mod open_lifecycle {
     }
 
     #[test]
-    fn cancel_and_stop_revoke_open_even_if_playback_is_resumed() {
-        for stop in [false, true] {
+    fn cancel_and_stop_revoke_pending_opens_and_the_next_open_plays() {
+        for (stop, resume) in [(true, true), (false, true), (false, false)] {
             let (player, device) = fixture();
-            let handle = player.clone();
-            let (done, result) = bounded(1);
-            let caller = thread::spawn(move || {
-                done.send(handle.open_with_timeout(
+            let building = player
+                .enqueue_open(
                     Some("hold build".into()),
                     PlaybackConfig::default(),
                     RuntimeOperation::ProviderRequest,
                     HANG,
-                ))
+                )
                 .unwrap();
-            });
             device.entered.recv_timeout(HANG).unwrap();
+            let queued = player
+                .enqueue_open(
+                    None,
+                    PlaybackConfig::default(),
+                    RuntimeOperation::ProviderRequest,
+                    HANG,
+                )
+                .unwrap();
             if stop {
                 player.stop().unwrap();
             } else {
                 player.cancel();
             }
-            player.resume();
-            assert_eq!(
-                result.recv_timeout(HANG).unwrap(),
-                Err(PlaybackError::Cancelled)
-            );
-            caller.join().unwrap();
+            assert_eq!(queued.wait(), Err(PlaybackError::Cancelled));
+            if resume {
+                player.resume();
+            }
+            assert_eq!(building.wait(), Err(PlaybackError::Cancelled));
             device.release.send(()).unwrap();
             idle(&player);
             assert_eq!(device.counts.played.load(Ordering::SeqCst), 0);
+            assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
+            // A fresh open also works when barge-in is still latched.
+            assert_eq!(player.is_cancelled(), !stop && !resume);
             reopen_and_join(player, device);
         }
     }

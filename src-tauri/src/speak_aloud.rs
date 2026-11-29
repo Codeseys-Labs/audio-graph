@@ -29,7 +29,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::CredentialStore;
-use crate::playback::{AudioPlayer, PlaybackConfig};
+use crate::playback::{AudioPlayer, PlaybackConfig, PlaybackError};
 use crate::settings::TtsProvider;
 use crate::tts::deepgram_aura::DeepgramAuraProvider;
 use crate::tts::{TtsConfig, TtsErrorKind, TtsEvent, TtsProvider as TtsProviderTrait, TtsSession};
@@ -98,17 +98,19 @@ impl SpeakAloudPipe {
                     .map_err(|error| format!("tts_session_open:{error}"))?;
 
                 // Open the audio device at the TTS source rate so we don't
-                // pitch-shift. cpal Stream open is sync-on-thread so this
-                // returns quickly.
-                player
-                    .open_default_for(
-                        PlaybackConfig {
-                            source_sample_rate: *sample_rate,
-                            source_channels: 1,
-                        },
-                        RuntimeOperation::SpeechSynthesis,
-                    )
-                    .map_err(|_| "playback_device_unavailable".to_owned())?;
+                // pitch-shift. A barge-in can interrupt this wait.
+                match player.open_default_for(
+                    PlaybackConfig {
+                        source_sample_rate: *sample_rate,
+                        source_channels: 1,
+                    },
+                    RuntimeOperation::SpeechSynthesis,
+                ) {
+                    Ok(()) => {}
+                    // Barge-in ends this utterance. Dropping the Aura session closes it.
+                    Err(PlaybackError::Cancelled) => return Ok(None),
+                    Err(_) => return Err("playback_device_unavailable".to_owned()),
+                }
 
                 // Spawn the audio-pump task: drain TtsEventStream, push
                 // AudioChunk samples into the player.
