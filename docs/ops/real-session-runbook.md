@@ -17,7 +17,7 @@ The run drives the real compiled app through its own UI with the embedded Webdri
 The driver calls no settings or credential command and never opens Settings. The app itself calls `load_settings_cmd` at startup (the credential probe in `src/App.tsx` and the settings load in `src/store/index.ts`). That command loads the whole settings object, can save it during a legacy credential migration, and reads credentials. So the run cannot promise that settings and credential files stay unchanged. It promises:
 
 1. The driver adds no settings or credential call of its own beyond what launching the app does.
-2. `run.sh` records the name, size and modification time (never the contents) of the files in `%APPDATA%\com.rsac.audiograph\` and `%APPDATA%\audio-graph\` before and after, and reports only `config_files_unchanged: true|false` in `evidence/run.json`.
+2. `run.sh` records the name, size and modification time (never the contents) of the files in `%APPDATA%\com.rsac.audiograph\` and `%APPDATA%\audio-graph\` before and after, and reports only `config_files_unchanged: true|false` in `evidence/run.json`. On the E1 machine the app rewrites `credentials-state.yaml` at every launch, so `false` is the expected reading there; it says the app wrote, not that the driver did.
 3. The real session root `~\.audiograph` is untouched, checked with the metadata fingerprint in `e2e/dataRoot.ts` (`real_root_unchanged`).
 
 The providers are recorded from what the UI already shows: the planned-route chip on the strip ("planned: Deepgram → OpenRouter"). The strip does not show models. If a report needs the model, read it by eye in Settings before the run, without saving, and write it into the report by hand.
@@ -88,7 +88,7 @@ The extractor writes only the six named files, refuses to overwrite, and refuses
 
 ## 4. Runs
 
-Close every AudioGraph window first: `run.sh` refuses to start while any `audio-graph.exe` runs, because the app's log file and single-instance lock are shared with it.
+Close every AudioGraph window first: `run.sh` refuses to start while any `audio-graph.exe` runs, because the app's log file and single-instance lock are shared with it. If the running copy belongs to another agent's test (its path is another checkout), wait until it has been gone for a minute; never close it from here. The check runs only at start, so a copy launched mid-run would share the log and make the log counts unreliable.
 
 Each command is complete. Run it from the checkout root in a fresh Git Bash; set `KIT` to the path the kit step printed.
 
@@ -148,10 +148,10 @@ A phase counts as finished when the driver wrote its `done` record. The spec clo
 **Relaunch phase**
 
 1. Starts the same binary on the same data root, waits for the shell, installs the observer.
-2. Reads the stored session's index row, clusters, notes and materialized graph counts.
+2. Reads the stored session's index row, notes and materialized graph counts. Its cluster read returns an error, because speaker clusters are listed only for the active session; that is expected.
 3. Reviews the four lenses as in step 8, then closes the app the same way.
 
-Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. If `wdio-<phase>.log` then shows a teardown error after the spec passed, the `done` record in `metrics.jsonl` is the authority for the checks and the teardown error is a harness note (section 4). This close path was not exercised in E1.
+Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `evidence/wdio/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
 
 ## 7. Reading the checks
 
@@ -170,7 +170,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 
 A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
-**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; and receiver disconnects (one is the normal close at Stop). It refuses a log that starts before the phase.
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It refuses a log that starts before the phase.
 
 Queries over the scrubbed metrics, if you need more than the summary:
 
@@ -506,6 +506,8 @@ def main(argv):
         import numpy as np
         import soundcard as sc
 
+        # soundcard re-enables its own warnings on import; its discontinuity notes are not results.
+        warnings.filterwarnings("ignore")
         speaker = sc.default_speaker()
         mic = sc.get_microphone(speaker.id, include_loopback=True)
         with mic.recorder(samplerate=48000) as rec:
@@ -633,7 +635,7 @@ const t0 = Date.now();
 // ── Recording: allow-listed string shapes only ─────────────────────────────
 const SAFE_STRING = [
   /^\d{4}-\d\d-\d\dT[\d:.]+Z$/, // timestamps
-  /^[a-z][a-z0-9_:+-]{0,63}$/, // enum ids, phases, closed codes
+  /^[a-z][A-Za-z0-9_:+-]{0,63}$/, // record keys, enum ids, phases, closed codes
   /^[A-Z][A-Za-z]{0,31}$/, // enum names (SystemDefault, Running, Person)
   /^Speaker \d{1,3}$/, // anonymous diarizer labels
   /^(E1 Host|E1 Guest)$/,
@@ -1163,6 +1165,7 @@ const TEMPLATES: [string, RegExp][] = [
   ["projection_generation_failed", /^Projection job generation failed/],
   ["credential_store_warning", /^credential [a-z_]+: /],
   ["asr_reconnecting", /^\w+ session: reconnecting \(attempt \d+\)/],
+  ["asr_keepalive_failed", /^[\w ]+: failed to send keepalive/],
 ];
 const LINE = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{3}) (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$/;
 const bump = (o: Record<string, number>, k: string) => {
@@ -1174,6 +1177,7 @@ const codes: Record<string, number> = {};
 let firstMs: number | null = null;
 let reconnectAttempts = 0;
 let receiverDisconnects = 0;
+let networkUnreachable = 0;
 for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const m = raw.match(LINE);
   if (!m) continue;
@@ -1182,6 +1186,7 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   bump(levels, level);
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
   if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
+  if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
   if (level !== "WARN" && level !== "ERROR") continue;
   const template = TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
   const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
@@ -1192,7 +1197,7 @@ if (firstMs === null || firstMs < Number(since) - 5000) {
   console.error("log starts before this phase; it is not this run's log");
   process.exit(2);
 }
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, receiverDisconnects }, null, 2));
+console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, receiverDisconnects, networkUnreachable }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
