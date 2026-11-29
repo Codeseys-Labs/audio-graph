@@ -153,6 +153,15 @@ function LiveTranscript() {
   } | null>(null);
   // Polite SR confirmation of "show earlier" (the control itself may unmount).
   const [earlierAnnouncement, setEarlierAnnouncement] = useState("");
+  // The log is a polite live region; prepending up to a whole step of rows
+  // would make a screen reader read them all out. Silence it for the reveal
+  // and speak the short count via the status region instead.
+  const [muteLog, setMuteLog] = useState(false);
+  useEffect(() => {
+    if (!muteLog) return;
+    const timer = window.setTimeout(() => setMuteLog(false), 1000);
+    return () => window.clearTimeout(timer);
+  }, [muteLog]);
   // A different reviewed session starts from its own tail.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reviewSessionId is the intentional reset trigger
   useEffect(() => {
@@ -350,6 +359,17 @@ function LiveTranscript() {
     const anchored = segments.findIndex((s) => s.id === windowStartId);
     return anchored === -1 ? tailStart : Math.min(anchored, tailStart);
   }, [segments, windowStartId]);
+
+  // The Capture panel stays mounted across sessions: when the transcript is
+  // replaced (new session) an anchor that no longer exists must be dropped, or
+  // it would block pinning for every later session.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only segment replacement should trigger the check
+  useEffect(() => {
+    if (windowStartId === null) return;
+    if (segments.some((s) => s.id === windowStartId)) return;
+    userExpandedRef.current = false;
+    setWindowStartId(null);
+  }, [segments]);
   const visibleSegments = useMemo(
     () => segments.slice(startIndex),
     [segments, startIndex],
@@ -376,6 +396,7 @@ function LiveTranscript() {
           newStart === 0 && document.activeElement === event.currentTarget,
       };
       userExpandedRef.current = true;
+      setMuteLog(true);
       // Cancel auto-follow so arriving live segments cannot pull the reader
       // from the text just revealed.
       wasNearBottomRef.current = false;
@@ -494,7 +515,7 @@ function LiveTranscript() {
         tabIndex={-1}
         onScroll={handleScroll}
         role="log"
-        aria-live="polite"
+        aria-live={muteLog ? "off" : "polite"}
         aria-label={
           isReview
             ? t("sessions.review.transcriptLabel")

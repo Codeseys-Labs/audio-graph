@@ -94,9 +94,9 @@ function resetStore(
   });
 }
 
-function makeSegments(count: number): TranscriptSegment[] {
+function makeSegments(count: number, prefix = "seg"): TranscriptSegment[] {
   return Array.from({ length: count }, (_, i) =>
-    segment({ id: `seg-${i}`, text: `line ${i}`, start_time: i }),
+    segment({ id: `${prefix}-${i}`, text: `line ${i}`, start_time: i }),
   );
 }
 
@@ -556,6 +556,57 @@ describe("LiveTranscript", () => {
       expect(document.activeElement).toBe(
         screen.getByRole("button", { name: "Show 50 earlier segments" }),
       );
+    });
+
+    it("silences the log's live region while earlier rows are inserted, then restores it", () => {
+      vi.useFakeTimers();
+      try {
+        resetStore({ transcriptSegments: makeSegments(450) });
+        render(<LiveTranscript />);
+        const log = screen.getByRole("log");
+        expect(log).toHaveAttribute("aria-live", "polite");
+        fireEvent.click(
+          screen.getByRole("button", { name: "Show 200 earlier segments" }),
+        );
+        expect(log).toHaveAttribute("aria-live", "off");
+        // The count is still spoken through the status region.
+        expect(screen.getByRole("status")).toHaveTextContent(
+          "200 earlier segments shown",
+        );
+        act(() => {
+          vi.advanceTimersByTime(1500);
+        });
+        expect(log).toHaveAttribute("aria-live", "polite");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("pins again after a widened transcript is replaced by a new session's segments", () => {
+      resetStore({ transcriptSegments: makeSegments(450, "a") });
+      const { container } = render(<LiveTranscript />);
+      const log = screen.getByRole("log");
+      stubScrollGeometry(log);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      // New session: capture resets the transcript to unrelated segments.
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: makeSegments(250, "b"),
+        });
+      });
+      expect(mountedSegmentIds(container)).toHaveLength(200);
+      log.scrollTop = 1000;
+      fireEvent.scroll(log);
+      act(() => {
+        useAudioGraphStore.setState({
+          transcriptSegments: makeSegments(251, "b"),
+        });
+      });
+      // The window stopped sliding under the reader of the new session.
+      expect(mountedSegmentIds(container)[0]).toBe("b-50");
+      expect(mountedSegmentIds(container)).toHaveLength(201);
     });
 
     it("speaks Portuguese, with singular and plural forms", async () => {
