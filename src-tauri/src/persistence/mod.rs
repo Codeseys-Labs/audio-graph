@@ -284,6 +284,13 @@ fn append_jsonl<T: serde::Serialize>(value: &T, path: &Path, label: &str) -> Res
 /// not guarantee that complete JSON rows cannot interleave.
 static DATA_MOVEMENT_APPEND_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serialize live-assist card writes within this process. Card answers, new
+/// cards and dismissals land from different threads, and each rewrites the
+/// session's whole current-cards file through one temp path, so two at once
+/// could drop a card or collide on the temp file. A panicked writer leaves
+/// the file whole (the rename is atomic), so a poisoned lock is taken over.
+static LIVE_ASSIST_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 fn load_session_index_from_path(path: &Path) -> Result<Vec<SessionMetadata>, String> {
     match fs::read_to_string(path) {
         Ok(contents) => match serde_json::from_str(&contents) {
@@ -1857,6 +1864,9 @@ impl LocalMemoryRepository for FileMemoryRepository {
         card: &LiveAssistCardRecord,
     ) -> Result<(), String> {
         validate_live_assist_card(session_id, card)?;
+        let _write_guard = LIVE_ASSIST_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         append_jsonl(
             card,
             &self.live_assist_audit_path(session_id)?,
@@ -5479,6 +5489,49 @@ mod local_memory_repository_tests {
         );
         assert_eq!(approved.projection_patch_sequence, Some(3));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Card writes land from several threads at once, each rewriting the
+    /// session's current-cards file: every card written survives, and the
+    /// audit holds one row for each.
+    #[test]
+    fn concurrent_live_assist_card_writes_in_one_session_keep_every_card() {
+        const WRITERS: usize = 8;
+        const CARDS_EACH: usize = 6;
+        let dir = unique_tempdir("live-assist-concurrent");
+        let session_id = "session-live-assist";
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let repo = FileMemoryRepository::with_data_root(dir);
+                    for card in 0..CARDS_EACH {
+                        let card = sample_live_assist_card(
+                            session_id,
+                            &format!("card-{writer}-{card}"),
+                            LiveAssistCardStatus::Pending,
+                        );
+                        repo.upsert_live_assist_card(session_id, &card)
+                            .expect("upsert a card");
+                    }
+                });
+            }
+        });
+
+        let repo = FileMemoryRepository::with_data_root(&dir);
+        assert_eq!(
+            repo.load_live_assist_cards(session_id)
+                .expect("current cards")
+                .len(),
+            WRITERS * CARDS_EACH
+        );
+        assert_eq!(
+            repo.load_live_assist_card_audit(session_id)
+                .expect("audit")
+                .len(),
+            WRITERS * CARDS_EACH
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
