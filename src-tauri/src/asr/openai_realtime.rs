@@ -1120,12 +1120,6 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
         }
 
         tokio::select! {
-            _ = tokio::time::sleep_until(peer.deadline), if ready_at.is_some() => {
-                if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
-                    return DisconnectKind::NetworkError(message);
-                }
-            }
-
             _ = &mut setup_deadline, if ready_at.is_none() => {
                 let _ = tokio::time::timeout(SOCKET_CLOSE_TIMEOUT, write_guard.close(writer)).await;
                 if stop_signal.reason().is_some() || audio_rx.is_closed() {
@@ -1148,7 +1142,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
             // `last_outbound` so it never fires while audio/commits are flowing.
             _ = keep_alive.tick(), if ready_at.is_some() => {
                 if last_outbound.elapsed() >= keepalive_interval {
-                    if let Err(e) = write_guard.send_ping(writer, Vec::new()).await {
+                    if let Err(e) = peer.send_tracked_ping(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
                         let message = websocket_write_error(&e);
                         log::error!("OpenAI Realtime: failed to send keepalive: {message}");
                         return DisconnectKind::NetworkError(message);
@@ -1209,7 +1203,13 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
                 }
             }
 
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), ready_at.is_some()) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
@@ -2330,6 +2330,51 @@ mod tests {
         config.api_key = "sk-private-realtime-key".into();
         config.content_egress_policy = crate::asr::ProviderContentEgressPolicy::block("local_only");
         config
+    }
+
+    #[tokio::test]
+    async fn keepalive_pong_arms_silence_detection_on_an_idle_session() {
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Ping(bytes))) if bytes.as_ref() == super::super::transport::PROBE_PAYLOAD));
+            socket.flush().await.unwrap(); // echo this keepalive's payload, then stay silent
+            released.await.unwrap();
+        }).await;
+        let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+        let (_audio, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, _events) = crossbeam_channel::unbounded();
+        let mut answers_pings = false;
+        let disconnect = tokio::time::timeout(
+            Duration::from_secs(32),
+            run_io(
+                RunIoCtx {
+                    writer: &mut writer,
+                    reader: &mut reader,
+                    audio_rx: &mut audio_rx,
+                    event_tx: &event_tx,
+                    connected: &Arc::default(),
+                    stop_signal: &AsrSessionStop::default(),
+                    pending_chunks: &Arc::default(),
+                    write_guard: &allow_write_guard(),
+                    ready_event: &OpenAiRealtimeEvent::Connected,
+                    disconnected_emitted: &Arc::default(),
+                    pending_cmd: &mut None,
+                    keepalive_interval: Duration::from_millis(100),
+                    ready_at: &mut Some(tokio::time::Instant::now()),
+                    answers_pings: &mut answers_pings,
+                    setup_timeout: SESSION_SETUP_TIMEOUT,
+                },
+                tokio::time::Instant::now,
+            ),
+        )
+        .await
+        .expect("silent peer should be dropped");
+        assert!(answers_pings);
+        assert!(
+            matches!(disconnect, DisconnectKind::NetworkError(error) if error == websocket_diagnostic(Code::NetworkUnreachable))
+        );
+        release.send(()).unwrap();
+        peer.await.unwrap();
     }
 
     fn allow_write_guard() -> AsrWsWriteGuard<'static> {

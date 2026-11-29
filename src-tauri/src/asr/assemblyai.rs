@@ -178,7 +178,7 @@ pub struct AssemblyAIConfig {
     pub content_egress_policy: crate::asr::ProviderContentEgressPolicy,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AssemblyAiV3ParsedMessage {
     pub session_id: Option<String>,
     pub revisions: Vec<AssemblyAiV3ParsedRevision>,
@@ -306,6 +306,9 @@ impl AssemblyAiV3Parser {
     ) -> Result<AssemblyAiV3ParsedMessage, AssemblyAiV3ParseError> {
         let response: AssemblyAiV3Response =
             serde_json::from_str(text).map_err(|_| AssemblyAiV3ParseError::InvalidJson)?;
+        if response.message_type == "Heartbeat" {
+            return Ok(AssemblyAiV3ParsedMessage::default());
+        }
         self.response_sequence += 1;
 
         match response.message_type.as_str() {
@@ -1197,12 +1200,6 @@ async fn run_io_with_keepalive_interval(
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(peer.deadline) => {
-                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
-                    return DisconnectKind::NetworkError(message);
-                }
-            }
-
             // Idle keepalive: a WS Ping control frame during quiet periods keeps
             // the AssemblyAI session socket warm when the audio cadence stalls
             // (M2 / audio-graph-63be). Guarded by `last_outbound` so it never
@@ -1267,7 +1264,13 @@ async fn run_io_with_keepalive_interval(
                 }
             }
 
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), true) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
@@ -1911,6 +1914,28 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn smoke_parser_ignores_heartbeat_before_termination() {
+        let mut parser = AssemblyAiV3Parser::new("mixed");
+        let pulse = parser
+            .parse_message(r#"{"type":"Heartbeat","total_duration_ms":5}"#, 1)
+            .unwrap();
+        assert!(
+            pulse.session_id.is_none()
+                && pulse.revisions.is_empty()
+                && pulse.speaker_revisions.is_empty()
+                && !pulse.terminated
+                && pulse.error.is_none()
+        );
+        assert_eq!(parser.response_sequence, 0);
+        assert!(
+            parser
+                .parse_message(r#"{"type":"Termination"}"#, 2)
+                .unwrap()
+                .terminated
+        );
     }
 
     #[test]

@@ -72,3 +72,44 @@ async fn stop_on_briefly_full_buffer_keeps_final_words() {
         ] if text == "drained final"));
     }
 }
+
+#[tokio::test]
+async fn delayed_server_close_receives_its_close_reply() {
+    let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+        assert!(
+            matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.is_empty())
+        );
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        socket.send(Message::Close(None)).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+    })
+    .await;
+    let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+    let (audio, mut rx) = tokio_mpsc::unbounded_channel();
+    let (events, _received) = crossbeam_channel::unbounded();
+    let stop = AsrSessionStop::default();
+    stop.request(AsrStopReason::UserRequested);
+    audio.send(AudioCmd::Stop).unwrap();
+    let guard = AsrWsWriteGuard::new(
+        "asr.deepgram",
+        crate::asr::ProviderContentEgressPolicy::allow(),
+    );
+    assert!(matches!(
+        run_io(
+            &mut writer,
+            &mut reader,
+            &mut rx,
+            &events,
+            &stop,
+            &Arc::default(),
+            &guard
+        )
+        .await,
+        DisconnectKind::UserRequested
+    ));
+    drop((writer, reader));
+    tokio::time::timeout(Duration::from_secs(2), peer)
+        .await
+        .unwrap()
+        .unwrap();
+}

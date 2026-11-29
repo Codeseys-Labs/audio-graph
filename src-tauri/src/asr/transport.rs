@@ -70,6 +70,7 @@ impl<'a> PeerLiveness<'a> {
             && let Some(confirmed) = &mut self.answers_pings
         {
             **confirmed = true;
+            self.sent_probe = false;
         }
         self.received();
     }
@@ -77,6 +78,31 @@ impl<'a> PeerLiveness<'a> {
     pub fn received(&mut self) {
         self.deadline = tokio::time::Instant::now() + INBOUND_IDLE;
         self.probe_outstanding = false;
+    }
+
+    // While an outbound write was pending, both a frame and the timer may
+    // have become ready. Keep the outer command/reader select fair.
+    pub async fn read_or_probe<T>(
+        &self,
+        read: impl Future<Output = T>,
+        enabled: bool,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            frame = read => Some(frame),
+            _ = tokio::time::sleep_until(self.deadline), if enabled => None,
+        }
+    }
+
+    // Keepalive and idle probes both establish whether this socket echoes Pings.
+    // Sending another keepalive does not extend the deadline for an inbound reply.
+    pub async fn send_tracked_ping(
+        &mut self,
+        ping: impl Future<Output = Result<(), AsrTransportWriteError>>,
+    ) -> Result<(), AsrTransportWriteError> {
+        ping.await?;
+        self.sent_probe = true;
+        Ok(())
     }
 
     pub async fn probe(
@@ -88,8 +114,9 @@ impl<'a> PeerLiveness<'a> {
                 super::RuntimeErrorCode::NetworkUnreachable,
             ));
         }
-        ping.await.map_err(|error| websocket_write_error(&error))?;
-        self.sent_probe = true;
+        self.send_tracked_ping(ping)
+            .await
+            .map_err(|error| websocket_write_error(&error))?;
         self.probe_outstanding = self.answers_pings.as_deref().copied().unwrap_or(true);
         let interval = if self.probe_outstanding {
             PROBE_GRACE
@@ -228,6 +255,30 @@ impl<'a> AsrWsWriteGuard<'a> {
             .await
     }
 
+    // Flush the Close response queued by the reader after the final-results drain.
+    // This grace is exclusive to the closing handshake. Audio and the provider
+    // terminator still share the original Stop write deadline.
+    pub(super) async fn close_after_drain(
+        self,
+        writer: &mut AsrWsWriter,
+        shutdown_budget: Duration,
+    ) {
+        let now = tokio::time::Instant::now();
+        let grace = Duration::from_millis(50);
+        if let Some((super::AsrStopReason::UserRequested, at)) =
+            self.stop.and_then(AsrSessionStop::requested)
+        {
+            let deadline = (now + grace).min(at + shutdown_budget);
+            if now < deadline {
+                let _ = tokio::time::timeout_at(deadline, writer.close()).await;
+            }
+        } else {
+            // Preserve the regular guard: backlog Stop can complete an immediately
+            // writable Close, and interrupts one that would wait.
+            let _ = tokio::time::timeout(grace, self.close(writer)).await;
+        }
+    }
+
     pub(super) async fn send_text(
         self,
         writer: &mut AsrWsWriter,
@@ -314,6 +365,20 @@ mod tests {
             stop.request(reason);
             assert_eq!(write.await, Err(AsrTransportWriteError::Abandoned(code)));
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_reply_is_read_before_expired_probe() {
+        let mut peer = PeerLiveness::new();
+        peer.probe(std::future::ready(Ok(()))).await.unwrap();
+        peer.deadline = tokio::time::Instant::now();
+        tokio::time::sleep_until(peer.deadline + Duration::from_millis(5)).await;
+        let frame = Message::Pong(Vec::new().into());
+        assert_eq!(
+            peer.read_or_probe(std::future::ready(frame.clone()), true)
+                .await,
+            Some(frame)
+        );
     }
 
     #[tokio::test]

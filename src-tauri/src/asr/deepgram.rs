@@ -310,6 +310,8 @@ const KEEPALIVE_PAYLOAD: &str = r#"{"type":"KeepAlive"}"#;
 /// because: p99 = Xms over N stop-captures on dates …" comment, the same way
 /// `TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT` was tuned.
 const DEEPGRAM_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(900);
+const DEEPGRAM_STOP_BUDGET: Duration =
+    DEEPGRAM_CLOSE_DRAIN_TIMEOUT.saturating_add(Duration::from_millis(500));
 
 enum AudioCmd {
     /// Raw i16 LE PCM bytes ready to send as a binary frame.
@@ -643,7 +645,7 @@ impl DeepgramStreamingClient {
         // already inside a *different* tokio runtime; see the
         // `session_done_rx` field doc comment.
         if let Some(done_rx) = self.session_done_rx.take() {
-            match done_rx.recv_timeout(DEEPGRAM_CLOSE_DRAIN_TIMEOUT + Duration::from_millis(500)) {
+            match done_rx.recv_timeout(DEEPGRAM_STOP_BUDGET) {
                 Ok(()) => {
                     log::debug!("DeepgramStreamingClient: session task finished draining");
                 }
@@ -1567,12 +1569,6 @@ async fn run_io_with_keepalive_interval(
         // Stop sets the shared latch before enqueueing its command.
         let awaiting_flux = on_flux_connected.is_some();
         tokio::select! {
-            _ = tokio::time::sleep_until(peer.deadline), if !awaiting_flux => {
-                if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
-                    return DisconnectKind::NetworkError(message);
-                }
-            }
-
             _ = &mut setup_wait, if awaiting_flux => break,
             // Provider keepalive: Deepgram expects this as a text frame during
             // idle periods. It should not be sent as binary audio.
@@ -1654,7 +1650,7 @@ async fn run_io_with_keepalive_interval(
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = write_guard.close(writer).await;
+                        write_guard.close_after_drain(writer, DEEPGRAM_STOP_BUDGET).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1679,7 +1675,7 @@ async fn run_io_with_keepalive_interval(
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = write_guard.close(writer).await;
+                        write_guard.close_after_drain(writer, DEEPGRAM_STOP_BUDGET).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1691,7 +1687,13 @@ async fn run_io_with_keepalive_interval(
             }
 
             // Reader side: inbound frame from Deepgram.
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), !awaiting_flux) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     // Reader stream ended without a Close frame — treat as a
                     // network-layer drop.

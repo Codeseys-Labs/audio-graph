@@ -54,7 +54,7 @@ const RECONNECT_AUDIO_BUFFER_MAX_CHUNKS: usize = crate::reconnect::reconnect_bac
 );
 pub const DEFAULT_MODEL: &str = "stt-rt-v5";
 /// Idle keepalive cadence (M2 / audio-graph-63be). Soniox's realtime protocol
-/// reserves the empty binary frame as the *finalize* signal, so it cannot be
+/// uses an empty text frame as the end-of-stream signal, so it cannot be
 /// reused as an idle no-op; we send a WebSocket `Ping` control frame during
 /// quiet periods instead. The mixer normally keeps `last_outbound` warm with a
 /// continuous silence-padded stream, so this only fires when the audio cadence
@@ -1025,6 +1025,16 @@ async fn run_io(
     .await
 }
 
+async fn finish_stream(
+    guard: &AsrWsWriteGuard<'_>,
+    writer: &mut AsrWsWriter,
+) -> Result<tokio::time::Instant, super::transport::AsrTransportWriteError> {
+    guard
+        .send_text(writer, AsrTransportPayloadKind::Terminal, String::new())
+        .await?;
+    Ok(tokio::time::Instant::now() + FINISH_TIMEOUT)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_io_with_keepalive_interval(
     writer: &mut AsrWsWriter,
@@ -1047,12 +1057,6 @@ async fn run_io_with_keepalive_interval(
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(peer.deadline), if finish_deadline.is_none() => {
-                if let Err(message) = peer.probe(write_guard.send_text(writer, AsrTransportPayloadKind::Terminal, r#"{"type":"ping"}"#.to_owned())).await {
-                    return DisconnectKind::NetworkError(message);
-                }
-            }
-
             _ = tokio::time::sleep_until(finish_deadline.unwrap_or(last_outbound)), if finish_deadline.is_some() => {
                 return DisconnectKind::UserRequested;
             }
@@ -1100,25 +1104,25 @@ async fn run_io_with_keepalive_interval(
                         last_outbound = tokio::time::Instant::now();
                     }
                     Some(AudioCmd::Stop) => {
-                        finish_deadline = Some(tokio::time::Instant::now() + FINISH_TIMEOUT);
-                        if write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await
-                            .is_err()
-                        {
-                            return DisconnectKind::UserRequested;
+                        match finish_stream(&write_guard, writer).await {
+                            Ok(deadline) => finish_deadline = Some(deadline),
+                            Err(_) => return DisconnectKind::UserRequested,
                         }
                     }
                     None => {
-                        let _ = write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                        let _ = finish_stream(&write_guard, writer).await;
                         return DisconnectKind::WriterEnded;
                     }
                 }
             }
 
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), finish_deadline.is_none()) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_text(writer, AsrTransportPayloadKind::Terminal, r#"{"type":"ping"}"#.to_owned())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
@@ -1416,42 +1420,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_terminator_preserves_the_entire_response_window() {
+        let (socket, mut peer) = ws_fixture::backpressured_pair().await;
+        let (mut writer, _reader) = socket.split();
+        let guard = AsrWsWriteGuard::new(
+            "asr.soniox",
+            crate::asr::ProviderContentEgressPolicy::allow(),
+        );
+        let send = finish_stream(&guard, &mut writer);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let released = tokio::time::Instant::now();
+        let drain = async {
+            while let Some(Ok(frame)) = peer.next().await {
+                if frame.is_empty() {
+                    break;
+                }
+            }
+        };
+        let (deadline, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, drain) })
+                .await
+                .unwrap();
+        assert!(deadline.unwrap() >= released + FINISH_TIMEOUT);
+    }
+
+    #[tokio::test]
     async fn stop_ends_a_silent_finalization_after_the_terminator() {
-        let (release, released) = tokio::sync::oneshot::channel();
-        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
-            assert!(
-                matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.is_empty())
-            );
-            released.await.unwrap();
-        })
-        .await;
-        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
-        let stop_signal = Arc::new(AsrSessionStop::default());
-        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
-        stop_signal.request(AsrStopReason::UserRequested);
-        audio.send(AudioCmd::Stop).unwrap();
-        let (event_tx, events) = crossbeam_channel::unbounded();
-        let worker = session_task(SonioxSessionCtx {
-            writer,
-            reader,
-            config: test_config(),
-            audio_rx,
-            event_tx,
-            connected: Arc::default(),
-            stop_signal,
-            pending_chunks: Arc::default(),
-            run_io_entries: None,
-            reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
-        });
-        tokio::time::timeout(Duration::from_secs(4), worker)
-            .await
-            .expect("silent finalization held the worker");
-        assert!(matches!(
-            events.try_iter().collect::<Vec<_>>().as_slice(),
-            [SonioxEvent::Disconnected]
-        ));
-        release.send(()).unwrap();
-        peer.await.unwrap();
+        for explicit_stop in [true, false] {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+                assert!(
+                    matches!(socket.next().await, Some(Ok(Message::Text(text))) if text.is_empty())
+                );
+                released.await.unwrap();
+            })
+            .await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let stop_signal = Arc::new(AsrSessionStop::default());
+            let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+            if explicit_stop {
+                stop_signal.request(AsrStopReason::UserRequested);
+                audio.send(AudioCmd::Stop).unwrap();
+            } else {
+                drop(audio);
+            }
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            let worker = session_task(SonioxSessionCtx {
+                writer,
+                reader,
+                config: test_config(),
+                audio_rx,
+                event_tx,
+                connected: Arc::default(),
+                stop_signal,
+                pending_chunks: Arc::default(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
+            });
+            tokio::time::timeout(Duration::from_secs(4), worker)
+                .await
+                .expect("silent finalization held the worker");
+            assert!(matches!(
+                events.try_iter().collect::<Vec<_>>().as_slice(),
+                [SonioxEvent::Disconnected]
+            ));
+            release.send(()).unwrap();
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1556,7 +1592,7 @@ mod tests {
                 )
             };
             let (url, peer) = ws_fixture::spawn_scripted_server(vec![
-                ws_fixture::ServerStep::expect_binary(Vec::<u8>::new()),
+                ws_fixture::ServerStep::expect_text(""),
                 terminal,
             ])
             .await;
@@ -2513,19 +2549,18 @@ mod tests {
             let mut frames = Vec::new();
             while let Some(frame) = websocket.next().await {
                 match frame.expect("server frame") {
+                    Message::Text(text) if text.is_empty() => {
+                        websocket
+                            .send(Message::Text(
+                                r#"{"tokens":[],"final_audio_proc_ms":220,"total_audio_proc_ms":240,"finished":true}"#
+                                    .into(),
+                            ))
+                            .await
+                            .expect("send finished response");
+                        break;
+                    }
                     Message::Binary(bytes) => {
-                        let is_empty = bytes.is_empty();
                         frames.push(bytes.to_vec());
-                        if is_empty {
-                            websocket
-                                .send(Message::Text(
-                                    r#"{"tokens":[],"final_audio_proc_ms":220,"total_audio_proc_ms":240,"finished":true}"#
-                                        .into(),
-                                ))
-                                .await
-                                .expect("send finished response");
-                            break;
-                        }
                         websocket
                             .send(Message::Text(
                                 r#"{"tokens":[{"text":"hello","start_ms":100,"end_ms":220,"confidence":0.91,"is_final":false,"speaker":"1","language":"en"}],"total_audio_proc_ms":240}"#
@@ -2622,8 +2657,7 @@ mod tests {
             .await
             .expect("server should report client frames")
             .expect("server oneshot dropped");
-        assert_eq!(frames.first().map(Vec::as_slice), Some(&[1, 2, 3, 4][..]));
-        assert_eq!(frames.last().map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(frames, [vec![1, 2, 3, 4]]);
 
         tokio::time::timeout(Duration::from_secs(1), server)
             .await
@@ -2866,18 +2900,17 @@ mod tests {
                         let mut binary_frames = Vec::new();
                         while let Some(frame) = websocket.next().await {
                             match frame.expect("reconnected Soniox server frame") {
+                                Message::Text(text) if text.is_empty() => {
+                                    websocket
+                                        .send(Message::Text(
+                                            r#"{"tokens":[],"finished":true}"#.into(),
+                                        ))
+                                        .await
+                                        .expect("send fake finished response");
+                                    break;
+                                }
                                 Message::Binary(bytes) => {
-                                    let is_empty = bytes.is_empty();
                                     binary_frames.push(bytes.to_vec());
-                                    if is_empty {
-                                        websocket
-                                            .send(Message::Text(
-                                                r#"{"tokens":[],"finished":true}"#.into(),
-                                            ))
-                                            .await
-                                            .expect("send fake finished response");
-                                        break;
-                                    }
                                 }
                                 Message::Close(_) => break,
                                 _ => {}
@@ -2988,14 +3021,7 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert_eq!(
-            binary_frames.first().map(Vec::as_slice),
-            Some(&[0x73, 0x6f, 0x6e][..])
-        );
-        assert!(
-            binary_frames.iter().any(Vec::is_empty),
-            "stop command should send the terminal empty binary frame on the reconnected socket"
-        );
+        assert_eq!(binary_frames, [vec![0x73, 0x6f, 0x6e]]);
 
         tokio::time::timeout(Duration::from_secs(1), initial_server)
             .await
@@ -3038,7 +3064,7 @@ mod tests {
                 )
             });
         writer
-            .send(Message::Binary(Vec::new().into()))
+            .send(Message::Text("".into()))
             .await
             .unwrap_or_else(|error| {
                 panic!(
