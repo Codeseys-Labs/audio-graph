@@ -158,7 +158,8 @@ then.
 
 - The Linux implicit-unlock and blocking-call problems of the legacy backend
   stay while the pause lasts.
-- Every legacy fix except item 2 of #546 is thrown away at a v2 cutover.
+- At a v2 cutover the backend code of the legacy fixes is discarded, except
+  item 2 of #546. Whether their interface text is reused is not established.
 - Open v2 designs under #521 stay open and are taken up only if the decision is
   to resume.
 - The 42 owed items are neither closed nor scheduled.

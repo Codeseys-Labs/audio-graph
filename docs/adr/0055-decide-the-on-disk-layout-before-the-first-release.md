@@ -26,8 +26,10 @@ layout version marker.
 The session index stores transcript and graph paths as absolute strings. Strict
 readers require a non-blank stored path to equal the path derived from the
 current data root, so a session recorded under one root is refused under
-another, and deleting it unlinks its files and then fails
-([#638](https://github.com/Codeseys-Labs/audio-graph/issues/638)).
+another. Deleting it unlinks the current root's derived copies, then rejects
+the stale stored path, returns an error and keeps the row, so a retry meets the
+same state (shown on a replica of the loop, not on the built app;
+[#638](https://github.com/Codeseys-Labs/audio-graph/issues/638)).
 
 There is no published release (one draft, `v0.1.0-rc.1`). The known install
 with real data is the maintainer's. A restructure is permitted, not required;
@@ -96,10 +98,10 @@ which is also part 1 of the test guard.
 |---|---|---|
 | 1 | Remove the 100-row trim of the session index, at its three sites ([#637](https://github.com/Codeseys-Labs/audio-graph/issues/637)). | 101 registrations keep 101 rows; a trashed row is never trimmed. |
 | 2 | One module resolves all four roots; in test builds all four resolve under the process temporary root; an empty or relative `AUDIOGRAPH_DATA_DIR` is an error. Test guard, part 1 ([#636](https://github.com/Codeseys-Labs/audio-graph/issues/636)). | A full Windows test run leaves `<roaming app data>/audio-graph`, `<roaming app data>/com.rsac.audiograph`, any `<roaming app data>/com.audiograph.*` and `<home>/.audiograph` identical by name, size and time. |
-| 3 | Portable index: the reader accepts a stored path that is blank, equals the derived path, or ends in the managed `transcripts/<id>.jsonl` or `graphs/<id>.json`; it keeps returning the derived path; new rows store blank; delete and purge check the row before the first unlink. No existing row is rewritten ([#638](https://github.com/Codeseys-Labs/audio-graph/issues/638)). | A made-up data root copied to a second path lists, reviews, exports, trashes and purges every session; tampered rows are still refused with nothing unlinked; existing rows are byte-identical afterwards. |
-| 4 | A layout marker reader: `<data root>/layout.json`; absent means 1; higher or unreadable starts no writer. Nothing is written into existing roots. | A made-up root with `{"version":2}` starts no writer and creates no file; a root without the file behaves as today. |
+| 3 | Portable index: the reader accepts a stored path that is blank, equals the derived path, or ends in the managed `transcripts/<id>.jsonl` or `graphs/<id>.json` with no `.` or `..` component; it keeps returning the derived path; new rows keep both path fields, as `""`; delete and purge check the row before the first unlink and unlink only derived paths. No existing row is rewritten ([#638](https://github.com/Codeseys-Labs/audio-graph/issues/638)). | A made-up data root copied to a second path lists, reviews, exports, trashes and purges every session; tampered rows are still refused with nothing unlinked; existing rows are byte-identical afterwards. |
+| 4 | A layout marker reader: `<data root>/layout.json`; absent means 1; a refused (higher) or unreadable marker starts no writer and reports one closed code. Nothing is written into existing roots. | A made-up root with `{"version":2}` starts no writer and creates no file; a root without the file behaves as today. |
 | 5 | The models fallback to the working directory becomes an error; `docs/STORAGE.md` records the roots, the keychain service name and the identifiers as frozen. | No `models` folder appears in the working directory. |
-| 6 | Test guard, part 2: one profile override for packaged end-to-end runs; CI compares all real roots on Windows and Linux before and after. | The comparison fails when a planted write is added. |
+| 6 | Test guard, part 2: one profile override for packaged end-to-end runs that covers every root and the packaged webview profile; CI compares all real roots on Windows and Linux before and after. | The comparison fails when a planted write is added. |
 | 7 | Release gate: a non-rc version tag needs an accepted ADR "layout before first release: migrate or freeze". | The release workflow fails without it. |
 
 Further consequences:
@@ -111,7 +113,9 @@ Further consequences:
 - The marker and the single resolver exist before the first release. Without
   them a later migration has no downgrade guard.
 - Until step 3 lands, moving or restoring a data folder breaks review and
-  export for existing sessions, and delete on them is destructive.
+  export for existing sessions. Delete on them removes the current root's
+  derived copies and then fails (shown on a replica of the loop, not on the
+  built app).
 
 ## Limits
 

@@ -118,12 +118,12 @@ Before 2026-11-29, test runs had written into the real data folders. The stray
 files were moved, not deleted, into a quarantine folder on Windows and one on
 the Linux install under WSL, each with a manifest, restore steps and the script
 used. D1 asked what to do with: (a) the Windows quarantine; (b) the WSL
-quarantine; (c) the WSL data root, whose 57 indexed sessions were all
-zero-segment test sessions; (d) six `com.audiograph.ipc-test-<uuid>` folders
-and an empty `com.audiograph.app/models` folder; (e) two
-`credentials.yaml.bak-<date>` files beside the live credential file; (f) 20
-zero-segment rows in the Windows session index; and (g) what must stop tests
-writing into real folders.
+quarantine; (c) the WSL data root, whose 57 indexed sessions all had zero
+segments and were taken to be test sessions; (d) six
+`com.audiograph.ipc-test-<uuid>` folders and an empty
+`com.audiograph.app/models` folder; (e) two `credentials.yaml.bak-<date>`
+files; (f) 20 zero-segment rows in the Windows session index; and (g) what
+must stop tests writing into real folders.
 
 ### Where the labs stood
 
@@ -148,18 +148,20 @@ copies; leave the 20 rows; make the guard a separate issue.
 
 - "Keep indefinitely" was two seats (p01, p04), each contradicted by its own
   lab partner. Seven seats in five labs set a date.
-- The loss from deleting is bounded by measurement. No file under an unlisted
-  session id was larger than 1,138 bytes. The 164 non-empty unlisted
+- The measurements support reading the files as test debris, and so an
+  estimate that deleting them would lose little. That is an inference, not a
+  proof. It rests on sizes, write times and ids: no file under an unlisted
+  session id was larger than 1,138 bytes; the 164 non-empty unlisted
   transcripts were two per id for 82 ids, all written on 2026-11-28 or
-  2026-11-29, the two days of agent test runs. 15,833 of 16,528 files were
+  2026-11-29, the two days of agent test runs; and 15,833 of 16,528 files were
   empty and can be recreated by name from the manifest.
 - "Encrypt and archive" was two seats miscounted as seven. Encrypting also
   needs an agent process to read the key bytes, which this project forbids.
-- Keeping has its own risk. A bulk restore, or a recovery scan on a root that
-  holds the strays, can push real sessions out of the index through the
-  100-row cap (see [F4](#storage-and-test-isolation)).
+- Keeping has its own risk. After a bulk restore, or a recovery scan on a root
+  that holds the strays, the next registration can push real sessions out of
+  the index through the 100-row cap (see [F4](#storage-and-test-isolation)).
 - It proposed checks C1 to C6 that use only the manifests and the session
-  index, so that provenance can be judged without opening a quarantined file.
+  index, so that provenance can be inferred without opening a quarantined file.
 - It proposed moving the six folders into the quarantine unopened, which can
   be undone, instead of waiting for a guard that had no date.
 
@@ -171,17 +173,18 @@ copies; leave the 20 rows; make the guard a separate issue.
 | (b) WSL quarantine | Same checks, same date. Its manifest is summarised first. | As (a). |
 | (c) WSL data root | Archive it into the WSL quarantine with a list of names, sizes and hashes, then remove the root. The archive is deleted with (b). | Now. |
 | (d) Six `com.audiograph.ipc-test-<uuid>` folders and the empty `com.audiograph.app/models` | Move the six, unopened, into the Windows quarantine under `strays/`. Remove the empty folder and its empty parent without recursion. | Now. Deleted with (a). |
-| (e) Two `credentials.yaml.bak-<date>` files | Not opened, not moved, not encrypted, not deleted. Access narrowed to the owner, the same as the live credential file. The owner is told they exist. | Now, then closed. |
+| (e) Two `credentials.yaml.bak-<date>` files | Not opened, not moved, not encrypted, not deleted. Access narrowed to the owner. The previous access lists were saved so the change can be undone. | Now, then closed. |
 | (f) 20 zero-segment index rows | Left as they are. | Closed. |
 | (g) Guard against tests writing into real folders | Its own issue, priority 1, and the first work of the next goal. It must cover the credential folder. | Issue now ([#636](https://github.com/Codeseys-Labs/audio-graph/issues/636)). |
 
-**Why a date and not "now".** The measured bound on the loss is one or two
-utterances from a session that was never listed. That is small but not zero,
-and deleting non-empty files cannot be undone. The owner had not seen the
-checks' result. Waiting two weeks costs nothing.
+**Why a date and not "now".** The loss, if any, is estimated at one or two
+utterances from a session that was never listed. That estimate is an inference
+from file sizes and write times, not a proven limit, and deleting non-empty
+files cannot be undone. The owner had not seen the checks' result. Waiting two
+weeks costs nothing.
 
-On (c) the challenge had proposed acting by 2026-12-06; the final call was to
-act at once.
+For each of (c), (d) and (e) the challenge had proposed acting by 2026-12-06;
+the final call was to act at once, and all three were done on 2026-11-29.
 
 ### What was carried out on 2026-11-29
 
@@ -194,34 +197,35 @@ each quarantine in `CHECKS-2026-11-29.txt`.
 |---|---|---|
 | C1. Totals reconcile | 16,528 manifest rows; 16,531 files (rows, manifest, README, script). Pass | 38,178 rows; 38,181 files. Pass |
 | C2. Every non-empty file under an unlisted session id is at most 4 KB | 681 files, largest 1,138 bytes. Pass | 2,228 files, largest 1,679 bytes. Pass |
-| C3. Fixture shape | 82 ids with a non-empty transcript; their 164 files come in exactly 2 byte sizes. Pass | 36 ids; 69 files in 7 byte sizes. Pass |
-| C4. Ids with non-empty projection or notes files but no non-empty transcript (recorded, not pass or fail) | 517 of 517 | 2,156 of 2,157 |
-| C5. Every test-named file is attributed to tracked test source | 58 files, 15 names, all attributed. Pass | 56 files, 13 names, all attributed. Pass |
-| C6. The index was not replaced during the leak | 42 rows, all with UUID ids; oldest row 2026-05-29, before the oldest non-empty quarantined file (2026-07-10). Pass | Not applicable: all 57 rows are zero-segment test sessions and the root is retired |
+| C3. Sizes fall into few groups, as test fixtures would | 82 ids with a non-empty transcript; their 164 files come in exactly 2 byte sizes. Pass | 36 ids; 69 files in 7 byte sizes. Pass |
+| C4. Ids with non-empty projection or notes files but no non-empty transcript (a count only, not pass or fail) | 517 of 517 | 2,156 of 2,157 |
+| C5. The name of every test-named file is found in tracked test source | 58 files, 15 names, all attributed. Pass | 56 files, 13 names, all attributed. Pass |
+| C6. Nothing indicates that the index was replaced during the leak | 42 rows, all with UUID ids; oldest row 2026-05-29, before the oldest non-empty quarantined file (2026-07-10). Pass | Not applicable: all 57 rows have zero segments, are taken to be test sessions, and the root is retired |
 | No quarantined id is listed in the index | 0. Pass | 0. Pass |
 
 C5's names are string literals in tests, harness names with the harness's
 `-session` suffix, or come from one loop that formats `rotation-<n>`.
 
-**Nothing is unattributed on either system.** Both quarantines may be deleted
-on or after 2026-12-13.
+C4 was a count and nothing else: it shows nothing about what those files hold.
+C3, C5 and C6 support an attribution and do not prove it. In particular C6
+rests on the ids and the date of the oldest row, which cannot show that the
+index was never replaced.
+
+**Nothing was left unattributed on either system.** That attribution is an
+inference from sizes, write times, names and the index; no quarantined file was
+opened. Both quarantines may be deleted on or after 2026-12-13.
 
 | Part | Done |
 |---|---|
 | Before any change | A copy of the Windows session index and an inventory (names, sizes, times) of the four roots were saved into the Windows quarantine. |
-| (c) | Confirmed first: 57 index rows, none with segments; 175 files, of which 3 were not empty (the index and two live-assist files). Archived into the WSL quarantine with a list of names, sizes and SHA-256 hashes; the archive was read back and matched the list (175 files). The root was then removed. |
+| (c) | Checked first: 57 index rows, none with segments (weak evidence that a session is empty, see [F5](#storage-and-test-isolation)); 175 files, of which 3 were not empty (the index and two live-assist files). Archived into the WSL quarantine with a list of names, sizes and SHA-256 hashes; the archive was read back and matched the list (175 files). The root was then removed. |
 | (d) | Each of the six folders held exactly one file named `config.yaml` or `config.yaml.tmp`, at most 2 KB, created 2026-11-28. All six were moved, unopened, into the Windows quarantine under `strays/`. The empty `com.audiograph.app/models` folder and its then-empty parent were removed without recursion. |
-| (e) | The two backup files were not opened, moved, encrypted or deleted. Their access was narrowed to the owner, the same as the live credential file. The previous access lists were saved so that the change can be undone. |
+| (e) | The two backup files were not opened, moved, encrypted or deleted. Their access was narrowed to the owner. The previous access lists were saved so that the change can be undone. |
 
 Left for a date: delete both quarantines on or after 2026-12-13
 ([#640](https://github.com/Codeseys-Labs/audio-graph/issues/640)). Before
 deleting, compare the saved inventory with the roots and confirm that nothing
 changed which the owner's own sessions do not explain.
-
-**To the owner:** two files named `credentials.yaml.bak-<date>` sit beside the
-live credential file. No agent has opened them. No tracked code creates files
-with that name. If you recognise them, delete them. If keys in them may still
-be live, rotate those keys; deleting a file does not erase it from an SSD.
 
 **A note on counts.** The brief and #632 give 698 non-empty files in the
 Windows quarantine; the later measurement from the manifest gives 695 of
@@ -233,10 +237,13 @@ three is an inference.
 
 - A session the owner recorded that was never listed in the index, whose every
   file is under about 1 KB, and which also matches test fixtures in size and
-  timing. The loss would be one or two utterances.
-- C3 is an inference from file shape. C4 rests on the storage map's account
-  that projection patches bind to committed transcript evidence; the challenge
-  did not verify that in code.
+  timing. The loss is estimated at one or two utterances, an inference from
+  file sizes.
+- That the quarantined files are test fixtures, and that the index was not
+  replaced, are inferences from sizes, write times, names and index dates.
+- C4 is a count only. Reading it as "no captured speech" would rest on the
+  storage map's account that projection patches bind to committed transcript
+  evidence; the challenge did not verify that in code.
 
 ## D2. The on-disk layout
 
@@ -364,8 +371,8 @@ It kept B and made the pause end by itself.
 - The tally's #598 item was not one pull request. The challenge reduced it to
   a design and model change.
 - The tally's "do not retire a mode without usage evidence" asks for evidence
-  that cannot exist: the mode comes from an environment variable and is never
-  logged.
+  that is not collected: the fallback mode is chosen by an environment variable
+  and is not logged, so there is no usage evidence either way.
 - Two seats from two labs (p08, Zhipu; p10, DeepSeek) wanted #416 solved by
   "keychain wins", a precedence change; the tally took the explicit-choice
   option without saying so.
@@ -377,19 +384,24 @@ It kept B and made the pause end by itself.
 
 **B, with an end.** Credential v2 is paused.
 
-- A CI check, `scripts/check-credential-v2-freeze.py` (not yet written), fails
-  if the line count of `credentials/{adapters,filesystem_policy}/`,
-  `domain.rs`, `service.rs`, `runtime.rs`, `filesystem_policy.rs`, `fake.rs`
-  and `test_support.rs` exceeds **44,198**. Shrinking passes. An exception
-  means editing the number in the same pull request.
-- The same check fails from **2027-02-01** unless a recorded decision says
-  resume or remove.
+- A CI check, `scripts/check-credential-v2-freeze.py` (not yet written),
+  enforces the freeze. It queries nothing.
+- The code does not grow: the check fails if the line count of
+  `credentials/{adapters,filesystem_policy}/`, `domain.rs`, `service.rs`,
+  `runtime.rs`, `filesystem_policy.rs`, `fake.rs` and `test_support.rs` exceeds
+  **44,198**. Shrinking passes. An exception means editing the number in the
+  same pull request.
+- No new crate or module for credential v2 is added while the pause holds,
+  including the `credential-native` crate that ADR-0054 plans.
+- From **2027-02-01** the check fails unless the script carries a recorded
+  decision, `resume` or `remove`, with a one-line reason.
 - Resume needs at least one of: a signing identity configured; the journal
   store's supported-profile table (`JOURNAL_SUPPORTED_PROFILES`) non-empty; an
   assignee on the packaged-evidence issue
   ([#210](https://github.com/Codeseys-Labs/audio-graph/issues/210)).
   `FILE_V2_SUPPORTED_PROFILES` does not count: the optional file-v2
-  qualification was never part of enablement.
+  qualification was never part of enablement. Whoever records `resume` cites
+  which condition holds, and the reviewer of that pull request verifies it.
 - Otherwise the default is removal: tag the code, delete the dormant modules
   and their dependencies, and mark ADR-0052 to 0054 as deferred.
 - The next pull requests are #541 (D4), #521 (the freeze check and the dated
@@ -412,7 +424,8 @@ systems). IDs are those of the credential digest.
   as the legacy backend runs.
 - The date can be edited away, though only in a reviewed diff.
 - The #598 work may still be discarded at a cutover.
-- Every legacy fix except item 2 of #546 is thrown away at a cutover.
+- At a cutover the backend code of the legacy fixes is discarded, except item 2
+  of #546. Whether their interface text is reused is not established.
 
 ## D4. Windows keychain failure codes (#541)
 
@@ -466,13 +479,17 @@ that re-exports its error type, wired with `[patch.crates-io]`. Its own tests
 and examples are deleted from the copy, because they call the real Credential
 Manager.
 
-| Win32 | Closed code | Proves the write was refused |
+| Win32 | Closed code | Policy for #598: treated as a refused write |
 |---|---|---|
-| 1168 | read: absent. delete: success. | no |
+| 1168 | read: absent. delete: success. write: unchanged (cannot occur with flags 0). | no |
 | 1312 | `store_unavailable`, unchanged | yes |
 | 5 | `access_denied`, new | yes |
 | 1223 | `cancelled`, new | yes |
 | any other | `internal`, unchanged | no |
+
+The last column is the policy chosen for #598, not observed behaviour. That
+codes 5 and 1312 are refused before any write rests on documented Win32
+behaviour and was not probed.
 
 No `commit_unknown` in this change; that belongs to #598 with its read back. No
 Win32 number in any log or error.
@@ -481,7 +498,8 @@ Guards:
 
 1. The dependency check (`scripts/check-credential-error-types.py`) asserts
    that `keyring` and the app resolve the same vendored package.
-2. The four vendored source files are hashed.
+2. The SHA-256 of each of the four vendored `.rs` files is recorded in the
+   check script.
 3. `cargo audit` runs a second time on a copy of the lock with the registry
    source restored for this package, because version 0.22.2 does not scan a
    path-sourced crate.
@@ -498,10 +516,11 @@ Tests use constructed errors and touch no keychain.
 **Stated plainly:** the visible gain is one clearer sentence for a rare
 failure, at the cost of about 870 vendored lines and three guards. It is done
 because the owner asked for a workaround inside the repository and because the
-code table also gives #598 its list of writes that are known to be refused.
+code table also gives #598 its list of writes to be treated as refused.
 
-When this record was written the change was in progress under #632 and not
-merged.
+D4 was decided on 2026-11-29. The implementation is pull request
+[#641](https://github.com/Codeseys-Labs/audio-graph/pull/641), open when this
+record was written.
 
 ### What remains at risk
 
@@ -509,8 +528,8 @@ merged.
   rendered in the UI, so no step is shown to the user. For 1312, `retry` would
   never succeed in the same sign-in session. #541's acceptance must not claim a
   recovery step for every failure.
-- "5 and 1312 are refused before any write" rests on Win32 semantics and was
-  not verified.
+- "5 and 1312 are refused before any write" rests on documented Win32
+  behaviour and was not probed.
 - If `keyring` ever resolved a different copy from the app's own edge, the
   downcast would fail silently. Guard 1 is for that.
 - The copy goes when a release of the upstream crate that exports the type is
@@ -685,16 +704,18 @@ Paths are under `src-tauri/src/` unless shown.
   without a row [R `commands.rs:11882-11888`; `sessions/mod.rs:784-800`];
   startup recovery scans folders
   [R `persistence/transcript_startup.rs:71-110`].
-- **F4. Recovery scan plus cap.** The scan lists every unlisted id that has a
-  file, sorts newest first, and the next registration trims the oldest.
-  [R `sessions/mod.rs:1248-1280, 270-274`] It runs only when the user asks.
-  [R `src/store/index.ts:4723-4727`] On a root holding strays dated
-  2026-11-28 or 29, one click lists the strays and pushes the owner's oldest
-  real rows out. Never bulk-restore the quarantine; never re-run the
+- **F4. Recovery scan plus cap.** The scan adds unlisted ids that have a
+  recognised file, and can skip some; it sorts the index newest first. It does
+  not trim: the next registration does, dropping the oldest rows past 100.
+  [R `sessions/mod.rs:899-984, 1124-1141, 1248-1280, 270-274`] It runs only
+  when the user asks. [R `src/store/index.ts:4723-4727`] On a root holding
+  strays dated 2026-11-28 or 29, a scan followed by a registration can push the
+  oldest real rows out. Never bulk-restore the quarantine; never re-run the
   quarantine rule once an index has reached 100.
-- **F5.** `segment_count` is the in-memory buffer length at the last 30-second
-  tick. [R `persistence/mod.rs:3634-3659`] "Zero segments" is weak evidence of
-  "empty".
+- **F5.** `segment_count` is the in-memory buffer length at the last periodic
+  tick, and can also come from recovery.
+  [R `persistence/mod.rs:3634-3659`; `sessions/mod.rs:1142-1154`] It is weak
+  evidence that a session is empty.
 - **F6. The strict path check.** A non-blank stored path must equal the path
   derived from the current root. [R `sessions/mod.rs:477-491`] Added
   2026-11-27 (`f201ddb6`, #497); blank accepted since `86f18c76`, which is in
@@ -707,10 +728,12 @@ Paths are under `src-tauri/src/` unless shown.
   spelled in another case; the same folder in its canonical spelling (the probe
   machine's temp folder has two spellings); a relative value. Accepted: blank,
   forward slashes.
-- **F8. Delete under a moved data root destroys, then fails.** Derived files
-  are unlinked first, then the stored path is rejected, the call returns an
-  error and the row stays for ever. Purge has the same shape.
-  [R `sessions/mod.rs:701-730, 805-814, 400-409`; P on a replica] Tracked in
+- **F8. Delete under a moved data root destroys, then fails.** The loop
+  unlinks the current root's derived copies before it rejects the stale stored
+  path, then the call returns an error and keeps the row, so a retry meets the
+  same state. Purge has the same shape.
+  [R `sessions/mod.rs:701-730, 805-814, 400-409`; P on a replica] This was
+  shown on a replica of the loop, not on the built app. Tracked in
   [#638](https://github.com/Codeseys-Labs/audio-graph/issues/638).
 - **F9.** Unknown fields in a row are dropped on rewrite; a row that omits a
   path field makes the whole index unparseable, so blank must be `""`.
@@ -724,16 +747,17 @@ Paths are under `src-tauri/src/` unless shown.
   [R `persistence/transcript_startup.rs:91-108`]
 - **F11. Test builds use the file credential backend at the real config
   folder.** [R `credentials/mod.rs:1700-1704, 810-815, 1756-1762`] On Windows
-  that is the real `<roaming app data>/audio-graph`; command tests redirect
-  only home and the data root.
-  [R `commands.rs:17880-17890, 22364-22366`] Which tests write a non-empty key
-  there: **[NV]**. This is a candidate source of plaintext entries in a live
-  `credentials.yaml`, the subject of #416's only field report; it is not an
-  established cause. The orchestrator checked timestamps only:
-  `credentials.yaml` was last written on 2026-07-06, so the test runs of
-  2026-11-27 to 29 did not write it. `credentials-state.yaml` was replaced on
-  2026-11-29 at 14:06 UTC, the minute of the last real app run. Whether tests
-  read the live file has not been established. Tracked in
+  that is the real `<roaming app data>/audio-graph`. Command tests redirect
+  home and the data root [R `commands.rs:17880-17890`]. The IPC test sets the
+  data root and `XDG_CONFIG_HOME` for its child
+  [R `commands.rs:22364-22366`], which is why it is isolated on Linux and not
+  on Windows. Which tests write a non-empty key there: **[NV]**. This is a
+  candidate source of plaintext entries in a live `credentials.yaml`, the
+  subject of #416's only field report; it is not an established cause. By file
+  timestamps alone, the live credential file's modified time predates the
+  late-November test runs, and the state file was replaced during a real app
+  run. No file was opened, and timestamps cannot prove that no test wrote.
+  Tracked in
   [#636](https://github.com/Codeseys-Labs/audio-graph/issues/636).
 - **F12.** Roots are resolved at five call sites in four files.
   [R `credentials/mod.rs:811`; `models/mod.rs:554`;
@@ -741,11 +765,10 @@ Paths are under `src-tauri/src/` unless shown.
   `AUDIOGRAPH_DATA_DIR` falls back to home [R `user_data.rs:26-30, 41-45`];
   the models folder falls back to the working directory
   [R `models/mod.rs:551-556`].
-- **F13.** No tracked file at `fd2bb8dc` mentions `.bak-`. [R `git grep`] The
-  six test folders come from an identifier whose cleanup runs only at the
-  test's successful end. [R `commands.rs:22395-22397, 22656-22659`] End-to-end
-  runs override the data root only [R `e2e/wdio.conf.ts:51, 67`]; CI checks
-  only the Linux home store [R `.github/workflows/ci.yml:409-419`].
+- **F13.** The six test folders come from an identifier whose cleanup runs only
+  at the test's successful end. [R `commands.rs:22395-22397, 22656-22659`]
+  End-to-end runs override the data root only [R `e2e/wdio.conf.ts:51, 67`];
+  CI checks only the Linux home store [R `.github/workflows/ci.yml:409-419`].
 
 ### Dependency auditing and credentials
 
@@ -758,17 +781,18 @@ Paths are under `src-tauri/src/` unless shown.
 - The design document states that `master` reports the keychain's error whether
   or not the write landed.
   [R `docs/designs/legacy-credential-save-protocol.md:136`]
-- The credential storage mode comes from an environment variable and no
-  script, end-to-end config or workflow sets it.
-  [R `src-tauri/src/credentials/mod.rs:1679-1716`; only `README.md:136`
-  mentions it elsewhere]
+- The credential storage mode is chosen by an environment variable, and no
+  script, end-to-end config or workflow was found that sets it.
+  [R `src-tauri/src/credentials/mod.rs:1679-1716`] `README.md` and several
+  other tracked documents mention the variable.
 - Only the `reenter_credential` and `refresh_credential` recovery actions
   render text. [R `src/utils/runtimeDiagnostic.ts:234-278`;
   `src/i18n/locales/en.json:1706-1709`]
 
 ## Deferred to the next goal
 
-Only D1's steps and D4 are done under #632. The rest is the next goal's work.
+Only D1's steps and D4 are acted on under #632. The rest is the next goal's
+work.
 
 D2 preparation, in order, each one pull request
 ([#639](https://github.com/Codeseys-Labs/audio-graph/issues/639)):
@@ -781,16 +805,19 @@ D2 preparation, in order, each one pull request
    ([#636](https://github.com/Codeseys-Labs/audio-graph/issues/636)).
 3. Portable index: the reader accepts a stored path that is blank, equals the
    derived path, or ends in the managed `transcripts/<id>.jsonl` or
-   `graphs/<id>.json`; new rows store blank; delete and purge check the row
-   before the first unlink. No existing row is rewritten.
+   `graphs/<id>.json` with no `.` or `..` component; new rows keep both path
+   fields, as `""`; delete and purge check the row before the first unlink and
+   unlink only derived paths. No existing row is rewritten.
    [#638](https://github.com/Codeseys-Labs/audio-graph/issues/638).
-4. A layout marker reader: `<data root>/layout.json`; absent means 1; higher or
-   unreadable starts no writer. Nothing is written into existing roots.
+4. A layout marker reader: `<data root>/layout.json`; absent means 1; a refused
+   (higher) or unreadable marker starts no writer and reports one closed code.
+   Nothing is written into existing roots.
 5. The models fallback to the working directory becomes an error;
    `docs/STORAGE.md` records the roots, the keychain service name and the
    identifiers as frozen.
-6. Guard, part 2: one profile override for packaged end-to-end runs; CI
-   compares all real roots on Windows and Linux before and after.
+6. Guard, part 2: one profile override for packaged end-to-end runs that
+   covers every root and the packaged webview profile; CI compares all real
+   roots on Windows and Linux before and after.
 7. Release gate: a non-rc version tag needs an accepted ADR "layout before
    first release: migrate or freeze".
 
@@ -821,13 +848,14 @@ D3 pull requests 2 to 5, in order (pull request 1 is D4):
 - That Win32 refuses a write before it happens for codes 5 and 1312.
 - The challenge's account of which Win32 codes a desktop user can realistically
   meet; it cites documentation as recalled, with no field data.
+- That the quarantined files are all test fixtures, and that the session index
+  was never replaced.
 - That an unlisted session with no non-empty transcript holds no captured
-  speech (C4), beyond the storage map's description of the writers.
+  speech. C4 only counts such ids.
 - Delete under a moved root on the built application.
 - Compile time and CI minutes attributable to credential v2.
 - Whether release signing secrets exist.
 - Whether anyone runs the keychain-with-file-fallback mode.
 - The credential digest's owed items A3, A4, C3 to C8, D3 and D4 were not
   re-checked against current code.
-- The provenance of the two backup files and of the empty
-  `com.audiograph.app/models` folder.
+- The provenance of the empty `com.audiograph.app/models` folder.

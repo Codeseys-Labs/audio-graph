@@ -14,10 +14,9 @@
 > they apply. For the owed items, open status comes from the issue record; only
 > B2, E2, G1, G3, G6, G7 and H1 were also checked in code.
 >
-> It is kept as the panel read it, with one session identifier removed. One
-> correction found later: `keyring` 4.1.1 is the manifest requirement; the lock
-> resolves 4.1.4. The open decision it describes in section 4 has since been
-> settled (D5 in the decision record).
+> One correction found later: `keyring` 4.1.1 is the manifest requirement; the
+> lock resolves 4.1.4. The open decision it describes in section 4 has since
+> been settled (D5 in the decision record).
 
 Read-only. No tests or app run; no user config or keychain opened. Paths are under `src-tauri/src/` unless they start with `docs/` or `src-tauri/`; `mod.rs` = `credentials/mod.rs`.
 `521 28T18:24` = issue #521, comment of 2026-11-28 18:24Z (all dates 2026-11, UTC). "Design" = `docs/designs/legacy-credential-save-protocol.md`.
@@ -143,7 +142,7 @@ Not counted: optional file-v2 qualification (521 28T06:01); consumer-cutover iss
 | **#598** save/unlock protocol | R1: after a key is saved while the keychain is unavailable, the old key returns on unlock (first load); the next load shows the new one | Fallback mode only (opt-in). No field report. R2/R3 were in unmerged #590 rounds | Yes, merged (#599); one open decision, no code | Test seams, exhaustive test and oracle, code in 7 row groups, 3 wrapper changes, 3 UI acceptance criteria, 3 tests rewritten (598 29T07:18). No estimate. Also changes default-mode behaviour (Design l.260-291) | Removes: no live override or fallback in v2 (ADR-0052 l.183-187). Importer must still read the same three stores (#160) |
 | Same, carried by #598 | `was_deleted` stays false when the state read fails; load and `get` can disagree | No field report | In #598's scope | Part of #598 | as above |
 | **#546** remainder (5) | (1) plain `delete` reports partial delete as failure; (2) delete (and save) shows failure after commit when LLM client sync fails; (3) plaintext entry stays on disk while keychain unavailable; (4) lost/rolled-back state file re-exposes a deleted copy; (5) no next step for a broken leftover file | (1) no production caller; (3) fallback mode; (4) needs a partial delete first. No field report. Original two defects fixed by #590 | No design (5: proposal only) | Not stated | (1),(3),(4),(5) go with the backend. (2) is in `commands.rs` (`13370-13397`), outside the store: not removed unless #162 rewrites it |
-| **#416** YAML shadows keychain | Repeating 401s; plaintext key on disk | **Only one with a field report** (one session, identifier omitted: warning logged, did not fire). App saves now clear the file entry (PR #94, `mod.rs:937-963`, `1610`); hand edits still override, with a warning and `file_override` label | None; 3 fix directions, incl. "keychain wins" | P3; not stated | Removes (YAML import-only). Note: #598 design **keeps** the hand-edit override (Design l.42) |
+| **#416** YAML shadows keychain | Repeating 401s; plaintext key on disk | **Only one with a field report** (warning logged, did not fire). App saves now clear the file entry (PR #94, `mod.rs:937-963`, `1610`); hand edits still override, with a warning and `file_override` label | None; 3 fix directions, incl. "keychain wins" | P3; not stated | Removes (YAML import-only). Note: #598 design **keeps** the hand-edit override (Design l.42) |
 | **#601** Express Setup presence | Keychain locks while Express Setup is open: saved keys vanish, no notice | Fallback mode only (`mod.rs:1409-1416`). "Read, not run"; no field report. Still present (`src/components/ExpressSetup.tsx:386-388`) | None; "wanted" list with 2 choices to make | Not stated | Superseded: #204 moves Express Setup to v2 status |
 | **#541** error codes | Windows only now: Credential Manager failures show as `internal`, no recovery action | Needs a keychain failure. No field report. Linux, macOS, files fixed by #603 | 3 options; recommendation "leave it"; user has not decided | Not stated; option 2 "risky" | Removes (v2 has its own Windows adapter). v2 has F5's macOS wording problem |
 
