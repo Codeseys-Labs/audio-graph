@@ -246,6 +246,29 @@ mod tests {
     use crate::asr::ws_fixture::{self, ClientFrame, ServerStep};
     use futures_util::StreamExt;
 
+    #[tokio::test]
+    async fn pong_rearms_the_idle_probe_without_a_transcript() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            for _ in 0..2 {
+                assert!(matches!(socket.next().await, Some(Ok(Message::Ping(_)))));
+                socket.flush().await.unwrap(); // tungstenite's automatic Pong
+            }
+        })
+        .await;
+        let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+        let guard = AsrWsWriteGuard::new("asr.test", ProviderContentEgressPolicy::allow());
+        let mut peer_liveness = PeerLiveness::new();
+        for _ in 0..2 {
+            peer_liveness.probe(guard, &mut writer).await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(3), reader.next())
+                .await
+                .unwrap();
+            assert!(matches!(reply, Some(Ok(Message::Pong(_)))));
+            peer_liveness.received();
+        }
+        peer.await.unwrap();
+    }
+
     #[test]
     fn write_errors_keep_the_typed_class_and_drop_native_details() {
         use super::super::diagnostic_tests::assert_safe;

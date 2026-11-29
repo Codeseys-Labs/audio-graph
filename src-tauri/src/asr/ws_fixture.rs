@@ -100,8 +100,8 @@ pub(super) async fn connect_client(url: &str) -> ClientSocket {
     socket
 }
 
-/// Both TCP windows are deliberately small. Holding the server half without
-/// polling it lets tests stall a real WebSocket flush with a single frame.
+/// Returns a handshaken loopback pair with a full send buffer. Keep the
+/// server half alive and unpolled to hold the client's next write pending.
 pub(super) async fn backpressured_pair() -> (ClientSocket, ServerSocket) {
     use tokio::net::TcpSocket;
     let listener = TcpSocket::new_v4().unwrap();
@@ -123,7 +123,19 @@ pub(super) async fn backpressured_pair() -> (ClientSocket, ServerSocket) {
             .await
             .unwrap()
     };
-    tokio::join!(dial, accept)
+    let (mut client, server) = tokio::join!(dial, accept);
+    // Winsock can accept even a large first write immediately. Fill the
+    // established connection with valid frames until a flush stays pending
+    // while the peer remains open and never polls its reader.
+    let padding = Message::Binary(vec![0; 64 * 1024].into());
+    for _ in 0..256 {
+        let flush = client.send(padding.clone());
+        match tokio::time::timeout(Duration::from_millis(100), flush).await {
+            Err(_) => return (client, server),
+            Ok(sent) => sent.expect("loopback peer must remain connected"),
+        }
+    }
+    panic!("could not backpressure the loopback socket");
 }
 
 async fn run_scripted_server(

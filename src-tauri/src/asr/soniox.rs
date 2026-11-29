@@ -60,6 +60,9 @@ pub const DEFAULT_MODEL: &str = "stt-rt-v5";
 /// continuous silence-padded stream, so this only fires when the audio cadence
 /// actually stalls.
 const KEEPALIVE_INTERVAL_SECS: u64 = 8;
+// Allow a healthy peer to send its final tokens after Stop. A peer that
+// accepts the empty terminator but never responds must release the worker.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct SonioxParsedMessage {
@@ -1047,7 +1050,7 @@ async fn run_io_with_keepalive_interval(
             }
             // Idle keepalive: a WS Ping control frame during quiet periods keeps
             // the Soniox socket warm when the audio cadence stalls (M2 /
-            // audio-graph-63be). Suppressed once `finishing` so it never races
+            // audio-graph-63be). Suppressed during finalization so it never races
             // the finalize/close handshake, and guarded by `last_outbound` so it
             // never fires while audio is actively flowing.
             _ = keep_alive.tick(), if finish_deadline.is_none() => {
@@ -1089,10 +1092,14 @@ async fn run_io_with_keepalive_interval(
                         last_outbound = tokio::time::Instant::now();
                     }
                     Some(AudioCmd::Stop) => {
-                        finish_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                        finish_deadline = Some(tokio::time::Instant::now() + FINISH_TIMEOUT);
                         if write_guard
                             .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await.is_err() { return DisconnectKind::UserRequested; }
+                            .await
+                            .is_err()
+                        {
+                            return DisconnectKind::UserRequested;
+                        }
                     }
                     None => {
                         let _ = write_guard
@@ -1358,6 +1365,45 @@ fn is_marker_only(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_ends_a_silent_finalization_after_the_terminator() {
+        let (release, released) = tokio::sync::oneshot::channel();
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(
+                matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.is_empty())
+            );
+            released.await.unwrap();
+        })
+        .await;
+        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+        let stop_signal = Arc::new(AsrSessionStop::default());
+        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+        stop_signal.request(AsrStopReason::UserRequested);
+        audio.send(AudioCmd::Stop).unwrap();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        let worker = session_task(SonioxSessionCtx {
+            writer,
+            reader,
+            config: test_config(),
+            audio_rx,
+            event_tx,
+            connected: Arc::default(),
+            stop_signal,
+            pending_chunks: Arc::default(),
+            run_io_entries: None,
+            reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
+        });
+        tokio::time::timeout(Duration::from_secs(4), worker)
+            .await
+            .expect("silent finalization held the worker");
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>().as_slice(),
+            [SonioxEvent::Disconnected]
+        ));
+        release.send(()).unwrap();
+        peer.await.unwrap();
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn reconnect_exhausts_budget_when_every_socket_closes_before_readiness() {

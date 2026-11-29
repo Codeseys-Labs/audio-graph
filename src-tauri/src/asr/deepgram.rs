@@ -4601,10 +4601,7 @@ mod tests {
         tokio::pin!(worker);
         // The next queued command is immediately ready. Polling until the
         // first is consumed, but the second is untouched, locates the stall.
-        while pending.load(Ordering::SeqCst) == 2 {
-            assert!(futures_util::poll!(&mut worker).is_pending());
-            tokio::task::yield_now().await;
-        }
+        assert!(futures_util::poll!(&mut worker).is_pending());
         assert_eq!(pending.load(Ordering::SeqCst), 1);
         if stop {
             stop_signal.request(AsrStopReason::UserRequested);
