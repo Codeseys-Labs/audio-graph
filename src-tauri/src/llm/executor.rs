@@ -208,6 +208,21 @@ enum LlmJob {
 }
 
 impl LlmJob {
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+        let (provider, backends) = match self {
+            Self::Chat {
+                provider, backends, ..
+            }
+            | Self::ProjectionPatch {
+                provider, backends, ..
+            }
+            | Self::Extract {
+                provider, backends, ..
+            } => (provider, backends),
+        };
+        matches!(provider, LlmProvider::LocalLlama).then(|| backends.llm_engine.clone())
+    }
+
     fn response_tx(&self) -> &mpsc::Sender<LlmJobResult> {
         match self {
             Self::Extract { response_tx, .. }
@@ -772,10 +787,22 @@ fn worker_loop(queue: Arc<(Mutex<QueueState>, Condvar)>, run: JobRunner) {
         // drops the job, so `reply` is kept outside it to tell its caller. The
         // scope keeps the payload out of crash reports and stderr.
         let reply = job.response_tx().clone();
+        let native_sender = job.native_sender_slot();
         if catch_redacted_panic(RedactedPanicOp::LlmExecutorJob, || run(job)).is_err() {
             log::error!("LLM executor job panicked; retiring the worker and failing queued jobs");
+            if let Some(slot) = native_sender
+                && slot.is_poisoned()
+                && let Err(poison) = slot.lock()
+            {
+                // This is only a sender. The executor never borrows the model or
+                // context: both belong to the llama actor on a separate thread.
+                let _guard = poison.into_inner();
+                slot.clear_poison();
+                log::warn!("llm.native_engine_slot_recovered");
+            }
+            // A caller submitting its next job after this reply gets a new worker.
+            drop(_retire);
             let _ = reply.send(LlmJobResult::WorkerEnded);
-            // `_retire` tells the queued jobs. The next job starts a new worker.
             return;
         }
     }
@@ -1692,7 +1719,7 @@ fn projection_mistralrs(
         attempted_route,
         AttemptedRouteIdentity::for_route(route.descriptor(), None),
     );
-    let guard = handles.mistralrs_engine.lock().map_err(|e| e.to_string())?;
+    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
     let engine = guard
         .as_ref()
         .ok_or_else(|| "mistral.rs LLM is not loaded".to_string())?;
@@ -1837,7 +1864,7 @@ fn extract_mistralrs(
     text: &str,
     speaker: &str,
 ) -> Option<ExtractionResult> {
-    let guard = extraction_slot(&handles.mistralrs_engine)?;
+    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
     let engine = guard.as_ref()?;
     match engine.extract_entities(text, speaker) {
         Ok(result) => Some(result),
@@ -1930,10 +1957,7 @@ fn chat_mistralrs(
     messages: &[ChatMessage],
     graph_context: &str,
 ) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let guard = handles
-        .mistralrs_engine
-        .lock()
-        .map_err(|_| executor_failure(Code::Internal))?;
+    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
     let engine = guard.as_ref().ok_or_else(engine_not_loaded)?;
     // `MistralRsEngine::chat_with_history_usage` surfaces the real token count
     // from mistral.rs's `ChatCompletionResponse.usage.total_tokens` (FA-7c).
@@ -3831,7 +3855,7 @@ mod tests {
         // unknown operation type and a model-chosen operation id.
         let reply = |value: &str| {
             let patch = serde_json::json!({
-                "operations": [{ "type": value, "id": "quokka-operation" }]
+                "operations": [{ "type": value, "id": "quokka-operation-sorrel" }]
             });
             serde_json::json!({
                 "choices": [{
@@ -3842,8 +3866,8 @@ mod tests {
             .to_string()
         };
         let (base, requests) = rt.block_on(spawn_capturing_mock(vec![
-            reply("numbat-draft"),
-            reply("bilby-repair"),
+            reply("numbat-draft-myrtle"),
+            reply("bilby-repair-willow"),
         ]));
         let executor = LlmExecutor::new(
             Arc::new(Mutex::new(None)),
@@ -3884,7 +3908,11 @@ mod tests {
                 .iter()
                 .any(|record| record.message.contains("Projection patch route output"))
         );
-        assert_process_logs_exclude(&["numbat-draft", "bilby-repair", "quokka-operation"]);
+        assert_process_logs_exclude(&[
+            "numbat-draft-myrtle",
+            "bilby-repair-willow",
+            "quokka-operation-sorrel",
+        ]);
     }
 
     #[test]
@@ -4248,6 +4276,135 @@ mod tests {
         );
     }
 
+    // Use the actual app slots and worker unwind boundary. The model-free
+    // runner stands in for inference while holding the same guard as a job.
+    fn local_slot_runner(job: LlmJob) {
+        if matches!(&job, LlmJob::Chat { graph_context, .. } if graph_context == "production") {
+            return run_job(job);
+        }
+        let LlmJob::Chat {
+            backends,
+            provider,
+            graph_context,
+            response_tx,
+            ..
+        } = job
+        else {
+            unreachable!()
+        };
+        fn call<T>(
+            engine: std::sync::LockResult<std::sync::MutexGuard<'_, Option<T>>>,
+            context: &str,
+        ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+            let engine = engine.map_err(|_| executor_failure(Code::Internal))?;
+            engine.as_ref().ok_or_else(engine_not_loaded)?;
+            if context == "interrupt" {
+                panic!("private willow prompt");
+            }
+            Ok(ChatOutcome {
+                text: "served".into(),
+                tokens_used: 0,
+            })
+        }
+        let outcome = match provider {
+            LlmProvider::LocalLlama => call(backends.llm_engine.lock(), &graph_context),
+            LlmProvider::MistralRs { .. } => call(
+                Ok(MistralRsEngine::lock_for_inference(
+                    &backends.mistralrs_engine,
+                )),
+                &graph_context,
+            ),
+            _ => unreachable!(),
+        };
+        response_tx.send(LlmJobResult::Chat(outcome)).unwrap();
+    }
+
+    #[test]
+    fn a_panicking_job_releases_the_native_sender_for_the_next_job() {
+        let shared = empty_shared();
+        #[cfg(feature = "llm-llama")]
+        let engine =
+            LlmEngine::test_with_stream_pieces(vec!["served".into()], std::time::Duration::ZERO, 1);
+        #[cfg(not(feature = "llm-llama"))]
+        let engine = LlmEngine;
+        *shared.llm_engine.lock().unwrap() = Some(engine);
+        let executor = LlmExecutor::with_runner(shared, Arc::new(local_slot_runner));
+        let chat = |context: &str| {
+            executor.chat_with_history(
+                Vec::new(),
+                context.into(),
+                LlmProvider::LocalLlama,
+                AdmittedClients::default(),
+            )
+        };
+        assert_eq!(chat("interrupt").unwrap_err(), no_worker_reply());
+        assert_eq!(chat("next").unwrap().text, "served");
+        #[cfg(feature = "llm-llama")]
+        assert_eq!(chat("production").unwrap().text, "served");
+    }
+
+    #[cfg(not(feature = "llm-mistralrs"))]
+    #[test]
+    fn a_panicking_job_rebuilds_mistral_once_then_leaves_it_unloaded() {
+        let shared = empty_shared();
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = loads.clone();
+        *shared.mistralrs_engine.lock().unwrap() =
+            Some(MistralRsEngine::test_with_reload(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(MistralRsEngine::test_with_reload(move || {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    Err("unexpected second reload".into())
+                }))
+            }));
+        let executor = LlmExecutor::with_runner(shared, Arc::new(local_slot_runner));
+        let chat = |context: &str| {
+            executor.chat_with_history(
+                Vec::new(),
+                context.into(),
+                LlmProvider::MistralRs {
+                    model_id: "fixture".into(),
+                },
+                AdmittedClients::default(),
+            )
+        };
+        assert_eq!(chat("interrupt").unwrap_err(), no_worker_reply());
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+        // The cloud-only stub reports Unsupported only when production dispatch
+        // actually reached the rebuilt engine.
+        assert_eq!(
+            chat("production").unwrap_err(),
+            crate::llm::engine::engine_failure(Code::Unsupported)
+        );
+        assert_eq!(chat("next").unwrap().text, "served");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(chat("interrupt").unwrap_err(), no_worker_reply());
+        assert_eq!(chat("next").unwrap_err(), engine_not_loaded());
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(executor.backends.mistralrs_engine.lock().unwrap().is_none());
+    }
+
+    #[cfg(not(feature = "llm-mistralrs"))]
+    #[test]
+    fn a_failed_mistral_reload_leaves_an_empty_usable_slot_and_a_closed_reason() {
+        let slot = Arc::new(Mutex::new(Some(MistralRsEngine::test_with_reload(|| {
+            Err("private willow model directory".into())
+        }))));
+        poison(&slot);
+        let capture = ThreadLogCapture::start();
+        for _ in 0..2 {
+            assert!(MistralRsEngine::lock_for_inference(&slot).is_none());
+        }
+        assert!(!slot.is_poisoned());
+        let logs = render(&capture.finish());
+        assert_eq!(
+            logs.matches("llm.mistral_engine_reload_unavailable")
+                .count(),
+            1
+        );
+        assert!(!logs.contains("private willow"));
+    }
+
     /// Poison `slot` the way a backend call that panics under its lock does.
     fn poison<T: Send + 'static>(slot: &Arc<Mutex<T>>) {
         let held = slot.clone();
@@ -4260,7 +4417,7 @@ mod tests {
     }
 
     #[test]
-    fn extraction_refuses_a_poisoned_backend_slot() {
+    fn extraction_refuses_a_poisoned_http_slot_and_an_unrecovered_native_slot() {
         let rt = tokio::runtime::Runtime::new().expect("rt");
         // An endpoint that would answer, so a request would be counted.
         let (base, requests) = rt.block_on(spawn_counting_mock(vec![
@@ -4275,11 +4432,6 @@ mod tests {
         let llm_engine = Some(LlmEngine);
         #[cfg(feature = "llm-llama")]
         let llm_engine = None;
-        #[cfg(not(feature = "llm-mistralrs"))]
-        let mistralrs_engine = Some(MistralRsEngine);
-        #[cfg(feature = "llm-mistralrs")]
-        let mistralrs_engine = None;
-
         let shared = SharedBackends {
             llm_engine: Arc::new(Mutex::new(llm_engine)),
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
@@ -4293,7 +4445,7 @@ mod tests {
                 })
                 .with_content_egress_policy(allow),
             ))),
-            mistralrs_engine: Arc::new(Mutex::new(mistralrs_engine)),
+            mistralrs_engine: Arc::new(Mutex::new(None)),
         };
         let api_provider = LlmProvider::Api {
             endpoint: base.clone(),
@@ -4318,7 +4470,6 @@ mod tests {
         poison(&shared.llm_engine);
         poison(&shared.api_client);
         poison(&shared.openrouter_client);
-        poison(&shared.mistralrs_engine);
         let openrouter_handles = shared.admit(&openrouter_provider);
 
         let capture = ThreadLogCapture::start();
@@ -4334,13 +4485,12 @@ mod tests {
             )
             .is_none()
         );
-        assert!(extract_mistralrs(&api_handles, "text", "speaker").is_none());
         let logs = render(&capture.finish());
 
         assert_eq!(
             logs.matches("LLM extraction falling back: the backend slot is poisoned")
                 .count(),
-            4,
+            3,
             "{logs}"
         );
         // No backend was called: none logged a failure of its own, and nothing

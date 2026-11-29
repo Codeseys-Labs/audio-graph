@@ -90,12 +90,25 @@ impl Drop for ThreadLogCapture {
 pub(crate) fn process_records() -> Vec<CapturedLog> {
     PROCESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
+/// Check only the work performed on this thread by the active capture.
+pub(crate) fn assert_thread_logs_exclude(needles: &[&str]) {
+    THREAD.with_borrow(|buffer| {
+        assert_logs_exclude(buffer.as_deref().expect("active log capture"), needles)
+    });
+}
+
+/// For tests whose worker threads can emit the planted values. Use distinctive
+/// plain-word phrases here: paths and counters from unrelated tests also appear.
 pub(crate) fn assert_process_logs_exclude(needles: &[&str]) {
+    assert_logs_exclude(&process_records(), needles);
+}
+
+fn assert_logs_exclude(records: &[CapturedLog], needles: &[&str]) {
     for needle in needles {
         assert!(!needle.is_empty(), "empty log exclusion needle");
     }
-    for record in process_records() {
-        let line = render(&[record]);
+    for record in records {
+        let line = render(std::slice::from_ref(record));
         for needle in needles {
             assert!(!line.contains(needle), "log contained {needle:?}: {line}");
         }
@@ -148,6 +161,7 @@ mod tests {
         })
         .join()
         .unwrap();
+        assert_thread_logs_exclude(&["capture-worker-unique-54a"]);
         let own = render(&capture.finish());
         assert!(own.contains("capture-own-unique-54a"));
         assert!(!own.contains("capture-worker-unique-54a"));
@@ -157,6 +171,14 @@ mod tests {
         assert!(all.contains("capture-warn-unique-54a"));
         assert!(!all.contains("capture-dropped-unique-54a"));
     }
+    #[test]
+    #[should_panic(expected = "log contained")]
+    fn thread_exclusion_detects_a_local_record() {
+        let _capture = ThreadLogCapture::start();
+        log::warn!(target: "audio_graph::test", "private orchard phrase");
+        assert_thread_logs_exclude(&["private orchard phrase"]);
+    }
+
     #[test]
     #[should_panic(expected = "already active")]
     fn nested_capture_panics() {

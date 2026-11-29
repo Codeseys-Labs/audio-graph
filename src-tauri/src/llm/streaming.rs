@@ -644,16 +644,7 @@ async fn run_mistralrs_stream(
     let graph_context = request.graph_context;
     let engine_tx = event_tx.clone();
     tokio::task::spawn_blocking(move || {
-        let guard = match mistralrs.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                let _ = engine_tx.blocking_send(LlmStreamEvent::Error {
-                    diagnostic: engine_failure(Code::Internal),
-                    full_text: String::new(),
-                });
-                return;
-            }
-        };
+        let guard = crate::llm::MistralRsEngine::lock_for_inference(&mistralrs);
         let Some(engine) = guard.as_ref() else {
             let _ = engine_tx.blocking_send(LlmStreamEvent::Error {
                 diagnostic: engine_not_loaded(),

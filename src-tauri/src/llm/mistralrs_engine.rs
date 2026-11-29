@@ -201,10 +201,58 @@ fn mistralrs_response_to_event(resp: Response) -> LlmStreamEvent {
 ///
 /// A dedicated tokio runtime is stored alongside the model to bridge
 /// async mistral.rs calls into the synchronous speech-processor threads.
-#[cfg(feature = "llm-mistralrs")]
 pub struct MistralRsEngine {
+    #[cfg(feature = "llm-mistralrs")]
     model: Model,
+    #[cfg(feature = "llm-mistralrs")]
     rt: Arc<tokio::runtime::Runtime>,
+    // A user-initiated load grants one automatic rebuild of this generation.
+    reload: Option<Box<dyn FnOnce() -> Result<Self, String> + Send + Sync>>,
+}
+
+impl MistralRsEngine {
+    /// Called by synchronous inference workers (including the streaming blocking
+    /// task). Rebuild under the slot lock so competing requests see one result.
+    pub(super) fn lock_for_inference(
+        slot: &std::sync::Mutex<Option<Self>>,
+    ) -> std::sync::MutexGuard<'_, Option<Self>> {
+        slot.lock().unwrap_or_else(|poison| {
+            let mut guard = poison.into_inner();
+            let stale = guard.take();
+            *guard = crate::crash_handler::catch_redacted_panic(
+                crate::crash_handler::RedactedPanicOp::LlmExecutorJob,
+                || stale.and_then(Self::rebuild_after_panic),
+            )
+            .ok()
+            .flatten();
+            slot.clear_poison();
+            if guard.is_some() {
+                log::warn!("llm.mistral_engine_reloaded");
+            } else {
+                log::warn!("llm.mistral_engine_reload_unavailable");
+            }
+            guard
+        })
+    }
+
+    fn rebuild_after_panic(mut self) -> Option<Self> {
+        let reload = self.reload.take();
+        // Drop the old runner and its dedicated runtime on the synchronous inference
+        // worker, outside the unwind, before allocating another model.
+        drop(self);
+        let mut fresh = reload?().ok()?;
+        fresh.reload = None;
+        Some(fresh)
+    }
+
+    #[cfg(all(test, not(feature = "llm-mistralrs")))]
+    pub(super) fn test_with_reload(
+        reload: impl FnOnce() -> Result<Self, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reload: Some(Box::new(reload)),
+        }
+    }
 }
 
 #[cfg(feature = "llm-mistralrs")]
@@ -231,9 +279,12 @@ impl MistralRsEngine {
 
         log::info!("mistral.rs model loaded");
 
+        let directory = model_dir.to_owned();
+        let filename = model_filename.to_owned();
         Ok(Self {
             model,
             rt: Arc::new(rt),
+            reload: Some(Box::new(move || Self::new(&directory, &filename))),
         })
     }
 
@@ -579,9 +630,6 @@ Output JSON:"#,
 #[cfg(not(feature = "llm-mistralrs"))]
 const MISTRALRS_UNAVAILABLE: &str = "Local mistral.rs LLM is not included in this build (cloud-only). Use a cloud \
      LLM provider, or rebuild with the `local-ml` / `llm-mistralrs` feature.";
-
-#[cfg(not(feature = "llm-mistralrs"))]
-pub struct MistralRsEngine;
 
 #[cfg(not(feature = "llm-mistralrs"))]
 impl MistralRsEngine {
