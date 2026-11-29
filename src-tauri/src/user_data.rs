@@ -321,8 +321,8 @@ mod tests {
                         .unwrap(),
                     root
                 );
-                assert_eq!(recovery_roots(), [root.clone()]);
                 assert_eq!(sessions_index_path().unwrap(), root.join("sessions.json"));
+                assert_eq!(recovery_roots(), [root]);
             }
         });
     }
