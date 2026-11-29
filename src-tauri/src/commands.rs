@@ -25493,35 +25493,19 @@ mod tests {
             );
         }
 
-        // Pin ADR-0045 decision 4's Stop-side wiring against the actual
-        // `stop_capture_impl` path (adversarial-review fix — audio-graph-9cc1):
-        // without this, deleting/reordering the `projection_lane_stopping` store
-        // or the `drain_projection_job_workers` call inside `stop_capture_impl`
-        // leaves the whole suite green. The fake job sleeps briefly, then flips
-        // its OWN `AtomicBool` — checked synchronously right after
-        // `stop_capture_impl` returns below, the same non-vacuous technique as
-        // `drain_projection_job_workers_joins_finished_threads_of_both_kinds`. If
-        // the drain call were ever deleted, `stop_capture_impl` would return well
-        // before the fake job's sleep elapses, and the flag/registry assertions
-        // below would fail.
+        // Hold the job until Stop returns. Its handle must move into the
+        // retired registry so the next session cannot race a detached worker.
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
-        let fake_projection_job_finished = Arc::new(AtomicBool::new(false));
-        {
-            let flag = fake_projection_job_finished.clone();
-            // 750ms, not the 100ms used by the pure-unit-test sibling
-            // (`drain_projection_job_workers_joins_finished_threads_of_both_kinds`):
-            // this test drives the FULL async `stop_capture_impl`, which does
-            // real (if normally sub-10ms) work — audio pipeline reset,
-            // consumer teardown, etc. — before reaching the drain. A margin
-            // this wide over that baseline, and over ordinary parallel-test
-            // scheduling jitter, is what keeps the assertion below from
-            // passing by timing accident when the drain is skipped.
+        let (release, released) = std::sync::mpsc::channel();
+        let worker_id = {
             let handle = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(750));
-                flag.store(true, Ordering::SeqCst);
+                released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("release stopped job");
             });
+            let id = handle.thread().id();
             state
                 .projection_job_workers
                 .lock()
@@ -25531,7 +25515,8 @@ mod tests {
                     "stop-wiring-pin-job".to_string(),
                     handle,
                 ));
-        }
+            id
+        };
 
         let (status_tx, status_rx) = std::sync::mpsc::channel();
         let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
@@ -25551,11 +25536,16 @@ mod tests {
             state.projection_lane_stopping.load(Ordering::SeqCst),
             "Stop must set projection_lane_stopping before/while draining the registry"
         );
-        assert!(
-            fake_projection_job_finished.load(Ordering::SeqCst),
-            "Stop must actually wait for the registered projection job thread to run to \
-             completion (drain_projection_job_workers), not just forget its handle"
-        );
+        let stopped_job = {
+            let mut retired = state.retired_session_workers.lock().unwrap();
+            let index = retired
+                .iter()
+                .position(|h| h.thread().id() == worker_id)
+                .expect("Stop retains the unfinished projection worker");
+            retired.swap_remove(index)
+        };
+        release.send(()).unwrap();
+        stopped_job.join().expect("retired worker completed");
         assert!(
             state
                 .projection_job_workers
