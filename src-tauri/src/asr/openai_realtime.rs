@@ -762,6 +762,7 @@ async fn session_task_with_timing(
     // session (`session.updated`): `Connected` for the first session, then
     // `Reconnected` after each successful reconnect.
     let mut ready_event = OpenAiRealtimeEvent::Connected;
+    let mut answers_pings = false;
     // Keep commands returned by ordinary send errors for replay. A timeout or
     // cancellation has ambiguous delivery and retires the in-flight command.
     let mut pending_cmd: Option<AudioCmd> = None;
@@ -790,6 +791,7 @@ async fn session_task_with_timing(
                 pending_cmd: &mut pending_cmd,
                 keepalive_interval: Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
                 ready_at: &mut ready_at,
+                answers_pings: &mut answers_pings,
                 setup_timeout,
             },
             &now,
@@ -977,6 +979,7 @@ struct RunIoCtx<'a> {
     /// real 8s wait.
     keepalive_interval: Duration,
     ready_at: &'a mut Option<tokio::time::Instant>,
+    answers_pings: &'a mut bool,
     setup_timeout: Duration,
 }
 
@@ -1078,6 +1081,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
         pending_cmd,
         keepalive_interval,
         ready_at,
+        answers_pings,
         setup_timeout,
     } = ctx;
 
@@ -1091,7 +1095,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let write_guard = write_guard.interruptible(stop_signal);
-    let mut peer = super::transport::PeerLiveness::new();
+    let mut peer = super::transport::PeerLiveness::learn_control_pong(answers_pings);
     let mut last_outbound = tokio::time::Instant::now();
 
     loop {
@@ -1117,7 +1121,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
 
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline), if ready_at.is_some() => {
-                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
+                if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }
@@ -1210,7 +1214,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
-                peer.received();
+                peer.received_ws(&result);
                 match result {
                     Ok(Message::Text(text)) => {
                         match handle_server_message(&text, event_tx, &mut accumulator) {
@@ -2377,6 +2381,7 @@ mod tests {
                         pending_cmd: &mut None,
                         keepalive_interval,
                         ready_at: &mut Some(tokio::time::Instant::now()),
+                        answers_pings: &mut false,
                         setup_timeout: SESSION_SETUP_TIMEOUT,
                     },
                     tokio::time::Instant::now,
@@ -3364,6 +3369,7 @@ mod tests {
                     pending_cmd: &mut pending_cmd,
                     keepalive_interval: Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
                     ready_at: &mut Some(tokio::time::Instant::now()),
+                    answers_pings: &mut false,
                     setup_timeout: SESSION_SETUP_TIMEOUT,
                 },
                 tokio::time::Instant::now,

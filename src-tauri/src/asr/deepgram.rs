@@ -1226,6 +1226,7 @@ async fn session_task_with_backoff(
     let mut reconnect_attempts: u32 = 0;
     let flux = uses_flux_endpoint(&config.model);
     let mut reopened = false;
+    let mut answers_pings = false;
     let write_guard = AsrWsWriteGuard::new("asr.deepgram", config.content_egress_policy);
 
     while let Some((mut writer, mut reader)) = socket.take() {
@@ -1262,6 +1263,7 @@ async fn session_task_with_backoff(
             &write_guard,
             Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
             on_flux_connected,
+            &mut answers_pings,
         )
         .await;
         // An abandoned frame must never be flushed on the next connection.
@@ -1461,7 +1463,7 @@ async fn drain_after_terminal(
         tokio::select! {
             _ = &mut sleep => {
                 log::info!(
-                    "Deepgram: close-drain deadline ({deadline:?}) elapsed before server Close"
+                    "Deepgram: close-drain deadline elapsed before server Close"
                 );
                 return None;
             }
@@ -1533,6 +1535,7 @@ async fn run_io(
         write_guard,
         Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
         None::<fn()>,
+        &mut false,
     )
     .await
 }
@@ -1548,11 +1551,12 @@ async fn run_io_with_keepalive_interval(
     write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_flux_connected: Option<impl FnOnce()>,
+    answers_pings: &mut bool,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let write_guard = write_guard.interruptible(stop_signal);
-    let mut peer = super::transport::PeerLiveness::new();
+    let mut peer = super::transport::PeerLiveness::learn_control_pong(answers_pings);
     let mut last_outbound = tokio::time::Instant::now();
     let setup_wait = stop_signal.wait_for_stop_or_timeout(super::SESSION_SETUP_TIMEOUT);
     tokio::pin!(setup_wait);
@@ -1564,7 +1568,7 @@ async fn run_io_with_keepalive_interval(
         let awaiting_flux = on_flux_connected.is_some();
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline), if !awaiting_flux => {
-                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
+                if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }
@@ -1694,7 +1698,7 @@ async fn run_io_with_keepalive_interval(
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
-                peer.received();
+                peer.received_ws(&result);
                 match result {
                     Ok(Message::Text(text)) => {
                         if let Some(message) = process_server_message_with_acceptance(&text, event_tx, &mut on_flux_connected) {
@@ -2472,6 +2476,7 @@ mod tests {
                     &write_guard,
                     keepalive_interval,
                     None::<fn()>,
+                    &mut false,
                 )
                 .await;
                 let diagnostic = match disconnect {
@@ -3703,6 +3708,7 @@ mod tests {
                     &write_guard,
                     Duration::from_millis(20),
                     None::<fn()>,
+                    &mut false,
                 )
                 .await
             }
@@ -4696,7 +4702,10 @@ mod tests {
         peer.await.unwrap();
         assert_eq!(pending.load(Ordering::SeqCst), 0);
         if !answers_once {
-            assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [DeepgramEvent::Disconnected]));
+            assert!(matches!(
+                events.try_iter().collect::<Vec<_>>().as_slice(),
+                [DeepgramEvent::Disconnected]
+            ));
             return;
         }
         assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [

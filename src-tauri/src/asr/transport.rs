@@ -26,27 +26,57 @@ pub(super) type AsrWsReader = futures_util::stream::SplitStream<AsrWsStream>;
 // 200 steady-state chunks at 32 ms hold 6.4 seconds. Detect a stalled
 // send before that queue fills at the normal capture cadence.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+// Shared across every queued tail chunk and the terminator. Deepgram's caller
+// allows 1.4 s including a 900 ms final-results drain, leaving 100 ms slack.
+const STOP_WRITE_GRACE: Duration = Duration::from_millis(400);
 
 // Silence is valid audio. Use the provider heartbeat or a WebSocket Ping
 // (RFC 6455 §5.5.2) independently of transcript and setup events.
 const INBOUND_IDLE: Duration = Duration::from_secs(15);
 const PROBE_GRACE: Duration = Duration::from_secs(10);
 
-pub(super) struct PeerLiveness {
+// Distinguish a reply to our probe from ordinary keepalive or unsolicited Pongs.
+pub(super) const PROBE_PAYLOAD: &[u8] = b"asr";
+
+pub(super) struct PeerLiveness<'a> {
+    answers_pings: Option<&'a mut bool>,
+    sent_probe: bool,
     pub deadline: tokio::time::Instant,
     probe_outstanding: bool,
 }
 
-impl PeerLiveness {
+impl<'a> PeerLiveness<'a> {
     pub fn new() -> Self {
         Self {
             deadline: tokio::time::Instant::now() + INBOUND_IDLE,
             probe_outstanding: false,
+            sent_probe: false,
+            answers_pings: None,
         }
     }
 
+    // Deepgram and OpenAI promise no inbound cadence during silence. Learn
+    // control-Pong support on this client before enforcing probe expiry.
+    pub fn learn_control_pong(answers_pings: &'a mut bool) -> Self {
+        Self {
+            answers_pings: Some(answers_pings),
+            ..Self::new()
+        }
+    }
+
+    pub fn received_ws(&mut self, frame: &Result<Message, tungstenite::Error>) {
+        if self.sent_probe
+            && matches!(frame, Ok(Message::Pong(payload)) if payload.as_ref() == PROBE_PAYLOAD)
+            && let Some(confirmed) = &mut self.answers_pings
+        {
+            **confirmed = true;
+        }
+        self.received();
+    }
+
     pub fn received(&mut self) {
-        *self = Self::new();
+        self.deadline = tokio::time::Instant::now() + INBOUND_IDLE;
+        self.probe_outstanding = false;
     }
 
     pub async fn probe(
@@ -59,8 +89,14 @@ impl PeerLiveness {
             ));
         }
         ping.await.map_err(|error| websocket_write_error(&error))?;
-        self.probe_outstanding = true;
-        self.deadline = tokio::time::Instant::now() + PROBE_GRACE;
+        self.sent_probe = true;
+        self.probe_outstanding = self.answers_pings.as_deref().copied().unwrap_or(true);
+        let interval = if self.probe_outstanding {
+            PROBE_GRACE
+        } else {
+            INBOUND_IDLE
+        };
+        self.deadline = tokio::time::Instant::now() + interval;
         Ok(())
     }
 }
@@ -147,6 +183,20 @@ impl<'a> AsrWsWriteGuard<'a> {
         kind: AsrTransportPayloadKind,
         operation: impl Future<Output = Result<(), tungstenite::Error>>,
     ) -> Result<(), AsrTransportWriteError> {
+        if let Some((super::AsrStopReason::UserRequested, at)) =
+            self.stop.and_then(AsrSessionStop::requested)
+        {
+            let deadline = at + STOP_WRITE_GRACE;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(AsrTransportWriteError::Abandoned(
+                    super::RuntimeErrorCode::Cancelled,
+                ));
+            }
+            return tokio::time::timeout_at(deadline, operation)
+                .await
+                .map_err(|_| AsrTransportWriteError::Abandoned(super::RuntimeErrorCode::Cancelled))?
+                .map_err(|error| self.write_error(kind, error));
+        }
         let stopped = async {
             match self.stop {
                 Some(stop) => stop.stopped().await,
@@ -264,6 +314,30 @@ mod tests {
             stop.request(reason);
             assert_eq!(write.await, Err(AsrTransportWriteError::Abandoned(code)));
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_probe_reply_enables_silence_expiry_across_reconnects() {
+        let mut confirmed = false;
+        let pong = Ok(Message::Pong(PROBE_PAYLOAD.to_vec().into()));
+        {
+            let mut first = PeerLiveness::learn_control_pong(&mut confirmed);
+            first.received_ws(&pong); // unsolicited
+            first.probe(std::future::ready(Ok(()))).await.unwrap();
+            first.received_ws(&Ok(Message::Pong(Vec::new().into()))); // ordinary keepalive
+            for _ in 0..8 {
+                first.probe(std::future::ready(Ok(()))).await.unwrap();
+            }
+            first.received_ws(&pong);
+        }
+        let mut reopened = PeerLiveness::learn_control_pong(&mut confirmed);
+        reopened.probe(std::future::ready(Ok(()))).await.unwrap();
+        assert_eq!(
+            reopened.probe(std::future::ready(Ok(()))).await,
+            Err(super::super::websocket_diagnostic(
+                super::super::RuntimeErrorCode::NetworkUnreachable
+            ))
+        );
     }
 
     #[tokio::test]

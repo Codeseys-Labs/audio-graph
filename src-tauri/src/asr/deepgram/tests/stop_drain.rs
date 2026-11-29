@@ -45,7 +45,9 @@ async fn stop_with_briefly_full_buffer(resume_ms: u64, queued_chunk: bool) -> Ve
             connected: Arc::default(),
             disconnected_emitted: Arc::default(),
             stop_signal,
-            pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(usize::from(queued_chunk))),
+            pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(usize::from(
+                queued_chunk,
+            ))),
             run_io_entries: None,
             reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
         },
