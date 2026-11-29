@@ -237,7 +237,7 @@ impl OpenWaiter {
             Err(RecvTimeoutError::Timeout) => {
                 // If publication won the race, its reply is already in the channel.
                 if let Some(attempt) = self.attempt.upgrade() {
-                    attempt.revoke(PlaybackError::Timeout);
+                    attempt.revoke();
                 }
                 self.rx.try_recv().unwrap_or(Err(PlaybackError::ThreadDead))
             }
@@ -248,7 +248,7 @@ impl OpenWaiter {
 impl Drop for OpenWaiter {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt.upgrade() {
-            attempt.revoke(PlaybackError::Cancelled);
+            attempt.revoke();
         }
     }
 }
@@ -285,9 +285,14 @@ enum OpenPhase {
 }
 
 impl OpenAttempt {
-    fn revoke(&self, reason: PlaybackError) {
+    fn revoke(&self) {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if let OpenPhase::Preparing(reply) = &*phase {
+            let reason = if Instant::now() >= self.deadline {
+                PlaybackError::Timeout
+            } else {
+                PlaybackError::Cancelled
+            };
             let _ = reply.send(Err(reason));
             *phase = OpenPhase::Revoked;
         }
@@ -482,7 +487,7 @@ impl AudioPlayer {
         let mut producer = self.producer.lock().unwrap_or_else(|p| p.into_inner());
         let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
         for attempt in openings.iter().filter_map(Weak::upgrade) {
-            attempt.revoke(PlaybackError::Cancelled);
+            attempt.revoke();
         }
         *producer = None;
         self.cmd_tx
@@ -529,7 +534,7 @@ impl AudioPlayer {
         {
             let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
             for attempt in openings.iter().filter_map(Weak::upgrade) {
-                attempt.revoke(PlaybackError::Cancelled);
+                attempt.revoke();
             }
             // An open which published while we were acquiring the slot may
             // have reset the callback flag.
@@ -627,8 +632,11 @@ fn audio_thread_main<S>(
                             return Err(PlaybackError::Cancelled);
                         }
                         attempt.on_worker.store(true, Ordering::Release);
-                        drop(active.take());
                         *producer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        drop(active.take());
+                        if !attempt.may_start() {
+                            return Err(PlaybackError::Cancelled);
+                        }
                         let (prod, cons) = HeapRb::<i16>::new(capacity).split();
                         let built = build(device_name, config, operation, cons, cancel.clone())?;
                         if !attempt.may_start() {

@@ -252,10 +252,9 @@ async fn pump_audio(
 ) {
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                player.cancel();
-                return;
-            }
+            // The pipe already cancelled playback. A newer utterance may own it now.
+            biased;
+            _ = cancel.cancelled() => return,
             next = events.next() => {
                 match next {
                     None => {
@@ -623,6 +622,25 @@ mod tests {
         token.cancel();
         // Returns promptly via the select! cancel arm.
         handle.await.expect("pump task joins");
+    }
+
+    #[tokio::test]
+    async fn cancelled_pump_does_not_cancel_playback_for_the_next_utterance() {
+        let player = AudioPlayer::new();
+        let token = CancellationToken::new();
+        SpeakAloudPipe::from_parts(
+            Box::new(FakeSession::default()),
+            player.clone(),
+            token.clone(),
+        )
+        .cancel()
+        .unwrap();
+        assert!(player.is_cancelled());
+        player.resume();
+        // A terminal event from the old utterance is ready when its pump wakes.
+        let events = futures_util::stream::iter([TtsError::from_http_status(503, true).into()]);
+        pump_audio(Box::pin(events), player.clone(), token).await;
+        assert!(!player.is_cancelled());
     }
 
     #[tokio::test]

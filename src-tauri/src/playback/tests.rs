@@ -565,7 +565,8 @@ mod open_lifecycle {
                     );
                     let stream = Stream {
                         counts: observed.clone(),
-                        drop_gate: (mode == "hold play").then(|| (entered.clone(), gate.clone())),
+                        drop_gate: matches!(mode.as_str(), "hold play" | "hold drop")
+                            .then(|| (entered.clone(), gate.clone())),
                         ring,
                         mode,
                     };
@@ -770,14 +771,70 @@ mod open_lifecycle {
     }
 
     #[test]
+    fn stop_and_cancel_after_the_deadline_report_timeout_before_the_waiter_runs() {
+        for stop in [true, false] {
+            let (player, _commands) = AudioPlayer::channel(128);
+            let expired = player
+                .enqueue_open(
+                    None,
+                    PlaybackConfig::default(),
+                    RuntimeOperation::ProviderRequest,
+                    Duration::ZERO,
+                )
+                .unwrap();
+            if stop {
+                player.stop().unwrap();
+            } else {
+                player.cancel();
+            }
+            assert_eq!(expired.wait(), Err(PlaybackError::Timeout));
+        }
+    }
+
+    #[test]
+    fn replacement_detaches_the_old_producer_and_skips_build_if_revoked_during_drop() {
+        let (player, device) = fixture();
+        player
+            .open_named("hold drop".into(), PlaybackConfig::default())
+            .unwrap();
+        let replacement = player
+            .enqueue_open(
+                None,
+                PlaybackConfig::default(),
+                RuntimeOperation::ProviderRequest,
+                HANG,
+            )
+            .unwrap();
+        device.entered.recv_timeout(HANG).unwrap();
+        assert_eq!(player.sample_rates(), None);
+        assert_eq!(player.push_samples(&[42]), 0);
+        player.cancel();
+        assert_eq!(replacement.wait(), Err(PlaybackError::Cancelled));
+        device.release.send(()).unwrap();
+        idle(&player);
+        assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
+        reopen_and_join(player, device);
+    }
+
+    #[test]
     fn dropped_open_command_reports_worker_loss_without_waiting_for_the_deadline() {
         let (player, rx) = AudioPlayer::channel(128);
-        let worker = thread::spawn(move || drop(rx.recv().unwrap()));
+        let waiter = player
+            .enqueue_open(
+                None,
+                PlaybackConfig::default(),
+                RuntimeOperation::ProviderRequest,
+                HANG * 4,
+            )
+            .unwrap();
+        let (done, result) = bounded(1);
+        let caller = thread::spawn(move || done.send(waiter.wait()).unwrap());
+        drop(rx.recv().unwrap());
         assert_eq!(
-            player.open_default(PlaybackConfig::default()),
+            result.recv_timeout(HANG).expect("worker loss wakes caller"),
             Err(PlaybackError::ThreadDead)
         );
-        worker.join().unwrap();
+        caller.join().unwrap();
     }
 
     #[test]
