@@ -971,7 +971,11 @@ impl AsrReconnectStatus {
 
 fn emit_asr_span_revision(app_handle: &AppHandle, payload: events::AsrSpanRevisionPayload) {
     #[cfg(test)]
-    tests_status::observe_publication(events::ASR_SPAN_REVISION, &payload.source_id, &payload.text);
+    tests_status::observe_publication(
+        events::ASR_SPAN_REVISION,
+        &payload.source_id,
+        Some(&payload.text),
+    );
     events::emit_or_log(app_handle, events::ASR_SPAN_REVISION, payload);
 }
 
@@ -1188,9 +1192,7 @@ fn revision_end_of_turn(
 /// Emit a provider-neutral speech turn lifecycle event.
 fn emit_turn_event(app_handle: &AppHandle, input: TurnEventInput) {
     #[cfg(test)]
-    if let Some(text) = &input.text {
-        tests_status::observe_publication(events::TURN_EVENT, &input.source_id, text);
-    }
+    tests_status::observe_publication(events::TURN_EVENT, &input.source_id, input.text.as_deref());
     events::emit_or_log(
         app_handle,
         events::TURN_EVENT,
@@ -10348,11 +10350,14 @@ mod tests_status {
         channel: &'static str,
         source: String,
         sender: Option<std::sync::mpsc::Sender<String>>,
+        textless: Arc<AtomicUsize>,
     }
     static PUBLICATION_OBSERVER: std::sync::LazyLock<Mutex<PublicationObserver>> =
         std::sync::LazyLock::new(Default::default);
 
-    pub(super) fn observe_publication(channel: &str, source: &str, text: &str) {
+    /// Records a publication on `channel` for `source`: its text, or, for a
+    /// turn published without text, one more text-less publication.
+    pub(super) fn observe_publication(channel: &str, source: &str, text: Option<&str>) {
         let observer = PUBLICATION_OBSERVER
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -10360,25 +10365,40 @@ mod tests_status {
             && observer.source == source
             && let Some(sender) = &observer.sender
         {
-            let _ = sender.send(text.to_owned());
+            match text {
+                Some(text) => {
+                    let _ = sender.send(text.to_owned());
+                }
+                None => {
+                    observer.textless.fetch_add(1, Ordering::SeqCst);
+                }
+            }
         }
     }
 
     struct PublicationCapture {
         received: std::sync::mpsc::Receiver<String>,
+        textless: Arc<AtomicUsize>,
     }
     impl PublicationCapture {
-        // Both callers hold TEST_HOME_LOCK throughout this observation.
+        // Every caller holds TEST_HOME_LOCK throughout this observation.
         fn start(channel: &'static str, source: &str) -> Self {
             let (sender, received) = std::sync::mpsc::channel();
+            let textless = Arc::new(AtomicUsize::new(0));
             *PUBLICATION_OBSERVER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = PublicationObserver {
                 channel,
                 source: source.to_owned(),
                 sender: Some(sender),
+                textless: textless.clone(),
             };
-            Self { received }
+            Self { received, textless }
+        }
+
+        /// Publications so far that carried no text.
+        fn textless(&self) -> usize {
+            self.textless.load(Ordering::SeqCst)
         }
     }
     impl Drop for PublicationCapture {
@@ -13649,20 +13669,9 @@ mod tests_status {
         let app = AppState::new();
         app.projection_lane_stopping.store(true, Ordering::SeqCst);
         let app_handle = super::shared_test_app_handle();
-        let turns = Arc::new(Mutex::new(Vec::new()));
-        let observed = turns.clone();
-        // Never panics: a handler that panics poisons the shared handle's
-        // event bus for every later test (see `shared_test_app_handle`).
-        let listener = app_handle.listen_any(events::TURN_EVENT, move |e| {
-            if let Ok(turn) = serde_json::from_str::<events::TurnEventPayload>(e.payload())
-                && turn.source_id == "flux-receipt-source"
-            {
-                observed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(turn.text);
-            }
-        });
+        // Observed at the emit, not through a listener: the shared handle's
+        // event bus can hold back or reorder an emit (`shared_test_app_handle`).
+        let turns = PublicationCapture::start(events::TURN_EVENT, "flux-receipt-source");
         let run = |flux_word: &str, nova_word: &str, turn: u64| {
             let (tx, rx) = crossbeam_channel::unbounded();
             crate::asr::deepgram::handle_server_message(&serde_json::json!({
@@ -13698,16 +13707,16 @@ mod tests_status {
             4
         );
         assert_eq!(
-            turns.lock().unwrap().as_slice(),
-            &[Some("pond".to_owned()), Some("leaf".to_owned())]
+            turns.received.try_iter().collect::<Vec<_>>(),
+            ["pond", "leaf"]
         );
+        assert_eq!(turns.textless(), 0);
         let writer = app.transcript_event_writer.lock().unwrap().take().unwrap();
         assert!(writer.shutdown_with_timeout(Duration::from_secs(5)));
         run("branch", "fern", 2);
-        assert_eq!(
-            turns.lock().unwrap().as_slice(),
-            &[Some("pond".to_owned()), Some("leaf".to_owned()), None, None]
-        );
+        // Without a receipt both lifecycle events still publish, without text.
+        assert!(turns.received.try_recv().is_err(), "text without a receipt");
+        assert_eq!(turns.textless(), 2);
         let events = load_transcript_events(&app.current_session_id()).unwrap();
         assert_eq!(
             events
@@ -13716,7 +13725,7 @@ mod tests_status {
                 .collect::<Vec<_>>(),
             [("pond", 1), ("tree", 1), ("reed", 2), ("leaf", 3)]
         );
-        app_handle.unlisten(listener);
+        drop(turns);
         drain_app_writers(&app);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
