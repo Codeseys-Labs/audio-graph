@@ -238,9 +238,9 @@ async function nextCommand(): Promise<CommandId | null> {
   const { captureAttach, captureEpoch, captureRealm } =
     useAudioGraphStore.getState();
   if (captureAttach !== "ready" || captureEpoch === null) {
-    const attached = await attachRealm(
-      captureRealm ?? newCaptureToken(),
-    ).catch(() => null);
+    const attached = await attachRealm(captureRealm ?? newCaptureToken()).catch(
+      () => null,
+    );
     if (attached === null) return null;
   }
   const { captureEpoch: epoch, commandSeq } = useAudioGraphStore.getState();
@@ -250,10 +250,10 @@ async function nextCommand(): Promise<CommandId | null> {
   return command;
 }
 
-// The re-attachment in flight after a `stale_attachment` refusal: one at a
-// time, so refusals arriving together never supersede this realm's own
-// new attachment.
-let reattaching: Promise<number | null> | null = null;
+// The latest re-attachment after a `stale_attachment` refusal, under its new
+// realm token: refusals arriving together join it rather than supersede this
+// realm's own new attachment.
+let reattaching: { realm: string; epoch: Promise<number | null> } | null = null;
 
 /**
  * Re-attach after a `stale_attachment` refusal of a command numbered in
@@ -264,9 +264,20 @@ let reattaching: Promise<number | null> | null = null;
  * number in, or null when the attach fails (`attachRealm` shows it).
  */
 function reattach(epoch: number): Promise<number | null> {
-  if (reattaching !== null) return reattaching;
-  const { captureAttach, captureEpoch } = useAudioGraphStore.getState();
-  if (captureAttach === "ready" && captureEpoch !== null && captureEpoch > epoch) {
+  const { captureAttach, captureEpoch, captureRealm } =
+    useAudioGraphStore.getState();
+  if (
+    reattaching !== null &&
+    captureAttach === "attaching" &&
+    captureRealm === reattaching.realm
+  ) {
+    return reattaching.epoch;
+  }
+  if (
+    captureAttach === "ready" &&
+    captureEpoch !== null &&
+    captureEpoch > epoch
+  ) {
     return Promise.resolve(captureEpoch);
   }
   const realm = newCaptureToken();

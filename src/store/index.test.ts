@@ -6586,10 +6586,7 @@ describe("AudioGraphStore", () => {
     expect(invoke).toHaveBeenCalledWith("stop_gemini", {
       command: { epoch: 1, seq: 1 },
     });
-    expect(invoke).not.toHaveBeenCalledWith(
-      "stop_converse",
-      expect.anything(),
-    );
+    expect(invoke).not.toHaveBeenCalledWith("stop_converse", expect.anything());
     await vi.waitFor(() =>
       expect(useAudioGraphStore.getState().activeGeminiCommand).toBeNull(),
     );

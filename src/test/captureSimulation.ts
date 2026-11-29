@@ -149,8 +149,7 @@ type StopTarget = { through: CaptureId } | { tray: true };
 /** Whether an ordered command is executed, and as which delivery. */
 type Admission =
   /** Executed: new, or (`repeat`) a repeated delivery of the newest one. */
-  | { command: CaptureId; repeat: boolean }
-  | { refusal: CommandOutcome };
+  { command: CaptureId; repeat: boolean } | { refusal: CommandOutcome };
 
 const transportFailure = () => new Error("IPC transport failure");
 
@@ -489,7 +488,10 @@ export class ModelBackend {
     }
     this.attachedRealm = realm;
     this.epoch += 1;
-    this.executed = { id: { epoch: this.epoch, seq: 0 }, cmd: "capture_attach" };
+    this.executed = {
+      id: { epoch: this.epoch, seq: 0 },
+      cmd: "capture_attach",
+    };
     this.watermark = maxId(this.watermark, { epoch: this.epoch, seq: 0 });
     if (this.pending !== null && !this.pending.cancelled) {
       this.pending.cancelled = true;
@@ -601,7 +603,9 @@ export class ModelBackend {
     // However late, it ends only what was started before it; a repeated
     // delivery runs again, ending nothing more.
     return this.stop(
-      { through: true ? this.newest() : admitted.command },
+      {
+        through: this.defects.stopEndsNewest ? this.newest() : admitted.command,
+      },
       cleanupFails,
     );
   }
@@ -1147,7 +1151,8 @@ function tells(
         return Object.hasOwn(STALE_REASONS, reason);
       case "capture_start_failed":
         return (
-          cmd === "start_capture" && Object.hasOwn(START_FAILURE_REASONS, reason)
+          cmd === "start_capture" &&
+          Object.hasOwn(START_FAILURE_REASONS, reason)
         );
       case "capture_stop_failed":
         return cmd === "stop_capture";
@@ -1496,7 +1501,9 @@ export class CaptureSimulation {
         compareIds(pending.id, command) > 0 &&
         backend.pending?.cancelled === true
       ) {
-        backend.breach(`${late} cancelled ${idText(pending.id)}, started after it`);
+        backend.breach(
+          `${late} cancelled ${idText(pending.id)}, started after it`,
+        );
       }
       return;
     }
