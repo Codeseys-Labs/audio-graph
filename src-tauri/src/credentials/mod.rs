@@ -2187,8 +2187,9 @@ mod tests {
         fn every(code: Code) -> [Code; 3] {
             [code; 3]
         }
-        // Codes for a read, a write and a delete.
-        let cases: [(fn() -> Error, [Code; 3]); 18] = [
+        // A native error, and its codes for a read, a write and a delete.
+        type Case = (fn() -> Error, [Code; 3]);
+        let cases: [Case; 18] = [
             (|| Error::Locked, every(Code::Locked)),
             (
                 || Error::Prompt,
