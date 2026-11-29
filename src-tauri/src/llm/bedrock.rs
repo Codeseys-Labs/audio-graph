@@ -770,10 +770,10 @@ mod tests {
             Ok(BedrockStreamEvent::TextDelta("Hel".to_string())),
             Ok(BedrockStreamEvent::TextDelta("lo ".to_string())),
             Ok(BedrockStreamEvent::TextDelta("world".to_string())),
-            Ok(BedrockStreamEvent::Usage(stream_usage_from_counts(3, 2, 5))),
             Ok(BedrockStreamEvent::MessageStop {
                 stop_reason: "end_turn".to_string(),
             }),
+            Ok(BedrockStreamEvent::Usage(stream_usage_from_counts(3, 2, 5))),
         ])
         .await;
 
@@ -805,6 +805,39 @@ mod tests {
         assert_eq!(usage.total_tokens, Some(5));
         assert_eq!(usage.prompt_tokens, Some(3));
         assert_eq!(usage.completion_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    async fn end_after_message_stop_completes_without_usage() {
+        let frames = drain(vec![
+            Ok(BedrockStreamEvent::TextDelta("pond".into())),
+            Ok(BedrockStreamEvent::MessageStop { stop_reason: "end_turn".into() }),
+        ]).await;
+        assert!(matches!(frames.as_slice(), [TokenDelta::Delta { .. },
+            TokenDelta::Done { full_text, finish_reason, usage: None }
+        ] if full_text == "pond" && finish_reason == "stop"));
+    }
+
+    #[tokio::test]
+    async fn late_metadata_cannot_delay_or_revive_a_completed_answer() {
+        // The sender stays open until the terminal arrives. A new metadata
+        // event could arrive at any point during the trailer wait.
+        struct Source(mpsc::Receiver<BedrockStreamEvent>);
+        impl BedrockEventSource for Source {
+            async fn next(&mut self) -> Option<Result<BedrockStreamEvent, RuntimeDiagnostic>> {
+                self.0.recv().await.map(Ok)
+            }
+        }
+        let (events, rx) = mpsc::channel(2);
+        let (tx, mut answers) = mpsc::channel(2);
+        events.send(BedrockStreamEvent::MessageStop { stop_reason: "max_tokens".into() }).await.unwrap();
+        events.send(BedrockStreamEvent::TextDelta("late".into())).await.unwrap();
+        tokio::spawn(drive_bedrock_events(Source(rx), tx, CancellationToken::new(), test_metadata()));
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv()).await.expect("metadata wait must end");
+        assert!(matches!(terminal, Some(TokenDelta::Done { full_text, finish_reason, usage: None })
+            if full_text.is_empty() && finish_reason == "length"));
+        assert!(answers.recv().await.is_none());
+        assert!(events.send(BedrockStreamEvent::Usage(stream_usage_from_counts(3, 2, 5))).await.is_err());
     }
 
     #[tokio::test]

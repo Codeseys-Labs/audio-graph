@@ -487,6 +487,17 @@ mod tests {
     }
 
     #[test]
+    fn in_band_http_status_preserves_the_http_recovery_contract() {
+        for prefix in ["", "event: error\n"] {
+            for (value, status, sent) in [("402", 402, true), ("\"503\"", 503, false), ("401", 401, false), ("401", 401, true)] {
+                let mut decoder = SseDecoder::new().with_credential_sent(sent);
+                decoder.feed(format!("{prefix}data: {{\"error\":{{\"status\":{value},\"message\":\"pond\"}}}}\n\n").as_bytes());
+                assert_eq!(decoder.next_event(), Some(SseEvent::Error(RuntimeErrorDiagnostic::from_http_status(status, sent, INFERENCE).into())));
+            }
+        }
+    }
+
+    #[test]
     fn structured_fault_codes_classify_without_reading_the_message() {
         // Each message contradicts its code: only the code may decide.
         for (frame, code) in [
