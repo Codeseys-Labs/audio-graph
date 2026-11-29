@@ -71,7 +71,7 @@ What still fails:
 
 | Issue | What |
 |---|---|
-| #629 | Transcript lens does not open for a just-stopped long session when its tab is clicked while the session loads |
+| #629 | Transcript lens did not open for a just-stopped long session. Seen once; the suspected cause is a tab click lost while the session loads |
 | #630 | Real-session kit: check g cannot pass for sessions over 200 segments |
 | #613 | Notes and graph projection use about 9.2 million LLM tokens in a 25-minute session |
 | #614 | Smaller observations from the baseline run |

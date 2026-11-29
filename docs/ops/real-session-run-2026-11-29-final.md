@@ -120,7 +120,7 @@ The relaunch logged only the credential-store warning. The app also logged quest
 
 | Issue | Check | Summary |
 |---|---|---|
-| [#629](https://github.com/Codeseys-Labs/audio-graph/issues/629) (new) | g | Transcript lens does not open for a just-stopped long session; the tab click is lost while the session loads |
+| [#629](https://github.com/Codeseys-Labs/audio-graph/issues/629) (new) | g | Transcript lens did not open for a just-stopped long session. Seen once; the suspected cause is a tab click lost while the session loads |
 | [#630](https://github.com/Codeseys-Labs/audio-graph/issues/630) (new) | g | Real-session kit: check g cannot pass for sessions over 200 segments |
 | [#257](https://github.com/Codeseys-Labs/audio-graph/issues/257) (existing, commented) | c | Notes are not re-attributed after a speaker rename |
 
