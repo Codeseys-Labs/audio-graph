@@ -763,6 +763,33 @@ describe("LiveTranscript", () => {
       ).toBeNull();
     });
 
+    it("replaces 'all shown' once the live session then grows to the store's cap", () => {
+      resetStore({ transcriptSegments: makeSegments(250) });
+      render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 50 earlier segments" }),
+      );
+      const status = screen.getByRole("status");
+      expect(status).toHaveTextContent("All earlier segments are shown");
+      // The session carries on until the store holds its cap of 500.
+      act(() => {
+        for (let i = 250; i < 500; i++) {
+          useAudioGraphStore
+            .getState()
+            .addTranscriptSegment(
+              segment({ id: `later-${i}`, text: `line ${i}` }),
+            );
+        }
+      });
+      expect(useAudioGraphStore.getState().transcriptSegments).toHaveLength(
+        500,
+      );
+      expect(status).not.toHaveTextContent("All earlier segments are shown");
+      expect(status).toHaveTextContent(
+        "The live view keeps only the latest 500 segments",
+      );
+    });
+
     it("clears the show-earlier status when the live transcript is reset", () => {
       resetStore({ transcriptSegments: makeSegments(450) });
       render(<LiveTranscript />);

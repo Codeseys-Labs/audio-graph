@@ -185,6 +185,9 @@ function LiveTranscript() {
   } | null>(null);
   // Polite SR confirmation of "show earlier" (the control itself may unmount).
   const [earlierAnnouncement, setEarlierAnnouncement] = useState("");
+  // Whether that status currently says everything earlier is shown, which a
+  // live session can later make untrue (see the effect after `showEarlier`).
+  const allShownAnnouncedRef = useRef(false);
   // The log is a polite live region; prepending up to a whole step of rows
   // would make a screen reader read them all out. Silence it for the reveal
   // and speak the short count via the status region instead.
@@ -198,6 +201,7 @@ function LiveTranscript() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reviewSessionId is the intentional reset trigger
   useEffect(() => {
     userExpandedRef.current = false;
+    allShownAnnouncedRef.current = false;
     setWindowStartId(null);
     setEarlierAnnouncement("");
   }, [reviewSessionId]);
@@ -416,6 +420,7 @@ function LiveTranscript() {
   useEffect(() => {
     if (!continuesPrevious) {
       userExpandedRef.current = false;
+      allShownAnnouncedRef.current = false;
       setWindowStartId(null);
       setEarlierAnnouncement("");
       return;
@@ -474,6 +479,7 @@ function LiveTranscript() {
       // from the text just revealed.
       wasNearBottomRef.current = false;
       setWindowStartId(first.id);
+      allShownAnnouncedRef.current = newStart === 0 && !liveHistoryTruncated;
       setEarlierAnnouncement(
         newStart > 0
           ? t("transcript.earlierShown", {
@@ -489,6 +495,19 @@ function LiveTranscript() {
     },
     [segments, startIndex, liveHistoryTruncated, t],
   );
+
+  // "All earlier segments are shown" stops being true once the live session
+  // grows to the store's cap and starts losing its oldest rows. Replace the
+  // status with what the live view can still show.
+  useEffect(() => {
+    if (!liveHistoryTruncated || !allShownAnnouncedRef.current) return;
+    allShownAnnouncedRef.current = false;
+    setEarlierAnnouncement(
+      t("transcript.earlierUnavailableLive", {
+        count: LIVE_TRANSCRIPT_STORE_CAP,
+      }),
+    );
+  }, [liveHistoryTruncated, t]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
