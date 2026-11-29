@@ -20,6 +20,10 @@
 // INSIDE the webview, where both genuinely exist -- so they need a minimal
 // ambient declaration rather than pulling in the full (and here, unwanted)
 // `DOM` lib.
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { realDataFingerprint } from "../dataRoot.js";
+
 declare const window: unknown;
 declare const document: {
   getElementById(id: string): { focus(): void } | null;
@@ -209,6 +213,14 @@ async function installIpcMockBridge(): Promise<void> {
 }
 
 describe("AudioGraph desktop shell (embedded WebdriverIO/Tauri E2E)", () => {
+  after(() => {
+    const root = process.env.AUDIOGRAPH_DATA_DIR;
+    if (!root) throw new Error("Missing isolated app data directory");
+    // Registration at app startup exercises the real Rust writer.
+    expect(statSync(join(root, "sessions.json")).isFile()).toBe(true);
+    expect(realDataFingerprint()).toBe(process.env.AUDIOGRAPH_E2E_HOME_DIGEST);
+  });
+
   before(async () => {
     await installIpcMockBridge();
   });

@@ -194,6 +194,7 @@ jobs:
         if: matrix.os == 'linux'
         run: |
           set +e
+          export AUDIOGRAPH_DATA_DIR="$(mktemp -d)"
           timeout 10 xvfb-run -a dist-bin/audio-graph > app-launch.log 2>&1
           code=$?
           set -e

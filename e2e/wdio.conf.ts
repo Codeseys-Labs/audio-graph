@@ -15,7 +15,11 @@
  * time) produces the same binary at the fallback path below, so `bun run
  * test:e2e` works without any env wiring.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { TauriCapabilities } from "@wdio/tauri-service";
+import { realDataFingerprint } from "./dataRoot.js";
 
 const appBinaryPath =
   process.env.APP_BINARY_PATH ?? "../src-tauri/target/release/audio-graph";
@@ -35,6 +39,14 @@ const tauriCapabilities: TauriCapabilities = {
 
 export const config: WebdriverIO.Config = {
   runner: "local",
+  // WDIO calls this launcher hook before the Tauri service starts the binary.
+  onPrepare() {
+    process.env.AUDIOGRAPH_E2E_HOME_DIGEST = realDataFingerprint();
+    const root = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
+    process.env.AUDIOGRAPH_DATA_DIR = root;
+    // The service stops the app after onComplete; keep the root until then.
+    process.once("exit", () => rmSync(root, { recursive: true, force: true }));
+  },
   // Resolved relative to THIS config file's own directory (`e2e/`), not the
   // process cwd -- @wdio/config's ConfigParser sets `rootDir =
   // path.dirname(configFilePath)` and globs specs with that as `cwd`. A
