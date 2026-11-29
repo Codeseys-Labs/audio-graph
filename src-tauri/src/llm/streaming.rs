@@ -497,6 +497,8 @@ async fn run_stream_request(
     }
 
     #[cfg(test)]
+    producer_probe::held(metadata.source.session_id.as_deref());
+    #[cfg(test)]
     before_request_build_test_point();
     let stream_request = match build_request_for_provider(&request) {
         Ok(Some(r)) => r,
@@ -564,6 +566,29 @@ pub(crate) mod producer_probe {
                 .0;
         }
         true
+    }
+
+    type Hold = (String, crossbeam_channel::Receiver<()>);
+    static HOLD_NEXT: Mutex<Option<Hold>> = Mutex::new(None);
+
+    /// Hold the next streaming producer of session `session_id` before it
+    /// builds its request, until `release` is sent to or dropped (or 20 s
+    /// pass). Keyed by session, so no other test's producer takes the hold.
+    pub(crate) fn hold_next(session_id: String, release: crossbeam_channel::Receiver<()>) {
+        *HOLD_NEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some((session_id, release));
+    }
+
+    pub(super) fn held(session_id: Option<&str>) {
+        let release = {
+            let mut hold = HOLD_NEXT.lock().unwrap_or_else(|p| p.into_inner());
+            match hold.as_ref() {
+                Some((held, _)) if Some(held.as_str()) == session_id => hold.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, release)) = release {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(20));
+        }
     }
 }
 

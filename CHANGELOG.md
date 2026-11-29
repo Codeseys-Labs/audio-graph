@@ -113,7 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   playback before it returns. A chat whose stream goes quiet for 10 minutes
   ends with a timeout, and a card answer whose save stalls frees its slot and
   fails after 15 seconds; once abandoned it writes nothing, even after
-  waiting for another card's save. Notes synthesis no longer holds up capture
+  waiting for another card's save; Approve, Dismiss and Clear on proposal
+  cards no longer run on the window's main thread, so a stuck save cannot
+  stop the window responding. Notes synthesis no longer holds up capture
   stop, New Session or chat while the model runs, and drops notes made for a
   session that rotated meanwhile, or still in flight when New Session is
   pressed. At most two blocking model calls may be outstanding at once

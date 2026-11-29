@@ -5136,7 +5136,9 @@ fn approved_agent_projection_patch(
     Ok(sequence)
 }
 
-#[tauri::command]
+// Off the main thread: a card write waits for `LIVE_ASSIST_WRITE_LOCK`, which
+// a stuck write can hold, and the window must keep responding (#616).
+#[tauri::command(async)]
 pub fn approve_agent_proposal(
     proposal_id: String,
     app: tauri::AppHandle,
@@ -5659,7 +5661,8 @@ fn merge_graph_entities_impl(
     Ok(invalidated)
 }
 
-#[tauri::command]
+// Off the main thread, as `approve_agent_proposal` (#616).
+#[tauri::command(async)]
 pub fn dismiss_agent_proposal(
     proposal_id: String,
     state: State<'_, AppState>,
@@ -5699,7 +5702,8 @@ pub fn dismiss_agent_proposal(
     Ok(None)
 }
 
-#[tauri::command]
+// Off the main thread, as `approve_agent_proposal` (#616).
+#[tauri::command(async)]
 pub fn clear_agent_proposals(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<events::LiveAssistCardRecord>> {
@@ -30469,9 +30473,11 @@ mod tests {
     }
 
     /// A clear that lands after a streaming chat's producer was spawned
-    /// finds it registered, whichever thread runs it first: the producer,
-    /// running alone while the command is held right after the spawn, never
-    /// reaches the provider (#584 review, point 1).
+    /// finds it registered: the producer, held before it builds its request
+    /// until the clear has run, then running alone while the command is held
+    /// right after the spawn, never reaches the provider (#584 review, point
+    /// 1). The hold makes the order deterministic; without it the producer
+    /// could send before the clear on a loaded runner.
     #[test]
     #[cfg_attr(
         target_os = "macos",
@@ -30500,8 +30506,15 @@ mod tests {
                     .await;
             point_state_at_mock_llm_provider(&state, url);
             let (history, requests) = (state.chat_history.clone(), state.chat_requests.clone());
+            let (release_producer, producer_held) = crossbeam_channel::bounded::<()>(1);
+            crate::llm::streaming::producer_probe::hold_next(
+                state.current_session_id(),
+                producer_held,
+            );
             chat_stream_test::arm_after_producer_spawned(move |request_id| {
                 clear_chat(&history, &requests);
+                // Only now may the producer go on.
+                let _ = release_producer.send(());
                 // The command stays held here while its producer runs on a
                 // worker thread, to its end.
                 assert!(
@@ -31246,16 +31259,19 @@ mod tests {
     }
 
     /// Two cards of one session: the first card's write stalls while it
-    /// holds the card files and its attempt gives up. The second card's
-    /// write waits for the files rather than overlap it, and the first,
-    /// resumed, writes nothing once it was abandoned (#584 re-check, point
-    /// 5).
+    /// holds the card files and its attempt gives up. Resumed, it writes
+    /// nothing, since the abandonment check runs under the card-file lock;
+    /// the other card's write, started meanwhile, still writes its answer
+    /// (#584 re-check, point 5). That the other write waits for the files
+    /// rather than overlap them is what
+    /// `concurrent_live_assist_card_writes_in_one_session_keep_every_card`
+    /// proves; this test does not.
     #[test]
     #[cfg_attr(
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
-    fn a_stalled_card_write_neither_overlaps_another_card_nor_writes_once_abandoned() {
+    fn a_card_write_abandoned_while_it_holds_the_card_files_writes_nothing() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -31324,7 +31340,7 @@ mod tests {
         assert_eq!(
             other_write.join().expect("the other write returns"),
             Ok(()),
-            "the other card's write waited for the files and succeeded"
+            "the other card's write succeeded"
         );
         let stalled = existing_live_assist_card(&session_id, stalled_card).expect("the card");
         assert!(
@@ -31395,6 +31411,151 @@ mod tests {
             Some(true),
             "the card is announced while a rotation would wait for it"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// While a stuck card write holds the card files, Dismiss leaves the
+    /// thread that delivered its IPC message free (in the app, the window's
+    /// main thread): it runs on the async runtime and answers once the write
+    /// returns (#616). Driven through the mock runtime's IPC entry point
+    /// (`on_message`), which runs a synchronous command on the calling
+    /// thread.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn dismiss_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free() {
+        use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("dismiss-off-the-main-thread");
+        let _guard = HomeGuard::set(&dir);
+
+        let app = tauri::test::mock_builder()
+            .manage(AppState::new())
+            .invoke_handler(tauri::generate_handler![dismiss_agent_proposal])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build the mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build the mock webview");
+        let state = app.state::<AppState>();
+        let session_id = state.current_session_id();
+        let proposal = events::AgentProposalPayload {
+            id: "proposal-to-dismiss".to_string(),
+            source_segment_id: "segment-1".to_string(),
+            source_id: "source-1".to_string(),
+            speaker_label: None,
+            kind: events::AgentProposalKind::Question,
+            title: "Question".to_string(),
+            body: "What is the migration deadline?".to_string(),
+            confidence: 0.8,
+            created_at_ms: 1_700_000_000_000,
+            signal: None,
+            decision_provenance: None,
+        };
+        state
+            .pending_agent_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(proposal.id.clone(), proposal);
+
+        // Another card's answer write stalls while it holds the card files.
+        let stalled_card = "stalled-card";
+        let seed = answer_engine_test_card(
+            stalled_card,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached_tx, reached) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, _finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            stalled_card,
+            card_finalize_test::StallPoint::HoldingTheCardFiles,
+            stalled,
+            reached_tx,
+            finished_tx,
+        );
+        let stalled_write = std::thread::spawn({
+            let session_id = session_id.clone();
+            move || {
+                finalize_card_answer(
+                    &crate::speech::shared_test_app_handle(),
+                    &answer_engine_context(&session_id, stalled_card, false),
+                    events::CardAnswerStatus::Answered,
+                    "the answer".to_string(),
+                    Some("stop".to_string()),
+                    None,
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            }
+        });
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the stalled write holds the card files");
+
+        // Dismiss is delivered while the write is stuck.
+        let (responded_tx, responded) = crossbeam_channel::bounded(1);
+        let (returned_tx, returned) = crossbeam_channel::bounded(1);
+        let ipc = std::thread::spawn(move || {
+            webview.on_message(
+                tauri::webview::InvokeRequest {
+                    cmd: "dismiss_agent_proposal".into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: InvokeBody::Json(serde_json::json!({
+                        "proposalId": "proposal-to-dismiss"
+                    })),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+                Box::new(move |_webview, _cmd, response, _callback, _error| {
+                    let _ = responded_tx.send(response);
+                }),
+            );
+            let _ = returned_tx.send(());
+        });
+        assert!(
+            returned.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the IPC thread returns while the card write is stuck"
+        );
+        assert!(
+            responded.try_recv().is_err(),
+            "Dismiss waits for the card files"
+        );
+
+        release.send(()).expect("resume the stalled write");
+        assert_eq!(
+            stalled_write.join().expect("the stalled write returns"),
+            Ok(())
+        );
+        let response = responded
+            .recv_timeout(Duration::from_secs(20))
+            .expect("Dismiss answers once the write returned");
+        assert!(
+            matches!(response, InvokeResponse::Ok(_)),
+            "Dismiss succeeds"
+        );
+        ipc.join().expect("the IPC thread ends");
+        card_finalize_test::finished(stalled_card);
 
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(dir);
