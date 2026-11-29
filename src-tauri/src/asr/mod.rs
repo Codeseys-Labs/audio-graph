@@ -99,7 +99,7 @@ impl AsrSessionStop {
         self.0.store(0, Ordering::SeqCst);
     }
 
-    async fn wait_for_backoff(&self, delay: Duration) {
+    async fn wait_for_stop_or_timeout(&self, delay: Duration) {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         while self.reason().is_none() {
@@ -164,6 +164,9 @@ fn missing_provider_credential(provider: BuiltInCredentialSetId) -> RuntimeDiagn
     }
     .into()
 }
+
+// Maximum wait for an explicit setup acknowledgement from an opened socket.
+const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn is_terminal_reconnect_error(diagnostic: &RuntimeDiagnostic) -> bool {
     use RuntimeErrorCode as Code;
@@ -621,6 +624,36 @@ mod diagnostic_tests {
                 unwrap_error(event)
             })
             .collect()
+    }
+
+    #[test]
+    fn serialized_reconnect_events_expose_the_reason_without_the_schedule() {
+        let reason = AsrReconnectReason::ConnectionLost;
+        for event in [
+            serde_json::to_value(deepgram::DeepgramEvent::Reconnecting {
+                attempt: 1,
+                backoff_secs: 1,
+                reason,
+            })
+            .unwrap(),
+            serde_json::to_value(assemblyai::AssemblyAIEvent::Reconnecting {
+                attempt: 1,
+                backoff_secs: 1,
+                reason,
+            })
+            .unwrap(),
+            serde_json::to_value(openai_realtime::OpenAiRealtimeEvent::Reconnecting {
+                attempt: 1,
+                backoff_secs: 1,
+                reason,
+            })
+            .unwrap(),
+        ] {
+            assert_eq!(
+                event,
+                serde_json::json!({"type":"reconnecting","attempt":1,"reason":reason})
+            );
+        }
     }
 
     #[test]

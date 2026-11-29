@@ -38,7 +38,9 @@
 //! CPAL can also start callbacks during construction. A late stream can run
 //! silently until its handle is returned and dropped. If the driver never
 //! returns, playback stays unavailable for the rest of the process. New opens
-//! receive retryable Busy while that revoked request occupies the worker.
+//! receive retryable Busy for 30 seconds after revocation. After that, opens
+//! report an unresponsive driver and recommend restarting the application.
+//! If the driver eventually returns, the same worker can accept opens again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -122,6 +124,8 @@ pub enum PlaybackError {
     Timeout,
     #[error("another playback open is in progress")]
     Busy,
+    #[error("playback driver is unresponsive")]
+    DriverUnresponsive,
     #[error("playback open was cancelled")]
     Cancelled,
     #[error("playback open panicked")]
@@ -143,6 +147,13 @@ impl PlaybackError {
                 },
                 true,
                 RuntimeSafeRecoveryAction::RetryAfterDelay,
+                context,
+            )
+            .into(),
+            Self::DriverUnresponsive => RuntimeErrorDiagnostic::new(
+                RuntimeErrorCode::ProviderUnavailable,
+                false,
+                RuntimeSafeRecoveryAction::RestartApplication,
                 context,
             )
             .into(),
@@ -270,6 +281,7 @@ enum AudioCommand {
 }
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+const REVOKED_WORKER_GRACE: Duration = Duration::from_secs(30);
 
 struct OpenAttempt {
     deadline: Instant,
@@ -280,7 +292,7 @@ struct OpenAttempt {
 enum OpenPhase {
     Preparing(Sender<Result<(), PlaybackError>>),
     // The caller has its error. The device worker still owns cleanup.
-    Revoked,
+    Revoked(Instant),
     Finished,
 }
 
@@ -288,13 +300,14 @@ impl OpenAttempt {
     fn revoke(&self) {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if let OpenPhase::Preparing(reply) = &*phase {
-            let reason = if Instant::now() >= self.deadline {
+            let now = Instant::now();
+            let reason = if now >= self.deadline {
                 PlaybackError::Timeout
             } else {
                 PlaybackError::Cancelled
             };
             let _ = reply.send(Err(reason));
-            *phase = OpenPhase::Revoked;
+            *phase = OpenPhase::Revoked(now);
         }
     }
 
@@ -306,12 +319,17 @@ impl OpenAttempt {
     // Only the worker finishes an admitted request. Publishing the producer
     // and answering success share the same critical section as revocation.
     // No driver call or driver destructor may run under this lock.
-    fn finish(&self, publish: impl FnOnce() -> Result<(), PlaybackError>) {
+    fn finish(
+        &self,
+        now: impl FnOnce() -> Instant,
+        publish: impl FnOnce() -> Result<(), PlaybackError>,
+    ) {
         let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
         if let OpenPhase::Preparing(reply) = &*phase {
-            if Instant::now() >= self.deadline {
+            let now = now();
+            if now >= self.deadline {
                 let _ = reply.send(Err(PlaybackError::Timeout));
-                *phase = OpenPhase::Revoked;
+                *phase = OpenPhase::Revoked(now);
             } else {
                 let _ = reply.send(publish());
                 *phase = OpenPhase::Finished;
@@ -321,12 +339,21 @@ impl OpenAttempt {
         // busy through stream destruction. A revoked queued attempt is skipped.
     }
 
-    fn blocks_new_opens(&self) -> bool {
-        self.on_worker.load(Ordering::Acquire)
-            && matches!(
-                *self.phase.lock().unwrap_or_else(|p| p.into_inner()),
-                OpenPhase::Revoked
-            )
+    fn admission_error(&self, now: Instant) -> Option<PlaybackError> {
+        if !self.on_worker.load(Ordering::Acquire) {
+            return None;
+        }
+        let phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        let OpenPhase::Revoked(since) = *phase else {
+            return None;
+        };
+        Some(
+            if now.saturating_duration_since(since) >= REVOKED_WORKER_GRACE {
+                PlaybackError::DriverUnresponsive
+            } else {
+                PlaybackError::Busy
+            },
+        )
     }
 }
 
@@ -377,22 +404,33 @@ impl AudioPlayer {
     /// `push_samples` but the bytes are dropped (no producer registered)
     /// until `open_default`/`open_named` succeeds.
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY)
+        Self::with_capacity(DEFAULT_CAPACITY, build_stream, |stream| {
+            stream.play().map_err(Into::into)
+        })
+        .0
     }
 
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity<S>(
+        capacity: usize,
+        build: impl FnMut(
+            Option<String>,
+            PlaybackConfig,
+            RuntimeOperation,
+            HeapCons<i16>,
+            Arc<AtomicBool>,
+        ) -> Result<BuiltPlaybackStream<S>, PlaybackError>
+        + Send
+        + 'static,
+        play: impl FnMut(&S) -> Result<(), PlaybackError> + Send + 'static,
+    ) -> (Self, std::thread::JoinHandle<()>) {
         let (player, cmd_rx) = Self::channel(capacity);
         let producer = player.producer.clone();
         let cancel = player.cancel.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("audio-player".into())
-            .spawn(move || {
-                audio_thread_main(cmd_rx, producer, cancel, build_stream, |stream| {
-                    stream.play().map_err(Into::into)
-                })
-            })
+            .spawn(move || audio_thread_main(cmd_rx, producer, cancel, build, play))
             .expect("audio thread spawn");
-        player
+        (player, worker)
     }
 
     fn channel(capacity: usize) -> (Self, Receiver<AudioCommand>) {
@@ -434,7 +472,7 @@ impl AudioPlayer {
         config: PlaybackConfig,
         operation: RuntimeOperation,
     ) -> Result<(), PlaybackError> {
-        self.enqueue_open(device_name, config, operation, OPEN_TIMEOUT)?
+        self.enqueue_open(device_name, config, operation, Instant::now(), OPEN_TIMEOUT)?
             .wait()
     }
 
@@ -443,11 +481,12 @@ impl AudioPlayer {
         device_name: Option<String>,
         config: PlaybackConfig,
         operation: RuntimeOperation,
+        submitted: Instant,
         timeout: Duration,
     ) -> Result<OpenWaiter, PlaybackError> {
         validate_playback_config(config)?;
         let (reply, rx) = bounded(1);
-        let deadline = Instant::now() + timeout;
+        let deadline = submitted + timeout;
         let attempt = Arc::new(OpenAttempt {
             deadline,
             phase: Mutex::new(OpenPhase::Preparing(reply)),
@@ -461,12 +500,12 @@ impl AudioPlayer {
         {
             let mut openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
             openings.retain(|entry| entry.strong_count() != 0);
-            if openings
+            if let Some(error) = openings
                 .iter()
                 .filter_map(Weak::upgrade)
-                .any(|open| open.blocks_new_opens())
+                .find_map(|open| open.admission_error(submitted))
             {
-                return Err(PlaybackError::Busy);
+                return Err(error);
             }
             openings.push(waiter.attempt.clone());
             self.cmd_tx
@@ -657,7 +696,7 @@ fn audio_thread_main<S>(
                         let mut stream = Some(built.stream);
                         let mut prepared = Some(prepared);
                         let mut slot = producer.lock().unwrap_or_else(|p| p.into_inner());
-                        attempt.finish(|| {
+                        attempt.finish(Instant::now, || {
                             active = stream.take();
                             *slot = prepared.take();
                             cancel.store(false, Ordering::SeqCst);
@@ -669,7 +708,7 @@ fn audio_thread_main<S>(
                 )
                 .unwrap_or(Err(PlaybackError::OpenPanicked));
                 if let Err(error) = opened {
-                    attempt.finish(|| Err(error));
+                    attempt.finish(Instant::now, || Err(error));
                 }
             }
             AudioCommand::StopStream => drop(active.take()),

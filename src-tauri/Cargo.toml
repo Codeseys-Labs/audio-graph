@@ -440,6 +440,7 @@ sentry = { version = "0.48.3", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+libc = "0.2"
 tauri = { version = "2.11.0", features = ["test"] }
 serde-saphyr = "0.0.28"
 
