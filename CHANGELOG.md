@@ -191,6 +191,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   damaged file on every platform, also when it appears just before a save, and
   a write whose temporary file vanished reports an unavailable store instead of
   a missing credential (#541).
+- On Windows, a Credential Manager failure with access denied (5) or cancelled
+  (1223) now reports denied access or a cancelled operation instead of an
+  unexpected failure. Saved keys are read and written as before (#541).
 - Deleting a credential records its deletion before touching the keychain or
   the legacy `credentials.yaml`, so a delete reported as done never comes back
   on the next load. A delete the keychain refuses now reports a warning while

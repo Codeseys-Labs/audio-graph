@@ -222,6 +222,18 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo audit
 
+      # cargo-audit skips a package whose lock entry has no registry source,
+      # so the step above cannot see an advisory against the vendored
+      # windows-native-keyring-store (#541). Audit a copy of the lock in which
+      # that one entry's registry lines are restored.
+      - name: Cargo audit (vendored crate as published)
+        working-directory: audio-graph/src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ../scripts/audit-vendored-lock.py > "$RUNNER_TEMP/Cargo.lock"
+          cargo audit --file "$RUNNER_TEMP/Cargo.lock"
+
       # `ignore` in audit.toml is an unconditional advisory-ID suppression, so a
       # stanza whose justification is "this package is unreachable" would keep
       # passing after the package became reachable. The RUSTSEC-2026-0235
@@ -310,6 +322,7 @@ jobs:
         working-directory: audio-graph
         # The legacy backend downcasts keyring's boxed platform errors; a
         # second resolved copy would turn every mapped code into the fallback.
+        # Also pins the vendored Windows store (#541) to its reviewed source.
         run: python3 scripts/check-credential-error-types.py
 
       - name: Cargo check
