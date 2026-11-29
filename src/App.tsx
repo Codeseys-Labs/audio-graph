@@ -168,7 +168,10 @@ import type { AppSettings, CredentialPresence, ModelStatus } from "./types";
 // planned-route chip can read the SAME predicate this probe uses — see
 // `utils/durableRoute.ts`'s doc comment.
 import { hasConfiguredDurableNotesRoute } from "./utils/durableRoute";
-import { syncKeychainUnavailableNotice } from "./utils/keychainUnavailableNotice";
+import {
+  syncKeychainUnavailableNotice,
+  useKeychainUnavailableNoticeShown,
+} from "./utils/keychainUnavailableNotice";
 import "./styles/index.css";
 
 import {
@@ -867,6 +870,10 @@ function App() {
   // re-probe during this session — the user can reach the same UI via
   // Settings when they're ready.
   const [expressSetupVisible, setExpressSetupVisible] = useState(false);
+  // A Settings presence read can report the keychain unavailable after the
+  // startup probe saw it available. Saved keys may then be hidden, so the
+  // first-run offer waits until the notice clears or the user dismisses it.
+  const keychainNoticeShown = useKeychainUnavailableNoticeShown();
   // Post-Express hand-off nudge (B20). Shown once, after the quickstart is
   // dismissed, to point the user at "select a source → Start". Dismissible
   // and non-recurring (localStorage show-once).
@@ -1280,8 +1287,8 @@ function App() {
       {shortcutsOpen && <ShortcutsHelpModal onClose={closeShortcuts} />}
 
       {/* First-time quickstart — suppressed once Settings is open so the
-          two modals don't stack. */}
-      {expressSetupVisible && !settingsOpen && (
+          two modals don't stack, and while the keychain notice is showing. */}
+      {expressSetupVisible && !settingsOpen && !keychainNoticeShown && (
         <Suspense fallback={null}>
           <ExpressSetup
             onDismiss={dismissExpressSetup}

@@ -12,6 +12,16 @@ const NOTICE_ID = "keychain-unavailable";
  * reporting that. An unchanged notice stays as it is, so a refresh does not
  * announce it again.
  */
+/**
+ * True while the notice is showing. Settings can raise it after startup, so
+ * first-run setup reads this and not only the startup probe's answer.
+ */
+export function useKeychainUnavailableNoticeShown(): boolean {
+  return useAudioGraphStore((state) =>
+    state.notifications.some(({ id }) => id === NOTICE_ID),
+  );
+}
+
 export function syncKeychainUnavailableNotice(
   keychainUnavailable: RuntimeDiagnostic | null,
 ): void {

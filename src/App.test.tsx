@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import i18n from "./i18n";
 import { useAudioGraphStore } from "./store";
+import { syncKeychainUnavailableNotice } from "./utils/keychainUnavailableNotice";
 
 // App mounts several heavy/async children (settings & sessions modals) that
 // are irrelevant to the B20 hand-off orchestration under test. Stub them so
@@ -1265,6 +1266,36 @@ describe("App — probe-failure Get-started fallback (fbf0 / A3)", () => {
     await expect(
       screen.findByRole("dialog", { name: /quick setup/i }, { timeout: 500 }),
     ).rejects.toThrow();
+  });
+
+  it("closes first-run setup while a later read reports the keychain unavailable, and reopens it once that clears", async () => {
+    // Startup sees the keychain available and no keys, so setup opens.
+    mockCredentialPresence();
+    render(<App />);
+    const setup = { name: /quick setup/i };
+    expect(await screen.findByRole("dialog", setup)).toBeInTheDocument();
+
+    // A Settings presence read is the other caller of this sync.
+    act(() =>
+      syncKeychainUnavailableNotice({
+        kind: "credential",
+        detail: {
+          code: "locked",
+          retryable: true,
+          recovery_action: "unlock_store",
+        },
+      }),
+    );
+    expect(
+      screen.getByText(/system keychain is unavailable/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", setup)).not.toBeInTheDocument();
+
+    act(() => syncKeychainUnavailableNotice(null));
+    expect(await screen.findByRole("dialog", setup)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/system keychain is unavailable/i),
+    ).not.toBeInTheDocument();
   });
 
   it("shows a repair hint (not the first-run card) when saved credentials are unreadable", async () => {
