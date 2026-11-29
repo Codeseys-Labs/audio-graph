@@ -57,6 +57,18 @@ impl ProjectionSchedulers {
         (token, decisions)
     }
 
+    // Publication checks this under the scheduler lock before submitting a
+    // patch to the canonical writer, even if the status observer is delayed.
+    pub(super) fn stop_deadline_elapsed(&self, kind: &ProjectionKind) -> bool {
+        self.stop_pass.as_ref().is_some_and(|pass| {
+            let i = match kind {
+                ProjectionKind::Notes => 0,
+                ProjectionKind::Graph => 1,
+            };
+            pass.status[i] == StopCoverage::Pending && std::time::Instant::now() >= pass.deadline
+        })
+    }
+
     pub(crate) fn admit_stop_job(&mut self, job: &ProjectionJob) -> bool {
         if !self.owns_in_flight(&job.kind, &job.id, &job.session_id) {
             return false;

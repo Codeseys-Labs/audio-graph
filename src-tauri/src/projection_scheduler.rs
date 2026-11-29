@@ -1290,6 +1290,9 @@ impl ProjectionSchedulers {
     }
 
     pub fn owns_in_flight(&self, kind: &ProjectionKind, job_id: &str, session_id: &str) -> bool {
+        if self.stop_deadline_elapsed(kind) {
+            return false;
+        }
         match kind {
             ProjectionKind::Notes => self.notes.owns_in_flight(job_id, session_id),
             ProjectionKind::Graph => self.graph.owns_in_flight(job_id, session_id),
