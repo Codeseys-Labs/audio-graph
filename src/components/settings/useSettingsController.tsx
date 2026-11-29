@@ -16,6 +16,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { safeInvoke as invoke } from "../../analytics/safeInvoke";
+import type { RuntimeDiagnostic } from "../../generated/runtimeDiagnostic";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useAudioGraphStore } from "../../store";
 import type {
@@ -39,6 +40,10 @@ import {
   errorToMessage,
   notifyCredentialWarning,
 } from "../../utils/errorToMessage";
+import {
+  keychainUnavailableNoticeShown,
+  syncKeychainUnavailableNotice,
+} from "../../utils/keychainUnavailableNotice";
 import type { AcceleratorPreset } from "../../utils/openrouterCatalog";
 import Icon from "../Icon";
 import type { CredentialPresenceLookup } from "../ProviderReadinessPanel";
@@ -393,6 +398,22 @@ async function saveCredentialIfPresent(
 ): Promise<void> {
   if (!value.trim()) return;
   await useAudioGraphStore.getState().saveCredential(key, value);
+}
+
+/**
+ * Presence rows. While the keychain-unavailable notice is up, read them with
+ * diagnostics too, so the notice clears once the keychain is back.
+ */
+async function loadCredentialPresence(): Promise<CredentialPresence[]> {
+  if (!keychainUnavailableNoticeShown()) {
+    return invoke<CredentialPresence[]>("load_credential_presence_cmd");
+  }
+  const response = await invoke<{
+    presence: CredentialPresence[];
+    keychain_unavailable: RuntimeDiagnostic | null;
+  }>("load_credential_presence_cmd", { includeDiagnostics: true });
+  syncKeychainUnavailableNotice(response.keychain_unavailable);
+  return response.presence;
 }
 
 function credentialPresenceFromEntries(
@@ -2190,9 +2211,7 @@ export function useSettingsController() {
 
   const refreshCredentialPresence = async () => {
     try {
-      const presence = await invoke<CredentialPresence[]>(
-        "load_credential_presence_cmd",
-      );
+      const presence = await loadCredentialPresence();
       setProviderReadinessError(null);
       setCredentialPresence(credentialPresenceFromEntries(presence));
     } catch (e) {
@@ -2976,9 +2995,7 @@ export function useSettingsController() {
     // readback.
     (async () => {
       try {
-        const presence = await invoke<CredentialPresence[]>(
-          "load_credential_presence_cmd",
-        );
+        const presence = await loadCredentialPresence();
         if (!cancelled) {
           setCredentialPresence(credentialPresenceFromEntries(presence));
         }

@@ -168,6 +168,7 @@ import type { AppSettings, CredentialPresence, ModelStatus } from "./types";
 // planned-route chip can read the SAME predicate this probe uses — see
 // `utils/durableRoute.ts`'s doc comment.
 import { hasConfiguredDurableNotesRoute } from "./utils/durableRoute";
+import { syncKeychainUnavailableNotice } from "./utils/keychainUnavailableNotice";
 import "./styles/index.css";
 
 import {
@@ -980,9 +981,7 @@ function App() {
       }>("load_credential_presence_cmd", { includeDiagnostics: true });
       const store = useAudioGraphStore.getState();
       const warningId = "legacy-credential-file";
-      const keychainNoticeId = "keychain-unavailable";
       store.dismissNotification(warningId);
-      store.dismissNotification(keychainNoticeId);
       if (warning) {
         store.notify({
           id: warningId,
@@ -993,20 +992,7 @@ function App() {
           }),
         });
       }
-      // File-fallback mode with an unavailable keychain: the keys may still be
-      // in the keychain, so an empty file is not a first run.
-      if (keychainUnavailable) {
-        store.notify({
-          id: keychainNoticeId,
-          sticky: true,
-          severity: "warning",
-          message: t("onboarding.keychainUnavailable", {
-            reason: t(
-              runtimeDiagnosticPresentation(keychainUnavailable).translationKey,
-            ),
-          }),
-        });
-      }
+      syncKeychainUnavailableNotice(keychainUnavailable);
       // SHELL-R3 (plan §R3, ADR-0046): persisted (not just a local variable)
       // so NowStrip's planned-route chip can call the SAME
       // `hasConfiguredDurableNotesRoute` read this probe performs, rather

@@ -469,10 +469,19 @@ struct CredentialMigrationState {
     /// Native writes supersede these legacy file entries until cleanup succeeds.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     superseded_keys: BTreeSet<String>,
+    /// Saved to the file while the keychain was unavailable, so the file holds
+    /// a newer value than any keychain copy until a load copies it across.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    file_fallback_keys: BTreeSet<String>,
 }
 
 impl CredentialMigrationState {
-    const FIELDS: &'static [&'static str] = &["migrated_keys", "deleted_keys", "superseded_keys"];
+    const FIELDS: &'static [&'static str] = &[
+        "migrated_keys",
+        "deleted_keys",
+        "superseded_keys",
+        "file_fallback_keys",
+    ];
 }
 
 impl std::fmt::Debug for CredentialStore {
@@ -627,6 +636,7 @@ impl CredentialMigrationState {
     fn mark_migrated(&mut self, key: &str) {
         if is_allowed_key(key) {
             self.deleted_keys.remove(key);
+            self.file_fallback_keys.remove(key);
             self.migrated_keys.insert(key.to_string());
         }
     }
@@ -634,6 +644,7 @@ impl CredentialMigrationState {
     fn mark_deleted(&mut self, key: &str) {
         if is_allowed_key(key) {
             self.migrated_keys.remove(key);
+            self.file_fallback_keys.remove(key);
             self.deleted_keys.insert(key.to_string());
         }
     }
@@ -648,9 +659,10 @@ impl CredentialMigrationState {
         }
     }
 
+    /// A file-fallback write keeps its marker: its keychain copy is stale.
     fn mark_present_keys(&mut self, store: &CredentialStore) {
         for &key in ALLOWED_CREDENTIAL_KEYS {
-            if store.is_present(key).unwrap_or(false) {
+            if store.is_present(key).unwrap_or(false) && !self.file_fallback_keys.contains(key) {
                 self.mark_migrated(key);
             }
         }
@@ -680,6 +692,7 @@ impl CredentialMigrationState {
                 self.migrated_keys.remove(key);
                 self.deleted_keys.remove(key);
                 self.superseded_keys.remove(key);
+                self.file_fallback_keys.insert(key.to_owned());
             }
         }
     }
@@ -930,31 +943,9 @@ impl CredentialMigrationStateBackend {
         })
     }
 
-    fn mark_imported_keys(&self, keys: &[&str]) -> Result<(), LegacyCredentialError> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        self.update(|state| {
-            for key in keys {
-                state.mark_migrated(key);
-            }
-            Ok(())
-        })
-    }
-
     fn mark_store_snapshot(&self, store: &CredentialStore) -> Result<(), LegacyCredentialError> {
         self.update(|state| {
             state.mark_store_snapshot(store);
-            Ok(())
-        })
-    }
-
-    fn mark_present_keys(&self, store: &CredentialStore) -> Result<(), LegacyCredentialError> {
-        if store.present_count() == 0 {
-            return Ok(());
-        }
-        self.update(|state| {
-            state.mark_present_keys(store);
             Ok(())
         })
     }
@@ -1224,14 +1215,33 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
 
         match self.keychain.load() {
             Ok(mut store) => {
-                let state = self.state.load()?;
+                let mut state = self.state.load()?;
                 state.clear_deleted_keys(&mut store)?;
                 let mut key_sources =
                     credential_source_map_from_store(&store, self.keychain.source_label());
-                if let Err(error) = self.state.mark_present_keys(&store) {
-                    log::warn!("Credential presence bookkeeping deferred: {error}");
+                // A failed import still reads from the file: in pure keychain
+                // mode that is the legacy file, not a fallback.
+                let unimported = if self.fallback_to_yaml {
+                    "file_fallback"
+                } else {
+                    self.yaml.source_label()
+                };
+                let file_store = self.yaml.load_secondary();
+                self.promote_file_fallback_writes(
+                    &mut store,
+                    &mut state,
+                    file_store.as_ref().ok(),
+                    &mut key_sources,
+                    unimported,
+                )?;
+                if store.present_count() > 0 {
+                    self.record(
+                        &mut state,
+                        "Credential presence bookkeeping deferred",
+                        |state| state.mark_present_keys(&store),
+                    );
                 }
-                let mut file_store = match self.yaml.load_secondary() {
+                let mut file_store = match file_store {
                     Ok(file_store) => file_store,
                     Err(warning) => {
                         let mut snapshot = CredentialSnapshot::with_key_sources(
@@ -1254,19 +1264,20 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
                 let imported_keys =
                     self.keychain
                         .import_missing_from_yaml(&mut store, &file_store, &state)?;
-                if let Err(error) = self.state.mark_imported_keys(&imported_keys) {
-                    log::warn!("Credential import bookkeeping deferred: {error}");
+                if !imported_keys.is_empty() {
+                    self.record(
+                        &mut state,
+                        "Credential import bookkeeping deferred",
+                        |state| {
+                            for key in &imported_keys {
+                                state.mark_migrated(key);
+                            }
+                        },
+                    );
                 }
                 for key in imported_keys {
                     key_sources.insert(key, "imported_file");
                 }
-                // A failed import still reads from the file: in pure keychain
-                // mode that is the legacy file, not a fallback.
-                let unimported = if self.fallback_to_yaml {
-                    "file_fallback"
-                } else {
-                    self.yaml.source_label()
-                };
                 for &key in ALLOWED_CREDENTIAL_KEYS {
                     if store.is_present(key)? {
                         key_sources.entry(key).or_insert(unimported);
@@ -1302,6 +1313,72 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Apply `change` to this load's view of the state and to the state file,
+    /// so the rest of the load decides on what it has just recorded.
+    fn record(
+        &self,
+        state: &mut CredentialMigrationState,
+        deferred: &str,
+        change: impl Fn(&mut CredentialMigrationState),
+    ) {
+        change(state);
+        if let Err(error) = self.state.update(|disk| {
+            change(disk);
+            Ok(())
+        }) {
+            log::warn!("{deferred}: {error}");
+        }
+    }
+
+    /// A value saved to the file while the keychain was unavailable is newer
+    /// than the keychain's copy: serve it, and copy it into the keychain so the
+    /// stale copy cannot win later. While the file cannot be read the key is
+    /// missing, never stale. A file that no longer holds the key leaves the
+    /// keychain's value standing.
+    fn promote_file_fallback_writes(
+        &self,
+        store: &mut CredentialStore,
+        state: &mut CredentialMigrationState,
+        file_store: Option<&CredentialStore>,
+        key_sources: &mut BTreeMap<&'static str, &'static str>,
+        unimported: &'static str,
+    ) -> Result<(), LegacyCredentialError> {
+        for &key in ALLOWED_CREDENTIAL_KEYS {
+            if !state.file_fallback_keys.contains(key) || state.is_deleted(key) {
+                continue;
+            }
+            let Some(file_store) = file_store else {
+                set_field(store, key, None)?;
+                key_sources.remove(key);
+                continue;
+            };
+            let Some(newer) = file_store
+                .get(key)?
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                self.record(state, "Credential fallback bookkeeping deferred", |state| {
+                    state.file_fallback_keys.remove(key);
+                });
+                continue;
+            };
+            set_field(store, key, Some(newer.to_owned()))?;
+            match self.keychain.set(key, newer) {
+                Ok(()) => {
+                    self.record(state, "Credential fallback bookkeeping deferred", |state| {
+                        state.mark_migrated(key)
+                    });
+                    key_sources.insert(key, "imported_file");
+                }
+                Err(error) => {
+                    log::warn!("Credential fallback import deferred: {error}");
+                    key_sources.insert(key, unimported);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_filtered_yaml_fallback(&self) -> Result<CredentialStore, LegacyCredentialError> {
@@ -1434,6 +1511,16 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
                 }
                 if state.is_deleted(key) {
                     return Ok(None);
+                }
+                if state.file_fallback_keys.contains(key) {
+                    // Saved to the file while the keychain was unavailable:
+                    // newer than the keychain's copy, which must not stand in.
+                    let Ok(file) = self.yaml.load_secondary() else {
+                        return Ok(None);
+                    };
+                    if let Some(newer) = file.get(key)?.map(str::trim).filter(|v| !v.is_empty()) {
+                        return Ok(Some(newer.to_owned()));
+                    }
                 }
                 // An existing native value only takes a file override after migration.
                 // A missing native value only imports an untracked file entry.
@@ -4045,7 +4132,6 @@ mod tests {
                 &state.load().unwrap(),
             )
             .unwrap();
-        state.mark_imported_keys(&imported).unwrap();
 
         assert_eq!(fake.value("openai_api_key").as_deref(), Some("sk-keychain"));
         assert_eq!(fake.value("deepgram_api_key").as_deref(), Some("dg-yaml"));
@@ -4461,7 +4547,11 @@ mod tests {
         let blocked = dir.join("state.yaml.tmp");
         fs::create_dir(&blocked).unwrap();
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        assert!(backend.delete_with_warning("openai_api_key").is_err());
+        assert_closed(
+            backend.delete_with_warning("openai_api_key").unwrap_err(),
+            Code::LegacyCleanupRequired,
+            &["canary-larch"],
+        );
         fs::remove_dir(&blocked).unwrap();
         assert_eq!(
             fake.value("openai_api_key").as_deref(),
@@ -4577,7 +4667,11 @@ mod tests {
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         let blocked = dir.join("state.yaml.tmp");
         fs::create_dir(&blocked).unwrap();
-        assert!(locked.delete_with_warning("openai_api_key").is_err());
+        assert_closed(
+            locked.delete_with_warning("openai_api_key").unwrap_err(),
+            Code::LegacyCleanupRequired,
+            &["canary-larch"],
+        );
         fs::remove_dir(&blocked).unwrap();
         assert_eq!(
             locked.load().unwrap().openai_api_key.as_deref(),
@@ -4672,79 +4766,279 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// What a healthy keychain-mode and file-mode save, load and delete round
-    /// trip leaves on disk, and what the snapshot shows after each step.
-    fn healthy_round_trip() -> Vec<String> {
+    /// `openai_api_key` holds "old" in the keychain. While the keychain is
+    /// unavailable the user saves "new", after deleting the key first when
+    /// `delete_first`. The returned backend is a fresh instance over the same
+    /// files with the keychain back, so it also stands for a restart between
+    /// the save and the unlock.
+    fn saved_while_the_keychain_was_unavailable(
+        delete_first: bool,
+    ) -> (
+        PathBuf,
+        FakeKeychainStore,
+        DefaultCredentialBackend<FakeKeychainStore>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("canary-rowan-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let yaml = YamlCredentialBackend::with_path(dir.join("credentials.yaml"));
+        let state = CredentialMigrationStateBackend::with_path(dir.join("state.yaml"));
+        let keychain = FakeKeychainStore::default();
+        let unlocked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
+            yaml: yaml.clone(),
+            state: state.clone(),
+            file_backend: false,
+            fallback_to_yaml: true,
+        };
+        assert_eq!(
+            unlocked
+                .set_with_warning("openai_api_key", "canary-rowan-old")
+                .unwrap(),
+            None
+        );
+        let locked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(FakeUnavailableKeychainStore),
+            yaml,
+            state,
+            file_backend: false,
+            fallback_to_yaml: true,
+        };
+        if delete_first {
+            assert_eq!(locked.delete_with_warning("openai_api_key").unwrap(), None);
+            assert_eq!(locked.get("openai_api_key").unwrap(), None);
+        }
+        assert_eq!(
+            locked
+                .set_with_warning("openai_api_key", "canary-rowan-new")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            locked.get("openai_api_key").unwrap().as_deref(),
+            Some("canary-rowan-new")
+        );
+        assert_eq!(
+            keychain.value("openai_api_key").as_deref(),
+            Some("canary-rowan-old")
+        );
+        let unlocked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
+            ..unlocked
+        };
+        (dir, keychain, unlocked)
+    }
+
+    #[test]
+    fn a_value_saved_while_the_keychain_was_unavailable_wins_the_first_get_after_unlock() {
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for delete_first in [true, false] {
+            let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(delete_first);
+            assert_eq!(
+                unlocked.get("openai_api_key").unwrap().as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert_eq!(
+                unlocked.load().unwrap().openai_api_key.as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert_eq!(
+                keychain.value("openai_api_key").as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert_eq!(
+                unlocked.get("openai_api_key").unwrap().as_deref(),
+                Some("canary-rowan-new")
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
+    }
+
+    #[test]
+    fn a_value_saved_while_the_keychain_was_unavailable_wins_the_first_load_after_unlock() {
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for delete_first in [true, false] {
+            let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(delete_first);
+            let snapshot = unlocked.load_with_source().unwrap();
+            assert_eq!(
+                snapshot.store.openai_api_key.as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert_eq!(snapshot.source_for("openai_api_key"), "imported_file");
+            // The stale copy is replaced, so it cannot win any later read.
+            assert_eq!(
+                keychain.value("openai_api_key").as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert!(unlocked.state.load().unwrap().file_fallback_keys.is_empty());
+            assert_eq!(
+                unlocked.get("openai_api_key").unwrap().as_deref(),
+                Some("canary-rowan-new")
+            );
+            assert_eq!(
+                unlocked.load().unwrap().openai_api_key.as_deref(),
+                Some("canary-rowan-new")
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
+    }
+
+    #[test]
+    fn a_value_saved_while_the_keychain_was_unavailable_is_missing_not_stale_while_unreadable() {
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(false);
+        let original = fs::read(dir.join("credentials.yaml")).unwrap();
+        fs::write(dir.join("credentials.yaml"), "canary-rowan-prose").unwrap();
+        assert_eq!(unlocked.get("openai_api_key").unwrap(), None);
+        let snapshot = unlocked.load_with_source().unwrap();
+        assert_eq!(snapshot.source_for("openai_api_key"), "missing");
+        assert_eq!(
+            snapshot.legacy_file_warning,
+            Some(LegacyCredentialError(Code::CorruptRecord))
+        );
+        assert_eq!(
+            keychain.value("openai_api_key").as_deref(),
+            Some("canary-rowan-old")
+        );
+        fs::write(dir.join("credentials.yaml"), original).unwrap();
+        assert_eq!(
+            unlocked.load().unwrap().openai_api_key.as_deref(),
+            Some("canary-rowan-new")
+        );
+        assert_eq!(
+            keychain.value("openai_api_key").as_deref(),
+            Some("canary-rowan-new")
+        );
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_fallback_save_cut_off_before_its_marker_still_wins_after_unlock() {
+        let dir = std::env::temp_dir().join(format!("canary-rowan-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let keychain = FakeKeychainStore::default();
+        let unlocked = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
+            yaml: YamlCredentialBackend::with_path(dir.join("credentials.yaml")),
+            state: CredentialMigrationStateBackend::with_path(dir.join("state.yaml")),
+            file_backend: false,
+            fallback_to_yaml: true,
+        };
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_eq!(
+            unlocked
+                .set_with_warning("openai_api_key", "canary-rowan-old")
+                .unwrap(),
+            None
+        );
+        // The fallback save wrote the file, then stopped before its marker.
+        fs::write(
+            dir.join("credentials.yaml"),
+            "openai_api_key: canary-rowan-new\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unlocked.get("openai_api_key").unwrap().as_deref(),
+            Some("canary-rowan-new")
+        );
+        let snapshot = unlocked.load_with_source().unwrap();
+        assert_eq!(
+            snapshot.store.openai_api_key.as_deref(),
+            Some("canary-rowan-new")
+        );
+        assert_eq!(snapshot.source_for("openai_api_key"), "file_override");
+        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What healthy keychain, `keychain_with_file_fallback` and file mode load,
+    /// save, delete and re-save round trips leave on disk, and what the
+    /// snapshot and `get` show after each step. `check` sees every snapshot.
+    fn healthy_round_trip(check: impl Fn(&CredentialSnapshot)) -> Vec<String> {
         let dir = std::env::temp_dir().join(format!("round-trip-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
         let read = |path: &Path| fs::read_to_string(path).unwrap_or_else(|_| "<absent>".into());
         let yaml_path = dir.join("credentials.yaml");
         let state_path = dir.join("credentials-state.yaml");
-        fs::write(&yaml_path, "gemini_api_key: round-trip-legacy\n").unwrap();
-        let fake = FakeKeychainStore::default();
-        let keychain = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(fake.clone()),
-            yaml: YamlCredentialBackend::with_path(&yaml_path),
-            state: CredentialMigrationStateBackend::with_path(&state_path),
-            file_backend: false,
-            fallback_to_yaml: false,
-        };
-        let mut steps = Vec::new();
         let record = |label: &str, backend: &DefaultCredentialBackend<FakeKeychainStore>| {
             let snapshot = backend.load_with_source().unwrap();
+            check(&snapshot);
+            let values: Vec<String> = ALLOWED_CREDENTIAL_KEYS
+                .iter()
+                .filter_map(|&key| {
+                    let value = snapshot.store.get(key).unwrap()?;
+                    Some(format!("{key}={value}"))
+                })
+                .collect();
+            let gets: Vec<String> = ALLOWED_CREDENTIAL_KEYS
+                .iter()
+                .filter_map(|&key| Some(format!("{key}={}", backend.get(key).unwrap()?)))
+                .collect();
             format!(
-                "{label}\nsource: {}\npresence: {}\nyaml:\n{}\nstate:\n{}",
+                "{label}\nsource: {}\npresence: {}\nlegacy_file_warning: {:?}\nvalues: {values:?}\nget: {gets:?}\nyaml:\n{}\nstate:\n{}",
                 snapshot.source,
                 serialize_smoke_presence(&snapshot),
+                snapshot.legacy_file_warning,
                 read(&yaml_path),
                 read(&state_path),
             )
         };
-        steps.push(record("keychain load", &keychain));
-        assert_eq!(
-            keychain
-                .set_with_warning("openai_api_key", "round-trip-value")
-                .unwrap(),
-            None
-        );
-        steps.push(record("keychain save", &keychain));
-        keychain.delete("openai_api_key").unwrap();
-        steps.push(record("keychain delete", &keychain));
-        keychain.delete("gemini_api_key").unwrap();
-        steps.push(record("keychain delete imported", &keychain));
-        steps.push(format!(
-            "keychain values: {:?}",
-            fake.values.borrow().keys().collect::<Vec<_>>()
-        ));
-        fs::remove_dir_all(&dir).unwrap();
-
-        fs::create_dir_all(&dir).unwrap();
-        let file = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore::default()),
-            yaml: YamlCredentialBackend::with_path(&yaml_path),
-            state: CredentialMigrationStateBackend::with_path(&state_path),
-            file_backend: true,
-            fallback_to_yaml: false,
-        };
-        assert_eq!(
-            file.set_with_warning("openai_api_key", "round-trip-value")
-                .unwrap(),
-            None
-        );
-        steps.push(record("file save", &file));
-        file.delete("openai_api_key").unwrap();
-        steps.push(record("file delete", &file));
-        fs::remove_dir_all(&dir).unwrap();
+        let mut steps = Vec::new();
+        for (mode, file_backend, fallback_to_yaml) in [
+            ("keychain", false, false),
+            ("keychain_with_file_fallback", false, true),
+            ("file", true, false),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            if !file_backend {
+                fs::write(&yaml_path, "gemini_api_key: round-trip-legacy\n").unwrap();
+            }
+            let fake = FakeKeychainStore::default();
+            let backend = DefaultCredentialBackend {
+                keychain: KeychainCredentialBackend::with_store(fake.clone()),
+                yaml: YamlCredentialBackend::with_path(&yaml_path),
+                state: CredentialMigrationStateBackend::with_path(&state_path),
+                file_backend,
+                fallback_to_yaml,
+            };
+            steps.push(record(&format!("{mode} load"), &backend));
+            assert_eq!(
+                backend
+                    .set_with_warning("openai_api_key", "round-trip-value")
+                    .unwrap(),
+                None
+            );
+            steps.push(record(&format!("{mode} save"), &backend));
+            backend.delete("openai_api_key").unwrap();
+            steps.push(record(&format!("{mode} delete"), &backend));
+            assert_eq!(
+                backend
+                    .set_with_warning("openai_api_key", "round-trip-again")
+                    .unwrap(),
+                None
+            );
+            steps.push(record(&format!("{mode} re-save"), &backend));
+            if !file_backend {
+                backend.delete("gemini_api_key").unwrap();
+                steps.push(record(&format!("{mode} delete imported"), &backend));
+            }
+            steps.push(format!("{mode} keychain: {:?}", fake.values.borrow()));
+            fs::remove_dir_all(&dir).unwrap();
+        }
         steps
     }
 
     #[test]
     fn a_healthy_round_trip_matches_master_on_disk_and_in_the_snapshot() {
-        // Recorded from `master` at 90c4be9 before the #546 changes.
-        let recorded: String = healthy_round_trip()
-            .iter()
-            .map(|step| format!("=====\n{step}\n"))
-            .collect();
+        // Recorded by running `healthy_round_trip(|_| {})` on `master` at
+        // da28706, before the #546 changes.
+        let recorded: String = healthy_round_trip(|snapshot| {
+            assert_eq!(snapshot.keychain_unavailable, None);
+        })
+        .iter()
+        .map(|step| format!("=====\n{step}\n"))
+        .collect();
         assert_eq!(recorded, include_str!("healthy_round_trip.golden"));
     }
 }

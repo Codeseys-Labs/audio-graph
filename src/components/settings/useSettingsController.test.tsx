@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../../i18n";
 import { deferred } from "../../session/reviewTestUtils";
 import { useAudioGraphStore } from "../../store";
 import type {
@@ -1295,5 +1296,115 @@ describe("useSettingsController — a credential write fences readiness", () => 
     // The key that did land is checked: its verdict replaces the old "ready".
     await waitFor(() => expect(shown()?.status).toBe("error"));
     expect(readinessCalls()).toBeGreaterThan(before);
+  });
+});
+
+describe("useSettingsController — keychain-unavailable notice", () => {
+  const LOCKED = {
+    kind: "credential",
+    detail: {
+      code: "locked",
+      retryable: true,
+      recovery_action: "unlock_store",
+    },
+  };
+  const noticeIds = () =>
+    useAudioGraphStore.getState().notifications.map(({ id }) => id);
+  const answerPresence = (keychainUnavailable: typeof LOCKED | null) =>
+    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "load_credential_presence_cmd") {
+        return args
+          ? {
+              presence: [
+                {
+                  key: "openrouter_api_key",
+                  present: true,
+                  source: "file_fallback",
+                },
+              ],
+              legacy_file_warning: null,
+              keychain_unavailable: keychainUnavailable,
+            }
+          : [];
+      }
+      if (cmd === "get_provider_readiness_cmd") return [];
+      return undefined;
+    });
+
+  const seedNotice = (message: string) =>
+    useAudioGraphStore.setState({
+      notifications: [
+        {
+          id: "keychain-unavailable",
+          severity: "warning",
+          message,
+          sticky: true,
+          createdAt: 0,
+        },
+      ],
+    } as never);
+
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    const { notify, dismissNotification } =
+      useAudioGraphStore.getInitialState();
+    useAudioGraphStore.setState({
+      settings: openrouterSettings(),
+      saveSettings: vi.fn(async () => {}),
+      notify,
+      dismissNotification,
+    } as never);
+    seedNotice("keychain unavailable");
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+    useAudioGraphStore.setState({ settings: null, notifications: [] } as never);
+  });
+
+  it("clears the notice once presence no longer reports the keychain unavailable", async () => {
+    answerPresence(null);
+    renderHook(() => useSettingsController());
+    await waitFor(() => expect(noticeIds()).toEqual([]));
+    expect(mockedInvoke).toHaveBeenCalledWith("load_credential_presence_cmd", {
+      includeDiagnostics: true,
+    });
+  });
+
+  it("keeps an unchanged notice, without announcing it again, while the keychain stays unavailable", async () => {
+    const message = i18n.t("onboarding.keychainUnavailable", {
+      reason: i18n.t("runtimeDiagnostics.credential.locked"),
+    });
+    seedNotice(message);
+    const seeded = useAudioGraphStore.getState().notifications;
+    answerPresence(LOCKED);
+    const view = renderHook(() => useSettingsController());
+    // Presence lands after the notice sync, so the sync has run by then.
+    await waitFor(() =>
+      expect(view.result.current.credentialPresence).toHaveProperty(
+        "openrouter_api_key",
+      ),
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("load_credential_presence_cmd", {
+      includeDiagnostics: true,
+    });
+    expect(useAudioGraphStore.getState().notifications).toBe(seeded);
+  });
+
+  it("refreshes a notice whose text no longer matches", async () => {
+    answerPresence(LOCKED);
+    renderHook(() => useSettingsController());
+    await waitFor(() =>
+      expect(
+        useAudioGraphStore
+          .getState()
+          .notifications.map(({ message }) => message),
+      ).toEqual([
+        i18n.t("onboarding.keychainUnavailable", {
+          reason: i18n.t("runtimeDiagnostics.credential.locked"),
+        }),
+      ]),
+    );
+    expect(noticeIds()).toEqual(["keychain-unavailable"]);
   });
 });
