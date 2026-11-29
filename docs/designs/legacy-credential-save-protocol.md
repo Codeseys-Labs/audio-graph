@@ -1,6 +1,6 @@
 # Legacy credential save and unlock protocol
 
-Status: proposal for review (#598), redrawn after the design review on #598. No code yet. This document is the table the code will be written to and the test plan that will hold it. Every order below has been run through the executable model in [`legacy-credential-save-protocol-model/`](legacy-credential-save-protocol-model/), policy `FINAL` in `candidate_v1.py`.
+Status: design for #598, documentation only. Redrawn after the design review on #598, then corrected once after two reviews of the redraw on #599. No code yet: the implementation is a later run on #598. This document is the table the code will be written to and the test plan that will hold it. Every order below has been run through the executable model in [`legacy-credential-save-protocol-model/`](legacy-credential-save-protocol-model/), policy `FINAL` in `candidate_v1.py`. What the model does not check is listed under Model results.
 
 Scope: `DefaultCredentialBackend` in `src-tauri/src/credentials/mod.rs`, in `os_keychain` and `keychain_with_file_fallback` modes. File-only mode (`credentials_yaml`) has one store and is out of scope. The credential v2 runtime (`service.rs`, `runtime.rs`, `adapters/`) is untouched.
 
@@ -44,7 +44,7 @@ A read returns a value, **absent**, or **unavailable**. First match wins:
 
 In `os_keychain` mode with the keychain unavailable, every read is unavailable and a load returns the keychain's error, as on master.
 
-Rule 4's last clause differs from the wording on #598 ("else the keychain's value"). With the keychain unavailable, an untracked key that is not in the file reads absent, not unavailable. Otherwise every key never saved (state A) would read unavailable whenever the keychain locks. #590 behaves the same way and shows the keychain-unavailable notice. The model encodes this clause.
+Rule 4's last clause differs from the wording on #598 ("else the keychain's value"). With the keychain unavailable, an untracked key that is not in the file reads absent, not unavailable. Otherwise every key never saved (state A) would read unavailable whenever the keychain locks. In `keychain_with_file_fallback` mode #590 behaves the same way and shows the keychain-unavailable notice. In `os_keychain` mode the clause never applies: master returns the keychain's error for every key and shows no notice, and so does this design. The model encodes this clause.
 
 Reads per state and view, in `keychain_with_file_fallback` mode:
 
@@ -62,20 +62,27 @@ Reads per state and view, in `keychain_with_file_fallback` mode:
 | SUP | keychain value or absent | keychain value or absent | unavailable | unavailable |
 | DEL | absent | absent | absent | absent |
 
-With both stores unavailable, a load fails with the file's code, as master does; `get` returns the result in the table.
+With both stores unavailable in fallback mode, a load fails with the file's code, as master does. `get` returns the per-key result instead:
+- absent for a deleted key;
+- the keychain's code for a migrated or superseded key;
+- the file's code for an untracked key.
 
-How a load reports a key that reads unavailable: the value is left out of the snapshot and its source is `error`, which the frontend already labels ("Credential store error"). The snapshot carries the reason as on #590: `legacy_file_warning` when the file is unreadable, `keychain_unavailable` when the keychain is. `get` returns the unavailable store's error.
+#590's `get` returns the file's error for every key there, deleted ones included (listed under Changes against #590).
+
+How a load reports a key that reads unavailable: the value is left out of the snapshot and its source is `error`, which the frontend already labels ("Credential store error"). That needs a change to `CredentialSnapshot::source_for` (see What the implementation must define). The snapshot carries the reason as on #590: `legacy_file_warning` when the file is unreadable, `keychain_unavailable` when the keychain is. `get` returns the unavailable store's error.
 
 ## Two classes of finding
 
-- **Safety (never allowed):** a read returns a value older than the committed one; or the value of a save that reported failure; or the value of a save that has not committed. Also, the committed value being in no store. `commit_unknown` is a third outcome, neither success nor failure: it is returned as an error, but after it a read may return the old value or the new one.
+- **Safety (never allowed):** a read returns a value older than the committed one; or the value of a save that reported failure; or the value of a save that has not committed. Also, the committed value being in no store.
 - **Availability (listed and judged):** a read changes between a value and unavailable or absent without a commit, or an operation is refused that #590 accepts.
+
+`commit_unknown` is neither success nor failure: **the outcome is indeterminate**. It is returned as an error. Until the next save or delete settles it, a read may return the previous value or the new one, and the previous value may no longer exist: a keychain overwrite that landed before its read back failed has already replaced it, and no write order avoids that for a single-store overwrite. The test oracle accepts either value after `commit_unknown`, including across a crash. State E is the exception, where a third value can appear (see The accepted residual).
 
 The model also records reads that return **absent while a committed value exists and the keychain is available**. It lists them separately: they hide the user's key. The final design has them only from state E.
 
 ## Save
 
-Each arrow is one single-store write. **Bold** marks the commit point. A failure before the commit point reports failure. A failure after it reports success, with a warning where #590 gives one.
+Each arrow is one single-store write. **Bold** marks the commit point. A failure before the commit point reports failure. A failure after it reports success; which steps after it can add a warning, and with which code, is set out under "The post-commit warning contract".
 
 ### Keychain available, file readable
 
@@ -99,7 +106,7 @@ A file with no entry for the key takes no F write. Each final state is the one #
 | Migrated (D, D equal, D empty, E, E empty) | S +superseded → **K := v** |
 | Untracked (A, B, C, C equal, C′) | Refused, nothing written. The error is the file's code. |
 
-`superseded` keeps a leftover file entry from being served once the file is readable again. The next load's housekeeping removes it.
+`superseded` keeps a leftover file entry from being served once the file is readable again. When the keychain holds a value, the next load's housekeeping removes the entry and the mark. With an empty keychain (D empty or E empty, saved with the keychain write then refused) the mark stays until the next save or delete.
 
 ### Keychain unavailable, `keychain_with_file_fallback` mode
 
@@ -114,22 +121,33 @@ The F write is a read-modify-write that keeps every other entry. With the file u
 
 ### A keychain write that fails
 
-- **Before the commit point** (B, C equal, C′, E and DEL), the keychain write is masked: by the file entry in B, C equal and C′, and in E once `S −migrated` has made it C′; by the tombstone in DEL. A refusal there, in `keychain_with_file_fallback` mode with the file readable, continues as the keychain-unavailable row for the state the stores are now in: the marks already written, not the starting state. Otherwise the save reports the keychain's error.
-- **At the commit point** (A, C, D, SUP, and the file-unreadable SUP and migrated rows), the backend reads the key back after an error, because a keychain can report an error for a write that landed:
-  - the key holds v: the write landed, and the operation continues as if it had succeeded;
-  - the key does not hold v: the write did not land, and it is handled as a refusal before the commit point;
-  - the read back fails: the save returns `commit_unknown` as an error, not as a warning, because the write may not have landed. The code already has copy in both languages and recovery action `reconcile`. Reads then return the old value or v, never a third. The next save or delete settles it.
+The design distinguishes two kinds of keychain failure:
+- **Known to have been blocked:** the keychain reported that it was locked (`locked`), or could not be reached before any request was sent: no session bus, no provider, no default keychain. The write was not made.
+- **Attempted, outcome unknown:** any other error from a write call, including a timeout or a lost reply, which `store_unavailable` also covers. A keychain can report an error for a write that landed. The implementation's error mapping must keep the two kinds apart; the closed code alone does not.
+
+What happens next depends on where the write sits:
+- **Before the commit point** (B, C equal, C′, E and DEL), the keychain write is masked either way: by the file entry in B, C equal and C′, and in E once `S −migrated` has made it C′; by the tombstone in DEL. The design does not read back here. In `keychain_with_file_fallback` mode with the file readable, the save continues as the keychain-unavailable row for the state the stores are now in: the marks already written, not the starting state. Otherwise the save reports the keychain's error.
+- **At the commit point** (A, C, D, SUP, and the file-unreadable SUP and migrated rows):
+  - A write known to have been blocked is handled as a refusal before the commit point, with no read back.
+  - Any other error is followed by a read back. If the key holds v, the write landed and the operation continues as if it had succeeded. If it does not, the write did not land and is handled as a refusal. If the read back fails, the save returns `commit_unknown` as an error, not as a warning. That code already has copy in both languages and recovery action `reconcile`. Reads then return the previous value or v until the next save or delete; outside state E, never a third value.
+
+The model follows the same split. A write that landed but reported an error before the commit point goes down the refusal path. An outage-blocked write at a commit point goes straight to refusal.
 
 The model shows why the read back is needed: without it, a keychain write that lands and reports an error is a safety finding from one fault in six states (see Model results). The read back is new behaviour on a live save path. Master reports the keychain's error whether or not the write landed. It is proposed here for acceptance on review.
 
 ### Marks a refused keychain write leaves behind
 
-There is no rollback. A rollback is one more write that can fail. The marks left behind are already classified, and the model checks that they read the same as the state before them:
-- **D plus `superseded`** (from `S +superseded`): reads the keychain's value in every view and mode, as D does. The next load's housekeeping turns it back into D.
+The table has no rollback step. A rollback is one more write that can fail. The marks left behind are classified. The model asserts that each reads no value other than the state before it did; where availability differs, it is listed here:
+- **D plus `superseded`** (from `S +superseded`), with a keychain value: reads the keychain's value in every view and mode, as D does. The next load's housekeeping turns it back into D.
+- **D empty plus `superseded`:** reads absent, as D empty does. It stays marked after a load, because housekeeping needs a keychain value to finish with.
 - **A plus `migrated`** (D empty, from `S +migrated`): never reads a value, as A never does. Two availability differences: with the file unreadable it reads absent instead of unavailable; with the keychain unavailable in fallback mode it reads unavailable instead of absent. Absent is A's committed state.
-- **E after `S −migrated`** is C′: it reads the file's value, which is E's committed value.
+- **C plus `migrated`** (D, from a refused C save): reads the keychain's value, which is C's. With the file unreadable it now reads that value instead of unavailable. With the keychain unavailable it reads unavailable instead of absent.
+- **E after `S −migrated`** is C′: it reads the file's value, which is E's committed value. With the file unreadable it reads unavailable instead of the keychain's value; with the keychain unavailable it reads the file's value instead of unavailable.
+- **E empty after `S −migrated`** is B, before the keychain write lands: the file's value with the file readable. With the file unreadable it reads unavailable where E empty read absent; with the keychain unavailable, the file's value instead of unavailable.
 
 In fallback mode with the file readable, the keychain refusal goes on to the fallback row, whose commit removes these marks.
+
+**Open, for the implementation run (#598):** should a refused keychain write in the file-unreadable migrated row remove `superseded` again? Leaving it is what loses a state E override for good (see The accepted residual). Removing it is one more write that can fail. This document does not decide it.
 
 ## Delete
 
@@ -137,13 +155,32 @@ Exactly #590's `delete_with_warning`, in both modes and whether or not the keych
 
 **S +deleted +superseded** (removing `migrated`) → F −entry → S −superseded, only if the file write succeeded → K delete.
 
-- A file write failure keeps `superseded` and still goes on to the keychain delete.
-- A keychain delete failure is a warning: the keychain's code in `os_keychain` mode; in fallback mode, `legacy_cleanup_required` if the file entry is still there, or no warning.
+- A file write failure keeps `superseded` and still goes on to the keychain delete. `clear_key` also fails when the file cannot be read, whether or not it holds an entry for the key.
+- A keychain delete failure is a warning. In `os_keychain` mode it carries the keychain's code. In fallback mode it is `legacy_cleanup_required` if the file cleanup failed, even when the unreadable file had no entry for the key, and no warning otherwise.
+- When the keychain delete succeeds, a failed file cleanup returns no warning.
 - Only a failure to write the tombstone is an error, and then nothing has changed.
+
+## The post-commit warning contract
+
+Every step after a commit point either succeeds or leaves a mark that keeps reads correct and is finished by a later load or save. So no step after the commit point turns a committed save into a failure. #590 already ignores `finish_superseded`'s result and returns `Ok(None)`.
+
+| Step after the commit point | On failure |
+|---|---|
+| `F −entry`, in every keychain-available row that has one | No warning. `superseded` keeps the leftover entry masked, and the next load with the keychain available removes it. |
+| `S −superseded` in the same rows | No warning. The key reads the keychain's value either way, and the next load finishes it. |
+| `S −superseded +migrated` in the SUP row | No warning. The key stays SUP and reads the keychain's value; the next load finishes it. |
+| Fallback rows | None: their commit is their last step. |
+| Delete | #590's warnings, unchanged (above). |
+
+This matters beyond the backend: two wrappers turn any warning into `Err`. They are `DefaultCredentialBackend::set`, used by `save_typesafe_credential_from_reader`, and `set_credential`, used by `settings::persist_inline_credentials`. A committed save must not come back as a failure through them, and with no post-commit warning it cannot.
+
+A state-file write blocked by a stale temp file that cannot be removed returns `legacy_cleanup_required` today, whose copy tells the user to remove legacy credentials. That is the wrong advice for a state-file problem. Before the commit point, the implementation reports the state file's own closed code from `io_error` instead.
 
 ## Load and `get`
 
 Reads follow the rule above. Housekeeping writes happen only with the keychain available and the file readable. In that view they never change what a read returns. After a later lock or file change, a read can differ between a value and unavailable or absent, as with #590's housekeeping; the model counts these as availability.
+
+The housekeeping a load does is chosen in the view it starts in. A later S write of the same load can land after the keychain has locked; the model reproduces this in a C equal load. It changes availability only: the key then reads unavailable, where C equal with the keychain locked reads the file's value.
 
 | State | Load writes | `get` writes |
 |---|---|---|
@@ -154,7 +191,9 @@ Reads follow the rule above. Housekeeping writes happen only with the keychain a
 | C′, E, E empty | none | none |
 | anything else | none | none |
 
-A load never promotes a file value into the keychain over an existing keychain value. It writes nothing for C′ or E. #590's load marks every key present in the keychain `migrated` before reading the file (`mark_present_keys`), even with the file unreadable. That turns C′ into E and E's override wins on the next read. The new load does not.
+A load never promotes a file value into the keychain over an existing keychain value. It writes nothing for C′ or E. #590's load marks every non-deleted key present in the keychain `migrated` before reading the file. `mark_present_keys` runs after `clear_deleted_keys`, and runs even with the file unreadable. That turns C′ into E, and E's override wins on the next read. The new load does not do this.
+
+#590 also runs `finish_superseded` for every `superseded` key, including one with an empty keychain. The new load writes nothing for SUP with an empty keychain.
 
 ### A partly locked keychain
 
@@ -166,13 +205,13 @@ So `get` can return a value that the same moment's load does not:
 - in fallback mode, the load reports unavailable for a migrated or superseded key, and absent for an untracked keychain-only key (C), where `get` returns the keychain's value;
 - in `os_keychain` mode, the load fails for every key.
 
-Two different values cannot occur: with the keychain unavailable, a read serves only the file entry that an untracked key's `get` serves too. The model asserts this over every reachable state and counts the differences above.
+Two different values cannot occur. With the keychain unavailable, a read serves only the file entry that an untracked key's `get` serves too. The model's check compares two projections of the same read function, so it cannot fail: it restates this rule and counts the differences above.
 
 ### The file unreadable and the keychain unavailable
 
 - In fallback mode, the load fails with the file's code, as master does.
 - In `os_keychain` mode, it fails with the keychain's code.
-- `get` in fallback mode returns the per-key result: absent for a deleted key, the unavailable store's error otherwise. In `os_keychain` mode it returns the keychain's error.
+- `get` in fallback mode returns the per-key result: absent for a deleted key, the keychain's code for a migrated or superseded key, the file's code for an untracked key. In `os_keychain` mode it returns the keychain's error.
 
 What the user sees today, and keeps seeing: the startup probe shows the Get-started fallback. With `corrupt_record` it shows the credential-file repair card, and with any other code the retry card. Nothing says the keychain is also unavailable. Missing copy is listed below; this PR adds no UI.
 
@@ -181,8 +220,8 @@ What the user sees today, and keeps seeing: the startup probe shows the Get-star
 - **SUP with an empty keychain:** reads absent, or unavailable with the keychain unavailable. The file entry is ignored. It is reached by a crash between `S +superseded` and `K := v` in a D empty save, where absent is the committed state. Load writes nothing for it; a save takes the SUP row.
 - **D empty:** reads absent, also with the file unreadable, and unavailable with the keychain unavailable. A save takes the D row.
 - **E empty** (a hand edit after the keychain entry went away): reads the file's value with the file readable. With it unreadable, it reads absent, part of the accepted residual. A save takes the E row.
-- **S unreadable:** every operation fails with S's code before writing anything. Load and `get` fail as on master. A save is refused where #590 writes the keychain first and returns a warning (listed below).
-- **S unwritable:** a refused S write before or at the commit point refuses the save. After it, the save succeeds with a warning.
+- **S unreadable:** every operation reads S before writing anything, and fails with S's code. Master reads the keychain before S, and in the fallback path `credentials.yaml` too. So with the keychain unavailable, master returns the keychain's or the file's code, not S's, and a master fallback save writes the file first and then returns `Err`. A master keychain-available save writes the keychain first and returns a warning. All of these change (listed below).
+- **S unwritable:** a refused S write before or at the commit point refuses the save. After it, the save succeeds, under the post-commit warning contract.
 - **A keychain write with an unknown outcome:** see "A keychain write that fails".
 - **The first table's claim states** (a claim with no entry, a claim with `superseded`): gone with the claim.
 
@@ -192,7 +231,11 @@ State E is a `migrated` key whose file entry was edited by hand to a non-empty v
 - the override is not honoured: reads return the keychain's value, or absent for E empty;
 - a save made then commits with `S +superseded`, `K := v`. The override is superseded and is not served after the file is repaired.
 
-Master and #590 behave the same way. Every safety finding the model reports for the final design starts in E or E empty, and so does every "absent while a committed value exists" record. A test pins both behaviours.
+It is wider than a save that succeeds:
+- **A failed save can lose the override for good.** The save writes `S +superseded`, then the keychain refuses, and the save reports failure. But `superseded` stays. Once the file is readable, the key reads the older keychain value, and the next healthy load deletes the file's override. Whether to remove `superseded` again on that refusal is the open decision under "Marks a refused keychain write leaves behind".
+- **A third value can appear.** If, on the same path, the keychain write fails and its read back fails too, the save returns `commit_unknown`. Reads then return the older keychain value: neither the override nor the requested value.
+
+Master and #590 do not honour the override while the file is unreadable either. Every safety finding the model reports for the final design starts in E or E empty, and so does every "absent while a committed value exists" record. Tests pin the successful-save behaviour and the failed-save loss.
 
 Refusing these saves, and reading these keys as unavailable, removes the residual. That is the model's `REPAIRED` policy. It takes every saved key away from a user whose leftover `credentials.yaml` is corrupt, and it was rejected on #598.
 
@@ -205,7 +248,14 @@ Saving an untracked key whose keychain entry is empty, while the file is unreada
   - After a crash between the two writes, or a refused keychain write whose undo also fails, the key reads absent once the file is readable again, until the next save. No load clears `superseded` while the keychain is empty.
   - In pairs, the hiding also occurs from A, D empty, DEL and SUP, where the first operation left the committed value in the file.
 
-A user with a corrupt leftover `credentials.yaml` cannot add a new provider key until the file is repaired or removed. The save error is the file's code. Its copy is generic (listed below).
+A user with a corrupt leftover `credentials.yaml` cannot add a new provider key until the file is repaired or removed. The refusal stands, and it may not ship without its message: see "Acceptance criteria" under "For the implementation (#598)".
+
+Without them, the user would see:
+- the key listed as "Missing", with "Add the missing key" as the advice;
+- then "The saved credential record is damaged." when they follow it;
+- nothing naming the leftover file.
+
+The intended way out, not built here, is an explicit action that sets the unreadable file aside, renaming it with a date. The file is then absent and saves work. It is the same idea as the leftover-file step proposed in #590's description.
 
 ## Changes against #590
 
@@ -214,6 +264,14 @@ A user with a corrupt leftover `credentials.yaml` cannot add a new provider key 
 - **C′ reads the file's value,** where #590 reads the keychain's. C′ is what a fallback save leaves after the keychain unlocks, so the fallback value wins from the first read (R1). #590 returns the keychain's value until a load has marked the key `migrated`, and the file's value after that.
 - **E empty:** `get` returns the file's value as the load does. #590's `get` returns absent.
 - **SUP with the keychain unavailable** reads unavailable. #590's fallback filter serves the leftover file entry, which is the value the keychain write superseded.
+- **`get` with both stores unavailable,** in fallback mode, returns absent for a deleted key, where #590 returns the file's error for every key.
+- **Errors with S unreadable** carry S's code. #590 returns the keychain's or the file's code when either fails first.
+
+### Writes
+
+- A load writes nothing for C′, E or E empty. #590 marks C′ and every other non-deleted keychain-present key `migrated`.
+- A load writes nothing for SUP with an empty keychain. #590 runs `finish_superseded` on it.
+- With S unreadable, a fallback save writes nothing. #590 writes the file and then returns `Err`.
 
 ### Availability
 
@@ -226,8 +284,9 @@ A user with a corrupt leftover `credentials.yaml` cannot add a new provider key 
   - `S −migrated` in E;
   - the `S +migrated +superseded` commit in B, C equal and C′;
   - S unreadable.
-- A fallback save of a `migrated` key removes `migrated` before its commit. A keychain-unavailable read can then see the file's current entry, or absent, slightly early. Never another value.
+- A fallback save of a `migrated` key removes `migrated` before its commit. A keychain-unavailable read can then see the file's current entry, or absent, slightly early. Never another value. With the keychain reachable and the file unreadable, the same step has the opposite effect: the key goes from the keychain's value to unavailable.
 - An A or C save with the keychain available writes `S +migrated` first. A keychain-only value then becomes readable through an unreadable file before the commit. The value read is the current one.
+- An E empty save with the file unreadable writes `S +superseded` first. If the file becomes readable again before the commit, the key goes from the file's value to absent.
 
 Counts are in Model results. The model lists every case by state, operation and event.
 
@@ -236,10 +295,12 @@ Counts are in Model results. The model lists every case by state, operation and 
 Master here is #590 (`a74114c`):
 - **A `superseded`-only key with the keychain unavailable,** in fallback mode, reads the file's entry: `clear_tracked_keys` clears `migrated_keys` and `deleted_keys` only.
 - **A delete in `os_keychain` mode with the keychain unavailable** still runs: it writes the tombstone, cleans the file entry and drops `superseded`, then returns the keychain's error as a warning (`Ok(Some(e))`).
+- **A fallback delete with an unreadable file** returns `legacy_cleanup_required` when the keychain delete also fails, even if the file had no entry for the key: `clear_key` fails on the read. When the keychain delete succeeds, a failed file cleanup returns no warning.
 - **`get` is per key.** The load fails over the whole store when one key's keychain read fails. In fallback mode it then serves the filtered file for every key. In `os_keychain` mode it returns the error.
-- **With the file unreadable and the keychain unavailable,** the load returns an error: the file's in fallback mode, the keychain's in `os_keychain` mode.
+- **With the file unreadable and the keychain unavailable,** the load returns an error: the file's in fallback mode, the keychain's in `os_keychain` mode. `get` in fallback mode returns the file's error for every key, deleted ones included.
+- **With S unreadable,** master reads the keychain before S, and in the fallback path the file too, so with either unavailable the error is theirs, not S's. A fallback save writes the file before S fails and returns `Err`. A keychain-available save writes the keychain, then returns a warning.
 - **A keychain-available save writes the keychain first,** then S (`+migrated +superseded`), then cleans the file. A failed S write is a warning unless the key was deleted. With the file unreadable, the save returns `Ok(None)` and leaves `superseded` set.
-- **Every healthy load marks each keychain-present key `migrated`** before reading the file.
+- **Every healthy load marks each non-deleted keychain-present key `migrated`** before reading the file. It also runs `finish_superseded` for every `superseded` key, even with an empty keychain.
 
 ## Older builds
 
@@ -300,8 +361,57 @@ Named reproductions under the final policy:
 | Keychain error at the commit point in A and D | Read back confirms: acknowledged, reads `v3`. Read back fails: `commit_unknown`; reads the old value or `v3` |
 
 Outside the enumeration:
-- **Partly locked keychain:** 87 reachable states × file readable or not × both modes. That is 348 checks of `get` against a whole-store load, with no case of two different values. Where they differ, `get` returns the keychain's value and the load returns unavailable, or absent for C in fallback mode.
-- **Leftover marks:** D plus `superseded`, with keychain-only, equal and empty variants, and A plus `migrated` read the same as before the mark wherever either read is a value.
+- **Partly locked keychain:** 87 reachable states × file readable or not × both modes. That is 348 comparisons of `get` with a whole-store load. The comparison uses two projections of the same read function, so it cannot fail; it restates the rule and counts where the two differ: `get` returns the keychain's value and the load returns unavailable, or absent for C in fallback mode.
+- **Leftover marks:** these are asserted. D plus `superseded` (keychain-only, equal and empty variants), A and C plus `migrated`, and E and E empty after `S −migrated` never read a value the state before them would not. Their availability differences are the ones listed under "Marks a refused keychain write leaves behind".
+
+### What the model does not check
+
+- **Faults in the second operation.** Pairs inject faults into the first operation only; the second runs clean.
+- **Things it does not model:**
+  - S unreadable;
+  - hand edits between operations;
+  - whole-load errors;
+  - returned codes, snapshot diagnostics and source labels.
+
+  The healthy golden needs its own test.
+- **Older builds.** `FINAL` does not run the older-build audit; only `candidate_n.py`'s policies do.
+- **Pruning.** Each run keeps the shortest trace per end state and outcome, which has an effect on the counts. The model-side review on #599 measured it on the ten named fixtures, unpruned:
+  - 10 more safety rules, all from E;
+  - 3 more `os_keychain`-mode refusals, so the 39 new refusals above are an undercount.
+
+  In B, C equal and C′, a successful keychain write followed by a refused S write is pruned in favour of a shorter trace with the same end state, though #590 acknowledges one and refuses the other. The published numbers are pruned.
+- **Partly locked keychain:** the comparison above cannot fail, as described.
+
+## For the implementation (#598)
+
+### Acceptance criteria
+
+The brand-new-key refusal ships only with its message:
+- Settings shows the unreadable-file warning. Today only the startup notice does.
+- A save refused because `credentials.yaml` is unreadable says that the leftover credential file must be repaired or removed before new keys can be added.
+- The in-place save in Credential Health stops replacing every closed code with "Check the value and try again".
+
+### Definitions the code needs
+
+- **Readiness cache.** `save_credential_impl` bumps the provider credential epoch only on success. After `commit_unknown` the write may have landed and cached readiness is stale, so bump the epoch on every mutating attempt.
+- **Source labels.** `CredentialSnapshot::source_for` returns `"missing"` for any absent key before it looks at the per-key source. Reporting `"error"` for an unavailable key needs that order changed, keeping `credentialSourceContract.test.ts` and `snapshot_source_and_present_count_stay_coherent` true. The labels:
+  - C equal carries `os_keychain`, as on #590;
+  - C′ carries `file_fallback` in fallback mode and `credentials_yaml` in `os_keychain` mode, #590's labels for a file value that was not imported.
+- **Keychain failures.** The error mapping keeps "known to have been blocked" apart from "attempted, outcome unknown". The commit-point rule needs both, and one closed code can cover both.
+- **Post-commit steps.** They follow the post-commit warning contract above. State-file failures report the state file's own code, never `legacy_cleanup_required`.
+
+### Notes
+
+- `finish_superseded` never adds `migrated`, so it cannot serve the SUP rows as it is.
+- `F := v` and `F −entry` each read the file twice today. They become one read and one write.
+- Trim the value before reading S, and before comparing it in the read back.
+- Three existing tests pin #590's behaviour on rows this design changes:
+  - `repaired_file_cannot_override_a_rotation_or_resurrect_a_deletion`;
+  - `failed_state_write_returns_a_warning_when_cleanup_makes_the_save_visible`;
+  - `unreadable_secondary_yaml_never_blocks_keychain_reads_or_writes`.
+
+  They are rewritten in the same change as their rows, not deleted ahead of it.
+- **Open decision:** whether a refused keychain write in the file-unreadable migrated row removes `superseded` again (see "Marks a refused keychain write leaves behind").
 
 ## Test plan
 
@@ -311,14 +421,16 @@ Tests come before code. On master they fail for R1 and for every row listed unde
   - the committed token: the last save or delete reported as succeeded;
   - the tokens of saves reported as failed;
   - the token of a save that crashed or returned `commit_unknown`.
-  A read is checked against that history.
+
+  A read is checked against that history. After `commit_unknown` either the previous or the new token is accepted, including across a crash, and the previous one may be gone.
 - **Reads with the keychain unavailable** are judged per column: the committed value or unavailable, never another value. Absent is allowed only where the rule above gives it.
 - **Every state × every operation × every view,** in both modes. Each run is repeated:
   - with a refusal at write i;
-  - separately, with a crash after write i, as a fresh backend over the same files;
+  - separately, with a crash after write i, as a fresh backend over the same stores;
   - with a lock, unlock or file readability change between any two writes.
+
   A crash after write i and a refusal of write i are different cases.
-- **Pairs.** Every interrupted first operation is followed by every second operation in every view.
+- **Pairs.** Every interrupted first operation is followed by every second operation in every view. Unlike the model, faults are also injected into the second operation.
 - **Events:**
   - hand edits of `credentials.yaml` between operations (add, change, remove an entry);
   - S unreadable;
@@ -328,22 +440,31 @@ Tests come before code. On master they fail for R1 and for every row listed unde
 - **Named cases:**
   - R1, with and without the delete;
   - R2, R3a, R3b;
-  - state E with the file unreadable: reads serve the keychain value, then a save supersedes the override (the residual, pinned);
+  - state E with the file unreadable: a successful save supersedes the override; a refused save leaves `superseded`, and the override is lost after the file is repaired (the residual, pinned);
   - a brand-new key with the file unreadable is refused with the file's code and writes nothing;
   - the corrected statements about master that the design keeps: the delete with the keychain unavailable, `get` against a partly locked load, and the error with both stores unavailable.
 - **Golden.** `healthy_round_trip.golden` from #590 must match without re-recording.
-- **Hygiene.** No test opens the OS keychain or touches the real data or config directories. Every test sets `AUDIOGRAPH_DATA_DIR` to a fresh temporary directory and uses `FakeKeychainStore` with per-key failure injection.
+- **Seams that do not exist yet.** The plan needs:
+  - a crash after write i;
+  - a refusal of write i when one operation makes two or three S writes;
+  - a lock or readability change between two writes;
+  - a keychain write that lands and reports an error, with or without a failing read back.
+
+  `DefaultCredentialBackend` is generic over the keychain only; the file and state stores are concrete. The implementation adds a step hook or injectable stores for K, F and S. The exhaustive pair matrix runs in memory over those. Real temporary files are kept for the named cases, the atomic rename and the golden. Millions of pairs over real files are not practical.
+- **Hygiene.** No test opens the OS keychain. Credentials live under the OS config directory, which `AUDIOGRAPH_DATA_DIR` does not isolate. The tests stay out of the real one by building every store on an explicit temporary path, never the default paths from `config_dir()`. The keychain is `FakeKeychainStore` or its replacement, with per-key failure injection.
 
 ## Copy and closed codes the UI lacks
 
-Not built in this PR; listed for the store and UI owners (#563):
-- Settings ignores `legacy_file_warning`. Only the App's startup notice shows it.
+These are not built here and are not acceptance criteria of #598. They are listed for the store and UI owners (#563):
 - A key that reads unavailable shows the generic "Credential store error" source label. It does not say which store or what to do; the reason is only in the snapshot-level diagnostic.
 - There is no closed way to say "the keychain is unavailable and `credentials.yaml` is unreadable". The load error carries the file's code, so the probe's repair card does not mention the keychain.
-- A save refused because `credentials.yaml` is unreadable shows the generic `corrupt_record` or `access_denied` text. It does not name the file or say that new keys can be added once it is repaired or removed.
+- State-file refusals show `legacy_cleanup_required`'s copy, which tells the user to remove legacy credentials.
+- The startup notice says "Your system keychain is available" while untracked keys are hidden and new saves are refused.
+- An unreadable file can also return `locked` or `store_unavailable`, not only `corrupt_record` or `access_denied`. The startup probe's repair card covers `corrupt_record` only.
+- `commit_unknown`'s recovery action `reconcile` has no rendered recovery text.
 
 ## Order of work
 
-1. This table is reviewed.
-2. The exhaustive test and its oracle land. They fail on master for R1 and the changed rows.
-3. The code follows, one row group at a time. The healthy-store golden from #590 must still match.
+1. This table is reviewed and merges as documentation.
+2. On #598: the seams, then the exhaustive test and its oracle. They fail on master for R1 and the changed rows.
+3. The code follows, one row group at a time, with the acceptance criteria above. The healthy-store golden from #590 must still match.

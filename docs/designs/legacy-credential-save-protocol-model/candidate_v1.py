@@ -40,8 +40,9 @@ Also checked, outside the enumeration:
   does not, by state shape. Two different values cannot occur: the read rule
   with the keychain unavailable only serves the file entry an untracked key's
   `get` also serves. The check asserts it.
-- The marks a refused keychain write leaves behind read the same as the state
-  before them wherever either read is a value.
+- The marks a refused keychain write leaves behind never read a value other
+  than the state before them did. This is asserted; availability differences
+  are listed.
 
 Run:
     python -I -B candidate_v1.py --reproduce   # V1 baseline, about 1 minute
@@ -255,11 +256,17 @@ def partly_locked_check(frontiers):
 
 
 def classified_equivalence():
-    """A protection write left behind by a refused keychain write reads the
-    same as the state before it, in every view and mode."""
+    """A mark left behind by a refused keychain write never reads a value the
+    state before it would not, in any view or mode. Asserted; the availability
+    differences are returned."""
     pairs = [("D + superseded", Stores(k, f, s=M), Stores(k, f, s=M | U))
              for k, f in ((1, None), (1, 1), (None, None))]
-    pairs.append(("A + migrated", Stores(), Stores(s=M)))
+    pairs += [
+        ("A + migrated", Stores(), Stores(s=M)),
+        ("C + migrated", Stores(k=1), Stores(k=1, s=M)),
+        ("E - migrated", Stores(k=1, f=2, s=M), Stores(k=1, f=2)),
+        ("E empty - migrated", Stores(f=2, s=M), Stores(f=2)),
+    ]
     result = {}
     for name, before, after in pairs:
         rows = []
@@ -267,9 +274,9 @@ def classified_equivalence():
             for mode in ("fallback", "pure"):
                 rows.append((env, mode, cn.read(before, env, mode, FINAL),
                              cn.read(after, env, mode, FINAL)))
-        same_value = all(b == a for _, _, b, a in rows if isinstance(b, int) or isinstance(a, int))
+        for env, mode, b, a in rows:
+            assert not (isinstance(b, int) and isinstance(a, int) and b != a), (name, env, mode)
         result[f"{name} K={before.k} F={before.f}"] = {
-            "reads_equal_where_either_is_a_value": same_value,
             "availability_differences": [(list(e), m, b, a) for e, m, b, a in rows if b != a]}
     return result
 
