@@ -13,7 +13,7 @@ E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minu
 | Why these features | The saved settings use cloud ASR with provider diarization (`diarization.mode: provider`) and a cloud LLM. Speaker identification is not feature-gated. `wdio-e2e` links the embedded WebDriver used to drive the UI |
 | Providers | STT and diarization: Deepgram, `nova-3-general`, provider diarization on. LLM (notes, graph, extraction, question cards): OpenRouter, `openai/gpt-oss-120b`, with the saved provider allow-list. All from the owner's saved settings; nothing was changed |
 | Machine | Windows 11 (`win32 10.0.22631`), x64 |
-| Audio | Dwarkesh Patel podcast, episode with Andrej Karpathy, first 34 min downloaded to `%TEMP%` and played with `ffplay`. Default output: SteelSeries Sonar virtual device, muted at 5 % volume during the run; loopback still received the full signal. Restored to unmuted, 100 % |
+| Audio | Dwarkesh Patel podcast, episode with Andrej Karpathy, first 34 min downloaded to `%TEMP%` and played with `ffplay`. Default output: a virtual output device, muted at 5 % volume during the run; loopback still received the full signal. Restored to unmuted, 100 % |
 | Source | `System Default` (`SystemDefault`), the only source selected |
 | Data root | `AUDIOGRAPH_DATA_DIR` = an isolated folder under `%TEMP%` (see "Left on the machine"). Settings and credentials stayed in their normal locations and were only read |
 | Driver | WebdriverIO with `@wdio/tauri-service`'s embedded provider; one sample every 20 s, speakers named at 8 min, Stop at 25 min |
