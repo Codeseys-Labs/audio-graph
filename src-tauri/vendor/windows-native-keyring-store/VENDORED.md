@@ -60,4 +60,6 @@ When one of these is true:
 - credential v2 is removed.
 
 Then delete this folder, the `[patch.crates-io]` entry and the two guards
-above. The first case keeps the direct dependency and the mapping.
+above. In the first case the direct dependency and the mapping stay. In the
+other two they go as well: the published 1.1.0 does not export the type, so the
+legacy backend's `downcast_ref` does not compile without this copy.
