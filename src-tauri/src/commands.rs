@@ -1141,7 +1141,7 @@ fn join_worker_with_timeout(
 
 /// Reap completed timed-out workers and reject a new producer/session boundary
 /// while any prior worker is still live.
-fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
     let mut retired = state
         .retired_session_workers
         .lock()
@@ -1186,6 +1186,29 @@ fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
 /// `p99 + ~1s safety margin`, documented with a "Chosen because: …" comment
 /// (see `TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT` for the precedent).
 const PROJECTION_JOB_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Let work already in flight settle briefly. Provider jobs retain their registry
+/// entries and release them on exit. Their scheduler ownership fences publication
+/// across resume and rotation, so they do not belong in the session-start gate.
+fn give_projection_jobs_stop_grace(registry: &crate::state::ProjectionJobRegistry) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        {
+            let mut jobs = registry.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.retain(|(_, _, worker)| !worker.is_finished());
+            if jobs.is_empty() {
+                return;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
 
 /// Drain every registered live projection job thread at Stop.
 ///
@@ -2152,13 +2175,33 @@ fn append_capture_lifecycle_movement(
     state: &AppState,
     event_type: crate::persistence::DataMovementEventType,
 ) -> AppResult<()> {
+    use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+    use crate::sessions::{SessionBoundary, update_session_boundary};
+
     let session_id = state.current_session_id();
     let privacy_mode = state
         .app_settings
         .read()
         .map(|settings| settings.privacy_mode)
         .unwrap_or_default();
-    append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type)
+    let audit = append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type);
+    match event_type {
+        CaptureStarted if audit.is_ok() => {
+            // The inventory is rebuildable. Its availability must not add an
+            // admission requirement to the canonical writers or capture.
+            if update_session_boundary(&session_id, SessionBoundary::CaptureStarted).is_err() {
+                log::warn!("session_index_resume_failed");
+            }
+            Ok(())
+        }
+        CaptureStopped => {
+            // The source is stopped even if its audit append failed.
+            let finalized = update_session_boundary(&session_id, SessionBoundary::CaptureStopped)
+                .map_err(|_| AppError::Io("session_index_finalize_failed".into()));
+            audit.and(finalized)
+        }
+        _ => audit,
+    }
 }
 
 pub(crate) fn append_capture_lifecycle_movement_for(
@@ -2539,7 +2582,7 @@ pub(crate) fn schedule_capture_exit_reconciliation(
 
 /// Implementation of [`stop_capture`] that operates on borrowed state/app so it
 /// can be exercised from tests without constructing a per-test Tauri/tao app.
-async fn stop_capture_impl(
+pub(crate) async fn stop_capture_impl(
     source_id: String,
     state: &AppState,
     app: &tauri::AppHandle,
@@ -2587,8 +2630,9 @@ async fn stop_capture_impl(
             cleanup_error_count += 1;
             log::error!("Audio pipeline session reset failed during capture stop: {error}");
         }
-        // Also stop transcription since there's no more audio flowing
-        state.is_transcribing.store(false, Ordering::SeqCst);
+        // Capture the admission before closing it. Only a user Stop settles projections.
+        let settle_projections =
+            state.is_transcribing.swap(false, Ordering::SeqCst) && expected_finished.is_none();
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -2603,12 +2647,8 @@ async fn stop_capture_impl(
             .ok()
             .and_then(|mut guard| guard.take());
         let retired_speech_workers = state.retired_session_workers.clone();
-        // ADR-0045 decision 4 (drain half, audio-graph-9cc1): flag first, then
-        // join sp/asr so no new final ASR revision can dispatch another
-        // projection job after this point, then drain every projection job
-        // thread (Notes and Graph) still registered — a graph-lane job can
-        // otherwise run arbitrarily long past Stop, since the graph lane's
-        // backlog is unbounded by design during continuous speech.
+        // Close ordinary dispatch before draining speech. A transcribing user Stop
+        // settles the final basis under scheduler ownership after the drain.
         state.projection_lane_stopping.store(true, Ordering::SeqCst);
         state
             .projection_schedulers
@@ -2636,11 +2676,15 @@ async fn stop_capture_impl(
                     &retired_speech_workers,
                 );
             }
-            drain_projection_job_workers(
-                &projection_job_workers,
-                PROJECTION_JOB_FLUSH_TIMEOUT,
-                &retired_speech_workers,
-            );
+            if settle_projections {
+                give_projection_jobs_stop_grace(&projection_job_workers);
+            } else {
+                drain_projection_job_workers(
+                    &projection_job_workers,
+                    PROJECTION_JOB_FLUSH_TIMEOUT,
+                    &retired_speech_workers,
+                );
+            }
             // audio-graph-fa56: MUST run strictly after the drain above —
             // see `log_abandoned_deferred_retries_after_stop`'s doc for why
             // that ordering is what makes a still-armed
@@ -2751,6 +2795,9 @@ async fn stop_capture_impl(
             status.graph = StageStatus::Idle;
         }
 
+        if settle_projections {
+            speech::finish_capture_projections(state, app);
+        }
         // Emit updated pipeline status
         if let Ok(status) = state.pipeline_status.read() {
             let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
@@ -11566,7 +11613,7 @@ pub async fn new_session_cmd(
     Ok(new_id)
 }
 
-fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
     ensure_session_workers_quiesced(state)?;
     let is_capturing = match state.is_capturing.read() {
         Ok(value) => *value,
@@ -14697,6 +14744,54 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn stopped_session_index_reopens_in_place_and_survives_relaunch() {
+        use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+        use crate::sessions;
+
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let session_id = state.current_session_id();
+            sessions::register_session(&session_id).unwrap();
+            let row = || sessions::find_session(&session_id).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            assert_eq!(row().status, "complete");
+            // Model a subsequent idle exit/rotation, with a stop time guaranteed
+            // to precede the clock read in finalize_session.
+            let mut index = sessions::load_index();
+            let created_at = index[0].created_at - 20_000;
+            let previous_end = created_at + 10_000;
+            index[0].created_at = created_at;
+            index[0].ended_at = Some(previous_end);
+            index[0].duration_seconds = Some(10);
+            sessions::save_index(&index).unwrap();
+            sessions::finalize_session(&session_id).unwrap();
+            assert_eq!(row().ended_at, Some(previous_end));
+            append_capture_lifecycle_movement(&state, CaptureStarted).unwrap();
+            let resumed = row();
+            assert_eq!(resumed.status, "active");
+            assert_eq!(resumed.created_at, created_at);
+            assert_eq!((resumed.ended_at, resumed.duration_seconds), (None, None));
+            assert_eq!(sessions::load_index().len(), 1);
+
+            // If the best-effort resume inventory update didn't persist, Stop
+            // must still finalize the newly completed period of capture.
+            sessions::save_index(&index).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            let stopped = row();
+            assert_eq!(stopped.status, "complete");
+            let end = stopped.ended_at.unwrap();
+            assert!(end > previous_end);
+            assert_eq!(
+                stopped.duration_seconds,
+                Some(end.saturating_sub(created_at) / 1000)
+            );
+            sessions::register_session("next-launch").unwrap();
+            assert_eq!(row().status, "complete");
+            assert_eq!(row().ended_at, Some(end));
+        });
+    }
 
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)]
@@ -25371,6 +25466,8 @@ mod tests {
         let _guard = HomeGuard::set(&dir);
 
         let state = AppState::new();
+        let session_id = state.current_session_id();
+        crate::sessions::register_session(&session_id).unwrap();
         let app_handle = crate::speech::shared_test_app_handle();
         ensure_audio_pipeline_workers(&state, &app_handle).expect("start audio spine");
         reset_audio_pipeline_session(&state)
@@ -25415,35 +25512,18 @@ mod tests {
             );
         }
 
-        // Pin ADR-0045 decision 4's Stop-side wiring against the actual
-        // `stop_capture_impl` path (adversarial-review fix — audio-graph-9cc1):
-        // without this, deleting/reordering the `projection_lane_stopping` store
-        // or the `drain_projection_job_workers` call inside `stop_capture_impl`
-        // leaves the whole suite green. The fake job sleeps briefly, then flips
-        // its OWN `AtomicBool` — checked synchronously right after
-        // `stop_capture_impl` returns below, the same non-vacuous technique as
-        // `drain_projection_job_workers_joins_finished_threads_of_both_kinds`. If
-        // the drain call were ever deleted, `stop_capture_impl` would return well
-        // before the fake job's sleep elapses, and the flag/registry assertions
-        // below would fail.
+        // Keep the projection job in flight across the Stop and its admission checks.
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
-        let fake_projection_job_finished = Arc::new(AtomicBool::new(false));
-        {
-            let flag = fake_projection_job_finished.clone();
-            // 750ms, not the 100ms used by the pure-unit-test sibling
-            // (`drain_projection_job_workers_joins_finished_threads_of_both_kinds`):
-            // this test drives the FULL async `stop_capture_impl`, which does
-            // real (if normally sub-10ms) work — audio pipeline reset,
-            // consumer teardown, etc. — before reaching the drain. A margin
-            // this wide over that baseline, and over ordinary parallel-test
-            // scheduling jitter, is what keeps the assertion below from
-            // passing by timing accident when the drain is skipped.
+        let (release, released) = std::sync::mpsc::channel();
+        let worker_id = {
             let handle = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(750));
-                flag.store(true, Ordering::SeqCst);
+                released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("release stopped job");
             });
+            let id = handle.thread().id();
             state
                 .projection_job_workers
                 .lock()
@@ -25453,7 +25533,8 @@ mod tests {
                     "stop-wiring-pin-job".to_string(),
                     handle,
                 ));
-        }
+            id
+        };
 
         let (status_tx, status_rx) = std::sync::mpsc::channel();
         let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
@@ -25466,23 +25547,29 @@ mod tests {
             .await
             .expect("final source stop should succeed");
 
+        let stopped = crate::sessions::find_session(&session_id).expect("stopped session row");
+        assert_eq!(stopped.status, "complete");
+        assert!(stopped.ended_at.is_some() && stopped.duration_seconds.is_some());
         assert!(
             state.projection_lane_stopping.load(Ordering::SeqCst),
             "Stop must set projection_lane_stopping before/while draining the registry"
         );
+        let start = ensure_session_workers_quiesced(&state);
+        let rotate = ensure_session_idle_for_rotation(&state);
         assert!(
-            fake_projection_job_finished.load(Ordering::SeqCst),
-            "Stop must actually wait for the registered projection job thread to run to \
-             completion (drain_projection_job_workers), not just forget its handle"
+            start.is_ok() && rotate.is_ok(),
+            "Start {start:?}, New Session {rotate:?}"
         );
-        assert!(
-            state
-                .projection_job_workers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty(),
-            "Stop must drain every registered projection job thread from the registry"
-        );
+        let stopped_job = {
+            let mut jobs = state.projection_job_workers.lock().unwrap();
+            let index = jobs
+                .iter()
+                .position(|(_, _, handle)| handle.thread().id() == worker_id)
+                .expect("projection registry owns the unfinished job");
+            jobs.swap_remove(index).2
+        };
+        release.send(()).unwrap();
+        stopped_job.join().expect("projection worker completed");
         assert!(
             state
                 .capture_manager
