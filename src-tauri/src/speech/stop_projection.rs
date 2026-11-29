@@ -5,15 +5,23 @@ use std::time::{Duration, Instant};
 const STOP_PASS_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn may_dispatch(dispatch: &ProjectionDispatchContext, job: &ProjectionJob) -> bool {
-    if !dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
-        return true;
-    }
     let mut lanes = dispatch
         .projection_schedulers
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if !dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+        // A new capture clears the Stop flag and can supersede an older job
+        // between its scheduler decision and its registration with the worker.
+        return lanes.owns_in_flight(&job.kind, &job.id, &job.session_id);
+    }
     if lanes.admit_stop_job(job) {
-        return true;
+        if dispatch
+            .projection_runtime
+            .allows_stop_projection(&dispatch.llm_provider)
+        {
+            return true;
+        }
+        log::warn!("projection_stop.policy_refused");
     }
     // Decide and release atomically: a concurrent Stop must see either an
     // admitted worker or an idle slot it can use for the final basis.

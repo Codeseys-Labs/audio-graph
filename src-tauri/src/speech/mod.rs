@@ -3704,7 +3704,7 @@ fn spawn_deferred_lane_observation(
             // `run_projection_job`'s `ProjectionJobRegistrationGuard` usage.
             let _registration_guard = ProjectionJobRegistrationGuard {
                 registry: thread_registry,
-                kind: thread_kind,
+                kind: thread_kind.clone(),
                 job_id: thread_registry_id,
             };
             loop {
@@ -3728,7 +3728,7 @@ fn spawn_deferred_lane_observation(
                 );
                 return;
             }
-            trigger_deferred_projection_retry(&dispatch, &failed_job_id);
+            trigger_deferred_projection_retry(&dispatch, &thread_kind, &failed_job_id);
         }) {
         Ok(handle) => {
             guard.push((kind, registry_id, handle));
@@ -3773,7 +3773,11 @@ fn spawn_deferred_lane_observation(
 /// deferral that outlived its usefulness because the basis moved on) is
 /// self-healing by construction: `observe_ledger` decides purely from what
 /// is true now, never from what was true when this clock thread was armed.
-fn trigger_deferred_projection_retry(dispatch: &ProjectionDispatchContext, failed_job_id: &str) {
+fn trigger_deferred_projection_retry(
+    dispatch: &ProjectionDispatchContext,
+    kind: &ProjectionKind,
+    failed_job_id: &str,
+) {
     let observation = {
         let ledger = match dispatch.transcript_ledger.lock() {
             Ok(ledger) => ledger,
@@ -3793,6 +3797,15 @@ fn trigger_deferred_projection_retry(dispatch: &ProjectionDispatchContext, faile
                 poisoned.into_inner()
             }
         };
+        // A clock can wake after a resume cleared its deferral or rotation
+        // replaced its lane. Only its own still-armed retry may generate work.
+        let lane = match kind {
+            ProjectionKind::Notes => schedulers.notes(),
+            ProjectionKind::Graph => schedulers.graph(),
+        };
+        if !lane.owns_deferred_retry(failed_job_id) {
+            return;
+        }
         let now_ms = current_unix_millis();
         let observation = schedulers.observe_ledger(&ledger, now_ms);
         log::debug!(
@@ -4057,6 +4070,9 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
         .next_projection_sequence(&job.kind);
     let created_at_ms = current_unix_millis();
     let ledger = dispatch.projection_runtime.transcript_ledger_snapshot();
+    if ledger.session_id != job.session_id {
+        return;
+    }
     // Live Notes-kind notes snapshot (seed audio-graph-253c part 2), cloned
     // under `AppState`'s `materialized_projection_state` lock and released
     // immediately — same clone-and-release shape as `ledger` above, never
@@ -15685,19 +15701,57 @@ mod tests_status {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "Tauri/Tao App construction requires the macOS main thread"
-    )]
-    fn last_source_stop_projects_the_tail_of_both_in_flight_lanes() {
+    fn attach_projection_test_capture(state: &AppState, dispatch: &ProjectionDispatchContext) {
         use super::capture_coverage::test_probe::{Control, Phase};
-        use tauri::Listener;
+        let coverage = Control::arm();
+        let check = crate::persistence::begin_projection_capture(state);
+        super::capture_coverage::launch(state, check, dispatch.clone());
+        for phase in [Phase::BeforeRead, Phase::BeforeInstall] {
+            coverage.wait(phase);
+            coverage.resume();
+        }
+        coverage.wait(Phase::Done);
+    }
 
+    struct HeldProjectionJobs {
+        resume: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Sender<()>,
+        started: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn stop_synthetic_transcribing_source(state: &AppState) {
+        let rx = state.pipeline_rx.clone();
+        let reset = std::thread::spawn(move || {
+            let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap()
+            else {
+                panic!("expected reset")
+            };
+            completion.send(Ok(())).unwrap();
+        });
+        state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .insert_synthetic_handle("system", false);
+        state.is_transcribing.store(true, Ordering::SeqCst);
+        let app = super::shared_test_app_handle();
+        tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+            "system".into(),
+            state,
+            &app,
+            None,
+        ))
+        .unwrap();
+        reset.join().unwrap();
+    }
+
+    fn with_held_stop_jobs(
+        check: impl FnOnce(&AppState, &ProjectionDispatchContext, HeldProjectionJobs),
+    ) {
         crate::user_data::in_private_test_process(|| {
             let state = AppState::new();
-            let app = super::shared_test_app_handle();
-            let session = state.current_session_id();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
             let (entered, started) = std::sync::mpsc::channel();
             let (resume, initial_jobs) = std::sync::mpsc::channel();
             let (release, final_jobs) = std::sync::mpsc::channel();
@@ -15723,15 +15777,7 @@ mod tests_status {
                     })
                 });
             let (dispatch, _) = projection_dispatch_for_app(&state, generator);
-            let coverage = Control::arm();
-            let check = crate::persistence::begin_projection_capture(&state);
-            super::capture_coverage::launch(&state, check, dispatch.clone());
-            for phase in [Phase::BeforeRead, Phase::BeforeInstall] {
-                coverage.wait(phase);
-                coverage.resume();
-            }
-            coverage.wait(Phase::Done);
-            drop(coverage);
+            attach_projection_test_capture(&state, &dispatch);
             let observe = |span, text| {
                 assert!(record_asr_span_revision_event_and_observe_projection(
                     None,
@@ -15747,36 +15793,9 @@ mod tests_status {
                 started.recv_timeout(Duration::from_secs(30)).unwrap();
             }
             observe("birch", "reed");
-            let target = state
-                .transcript_ledger
-                .lock()
-                .unwrap()
-                .current_projection_basis();
-            let rx = state.pipeline_rx.clone();
-            let reset = std::thread::spawn(move || {
-                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
-                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
-                else {
-                    panic!("expected reset")
-                };
-                completion.send(Ok(())).unwrap();
-            });
-            state
-                .capture_manager
-                .lock()
-                .unwrap()
-                .insert_synthetic_handle("system", false);
-            state.is_transcribing.store(true, Ordering::SeqCst);
             // The original generators stay blocked through Stop. Their
             // completion must dispatch the follow-up for the second span.
-            tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
-                "system".into(),
-                &state,
-                &app,
-                None,
-            ))
-            .unwrap();
-            reset.join().unwrap();
+            stop_synthetic_transcribing_source(&state);
             {
                 let status = state.pipeline_status.read().unwrap();
                 assert!(
@@ -15788,37 +15807,213 @@ mod tests_status {
                     "Graph owes the stopped transcript tail"
                 );
             }
-            let (settled, idle) = std::sync::mpsc::channel();
-            let listener = app.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
-                if let Ok(status) = serde_json::from_str::<PipelineStatus>(event.payload())
-                    && matches!(status.entity_extraction, StageStatus::Idle)
-                    && matches!(status.graph, StageStatus::Idle)
-                {
-                    let _ = settled.send(());
-                }
-            });
-            for _ in 0..2 {
-                resume.send(()).unwrap();
-            }
-            for _ in 0..2 {
-                started.recv_timeout(Duration::from_secs(30)).unwrap();
-            }
-            for _ in 0..2 {
-                release.send(()).unwrap();
-            }
-            idle.recv_timeout(Duration::from_secs(65))
-                .expect("terminal stage event");
-            app.unlisten(listener);
-            let applied = load_projection_events(&session).unwrap();
-            for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
-                let last = applied
-                    .iter()
-                    .rev()
-                    .find(|patch| patch.kind == kind)
-                    .unwrap();
-                assert_eq!(last.basis, target, "last durable patch covers both spans");
-            }
+            check(
+                &state,
+                &dispatch,
+                HeldProjectionJobs {
+                    resume,
+                    release,
+                    started,
+                },
+            );
             drain_app_writers(&state);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction requires the macOS main thread"
+    )]
+    fn last_source_stop_projects_the_tail_of_both_in_flight_lanes() {
+        use tauri::Listener;
+        with_held_stop_jobs(
+            |state,
+             _,
+             HeldProjectionJobs {
+                 resume,
+                 release,
+                 started,
+             }| {
+                let app = super::shared_test_app_handle();
+                let target = state
+                    .transcript_ledger
+                    .lock()
+                    .unwrap()
+                    .current_projection_basis();
+                let (settled, idle) = std::sync::mpsc::channel();
+                let listener = app.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
+                    if let Ok(status) = serde_json::from_str::<PipelineStatus>(event.payload())
+                        && matches!(status.entity_extraction, StageStatus::Idle)
+                        && matches!(status.graph, StageStatus::Idle)
+                    {
+                        let _ = settled.send(());
+                    }
+                });
+                for _ in 0..2 {
+                    resume.send(()).unwrap();
+                }
+                for _ in 0..2 {
+                    started.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+                for _ in 0..2 {
+                    release.send(()).unwrap();
+                }
+                idle.recv_timeout(Duration::from_secs(65))
+                    .expect("terminal stage event");
+                app.unlisten(listener);
+                let applied = load_projection_events(&state.current_session_id()).unwrap();
+                for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+                    let last = applied
+                        .iter()
+                        .rev()
+                        .find(|patch| patch.kind == kind)
+                        .unwrap();
+                    assert_eq!(last.basis, target, "last durable patch covers both spans");
+                }
+            },
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction requires the macOS main thread"
+    )]
+    fn resume_with_held_stop_jobs_projects_the_saved_tail_once_without_new_speech() {
+        with_held_stop_jobs(|state, dispatch, gates| {
+            crate::commands::ensure_session_workers_quiesced(state).expect("Start admitted");
+            state
+                .projection_lane_stopping
+                .store(false, Ordering::SeqCst);
+            state.is_transcribing.store(true, Ordering::SeqCst);
+            // Run the same coverage check as start_transcribe, without introducing
+            // another ASR revision that could accidentally cause the repair.
+            attach_projection_test_capture(state, dispatch);
+            for _ in 0..2 {
+                gates
+                    .started
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("resumed lane covers tail");
+            }
+            let workers = std::mem::take(&mut *state.projection_job_workers.lock().unwrap());
+            assert_eq!(workers.len(), 4, "old and resumed jobs overlap");
+            for _ in 0..2 {
+                gates.resume.send(()).unwrap();
+                gates.release.send(()).unwrap();
+            }
+            for (_, _, worker) in workers {
+                worker.join().unwrap();
+            }
+            let target = state
+                .transcript_ledger
+                .lock()
+                .unwrap()
+                .current_projection_basis();
+            let applied = load_projection_events(&state.current_session_id()).unwrap();
+            assert_eq!(applied.len(), 2, "superseded jobs never append");
+            for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+                assert_eq!(
+                    applied
+                        .iter()
+                        .filter(|p| p.kind == kind && p.basis == target)
+                        .count(),
+                    1
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction requires the macOS main thread"
+    )]
+    fn another_transcribing_stop_returns_with_previous_projection_workers_still_held() {
+        use super::capture_coverage::test_probe::{Control, Phase};
+        with_held_stop_jobs(|state, dispatch, gates| {
+            // Stop the resumed capture before its coverage check completes. Both
+            // previous provider calls remain blocked until the second Stop returns.
+            state
+                .projection_lane_stopping
+                .store(false, Ordering::SeqCst);
+            let coverage = Control::arm();
+            let check = crate::persistence::begin_projection_capture(state);
+            super::capture_coverage::launch(state, check, dispatch.clone());
+            coverage.wait(Phase::BeforeRead);
+            stop_synthetic_transcribing_source(state);
+            coverage.resume();
+            coverage.wait(Phase::Done);
+            crate::commands::ensure_session_workers_quiesced(state)
+                .expect("Start after second Stop");
+            crate::commands::ensure_session_idle_for_rotation(state)
+                .expect("rotation after second Stop");
+            for _ in 0..2 {
+                gates
+                    .started
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("final jobs");
+            }
+            let workers = std::mem::take(&mut *state.projection_job_workers.lock().unwrap());
+            assert_eq!(
+                workers.len(),
+                4,
+                "both old workers retained alongside both final jobs"
+            );
+            for _ in 0..2 {
+                gates.resume.send(()).unwrap();
+                gates.release.send(()).unwrap();
+            }
+            for (_, _, worker) in workers {
+                worker.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction requires the macOS main thread"
+    )]
+    fn rotate_with_held_stop_jobs_preserves_the_new_session_view_and_files() {
+        with_held_stop_jobs(|state, _, gates| {
+            let old = state.current_session_id();
+            let new = uuid::Uuid::new_v4().to_string();
+            {
+                let _visit = state.session_lifecycle.blocking_lock();
+                crate::commands::ensure_session_idle_for_rotation(state)
+                    .expect("New Session admitted");
+                assert_eq!(
+                    state.rotate_session(&new),
+                    crate::state::RotateOutcome::Rotated(old.clone())
+                );
+            }
+            let before = state.materialized_projection_state.lock().unwrap().clone();
+            let files = || {
+                [
+                    crate::user_data::notes_path(&new).unwrap(),
+                    crate::user_data::materialized_graph_path(&new).unwrap(),
+                    crate::user_data::projection_events_path(&new).unwrap(),
+                ]
+                .map(|path| match std::fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => panic!("fixture artifact unreadable"),
+                })
+            };
+            let original_files = files();
+            let workers = std::mem::take(&mut *state.projection_job_workers.lock().unwrap());
+            assert_eq!(workers.len(), 2, "both old workers survived rotation");
+            for _ in 0..2 {
+                gates.resume.send(()).unwrap();
+            }
+            for (_, _, worker) in workers {
+                worker.join().unwrap();
+            }
+            assert_eq!(state.current_session_id(), new);
+            assert!(*state.materialized_projection_state.lock().unwrap() == before);
+            assert_eq!(files(), original_files);
+            assert!(load_projection_events(&old).unwrap().is_empty());
         });
     }
 
@@ -17397,6 +17592,59 @@ mod tests_status {
         // Let the now-detached thread exit; nothing left to join it, which is
         // exactly the point — it was dropped, never joined.
         let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn stop_job_admission_honors_updated_privacy_and_provider() {
+        use crate::settings::PrivacyMode;
+
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let cloud = LlmProvider::Api {
+                endpoint: "https://cloud.invalid/v1".into(),
+                api_key: String::new(),
+                model: "cedar".into(),
+            };
+            {
+                let mut settings = app.app_settings.write().unwrap();
+                settings.privacy_mode = PrivacyMode::ByokCloud;
+                settings.llm_provider = cloud.clone();
+            }
+            let (generator, _) = FnProjectionPatchGenerator::new(|_, _, _, _, _| unreachable!());
+            let (dispatch, _, _) =
+                projection_dispatch_for_app_with_movement(&app, generator, cloud, true);
+            seed_projection_source(&app, projection_asr_payload("oak", 1, "reed", true));
+            app.projection_lane_stopping.store(true, Ordering::SeqCst);
+            let now = std::time::Instant::now();
+            let (token, jobs) = app.projection_schedulers.lock().unwrap().begin_stop_pass(
+                &app.transcript_ledger.lock().unwrap(),
+                1,
+                now + Duration::from_secs(60),
+            );
+            let ProjectionSchedulerDecision::StartJob { job: notes } = jobs.notes else {
+                panic!("expected final notes job")
+            };
+            let ProjectionSchedulerDecision::StartJob { job: graph } = jobs.graph else {
+                panic!("expected final graph job")
+            };
+            app.app_settings.write().unwrap().privacy_mode = PrivacyMode::LocalOnly;
+            let notes_admitted = super::stop_projection::may_dispatch(&dispatch, &notes);
+            {
+                let mut settings = app.app_settings.write().unwrap();
+                settings.privacy_mode = PrivacyMode::ByokCloud;
+                settings.llm_provider = LlmProvider::LocalLlama;
+            }
+            let graph_admitted = super::stop_projection::may_dispatch(&dispatch, &graph);
+            assert_eq!([notes_admitted, graph_admitted], [false, false]);
+            assert_eq!(
+                app.projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .stop_progress(&token, now),
+                Some([crate::projection_scheduler::StopCoverage::JobFailed; 2])
+            );
+            drain_app_writers(&app);
+        });
     }
 
     /// Every projection LLM submission appears in the data-movement ledger, and

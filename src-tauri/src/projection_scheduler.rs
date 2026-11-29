@@ -846,6 +846,10 @@ impl ProjectionScheduler {
         self.deferred_retry_at_ms.is_some()
     }
 
+    pub(crate) fn owns_deferred_retry(&self, failed_job_id: &str) -> bool {
+        self.has_armed_deferred_retry() && self.current_job_id() == failed_job_id
+    }
+
     fn clear_orphaned_deferred_retry(&mut self) {
         self.deferred_retry_at_ms = None;
         self.discarded_retry_at_stop_ms = None;
@@ -1410,12 +1414,14 @@ impl ProjectionSchedulers {
     }
 
     pub(crate) fn begin_coverage_check(&mut self) -> std::sync::Arc<()> {
+        // A silent resume still owes any tail that the previous Stop was settling.
+        // A new transcript observation can replace it during the coverage read.
+        self.observed_while_checking = self.pending_stop_basis();
         self.supersede_stop_pass();
         self.stop_pass = None;
         self.clear_orphaned_deferred_retries();
         self.notes.resume_gaps.clear();
         self.graph.resume_gaps.clear();
-        self.observed_while_checking = None;
         let check = std::sync::Arc::new(());
         self.coverage_check = Some(check.clone());
         check

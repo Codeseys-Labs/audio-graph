@@ -117,6 +117,13 @@ impl ProjectionSchedulers {
         Some(pass.status)
     }
 
+    pub(super) fn pending_stop_basis(&self) -> Option<ProjectionBasis> {
+        self.stop_pass
+            .as_ref()
+            .filter(|pass| pass.status.contains(&StopCoverage::Pending))
+            .map(|pass| pass.basis.clone())
+    }
+
     pub(crate) fn supersede_stop_pass(&mut self) {
         if let Some(pass) = self.stop_pass.as_mut() {
             for (status, lane) in pass

@@ -1141,7 +1141,7 @@ fn join_worker_with_timeout(
 
 /// Reap completed timed-out workers and reject a new producer/session boundary
 /// while any prior worker is still live.
-fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
     let mut retired = state
         .retired_session_workers
         .lock()
@@ -1186,6 +1186,29 @@ fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
 /// `p99 + ~1s safety margin`, documented with a "Chosen because: …" comment
 /// (see `TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT` for the precedent).
 const PROJECTION_JOB_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Let work already in flight settle briefly. Provider jobs retain their registry
+/// entries and release them on exit. Their scheduler ownership fences publication
+/// across resume and rotation, so they do not belong in the session-start gate.
+fn give_projection_jobs_stop_grace(registry: &crate::state::ProjectionJobRegistry) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        {
+            let mut jobs = registry.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.retain(|(_, _, worker)| !worker.is_finished());
+            if jobs.is_empty() {
+                return;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
 
 /// Drain every registered live projection job thread at Stop.
 ///
@@ -2624,12 +2647,8 @@ pub(crate) async fn stop_capture_impl(
             .ok()
             .and_then(|mut guard| guard.take());
         let retired_speech_workers = state.retired_session_workers.clone();
-        // ADR-0045 decision 4 (drain half, audio-graph-9cc1): flag first, then
-        // join sp/asr so no new final ASR revision can dispatch another
-        // projection job after this point, then drain every projection job
-        // thread (Notes and Graph) still registered — a graph-lane job can
-        // otherwise run arbitrarily long past Stop, since the graph lane's
-        // backlog is unbounded by design during continuous speech.
+        // Close ordinary dispatch before draining speech. A transcribing user Stop
+        // settles the final basis under scheduler ownership after the drain.
         state.projection_lane_stopping.store(true, Ordering::SeqCst);
         state
             .projection_schedulers
@@ -2657,15 +2676,15 @@ pub(crate) async fn stop_capture_impl(
                     &retired_speech_workers,
                 );
             }
-            drain_projection_job_workers(
-                &projection_job_workers,
-                if settle_projections {
-                    std::time::Duration::from_millis(200)
-                } else {
-                    PROJECTION_JOB_FLUSH_TIMEOUT
-                },
-                &retired_speech_workers,
-            );
+            if settle_projections {
+                give_projection_jobs_stop_grace(&projection_job_workers);
+            } else {
+                drain_projection_job_workers(
+                    &projection_job_workers,
+                    PROJECTION_JOB_FLUSH_TIMEOUT,
+                    &retired_speech_workers,
+                );
+            }
             // audio-graph-fa56: MUST run strictly after the drain above —
             // see `log_abandoned_deferred_retries_after_stop`'s doc for why
             // that ordering is what makes a still-armed
@@ -11594,7 +11613,7 @@ pub async fn new_session_cmd(
     Ok(new_id)
 }
 
-fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
     ensure_session_workers_quiesced(state)?;
     let is_capturing = match state.is_capturing.read() {
         Ok(value) => *value,
@@ -25493,8 +25512,7 @@ mod tests {
             );
         }
 
-        // Hold the job until Stop returns. Its handle must move into the
-        // retired registry so the next session cannot race a detached worker.
+        // Keep the projection job in flight across the Stop and its admission checks.
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
@@ -25536,24 +25554,22 @@ mod tests {
             state.projection_lane_stopping.load(Ordering::SeqCst),
             "Stop must set projection_lane_stopping before/while draining the registry"
         );
+        let start = ensure_session_workers_quiesced(&state);
+        let rotate = ensure_session_idle_for_rotation(&state);
+        assert!(
+            start.is_ok() && rotate.is_ok(),
+            "Start {start:?}, New Session {rotate:?}"
+        );
         let stopped_job = {
-            let mut retired = state.retired_session_workers.lock().unwrap();
-            let index = retired
+            let mut jobs = state.projection_job_workers.lock().unwrap();
+            let index = jobs
                 .iter()
-                .position(|h| h.thread().id() == worker_id)
-                .expect("Stop retains the unfinished projection worker");
-            retired.swap_remove(index)
+                .position(|(_, _, handle)| handle.thread().id() == worker_id)
+                .expect("projection registry owns the unfinished job");
+            jobs.swap_remove(index).2
         };
         release.send(()).unwrap();
-        stopped_job.join().expect("retired worker completed");
-        assert!(
-            state
-                .projection_job_workers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty(),
-            "Stop must drain every registered projection job thread from the registry"
-        );
+        stopped_job.join().expect("projection worker completed");
         assert!(
             state
                 .capture_manager
