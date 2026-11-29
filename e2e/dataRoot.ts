@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
 // Compare metadata, including overwritten files, without opening session
 // contents or following links. Only the digest crosses into the WDIO worker.
 export function realDataFingerprint(): string {
-  const root = join(homedir(), ".audiograph");
+  // Rust uses the profile Known Folder on Windows, even with a different
+  // USERPROFILE in the launcher environment. os.homedir() follows that override.
+  const home = process.platform === "win32" ? userInfo().homedir : homedir();
+  const root = join(home, ".audiograph");
   const digest = createHash("sha256");
   function visit(relative: string): void {
     const path = join(root, relative);
