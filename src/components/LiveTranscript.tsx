@@ -7,6 +7,13 @@
  * the user was already near the bottom — scrolling up to inspect earlier
  * segments cancels auto-follow until the user re-reaches the end.
  *
+ * Window: only a bounded window of segments is mounted (the last
+ * `TRANSCRIPT_WINDOW_SIZE`, shared with `SeekTimeline`). When earlier ones are
+ * hidden a notice says how many and a "Show earlier" control extends the window
+ * upward one step at a time, keeping the reader's place (#611). The widened
+ * window is anchored to a segment id, so live arrivals append instead of
+ * sliding rows out from under a reader.
+ *
  * Exports: TXT (via `transcriptToTxt`) or JSON (via the backend's
  * `export_transcript` command); both funnel through `downloadAsFile`.
  *
@@ -31,6 +38,7 @@ import {
   type MouseEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -129,6 +137,29 @@ function LiveTranscript() {
   // SR counterpart to the visual scroll+flash: a polite status announcement
   // ("Jumped to Alice at 0:42") so screen-reader users know the jump happened.
   const [seekAnnouncement, setSeekAnnouncement] = useState("");
+  // Where the mounted window starts, as a segment id. `null` = the sliding
+  // tail of `TRANSCRIPT_WINDOW_SIZE`. Set by "show earlier" (and, while the
+  // reader is scrolled away from the bottom, pinned so the window stops
+  // sliding). Local on purpose: the store keeps every segment.
+  const [windowStartId, setWindowStartId] = useState<string | null>(null);
+  // True once the reader explicitly revealed earlier segments; keeps their
+  // wider window when they scroll back to the bottom.
+  const userExpandedRef = useRef(false);
+  const firstVisibleIdRef = useRef<string | null>(null);
+  const prependRestoreRef = useRef<{
+    height: number;
+    top: number;
+    focusLog: boolean;
+  } | null>(null);
+  // Polite SR confirmation of "show earlier" (the control itself may unmount).
+  const [earlierAnnouncement, setEarlierAnnouncement] = useState("");
+  // A different reviewed session starts from its own tail.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reviewSessionId is the intentional reset trigger
+  useEffect(() => {
+    userExpandedRef.current = false;
+    setWindowStartId(null);
+    setEarlierAnnouncement("");
+  }, [reviewSessionId]);
 
   // Build a filename for an export in the form
   // `transcript-<sessionId>-<timestamp>.<ext>`. A reviewed session names its
@@ -247,7 +278,17 @@ function LiveTranscript() {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    wasNearBottomRef.current = distanceFromBottom < 100;
+    const nearBottom = distanceFromBottom < 100;
+    wasNearBottomRef.current = nearBottom;
+    if (!nearBottom) {
+      // Reading above the tail: stop the tail window from sliding (which
+      // would drop the top row under the reader on engines without scroll
+      // anchoring) until they return to the bottom.
+      const first = firstVisibleIdRef.current;
+      setWindowStartId((current) => current ?? first);
+    } else if (!userExpandedRef.current) {
+      setWindowStartId(null);
+    }
   }, []);
 
   // Ref mirror of the joined segments so the seek effect can build its SR
@@ -295,13 +336,72 @@ function LiveTranscript() {
     return () => window.clearTimeout(timer);
   }, [transcriptSeekTarget, seekReady, t]);
 
-  // Display only the shared tail window for performance. The After
-  // SeekTimeline caps its blocks to the SAME constant so every timeline block
-  // has a mounted seek target here.
+  // Mount a bounded window for performance, not the whole transcript. The
+  // default window is the shared tail (`TRANSCRIPT_WINDOW_SIZE`); the After
+  // SeekTimeline caps its blocks to the SAME constant, and any widened window
+  // is a superset of that tail, so every timeline block keeps a mounted seek
+  // target. The window start is the segment id in `windowStartId` when one is
+  // set (and still present), else the sliding tail. An anchored start does not
+  // slide as live segments arrive, so rows are never dropped from under a
+  // reader; a stale id (another session's segments) falls back to the tail.
+  const startIndex = useMemo(() => {
+    const tailStart = Math.max(0, segments.length - TRANSCRIPT_WINDOW_SIZE);
+    if (windowStartId === null) return tailStart;
+    const anchored = segments.findIndex((s) => s.id === windowStartId);
+    return anchored === -1 ? tailStart : Math.min(anchored, tailStart);
+  }, [segments, windowStartId]);
   const visibleSegments = useMemo(
-    () => segments.slice(-TRANSCRIPT_WINDOW_SIZE),
-    [segments],
+    () => segments.slice(startIndex),
+    [segments, startIndex],
   );
+  const hiddenCount = startIndex;
+  firstVisibleIdRef.current = visibleSegments[0]?.id ?? null;
+
+  // Reveal the next step of earlier segments, keeping the reader's place: the
+  // scroll metrics are captured here and restored in the layout effect below
+  // once the rows are prepended (the browser would otherwise keep scrollTop
+  // and shove the viewed text down by the height of the new rows).
+  const showEarlier = useCallback(
+    (event: MouseEvent<HTMLElement>) => {
+      const el = scrollRef.current;
+      const newStart = Math.max(0, startIndex - TRANSCRIPT_WINDOW_SIZE);
+      const first = segments[newStart];
+      if (!el || !first) return;
+      prependRestoreRef.current = {
+        height: el.scrollHeight,
+        top: el.scrollTop,
+        // The control unmounts once nothing is hidden; park keyboard focus
+        // on the log rather than letting it fall to the body.
+        focusLog:
+          newStart === 0 && document.activeElement === event.currentTarget,
+      };
+      userExpandedRef.current = true;
+      // Cancel auto-follow so arriving live segments cannot pull the reader
+      // from the text just revealed.
+      wasNearBottomRef.current = false;
+      setWindowStartId(first.id);
+      setEarlierAnnouncement(
+        newStart === 0
+          ? t("transcript.earlierShownAll")
+          : t("transcript.earlierShown", {
+              count: startIndex - newStart,
+              remaining: newStart,
+            }),
+      );
+    },
+    [segments, startIndex, t],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: startIndex changing is the intentional "rows were prepended" trigger
+  useLayoutEffect(() => {
+    const restore = prependRestoreRef.current;
+    if (!restore) return;
+    prependRestoreRef.current = null;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = restore.top + (el.scrollHeight - restore.height);
+    if (restore.focusLog) el.focus({ preventScroll: true });
+  }, [startIndex]);
 
   return (
     <div
@@ -309,10 +409,11 @@ function LiveTranscript() {
       className="flex flex-col h-full p-(--space-5)"
       data-review-session-id={reviewSessionId ?? undefined}
     >
-      {/* Polite SR announcement for seek jumps (WCAG 4.1.3): the scroll +
-          transient highlight are visual-only, so voice the jump here. */}
+      {/* Polite SR announcement for seek jumps and "show earlier" reveals
+          (WCAG 4.1.3): the scroll + transient highlight are visual-only, so
+          voice the jump here. */}
       <div role="status" aria-live="polite" className="sr-only">
-        {seekAnnouncement}
+        {seekAnnouncement || earlierAnnouncement}
       </div>
       <div className="flex items-center justify-between mb-[10px] shrink-0">
         <h3 className="panel-title">
@@ -371,6 +472,19 @@ function LiveTranscript() {
           role="alert"
         >
           {t("transcript.exportFailed", { error: exportError })}
+        </div>
+      )}
+      {hiddenCount > 0 && (
+        // Static text (not a live region): the count moves with every live
+        // segment, and announcing that would drown the transcript itself. The
+        // reveal is confirmed once, via the status region above.
+        <div className="mb-(--space-4) flex items-center justify-between gap-(--space-3) py-(--space-3) px-(--space-4) text-xs text-(--text-on-tint-info) bg-(--tint-accent-info) border border-(--tint-border-accent-info) rounded-sm shrink-0">
+          <span>{t("transcript.earlierHidden", { count: hiddenCount })}</span>
+          <button type="button" className="ag-btn-micro" onClick={showEarlier}>
+            {t("transcript.showEarlier", {
+              count: Math.min(TRANSCRIPT_WINDOW_SIZE, hiddenCount),
+            })}
+          </button>
         </div>
       )}
 

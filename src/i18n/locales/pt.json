@@ -1253,7 +1253,14 @@
     "confidence": "Confiança: {{percent}}%",
     "revisions": "revisada {{count}}x",
     "seekJumpedTo": "Saltou para {{speaker}} em {{time}}",
-    "seekJumpedToTime": "Saltou para a fala em {{time}}"
+    "seekJumpedToTime": "Saltou para a fala em {{time}}",
+    "earlierHidden_one": "{{count}} segmento anterior não está visível.",
+    "earlierHidden_other": "{{count}} segmentos anteriores não estão visíveis.",
+    "showEarlier_one": "Mostrar {{count}} segmento anterior",
+    "showEarlier_other": "Mostrar {{count}} segmentos anteriores",
+    "earlierShown_one": "{{count}} segmento anterior mostrado. Ocultos restantes: {{remaining}}",
+    "earlierShown_other": "{{count}} segmentos anteriores mostrados. Ocultos restantes: {{remaining}}",
+    "earlierShownAll": "Todos os segmentos anteriores estão visíveis"
   },
   "chat": {
     "title": "Chat",
