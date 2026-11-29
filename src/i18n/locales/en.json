@@ -1253,7 +1253,15 @@
     "confidence": "Confidence: {{percent}}%",
     "revisions": "revised {{count}}x",
     "seekJumpedTo": "Jumped to {{speaker}} at {{time}}",
-    "seekJumpedToTime": "Jumped to the utterance at {{time}}"
+    "seekJumpedToTime": "Jumped to the utterance at {{time}}",
+    "earlierHidden_one": "{{count}} earlier segment is not shown.",
+    "earlierHidden_other": "{{count}} earlier segments are not shown.",
+    "showEarlier_one": "Show {{count}} earlier segment",
+    "showEarlier_other": "Show {{count}} earlier segments",
+    "earlierShown_one": "{{count}} earlier segment shown, {{remaining}} still hidden",
+    "earlierShown_other": "{{count}} earlier segments shown, {{remaining}} still hidden",
+    "earlierShownAll": "All earlier segments are shown",
+    "earlierUnavailableLive": "The live view keeps only the latest {{count}} segments, so anything earlier is not available here. Read the full transcript in Sessions after you stop."
   },
   "chat": {
     "title": "Chat",
