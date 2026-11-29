@@ -178,8 +178,12 @@ fn check_historical_projection_suffix() {
         }
         let before = snapshot_tree(&dir);
         let capture = crate::test_log_capture::ThreadLogCapture::start();
-        let transcript =
-            read_session_transcript_snapshot(&FileMemoryRepository::user_data(), session);
+        let transcript = read_session_transcript_and_speakers(
+            &FileMemoryRepository::user_data(),
+            session,
+            "test",
+        )
+        .map(|(snapshot, _)| snapshot);
         let notes = load_session_notes_artifacts_impl(session.into());
         let graph = load_session_graph_artifact_impl(session.into());
         let export = session_export_bundle(session);

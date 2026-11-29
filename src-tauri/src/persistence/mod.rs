@@ -3536,11 +3536,11 @@ pub fn save_scheduler_queue_state(
     state: &crate::projection_scheduler::SchedulerQueueState,
 ) {
     let Some(path) = scheduler_queue_path(session_id) else {
-        log::warn!("scheduler_queue_path not resolvable for session {session_id}");
+        log::warn!("scheduler_queue.path_unavailable");
         return;
     };
-    if let Err(e) = save_json(state, &path) {
-        log::warn!("Failed to save scheduler queue state for {session_id}: {e}");
+    if save_json(state, &path).is_err() {
+        log::warn!("scheduler_queue.write_failed");
     }
 }
 

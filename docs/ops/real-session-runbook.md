@@ -9,7 +9,7 @@ The run drives the real compiled app through its own UI with the embedded Webdri
 - Provider calls go through the app's own credential store. Nothing in this procedure opens `credentials.yaml`, `credentials-state.yaml`, `config.yaml`, `settings.json` or the OS keychain, and nothing prints, copies or exports a key.
 - Reports, issues and commits carry no transcript text, no audio and no key material: counts, durations, closed error codes, provider names and pass or fail only. The one file meant to leave the machine is `evidence/summary.json` (section 7).
 - Every path the run writes is derived from one fresh directory under `%TEMP%`, outside the checkout. The only exception is the driver directory inside the checkout (section 5), which the run creates new and removes.
-- The podcast audio lives only in the run's own `download\` directory and is deleted when the run ends, however it ends.
+- The podcast audio comes from the show's public podcast feed, as a podcast app gets it: no YouTube, no browser cookies, no sign-in, no credentials. The first 34 minutes are kept in the kit's `audio\` directory (under `%TEMP%`, outside the checkout) and reused by every run of that kit; the full episode is deleted as soon as it is cut. The audio is never placed in the repository and goes when the kit is deleted.
 - The output device is put back exactly as it was, on the same endpoint, when the run ends.
 
 ### What the run promises about settings and credentials
@@ -32,9 +32,10 @@ The commands assume:
 | Windows PowerShell (`powershell.exe`) | temp-path, process and window lookups |
 | Git | locating the checkout |
 | Bun 1.3 or later | build, WebdriverIO, the kit's TypeScript helpers |
-| Node | the JavaScript runtime `yt-dlp` needs; without it YouTube answers `HTTP Error 403: Forbidden` |
-| Python 3.10 or later | the kit's audio helper and `yt-dlp`, in a kit-local virtual environment |
-| `ffmpeg`, `ffprobe`, `ffplay` on `PATH` | cutting and playing the audio, the loopback test tone |
+| Node | present on the E1 machine; `bunx wdio` may run WebdriverIO's CLI under it |
+| `curl` (ships with Git for Windows) | the podcast feed and the episode audio |
+| Python 3.10 or later | the kit's audio helper, in a kit-local virtual environment |
+| `ffmpeg`, `ffprobe`, `ffplay` on `PATH` | cutting, checking and playing the audio, the loopback test tone |
 | `jq` (optional) | the queries in section 7 |
 
 The app must run in English: the driver matches English UI strings (button names, states and notices).
@@ -80,11 +81,11 @@ if (seen.size !== names.size) throw new Error("missing kit blocks");
 console.log(`wrote ${seen.size} kit files`);
 ' docs/ops/real-session-runbook.md "$(cygpath -w "$KIT")"
 python -m venv "$(cygpath -w "$KIT/venv")"
-"$KIT/venv/Scripts/python.exe" -m pip install -q comtypes==1.5.0 numpy==2.2.6 pycaw==20260927 SoundCard==0.4.6 "yt-dlp[default]==2026.10.21"
+"$KIT/venv/Scripts/python.exe" -m pip install -q comtypes==1.5.0 numpy==2.2.6 pycaw==20260927 SoundCard==0.4.6
 echo "KIT=$KIT"
 ```
 
-The extractor writes only the six named files, refuses to overwrite, and refuses a kit directory inside the checkout. If YouTube changes and the pinned `yt-dlp` stops working, update only that pin.
+The extractor writes only the six named files, refuses to overwrite, and refuses a kit directory inside the checkout. The first run of a kit adds `audio\podcast-first-34min.mp3` (about 33 MB); later runs reuse it.
 
 ## 4. Runs
 
@@ -108,7 +109,9 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 
 `run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted.
 
-A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
+A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. A run that cannot get its audio stops before it touches the output device or launches the app, prints `run not started: <reason>`, and records `"started": false` with a closed `failure_reason` in `evidence/run.json`: `audio_source_unavailable` (the feed or the episode could not be fetched, or the feed no longer lists the pinned episode) or `audio_too_short` (a fresh cut is shorter than 34 minutes). Such a run has no `summary.json`; it is not a failed check. A run that started records `"started": true` and `failure_reason: "none"`, and `audio_source` says whether the audio was `downloaded` or `cached`.
+
+The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
 ## 5. What `run.sh` does
 
@@ -118,22 +121,22 @@ A phase counts as finished when the driver wrote its `done` record. The spec clo
    | Path | Holds | Leaves the machine |
    |---|---|---|
    | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
-   | `download\` | the podcast audio | deleted at the end |
+   | `download\` | the feed and the full episode while it is cut | deleted at the end |
    | `private\` | the output endpoint snapshot (device id), the session id, the player PID | never |
    | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
    | `evidence\summary.json` | the check table | **yes, this is the export** |
    | `evidence\log-*.json` | counts from the app log | through `summary.json` |
    | `evidence\run.json`, `phases.jsonl`, `audio-*.json`, `loopback.json` | run status, close and restore outcomes, levels | through `summary.json` |
-   | `evidence\wdio-*.log`, `evidence\wdio\`, `download.log` | WebdriverIO and `yt-dlp` output; may hold exception messages | never |
+   | `evidence\wdio-*.log`, `evidence\wdio\`, `download.log` | WebdriverIO output, and `curl` and `ffmpeg` errors; may hold exception messages | never |
 
    The data root must be exactly `<run>\data`, an absolute Windows path, outside the checkout and not the real root. `wdio.conf.ts` checks the same again before it starts the app.
 3. **Before anything changes.** Records the real-root fingerprint and the settings-file metadata, then installs the cleanup handler (step 9) for exit, Ctrl+C and termination.
-4. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
-5. **Audio download.** In a subshell that must `cd` into `download\` and confirm it is there, downloads the Dwarkesh Patel episode with Andrej Karpathy (`lXUZvyajciY`, two speakers) with a relative output name, cuts the first 6 (smoke) or 34 (long) minutes, deletes the full file, and checks the cut is at least the capture length plus 2 minutes.
+4. **Audio.** Reuses `<kit>\audio\podcast-first-34min.mp3` if it exists and is at least the capture length plus 2 minutes long. Otherwise it fetches the feed `https://api.substack.com/feed/podcast/69345.rss` with `curl` (https only, redirects followed only to https, no cookies) into `download\`, finds the item whose guid is `substack:post:176425744` (the Dwarkesh Patel episode with Andrej Karpathy, two speakers), downloads its `audio/` enclosure, cuts the first 34 minutes to a partial file in the kit, checks that it holds the full 34 minutes (whatever the mode, since later long runs reuse it), and only then moves it into place. Any failure here ends the run as not started (section 4). E1 played the YouTube copy of the same episode, so later runs hear the same conversation but not byte-identical audio.
+5. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
 6. **Output device.** Saves the default output endpoint's id, mute bit and volume to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
 7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the app log in place (section 7).
 8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
-9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player by its recorded PID, only if that PID is an `ffplay` process, and waits for it; closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute) and reads it back, warning loudly if that fails; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
+9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player by its recorded PID, only if that PID is an `ffplay` process, and waits for it; closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute) and reads it back, warning loudly if that fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
 
 ## 6. What the driver does
 
@@ -146,7 +149,7 @@ A phase counts as finished when the driver wrote its `done` record. The spec clo
 3. Calls `list_audio_sources`; requires exactly one source whose type is exactly `SystemDefault` and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row.
 4. Starts `ffplay` on the cut audio, waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
 5. Every 15 s (smoke) or 20 s (long), takes a sample: transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, the session's speaker clusters, notes counts (and whether any note names a run label, a `Speaker N`, or a renamed cluster's anonymous label), materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
-6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. If two clusters never appear, check c is recorded as not testable.
+6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready"; a timeout is recorded as such. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens it scrolls to the top and records whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s. With capture stopped the app exits normally, which runs its exit-time session finalization.
@@ -174,7 +177,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after scrolling to the top (#611). The Graph lens counts equal the materialized graph counts |
 | h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
 
-**Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, d and e verdicts depend on the window: a second speaker may say little, and growth past mid-capture is measured over 90 seconds. Read b, d and e from a long run; do not report a smoke's b, d or e as an app result, and do not lower the thresholds to make a short run pass.
+**Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
 
 A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
@@ -199,7 +202,7 @@ jq -c 'select(.kind=="nameResult")' "$M"
 - `real_root_unchanged` is `true`.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
-Left on the machine by design: the run directory (data root, private, evidence), the kit, and one archived app log per launch in `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript.
+Left on the machine by design: the run directory (data root, private, evidence), the kit with its cached audio, and one archived app log per launch in `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript. Delete the kit directory, and with it the cached audio, when no more runs need it.
 
 ## 9. Changes since E1
 
@@ -212,6 +215,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - E1 graded Stop on the time to Ready and on the segment count after Stop. Now f also requires the last live segment to be in the saved transcript, by id.
 - E1 did not check the session row after a relaunch, access to the first saved segment, or post-Stop stage states as pass conditions. Now g and h do.
 - E1 restored the output device to unmuted at 100 % on whatever endpoint was default at the end. Now the exact saved endpoint is restored to its saved state.
+- E1 downloaded the audio from YouTube once per run. Repeated downloads from one machine later made YouTube demand a sign-in. Now the audio comes from the podcast feed, once per kit.
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
 
 ## Appendix: kit files
@@ -231,13 +235,21 @@ set -Eeuo pipefail
 MODE=${1:-}
 case "$MODE" in
   preflight) ;;
-  smoke) CAPTURE_MIN=3 NAME_AT_MIN=1.5 SAMPLE_S=15 AUDIO_MIN=6 ;;
-  long) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 AUDIO_MIN=34 ;;
+  smoke) CAPTURE_MIN=3 NAME_AT_MIN=1.5 SAMPLE_S=15 ;;
+  long) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 ;;
   *) echo "usage: bash run.sh preflight|smoke|long" >&2; exit 64 ;;
 esac
-EPISODE_URL="https://www.youtube.com/watch?v=lXUZvyajciY"
+# The show's public podcast feed, read the way a podcast app reads it: no
+# cookies, no sign-in, no credentials. The episode is pinned by its feed guid
+# (Dwarkesh Patel with Andrej Karpathy, two speakers).
+FEED_URL="https://api.substack.com/feed/podcast/69345.rss"
+EPISODE_GUID="substack:post:176425744"
+CUT_S=2040 # the first 34 minutes serve both modes
 
 die() { echo "run.sh: $*" >&2; exit 1; }
+FAIL_REASON=
+# A run that cannot start names a closed reason in evidence/run.json.
+not_started() { FAIL_REASON=$1; die "run not started: $1 ($2)"; }
 note() { echo "run.sh: $*" >&2; }
 ps1() { powershell -NoProfile -NonInteractive -Command "$1" | tr -d '\r'; }
 lower_win() { cygpath -w -l "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\\$//'; }
@@ -261,11 +273,11 @@ CHECKOUT=$(cd "$CHECKOUT" && pwd -P)
 [[ -f "$CHECKOUT/src-tauri/tauri.e2e.conf.json" && -f "$CHECKOUT/e2e/dataRoot.ts" && -d "$CHECKOUT/node_modules/@wdio/tauri-service" ]] \
   || die "not an audio-graph checkout with bun install done"
 inside "$KIT" "$CHECKOUT" && die "the kit directory is inside the checkout"
-for tool in bun node ffmpeg ffprobe ffplay powershell cygpath git; do
+for tool in bun node curl ffmpeg ffprobe ffplay powershell cygpath git; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 PY="$KIT/venv/Scripts/python.exe"
-[[ -x "$PY" && -x "$KIT/venv/Scripts/yt-dlp.exe" ]] || die "kit venv missing; see the runbook's kit step"
+[[ -x "$PY" ]] || die "kit venv missing; see the runbook's kit step"
 "$PY" -c "import pycaw.pycaw, soundcard, numpy" || die "kit venv lacks pycaw, soundcard or numpy"
 APP="$CHECKOUT/src-tauri/target/release/audio-graph.exe"
 [[ -f "$APP" ]] || die "build the app first (runbook section 2)"
@@ -304,7 +316,7 @@ RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
 note "run directory $RUNW"
 
-SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
+STARTED=false AUDIO_SOURCE=none SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -346,17 +358,24 @@ cleanup() {
     RESTORE_STATUS=$?
     [[ "$RESTORE_STATUS" == 0 ]] || note "AUDIO NOT RESTORED (exit $RESTORE_STATUS); restore the output device by hand"
   fi
+  [[ -n "${PARTIAL:-}" ]] && rm -f -- "$PARTIAL"
   for f in "${DRV_FILES[@]}"; do rm -f -- "$f"; done
   [[ -d "$DRV" ]] && { rmdir -- "$DRV" || note "left $DRV: it holds files this run did not create"; }
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
-    "$MODE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
-  [[ -f "$EV/metrics.jsonl" ]] && bun "$KITW\\summarize.ts" "$RUNW" > "$EV/summary.json" || { rm -f "$EV/summary.json"; note "SUMMARIZE FAILED"; }
-  note "evidence in $RUNW\\evidence (export only summary.json)"
+  if [[ -f "$EV/metrics.jsonl" ]]; then
+    bun "$KITW\\summarize.ts" "$RUNW" > "$EV/summary.json" || { rm -f "$EV/summary.json"; note "SUMMARIZE FAILED"; }
+  fi
+  if [[ -n "$FAIL_REASON" ]]; then
+    note "run not started ($FAIL_REASON): no checks ran; see $RUNW\\evidence\\run.json"
+  else
+    note "evidence in $RUNW\\evidence (export only summary.json)"
+  fi
   local p w
   for p in live relaunch; do
     [[ $p == live ]] && w=$WDIO_LIVE || w=$WDIO_RELAUNCH
@@ -376,6 +395,38 @@ CFG_BEFORE=$(cfg_meta)
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# ── Audio: one cached cut per kit, taken from the podcast feed ─────────────
+# Reused by every run of this kit when its length checks out. It lives in the
+# kit directory (under %TEMP%, outside the checkout) and goes with the kit.
+# Nothing here touches the output device or the app, so a failure means the
+# run never started.
+NEED_S=$((CAPTURE_MIN * 60 + 120))
+AUDIO="$KIT/audio/podcast-first-34min.mp3"
+audio_seconds() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$(cygpath -w "$1")" 2>/dev/null | cut -d. -f1; }
+long_enough() { local d; d=$(audio_seconds "$1"); [[ -n "$d" ]] && (( d >= NEED_S )); }
+if [[ -f "$AUDIO" ]] && long_enough "$AUDIO"; then
+  AUDIO_SOURCE=cached
+else
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 -o "$(cygpath -w "$RUN/download/feed.xml")" "$FEED_URL" 2>> "$EV/download.log" \
+    || not_started audio_source_unavailable "the podcast feed could not be fetched; see $EV/download.log"
+  ENCLOSURE=$("$PY" "$KITW\\audio.py" enclosure "$(cygpath -w "$RUN/download/feed.xml")" "$EPISODE_GUID") \
+    || not_started audio_source_unavailable "the feed has no audio enclosure for $EPISODE_GUID"
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 1200 -o "$(cygpath -w "$RUN/download/episode.mp3")" "$ENCLOSURE" 2>> "$EV/download.log" \
+    || not_started audio_source_unavailable "the episode audio could not be downloaded; see $EV/download.log"
+  mkdir -p "$KIT/audio"
+  PARTIAL="$KIT/audio/.partial-$STAMP.mp3"
+  ffmpeg -v error -n -i "$(cygpath -w "$RUN/download/episode.mp3")" -t "$CUT_S" -c copy "$(cygpath -w "$PARTIAL")" 2>> "$EV/download.log" \
+    || { rm -f -- "$PARTIAL"; not_started audio_source_unavailable "the episode audio could not be cut"; }
+  # The cut is cached for every later run of this kit, long ones included, so
+  # it must hold the whole 34 minutes, not only what this mode needs.
+  CUT_GOT=$(audio_seconds "$PARTIAL")
+  [[ -n "$CUT_GOT" ]] && (( CUT_GOT >= CUT_S - 5 )) \
+    || { rm -f -- "$PARTIAL"; not_started audio_too_short "the cut is ${CUT_GOT:-unreadable} s, expected $CUT_S s"; }
+  mv -f -- "$PARTIAL" "$AUDIO"
+  rm -f -- "$RUN/download/episode.mp3"
+  AUDIO_SOURCE=downloaded
+fi
+
 # ── Driver files: a new directory in the checkout, never an existing one ───
 mkdir "$DRV" || die "$DRV already exists"
 for f in wdio.conf.ts session.e2e.ts; do
@@ -383,19 +434,6 @@ for f in wdio.conf.ts session.e2e.ts; do
   cp -- "$KIT/$f" "$DRV/$f"
   DRV_FILES+=("$DRV/$f")
 done
-
-# ── Audio: download into this run's own directory ──────────────────────────
-(
-  cd "$RUN/download" || exit 1
-  [[ "$(pwd -P)" == "$RUN/download" ]] || exit 1
-  "$KIT/venv/Scripts/yt-dlp.exe" --no-warnings --no-progress --js-runtimes node \
-    -f "140-2/140/bestaudio[ext=m4a]" -o "full.%(ext)s" "$EPISODE_URL"
-) > "$EV/download.log" 2>&1 || die "download failed; see $EV/download.log"
-[[ -f "$RUN/download/full.m4a" ]] || die "download produced no full.m4a"
-ffmpeg -v error -n -i "$(cygpath -w "$RUN/download/full.m4a")" -t "$((AUDIO_MIN * 60))" -c copy "$(cygpath -w "$RUN/download/podcast.m4a")"
-rm -f -- "$RUN/download/full.m4a"
-AUDIO_S=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$(cygpath -w "$RUN/download/podcast.m4a")" | cut -d. -f1)
-(( AUDIO_S >= CAPTURE_MIN * 60 + 120 )) || die "audio is $AUDIO_S s, shorter than the capture plus 2 minutes"
 
 # ── Audio: snapshot, lower, prove loopback still hears it ──────────────────
 SNAPW=$(cygpath -w "$RUN/private/endpoint.json")
@@ -416,12 +454,13 @@ run_phase() {
   local phase=$1 status
   set +e
   env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
-    RS_AUDIO="$(cygpath -w "$RUN/download/podcast.m4a")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
+    RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
     bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
   status=$?
   set -e
   echo "$status"
 }
+STARTED=true
 WDIO_LIVE=$(run_phase live)
 echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
 "$PY" "$KITW\\audio.py" same "$SNAPW" > /dev/null || note "the default output device changed during the run"
@@ -444,6 +483,7 @@ bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-r
   audio.py lower FILE MUTE    on the saved endpoint: volume 5 %, then mute if MUTE=1
   audio.py restore FILE       on the saved endpoint: saved volume first, then saved mute
   audio.py loopback SECONDS   record default-output loopback, print its level
+  audio.py enclosure FEED GUID  print the https audio enclosure URL of feed item GUID
 
 Prints only booleans and numbers. The endpoint id stays in FILE. Exit codes:
 0 ok, 2 read-back mismatch, 3 saved endpoint not found, 4 default endpoint
@@ -510,6 +550,17 @@ def main(argv):
     elif cmd == "restore" and len(argv) == 3:
         snap, dev = saved_endpoint(argv[2])
         apply(dev, snap["scalar"], snap["muted"])
+    elif cmd == "enclosure" and len(argv) == 4:
+        import xml.etree.ElementTree as ET
+
+        for item in ET.parse(argv[2]).getroot().iter("item"):
+            if (item.findtext("guid") or "").strip() == argv[3]:
+                enc = item.find("enclosure")
+                url = enc.get("url", "") if enc is not None else ""
+                if url.startswith("https://") and (enc.get("type", "").startswith("audio/")):
+                    print(url)
+                    return
+        sys.exit(3)
     elif cmd == "loopback" and len(argv) == 3:
         import numpy as np
         import soundcard as sc
@@ -1116,7 +1167,8 @@ describe(`real session (${PHASE})`, () => {
         const minutes = (Date.now() - startAt) / 60000;
         const clusters = (Array.isArray(s.clusters) ? s.clusters : []) as Cluster[];
         const eligible = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).length;
-        if (!named && minutes >= NAME_AT_MIN && (eligible >= 2 || minutes >= CAPTURE_MIN - 2)) {
+        // Wait for a second speaker until 30 s before Stop; giving up earlier made short runs untestable.
+        if (!named && minutes >= NAME_AT_MIN && (eligible >= 2 || minutes >= Math.max(NAME_AT_MIN, CAPTURE_MIN - 0.5))) {
           named = true;
           if (eligible >= 2) renamedAnon = await nameSpeakers(sessionId, clusters);
           else record("nameStart", { notTestable: "fewer_than_two_clusters", eligible });

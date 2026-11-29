@@ -40,6 +40,10 @@ pub(super) fn launch(
     check: Arc<()>,
     dispatch: ProjectionDispatchContext,
 ) {
+    *state
+        .capture_projection_dispatch
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(dispatch.clone());
     let session = state.current_session_id();
     let lifecycle = state.session_lifecycle.clone();
     let view = state.materialized_projection_state.clone();

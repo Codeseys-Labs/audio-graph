@@ -1141,7 +1141,7 @@ fn join_worker_with_timeout(
 
 /// Reap completed timed-out workers and reject a new producer/session boundary
 /// while any prior worker is still live.
-fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
     let mut retired = state
         .retired_session_workers
         .lock()
@@ -1186,6 +1186,29 @@ fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
 /// `p99 + ~1s safety margin`, documented with a "Chosen because: …" comment
 /// (see `TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT` for the precedent).
 const PROJECTION_JOB_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Let work already in flight settle briefly. Provider jobs retain their registry
+/// entries and release them on exit. Their scheduler ownership fences publication
+/// across resume and rotation, so they do not belong in the session-start gate.
+fn give_projection_jobs_stop_grace(registry: &crate::state::ProjectionJobRegistry) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        {
+            let mut jobs = registry.lock().unwrap_or_else(|p| p.into_inner());
+            jobs.retain(|(_, _, worker)| !worker.is_finished());
+            if jobs.is_empty() {
+                return;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
+}
 
 /// Drain every registered live projection job thread at Stop.
 ///
@@ -2152,13 +2175,33 @@ fn append_capture_lifecycle_movement(
     state: &AppState,
     event_type: crate::persistence::DataMovementEventType,
 ) -> AppResult<()> {
+    use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+    use crate::sessions::{SessionBoundary, update_session_boundary};
+
     let session_id = state.current_session_id();
     let privacy_mode = state
         .app_settings
         .read()
         .map(|settings| settings.privacy_mode)
         .unwrap_or_default();
-    append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type)
+    let audit = append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type);
+    match event_type {
+        CaptureStarted if audit.is_ok() => {
+            // The inventory is rebuildable. Its availability must not add an
+            // admission requirement to the canonical writers or capture.
+            if update_session_boundary(&session_id, SessionBoundary::CaptureStarted).is_err() {
+                log::warn!("session_index_resume_failed");
+            }
+            Ok(())
+        }
+        CaptureStopped => {
+            // The source is stopped even if its audit append failed.
+            let finalized = update_session_boundary(&session_id, SessionBoundary::CaptureStopped)
+                .map_err(|_| AppError::Io("session_index_finalize_failed".into()));
+            audit.and(finalized)
+        }
+        _ => audit,
+    }
 }
 
 pub(crate) fn append_capture_lifecycle_movement_for(
@@ -2539,7 +2582,7 @@ pub(crate) fn schedule_capture_exit_reconciliation(
 
 /// Implementation of [`stop_capture`] that operates on borrowed state/app so it
 /// can be exercised from tests without constructing a per-test Tauri/tao app.
-async fn stop_capture_impl(
+pub(crate) async fn stop_capture_impl(
     source_id: String,
     state: &AppState,
     app: &tauri::AppHandle,
@@ -2587,8 +2630,9 @@ async fn stop_capture_impl(
             cleanup_error_count += 1;
             log::error!("Audio pipeline session reset failed during capture stop: {error}");
         }
-        // Also stop transcription since there's no more audio flowing
-        state.is_transcribing.store(false, Ordering::SeqCst);
+        // Capture the admission before closing it. Only a user Stop settles projections.
+        let settle_projections =
+            state.is_transcribing.swap(false, Ordering::SeqCst) && expected_finished.is_none();
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -2603,12 +2647,8 @@ async fn stop_capture_impl(
             .ok()
             .and_then(|mut guard| guard.take());
         let retired_speech_workers = state.retired_session_workers.clone();
-        // ADR-0045 decision 4 (drain half, audio-graph-9cc1): flag first, then
-        // join sp/asr so no new final ASR revision can dispatch another
-        // projection job after this point, then drain every projection job
-        // thread (Notes and Graph) still registered — a graph-lane job can
-        // otherwise run arbitrarily long past Stop, since the graph lane's
-        // backlog is unbounded by design during continuous speech.
+        // Close ordinary dispatch before draining speech. A transcribing user Stop
+        // settles the final basis under scheduler ownership after the drain.
         state.projection_lane_stopping.store(true, Ordering::SeqCst);
         state
             .projection_schedulers
@@ -2636,11 +2676,15 @@ async fn stop_capture_impl(
                     &retired_speech_workers,
                 );
             }
-            drain_projection_job_workers(
-                &projection_job_workers,
-                PROJECTION_JOB_FLUSH_TIMEOUT,
-                &retired_speech_workers,
-            );
+            if settle_projections {
+                give_projection_jobs_stop_grace(&projection_job_workers);
+            } else {
+                drain_projection_job_workers(
+                    &projection_job_workers,
+                    PROJECTION_JOB_FLUSH_TIMEOUT,
+                    &retired_speech_workers,
+                );
+            }
             // audio-graph-fa56: MUST run strictly after the drain above —
             // see `log_abandoned_deferred_retries_after_stop`'s doc for why
             // that ordering is what makes a still-armed
@@ -2751,6 +2795,9 @@ async fn stop_capture_impl(
             status.graph = StageStatus::Idle;
         }
 
+        if settle_projections {
+            speech::finish_capture_projections(state, app);
+        }
         // Emit updated pipeline status
         if let Ok(status) = state.pipeline_status.read() {
             let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
@@ -3471,25 +3518,75 @@ pub async fn get_transcript(
     since: Option<f64>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<TranscriptSegment>> {
-    let buffer = state
+    live_transcript_segments(state.inner(), |seg| {
+        let source_match = source_id
+            .as_ref()
+            .map(|id| &seg.source_id == id)
+            .unwrap_or(true);
+        let time_match = since.map(|t| seg.start_time >= t).unwrap_or(true);
+        source_match && time_match
+    })
+}
+
+/// The live transcript segments `keep` accepts. The buffer keeps each
+/// segment's ingestion-time speaker; these resolve through the live speaker
+/// timeline, so a speaker the user named reads by name (lazy speaker
+/// identification §5.3). The publication guard keeps a rotation from
+/// replacing the ledger and timeline between the copy and the join.
+fn live_transcript_segments(
+    state: &AppState,
+    keep: impl Fn(&TranscriptSegment) -> bool,
+) -> AppResult<Vec<TranscriptSegment>> {
+    let _publication = state
+        .transcript_publication
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut segments: Vec<TranscriptSegment> = state
         .transcript_buffer
         .read()
-        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?;
-
-    let segments: Vec<TranscriptSegment> = buffer
+        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?
         .iter()
-        .filter(|seg| {
-            let source_match = source_id
-                .as_ref()
-                .map(|id| &seg.source_id == id)
-                .unwrap_or(true);
-            let time_match = since.map(|t| seg.start_time >= t).unwrap_or(true);
-            source_match && time_match
-        })
+        .filter(|seg| keep(seg))
         .cloned()
         .collect();
-
+    crate::timeline::resolve_live_segment_speakers(
+        &mut segments,
+        &state.transcript_ledger,
+        &state.speaker_timeline,
+    );
     Ok(segments)
+}
+
+/// The last `count` live transcript turns as prompt context: `[speaker]: text`
+/// lines, oldest first, under a `Recent Transcript:` header, or empty before
+/// the first turn. Speakers resolve as in [`live_transcript_segments`].
+fn recent_transcript_context(state: &AppState, count: usize) -> AppResult<String> {
+    let _publication = state
+        .transcript_publication
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut recent: Vec<TranscriptSegment> = {
+        let transcript = state
+            .transcript_buffer
+            .read()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        let skip = transcript.len().saturating_sub(count);
+        transcript.iter().skip(skip).cloned().collect()
+    };
+    if recent.is_empty() {
+        return Ok(String::new());
+    }
+    crate::timeline::resolve_live_segment_speakers(
+        &mut recent,
+        &state.transcript_ledger,
+        &state.speaker_timeline,
+    );
+    let mut context = String::from("\nRecent Transcript:\n");
+    for seg in &recent {
+        let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
+        context.push_str(&format!("[{}]: {}\n", speaker, seg.text));
+    }
+    Ok(context)
 }
 
 /// Get the current pipeline status.
@@ -3611,13 +3708,7 @@ fn prepare_chat_request(
         kg.snapshot()
     };
 
-    let recent_transcript: Vec<TranscriptSegment> = {
-        let transcript = state
-            .transcript_buffer
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        transcript.iter().rev().take(10).cloned().collect()
-    };
+    let recent_transcript = recent_transcript_context(state, 10)?;
 
     let graph_context = {
         // Top-k retrieval instead of dumping the whole graph: keeps the prompt
@@ -3629,13 +3720,7 @@ fn prepare_chat_request(
             &message,
             MAX_CONTEXT_NODES,
         );
-        if !recent_transcript.is_empty() {
-            ctx.push_str("\nRecent Transcript:\n");
-            for seg in recent_transcript.iter().rev() {
-                let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
-                ctx.push_str(&format!("[{}]: {}\n", speaker, seg.text));
-            }
-        }
+        ctx.push_str(&recent_transcript);
         ctx
     };
 
@@ -4823,13 +4908,7 @@ async fn synthesize_notes_admitted(
         kg.snapshot()
     };
 
-    let recent_transcript: Vec<TranscriptSegment> = {
-        let transcript = state
-            .transcript_buffer
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        transcript.iter().rev().take(60).cloned().collect()
-    };
+    let recent_transcript = recent_transcript_context(state, 60)?;
 
     // Whole-conversation context: an empty query makes build_graph_chat_context
     // fall back to the most-central nodes (ADR-0014), and we attach a wider
@@ -4837,13 +4916,7 @@ async fn synthesize_notes_admitted(
     const MAX_NOTES_NODES: usize = 80;
     let mut graph_context =
         crate::graph::entities::build_graph_chat_context(&snapshot, "", MAX_NOTES_NODES);
-    if !recent_transcript.is_empty() {
-        graph_context.push_str("\nRecent Transcript:\n");
-        for seg in recent_transcript.iter().rev() {
-            let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
-            graph_context.push_str(&format!("[{}]: {}\n", speaker, seg.text));
-        }
-    }
+    graph_context.push_str(&recent_transcript);
 
     let prompt = "Write structured notes for this conversation as Markdown, using \
          only the knowledge graph and transcript in the provided context (do not \
@@ -6240,7 +6313,17 @@ fn prepare_card_answer_request(
 
     let runtime = state.projection_runtime_handle();
     let ledger = runtime.transcript_ledger_snapshot();
-    let (window, evidence_span_ids) = anchored_or_tail_transcript_window(&ledger, source_span_ids);
+    let (mut window, evidence_span_ids) =
+        anchored_or_tail_transcript_window(&ledger, source_span_ids);
+    {
+        let speakers = state
+            .speaker_timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if speakers.session_id == ledger.session_id {
+            crate::timeline::resolve_event_speakers(&mut window, &speakers);
+        }
+    }
 
     let evidence_graph_ids =
         top_k_graph_node_ids_for_query(&snapshot, question_text, CARD_ANSWER_MAX_GRAPH_NODES);
@@ -9989,14 +10072,11 @@ pub fn list_running_processes() -> Vec<ProcessInfo> {
 // Persistence commands (transcript + knowledge graph)
 // ---------------------------------------------------------------------------
 
-/// Export the full in-memory transcript buffer as a JSON string.
+/// Export the full in-memory transcript buffer as a JSON string, speakers
+/// resolved as in [`get_transcript`].
 #[tauri::command]
 pub async fn export_transcript(state: State<'_, AppState>) -> AppResult<String> {
-    let buffer = state
-        .transcript_buffer
-        .read()
-        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?;
-    let segments: Vec<TranscriptSegment> = buffer.iter().cloned().collect();
+    let segments = live_transcript_segments(state.inner(), |_| true)?;
     serde_json::to_string_pretty(&segments)
         .map_err(|e| format!("Failed to serialize transcript: {}", e))
         .map_err(AppError::from)
@@ -10783,18 +10863,39 @@ fn parse_legacy_session_transcript(contents: &str) -> Result<Vec<TranscriptSegme
 ///
 /// Standalone transcript reads admit the floor here. Review and bundle export
 /// call the admitted reader directly while holding their snapshot guard across
-/// the transcript fork and all side reads.
-fn read_session_transcript_snapshot(
+/// the transcript fork and all side reads. The speaker history is read under
+/// the same admission, so its names come from the session version the text
+/// does; a speaker log that cannot be read degrades to none.
+fn read_session_transcript_and_speakers(
     repository: &FileMemoryRepository,
     session_id: &str,
-) -> Result<SessionTranscriptSnapshot, String> {
+    command: &str,
+) -> Result<
+    (
+        SessionTranscriptSnapshot,
+        Vec<crate::projections::DiarizationSpanRevision>,
+    ),
+    String,
+> {
     validate_session_id(session_id)?;
     let data_root = crate::user_data::resolve_data_root()?;
     crate::persistence::session_semantics::open_session_for_content(
         &data_root,
         session_id,
         crate::persistence::session_semantics::SessionSemanticsVersion::V1,
-        |_admitted| read_admitted_session_transcript_snapshot(repository, session_id),
+        |_admitted| {
+            let snapshot = read_admitted_session_transcript_snapshot(repository, session_id)?;
+            let speaker_history = match session_speaker_history(repository, session_id, command) {
+                Ok((_, history)) => history,
+                Err(_) => {
+                    log::warn!(
+                        "{command} session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
+                    );
+                    Vec::new()
+                }
+            };
+            Ok::<_, String>((snapshot, speaker_history))
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -10915,10 +11016,20 @@ fn load_session_transcript_impl(session_id: String) -> AppResult<Vec<TranscriptS
     let transcript_bytes = artifact_len_for_log(
         &crate::user_data::resolve_transcript_events_path(&session_id).unwrap_or_default(),
     );
-    let transcript =
-        read_session_transcript_snapshot(&FileMemoryRepository::user_data(), &session_id)
-            .map(|snapshot| snapshot.transcript)
-            .map_err(AppError::from)?;
+    let (snapshot, speaker_history) = read_session_transcript_and_speakers(
+        &FileMemoryRepository::user_data(),
+        &session_id,
+        "load_session_transcript",
+    )
+    .map_err(AppError::from)?;
+    let mut transcript = snapshot.transcript;
+    resolve_stored_segment_speakers(
+        &session_id,
+        "load_session_transcript",
+        &mut transcript,
+        &snapshot.events,
+        &speaker_history,
+    );
     let response_bytes = response_len_for_log(&transcript);
     let elapsed_ms = read_start.elapsed().as_millis();
     let log_line = format!(
@@ -10930,6 +11041,65 @@ fn load_session_transcript_impl(session_id: String) -> AppResult<Vec<TranscriptS
         log::info!("{log_line}");
     }
     Ok(transcript)
+}
+
+/// A stored session's speaker history (audio-graph-0b33): the persisted
+/// speaker log the live path writes (audio-graph-719d), with the byte count
+/// the ceiling measured. A session that never emitted diarization rows loads
+/// an empty vec, the same fallback an oversized log degrades to (see the
+/// comment above `live_graph_ceiling` in [`load_session_for_admitted_session`]).
+fn session_speaker_history(
+    repository: &FileMemoryRepository,
+    session_id: &str,
+    command: &str,
+) -> AppResult<(u64, Vec<crate::projections::DiarizationSpanRevision>)> {
+    let diarization_ceiling = enforce_artifact_ceiling(
+        &crate::user_data::resolve_diarization_events_path(session_id)?,
+        MAX_DIARIZATION_EVENTS_BYTES,
+        "diarization_events",
+    );
+    match diarization_ceiling {
+        Ok(bytes) => {
+            let events = repository
+                .load_speaker_revision_stream(session_id)?
+                .speaker_history(session_id)?
+                .unwrap_or_default();
+            Ok((bytes, events))
+        }
+        Err(AppError::ArtifactTooLarge {
+            size_bytes,
+            ceiling_bytes,
+            ..
+        }) => {
+            log::warn!(
+                "{command} session_id={session_id} artifact_class=diarization_events size_bytes={size_bytes} ceiling_bytes={ceiling_bytes} degrading_to=empty_vec"
+            );
+            Ok((size_bytes, Vec::new()))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// A stored session's display segments keep their ingestion-time speaker.
+/// Resolve them through the session's speaker history, so a speaker the user
+/// named loads by name (lazy speaker identification §5.3). A history that
+/// does not replay leaves the stored labels.
+fn resolve_stored_segment_speakers(
+    session_id: &str,
+    command: &str,
+    transcript: &mut [TranscriptSegment],
+    events: &[crate::projections::TranscriptEvent],
+    speaker_history: &[crate::projections::DiarizationSpanRevision],
+) {
+    if speaker_history.is_empty() {
+        return;
+    }
+    match crate::projections::SpeakerTimeline::replay(session_id, speaker_history.iter().cloned()) {
+        Ok(speakers) => crate::timeline::resolve_segment_speakers(transcript, events, &speakers),
+        Err(_) => log::warn!(
+            "{command} session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
+        ),
+    }
 }
 
 /// Load a past session's data-movement ledger (seed audio-graph-70a3) for the
@@ -11155,7 +11325,7 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
         &crate::user_data::resolve_transcript_events_path(session_id).unwrap_or_default(),
     );
     let transcript_snapshot = read_admitted_session_transcript_snapshot(&repository, session_id)?;
-    let transcript = transcript_snapshot.transcript;
+    let mut transcript = transcript_snapshot.transcript;
     let transcript_events = transcript_snapshot.events;
 
     // `load_session` bundles several artifacts behind one response, all
@@ -11199,37 +11369,11 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
         }
         Err(other) => return Err(other),
     };
-    // Diarization span revisions (audio-graph-0b33): the persisted speaker log
-    // the live path now writes (audio-graph-719d). Surfacing it lets the
-    // frontend resolve trusted latest-wins speaker attribution on reload rather
-    // than trusting the inline ASR labels. A session that never emitted
-    // diarization rows loads an empty vec — same fallback an oversized log
-    // degrades to (see the comment above `live_graph_ceiling`).
-    let diarization_ceiling = enforce_artifact_ceiling(
-        &crate::user_data::resolve_diarization_events_path(session_id)?,
-        MAX_DIARIZATION_EVENTS_BYTES,
-        "diarization_events",
-    );
-    let (diarization_bytes, diarization_events) = match diarization_ceiling {
-        Ok(bytes) => {
-            let events = repository
-                .load_speaker_revision_stream(session_id)?
-                .speaker_history(session_id)?
-                .unwrap_or_default();
-            (bytes, events)
-        }
-        Err(AppError::ArtifactTooLarge {
-            size_bytes,
-            ceiling_bytes,
-            ..
-        }) => {
-            log::warn!(
-                "load_session session_id={session_id} artifact_class=diarization_events size_bytes={size_bytes} ceiling_bytes={ceiling_bytes} degrading_to=empty_vec"
-            );
-            (size_bytes, Vec::new())
-        }
-        Err(other) => return Err(other),
-    };
+    // Diarization span revisions: surfacing them lets the frontend resolve
+    // trusted latest-wins speaker attribution on reload rather than trusting
+    // the inline ASR labels.
+    let (diarization_bytes, diarization_events) =
+        session_speaker_history(&repository, session_id, "load_session")?;
     let live_assist_ceiling = enforce_artifact_ceiling(
         &crate::user_data::resolve_live_assist_current_path(session_id)?,
         MAX_LIVE_ASSIST_CARDS_BYTES,
@@ -11251,7 +11395,7 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
     };
     // Replay validates the persisted transcript history before returning it,
     // but the historical ledger is never installed into live AppState.
-    let _validated_ledger =
+    let validated_ledger =
         crate::projections::TranscriptLedger::replay(session_id, transcript_events.clone())
             .map_err(|e| {
                 format!(
@@ -11259,6 +11403,13 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
                     session_id, e
                 )
             })?;
+    resolve_stored_segment_speakers(
+        session_id,
+        "load_session",
+        &mut transcript,
+        &validated_ledger.latest_spans,
+        &diarization_events,
+    );
 
     let loaded = LoadedSession {
         transcript_receipt_evidence: transcript_snapshot.receipt_evidence,
@@ -12198,7 +12349,7 @@ pub async fn new_session_cmd(
     Ok(new_id)
 }
 
-fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
+pub(crate) fn ensure_session_idle_for_rotation(state: &AppState) -> AppResult<()> {
     ensure_session_workers_quiesced(state)?;
     let is_capturing = match state.is_capturing.read() {
         Ok(value) => *value,
@@ -15329,6 +15480,54 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn stopped_session_index_reopens_in_place_and_survives_relaunch() {
+        use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+        use crate::sessions;
+
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let session_id = state.current_session_id();
+            sessions::register_session(&session_id).unwrap();
+            let row = || sessions::find_session(&session_id).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            assert_eq!(row().status, "complete");
+            // Model a subsequent idle exit/rotation, with a stop time guaranteed
+            // to precede the clock read in finalize_session.
+            let mut index = sessions::load_index();
+            let created_at = index[0].created_at - 20_000;
+            let previous_end = created_at + 10_000;
+            index[0].created_at = created_at;
+            index[0].ended_at = Some(previous_end);
+            index[0].duration_seconds = Some(10);
+            sessions::save_index(&index).unwrap();
+            sessions::finalize_session(&session_id).unwrap();
+            assert_eq!(row().ended_at, Some(previous_end));
+            append_capture_lifecycle_movement(&state, CaptureStarted).unwrap();
+            let resumed = row();
+            assert_eq!(resumed.status, "active");
+            assert_eq!(resumed.created_at, created_at);
+            assert_eq!((resumed.ended_at, resumed.duration_seconds), (None, None));
+            assert_eq!(sessions::load_index().len(), 1);
+
+            // If the best-effort resume inventory update didn't persist, Stop
+            // must still finalize the newly completed period of capture.
+            sessions::save_index(&index).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            let stopped = row();
+            assert_eq!(stopped.status, "complete");
+            let end = stopped.ended_at.unwrap();
+            assert!(end > previous_end);
+            assert_eq!(
+                stopped.duration_seconds,
+                Some(end.saturating_sub(created_at) / 1000)
+            );
+            sessions::register_session("next-launch").unwrap();
+            assert_eq!(row().status, "complete");
+            assert_eq!(row().ended_at, Some(end));
+        });
+    }
 
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)]
@@ -26003,6 +26202,8 @@ mod tests {
         let _guard = HomeGuard::set(&dir);
 
         let state = AppState::new();
+        let session_id = state.current_session_id();
+        crate::sessions::register_session(&session_id).unwrap();
         let app_handle = crate::speech::shared_test_app_handle();
         ensure_audio_pipeline_workers(&state, &app_handle).expect("start audio spine");
         reset_audio_pipeline_session(&state)
@@ -26047,35 +26248,18 @@ mod tests {
             );
         }
 
-        // Pin ADR-0045 decision 4's Stop-side wiring against the actual
-        // `stop_capture_impl` path (adversarial-review fix — audio-graph-9cc1):
-        // without this, deleting/reordering the `projection_lane_stopping` store
-        // or the `drain_projection_job_workers` call inside `stop_capture_impl`
-        // leaves the whole suite green. The fake job sleeps briefly, then flips
-        // its OWN `AtomicBool` — checked synchronously right after
-        // `stop_capture_impl` returns below, the same non-vacuous technique as
-        // `drain_projection_job_workers_joins_finished_threads_of_both_kinds`. If
-        // the drain call were ever deleted, `stop_capture_impl` would return well
-        // before the fake job's sleep elapses, and the flag/registry assertions
-        // below would fail.
+        // Keep the projection job in flight across the Stop and its admission checks.
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
-        let fake_projection_job_finished = Arc::new(AtomicBool::new(false));
-        {
-            let flag = fake_projection_job_finished.clone();
-            // 750ms, not the 100ms used by the pure-unit-test sibling
-            // (`drain_projection_job_workers_joins_finished_threads_of_both_kinds`):
-            // this test drives the FULL async `stop_capture_impl`, which does
-            // real (if normally sub-10ms) work — audio pipeline reset,
-            // consumer teardown, etc. — before reaching the drain. A margin
-            // this wide over that baseline, and over ordinary parallel-test
-            // scheduling jitter, is what keeps the assertion below from
-            // passing by timing accident when the drain is skipped.
+        let (release, released) = std::sync::mpsc::channel();
+        let worker_id = {
             let handle = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(750));
-                flag.store(true, Ordering::SeqCst);
+                released
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("release stopped job");
             });
+            let id = handle.thread().id();
             state
                 .projection_job_workers
                 .lock()
@@ -26085,7 +26269,8 @@ mod tests {
                     "stop-wiring-pin-job".to_string(),
                     handle,
                 ));
-        }
+            id
+        };
 
         let (status_tx, status_rx) = std::sync::mpsc::channel();
         let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
@@ -26098,23 +26283,29 @@ mod tests {
             .await
             .expect("final source stop should succeed");
 
+        let stopped = crate::sessions::find_session(&session_id).expect("stopped session row");
+        assert_eq!(stopped.status, "complete");
+        assert!(stopped.ended_at.is_some() && stopped.duration_seconds.is_some());
         assert!(
             state.projection_lane_stopping.load(Ordering::SeqCst),
             "Stop must set projection_lane_stopping before/while draining the registry"
         );
+        let start = ensure_session_workers_quiesced(&state);
+        let rotate = ensure_session_idle_for_rotation(&state);
         assert!(
-            fake_projection_job_finished.load(Ordering::SeqCst),
-            "Stop must actually wait for the registered projection job thread to run to \
-             completion (drain_projection_job_workers), not just forget its handle"
+            start.is_ok() && rotate.is_ok(),
+            "Start {start:?}, New Session {rotate:?}"
         );
-        assert!(
-            state
-                .projection_job_workers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_empty(),
-            "Stop must drain every registered projection job thread from the registry"
-        );
+        let stopped_job = {
+            let mut jobs = state.projection_job_workers.lock().unwrap();
+            let index = jobs
+                .iter()
+                .position(|(_, _, handle)| handle.thread().id() == worker_id)
+                .expect("projection registry owns the unfinished job");
+            jobs.swap_remove(index).2
+        };
+        release.send(()).unwrap();
+        stopped_job.join().expect("projection worker completed");
         assert!(
             state
                 .capture_manager
@@ -29843,6 +30034,165 @@ mod tests {
 
     fn chat_history_json(state: &AppState) -> serde_json::Value {
         serde_json::to_value(state.chat_history.read().unwrap().messages()).unwrap()
+    }
+
+    /// #610: what a reader sends for the two turns
+    /// [`crate::timeline::test_support::seed_renamed_turns`] seeds, once the
+    /// user has named their speaker `Ada`.
+    const RENAMED_TRANSCRIPT: &str = "[Ada]: turn turn-1?\n[Ada]: turn turn-2?\n";
+
+    /// Runs `check` on an isolated live state holding
+    /// [`crate::timeline::test_support::seed_renamed_turns`]' two turns, then
+    /// drains its writers.
+    fn with_renamed_speaker(label: &str, check: impl FnOnce(&AppState)) {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir(label);
+        let _guard = HomeGuard::set(&dir);
+        let state = AppState::new();
+        crate::timeline::test_support::seed_renamed_turns(&state, 2, "Ada");
+        check(&state);
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_transcript_names_a_renamed_speaker() {
+        with_renamed_speaker("live-transcript-renamed-speaker", |state| {
+            let segments = live_transcript_segments(state, |_| true).expect("transcript");
+            let labels: Vec<_> = segments
+                .iter()
+                .map(|segment| segment.speaker_label.as_deref())
+                .collect();
+            assert_eq!(labels, [Some("Ada"); 2]);
+            assert!(
+                state
+                    .transcript_buffer
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .all(|segment| segment.speaker_label.as_deref() == Some("Speaker 1")),
+                "the stored segments keep their ingestion-time label"
+            );
+        });
+    }
+
+    #[test]
+    fn chat_sends_a_renamed_speaker_by_name() {
+        with_renamed_speaker("chat-renamed-speaker", |state| {
+            let chat = prepare_chat_request(
+                state,
+                "who asked?".to_string(),
+                chat_history_generation(state),
+            )
+            .expect("prepare the chat request");
+            assert!(chat.graph_context.contains(RENAMED_TRANSCRIPT));
+        });
+    }
+
+    #[test]
+    fn card_answer_sends_a_renamed_speaker_by_name() {
+        with_renamed_speaker("card-answer-renamed-speaker", |state| {
+            let card = prepare_card_answer_request(state, &[], "who asked?")
+                .expect("prepare the card answer");
+            assert!(card.graph_context.contains(RENAMED_TRANSCRIPT));
+        });
+    }
+
+    #[test]
+    fn notes_synthesis_sends_a_renamed_speaker_by_name() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (endpoint, request) = rt.block_on(crate::llm::streaming::spawn_capturing_sse_mock(
+            r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#,
+        ));
+        with_renamed_speaker("notes-synthesis-renamed-speaker", |state| {
+            *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
+            let gated = read_settings_for_session_content(state, "notes_synthesis")
+                .expect("gated settings");
+            let _ = rt.block_on(synthesize_notes_admitted(state, &gated));
+        });
+        let sent = rt
+            .block_on(request)
+            .expect("the notes request reached the provider")
+            .to_string();
+        assert!(sent.contains(&RENAMED_TRANSCRIPT.replace('\n', "\\n")));
+        assert!(!sent.contains("Speaker 1"));
+    }
+
+    /// A stored session whose two turns' speaker the user named `Ada`: the
+    /// transcript log keeps `Speaker 1`, the speaker log holds the rename.
+    fn seed_stored_renamed_session(session_id: &str) {
+        use crate::timeline::test_support::{anonymous_turn, rename};
+        let repository = FileMemoryRepository::user_data();
+        let turns = [
+            anonymous_turn("turn-1", "system", 1.0),
+            anonymous_turn("turn-2", "system", 3.0),
+        ];
+        for (event, _, span) in &turns {
+            repository
+                .append_transcript_event(session_id, event)
+                .expect("append transcript event");
+            repository
+                .append_diarization_span_revision(session_id, span)
+                .expect("append speaker revision");
+        }
+        let mut speakers = crate::projections::SpeakerTimeline::replay(
+            session_id,
+            turns.iter().map(|(_, _, span)| span.clone()),
+        )
+        .expect("replay the speakers");
+        let batch = rename(&mut speakers, &turns[0].2, "Ada");
+        repository
+            .append_speaker_relabel_batch(session_id, &batch)
+            .expect("append the rename");
+    }
+
+    fn speaker_labels(segments: &[TranscriptSegment]) -> Vec<Option<&str>> {
+        segments
+            .iter()
+            .map(|segment| segment.speaker_label.as_deref())
+            .collect()
+    }
+
+    #[test]
+    fn load_session_names_a_renamed_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session_id = "load-session-renamed-speaker";
+        seed_stored_renamed_session(session_id);
+
+        let loaded = load_session_impl(session_id.to_string()).expect("load the session");
+        assert_eq!(speaker_labels(&loaded.transcript), [Some("Ada"); 2]);
+        assert!(
+            loaded
+                .transcript_events
+                .iter()
+                .all(|event| event.speaker_label.as_deref() == Some("Speaker 1")),
+            "the canonical events keep their ingestion-time label"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_session_transcript_names_a_renamed_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-transcript-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session_id = "load-session-transcript-renamed-speaker";
+        seed_stored_renamed_session(session_id);
+
+        let transcript =
+            load_session_transcript_impl(session_id.to_string()).expect("load the transcript");
+        assert_eq!(speaker_labels(&transcript), [Some("Ada"); 2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     type ChatFrames = tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>;
