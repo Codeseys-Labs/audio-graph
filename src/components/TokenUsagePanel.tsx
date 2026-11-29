@@ -263,6 +263,7 @@ function TokenUsagePanel() {
   const resetSessionView = useAudioGraphStore(
     (state) => state.resetSessionView,
   );
+  const issueNewSession = useAudioGraphStore((state) => state.issueNewSession);
   // Initial state hydrates from localStorage so the cells never flash empty
   // during the async backend round-trip. Backend values overwrite this once
   // the mount-effect `invoke`s resolve.
@@ -434,15 +435,19 @@ function TokenUsagePanel() {
     if (newSessionPending) return;
     setNewSessionPending(true);
     void (async () => {
+      let liveSessionId: string;
+      // Issued before the rotation is sent: results still in flight for the
+      // session it leaves are dropped whenever they arrive.
+      issueNewSession();
       try {
-        await invoke<string>("new_session_cmd");
+        liveSessionId = await invoke<string>("new_session_cmd");
       } catch (err) {
         // Keep the visible usage bound to the current session when rotation
         // fails; clearing it would falsely imply a new backend session exists.
         console.error("Failed to start a new session:", err);
         return;
       }
-      resetSessionView();
+      resetSessionView(liveSessionId);
       try {
         const fresh = await invoke<SessionUsage>("get_current_session_usage");
         const next = sessionUsageToTotals(fresh);
@@ -454,7 +459,7 @@ function TokenUsagePanel() {
       }
       setLastUsage(null);
     })().finally(() => setNewSessionPending(false));
-  }, [newSessionPending, resetSessionView]);
+  }, [issueNewSession, newSessionPending, resetSessionView]);
 
   const hasSession =
     session.turns > 0 || session.llmTurns > 0 || combinedTotal(session) > 0;

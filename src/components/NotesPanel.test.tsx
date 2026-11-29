@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -80,6 +81,7 @@ function resetStore(
     materializedNotes: overrides.materializedNotes ?? null,
     sessionProjectionEvents: overrides.sessionProjectionEvents ?? [],
     loadedSessionId: overrides.loadedSessionId ?? null,
+    liveSessionId: null,
     settings:
       overrides.settings === undefined
         ? {
@@ -237,6 +239,80 @@ describe("NotesPanel", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Future LLM.*current MVP/i);
     expect(alert).not.toHaveTextContent(/\[object Object\]/i);
+  });
+
+  it("shows synthesized notes only while the session they were made from is live", async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      markdown: "Notes made for this session",
+      session_id: "session-a",
+    });
+    render(<NotesPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: /synthesize notes/i }));
+    expect(
+      await screen.findByText(/Notes made for this session/),
+    ).toBeInTheDocument();
+
+    // New Session rotates the window to another session.
+    act(() => useAudioGraphStore.getState().resetSessionView("session-b"));
+    expect(
+      screen.queryByText(/Notes made for this session/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("drops notes that arrive after the window rotated to another session", async () => {
+    let deliver: (notes: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+    );
+    render(<NotesPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: /synthesize notes/i }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("synthesize_notes"),
+    );
+    act(() => useAudioGraphStore.getState().resetSessionView("session-b"));
+    await act(async () => {
+      deliver({
+        markdown: "Notes of the old session",
+        session_id: "session-a",
+      });
+    });
+    expect(
+      screen.queryByText(/Notes of the old session/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("drops notes in flight when New Session is issued, even before its reply names the new session", async () => {
+    let deliver: (notes: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+    );
+    render(<NotesPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: /synthesize notes/i }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("synthesize_notes"),
+    );
+    // New Session is pressed; its rotation has not replied yet, so the
+    // window still names no live session.
+    act(() => useAudioGraphStore.getState().issueNewSession());
+    await act(async () => {
+      deliver({
+        markdown: "Notes of the session being left",
+        session_id: "session-a",
+      });
+    });
+    expect(useAudioGraphStore.getState().liveSessionId).toBeNull();
+    expect(
+      screen.queryByText(/Notes of the session being left/),
+    ).not.toBeInTheDocument();
   });
 
   it("announces provider readiness errors in the active language", async () => {

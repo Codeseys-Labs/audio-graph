@@ -284,6 +284,62 @@ fn append_jsonl<T: serde::Serialize>(value: &T, path: &Path, label: &str) -> Res
 /// not guarantee that complete JSON rows cannot interleave.
 static DATA_MOVEMENT_APPEND_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serialize live-assist card writes within this process. Card answers, new
+/// cards and dismissals land from different threads, and each rewrites the
+/// session's whole current-cards file through one temp path, so two at once
+/// could drop a card or collide on the temp file. A panicked writer leaves
+/// the file whole (the rename is atomic), so a poisoned lock is taken over.
+static LIVE_ASSIST_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Take `LIVE_ASSIST_WRITE_LOCK` for a write of card `card_id`. In tests,
+/// [`live_assist_lock_probe`] is told when that write found the card files
+/// held by another write and had to wait for it.
+fn live_assist_write_guard(card_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    #[cfg(test)]
+    if matches!(
+        LIVE_ASSIST_WRITE_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ) {
+        live_assist_lock_probe::waited(card_id);
+    }
+    #[cfg(not(test))]
+    let _ = card_id;
+    LIVE_ASSIST_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test-only: which card writes had to wait for the card files.
+#[cfg(test)]
+pub(crate) mod live_assist_lock_probe {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static WAITING: Mutex<Option<HashMap<String, crossbeam_channel::Sender<()>>>> =
+        Mutex::new(None);
+
+    /// Tell `waited` once a write of `card_id` finds the card files held by
+    /// another write.
+    pub(crate) fn arm(card_id: &str, waited: crossbeam_channel::Sender<()>) {
+        WAITING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(card_id.to_string(), waited);
+    }
+
+    pub(super) fn waited(card_id: &str) {
+        let waited = WAITING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|waiting| waiting.remove(card_id));
+        if let Some(waited) = waited {
+            let _ = waited.send(());
+        }
+    }
+}
+
 fn load_session_index_from_path(path: &Path) -> Result<Vec<SessionMetadata>, String> {
     match fs::read_to_string(path) {
         Ok(contents) => match serde_json::from_str(&contents) {
@@ -916,6 +972,57 @@ impl FileMemoryRepository {
 
     fn explicit_root(&self) -> Option<&Path> {
         self.data_root.as_deref()
+    }
+
+    /// [`LocalMemoryRepository::upsert_live_assist_card`], unless
+    /// `abandoned` says the caller gave up on it once this write holds the
+    /// card files: asked under the same exclusion that guards the write, so
+    /// no resume can separate the check from the write. Returns whether it
+    /// wrote.
+    pub fn upsert_live_assist_card_unless(
+        &self,
+        session_id: &str,
+        card: &LiveAssistCardRecord,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        validate_live_assist_card(session_id, card)?;
+        let _write_guard = live_assist_write_guard(&card.proposal.id);
+        if abandoned() {
+            return Ok(false);
+        }
+        self.write_live_assist_card(session_id, card).map(|()| true)
+    }
+
+    /// Append `card` to the session's card audit and replace it in the
+    /// session's current cards; the caller holds `LIVE_ASSIST_WRITE_LOCK`.
+    fn write_live_assist_card(
+        &self,
+        session_id: &str,
+        card: &LiveAssistCardRecord,
+    ) -> Result<(), String> {
+        append_jsonl(
+            card,
+            &self.live_assist_audit_path(session_id)?,
+            "live assist card",
+        )?;
+
+        let current_path = self.live_assist_current_path(session_id)?;
+        let mut current: Vec<LiveAssistCardRecord> = load_json_array_or_empty(&current_path)?;
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|existing| existing.proposal.id == card.proposal.id)
+        {
+            *existing = card.clone();
+        } else {
+            current.push(card.clone());
+        }
+        current.sort_by(|a, b| {
+            a.proposal
+                .created_at_ms
+                .cmp(&b.proposal.created_at_ms)
+                .then(a.proposal.id.cmp(&b.proposal.id))
+        });
+        save_json(&current, &current_path)
     }
 
     fn data_root(&self) -> Result<PathBuf, String> {
@@ -1857,29 +1964,8 @@ impl LocalMemoryRepository for FileMemoryRepository {
         card: &LiveAssistCardRecord,
     ) -> Result<(), String> {
         validate_live_assist_card(session_id, card)?;
-        append_jsonl(
-            card,
-            &self.live_assist_audit_path(session_id)?,
-            "live assist card",
-        )?;
-
-        let current_path = self.live_assist_current_path(session_id)?;
-        let mut current: Vec<LiveAssistCardRecord> = load_json_array_or_empty(&current_path)?;
-        if let Some(existing) = current
-            .iter_mut()
-            .find(|existing| existing.proposal.id == card.proposal.id)
-        {
-            *existing = card.clone();
-        } else {
-            current.push(card.clone());
-        }
-        current.sort_by(|a, b| {
-            a.proposal
-                .created_at_ms
-                .cmp(&b.proposal.created_at_ms)
-                .then(a.proposal.id.cmp(&b.proposal.id))
-        });
-        save_json(&current, &current_path)
+        let _write_guard = live_assist_write_guard(&card.proposal.id);
+        self.write_live_assist_card(session_id, card)
     }
 
     fn load_live_assist_card_audit(
@@ -5479,6 +5565,49 @@ mod local_memory_repository_tests {
         );
         assert_eq!(approved.projection_patch_sequence, Some(3));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Card writes land from several threads at once, each rewriting the
+    /// session's current-cards file: every card written survives, and the
+    /// audit holds one row for each.
+    #[test]
+    fn concurrent_live_assist_card_writes_in_one_session_keep_every_card() {
+        const WRITERS: usize = 8;
+        const CARDS_EACH: usize = 6;
+        let dir = unique_tempdir("live-assist-concurrent");
+        let session_id = "session-live-assist";
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let repo = FileMemoryRepository::with_data_root(dir);
+                    for card in 0..CARDS_EACH {
+                        let card = sample_live_assist_card(
+                            session_id,
+                            &format!("card-{writer}-{card}"),
+                            LiveAssistCardStatus::Pending,
+                        );
+                        repo.upsert_live_assist_card(session_id, &card)
+                            .expect("upsert a card");
+                    }
+                });
+            }
+        });
+
+        let repo = FileMemoryRepository::with_data_root(&dir);
+        assert_eq!(
+            repo.load_live_assist_cards(session_id)
+                .expect("current cards")
+                .len(),
+            WRITERS * CARDS_EACH
+        );
+        assert_eq!(
+            repo.load_live_assist_card_audit(session_id)
+                .expect("audit")
+                .len(),
+            WRITERS * CARDS_EACH
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

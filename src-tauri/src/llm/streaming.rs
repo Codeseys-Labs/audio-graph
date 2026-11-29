@@ -406,12 +406,12 @@ pub(crate) async fn spawn_capturing_sse_mock(
 ///
 /// Cancellation: triggering `cancel` mid-stream causes the task to drop
 /// the HTTP response (closing the upstream connection) and emit
-/// [`TokenDelta::Cancelled`].
+/// [`TokenDelta::Cancelled`]. A token already cancelled when the task starts
+/// sends nothing: every provider path checks it before its request.
 ///
-/// Returns a stream-handle pair: the [`mpsc::Receiver`] that produces
-/// [`TokenDelta`] frames, and the [`CancellationToken`] the caller owns
-/// to abort the stream. Cloning the cancel token (cheap) and storing the
-/// clone in `AppState` is what `cancel_streaming_chat` uses to abort.
+/// The caller makes `cancel` and registers it wherever it may be cancelled
+/// from (`cancel_streaming_chat`, clearing the chat) before calling this, so
+/// no cancellation can land between the spawn and the registration.
 ///
 /// The task builds the HTTP request after this returns, and settings can
 /// change in between. Everything the request is built from is therefore in
@@ -419,98 +419,177 @@ pub(crate) async fn spawn_capturing_sse_mock(
 /// from the one settings snapshot the caller admitted the request under.
 pub fn stream_chat_with_request(
     request: StreamChatRequest,
-) -> (mpsc::Receiver<TokenDelta>, CancellationToken) {
+    cancel: CancellationToken,
+) -> mpsc::Receiver<TokenDelta> {
     let (tx, rx) = mpsc::channel(64);
-    let cancel = CancellationToken::new();
-    let cancel_for_task = cancel.clone();
-
     tokio::spawn(async move {
-        let metadata = request.metadata.clone();
-        if matches!(&request.provider, LlmProvider::LocalLlama) {
-            run_local_llama_stream(request, tx, cancel_for_task, metadata).await;
-            return;
-        }
-        if matches!(&request.provider, LlmProvider::MistralRs { .. }) {
-            run_mistralrs_stream(request, tx, cancel_for_task, metadata).await;
-            return;
-        }
+        #[cfg(test)]
+        let request_id = request.metadata.source.request_id.clone();
+        run_stream_request(request, tx, cancel).await;
+        #[cfg(test)]
+        producer_probe::ended(request_id);
+    });
+    rx
+}
 
-        // AwsBedrock is a non-SSE provider: it builds an aws_sdk_bedrockruntime
-        // client on demand and drives the ConverseStream event stream into
-        // TokenDelta. Branch before `build_request_for_provider` (it stays in
-        // that builder's `=> None` arm because it does not use the SSE request
-        // shape), mirroring the LocalLlama early-return above.
-        if let LlmProvider::AwsBedrock {
+/// The producer task of [`stream_chat_with_request`]: it sends exactly one
+/// terminal frame, then drops `tx`.
+async fn run_stream_request(
+    request: StreamChatRequest,
+    tx: mpsc::Sender<TokenDelta>,
+    cancel_for_task: CancellationToken,
+) {
+    let metadata = request.metadata.clone();
+    if matches!(&request.provider, LlmProvider::LocalLlama) {
+        run_local_llama_stream(request, tx, cancel_for_task, metadata).await;
+        return;
+    }
+    if matches!(&request.provider, LlmProvider::MistralRs { .. }) {
+        run_mistralrs_stream(request, tx, cancel_for_task, metadata).await;
+        return;
+    }
+
+    // AwsBedrock is a non-SSE provider: it builds an aws_sdk_bedrockruntime
+    // client on demand and drives the ConverseStream event stream into
+    // TokenDelta. Branch before `build_request_for_provider` (it stays in
+    // that builder's `=> None` arm because it does not use the SSE request
+    // shape), mirroring the LocalLlama early-return above.
+    if let LlmProvider::AwsBedrock {
+        region,
+        model_id,
+        credential_source,
+    } = request.provider.clone()
+    {
+        // Honor the same content-egress policy gate the SSE path applies
+        // before any cloud request leaves the machine.
+        if request
+            .content_egress_policy
+            .check_prompt("llm.aws_bedrock")
+            .and_then(|()| request.content_egress_policy.check_json("llm.aws_bedrock"))
+            .is_err()
+        {
+            send_terminal(
+                &tx,
+                StreamTerminalEvent::failure(
+                    crate::llm::bedrock::policy_blocked(),
+                    String::new(),
+                    metadata,
+                ),
+            )
+            .await;
+            return;
+        }
+        let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
             region,
             model_id,
             credential_source,
-        } = request.provider.clone()
-        {
-            // Honor the same content-egress policy gate the SSE path applies
-            // before any cloud request leaves the machine.
-            if request
-                .content_egress_policy
-                .check_prompt("llm.aws_bedrock")
-                .and_then(|()| request.content_egress_policy.check_json("llm.aws_bedrock"))
-                .is_err()
-            {
-                send_terminal(
-                    &tx,
-                    StreamTerminalEvent::failure(
-                        crate::llm::bedrock::policy_blocked(),
-                        String::new(),
-                        metadata,
-                    ),
-                )
-                .await;
-                return;
-            }
-            let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
-                region,
-                model_id,
-                credential_source,
-                request.history,
-                request.graph_context,
-                request.params.max_tokens,
-                request.params.temperature,
+            request.history,
+            request.graph_context,
+            request.params.max_tokens,
+            request.params.temperature,
+        )
+        // Defense-in-depth: thread the same policy into the adapter so the
+        // provider client carries a second egress gate even though the
+        // router-level check above already gated this request.
+        .with_content_egress_policy(request.content_egress_policy);
+        adapter.run(tx, cancel_for_task, metadata).await;
+        return;
+    }
+
+    #[cfg(test)]
+    producer_probe::held(metadata.source.session_id.as_deref());
+    #[cfg(test)]
+    before_request_build_test_point();
+    let stream_request = match build_request_for_provider(&request) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            send_terminal(
+                &tx,
+                StreamTerminalEvent::failure(
+                    diagnostic(Code::Unsupported, INFERENCE),
+                    String::new(),
+                    metadata,
+                ),
             )
-            // Defense-in-depth: thread the same policy into the adapter so the
-            // provider client carries a second egress gate even though the
-            // router-level check above already gated this request.
-            .with_content_egress_policy(request.content_egress_policy);
-            adapter.run(tx, cancel_for_task, metadata).await;
+            .await;
             return;
         }
+        Err(diagnostic) => {
+            send_terminal(
+                &tx,
+                StreamTerminalEvent::failure(diagnostic, String::new(), metadata),
+            )
+            .await;
+            return;
+        }
+    };
+    run_sse_stream(stream_request, tx, cancel_for_task, metadata).await;
+}
 
-        #[cfg(test)]
-        before_request_build_test_point();
-        let stream_request = match build_request_for_provider(&request) {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                send_terminal(
-                    &tx,
-                    StreamTerminalEvent::failure(
-                        diagnostic(Code::Unsupported, INFERENCE),
-                        String::new(),
-                        metadata,
-                    ),
-                )
-                .await;
-                return;
-            }
-            Err(diagnostic) => {
-                send_terminal(
-                    &tx,
-                    StreamTerminalEvent::failure(diagnostic, String::new(), metadata),
-                )
-                .await;
-                return;
+/// Test-only: which streaming producers, by their request id, have ended.
+/// Process-wide, since a multi-thread runtime runs them on any thread.
+#[cfg(test)]
+pub(crate) mod producer_probe {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, Mutex};
+
+    static ENDED: (Mutex<Option<HashSet<String>>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+    pub(super) fn ended(request_id: Option<String>) {
+        let Some(request_id) = request_id else {
+            return;
+        };
+        ENDED
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashSet::new)
+            .insert(request_id);
+        ENDED.1.notify_all();
+    }
+
+    /// Wait up to `bound` until the producer of `request_id` has ended.
+    pub(crate) fn wait_ended(request_id: &str, bound: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut ended = ENDED.0.lock().unwrap_or_else(|p| p.into_inner());
+        while !ended
+            .as_ref()
+            .is_some_and(|ended| ended.contains(request_id))
+        {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            ended = ENDED
+                .1
+                .wait_timeout(ended, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
+    }
+
+    type Hold = (String, crossbeam_channel::Receiver<()>);
+    static HOLD_NEXT: Mutex<Option<Hold>> = Mutex::new(None);
+
+    /// Hold the next streaming producer of session `session_id` before it
+    /// builds its request, until `release` is sent to or dropped (or 20 s
+    /// pass). Keyed by session, so no other test's producer takes the hold.
+    pub(crate) fn hold_next(session_id: String, release: crossbeam_channel::Receiver<()>) {
+        *HOLD_NEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some((session_id, release));
+    }
+
+    pub(super) fn held(session_id: Option<&str>) {
+        let release = {
+            let mut hold = HOLD_NEXT.lock().unwrap_or_else(|p| p.into_inner());
+            match hold.as_ref() {
+                Some((held, _)) if Some(held.as_str()) == session_id => hold.take(),
+                _ => None,
             }
         };
-        run_sse_stream(stream_request, tx, cancel_for_task, metadata).await;
-    });
-
-    (rx, cancel)
+        if let Some((_, release)) = release {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(20));
+        }
+    }
 }
 
 async fn send_terminal(tx: &mpsc::Sender<TokenDelta>, event: StreamTerminalEvent) {
@@ -1129,6 +1208,43 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    /// Start `request` with a fresh cancel token, returned for the test to
+    /// cancel with.
+    fn stream_chat_for_test(
+        request: StreamChatRequest,
+    ) -> (mpsc::Receiver<TokenDelta>, CancellationToken) {
+        let cancel = CancellationToken::new();
+        (stream_chat_with_request(request, cancel.clone()), cancel)
+    }
+
+    /// A token cancelled before the stream starts sends nothing: the request
+    /// never reaches the provider, and the one frame is `Cancelled`.
+    #[tokio::test]
+    async fn a_stream_cancelled_before_it_starts_sends_no_request() {
+        let (url, mut request_body) = spawn_capturing_sse_mock("data: [DONE]\n\n").await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut rx = stream_chat_with_request(
+            allowed_stream_request(
+                api_provider(url),
+                vec![],
+                String::new(),
+                StreamParams::default(),
+            ),
+            cancel,
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(TokenDelta::Cancelled { full_text }) if full_text.is_empty()
+        ));
+        // The producer has ended, and it never connected.
+        assert!(rx.recv().await.is_none());
+        assert!(
+            request_body.try_recv().is_err(),
+            "the provider received no request"
+        );
+    }
+
     /// Tiny SSE mock server. Reads (and discards) the request, then writes
     /// an HTTP/1.1 200 response with `Transfer-Encoding: chunked` and the
     /// supplied SSE body. Single-shot — closes after responding.
@@ -1285,7 +1401,7 @@ mod tests {
         let base = spawn_sse_mock(body).await;
         let provider = api_provider(base);
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "graph context".to_string(),
@@ -1338,7 +1454,7 @@ mod tests {
             model: "test-model".to_string(),
         };
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "graph context".to_string(),
@@ -1390,7 +1506,7 @@ mod tests {
             let lengths = [prompt.len(), malformed.len(), body.len()].map(|len| len.to_string());
             let base = spawn_sse_mock_owned(body).await;
             let capture = ThreadLogCapture::start();
-            let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+            let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
                 LlmProvider::Api {
                     endpoint: format!("{base}/sse-path-canary?private=sse-query-canary"),
                     api_key: key.to_owned(),
@@ -1450,7 +1566,7 @@ mod tests {
         ))
         .await;
         let capture = ThreadLogCapture::start();
-        let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
             LlmProvider::Api {
                 endpoint: base,
                 api_key: String::new(),
@@ -1488,7 +1604,7 @@ mod tests {
     /// this is the end of the stream and not a transport error.
     async fn frames_of(body: &'static str) -> Vec<TokenDelta> {
         let base = spawn_sse_mock(body).await;
-        let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
             api_provider(base),
             vec![],
             String::new(),
@@ -1595,7 +1711,7 @@ mod tests {
             "data: [DONE]\n\n",
         ))
         .await;
-        let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
             api_provider(base),
             vec![],
             String::new(),
@@ -1654,7 +1770,7 @@ mod tests {
             ("   ", "runtime/request_rejected"),
         ] {
             let base = spawn_sse_mock("data: {\"error\":{\"code\":401}}\n\n").await;
-            let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+            let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
                 LlmProvider::Api {
                     endpoint: base,
                     api_key: api_key.to_owned(),
@@ -1697,7 +1813,7 @@ mod tests {
             }
         });
 
-        let (mut rx, _) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _) = stream_chat_for_test(allowed_stream_request(
             api_provider(base),
             vec![ChatMessage {
                 role: "user".to_owned(),
@@ -1749,7 +1865,7 @@ mod tests {
                 crate::asr::ProviderContentEgressPolicy::block("local_only"),
             );
 
-            let (mut rx, _cancel) = stream_chat_with_request(request);
+            let (mut rx, _cancel) = stream_chat_for_test(request);
             match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
                 .await
                 .expect("blocked policy terminal frame should arrive")
@@ -1828,7 +1944,7 @@ mod tests {
         let (base, started) = spawn_slow_sse_mock(body).await;
         let provider = api_provider(base);
 
-        let (mut rx, cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "ctx".to_string(),
@@ -1873,7 +1989,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_llama_stream_chat_requires_explicit_backend_handle() {
-        let (mut rx, _cancel) = stream_chat_with_request(StreamChatRequest::new(
+        let (mut rx, _cancel) = stream_chat_for_test(StreamChatRequest::new(
             LlmProvider::LocalLlama,
             None,
             vec![],
@@ -1910,7 +2026,7 @@ mod tests {
             ..StreamBackendHandles::empty()
         });
 
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         let frame = rx.recv().await.expect("at least one terminal frame");
         match frame {
             TokenDelta::Error { diagnostic, .. } => {
@@ -1957,7 +2073,7 @@ mod tests {
         );
         let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
 
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         let mut deltas = Vec::new();
         let mut done = None;
         while let Some(frame) = rx.recv().await {
@@ -2011,7 +2127,7 @@ mod tests {
         );
         let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
 
-        let (mut rx, cancel) = stream_chat_with_request(request);
+        let (mut rx, cancel) = stream_chat_for_test(request);
         cancel.cancel();
 
         match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
@@ -2035,7 +2151,7 @@ mod tests {
         let handle = Arc::new(Mutex::new(Some(engine)));
 
         let (mut first_rx, first_cancel) =
-            stream_chat_with_request(local_llama_request(handle.clone()));
+            stream_chat_for_test(local_llama_request(handle.clone()));
         match tokio::time::timeout(std::time::Duration::from_secs(2), first_rx.recv())
             .await
             .expect("first delta should arrive")
@@ -2066,7 +2182,7 @@ mod tests {
         }
         assert_eq!(cancelled.as_deref(), Some("one"));
 
-        let (mut second_rx, _second_cancel) = stream_chat_with_request(local_llama_request(handle));
+        let (mut second_rx, _second_cancel) = stream_chat_for_test(local_llama_request(handle));
         let mut second_deltas = Vec::new();
         while let Some(frame) =
             tokio::time::timeout(std::time::Duration::from_secs(2), second_rx.recv())
@@ -2099,7 +2215,7 @@ mod tests {
         ));
         let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
 
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         match rx.recv().await.expect("error frame") {
             TokenDelta::Error {
                 diagnostic,
@@ -2151,7 +2267,7 @@ mod tests {
         // No `mistralrs_engine` handle on the request -> single terminal Error
         // naming the missing explicit handle.
         let request = mistralrs_request(StreamBackendHandles::empty());
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         match rx.recv().await.expect("at least one terminal frame") {
             TokenDelta::Error { diagnostic, .. } => {
                 assert_eq!(diagnostic.to_string(), "runtime/internal")
@@ -2175,7 +2291,7 @@ mod tests {
             mistralrs_engine: Some(Arc::new(Mutex::new(None))),
             ..StreamBackendHandles::empty()
         });
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         match rx.recv().await.expect("at least one terminal frame") {
             TokenDelta::Error { diagnostic, .. } => {
                 assert_eq!(diagnostic.to_string(), "runtime/provider_unavailable")
@@ -2199,7 +2315,7 @@ mod tests {
             mistralrs_engine: Some(Arc::new(Mutex::new(None))),
             ..StreamBackendHandles::empty()
         });
-        let (mut rx, cancel) = stream_chat_with_request(request);
+        let (mut rx, cancel) = stream_chat_for_test(request);
         cancel.cancel();
         match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
@@ -2589,7 +2705,7 @@ mod tests {
         )
         .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::block("local_only"));
 
-        let (mut rx, _cancel) = stream_chat_with_request(request);
+        let (mut rx, _cancel) = stream_chat_for_test(request);
         match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
             .expect("blocked Bedrock terminal frame should arrive")
@@ -2967,7 +3083,7 @@ mod tests {
              data: [DONE]\n\n",
         )
         .await;
-        let (mut rx, _cancel) = stream_chat_with_request(openrouter_request(
+        let (mut rx, _cancel) = stream_chat_for_test(openrouter_request(
             openrouter_provider(&base_url, None),
             Some(restricted_routing()),
         ));
@@ -3000,7 +3116,7 @@ mod tests {
         let base = spawn_sse_mock(body).await;
         let provider = api_provider(base);
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "ctx".to_string(),
@@ -3087,7 +3203,7 @@ mod tests {
             model: "test-model".to_string(),
         };
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "graph context".to_string(),
@@ -3134,7 +3250,7 @@ mod tests {
             model: "test-model".to_string(),
         };
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "graph context".to_string(),
@@ -3214,7 +3330,7 @@ mod tests {
             model: "test-model".to_string(),
         };
 
-        let (mut rx, _cancel) = stream_chat_with_request(allowed_stream_request(
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
             provider,
             vec![],
             "graph context".to_string(),

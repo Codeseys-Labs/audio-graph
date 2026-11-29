@@ -3773,42 +3773,131 @@ impl Drop for StreamRegistration {
     }
 }
 
+/// Removes one chat request's `chat_requests` entry when dropped.
+struct ChatRequestRegistration {
+    requests: crate::state::ChatRequests,
+    key: u64,
+}
+
+impl Drop for ChatRequestRegistration {
+    fn drop(&mut self) {
+        self.requests.finish(self.key);
+    }
+}
+
+/// Register a chat request's cancel token where clearing the chat finds it,
+/// with the history generation the request read and whether it `speaks` its
+/// reply aloud, for as long as the returned guard lives. Called before the
+/// request's producer is spawned, so a clear can never land between the
+/// spawn and the registration. A clear that landed since the request read
+/// `history_generation` cancels it here: Clear bumps the generation before
+/// it cancels the registered requests, so one of the two sees the other.
+fn register_chat_request(
+    state: &AppState,
+    cancel: &tokio_util::sync::CancellationToken,
+    history_generation: u64,
+    speaks: bool,
+) -> ChatRequestRegistration {
+    let key = state
+        .chat_requests
+        .register(history_generation, speaks, cancel.clone());
+    if chat_history_generation(state) != history_generation {
+        cancel.cancel();
+    }
+    ChatRequestRegistration {
+        requests: state.chat_requests.clone(),
+        key,
+    }
+}
+
+/// Clear the chat: bump the history generation, then cancel every chat
+/// request that read an older one. A request not sent yet is never sent,
+/// and the reply of one already sent is discarded (best effort: a request
+/// the provider has already answered completes, and records nothing). A
+/// request that read the new generation, or a newer one a later clear set,
+/// is a chat after this clear, and runs. Card answers are not chat requests
+/// and run on.
+fn clear_chat(
+    history: &std::sync::RwLock<crate::state::ChatHistory>,
+    chat_requests: &crate::state::ChatRequests,
+) -> crate::state::ClearedChats {
+    let generation = {
+        let mut history = history
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        history.clear();
+        history.generation()
+    };
+    #[cfg(test)]
+    chat_stream_test::during_clear();
+    let cleared = chat_requests.cancel_older_generations(generation);
+    if cleared.cancelled > 0 {
+        log::info!(
+            "Clearing the chat cancelled {} chat request(s) in flight",
+            cleared.cancelled
+        );
+    }
+    cleared
+}
+
+/// Run `forward` only while the chat is still at `generation`, holding the
+/// history's read lock so a clear cannot land between the check and the
+/// forward. Once a clear returns, nothing more of a request it cleared
+/// leaves the backend; `None` says the chat was cleared.
+fn forward_while_chat_current<R>(
+    history: &std::sync::RwLock<crate::state::ChatHistory>,
+    generation: u64,
+    forward: impl FnOnce() -> R,
+) -> Option<R> {
+    let history = history
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (history.generation() == generation).then(forward)
+}
+
 /// Record a finished request's turns, unless the chat was cleared or the
 /// session rotated (which clears it) since the request read its history at
 /// `generation`. A stale write is dropped, so a cleared message never comes
-/// back. A failed call records nothing, neither its user message nor any
-/// partial reply, so the next request replays exactly the history that
-/// preceded it.
+/// back, and the request is reported as cancelled. A failed call records
+/// nothing, neither its user message nor any partial reply, so the next
+/// request replays exactly the history that preceded it. Returns whether the
+/// turns were recorded.
 fn record_chat_turns(
     history: &std::sync::RwLock<crate::state::ChatHistory>,
     generation: u64,
     turns: impl IntoIterator<Item = ChatMessage>,
-) {
+) -> bool {
     let mut history = history
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !history.append_if_current(generation, turns) {
+    let recorded = history.append_if_current(generation, turns);
+    if !recorded {
         log::info!("Chat history was cleared during the request; its turn is not recorded");
     }
+    recorded
 }
 
-/// Record a finished turn and return its assistant message.
+/// Record a finished turn and return its assistant message; a reply to a
+/// cleared chat is not returned, and the request is `cancelled`.
 fn record_chat_turn(
     state: &AppState,
     generation: u64,
     user_turn: ChatMessage,
     reply: String,
-) -> ChatMessage {
+) -> Result<ChatMessage, RuntimeDiagnostic> {
     let assistant_turn = ChatMessage {
         role: "assistant".to_string(),
         content: reply,
     };
-    record_chat_turns(
+    if record_chat_turns(
         &state.chat_history,
         generation,
         [user_turn, assistant_turn.clone()],
-    );
-    assistant_turn
+    ) {
+        Ok(assistant_turn)
+    } else {
+        Err(llm_cancelled_diagnostic())
+    }
 }
 
 fn llm_internal_diagnostic() -> RuntimeDiagnostic {
@@ -3837,21 +3926,105 @@ fn llm_timeout_diagnostic() -> RuntimeDiagnostic {
     .into()
 }
 
+fn llm_capacity_diagnostic() -> RuntimeDiagnostic {
+    RuntimeErrorDiagnostic::new(
+        RuntimeErrorCode::CapacityExhausted,
+        true,
+        RuntimeSafeRecoveryAction::RetryAfterDelay,
+        RuntimeDiagnosticContext::new(RuntimeOperation::LanguageModelInference),
+    )
+    .into()
+}
+
 /// Longest a blocking LLM executor call may run. The executor has one worker
 /// thread; if that thread panics mid-job, every later job waits in its queue
 /// forever, so no caller may wait unbounded. Long enough for a slow
 /// local-model generation.
 const BLOCKING_LLM_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Most blocking LLM executor calls outstanding at once, counting timed-out
+/// calls whose threads are still parked: one running behind the executor's
+/// single worker, and one waiting.
+const MAX_OUTSTANDING_BLOCKING_LLM_CALLS: usize = 2;
+
+/// The blocking LLM executor calls outstanding from the commands, counting
+/// timed-out calls whose threads are still parked (#550).
+#[derive(Default)]
+pub struct BlockingLlmCalls {
+    outstanding: std::sync::atomic::AtomicUsize,
+    /// Test-only: signalled whenever a call's slot is freed.
+    #[cfg(test)]
+    freed: (std::sync::Mutex<()>, std::sync::Condvar),
+}
+
+impl BlockingLlmCalls {
+    /// Test-only: wait up to `bound` until no call is outstanding.
+    #[cfg(test)]
+    fn wait_until_idle(&self, bound: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        let mut guard = self.freed.0.lock().unwrap_or_else(|p| p.into_inner());
+        while self.outstanding.load(Ordering::SeqCst) != 0 {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            guard = self
+                .freed
+                .1
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+/// Frees an outstanding blocking LLM call's slot when the call returns, which
+/// for a timed-out call is whenever its parked thread finally does.
+struct OutstandingBlockingLlmCall(Arc<BlockingLlmCalls>);
+
+impl Drop for OutstandingBlockingLlmCall {
+    fn drop(&mut self) {
+        self.0.outstanding.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            drop(self.0.freed.0.lock().unwrap_or_else(|p| p.into_inner()));
+            self.0.freed.1.notify_all();
+        }
+    }
+}
+
 /// Run a blocking LLM executor call off the async runtime, bounded by
 /// `limit`. A call that panics is `internal`, and one that outlives `limit` is
 /// `timeout`. Nothing can cancel a timed-out call, so its thread stays
-/// blocked.
+/// blocked and keeps its slot in `calls`; once
+/// [`MAX_OUTSTANDING_BLOCKING_LLM_CALLS`] are outstanding a call is refused
+/// at once as `capacity_exhausted`, so repeated timeouts cannot pile up work
+/// behind the executor. The refusal lasts until a parked call's thread
+/// actually returns: a cloud request's within its client's own request
+/// timeout (60 s), a job behind a worker that panicked at once (the
+/// executor fails its queue), but a local model generation that never
+/// finishes holds its slot until the app restarts.
 async fn bounded_blocking_llm_call<T: Send + 'static>(
+    calls: &Arc<BlockingLlmCalls>,
     limit: std::time::Duration,
     call: impl FnOnce() -> Result<T, RuntimeDiagnostic> + Send + 'static,
 ) -> Result<T, RuntimeDiagnostic> {
-    match tokio::time::timeout(limit, tokio::task::spawn_blocking(call)).await {
+    if calls
+        .outstanding
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
+            (outstanding < MAX_OUTSTANDING_BLOCKING_LLM_CALLS).then_some(outstanding + 1)
+        })
+        .is_err()
+    {
+        log::warn!("A blocking LLM call was refused: too many are still outstanding");
+        return Err(llm_capacity_diagnostic());
+    }
+    let slot = OutstandingBlockingLlmCall(Arc::clone(calls));
+    let job = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        call()
+    });
+    match tokio::time::timeout(limit, job).await {
         Ok(Ok(result)) => result,
         Ok(Err(_panicked)) => Err(llm_internal_diagnostic()),
         Err(_elapsed) => Err(llm_timeout_diagnostic()),
@@ -3890,16 +4063,27 @@ impl LlmStreamFrames {
     }
 }
 
+/// Longest the accumulating chat command waits for the next frame of its
+/// stream. Long enough for a local model, which emits its whole reply as one
+/// delta.
+const CHAT_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Drain a stream into one whole reply and its token count. Only an explicit
 /// `Done` is a reply: a failure, a cancellation, or a stream that ends without
-/// a terminal frame is an error, and its partial text is discarded.
+/// a terminal frame is an error, and its partial text is discarded. A stream
+/// that sends nothing for `idle_limit` is a `timeout`; the caller's
+/// cancellation guard then stops its producer.
 async fn collect_chat_reply(
     mut frames: LlmStreamFrames,
+    idle_limit: std::time::Duration,
 ) -> Result<(String, u32), RuntimeDiagnostic> {
     use crate::llm::streaming::TokenDelta;
     let mut reply = String::new();
     loop {
-        match frames.next().await {
+        let Ok(frame) = tokio::time::timeout(idle_limit, frames.next()).await else {
+            return Err(llm_timeout_diagnostic());
+        };
+        match frame {
             TokenDelta::Delta { content, .. } => reply.push_str(&content),
             TokenDelta::Done {
                 full_text, usage, ..
@@ -4025,10 +4209,8 @@ fn spawn_stream_task(
     prepared: PreparedChat,
     settings: crate::settings::AppSettings,
 ) {
-    use crate::events::ChatStreamFrame;
     use crate::llm::streaming::{
-        ChatStreamEvent, StreamChatRequest, StreamSourceMetadata, TokenDelta,
-        stream_chat_with_request,
+        StreamChatRequest, StreamSourceMetadata, stream_chat_with_request,
     };
 
     let params = stream_params_from_settings(&settings);
@@ -4070,8 +4252,20 @@ fn spawn_stream_task(
         source_id: None,
         request_id: Some(request_id.clone()),
     });
-    let (rx, cancel) = stream_chat_with_request(request);
-    state.stream_registry.register(request_id.clone(), cancel);
+    // The token is registered where `cancel_streaming_chat` and clearing the
+    // chat find it before its producer exists, so no cancellation can land
+    // between the spawn and the registration. A clear that already landed
+    // since this request read its history cancels it here.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let speaks = settings.speak_aloud
+        && !matches!(settings.tts_provider, crate::settings::TtsProvider::None);
+    let chat_request = register_chat_request(state, &cancel, history_generation, speaks);
+    state
+        .stream_registry
+        .register(request_id.clone(), cancel.clone());
+    let rx = stream_chat_with_request(request, cancel);
+    #[cfg(test)]
+    chat_stream_test::after_producer_spawned(&request_id);
 
     let registration = StreamRegistration {
         registry: state.stream_registry.clone(),
@@ -4099,7 +4293,8 @@ fn spawn_stream_task(
 
     tokio::spawn(async move {
         let _registration = registration;
-        let mut pipe: Option<crate::speak_aloud::SpeakAloudPipe> =
+        let _chat_request = chat_request;
+        let pipe: Option<crate::speak_aloud::SpeakAloudPipe> =
             match crate::speak_aloud::SpeakAloudPipe::maybe_new(
                 settings_snapshot.0,
                 &settings_snapshot.1,
@@ -4119,123 +4314,269 @@ fn spawn_stream_task(
                     None
                 }
             };
+        forward_chat_stream(
+            LlmStreamFrames::new(rx),
+            &channel,
+            pipe.map(|pipe| Box::new(pipe) as Box<dyn ChatSpeech>),
+            &chat_history,
+            history_generation,
+            user_turn,
+            &request_id_for_task,
+            |tokens_used| persist_llm_usage_for_session(&app, &session_id_for_usage, tokens_used),
+        )
+        .await;
+    });
+}
 
-        let mut frames = LlmStreamFrames::new(rx);
-        loop {
-            match frames.next().await {
-                TokenDelta::Delta {
-                    content,
-                    finish_reason,
-                } => {
-                    if let Some(p) = pipe.as_mut()
-                        && let Err(e) = p.append_delta(&content)
-                    {
-                        log::warn!("speak-aloud append_delta failed: {}", e);
-                    }
-                    if let Err(e) = channel.send(ChatStreamFrame::Stream(ChatStreamEvent::Delta {
-                        request_id: request_id_for_task.clone(),
-                        delta: content,
-                        finish_reason,
-                    })) {
-                        // A closed channel means the frontend dropped the
-                        // stream (window closed / navigated). Stop draining
-                        // rather than spin on a dead channel — mirrors the
-                        // frontend `unlisten` teardown the old event path had.
-                        log::warn!(
-                            "chat stream {}: delta channel send failed ({}); \
-                             ending stream",
-                            request_id_for_task,
-                            e
-                        );
-                        if let Some(p) = pipe.take() {
-                            let _ = p.cancel();
+/// Where a streaming chat's reply is spoken: the speak-aloud pipe, or a
+/// test's recorder.
+trait ChatSpeech: Send {
+    fn append(&mut self, delta: &str);
+    fn finish(self: Box<Self>);
+    fn cancel(self: Box<Self>);
+}
+
+impl ChatSpeech for crate::speak_aloud::SpeakAloudPipe {
+    fn append(&mut self, delta: &str) {
+        if let Err(e) = self.append_delta(delta) {
+            log::warn!("speak-aloud append_delta failed: {}", e);
+        }
+    }
+
+    fn finish(self: Box<Self>) {
+        if let Err(e) = crate::speak_aloud::SpeakAloudPipe::finish(*self) {
+            log::warn!("speak-aloud finish failed: {}", e);
+        }
+    }
+
+    fn cancel(self: Box<Self>) {
+        let _ = crate::speak_aloud::SpeakAloudPipe::cancel(*self);
+    }
+}
+
+/// Forward one streaming chat's frames to `channel` and `speech`, record
+/// its turns, report its token usage to `on_usage`, and end with exactly
+/// one terminal frame. Only a completed or cancelled stream records its
+/// user turn; nothing records a partial reply.
+///
+/// Once the chat is cleared (or the session rotated, which clears it),
+/// nothing more of this request leaves the backend: no delta, no partial or
+/// whole reply, nothing spoken. Each forward is checked against the history
+/// generation under its read lock ([`forward_while_chat_current`]), and the
+/// one terminal frame is then a content-free `cancelled` Done.
+#[allow(clippy::too_many_arguments)]
+async fn forward_chat_stream(
+    mut frames: LlmStreamFrames,
+    channel: &tauri::ipc::Channel<events::ChatStreamFrame>,
+    mut speech: Option<Box<dyn ChatSpeech>>,
+    chat_history: &std::sync::RwLock<crate::state::ChatHistory>,
+    history_generation: u64,
+    user_turn: ChatMessage,
+    request_id: &str,
+    on_usage: impl FnOnce(u32),
+) {
+    use crate::events::ChatStreamFrame;
+    use crate::llm::streaming::{ChatStreamEvent, TokenDelta};
+    let done = |full_text: String, finish_reason: String, usage| {
+        ChatStreamFrame::Stream(ChatStreamEvent::Done {
+            request_id: request_id.to_string(),
+            full_text,
+            finish_reason,
+            usage,
+        })
+    };
+    // A closed channel means the frontend dropped the stream (window closed
+    // or navigated); the task stops rather than spin on a dead channel.
+    let sent = |result: Result<(), tauri::Error>, what: &str| match result {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("chat stream {request_id}: {what} channel send failed: {e}");
+            false
+        }
+    };
+    let end_cleared = |speech: &mut Option<Box<dyn ChatSpeech>>| {
+        if let Some(speech) = speech.take() {
+            speech.cancel();
+        }
+        sent(
+            channel.send(done(String::new(), "cancelled".to_string(), None)),
+            "cleared-done",
+        );
+    };
+    loop {
+        match frames.next().await {
+            TokenDelta::Delta {
+                content,
+                finish_reason,
+            } => {
+                let forwarded =
+                    forward_while_chat_current(chat_history, history_generation, || {
+                        if let Some(speech) = speech.as_mut() {
+                            speech.append(&content);
                         }
-                        break;
+                        channel.send(ChatStreamFrame::Stream(ChatStreamEvent::Delta {
+                            request_id: request_id.to_string(),
+                            delta: content,
+                            finish_reason,
+                        }))
+                    });
+                match forwarded {
+                    None => return end_cleared(&mut speech),
+                    Some(result) => {
+                        if !sent(result, "delta") {
+                            if let Some(speech) = speech.take() {
+                                speech.cancel();
+                            }
+                            return;
+                        }
                     }
-                }
-                TokenDelta::Done {
-                    full_text,
-                    usage,
-                    finish_reason,
-                } => {
-                    record_chat_turns(
-                        &chat_history,
-                        history_generation,
-                        [
-                            user_turn,
-                            ChatMessage {
-                                role: "assistant".to_string(),
-                                content: full_text.clone(),
-                            },
-                        ],
-                    );
-                    if let Some(p) = pipe.take()
-                        && let Err(e) = p.finish()
-                    {
-                        log::warn!("speak-aloud finish failed: {}", e);
-                    }
-                    let tokens_used = tokens_used_from_stream_usage(usage.clone());
-                    persist_llm_usage_for_session(&app, &session_id_for_usage, tokens_used);
-                    if let Err(e) = channel.send(ChatStreamFrame::Stream(ChatStreamEvent::Done {
-                        request_id: request_id_for_task.clone(),
-                        full_text,
-                        finish_reason,
-                        usage,
-                    })) {
-                        log::warn!(
-                            "chat stream {}: done channel send failed: {}",
-                            request_id_for_task,
-                            e
-                        );
-                    }
-                    break;
-                }
-                TokenDelta::Error {
-                    diagnostic,
-                    full_text,
-                } => {
-                    // Nothing is recorded in chat history, so the partial
-                    // text sent below is never replayed to a provider.
-                    log::warn!("Streaming chat failed: {diagnostic}");
-                    if let Some(p) = pipe.take() {
-                        let _ = p.cancel();
-                    }
-                    if let Err(e) = channel.send(ChatStreamFrame::Failed {
-                        request_id: request_id_for_task.clone(),
-                        full_text,
-                        diagnostic,
-                    }) {
-                        log::warn!(
-                            "chat stream {}: failed-frame channel send failed: {}",
-                            request_id_for_task,
-                            e
-                        );
-                    }
-                    break;
-                }
-                TokenDelta::Cancelled { full_text } => {
-                    // A cancel keeps the user's turn but not the partial reply.
-                    record_chat_turns(&chat_history, history_generation, [user_turn]);
-                    if let Some(p) = pipe.take() {
-                        let _ = p.cancel();
-                    }
-                    if let Err(e) = channel.send(ChatStreamFrame::Stream(ChatStreamEvent::Done {
-                        request_id: request_id_for_task.clone(),
-                        full_text,
-                        finish_reason: "cancelled".to_string(),
-                        usage: None,
-                    })) {
-                        log::warn!(
-                            "chat stream {}: cancelled-done channel send failed: {}",
-                            request_id_for_task,
-                            e
-                        );
-                    }
-                    break;
                 }
             }
+            TokenDelta::Done {
+                full_text,
+                usage,
+                finish_reason,
+            } => {
+                // A reply to a cleared chat is not recorded and is not
+                // presented as one: the stream ends as cancelled.
+                let recorded = record_chat_turns(
+                    chat_history,
+                    history_generation,
+                    [
+                        user_turn,
+                        ChatMessage {
+                            role: "assistant".to_string(),
+                            content: full_text.clone(),
+                        },
+                    ],
+                );
+                #[cfg(test)]
+                chat_stream_test::after_turn_recorded();
+                on_usage(tokens_used_from_stream_usage(usage.clone()));
+                let forwarded = recorded
+                    && forward_while_chat_current(chat_history, history_generation, || {
+                        if let Some(speech) = speech.take() {
+                            speech.finish();
+                        }
+                        sent(channel.send(done(full_text, finish_reason, usage)), "done");
+                    })
+                    .is_some();
+                if !forwarded {
+                    end_cleared(&mut speech);
+                }
+                return;
+            }
+            TokenDelta::Error {
+                diagnostic,
+                full_text,
+            } => {
+                // Nothing is recorded in chat history, so the partial text
+                // sent below is never replayed to a provider.
+                log::warn!("Streaming chat failed: {diagnostic}");
+                if let Some(speech) = speech.take() {
+                    speech.cancel();
+                }
+                let forwarded =
+                    forward_while_chat_current(chat_history, history_generation, || {
+                        sent(
+                            channel.send(ChatStreamFrame::Failed {
+                                request_id: request_id.to_string(),
+                                full_text,
+                                diagnostic,
+                            }),
+                            "failed-frame",
+                        );
+                    });
+                if forwarded.is_none() {
+                    end_cleared(&mut speech);
+                }
+                return;
+            }
+            TokenDelta::Cancelled { full_text } => {
+                // A cancel keeps the user's turn but not the partial reply.
+                record_chat_turns(chat_history, history_generation, [user_turn]);
+                if let Some(speech) = speech.take() {
+                    speech.cancel();
+                }
+                let forwarded =
+                    forward_while_chat_current(chat_history, history_generation, || {
+                        sent(
+                            channel.send(done(full_text, "cancelled".to_string(), None)),
+                            "cancelled-done",
+                        );
+                    });
+                if forwarded.is_none() {
+                    end_cleared(&mut speech);
+                }
+                return;
+            }
         }
-    });
+    }
+}
+
+/// Test-only: run a hook at a point of a streaming chat: right after its
+/// producer is spawned, in the command, or right after its turn is
+/// recorded, in its consumer. Process-wide, since a multi-thread runtime
+/// runs either on any thread; the chat tests that arm one hold
+/// `TEST_HOME_LOCK`.
+#[cfg(test)]
+mod chat_stream_test {
+    use std::sync::Mutex;
+
+    type SpawnHook = Box<dyn FnOnce(&str) + Send>;
+    type Hook = Box<dyn FnOnce() + Send>;
+
+    static AFTER_PRODUCER_SPAWNED: Mutex<Option<SpawnHook>> = Mutex::new(None);
+    static AFTER_TURN_RECORDED: Mutex<Option<Hook>> = Mutex::new(None);
+    static DURING_CLEAR: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Run `hook` in the next clear, after it bumped the generation and
+    /// before it cancels the requests of older ones.
+    pub(super) fn arm_during_clear(hook: impl FnOnce() + Send + 'static) {
+        *DURING_CLEAR.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(super) fn during_clear() {
+        let hook = DURING_CLEAR
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn arm_after_producer_spawned(hook: impl FnOnce(&str) + Send + 'static) {
+        *AFTER_PRODUCER_SPAWNED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(super) fn arm_after_turn_recorded(hook: impl FnOnce() + Send + 'static) {
+        *AFTER_TURN_RECORDED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(super) fn after_producer_spawned(request_id: &str) {
+        let hook = AFTER_PRODUCER_SPAWNED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(request_id);
+        }
+    }
+
+    pub(super) fn after_turn_recorded() {
+        let hook = AFTER_TURN_RECORDED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// Start a streaming chat request. Returns the `request_id` immediately so
@@ -4429,23 +4770,30 @@ pub async fn send_chat_message(
             source_id: None,
             request_id: None,
         });
-        // This blocking shim drains the stream to completion and does not expose
-        // cancellation. Dropping a CancellationToken does not fire it; this
-        // binding only keeps the stream infrastructure intact.
-        let (rx, _no_cancel) = stream_chat_with_request(request);
+        // Registered before its producer exists (see `spawn_stream_task`).
+        // Clearing the chat cancels this request; so does this command ending
+        // any other way (its reply, an error, a timeout, or the caller going
+        // away), so no producer outlives it.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _chat_request =
+            register_chat_request(state.inner(), &cancel, history_generation, false);
+        let rx = stream_chat_with_request(request, cancel.clone());
+        let _cancel_on_exit = cancel.drop_guard();
         // Chat history keeps neither turn of a call that did not complete.
         // This command returns only a whole reply, so partial text from a
         // failed or cancelled call is discarded rather than presented as an
         // answer.
+        let fail = |diagnostic: RuntimeDiagnostic| {
+            log::warn!("send_chat_message failed: {diagnostic}");
+            AppError::from(diagnostic)
+        };
         let (reply, tokens_used) =
-            collect_chat_reply(LlmStreamFrames::new(rx))
+            collect_chat_reply(LlmStreamFrames::new(rx), CHAT_STREAM_IDLE_TIMEOUT)
                 .await
-                .map_err(|diagnostic| {
-                    log::warn!("send_chat_message failed: {diagnostic}");
-                    AppError::from(diagnostic)
-                })?;
-        let assistant_msg = record_chat_turn(state.inner(), history_generation, user_turn, reply);
+                .map_err(fail)?;
         persist_llm_usage_for_session(&app, &state.current_session_id(), tokens_used);
+        let assistant_msg =
+            record_chat_turn(state.inner(), history_generation, user_turn, reply).map_err(fail)?;
         return Ok(ChatResponse {
             message: assistant_msg,
             tokens_used,
@@ -4463,34 +4811,51 @@ pub async fn send_chat_message(
     // above. It is told the client that gate approved, and refuses any other.
     let executor = state.llm_executor.clone();
     let admitted = LlmClientTargets::from_settings(&settings).admitted();
-    let outcome = bounded_blocking_llm_call(BLOCKING_LLM_CALL_TIMEOUT, move || {
-        executor.chat_with_history(messages, graph_context, llm_provider, admitted)
-    })
+    let outcome = bounded_blocking_llm_call(
+        &state.blocking_llm_calls,
+        BLOCKING_LLM_CALL_TIMEOUT,
+        move || executor.chat_with_history(messages, graph_context, llm_provider, admitted),
+    )
     .await
     .map_err(|diagnostic| {
         log::warn!("send_chat_message failed: {diagnostic}");
         AppError::from(diagnostic)
     })?;
-    let assistant_msg =
-        record_chat_turn(state.inner(), history_generation, user_turn, outcome.text);
     persist_llm_usage_for_session(&app, &state.current_session_id(), outcome.tokens_used);
+    let assistant_msg =
+        record_chat_turn(state.inner(), history_generation, user_turn, outcome.text).map_err(
+            |diagnostic| {
+                log::warn!("send_chat_message failed: {diagnostic}");
+                AppError::from(diagnostic)
+            },
+        )?;
     Ok(ChatResponse {
         message: assistant_msg,
         tokens_used: outcome.tokens_used,
     })
 }
 
+/// Notes made for one session: the window shows them only while that is
+/// still its live session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SynthesizedNotes {
+    pub markdown: String,
+    /// The session the notes were made from.
+    pub session_id: String,
+}
+
 /// Synthesize narrative notes from the current knowledge graph + transcript
 /// (ADR-0014). On-demand: reuses the chat LLM pipeline with a summarization
 /// prompt and a whole-conversation graph context (most-central nodes via an
-/// empty query) plus a wide transcript window. Returns Markdown. Does NOT touch
-/// chat history — notes are a separate, parallel projection of the same data.
+/// empty query) plus a wide transcript window. Returns Markdown, with the
+/// session it was made from. Does NOT touch chat history — notes are a
+/// separate, parallel projection of the same data.
 #[tauri::command]
 pub async fn synthesize_notes(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> AppResult<String> {
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+) -> AppResult<SynthesizedNotes> {
+    let session_lifecycle = state.session_lifecycle.lock().await;
     // Notes synthesis sends the transcript and graph to the selected LLM. Keep
     // the product gate ahead of client synchronization or context reads just
     // like the interactive chat entry points (ADR-0033).
@@ -4508,21 +4873,32 @@ pub async fn synthesize_notes(
         &["transcript", "graph_context", "prompt"],
         llm_provider.requires_cloud_content_transfer(),
     )?;
-    synthesize_notes_admitted(state.inner(), &settings).await
+    synthesize_notes_admitted(state.inner(), &settings, session_lifecycle).await
 }
 
-/// [`synthesize_notes`] once its gate has passed for `settings`.
+/// [`synthesize_notes`] once its gate has passed for `settings`, holding the
+/// session lifecycle.
 ///
 /// The executor takes its client inside this call, later than that gate, and a
 /// settings save in between can have replaced it with one for another
 /// destination, model or policy. `settings` is the gate's own snapshot. The
 /// client the cache would hold for it is what the executor is told to expect,
 /// and the executor refuses the chat for any other.
+///
+/// Everything the model needs is captured under `session_lifecycle`, which is
+/// then released before the model runs, so capture stop, session rotation,
+/// chat starts and card answers do not queue behind it (#550). The notes
+/// belong to the session they were made from, by id and epoch: if it rotated
+/// meanwhile, even back to the same id, they are refused as `cancelled`. A
+/// rotation after this check is caught by the window, which shows notes only
+/// for its live session.
 async fn synthesize_notes_admitted(
     state: &AppState,
     settings: &crate::settings::AppSettings,
-) -> AppResult<String> {
+    session_lifecycle: tokio::sync::MutexGuard<'_, ()>,
+) -> AppResult<SynthesizedNotes> {
     sync_llm_clients(state).await?;
+    let session = state.current_session();
 
     let snapshot = {
         let kg = state
@@ -4556,21 +4932,32 @@ async fn synthesize_notes_admitted(
         content: prompt,
     }];
 
+    drop(session_lifecycle);
+
     let executor = state.llm_executor.clone();
     let llm_provider = settings.llm_provider.clone();
     let admitted = LlmClientTargets::from_settings(settings).admitted();
-    let outcome = bounded_blocking_llm_call(BLOCKING_LLM_CALL_TIMEOUT, move || {
-        executor.chat_with_history(messages, graph_context, llm_provider, admitted)
-    })
+    let outcome = bounded_blocking_llm_call(
+        &state.blocking_llm_calls,
+        BLOCKING_LLM_CALL_TIMEOUT,
+        move || executor.chat_with_history(messages, graph_context, llm_provider, admitted),
+    )
     .await
     .map_err(|diagnostic| {
         log::warn!("synthesize_notes failed: {diagnostic}");
         AppError::from(diagnostic)
     })?;
+    if state.current_session() != session {
+        log::info!("The session rotated while notes were synthesized; they are not returned");
+        return Err(llm_cancelled_diagnostic().into());
+    }
 
     // Notes synthesis only needs the generated Markdown; the token usage on the
     // outcome is reported through the chat path, not here.
-    Ok(outcome.text)
+    Ok(SynthesizedNotes {
+        markdown: outcome.text,
+        session_id: session.0,
+    })
 }
 
 /// Get the current chat message history.
@@ -4583,15 +4970,24 @@ pub async fn get_chat_history(state: State<'_, AppState>) -> AppResult<Vec<ChatM
     Ok(history.messages().to_vec())
 }
 
-/// Clear the chat message history.
+/// Clear the chat message history, and cancel every chat request in flight
+/// (see [`clear_chat`]).
 #[tauri::command]
 pub async fn clear_chat_history(state: State<'_, AppState>) -> AppResult<()> {
-    let mut history = state
-        .chat_history
-        .write()
-        .map_err(|e| format!("Lock error: {}", e))?;
-    history.clear();
+    clear_chat_and_its_speech(state.inner());
     Ok(())
+}
+
+/// [`clear_chat`], then stop playback before returning when a chat it
+/// cancelled speaks aloud: that chat's consumer cancels its own speech only
+/// once it sees the clear, and audio of clauses already sent to the TTS
+/// provider could play meanwhile. Playback stays silenced until the next
+/// utterance opens the player; text already sent to the provider is still
+/// synthesized there (it cannot be recalled), and its audio is dropped.
+fn clear_chat_and_its_speech(state: &AppState) {
+    if clear_chat(&state.chat_history, &state.chat_requests).speaking {
+        state.audio_player.cancel();
+    }
 }
 
 /// Strip the canned question-proposal prefix to recover the raw question text
@@ -4813,7 +5209,9 @@ fn approved_agent_projection_patch(
     Ok(sequence)
 }
 
-#[tauri::command]
+// Off the main thread: a card write waits for `LIVE_ASSIST_WRITE_LOCK`, which
+// a stuck write can hold, and the window must keep responding (#616).
+#[tauri::command(async)]
 pub fn approve_agent_proposal(
     proposal_id: String,
     app: tauri::AppHandle,
@@ -5336,7 +5734,8 @@ fn merge_graph_entities_impl(
     Ok(invalidated)
 }
 
-#[tauri::command]
+// Off the main thread, as `approve_agent_proposal` (#616).
+#[tauri::command(async)]
 pub fn dismiss_agent_proposal(
     proposal_id: String,
     state: State<'_, AppState>,
@@ -5376,7 +5775,8 @@ pub fn dismiss_agent_proposal(
     Ok(None)
 }
 
-#[tauri::command]
+// Off the main thread, as `approve_agent_proposal` (#616).
+#[tauri::command(async)]
 pub fn clear_agent_proposals(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<events::LiveAssistCardRecord>> {
@@ -5700,7 +6100,12 @@ fn evaluate_answer_spend_gate(
             return Some(Reason::Duplicate);
         }
     }
-    if !state.stream_registry.is_empty() || state.card_answer_in_flight.load(Ordering::SeqCst) {
+    // A card whose earlier attempt timed out stays busy until that attempt's
+    // write has returned, so a retry never writes the card concurrently.
+    if !state.stream_registry.is_empty()
+        || state.card_answer_in_flight.load(Ordering::SeqCst)
+        || state.card_answer_writer_active(&card.proposal.id)
+    {
         return Some(Reason::Busy);
     }
     if auto {
@@ -6212,6 +6617,41 @@ struct CardAnswerContext {
     /// finalized so a card from a session that has since rotated is not
     /// announced into the new one.
     live_session: std::sync::Arc<std::sync::RwLock<String>>,
+    /// The cards whose answer write has not returned
+    /// (`AppState::card_answer_writers`).
+    writers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Marks one card's answer write as not returned yet, until dropped: when
+/// the write returns, even long after its attempt gave up on it.
+struct CardAnswerWriter {
+    writers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    card_id: String,
+}
+
+impl CardAnswerWriter {
+    fn claim(
+        writers: &std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        card_id: &str,
+    ) -> Self {
+        writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(card_id.to_string());
+        Self {
+            writers: Arc::clone(writers),
+            card_id: card_id.to_string(),
+        }
+    }
+}
+
+impl Drop for CardAnswerWriter {
+    fn drop(&mut self) {
+        self.writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.card_id);
+    }
 }
 
 /// How one card-answer attempt ended: what [`finalize_card_answer`] persists,
@@ -6250,7 +6690,8 @@ impl Drop for CardAnswerSlot {
 /// Returns a closed `internal` diagnostic when the card could not be
 /// written, so the caller reports a failure rather than a normal terminal
 /// frame. The card is announced only once written, and only while its
-/// session is still the live one.
+/// session is still the live one. Once `abandoned` is set (the caller
+/// stopped waiting, see [`finish_card_answer`]) it writes no answer.
 #[allow(clippy::too_many_arguments)]
 fn finalize_card_answer(
     app: &tauri::AppHandle,
@@ -6260,7 +6701,10 @@ fn finalize_card_answer(
     finish_reason: Option<String>,
     diagnostic: Option<RuntimeDiagnostic>,
     total_tokens: Option<u64>,
+    abandoned: &std::sync::atomic::AtomicBool,
 ) -> Result<(), RuntimeDiagnostic> {
+    #[cfg(test)]
+    card_finalize_test::stall(&ctx.card_id, card_finalize_test::StallPoint::Start);
     let mut answer = events::CardAnswer {
         status,
         text: full_text,
@@ -6295,6 +6739,11 @@ fn finalize_card_answer(
     );
     append_assist_answer_ledger_event(&ctx.session_id, &terminal_event);
 
+    // The caller gave up on this write before it began.
+    if abandoned.load(Ordering::SeqCst) {
+        return Err(llm_internal_diagnostic());
+    }
+
     // A card that cannot be read is a failure; one that is gone is not.
     let card = FileMemoryRepository::user_data()
         .load_live_assist_cards(&ctx.session_id)
@@ -6314,17 +6763,40 @@ fn finalize_card_answer(
         Ok(Some(mut card)) => {
             card.answer = Some(answer);
             card.updated_at_ms = unix_millis();
+            #[cfg(test)]
+            card_finalize_test::stall(&ctx.card_id, card_finalize_test::StallPoint::BeforeWrite);
+            // Checked again once this write holds the card files, under the
+            // exclusion every card write takes: an attempt that gave up while
+            // this worker read the card, or waited for another card's write,
+            // writes nothing. A write already past that check cannot be
+            // recalled.
+            let written = FileMemoryRepository::user_data().upsert_live_assist_card_unless(
+                &ctx.session_id,
+                &card,
+                || {
+                    #[cfg(test)]
+                    card_finalize_test::stall(
+                        &ctx.card_id,
+                        card_finalize_test::StallPoint::HoldingTheCardFiles,
+                    );
+                    abandoned.load(Ordering::SeqCst)
+                },
+            );
             // The write error names the session's file path, so only a fixed
             // message is logged.
-            match FileMemoryRepository::user_data().upsert_live_assist_card(&ctx.session_id, &card)
-            {
-                Ok(()) => {
-                    let still_live = *ctx
+            match written {
+                Ok(false) => Err(llm_internal_diagnostic()),
+                Ok(true) => {
+                    // Announced only into its own session, under the session
+                    // lock a rotation takes, so no rotation lands between the
+                    // check and the event.
+                    let live = ctx
                         .live_session
                         .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        == ctx.session_id;
-                    if still_live {
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if *live == ctx.session_id {
+                        #[cfg(test)]
+                        card_finalize_test::announcing();
                         events::emit_or_log(app, events::AGENT_CARD_UPDATE, card);
                     }
                     Ok(())
@@ -6360,6 +6832,178 @@ fn finalize_card_answer(
         telemetry_event,
     );
     persisted
+}
+
+/// Longest a card answer's finalization (its terminal ledger row and card
+/// write) may take before the attempt gives up on it.
+const CARD_ANSWER_FINALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Finalize `terminal` off the async runtime, bounded by `limit`, then free
+/// `release` (the attempt's registration and slot) and return the terminal
+/// frame to send. A persistence call that outlives `limit`, as on a stalled
+/// filesystem, is abandoned: it writes no answer if it has not begun to, the
+/// slot is freed so rotation and other cards can proceed, and the attempt
+/// ends as a closed `internal` failure. The card itself stays claimed
+/// ([`CardAnswerWriter`]) until the write returns, so a retry of it is
+/// refused as `Busy` meanwhile and never writes it concurrently. Nothing can
+/// recall a write already inside its final system call: after a timeout the
+/// answer may still appear on that card, in its own session only.
+async fn finish_card_answer(
+    app: tauri::AppHandle,
+    ctx: CardAnswerContext,
+    terminal: CardAnswerTerminal,
+    request_id: String,
+    limit: std::time::Duration,
+    release: (StreamRegistration, CardAnswerSlot),
+) -> events::ChatStreamFrame {
+    use crate::events::ChatStreamFrame;
+    use crate::llm::streaming::ChatStreamEvent;
+    let CardAnswerTerminal {
+        status,
+        full_text,
+        finish_reason,
+        diagnostic,
+        total_tokens,
+        frame,
+    } = terminal;
+    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abandoned_by_caller = Arc::clone(&abandoned);
+    let writer = CardAnswerWriter::claim(&ctx.writers, &ctx.card_id);
+    let write = tokio::task::spawn_blocking(move || {
+        let persisted = finalize_card_answer(
+            &app,
+            &ctx,
+            status,
+            full_text,
+            finish_reason,
+            diagnostic,
+            total_tokens,
+            &abandoned,
+        );
+        drop(writer);
+        #[cfg(test)]
+        card_finalize_test::finished(&ctx.card_id);
+        persisted
+    });
+    let persisted = match tokio::time::timeout(limit, write).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_panicked)) => Err(llm_internal_diagnostic()),
+        Err(_elapsed) => {
+            abandoned_by_caller.store(true, Ordering::SeqCst);
+            log::warn!("A card answer's persistence did not finish in time; the attempt failed");
+            Err(llm_internal_diagnostic())
+        }
+    };
+    drop(release);
+    match persisted {
+        Ok(()) => frame,
+        // The answer the model produced is still shown, as the failed
+        // attempt's display-only partial text.
+        Err(diagnostic) => ChatStreamFrame::Failed {
+            request_id,
+            full_text: match frame {
+                ChatStreamFrame::Stream(ChatStreamEvent::Done { full_text, .. })
+                | ChatStreamFrame::Failed { full_text, .. } => full_text,
+                ChatStreamFrame::Stream(ChatStreamEvent::Delta { .. }) => String::new(),
+            },
+            diagnostic,
+        },
+    }
+}
+
+/// Test-only: hold one card's finalization at one point of it, as a stalled
+/// filesystem would: at its start, right before it writes the card, or
+/// while its write holds the card files.
+#[cfg(test)]
+mod card_finalize_test {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum StallPoint {
+        Start,
+        BeforeWrite,
+        HoldingTheCardFiles,
+    }
+
+    /// Per card: where it stalls, the stall's release, a sender told once
+    /// the stall is reached, and one dropped when the write returns.
+    type Stall = (
+        StallPoint,
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Sender<()>,
+    );
+
+    static STALLS: Mutex<Option<HashMap<String, Stall>>> = Mutex::new(None);
+    static STALLED: Mutex<Option<HashMap<String, crossbeam_channel::Sender<()>>>> =
+        Mutex::new(None);
+
+    /// Stall `card_id`'s next finalization at `point` until `release` is sent
+    /// to (or dropped); `reached` is told when it stalls, and `finished`
+    /// disconnects once that write returned and released its card.
+    pub(super) fn arm(
+        card_id: &str,
+        point: StallPoint,
+        release: crossbeam_channel::Receiver<()>,
+        reached: crossbeam_channel::Sender<()>,
+        finished: crossbeam_channel::Sender<()>,
+    ) {
+        STALLS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(card_id.to_string(), (point, release, reached, finished));
+    }
+
+    pub(super) fn stall(card_id: &str, at: StallPoint) {
+        let (release, reached, finished) = {
+            let mut stalls = STALLS.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(stalls) = stalls.as_mut() else {
+                return;
+            };
+            if stalls.get(card_id).is_none_or(|stall| stall.0 != at) {
+                return;
+            }
+            let Some((_, release, reached, finished)) = stalls.remove(card_id) else {
+                return;
+            };
+            (release, reached, finished)
+        };
+        STALLED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(card_id.to_string(), finished);
+        let _ = reached.send(());
+        let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+    }
+
+    /// The write of `card_id` returned and released its card.
+    pub(super) fn finished(card_id: &str) {
+        let finished = STALLED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|stalled| stalled.remove(card_id));
+        drop(finished);
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static ANNOUNCING: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Run `hook` in the next finalization right before it announces its
+    /// card, while it holds the session lock.
+    pub(super) fn arm_announcing(hook: impl FnOnce() + Send + 'static) {
+        *ANNOUNCING.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(super) fn announcing() {
+        let hook = ANNOUNCING.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// Spawn the answer stream task. Deliberately NOT a call to
@@ -6416,8 +7060,11 @@ fn spawn_card_answer_stream_task(
         source_id: None,
         request_id: Some(request_id.clone()),
     });
-    let (rx, cancel) = stream_chat_with_request(request);
-    state.stream_registry.register(request_id.clone(), cancel);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    state
+        .stream_registry
+        .register(request_id.clone(), cancel.clone());
+    let rx = stream_chat_with_request(request, cancel);
     state.card_answer_in_flight.store(true, Ordering::SeqCst);
     let slot = CardAnswerSlot(state.card_answer_in_flight.clone());
 
@@ -6575,32 +7222,16 @@ fn spawn_card_answer_stream_task(
             }
         };
 
-        // Persist, then free the slot, then tell the frontend.
-        let persisted = finalize_card_answer(
-            &app,
-            &ctx,
-            terminal.status,
-            terminal.full_text,
-            terminal.finish_reason,
-            terminal.diagnostic,
-            terminal.total_tokens,
-        );
-        drop(registration);
-        drop(slot);
-        let frame = match persisted {
-            Ok(()) => terminal.frame,
-            // The answer the model produced is still shown, as the failed
-            // attempt's display-only partial text.
-            Err(diagnostic) => ChatStreamFrame::Failed {
-                request_id: request_id_for_task.clone(),
-                full_text: match terminal.frame {
-                    ChatStreamFrame::Stream(ChatStreamEvent::Done { full_text, .. })
-                    | ChatStreamFrame::Failed { full_text, .. } => full_text,
-                    ChatStreamFrame::Stream(ChatStreamEvent::Delta { .. }) => String::new(),
-                },
-                diagnostic,
-            },
-        };
+        // Persist (bounded), then free the slot, then tell the frontend.
+        let frame = finish_card_answer(
+            app,
+            ctx,
+            terminal,
+            request_id_for_task.clone(),
+            CARD_ANSWER_FINALIZE_TIMEOUT,
+            (registration, slot),
+        )
+        .await;
         if channel_alive && let Err(e) = channel.send(frame) {
             log::warn!(
                 "card answer stream {}: terminal channel send failed: {}",
@@ -6775,6 +7406,7 @@ async fn answer_question_card_impl(
         requires_cloud_transfer,
         cloud_transfer_allowed,
         live_session: state.session_id.clone(),
+        writers: state.card_answer_writers.clone(),
     };
     spawn_card_answer_stream_task(
         app,
@@ -27876,6 +28508,7 @@ mod tests {
             requires_cloud_transfer: true,
             cloud_transfer_allowed: true,
             live_session: std::sync::Arc::new(std::sync::RwLock::new(session_id.to_string())),
+            writers: std::sync::Arc::default(),
         }
     }
 
@@ -27914,6 +28547,7 @@ mod tests {
             Some("stop".to_string()),
             None,
             Some(42),
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("the answer is written");
 
@@ -28003,6 +28637,7 @@ mod tests {
             Some("length".to_string()),
             None,
             Some(9000),
+            &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("the capped answer is written");
 
@@ -29202,7 +29837,10 @@ mod tests {
         sync_with_watchdog(&state).expect("the save publishes its client");
 
         let refused = rt
-            .block_on(synthesize_notes_admitted(&state, &gated))
+            .block_on(async {
+                let lifecycle = state.session_lifecycle.lock().await;
+                synthesize_notes_admitted(&state, &gated, lifecycle).await
+            })
             .expect_err("the saved endpoint was never gated");
         assert_eq!(refused.to_string(), "runtime/policy_blocked");
         assert!(!contacted(&saved_contacted) && !contacted(&gated_contacted));
@@ -29210,12 +29848,119 @@ mod tests {
         // A request gated after the save is sent, to the endpoint it gated on.
         let gated =
             read_settings_for_session_content(&state, "notes_synthesis").expect("gated settings");
-        assert_eq!(
-            rt.block_on(synthesize_notes_admitted(&state, &gated))
-                .expect("the gated endpoint answers"),
-            "notes"
-        );
+        let notes = rt
+            .block_on(async {
+                let lifecycle = state.session_lifecycle.lock().await;
+                synthesize_notes_admitted(&state, &gated, lifecycle).await
+            })
+            .expect("the gated endpoint answers");
+        assert_eq!(notes.markdown, "notes");
+        assert_eq!(notes.session_id, state.current_session_id());
         assert!(contacted(&saved_contacted) && !contacted(&gated_contacted));
+    }
+
+    /// A loopback provider that answers `response` once released, after
+    /// telling the test it was contacted.
+    async fn spawn_held_http_mock(
+        response: String,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let (contacted_tx, contacted) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = contacted_tx.send(());
+                let _ = released.await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), contacted, release)
+    }
+
+    /// Notes synthesis captures what it needs under the session lifecycle and
+    /// releases it while the model runs; notes made for a session that has
+    /// since rotated are not returned, even if it rotated back to the same
+    /// id (#550).
+    #[test]
+    fn notes_synthesis_frees_the_session_lifecycle_while_the_model_runs() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("notes-synthesis-lock-scope");
+        let _guard = HomeGuard::set(&dir);
+        let reply = {
+            let body = r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let state = Arc::new(AppState::new());
+        let rotated = |state: &AppState, id: &str| {
+            assert!(matches!(
+                state.rotate_session(id),
+                crate::state::RotateOutcome::Rotated(_)
+            ));
+        };
+        for rotation in ["none", "away", "away and back"] {
+            let (endpoint, contacted, release) = rt.block_on(spawn_held_http_mock(reply.clone()));
+            *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
+            let gated = read_settings_for_session_content(&state, "notes_synthesis")
+                .expect("gated settings");
+            let made_from = state.current_session_id();
+            let synthesizing = Arc::clone(&state);
+            let synthesis = rt.spawn(async move {
+                let lifecycle = synthesizing.session_lifecycle.lock().await;
+                synthesize_notes_admitted(&synthesizing, &gated, lifecycle).await
+            });
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), contacted).await })
+                .expect("the provider is contacted in time")
+                .expect("the mock reports its contact");
+            assert!(
+                state.session_lifecycle.try_lock().is_ok(),
+                "the lifecycle is free while the model runs"
+            );
+            match rotation {
+                "away" => rotated(&state, "rotated-during-notes"),
+                "away and back" => {
+                    rotated(&state, "rotated-and-back");
+                    rotated(&state, &made_from);
+                }
+                _ => {}
+            }
+            release.send(()).expect("release the reply");
+            let notes = rt.block_on(synthesis).expect("join the synthesis");
+            if rotation == "none" {
+                let notes = notes.expect("the notes");
+                assert_eq!(notes.markdown, "notes");
+                assert_eq!(notes.session_id, made_from, "tagged with their session");
+            } else {
+                assert_eq!(
+                    notes.unwrap_err().to_string(),
+                    "runtime/cancelled",
+                    "{rotation}"
+                );
+            }
+        }
+        state
+            .api_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The provider fails before sending a single token.
@@ -29365,7 +30110,10 @@ mod tests {
             *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
             let gated = read_settings_for_session_content(state, "notes_synthesis")
                 .expect("gated settings");
-            let _ = rt.block_on(synthesize_notes_admitted(state, &gated));
+            let _ = rt.block_on(async {
+                let lifecycle = state.session_lifecycle.lock().await;
+                synthesize_notes_admitted(state, &gated, lifecycle).await
+            });
         });
         let sent = rt
             .block_on(request)
@@ -29684,7 +30432,7 @@ mod tests {
     fn chat_with_mid_stream_step(
         step: MidStream,
         dir_name: &str,
-    ) -> (serde_json::Value, serde_json::Value, Vec<ChatMessage>) {
+    ) -> (serde_json::Value, serde_json::Value, Vec<ChatMessage>, bool) {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -29700,11 +30448,11 @@ mod tests {
             .enable_all()
             .build()
             .expect("build a current-thread runtime");
-        let frame = rt.block_on(async {
-            point_state_at_mock_llm_provider(
-                &state,
-                spawn_raw_http_mock(complete_sse_response("the private answer")).await,
-            );
+        let (frame, contacted) = rt.block_on(async {
+            let (url, contacted) =
+                spawn_contact_recording_http_mock(complete_sse_response("the private answer"))
+                    .await;
+            point_state_at_mock_llm_provider(&state, url);
             let (channel, mut frames) = recording_chat_channel();
             let request_id = start_streaming_chat(
                 CLEARED_QUESTION.to_string(),
@@ -29735,10 +30483,11 @@ mod tests {
                     ));
                 }
             }
-            chat_frames_through_terminal(&mut frames)
+            let frame = chat_frames_through_terminal(&mut frames)
                 .await
                 .pop()
-                .expect("a terminal frame")
+                .expect("a terminal frame");
+            (frame, contacted.load(Ordering::SeqCst))
         });
         let history = chat_history_json(&state);
         let next = prepare_next_chat_request(&state);
@@ -29750,7 +30499,7 @@ mod tests {
             .take();
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(dir);
-        (frame, history, next)
+        (frame, history, next, contacted)
     }
 
     fn assert_cleared_question_stays_gone(history: &serde_json::Value, next: &[ChatMessage]) {
@@ -29767,11 +30516,18 @@ mod tests {
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
-    fn a_chat_that_completes_after_a_clear_records_nothing() {
-        let (frame, history, next) =
+    fn a_streaming_chat_cleared_before_it_is_sent_never_reaches_the_provider() {
+        // Clearing cancels the request the command already prepared and
+        // handed to its stream task (#550).
+        let (frame, history, next, contacted) =
             chat_with_mid_stream_step(MidStream::Clear, "chat-clear-then-complete");
         assert_eq!(frame["event"], "done", "{frame}");
-        assert_eq!(frame["data"]["finish_reason"], "stop", "{frame}");
+        assert_eq!(frame["data"]["finish_reason"], "cancelled", "{frame}");
+        assert_eq!(frame["data"]["full_text"], "", "{frame}");
+        assert!(
+            !contacted,
+            "the cleared question never reaches the provider"
+        );
         assert_cleared_question_stays_gone(&history, &next);
     }
 
@@ -29781,7 +30537,7 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn a_chat_cancelled_after_a_clear_records_nothing() {
-        let (frame, history, next) =
+        let (frame, history, next, _) =
             chat_with_mid_stream_step(MidStream::ClearThenCancel, "chat-clear-then-cancel");
         assert_eq!(frame["data"]["finish_reason"], "cancelled", "{frame}");
         assert_cleared_question_stays_gone(&history, &next);
@@ -29793,7 +30549,7 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn a_cancelled_chat_records_nothing_into_a_session_that_rotated_first() {
-        let (frame, history, next) =
+        let (frame, history, next, _) =
             chat_with_mid_stream_step(MidStream::CancelThenRotate, "chat-rotate-during-cancel");
         assert_eq!(frame["data"]["finish_reason"], "cancelled", "{frame}");
         assert_cleared_question_stays_gone(&history, &next);
@@ -29936,6 +30692,537 @@ mod tests {
         assert_cleared_request_was_never_sent(&error, contacted, &history, &next);
     }
 
+    /// `send_chat_message` prepared and registered its request; the chat is
+    /// cleared on its stream task, before the HTTP request is built. The
+    /// request is never sent and no reply is returned (#550).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_blocking_chat_cleared_after_it_was_prepared_is_never_sent_or_answered() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("chat-clear-after-blocking-prep");
+        let _guard = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        seed_chat_session(&state);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a current-thread runtime");
+        let (error, contacted) = rt.block_on(async {
+            let (url, contacted) =
+                spawn_contact_recording_http_mock(complete_sse_response("the private answer"))
+                    .await;
+            point_state_at_mock_llm_provider(&state, url);
+            let history = state.chat_history.clone();
+            let requests = state.chat_requests.clone();
+            crate::llm::streaming::before_next_request_build(move || {
+                clear_chat(&history, &requests);
+            });
+            let error =
+                send_chat_message(CLEARED_QUESTION.to_string(), app.clone(), manager.state())
+                    .await
+                    .expect_err("a cleared request is refused");
+            (
+                serde_json::to_value(error).expect("serialize the IPC error"),
+                contacted.load(Ordering::SeqCst),
+            )
+        });
+        let history = chat_history_json(&state);
+        let next = prepare_next_chat_request(&state);
+        assert_cleared_request_was_never_sent(&error, contacted, &history, &next);
+        assert!(state.chat_requests.is_empty(), "the registration is gone");
+
+        state
+            .api_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A card answer is not a chat request: clearing the chat while one is
+    /// about to be sent leaves it running to its answer (#550).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn clearing_the_chat_leaves_a_card_answer_running() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("chat-clear-keeps-card-answer");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let app_handle = crate::speech::shared_test_app_handle();
+        let session_id = state.current_session_id();
+        let card_id = "answered-through-a-clear";
+        let seed = answer_engine_test_card(
+            card_id,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a current-thread runtime");
+        let snapshot = rt.block_on(async {
+            let sse_body = "data: {\"choices\":[{\"delta\":{\"content\":\"Still answered.\"},\"finish_reason\":\"stop\"}]}\n\n\
+                            data: [DONE]\n\n";
+            point_state_at_mock_llm_provider(&state, spawn_answer_engine_sse_mock(sse_body).await);
+            let history = state.chat_history.clone();
+            let requests = state.chat_requests.clone();
+            crate::llm::streaming::before_next_request_build(move || {
+                clear_chat(&history, &requests);
+            });
+            let (channel, terminal) = snapshotting_answer_channel(&state, &session_id, card_id);
+            let dispatch = answer_question_card_impl(
+                card_id.to_string(),
+                false,
+                channel,
+                app_handle.clone(),
+                &state,
+            )
+            .await
+            .expect("the dispatch call itself must not error");
+            assert!(matches!(dispatch, AnswerDispatch::Dispatched { .. }));
+            tokio::task::spawn_blocking(move || {
+                terminal
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("terminal frame in time")
+            })
+            .await
+            .expect("join the frame wait")
+        });
+        assert_eq!(snapshot.event, "done");
+        assert_eq!(
+            snapshot.answer_status,
+            Some(events::CardAnswerStatus::Answered)
+        );
+
+        state
+            .api_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A clear that lands after a streaming chat's producer was spawned
+    /// finds it registered: the producer, held before it builds its request
+    /// until the clear has run, then running alone while the command is held
+    /// right after the spawn, never reaches the provider (#584 review, point
+    /// 1). The hold makes the order deterministic; without it the producer
+    /// could send before the clear on a loaded runner.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_clear_right_after_the_producer_spawns_reaches_it_before_it_sends() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("chat-clear-after-spawn");
+        let _guard = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        seed_chat_session(&state);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build a multi-thread runtime");
+        let (frame, contacted) = rt.block_on(async {
+            let (url, contacted) =
+                spawn_contact_recording_http_mock(complete_sse_response("the private answer"))
+                    .await;
+            point_state_at_mock_llm_provider(&state, url);
+            let (history, requests) = (state.chat_history.clone(), state.chat_requests.clone());
+            let (release_producer, producer_held) = crossbeam_channel::bounded::<()>(1);
+            crate::llm::streaming::producer_probe::hold_next(
+                state.current_session_id(),
+                producer_held,
+            );
+            chat_stream_test::arm_after_producer_spawned(move |request_id| {
+                clear_chat(&history, &requests);
+                // Only now may the producer go on.
+                let _ = release_producer.send(());
+                // The command stays held here while its producer runs on a
+                // worker thread, to its end.
+                assert!(
+                    crate::llm::streaming::producer_probe::wait_ended(
+                        request_id,
+                        Duration::from_secs(20)
+                    ),
+                    "the producer ends"
+                );
+            });
+            let (channel, mut frames) = recording_chat_channel();
+            start_streaming_chat(
+                CLEARED_QUESTION.to_string(),
+                channel,
+                app.clone(),
+                manager.state(),
+            )
+            .await
+            .expect("the stream starts");
+            let frame = chat_frames_through_terminal(&mut frames)
+                .await
+                .pop()
+                .expect("a terminal frame");
+            (frame, contacted.load(Ordering::SeqCst))
+        });
+        assert!(
+            !contacted,
+            "the cleared question never reaches the provider"
+        );
+        assert_eq!(frame["data"]["finish_reason"], "cancelled", "{frame}");
+        assert_eq!(frame["data"]["full_text"], "", "{frame}");
+        assert_cleared_question_stays_gone(
+            &chat_history_json(&state),
+            &prepare_next_chat_request(&state),
+        );
+
+        state
+            .api_client
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Clearing the chat cancels the requests that read the history it
+    /// cleared, and not one that already read the new history: a chat
+    /// registered while the clear runs is the next chat (#584 review, point
+    /// 2).
+    #[test]
+    fn a_clear_leaves_a_chat_that_read_the_cleared_history_running() {
+        // The clear hook is process-wide: the chat tests that clear hold this.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let history = std::sync::RwLock::new(crate::state::ChatHistory::default());
+        let requests = crate::state::ChatRequests::default();
+        let generation = |history: &std::sync::RwLock<crate::state::ChatHistory>| {
+            history.read().unwrap().generation()
+        };
+        let old = CancellationToken::new();
+        let old_key = requests.register(generation(&history), false, old.clone());
+        let fresh = CancellationToken::new();
+        let fresh_key = std::sync::Arc::new(std::sync::Mutex::new(None));
+        chat_stream_test::arm_during_clear({
+            let (requests, fresh, fresh_key) =
+                (requests.clone(), fresh.clone(), Arc::clone(&fresh_key));
+            let history_generation = generation(&history) + 1;
+            move || {
+                *fresh_key.lock().unwrap() =
+                    Some(requests.register(history_generation, false, fresh));
+            }
+        });
+        clear_chat(&history, &requests);
+        assert!(
+            old.is_cancelled(),
+            "the chat of the cleared history is cancelled"
+        );
+        assert!(!fresh.is_cancelled(), "the next chat runs");
+        requests.finish(old_key);
+        requests.finish(
+            fresh_key
+                .lock()
+                .unwrap()
+                .take()
+                .expect("registered during the clear"),
+        );
+        assert!(requests.is_empty());
+    }
+
+    /// A clear that resumes after a newer clear never cancels the chat
+    /// registered after that newer one: it cancels only the chats older than
+    /// the generation it set itself (#584 re-check, point 1).
+    #[test]
+    fn an_older_clear_never_cancels_a_chat_a_newer_clear_let_run() {
+        // The clear hook is process-wide: the chat tests that clear hold this.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let history = Arc::new(std::sync::RwLock::new(crate::state::ChatHistory::default()));
+        let requests = crate::state::ChatRequests::default();
+        let newest = CancellationToken::new();
+        let newest_key = Arc::new(std::sync::Mutex::new(None));
+        // Clear A has set its generation and pauses before it cancels: Clear
+        // B runs whole, and the next chat registers at B's generation.
+        chat_stream_test::arm_during_clear({
+            let (history, requests, newest, newest_key) = (
+                Arc::clone(&history),
+                requests.clone(),
+                newest.clone(),
+                Arc::clone(&newest_key),
+            );
+            move || {
+                clear_chat(&history, &requests);
+                let generation = history.read().unwrap().generation();
+                *newest_key.lock().unwrap() = Some(requests.register(generation, false, newest));
+            }
+        });
+        clear_chat(&history, &requests);
+        assert!(
+            !newest.is_cancelled(),
+            "the chat after the newer clear runs"
+        );
+        requests.finish(
+            newest_key
+                .lock()
+                .unwrap()
+                .take()
+                .expect("registered after the newer clear"),
+        );
+        assert!(requests.is_empty());
+    }
+
+    /// A clear that cancels a chat speaking aloud stops playback before it
+    /// returns; one that cancels only silent chats leaves playback alone
+    /// (#584 re-check, point 3).
+    #[test]
+    fn a_clear_stops_playback_only_when_a_chat_it_cancelled_speaks() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("clear-stops-speech");
+        let _guard = HomeGuard::set(&dir);
+        let state = AppState::new();
+        let generation = || chat_history_generation(&state);
+
+        let silent = CancellationToken::new();
+        let silent_key = state
+            .chat_requests
+            .register(generation(), false, silent.clone());
+        clear_chat_and_its_speech(&state);
+        assert!(silent.is_cancelled());
+        assert!(
+            !state.audio_player.is_cancelled(),
+            "a silent chat's clear leaves playback alone"
+        );
+
+        let speaking = CancellationToken::new();
+        let speaking_key = state
+            .chat_requests
+            .register(generation(), true, speaking.clone());
+        clear_chat_and_its_speech(&state);
+        assert!(speaking.is_cancelled());
+        assert!(
+            state.audio_player.is_cancelled(),
+            "playback stops before the clear returns"
+        );
+
+        state.chat_requests.finish(silent_key);
+        state.chat_requests.finish(speaking_key);
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A speech sink that records what it was asked to say and how it ended.
+    struct RecordingSpeech(Arc<std::sync::Mutex<(Vec<String>, Option<&'static str>)>>);
+
+    impl ChatSpeech for RecordingSpeech {
+        fn append(&mut self, delta: &str) {
+            self.0.lock().unwrap().0.push(delta.to_string());
+        }
+
+        fn finish(self: Box<Self>) {
+            self.0.lock().unwrap().1 = Some("finished");
+        }
+
+        fn cancel(self: Box<Self>) {
+            self.0.lock().unwrap().1 = Some("cancelled");
+        }
+    }
+
+    /// Drive [`forward_chat_stream`] over `frames`, with speak-aloud on and
+    /// `prepare` run first. Returns the frames forwarded and the speech.
+    fn forward_chat_frames(
+        frames: Vec<crate::llm::streaming::TokenDelta>,
+        prepare: impl FnOnce(&Arc<std::sync::RwLock<crate::state::ChatHistory>>),
+    ) -> (
+        Vec<serde_json::Value>,
+        (Vec<String>, Option<&'static str>),
+        serde_json::Value,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build a current-thread runtime");
+        let history = Arc::new(std::sync::RwLock::new(crate::state::ChatHistory::default()));
+        let read_at = history.read().unwrap().generation();
+        let speech = Arc::new(std::sync::Mutex::new((Vec::new(), None)));
+        let (channel, mut forwarded) = recording_chat_channel();
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            for frame in frames {
+                tx.send(frame).await.unwrap();
+            }
+            drop(tx);
+            prepare(&history);
+            forward_chat_stream(
+                LlmStreamFrames::new(rx),
+                &channel,
+                Some(Box::new(RecordingSpeech(Arc::clone(&speech)))),
+                &history,
+                read_at,
+                ChatMessage {
+                    role: "user".to_string(),
+                    content: CLEARED_QUESTION.to_string(),
+                },
+                "forward-test",
+                |_| {},
+            )
+            .await;
+        });
+        drop(channel);
+        let mut sent = Vec::new();
+        while let Ok(frame) = forwarded.try_recv() {
+            sent.push(frame);
+        }
+        let history = serde_json::to_value(history.read().unwrap().messages()).unwrap();
+        let speech = speech.lock().unwrap().clone();
+        (sent, speech, history)
+    }
+
+    fn cleared_terminal_only(sent: &[serde_json::Value]) {
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["event"], "done", "{sent:?}");
+        assert_eq!(sent[0]["data"]["finish_reason"], "cancelled", "{sent:?}");
+        assert_eq!(sent[0]["data"]["full_text"], "", "{sent:?}");
+    }
+
+    /// After a clear, nothing of a request it cleared leaves the backend: a
+    /// delta queued before the clear is neither forwarded nor spoken, and a
+    /// whole reply recorded just before the clear is not sent either (#584
+    /// review, point 3).
+    #[test]
+    fn nothing_of_a_cleared_chat_is_forwarded_or_spoken() {
+        use crate::llm::streaming::TokenDelta;
+        // The turn-recorded hook is process-wide: the chat tests hold this.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let delta = || TokenDelta::Delta {
+            content: PARTIAL_REPLY.to_string(),
+            finish_reason: None,
+        };
+        let done = || TokenDelta::Done {
+            full_text: "the private answer".to_string(),
+            usage: None,
+            finish_reason: "stop".to_string(),
+        };
+        let clear = |history: &Arc<std::sync::RwLock<crate::state::ChatHistory>>| {
+            history.write().unwrap().clear();
+        };
+
+        // Queued before the clear, read after it.
+        let (sent, (spoken, ended), history) = forward_chat_frames(vec![delta(), done()], clear);
+        cleared_terminal_only(&sent);
+        assert!(spoken.is_empty(), "nothing is spoken: {spoken:?}");
+        assert_eq!(ended, Some("cancelled"));
+        assert_eq!(history, serde_json::json!([]));
+
+        // A failure's partial text, after a clear.
+        let failed = TokenDelta::Error {
+            diagnostic: llm_internal_diagnostic(),
+            full_text: PARTIAL_REPLY.to_string(),
+        };
+        let (sent, _, _) = forward_chat_frames(vec![failed], clear);
+        cleared_terminal_only(&sent);
+
+        // Cleared after the whole reply was recorded, before its Done is
+        // sent.
+        let (sent, (spoken, ended), history) = forward_chat_frames(vec![done()], |history| {
+            let history = Arc::clone(history);
+            chat_stream_test::arm_after_turn_recorded(move || history.write().unwrap().clear());
+        });
+        cleared_terminal_only(&sent);
+        assert!(spoken.is_empty());
+        assert_eq!(ended, Some("cancelled"), "the reply is not spoken");
+        assert_eq!(history, serde_json::json!([]));
+
+        // Not cleared: everything goes through.
+        let (sent, (spoken, ended), _) = forward_chat_frames(vec![delta(), done()], |_| {});
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[1]["data"]["full_text"], "the private answer");
+        assert_eq!(spoken, [PARTIAL_REPLY]);
+        assert_eq!(ended, Some("finished"));
+    }
+
+    /// The accumulating chat command gives up on a stream that goes quiet,
+    /// however long the call has run as a whole (#550).
+    #[test]
+    fn a_chat_stream_that_goes_quiet_times_out_and_one_that_keeps_talking_does_not() {
+        use crate::llm::streaming::TokenDelta;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("build a paused current-thread runtime");
+        rt.block_on(async {
+            let idle = Duration::from_secs(600);
+            let delta = || TokenDelta::Delta {
+                content: PARTIAL_REPLY.to_string(),
+                finish_reason: None,
+            };
+
+            // Silent after one delta, with the producer still holding its end.
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(delta()).await.unwrap();
+            assert_eq!(
+                collect_chat_reply(LlmStreamFrames::new(rx), idle).await,
+                Err(llm_timeout_diagnostic())
+            );
+            drop(tx);
+
+            // A delta every 400 s for 1200 s, then Done: never idle for 600 s.
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let producer = tokio::spawn(async move {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_secs(400)).await;
+                    tx.send(delta()).await.unwrap();
+                }
+                tx.send(TokenDelta::Done {
+                    full_text: String::new(),
+                    usage: None,
+                    finish_reason: "stop".to_string(),
+                })
+                .await
+                .unwrap();
+            });
+            assert_eq!(
+                collect_chat_reply(LlmStreamFrames::new(rx), idle).await,
+                Ok((PARTIAL_REPLY.repeat(3), 0))
+            );
+            producer.await.unwrap();
+        });
+    }
+
     /// A stream whose producer queues `frames` and then drops its sender.
     fn frames_then_dropped_sender(
         frames: Vec<crate::llm::streaming::TokenDelta>,
@@ -29977,54 +31264,697 @@ mod tests {
             // The accumulating command reports it, and a cancellation, as an
             // error; only an explicit `Done` is a reply.
             assert_eq!(
-                collect_chat_reply(frames_then_dropped_sender(vec![delta()])).await,
+                collect_chat_reply(
+                    frames_then_dropped_sender(vec![delta()]),
+                    CHAT_STREAM_IDLE_TIMEOUT
+                )
+                .await,
                 Err(llm_internal_diagnostic())
             );
             assert_eq!(
-                collect_chat_reply(frames_then_dropped_sender(vec![
-                    delta(),
-                    TokenDelta::Cancelled {
-                        full_text: PARTIAL_REPLY.to_string(),
-                    },
-                ]))
+                collect_chat_reply(
+                    frames_then_dropped_sender(vec![
+                        delta(),
+                        TokenDelta::Cancelled {
+                            full_text: PARTIAL_REPLY.to_string(),
+                        },
+                    ]),
+                    CHAT_STREAM_IDLE_TIMEOUT
+                )
                 .await,
                 Err(llm_cancelled_diagnostic())
             );
             assert_eq!(
-                collect_chat_reply(frames_then_dropped_sender(vec![
-                    delta(),
-                    TokenDelta::Done {
-                        full_text: PARTIAL_REPLY.to_string(),
-                        usage: None,
-                        finish_reason: "stop".to_string(),
-                    },
-                ]))
+                collect_chat_reply(
+                    frames_then_dropped_sender(vec![
+                        delta(),
+                        TokenDelta::Done {
+                            full_text: PARTIAL_REPLY.to_string(),
+                            usage: None,
+                            finish_reason: "stop".to_string(),
+                        },
+                    ]),
+                    CHAT_STREAM_IDLE_TIMEOUT
+                )
                 .await,
                 Ok((PARTIAL_REPLY.to_string(), 0))
             );
         });
     }
 
+    /// Run `future` as a task on a paused clock, stepping the clock until it
+    /// ends. Tokio never auto-advances a paused clock while a
+    /// `spawn_blocking` thread runs, so a bound around a parked blocking
+    /// call only elapses when the clock is stepped.
+    async fn step_paused_clock_until_done<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let task = tokio::spawn(future);
+        for step in 0.. {
+            if task.is_finished() {
+                break;
+            }
+            assert!(step < 100, "the task ends within 100 clock steps");
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        task.await.expect("join the task")
+    }
+
     #[test]
     fn a_blocking_llm_call_that_never_returns_times_out_and_a_panic_is_internal() {
-        let rt = tokio::runtime::Runtime::new().expect("build a plain tokio runtime");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("build a paused current-thread runtime");
         rt.block_on(async {
+            let calls = Arc::new(BlockingLlmCalls::default());
             // A job left in a dead worker's queue: nothing ever answers it.
             let (keep_unanswered, unanswered) = std::sync::mpsc::channel::<()>();
-            let hung = bounded_blocking_llm_call(Duration::from_millis(50), move || {
-                let _ = unanswered.recv();
-                Ok(())
+            let hung = step_paused_clock_until_done({
+                let calls = Arc::clone(&calls);
+                async move {
+                    bounded_blocking_llm_call(&calls, BLOCKING_LLM_CALL_TIMEOUT, move || {
+                        let _ = unanswered.recv();
+                        Ok(())
+                    })
+                    .await
+                }
             })
             .await;
             assert_eq!(hung, Err(llm_timeout_diagnostic()));
             drop(keep_unanswered);
+            // A call that returns is never raced against an elapsing clock.
+            tokio::time::resume();
 
-            let panicked = bounded_blocking_llm_call::<()>(Duration::from_secs(20), || {
-                panic!("the executor call panicked")
-            })
-            .await;
+            let panicked =
+                bounded_blocking_llm_call::<()>(&calls, BLOCKING_LLM_CALL_TIMEOUT, || {
+                    panic!("the executor call panicked")
+                })
+                .await;
             assert_eq!(panicked, Err(llm_internal_diagnostic()));
         });
+    }
+
+    /// Timed-out calls keep their slots until their parked threads return;
+    /// past the cap a call is refused at once and never runs (#550).
+    #[test]
+    fn blocking_llm_calls_past_the_cap_are_refused_until_parked_ones_return() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("build a paused current-thread runtime");
+        rt.block_on(async {
+            let calls = Arc::new(BlockingLlmCalls::default());
+            let (release, parked) = crossbeam_channel::unbounded::<()>();
+            for _ in 0..MAX_OUTSTANDING_BLOCKING_LLM_CALLS {
+                let (calls, parked) = (Arc::clone(&calls), parked.clone());
+                let hung = step_paused_clock_until_done(async move {
+                    bounded_blocking_llm_call(&calls, BLOCKING_LLM_CALL_TIMEOUT, move || {
+                        let _ = parked.recv();
+                        Ok(())
+                    })
+                    .await
+                })
+                .await;
+                assert_eq!(hung, Err(llm_timeout_diagnostic()));
+            }
+            drop(parked);
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran_flag = Arc::clone(&ran);
+            let refused = bounded_blocking_llm_call(&calls, BLOCKING_LLM_CALL_TIMEOUT, move || {
+                ran_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await;
+            assert_eq!(refused, Err(llm_capacity_diagnostic()));
+            assert!(!ran.load(Ordering::SeqCst), "a refused call never runs");
+
+            // Each parked call returns once released, and frees its slot.
+            tokio::time::resume();
+            drop(release);
+            let idle = Arc::clone(&calls);
+            assert!(
+                tokio::task::spawn_blocking(move || idle.wait_until_idle(Duration::from_secs(20)))
+                    .await
+                    .unwrap(),
+                "the parked calls return"
+            );
+            assert_eq!(
+                bounded_blocking_llm_call(&calls, BLOCKING_LLM_CALL_TIMEOUT, || Ok(7)).await,
+                Ok(7)
+            );
+        });
+    }
+
+    /// A card answer's write that stalls past its bound frees the slot and
+    /// registration, so rotation and other cards proceed, and ends the
+    /// attempt as a closed `internal` failure. The card itself stays claimed
+    /// until that write has returned, so a retry of it is refused as `Busy`
+    /// meanwhile, and the resumed write writes no answer (#550).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_card_answer_whose_write_stalls_frees_its_slot_but_not_its_card() {
+        use crate::events::ChatStreamFrame;
+        use crate::llm::streaming::ChatStreamEvent;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-stalled-write");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let app_handle = crate::speech::shared_test_app_handle();
+        let session_id = state.current_session_id();
+        let card_id = "stalled-write-card";
+        let seed = answer_engine_test_card(
+            card_id,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+        let retry = |state: &AppState| {
+            let card = existing_live_assist_card(&session_id, card_id).expect("the card");
+            evaluate_answer_spend_gate(
+                state,
+                &crate::settings::AgentAutoAnswerSettings::default(),
+                &session_id,
+                &card,
+                false,
+            )
+        };
+
+        let request_id = "stalled-write-request".to_string();
+        state.card_answer_in_flight.store(true, Ordering::SeqCst);
+        let slot = CardAnswerSlot(state.card_answer_in_flight.clone());
+        state
+            .stream_registry
+            .register(request_id.clone(), CancellationToken::new());
+        let registration = StreamRegistration {
+            registry: state.stream_registry.clone(),
+            request_id: request_id.clone(),
+        };
+        // Held from the start of the write, whenever its thread starts.
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached, _) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            card_id,
+            card_finalize_test::StallPoint::Start,
+            stalled,
+            reached,
+            finished_tx,
+        );
+        let terminal = CardAnswerTerminal {
+            status: events::CardAnswerStatus::Answered,
+            full_text: "the answer".to_string(),
+            finish_reason: Some("stop".to_string()),
+            diagnostic: None,
+            total_tokens: None,
+            frame: ChatStreamFrame::Stream(ChatStreamEvent::Done {
+                request_id: request_id.clone(),
+                full_text: "the answer".to_string(),
+                finish_reason: "stop".to_string(),
+                usage: None,
+            }),
+        };
+        let mut ctx = answer_engine_context(&session_id, card_id, false);
+        ctx.writers = state.card_answer_writers.clone();
+
+        // A paused clock, stepped: the bound elapses with the write held
+        // whatever its thread has reached.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("build a paused current-thread runtime");
+        let frame = rt.block_on(step_paused_clock_until_done(finish_card_answer(
+            app_handle,
+            ctx,
+            terminal,
+            request_id,
+            CARD_ANSWER_FINALIZE_TIMEOUT,
+            (registration, slot),
+        )));
+        match frame {
+            ChatStreamFrame::Failed {
+                full_text,
+                diagnostic,
+                ..
+            } => {
+                assert_eq!(diagnostic, llm_internal_diagnostic());
+                assert_eq!(full_text, "the answer");
+            }
+            other => panic!("expected a closed failure, got {other:?}"),
+        }
+        assert!(!state.card_answer_in_flight.load(Ordering::SeqCst));
+        assert!(state.stream_registry.is_empty());
+        ensure_session_idle_for_rotation(&state).expect("the session can rotate");
+        assert_eq!(
+            retry(&state),
+            Some(events::AnswerRefusalReason::Busy),
+            "a retry waits for the stalled write"
+        );
+        release.send(()).expect("resume the stalled write");
+        assert_eq!(
+            finished.recv_timeout(Duration::from_secs(20)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+            "the resumed write returns and releases its card"
+        );
+        let card = existing_live_assist_card(&session_id, card_id).expect("the card");
+        assert!(card.answer.is_none(), "the abandoned write wrote no answer");
+        assert!(!state.card_answer_writer_active(card_id));
+        assert_eq!(retry(&state), None, "the retry may run now");
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A write that passed its first abandonment check checks again right
+    /// before it writes the card: an attempt that gave up meanwhile writes
+    /// nothing (#550).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_write_abandoned_while_it_reads_the_card_writes_nothing() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-abandoned-before-write");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let app_handle = crate::speech::shared_test_app_handle();
+        let session_id = state.current_session_id();
+        let card_id = "abandoned-before-write-card";
+        let seed = answer_engine_test_card(
+            card_id,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached_tx, reached) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, _finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            card_id,
+            card_finalize_test::StallPoint::BeforeWrite,
+            stalled,
+            reached_tx,
+            finished_tx,
+        );
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write = std::thread::spawn({
+            let (abandoned, session_id) = (Arc::clone(&abandoned), session_id.clone());
+            move || {
+                finalize_card_answer(
+                    &app_handle,
+                    &answer_engine_context(&session_id, card_id, false),
+                    events::CardAnswerStatus::Answered,
+                    "the answer".to_string(),
+                    Some("stop".to_string()),
+                    None,
+                    None,
+                    &abandoned,
+                )
+            }
+        });
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the write passed its first check and read the card");
+        abandoned.store(true, Ordering::SeqCst);
+        release.send(()).expect("resume the write");
+        assert_eq!(
+            write.join().expect("the write returns"),
+            Err(llm_internal_diagnostic())
+        );
+        let card = existing_live_assist_card(&session_id, card_id).expect("the card");
+        assert!(card.answer.is_none(), "the abandoned write wrote no answer");
+        card_finalize_test::finished(card_id);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two cards of one session: the first card's write stalls while it
+    /// holds the card files and its attempt gives up. The other card's
+    /// write, started meanwhile, waits for the files: it finds them held
+    /// (`live_assist_lock_probe`) and has not returned while the first is
+    /// stalled. Then it writes its answer, and the first, resumed, writes
+    /// nothing, since the abandonment check runs under the card-file lock
+    /// (#584 re-check, point 5).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stalled_card_write_makes_another_card_wait_and_writes_nothing_once_abandoned() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-two-cards-one-session");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let (stalled_card, other_card) = ("stalled-card", "other-card");
+        for card_id in [stalled_card, other_card] {
+            let seed = answer_engine_test_card(
+                card_id,
+                &session_id,
+                events::AgentProposalKind::Question,
+                Some(events::SignalGrade::Strong),
+                vec!["span-1".to_string()],
+            );
+            FileMemoryRepository::user_data()
+                .upsert_live_assist_card(&session_id, &seed)
+                .expect("seed the card");
+        }
+
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached_tx, reached) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, _finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            stalled_card,
+            card_finalize_test::StallPoint::HoldingTheCardFiles,
+            stalled,
+            reached_tx,
+            finished_tx,
+        );
+        let finalize = |card_id: &'static str, abandoned: Arc<std::sync::atomic::AtomicBool>| {
+            let session_id = session_id.clone();
+            let app_handle = crate::speech::shared_test_app_handle();
+            std::thread::spawn(move || {
+                finalize_card_answer(
+                    &app_handle,
+                    &answer_engine_context(&session_id, card_id, false),
+                    events::CardAnswerStatus::Answered,
+                    format!("the answer of {card_id}"),
+                    Some("stop".to_string()),
+                    None,
+                    None,
+                    &abandoned,
+                )
+            })
+        };
+        let stalled_abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalled_write = finalize(stalled_card, Arc::clone(&stalled_abandoned));
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the first write holds the card files");
+        let (waited_tx, waited) = crossbeam_channel::bounded::<()>(1);
+        crate::persistence::live_assist_lock_probe::arm(other_card, waited_tx);
+        let other_write = finalize(
+            other_card,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        waited
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the other card's write finds the card files held");
+        assert!(
+            !other_write.is_finished(),
+            "the other card's write waits while the first holds the card files"
+        );
+        // The first attempt gives up, as its bound would; then its write
+        // resumes.
+        stalled_abandoned.store(true, Ordering::SeqCst);
+        release.send(()).expect("resume the stalled write");
+        assert_eq!(
+            stalled_write.join().expect("the stalled write returns"),
+            Err(llm_internal_diagnostic())
+        );
+        assert_eq!(
+            other_write.join().expect("the other write returns"),
+            Ok(()),
+            "the other card's write succeeded"
+        );
+        let stalled = existing_live_assist_card(&session_id, stalled_card).expect("the card");
+        assert!(
+            stalled.answer.is_none(),
+            "the abandoned write wrote no answer"
+        );
+        let other = existing_live_assist_card(&session_id, other_card).expect("the card");
+        assert_eq!(
+            other.answer.map(|answer| answer.text),
+            Some(format!("the answer of {other_card}"))
+        );
+        card_finalize_test::finished(stalled_card);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A written card answer is announced only into its own session, and
+    /// while it holds the session lock a rotation takes, so no rotation can
+    /// land between that check and the event (#550; the emit had no test).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_card_answer_is_announced_while_it_holds_the_session_lock() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-announced-under-lock");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let card_id = "announced-card";
+        let seed = answer_engine_test_card(
+            card_id,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+        let ctx = answer_engine_context(&session_id, card_id, false);
+        let rotation_waits = Arc::new(std::sync::Mutex::new(None));
+        card_finalize_test::arm_announcing({
+            let (live_session, rotation_waits) =
+                (Arc::clone(&ctx.live_session), Arc::clone(&rotation_waits));
+            move || {
+                *rotation_waits.lock().unwrap() = Some(live_session.try_write().is_err());
+            }
+        });
+        let written = finalize_card_answer(
+            &crate::speech::shared_test_app_handle(),
+            &ctx,
+            events::CardAnswerStatus::Answered,
+            "the answer".to_string(),
+            Some("stop".to_string()),
+            None,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(written, Ok(()));
+        assert_eq!(
+            *rotation_waits.lock().unwrap(),
+            Some(true),
+            "the card is announced while a rotation would wait for it"
+        );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// While a stuck card write holds the card files, Dismiss leaves the
+    /// thread that delivered its IPC message free (in the app, the window's
+    /// main thread): it waits for the files on the async runtime and answers
+    /// once the write returns (#616).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn dismiss_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free() {
+        assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+            "dismiss_agent_proposal",
+            serde_json::json!({ "proposalId": "proposal-to-dismiss" }),
+        );
+    }
+
+    /// As `dismiss_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free`,
+    /// for Clear proposals (#616).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn clearing_proposals_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free() {
+        assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+            "clear_agent_proposals",
+            serde_json::json!({}),
+        );
+    }
+
+    /// Send `cmd` through the mock runtime's IPC entry point
+    /// (`Webview::on_message`, which runs a synchronous command on the
+    /// calling thread) while another card's write stalls holding the card
+    /// files. The IPC call must return while the command's own card write
+    /// waits for the files (`live_assist_lock_probe`), and the command must
+    /// answer only once the stalled write returned.
+    fn assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+        cmd: &'static str,
+        body: serde_json::Value,
+    ) {
+        use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("proposal-command-off-the-main-thread");
+        let _guard = HomeGuard::set(&dir);
+
+        let app = tauri::test::mock_builder()
+            .manage(AppState::new())
+            .invoke_handler(tauri::generate_handler![
+                dismiss_agent_proposal,
+                clear_agent_proposals
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build the mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build the mock webview");
+        let state = app.state::<AppState>();
+        let session_id = state.current_session_id();
+        let proposal_id = "proposal-to-dismiss";
+        let proposal = events::AgentProposalPayload {
+            id: proposal_id.to_string(),
+            source_segment_id: "segment-1".to_string(),
+            source_id: "source-1".to_string(),
+            speaker_label: None,
+            kind: events::AgentProposalKind::Question,
+            title: "Question".to_string(),
+            body: "What is the migration deadline?".to_string(),
+            confidence: 0.8,
+            created_at_ms: 1_700_000_000_000,
+            signal: None,
+            decision_provenance: None,
+        };
+        state
+            .pending_agent_proposals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(proposal.id.clone(), proposal);
+
+        // Another card's answer write stalls while it holds the card files.
+        let stalled_card = "stalled-card";
+        let seed = answer_engine_test_card(
+            stalled_card,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached_tx, reached) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, _finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            stalled_card,
+            card_finalize_test::StallPoint::HoldingTheCardFiles,
+            stalled,
+            reached_tx,
+            finished_tx,
+        );
+        let stalled_write = std::thread::spawn({
+            let session_id = session_id.clone();
+            move || {
+                finalize_card_answer(
+                    &crate::speech::shared_test_app_handle(),
+                    &answer_engine_context(&session_id, stalled_card, false),
+                    events::CardAnswerStatus::Answered,
+                    "the answer".to_string(),
+                    Some("stop".to_string()),
+                    None,
+                    None,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            }
+        });
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the stalled write holds the card files");
+
+        // The command is delivered while the write is stuck.
+        let (waited_tx, waited) = crossbeam_channel::bounded::<()>(1);
+        crate::persistence::live_assist_lock_probe::arm(proposal_id, waited_tx);
+        let (responded_tx, responded) = crossbeam_channel::bounded(1);
+        let (returned_tx, returned) = crossbeam_channel::bounded(1);
+        let ipc = std::thread::spawn(move || {
+            webview.on_message(
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: CallbackFn(0),
+                    error: CallbackFn(1),
+                    url: if cfg!(windows) {
+                        "http://tauri.localhost"
+                    } else {
+                        "tauri://localhost"
+                    }
+                    .parse()
+                    .unwrap(),
+                    body: InvokeBody::Json(body),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.into(),
+                },
+                Box::new(move |_webview, _cmd, response, _callback, _error| {
+                    let _ = responded_tx.send(response);
+                }),
+            );
+            let _ = returned_tx.send(());
+        });
+        assert!(
+            returned.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "{cmd}: the IPC thread returns while the card write is stuck"
+        );
+        waited
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{cmd}: its card write finds the card files held"));
+        assert!(
+            responded.try_recv().is_err(),
+            "{cmd}: it answers only once it has the card files"
+        );
+
+        release.send(()).expect("resume the stalled write");
+        assert_eq!(
+            stalled_write.join().expect("the stalled write returns"),
+            Ok(())
+        );
+        let response = responded
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{cmd}: it answers once the write returned"));
+        assert!(
+            matches!(response, InvokeResponse::Ok(_)),
+            "{cmd}: it succeeds"
+        );
+        ipc.join().expect("the IPC thread ends");
+        card_finalize_test::finished(stalled_card);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

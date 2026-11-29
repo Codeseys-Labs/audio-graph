@@ -27,6 +27,27 @@ export interface SynthesisResult {
   segmentCount: number;
 }
 
+/** `synthesize_notes`'s reply: the notes and the session they were made from. */
+interface SynthesizedNotes {
+  markdown: string;
+  session_id: string;
+}
+
+/**
+ * Whether notes made for `sessionId` belong to the window's live session:
+ * the one it rotated to (`liveSessionId`), or, before any rotation in this
+ * window (after a load or a reload, `liveSessionId` is null), whatever
+ * session the backend made them for: it makes notes only for its live
+ * session, and a synthesis in flight at a New Session is dropped (see
+ * `sessionRotationsIssued`).
+ */
+function forLiveSession(
+  sessionId: string,
+  liveSessionId: string | null,
+): boolean {
+  return liveSessionId === null || sessionId === liveSessionId;
+}
+
 /**
  * Manual whole-session synthesis, extracted from NotesPanel's body (SHELL-R2,
  * plan §R2, ADR-0046) so its trigger can live somewhere other than NotesPanel's own
@@ -59,10 +80,16 @@ export function useNotesSynthesis(): NotesSynthesisController {
   const { snapshot: graph } = useActiveGraphSnapshot();
   const settings = useAudioGraphStore((s) => s.settings);
   const loadedSessionId = useAudioGraphStore((s) => s.loadedSessionId);
+  const liveSessionId = useAudioGraphStore((s) => s.liveSessionId);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<SynthesisResult | null>(null);
+  // The notes and the session they were made from: shown only while that is
+  // the live session, so a rotation hides them (#550).
+  const [made, setMade] = useState<{
+    result: SynthesisResult;
+    sessionId: string;
+  } | null>(null);
 
   const handleSynthesize = useCallback(async () => {
     if (loading) return;
@@ -89,15 +116,26 @@ export function useNotesSynthesis(): NotesSynthesisController {
     }
     setLoading(true);
     setError(null);
+    // A New Session issued while this runs retires it: its notes, or its
+    // error, are dropped whenever they arrive, even before the rotation's
+    // reply names the new session.
+    const rotations = useAudioGraphStore.getState().sessionRotationsIssued;
+    const retired = () =>
+      useAudioGraphStore.getState().sessionRotationsIssued !== rotations;
     try {
-      const markdown = await invoke<string>("synthesize_notes");
-      setResult({
-        markdown,
-        at: Date.now(),
-        nodeCount: graph.nodes?.length ?? 0,
-        segmentCount: segments.length,
+      const notes = await invoke<SynthesizedNotes>("synthesize_notes");
+      if (retired()) return;
+      setMade({
+        result: {
+          markdown: notes.markdown,
+          at: Date.now(),
+          nodeCount: graph.nodes?.length ?? 0,
+          segmentCount: segments.length,
+        },
+        sessionId: notes.session_id,
       });
     } catch (e) {
+      if (retired()) return;
       setError(errorToMessage(e));
     } finally {
       setLoading(false);
@@ -107,7 +145,10 @@ export function useNotesSynthesis(): NotesSynthesisController {
   return {
     loading,
     error,
-    result,
+    result:
+      made !== null && forLiveSession(made.sessionId, liveSessionId)
+        ? made.result
+        : null,
     handleSynthesize,
     clearError: () => setError(null),
   };
