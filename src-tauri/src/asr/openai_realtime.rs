@@ -56,7 +56,9 @@ use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsWriteGuard};
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -742,8 +744,7 @@ async fn session_task_with_timing(
     setup_timeout: Duration,
     now: impl Fn() -> tokio::time::Instant,
 ) {
-    let mut writer = ctx.writer;
-    let mut reader = ctx.reader;
+    let mut socket = Some((ctx.writer, ctx.reader));
     let mut audio_rx = ctx.audio_rx;
     let config = ctx.config;
     let event_tx = ctx.event_tx;
@@ -761,14 +762,13 @@ async fn session_task_with_timing(
     // session (`session.updated`): `Connected` for the first session, then
     // `Reconnected` after each successful reconnect.
     let mut ready_event = OpenAiRealtimeEvent::Connected;
-    // A command popped from `audio_rx` whose WebSocket write failed mid-flight.
-    // It is replayed on the next (reconnected) socket so a transient send error
-    // never silently drops an audio chunk or — worse — an utterance commit.
+    // Keep commands returned by ordinary send errors for replay. A timeout or
+    // cancellation has ambiguous delivery and retires the in-flight command.
     let mut pending_cmd: Option<AudioCmd> = None;
     let write_guard =
         AsrWsWriteGuard::new(OPENAI_REALTIME_ASR_PROVIDER, config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -795,6 +795,8 @@ async fn session_task_with_timing(
             &now,
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         // A confirmed session only earns a fresh budget after it stays up
         // long enough. An immediate close or expiry still counts as a flap.
@@ -904,13 +906,14 @@ async fn session_task_with_timing(
                     let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
                     let reopen = open_ws(&config);
-                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             last_open_error = None;
                             // Do NOT flip `connected` / emit `Reconnected` here: the
                             // socket is open but the session is not yet confirmed.
@@ -1037,7 +1040,11 @@ async fn write_audio_cmd(
                 if is_chunk {
                     pending_chunks.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if policy_blocked { Err(AudioWriteError::PolicyBlocked(message)) } else { Err(AudioWriteError::Abandoned(message)) }
+                if policy_blocked {
+                    Err(AudioWriteError::PolicyBlocked(message))
+                } else {
+                    Err(AudioWriteError::Abandoned(message))
+                }
             } else {
                 // Preserve the unsent command for replay on the next socket.
                 Err(AudioWriteError::Unsent(cmd, message))
@@ -1156,7 +1163,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
                                     DisconnectKind::PolicyBlocked(message)
                                 }
                                 AudioWriteError::Abandoned(message) => DisconnectKind::NetworkError(message),
-                    AudioWriteError::Unsent(unsent, message) => {
+                                AudioWriteError::Unsent(unsent, message) => {
                                     // Hold the unsent command so the reconnected socket
                                     // replays it instead of silently dropping audio or
                                     // the utterance commit.
@@ -1182,6 +1189,9 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
                         {
                             let message = websocket_write_error(&e);
                             log::debug!("OpenAI Realtime: terminal commit skipped: {message}");
+                            if matches!(e, super::transport::AsrTransportWriteError::Abandoned) {
+                                return DisconnectKind::UserRequested;
+                            }
                         }
                         let _ = write_guard.close(writer).await;
                         return DisconnectKind::UserRequested;
@@ -2317,7 +2327,7 @@ mod tests {
         config
     }
 
-    fn allow_write_guard() -> AsrWsWriteGuard {
+    fn allow_write_guard() -> AsrWsWriteGuard<'static> {
         AsrWsWriteGuard::new(
             OPENAI_REALTIME_ASR_PROVIDER,
             crate::asr::ProviderContentEgressPolicy::allow(),
@@ -3178,6 +3188,29 @@ mod tests {
         let ws_stream = ws_fixture::connect_client(&url).await;
         let (writer, _reader) = ws_stream.split();
         (writer, server)
+    }
+
+    #[tokio::test]
+    async fn abandoned_audio_write_retires_one_chunk_without_replaying_it() {
+        let (client, _nonreading_peer) = ws_fixture::backpressured_pair().await;
+        let (mut writer, _reader) = client.split();
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let guard = allow_write_guard();
+        let send = write_audio_cmd(
+            &mut writer,
+            &pending,
+            &guard,
+            AudioCmd::Chunk("a".repeat(1024 * 1024)),
+        );
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert_eq!(pending.load(Ordering::SeqCst), 2);
+        let outcome = tokio::time::timeout(Duration::from_secs(6), send)
+            .await
+            .expect("an undrained real write must terminate");
+        assert!(matches!(outcome, Err(AudioWriteError::Abandoned(message))
+            if message == websocket_diagnostic(Code::NetworkUnreachable)));
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
     }
 
     /// A successful write consumes the command and decrements the chunk backlog

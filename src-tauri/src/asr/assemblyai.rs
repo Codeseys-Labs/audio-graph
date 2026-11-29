@@ -34,7 +34,9 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsWriteGuard};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -948,8 +950,7 @@ async fn session_task_with_backoff(
     backoff_duration: impl Fn(u64) -> Duration,
     now: impl Fn() -> tokio::time::Instant,
 ) {
-    let mut writer = ctx.writer;
-    let mut reader = ctx.reader;
+    let mut socket = Some((ctx.writer, ctx.reader));
     let mut audio_rx = ctx.audio_rx;
     let config = ctx.config;
     let event_tx = ctx.event_tx;
@@ -967,7 +968,7 @@ async fn session_task_with_backoff(
     let mut last_open_error = None;
     let write_guard = AsrWsWriteGuard::new("asr.assemblyai", config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -992,6 +993,8 @@ async fn session_task_with_backoff(
             }),
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         connected.store(false, Ordering::SeqCst);
         if crate::reconnect::should_reset_reconnect_budget(ready_at, &now) {
@@ -1104,13 +1107,14 @@ async fn session_task_with_backoff(
                     let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
                     let reopen = open_ws(&config);
-                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             last_open_error = None;
                             log::info!(
                                 "AssemblyAI session: socket opened on attempt {attempt}; awaiting Begin"
@@ -1246,9 +1250,11 @@ async fn run_io_with_keepalive_interval(
                     Some(AudioCmd::Stop) => {
                         // Graceful user-initiated close.
                         let terminate_msg = json!({ "type": "Terminate" });
-                        let _ = write_guard
+                        if write_guard
                             .send_text(writer, AsrTransportPayloadKind::Terminal, terminate_msg.to_string())
-                            .await;
+                            .await.is_err() {
+                            return DisconnectKind::UserRequested;
+                        }
                         let _ = write_guard.close(writer).await;
                         return DisconnectKind::UserRequested;
                     }

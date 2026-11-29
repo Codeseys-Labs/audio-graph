@@ -15,7 +15,8 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    AsrSessionStop, ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error, websocket_write_error,
+    AsrSessionStop, ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error,
+    websocket_write_error,
 };
 
 pub(super) type AsrWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -38,18 +39,30 @@ pub(super) struct PeerLiveness {
 
 impl PeerLiveness {
     pub fn new() -> Self {
-        Self { deadline: tokio::time::Instant::now() + INBOUND_IDLE, probe_outstanding: false }
+        Self {
+            deadline: tokio::time::Instant::now() + INBOUND_IDLE,
+            probe_outstanding: false,
+        }
     }
 
     pub fn received(&mut self) {
         *self = Self::new();
     }
 
-    pub async fn probe(&mut self, guard: AsrWsWriteGuard<'_>, writer: &mut AsrWsWriter) -> Result<(), RuntimeDiagnostic> {
+    pub async fn probe(
+        &mut self,
+        guard: AsrWsWriteGuard<'_>,
+        writer: &mut AsrWsWriter,
+    ) -> Result<(), RuntimeDiagnostic> {
         if self.probe_outstanding {
-            return Err(super::websocket_diagnostic(super::RuntimeErrorCode::NetworkUnreachable));
+            return Err(super::websocket_diagnostic(
+                super::RuntimeErrorCode::NetworkUnreachable,
+            ));
         }
-        guard.send_ping(writer, Vec::new()).await.map_err(|error| websocket_write_error(&error))?;
+        guard
+            .send_ping(writer, Vec::new())
+            .await
+            .map_err(|error| websocket_write_error(&error))?;
         self.probe_outstanding = true;
         self.deadline = tokio::time::Instant::now() + PROBE_GRACE;
         Ok(())
@@ -119,11 +132,18 @@ pub(super) struct AsrWsWriteGuard<'a> {
 
 impl<'a> AsrWsWriteGuard<'a> {
     pub(super) const fn new(provider: &'static str, policy: ProviderContentEgressPolicy) -> Self {
-        Self { provider, policy, stop: None }
+        Self {
+            provider,
+            policy,
+            stop: None,
+        }
     }
 
     pub(super) fn interruptible(self, stop: &'a AsrSessionStop) -> Self {
-        Self { stop: Some(stop), ..self }
+        Self {
+            stop: Some(stop),
+            ..self
+        }
     }
 
     async fn write(
@@ -148,8 +168,12 @@ impl<'a> AsrWsWriteGuard<'a> {
         }
     }
 
-    pub(super) async fn close(self, writer: &mut AsrWsWriter) -> Result<(), AsrTransportWriteError> {
-        self.write(AsrTransportPayloadKind::Terminal, writer.close()).await
+    pub(super) async fn close(
+        self,
+        writer: &mut AsrWsWriter,
+    ) -> Result<(), AsrTransportWriteError> {
+        self.write(AsrTransportPayloadKind::Terminal, writer.close())
+            .await
     }
 
     pub(super) async fn send_text(
@@ -159,7 +183,8 @@ impl<'a> AsrWsWriteGuard<'a> {
         text: String,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        self.write(payload_kind, writer.send(Message::Text(text.into()))).await
+        self.write(payload_kind, writer.send(Message::Text(text.into())))
+            .await
     }
 
     pub(super) async fn send_binary(
@@ -169,7 +194,8 @@ impl<'a> AsrWsWriteGuard<'a> {
         bytes: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        self.write(payload_kind, writer.send(Message::Binary(bytes.into()))).await
+        self.write(payload_kind, writer.send(Message::Binary(bytes.into())))
+            .await
     }
 
     /// Send a WebSocket `Ping` control frame as an idle keepalive.
@@ -184,7 +210,11 @@ impl<'a> AsrWsWriteGuard<'a> {
         writer: &mut AsrWsWriter,
         payload: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
-        self.write(AsrTransportPayloadKind::Terminal, writer.send(Message::Ping(payload.into()))).await
+        self.write(
+            AsrTransportPayloadKind::Terminal,
+            writer.send(Message::Ping(payload.into())),
+        )
+        .await
     }
 
     fn check(self, payload_kind: AsrTransportPayloadKind) -> Result<(), AsrTransportWriteError> {

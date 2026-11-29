@@ -236,7 +236,9 @@ fn websocket_write_error(error: &transport::AsrTransportWriteError) -> RuntimeDi
         transport::AsrTransportWriteError::Policy => {
             websocket_diagnostic(RuntimeErrorCode::PolicyBlocked)
         }
-        transport::AsrTransportWriteError::Abandoned => websocket_diagnostic(RuntimeErrorCode::NetworkUnreachable),
+        transport::AsrTransportWriteError::Abandoned => {
+            websocket_diagnostic(RuntimeErrorCode::NetworkUnreachable)
+        }
         transport::AsrTransportWriteError::Write { diagnostic, .. } => diagnostic.clone(),
     }
 }

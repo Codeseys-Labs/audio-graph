@@ -19,7 +19,9 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsReader, AsrWsWriteGuard, AsrWsWriter};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -772,8 +774,7 @@ async fn session_task_with_backoff(
     backoff_duration: impl Fn(u64) -> Duration,
     now: impl Fn() -> tokio::time::Instant,
 ) {
-    let mut writer = ctx.writer;
-    let mut reader = ctx.reader;
+    let mut socket = Some((ctx.writer, ctx.reader));
     let mut audio_rx = ctx.audio_rx;
     let config = ctx.config;
     let event_tx = ctx.event_tx;
@@ -792,7 +793,7 @@ async fn session_task_with_backoff(
     let mut parser = SonioxRealtimeParser::new(config.source_id.clone());
     let write_guard = AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -818,6 +819,8 @@ async fn session_task_with_backoff(
             }),
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         connected.store(false, Ordering::SeqCst);
         if crate::reconnect::should_reset_reconnect_budget(ready_at, &now) {
@@ -935,13 +938,14 @@ async fn session_task_with_backoff(
                     let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
                     let reopen = open_ws(&config);
-                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             // Finalize (not silently abandon) the pre-drop turn so
                             // its provisional span is superseded rather than left
                             // orphaned as a never-finalized partial in the ledger

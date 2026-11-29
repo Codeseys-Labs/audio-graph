@@ -100,6 +100,32 @@ pub(super) async fn connect_client(url: &str) -> ClientSocket {
     socket
 }
 
+/// Both TCP windows are deliberately small. Holding the server half without
+/// polling it lets tests stall a real WebSocket flush with a single frame.
+pub(super) async fn backpressured_pair() -> (ClientSocket, ServerSocket) {
+    use tokio::net::TcpSocket;
+    let listener = TcpSocket::new_v4().unwrap();
+    listener.set_recv_buffer_size(4096).unwrap();
+    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = listener.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dial = async {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        let tcp = socket.connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(format!("ws://{addr}"), MaybeTlsStream::Plain(tcp))
+            .await
+            .unwrap()
+            .0
+    };
+    let accept = async {
+        accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    };
+    tokio::join!(dial, accept)
+}
+
 async fn run_scripted_server(
     mut websocket: ServerSocket,
     steps: Vec<ServerStep>,
