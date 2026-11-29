@@ -15696,13 +15696,20 @@ mod tests_status {
             let app = super::shared_test_app_handle();
             let session = state.current_session_id();
             let (entered, started) = std::sync::mpsc::channel();
-            let (release, released) = std::sync::mpsc::channel();
-            let released = Mutex::new(released);
+            let (resume, initial_jobs) = std::sync::mpsc::channel();
+            let (release, final_jobs) = std::sync::mpsc::channel();
+            let initial_jobs = Mutex::new(initial_jobs);
+            let final_jobs = Mutex::new(final_jobs);
             let (generator, _) =
                 FnProjectionPatchGenerator::new(move |job, _, _, sequence, now| {
                     entered.send(()).unwrap();
-                    released
-                        .lock()
+                    // A final job cannot consume an earlier job's release signal.
+                    let gate = if job.basis.covered_span_count() == 1 {
+                        &initial_jobs
+                    } else {
+                        &final_jobs
+                    };
+                    gate.lock()
                         .unwrap()
                         .recv_timeout(Duration::from_secs(60))
                         .expect("release job");
@@ -15760,7 +15767,6 @@ mod tests_status {
             // Let the two older generators finish only after Stop has raised
             // its fence. Both completions owe a follow-up for the second span.
             let stopping = state.projection_lane_stopping.clone();
-            let resume = release.clone();
             let old_jobs = std::thread::spawn(move || {
                 wait_until("Stop fence", || stopping.load(Ordering::SeqCst));
                 for _ in 0..2 {
