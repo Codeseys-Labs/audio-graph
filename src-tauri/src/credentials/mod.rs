@@ -148,7 +148,9 @@ fn io_error(error: &std::io::Error) -> LegacyCredentialError {
         return LegacyCredentialError(Code::Locked);
     }
     LegacyCredentialError(match error.kind() {
-        ErrorKind::NotFound => Code::Missing,
+        // Reads treat an absent file as an empty store before this point, so a
+        // missing path here vanished mid-write: a retry recreates it.
+        ErrorKind::NotFound => Code::StoreUnavailable,
         ErrorKind::PermissionDenied => Code::AccessDenied,
         ErrorKind::WouldBlock => Code::Locked,
         ErrorKind::InvalidData => Code::CorruptRecord,
@@ -177,6 +179,8 @@ fn keyring_error(error: keyring::Error) -> LegacyCredentialError {
     })
 }
 
+/// Map the platform error keyring boxes. Windows has no typed route: its
+/// store keeps the Win32 code in a private type, so only the fallback applies.
 fn native_error(
     native: &(dyn std::error::Error + 'static),
     fallback: Code,
@@ -184,18 +188,46 @@ fn native_error(
     if let Some(error) = native.downcast_ref::<std::io::Error>() {
         return io_error(error);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(error) = native.downcast_ref::<secret_service::Error>() {
+        return LegacyCredentialError(secret_service_code(error));
+    }
     #[cfg(target_os = "macos")]
     if let Some(error) = native.downcast_ref::<security_framework::base::Error>() {
-        return LegacyCredentialError(match error.code() {
-            -25308 => Code::Locked,             // errSecInteractionNotAllowed
-            -25293 | -61 => Code::AccessDenied, // errSecAuthFailed, wrPermErr
-            -128 => Code::Cancelled,            // errSecUserCanceled
-            -25291 | -25294 => Code::StoreUnavailable,
-            -25295 => Code::CorruptRecord,
-            _ => Code::Internal,
-        });
+        return LegacyCredentialError(keychain_status_code(error.code()));
     }
     LegacyCredentialError(fallback)
+}
+
+/// Secret Service failures, as the typed `secret_service::Error` keyring boxes.
+#[cfg(target_os = "linux")]
+fn secret_service_code(error: &secret_service::Error) -> Code {
+    use secret_service::Error;
+    match error {
+        // A locked collection, or an unlock prompt that was dismissed.
+        Error::Locked | Error::Prompt => Code::Locked,
+        // No session bus, no provider on it, no default collection, or a D-Bus
+        // call the provider did not answer: starting or retrying the service helps.
+        Error::Unavailable | Error::NoResult | Error::Zbus(_) | Error::ZbusFdo(_) => {
+            Code::StoreUnavailable
+        }
+        // Message encoding or session encryption failed in this process.
+        _ => Code::Internal,
+    }
+}
+
+/// Security.framework keychain OSStatus values.
+#[cfg(any(target_os = "macos", test))]
+fn keychain_status_code(status: i32) -> Code {
+    match status {
+        -25308 => Code::Locked,                      // errSecInteractionNotAllowed
+        -128 => Code::Cancelled,                     // errSecUserCanceled
+        -25293 | -61 | -25292 => Code::AccessDenied, // errSecAuthFailed, wrPermErr, errSecReadOnly
+        // errSecNotAvailable, errSecNoSuchKeychain, errSecInvalidKeychain,
+        // errSecNoDefaultKeychain: the keychain itself, never the credential file.
+        -25291 | -25294 | -25295 | -25307 => Code::StoreUnavailable,
+        _ => Code::Internal,
+    }
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), LegacyCredentialError> {
@@ -216,6 +248,11 @@ fn read_yaml_bytes(path: &Path) -> Result<Option<Vec<u8>>, LegacyCredentialError
                 Err(e) => Err(io_error(&e)),
                 Ok(_) => Err(LegacyCredentialError(Code::StoreUnavailable)),
             }
+        }
+        // A directory where the file belongs reads as access denied on Windows
+        // and as a directory error elsewhere; on every platform the file needs repair.
+        Err(_) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+            Err(LegacyCredentialError(Code::CorruptRecord))
         }
         Err(error) => Err(io_error(&error)),
     }
@@ -1992,6 +2029,113 @@ mod tests {
         ] {
             assert_closed(keyring_error(native), expected, &canaries);
         }
+    }
+
+    /// Every OSStatus the keychain mapping names, plus one it leaves unmapped.
+    const KEYCHAIN_STATUSES: &[(i32, Code)] = &[
+        (-25308, Code::Locked),
+        (-128, Code::Cancelled),
+        (-25293, Code::AccessDenied),
+        (-61, Code::AccessDenied),
+        (-25292, Code::AccessDenied),
+        (-25291, Code::StoreUnavailable),
+        (-25294, Code::StoreUnavailable),
+        (-25295, Code::StoreUnavailable),
+        (-25307, Code::StoreUnavailable),
+        (-25299, Code::Internal),
+    ];
+
+    #[test]
+    fn keychain_statuses_map_to_a_code_the_user_can_act_on() {
+        for &(status, code) in KEYCHAIN_STATUSES {
+            assert_eq!(keychain_status_code(status), code, "OSStatus {status}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn security_framework_errors_map_through_either_keyring_wrapper() {
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for &(status, code) in KEYCHAIN_STATUSES {
+            for wrap in [
+                keyring::Error::NoStorageAccess,
+                keyring::Error::PlatformFailure,
+            ] {
+                let native = security_framework::base::Error::from_code(status);
+                let text = native.to_string();
+                let canaries: Vec<&str> = [text.as_str()]
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                assert_closed(keyring_error(wrap(Box::new(native))), code, &canaries);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_service_failures_map_to_a_code_the_user_can_act_on() {
+        use secret_service::Error;
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        let cases: [(fn() -> Error, Code); 7] = [
+            (|| Error::Locked, Code::Locked),
+            (|| Error::Prompt, Code::Locked),
+            (|| Error::Unavailable, Code::StoreUnavailable),
+            (|| Error::NoResult, Code::StoreUnavailable),
+            (
+                || Error::Zbus(zbus5::Error::InterfaceNotFound),
+                Code::StoreUnavailable,
+            ),
+            (
+                || {
+                    Error::ZbusFdo(zbus5::fdo::Error::ServiceUnknown(
+                        "canary-alder-service".into(),
+                    ))
+                },
+                Code::StoreUnavailable,
+            ),
+            (|| Error::Crypto("canary-alder-crypto"), Code::Internal),
+        ];
+        for (native, code) in cases {
+            for wrap in [
+                keyring::Error::NoStorageAccess,
+                keyring::Error::PlatformFailure,
+            ] {
+                let text = native().to_string();
+                assert_closed(
+                    keyring_error(wrap(Box::new(native()))),
+                    code,
+                    &[&text, "canary-alder"],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn credential_file_failures_name_the_same_fix_on_every_platform() {
+        let dir = std::env::temp_dir().join(format!("canary-aspen-path-{}", uuid::Uuid::new_v4()));
+        // A directory where each file belongs.
+        fs::create_dir_all(dir.join("credentials.yaml")).unwrap();
+        fs::create_dir_all(dir.join("state.yaml")).unwrap();
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for error in [
+            YamlCredentialBackend::with_path(dir.join("credentials.yaml"))
+                .load()
+                .unwrap_err(),
+            CredentialMigrationStateBackend::with_path(dir.join("state.yaml"))
+                .load()
+                .err()
+                .expect("a directory is not a state file"),
+        ] {
+            assert_closed(error, Code::CorruptRecord, &["canary-aspen"]);
+        }
+        // A write whose temp file vanished before its rename: a retry recreates it.
+        assert_closed(
+            rename_with_retry(&dir.join("gone.yaml.tmp"), &dir.join("target.yaml")).unwrap_err(),
+            Code::StoreUnavailable,
+            &["canary-aspen"],
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

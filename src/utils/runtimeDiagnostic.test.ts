@@ -94,6 +94,22 @@ describe("generated runtime diagnostic contract", () => {
     expectTypeOf<RuntimeRecoveryTranslationKey>().toEqualTypeOf<`runtimeDiagnostics.recovery.${keyof typeof en.runtimeDiagnostics.recovery}`>();
     expectTypeOf<RuntimeRecoveryTranslationKey>().toEqualTypeOf<`runtimeDiagnostics.recovery.${keyof typeof pt.runtimeDiagnostics.recovery}`>();
   });
+
+  it("gives every credential code a reason in both languages", () => {
+    type CredentialErrorCode =
+      (typeof CREDENTIAL_CONTRACT.vocabulary.error_codes)[number];
+    expectTypeOf<
+      keyof typeof en.runtimeDiagnostics.credential
+    >().toEqualTypeOf<CredentialErrorCode>();
+    expectTypeOf<
+      keyof typeof pt.runtimeDiagnostics.credential
+    >().toEqualTypeOf<CredentialErrorCode>();
+    for (const code of CREDENTIAL_CONTRACT.vocabulary.error_codes) {
+      for (const locale of [en, pt]) {
+        expect(locale.runtimeDiagnostics.credential[code]).toMatch(/\S/);
+      }
+    }
+  });
 });
 
 describe("runtime diagnostic trust boundary", () => {

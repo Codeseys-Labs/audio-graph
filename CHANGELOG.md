@@ -106,6 +106,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keychain failures from the legacy credential backend now name the fix. On
+  Linux a locked Secret Service collection, or a dismissed unlock prompt,
+  reports a locked store with an unlock step; a missing session bus or keyring
+  service reports an unavailable store instead of an unexpected failure. On
+  macOS an invalid or missing keychain no longer shows the damaged-credential
+  text, and a read-only keychain reports denied access. A directory in place of
+  `credentials.yaml` or its state file reports a damaged file on every
+  platform, and a write whose temporary file vanished reports an unavailable
+  store instead of a missing credential (#541).
 - Deleting a credential records its deletion before touching the keychain or
   the legacy `credentials.yaml`, so a delete reported as done never comes back
   on the next load. A delete the keychain refuses now reports a warning while
