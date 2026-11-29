@@ -127,10 +127,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   available when a reply is lost, and reconciles by reading the status after
   every command, on focus, and every few seconds while a capture is in flight.
   Until it has applied a snapshot it treats the state as unknown, offers Stop
-  and keeps reading. Stop shows "stopping" as soon as it is accepted. A late or
-  repeated delivery of any capture command, including a reloaded page's,
-  changes nothing, and a transcription start that cannot run its speech thread
-  is undone and reported with a closed reason.
+  and keeps reading. Stop shows "stopping" as soon as it is accepted, while
+  the recording indicator, the tray icon and the "Recording stopped"
+  announcement wait until capture is idle. Every capture command carries the
+  window's next command number: a late or repeated delivery of any of them,
+  including a reloaded page's, never starts or ends anything a newer command
+  of that window did not, and a Stop delivered late still ends what it was
+  sent to end. A tray Stop or a lost device lands the window on the ended
+  session, as its own Stop does. A transcription start that cannot run its
+  speech thread, or whose capture began stopping, is undone and reported with
+  a closed reason.
 - Notes and Graph now publish changes after their projection log confirms the
   write. Historical Review shows when an existing projection trails its
   transcript or needs repair after an interrupted write. Export includes

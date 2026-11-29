@@ -224,8 +224,8 @@ export class ModelBackend {
     const live = phase === "pending" || phase === "running";
     const retired =
       live && !this.defects.retiredCoversLive
-        ? minId(this.watermark, predecessor(id))
-        : this.watermark;
+        ? minId(this.retiredMark(), predecessor(id))
+        : this.retiredMark();
     this.retiredHandedOut = maxId(this.retiredHandedOut, retired);
     if (live && compareIds(id, this.retiredHandedOut) <= 0) {
       this.breach(
@@ -568,7 +568,7 @@ export class ModelBackend {
       // Its cleanup: what was torn down is idle now, showing the newest
       // retired id.
       if (sameId(this.capture.id, pending.id)) {
-        this.capture = { id: this.watermark, phase: "idle" };
+        this.capture = { id: this.retiredMark(), phase: "idle" };
       }
       this.publishIfChanged();
       for (const waiter of pending.waiters) {
@@ -608,7 +608,27 @@ export class ModelBackend {
 
   /** The newest id the backend knows: what the tray ends through. */
   private newest(): CaptureId {
-    return maxId(this.watermark, this.capture.id);
+    return maxId(this.retiredMark(), this.capture.id);
+  }
+
+  /**
+   * Every id no start can begin at or below, as Rust states it: the
+   * watermark, or the newest command executed, of any kind, if newer.
+   */
+  private retiredMark(): CaptureId {
+    return maxId(this.watermark, this.executed.id);
+  }
+
+  /**
+   * As Rust's `admit`: an admitted command other than a capture start or
+   * stop (whose own publish says it) retires every id at or below it, and
+   * the snapshot says so at once, so no later delivery changes it.
+   */
+  private announceAdmission(): void {
+    if (this.capture.phase === "idle") {
+      this.capture = { id: this.retiredMark(), phase: "idle" };
+    }
+    this.publishIfChanged();
   }
 
   /** End every capture up to what `target` names. */
@@ -655,7 +675,7 @@ export class ModelBackend {
 
   private end(): void {
     // Idle shows the newest retired id: after a Stop, its command id.
-    this.capture = { id: this.watermark, phase: "idle" };
+    this.capture = { id: this.retiredMark(), phase: "idle" };
     this.transcription = null;
     this.backpressure = [];
     this.publish();
@@ -673,6 +693,7 @@ export class ModelBackend {
     const before = this.executed;
     const admitted = this.admitStart("start_transcribe", arg(args, "command"));
     if ("refusal" in admitted) return admitted.refusal;
+    this.announceAdmission();
     // A repeated delivery of this command starts nothing.
     if (admitted.repeat) return this.reply("repeated");
     const id = idPair(arg(args, "captureId"));
@@ -714,6 +735,7 @@ export class ModelBackend {
   private stopTranscribe(args: unknown): CommandOutcome {
     const admitted = this.admitStop("stop_transcribe", arg(args, "command"));
     if ("refusal" in admitted) return admitted.refusal;
+    this.announceAdmission();
     // Addressed: only that capture's generation, however late.
     const id = idPair(arg(args, "captureId"));
     const current = this.transcription;
@@ -733,6 +755,7 @@ export class ModelBackend {
   private rotate(args: unknown): CommandOutcome {
     const admitted = this.admitStart("new_session_cmd", arg(args, "command"));
     if ("refusal" in admitted) return admitted.refusal;
+    this.announceAdmission();
     // A repeated delivery answers the current session, rotating nothing.
     if (admitted.repeat) return { ok: true, value: this.session.id };
     if (this.capture.phase !== "idle" || this.pending !== null) {

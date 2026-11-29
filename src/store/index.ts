@@ -258,10 +258,10 @@ let reattaching: Promise<number | null> | null = null;
 /**
  * Re-attach after a `stale_attachment` refusal of a command numbered in
  * `epoch` (another window attached since), under a new realm token: the
- * backend refuses a superseded realm's token. Joins a re-attachment in
- * flight, and is skipped once this realm attached after `epoch`. Resolves
- * to the epoch to number in, or null when the attach fails (`attachRealm`
- * shows it).
+ * backend refuses a superseded realm's token. Joins the re-attachment still
+ * in flight for this realm's token (a store reset leaves it behind), and is
+ * skipped once this realm attached after `epoch`. Resolves to the epoch to
+ * number in, or null when the attach fails (`attachRealm` shows it).
  */
 function reattach(epoch: number): Promise<number | null> {
   if (reattaching !== null) return reattaching;
@@ -269,12 +269,10 @@ function reattach(epoch: number): Promise<number | null> {
   if (captureAttach === "ready" && captureEpoch !== null && captureEpoch > epoch) {
     return Promise.resolve(captureEpoch);
   }
-  reattaching = attachRealm(newCaptureToken())
-    .catch(() => null)
-    .finally(() => {
-      reattaching = null;
-    });
-  return reattaching;
+  const realm = newCaptureToken();
+  const attached = attachRealm(realm).catch(() => null);
+  reattaching = { realm, epoch: attached };
+  return attached;
 }
 
 /** What became of one ordered command other than a capture start. */
@@ -293,19 +291,21 @@ type OrderedOutcome =
 
 /**
  * Send ordered command `cmd` with the next command id, its reply's or
- * refusal's snapshot applied. A `stale_command` refusal did nothing. On
- * `stale_attachment` this realm re-attaches so the next press works, and
- * only a stop (`retry`) is sent once more, as the next number of the new
- * epoch: a start is settled, for the user to press again.
+ * refusal's snapshot applied, unless `admits` refuses it once it is
+ * numbered (after any attach it waited for). A `stale_command` refusal did
+ * nothing. On `stale_attachment` this realm re-attaches so the next press
+ * works, and only a stop (`retry`) is sent once more, as the next number of
+ * the new epoch: a start is settled, for the user to press again.
  */
 async function orderedCommand(
   cmd: string,
   args: (command: CommandId) => Record<string, unknown>,
   retry: boolean,
+  admits: () => boolean = () => true,
 ): Promise<OrderedOutcome> {
   for (let retried = false; ; retried = true) {
     const command = await nextCommand();
-    if (command === null) return { kind: "unsent" };
+    if (command === null || !admits()) return { kind: "unsent" };
     try {
       const reply = await invoke<unknown>(cmd, args(command));
       const snapshot = replySnapshot(reply);
@@ -3612,11 +3612,16 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // The backend finalizes the current session on disk and seeds a fresh
     // one. The session view resets when a snapshot shows the rotation (read
     // right after), not on this reply; a refusal leaves everything bound to
-    // the current session.
+    // the current session. It is not sent while live capture holds, or may
+    // hold, the store, as the panel's button is locked then, judged when it
+    // is numbered: the backend refuses a rotation then, and one numbered
+    // after a start whose outcome is unknown would leave that start refused
+    // as out of order, with no snapshot ever retiring it.
     const outcome = await orderedCommand(
       "new_session_cmd",
       (command) => ({ command }),
       false,
+      () => !liveCaptureHoldsStore(get()),
     );
     if (outcome.kind === "unsent") return;
     const error = shownError(outcome);

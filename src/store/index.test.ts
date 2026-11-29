@@ -489,9 +489,9 @@ describe("AudioGraphStore", () => {
     ["newSession", "new_session_cmd"],
   ] as const)("does not send %s again when another window took control: it re-attaches and asks for another press", async (action, cmd) => {
     const capture = { epoch: 1, seq: 1 };
-    useAudioGraphStore
-      .getState()
-      .setPipelineStatus(statusFor(capture, "running"));
+    // Transcription starts for a running capture; New Session only idle.
+    const phase = action === "startTranscribe" ? "running" : "idle";
+    useAudioGraphStore.getState().setPipelineStatus(statusFor(capture, phase));
     useAudioGraphStore.setState({ settings: selectableSettings() });
     vi.mocked(invoke).mockImplementation(async (name) => {
       if (name === "capture_attach") return { epoch: 2, snapshot: snapshot() };
@@ -528,14 +528,13 @@ describe("AudioGraphStore", () => {
     ["newSession", "new_session_cmd"],
   ] as const)("shows nothing when %s was overtaken by a newer command of this window", async (action, cmd) => {
     const capture = { epoch: 1, seq: 1 };
-    useAudioGraphStore
-      .getState()
-      .setPipelineStatus(statusFor(capture, "running"));
+    const phase = action === "startTranscribe" ? "running" : "idle";
+    useAudioGraphStore.getState().setPipelineStatus(statusFor(capture, phase));
     useAudioGraphStore.setState({
       settings: selectableSettings(),
       error: "an earlier error",
     });
-    const after = statusFor(capture, "running");
+    const after = statusFor(capture, phase);
     vi.mocked(invoke).mockImplementation(async (name) => {
       if (name === cmd) {
         throw {

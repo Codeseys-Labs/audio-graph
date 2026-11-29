@@ -2442,19 +2442,25 @@ fn stale_command(state: &AppState, reason: crate::error::StaleCommandReason) -> 
 /// Admit an ordered command through `admit` (see
 /// [`crate::audio::AudioCaptureManager::admit_command`] and its stop and
 /// realtime forms); a stale one is refused with the snapshot and must change
-/// nothing.
+/// nothing. An admitted command retires every id at or below it, so the
+/// snapshot says so at once: a delivery of it later changes nothing.
 fn admit<T>(
     state: &AppState,
     admit: impl FnOnce(
         &mut crate::audio::AudioCaptureManager,
     ) -> Result<T, crate::error::StaleCommandReason>,
 ) -> AppResult<T> {
-    let admission = admit(
-        &mut state
+    let admission = {
+        let mut manager = state
             .capture_manager
             .lock()
-            .unwrap_or_else(|p| p.into_inner()),
-    );
+            .unwrap_or_else(|p| p.into_inner());
+        let admission = admit(&mut manager);
+        if admission.is_ok() {
+            publish_capture_state(&state.status, &manager, |_| false);
+        }
+        admission
+    };
     admission.map_err(|reason| {
         log::info!("A stale command changed nothing");
         stale_command(state, reason)
@@ -27640,6 +27646,10 @@ mod tests {
         Attach(String),
         Start(CaptureId),
         Stop(StopTarget),
+        /// An ordered command that starts and ends nothing here (a New
+        /// Session refused, a transcription stop with none running): only
+        /// its admission.
+        Other(CaptureId),
     }
 
     async fn deliver(delivery: &Delivery, state: &AppState, app: &tauri::AppHandle) {
@@ -27652,6 +27662,9 @@ mod tests {
             }
             Delivery::Stop(target) => {
                 let _ = stop_capture_impl(*target, state).await;
+            }
+            Delivery::Other(command) => {
+                let _ = admit(state, |manager| manager.admit_command(*command));
             }
         }
     }
@@ -27707,8 +27720,9 @@ mod tests {
                 vec![
                     Delivery::Start(id(1)),
                     Delivery::Stop(StopTarget::Command(id(2))),
-                    Delivery::Start(id(3)),
-                    Delivery::Stop(StopTarget::Command(id(4))),
+                    Delivery::Other(id(3)),
+                    Delivery::Start(id(4)),
+                    Delivery::Stop(StopTarget::Command(id(5))),
                 ]
             };
             let mut script = vec![Delivery::Attach(realm_a.clone())];
@@ -27716,7 +27730,7 @@ mod tests {
                 if step == 1 {
                     script = commands(epoch_of(&realm_a));
                     script.push(Delivery::Attach(realm_b.clone()));
-                } else if step == 6 {
+                } else if step == 7 {
                     script = commands(epoch_of(&realm_b));
                 } else if script.is_empty() {
                     break;
@@ -27734,7 +27748,7 @@ mod tests {
                 }
                 delivered.push(next);
             }
-            assert_eq!(delivered.len(), 10);
+            assert_eq!(delivered.len(), 12);
             assert_eq!(capture_lifecycle_rows(&state), (4, 4));
             assert_capture_idle(&state);
         });
@@ -27785,14 +27799,10 @@ mod tests {
             // Stop pressed after B (its reply lost), then a command that
             // starts nothing (Stop Transcription), delivered first.
             let stop_b = after(b);
-            assert_eq!(
-                state
-                    .capture_manager
-                    .lock()
-                    .unwrap()
-                    .admit_command(after(stop_b)),
+            assert!(matches!(
+                admit(&state, |manager| manager.admit_command(after(stop_b))),
                 Ok(crate::audio::capture::CommandAdmission::New)
-            );
+            ));
             let stopped = stop_capture_impl(StopTarget::Command(stop_b), &state)
                 .await
                 .expect("the overtaken Stop runs");
