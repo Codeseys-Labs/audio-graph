@@ -106,8 +106,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Clearing the chat now cancels chat requests still in flight, so a cleared
-  question is never sent and its reply never shown; card answers run on. A
+- Clearing the chat now cancels chat requests still in flight. A cleared
+  question's reply is never shown, and its request is not sent when the
+  cancellation reaches it before dispatch; a request already being sent can
+  still reach the provider. Card answers run on. A
   Clear that resumes after a newer one never cancels a chat started after
   that newer Clear, and a Clear that cancels a chat speaking aloud stops its
   playback before it returns. A chat whose stream goes quiet for 10 minutes
