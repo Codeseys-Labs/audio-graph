@@ -1600,7 +1600,7 @@ fn run_agent_proposal_task_with_shadow(
     } else {
         Vec::new()
     };
-    let Some(ledger) = lock_current_session_generation(
+    let Some(_generation_guard) = lock_current_session_generation(
         &active_session_id,
         &transcript_ledger,
         &expected_session_id,
@@ -1647,7 +1647,7 @@ fn run_agent_proposal_task_with_shadow(
         if speakers.session_id == expected_session_id {
             crate::timeline::resolve_segment_speakers(
                 std::slice::from_mut(&mut segment),
-                &ledger.latest_spans,
+                &_generation_guard.latest_spans,
                 &speakers,
             );
         }
@@ -1765,7 +1765,7 @@ fn run_agent_proposal_task_with_shadow(
     // extend a critical section also taken by the live ASR ingest path
     // (`record_asr_span_revision_event`) and projection scheduling, which
     // this ticket's "observation only" constraint forbids.
-    drop(ledger);
+    drop(_generation_guard);
 
     // audio-graph-81a5: card creation telemetry. Best-effort re-read of the
     // just-persisted per-session card list for the running count — this is
