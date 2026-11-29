@@ -3531,11 +3531,16 @@ pub async fn get_transcript(
 /// The live transcript segments `keep` accepts. The buffer keeps each
 /// segment's ingestion-time speaker; these resolve through the live speaker
 /// timeline, so a speaker the user named reads by name (lazy speaker
-/// identification §5.3).
+/// identification §5.3). The publication guard keeps a rotation from
+/// replacing the ledger and timeline between the copy and the join.
 fn live_transcript_segments(
     state: &AppState,
     keep: impl Fn(&TranscriptSegment) -> bool,
 ) -> AppResult<Vec<TranscriptSegment>> {
+    let _publication = state
+        .transcript_publication
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     let mut segments: Vec<TranscriptSegment> = state
         .transcript_buffer
         .read()
@@ -3556,6 +3561,10 @@ fn live_transcript_segments(
 /// lines, oldest first, under a `Recent Transcript:` header, or empty before
 /// the first turn. Speakers resolve as in [`live_transcript_segments`].
 fn recent_transcript_context(state: &AppState, count: usize) -> AppResult<String> {
+    let _publication = state
+        .transcript_publication
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     let mut recent: Vec<TranscriptSegment> = {
         let transcript = state
             .transcript_buffer
@@ -10222,18 +10231,39 @@ fn parse_legacy_session_transcript(contents: &str) -> Result<Vec<TranscriptSegme
 ///
 /// Standalone transcript reads admit the floor here. Review and bundle export
 /// call the admitted reader directly while holding their snapshot guard across
-/// the transcript fork and all side reads.
-fn read_session_transcript_snapshot(
+/// the transcript fork and all side reads. The speaker history is read under
+/// the same admission, so its names come from the session version the text
+/// does; a speaker log that cannot be read degrades to none.
+fn read_session_transcript_and_speakers(
     repository: &FileMemoryRepository,
     session_id: &str,
-) -> Result<SessionTranscriptSnapshot, String> {
+    command: &str,
+) -> Result<
+    (
+        SessionTranscriptSnapshot,
+        Vec<crate::projections::DiarizationSpanRevision>,
+    ),
+    String,
+> {
     validate_session_id(session_id)?;
     let data_root = crate::user_data::resolve_data_root()?;
     crate::persistence::session_semantics::open_session_for_content(
         &data_root,
         session_id,
         crate::persistence::session_semantics::SessionSemanticsVersion::V1,
-        |_admitted| read_admitted_session_transcript_snapshot(repository, session_id),
+        |_admitted| {
+            let snapshot = read_admitted_session_transcript_snapshot(repository, session_id)?;
+            let speaker_history = match session_speaker_history(repository, session_id, command) {
+                Ok((_, history)) => history,
+                Err(_) => {
+                    log::warn!(
+                        "{command} session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
+                    );
+                    Vec::new()
+                }
+            };
+            Ok::<_, String>((snapshot, speaker_history))
+        },
     )
     .map_err(|error| error.to_string())
 }
@@ -10354,23 +10384,13 @@ fn load_session_transcript_impl(session_id: String) -> AppResult<Vec<TranscriptS
     let transcript_bytes = artifact_len_for_log(
         &crate::user_data::resolve_transcript_events_path(&session_id).unwrap_or_default(),
     );
-    let repository = FileMemoryRepository::user_data();
-    let snapshot =
-        read_session_transcript_snapshot(&repository, &session_id).map_err(AppError::from)?;
-    let mut transcript = snapshot.transcript;
-    let speaker_history = match session_speaker_history(
-        &repository,
+    let (snapshot, speaker_history) = read_session_transcript_and_speakers(
+        &FileMemoryRepository::user_data(),
         &session_id,
         "load_session_transcript",
-    ) {
-        Ok((_, history)) => history,
-        Err(_) => {
-            log::warn!(
-                "load_session_transcript session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
-            );
-            Vec::new()
-        }
-    };
+    )
+    .map_err(AppError::from)?;
+    let mut transcript = snapshot.transcript;
     resolve_stored_segment_speakers(
         &session_id,
         "load_session_transcript",
@@ -29276,52 +29296,63 @@ mod tests {
     /// user has named their speaker `Ada`.
     const RENAMED_TRANSCRIPT: &str = "[Ada]: turn turn-1?\n[Ada]: turn turn-2?\n";
 
-    fn seed_renamed_speaker(state: &AppState) {
-        crate::timeline::test_support::seed_renamed_turns(state, 2, "Ada");
+    /// Runs `check` on an isolated live state holding
+    /// [`crate::timeline::test_support::seed_renamed_turns`]' two turns, then
+    /// drains its writers.
+    fn with_renamed_speaker(label: &str, check: impl FnOnce(&AppState)) {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir(label);
+        let _guard = HomeGuard::set(&dir);
+        let state = AppState::new();
+        crate::timeline::test_support::seed_renamed_turns(&state, 2, "Ada");
+        check(&state);
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn live_transcript_names_a_renamed_speaker() {
-        let state = AppState::new();
-        seed_renamed_speaker(&state);
-
-        let segments = live_transcript_segments(&state, |_| true).expect("transcript");
-        let labels: Vec<_> = segments
-            .iter()
-            .map(|segment| segment.speaker_label.as_deref())
-            .collect();
-        assert_eq!(labels, [Some("Ada"); 2]);
-        assert!(
-            state
-                .transcript_buffer
-                .read()
-                .unwrap()
+        with_renamed_speaker("live-transcript-renamed-speaker", |state| {
+            let segments = live_transcript_segments(state, |_| true).expect("transcript");
+            let labels: Vec<_> = segments
                 .iter()
-                .all(|segment| segment.speaker_label.as_deref() == Some("Speaker 1")),
-            "the stored segments keep their ingestion-time label"
-        );
+                .map(|segment| segment.speaker_label.as_deref())
+                .collect();
+            assert_eq!(labels, [Some("Ada"); 2]);
+            assert!(
+                state
+                    .transcript_buffer
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .all(|segment| segment.speaker_label.as_deref() == Some("Speaker 1")),
+                "the stored segments keep their ingestion-time label"
+            );
+        });
     }
 
     #[test]
     fn chat_sends_a_renamed_speaker_by_name() {
-        let state = AppState::new();
-        seed_renamed_speaker(&state);
-        let chat = prepare_chat_request(
-            &state,
-            "who asked?".to_string(),
-            chat_history_generation(&state),
-        )
-        .expect("prepare the chat request");
-        assert!(chat.graph_context.contains(RENAMED_TRANSCRIPT));
+        with_renamed_speaker("chat-renamed-speaker", |state| {
+            let chat = prepare_chat_request(
+                state,
+                "who asked?".to_string(),
+                chat_history_generation(state),
+            )
+            .expect("prepare the chat request");
+            assert!(chat.graph_context.contains(RENAMED_TRANSCRIPT));
+        });
     }
 
     #[test]
     fn card_answer_sends_a_renamed_speaker_by_name() {
-        let state = AppState::new();
-        seed_renamed_speaker(&state);
-        let card = prepare_card_answer_request(&state, &[], "who asked?")
-            .expect("prepare the card answer");
-        assert!(card.graph_context.contains(RENAMED_TRANSCRIPT));
+        with_renamed_speaker("card-answer-renamed-speaker", |state| {
+            let card = prepare_card_answer_request(state, &[], "who asked?")
+                .expect("prepare the card answer");
+            assert!(card.graph_context.contains(RENAMED_TRANSCRIPT));
+        });
     }
 
     #[test]
@@ -29330,12 +29361,12 @@ mod tests {
         let (endpoint, request) = rt.block_on(crate::llm::streaming::spawn_capturing_sse_mock(
             r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#,
         ));
-        let state = AppState::new();
-        *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
-        seed_renamed_speaker(&state);
-        let gated =
-            read_settings_for_session_content(&state, "notes_synthesis").expect("gated settings");
-        let _ = rt.block_on(synthesize_notes_admitted(&state, &gated));
+        with_renamed_speaker("notes-synthesis-renamed-speaker", |state| {
+            *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
+            let gated = read_settings_for_session_content(state, "notes_synthesis")
+                .expect("gated settings");
+            let _ = rt.block_on(synthesize_notes_admitted(state, &gated));
+        });
         let sent = rt
             .block_on(request)
             .expect("the notes request reached the provider")

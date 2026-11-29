@@ -350,10 +350,11 @@ pub(crate) fn resolve_speaker<'a>(
 /// named, every reader resolves through the timeline instead (lazy speaker
 /// identification §5.3), so each backend reader that shows or sends a
 /// segment's speaker calls this first. A segment is matched to its ledger
-/// event by source and display id (and start, when a display id repeats), and
-/// then joined exactly as [`build_session_timeline`] joins that event, through
-/// [`resolve_speaker`]. A segment the timeline does not attribute keeps its
-/// inline speaker.
+/// event by source, display id and start, then joined exactly as
+/// [`build_session_timeline`] joins that event, through [`resolve_speaker`].
+/// Display ids can repeat (a provider reconnect restarts its turn numbers),
+/// so a segment whose display id matches only other turns' events, and a
+/// segment the timeline does not attribute, keep their inline speaker.
 pub(crate) fn resolve_segment_speakers(
     segments: &mut [TranscriptSegment],
     events: &[TranscriptEvent],
@@ -381,27 +382,31 @@ pub(crate) fn resolve_segment_speakers(
                     .push((millis(event.start_time), event.span_id.as_str()));
             }
         }
-        let ledger_span_ids: Vec<&str> = segments
+        let ledger_span_ids: Vec<Option<&str>> = segments
             .iter()
-            .map(|segment| {
-                let start = millis(segment.start_time);
-                span_ids
-                    .get(&(segment.source_id.as_str(), segment.id.as_str()))
-                    .and_then(|spans| spans.iter().find(|(s, _)| *s == start).or(spans.last()))
-                    .map_or(segment.id.as_str(), |&(_, id)| id)
-            })
+            .map(
+                |segment| match span_ids.get(&(segment.source_id.as_str(), segment.id.as_str())) {
+                    Some(spans) => {
+                        let start = millis(segment.start_time);
+                        spans.iter().find(|(s, _)| *s == start).map(|&(_, id)| id)
+                    }
+                    None => Some(segment.id.as_str()),
+                },
+            )
             .collect();
         let keys: HashSet<&str> = segments
             .iter()
             .map(|segment| segment.id.as_str())
-            .chain(ledger_span_ids.iter().copied())
+            .chain(ledger_span_ids.iter().flatten().copied())
             .collect();
         let winners = attribution_winners(speakers, |key| keys.contains(key));
         segments
             .iter()
             .zip(&ledger_span_ids)
-            .map(|(segment, span_id)| {
-                resolve_speaker(&segment.source_id, Some(&segment.id), span_id, &winners)
+            .map(|(segment, &span_id)| {
+                span_id.and_then(|span_id| {
+                    resolve_speaker(&segment.source_id, Some(&segment.id), span_id, &winners)
+                })
             })
             .collect()
     };
@@ -1300,5 +1305,23 @@ mod tests {
         rename(&mut speakers, &span, "Ada");
         resolve_segment_speakers(&mut segments, &events, &speakers);
         assert_eq!(labels(&segments), ["Ada", "Speaker 1", "Speaker 1"]);
+    }
+
+    #[test]
+    fn a_reused_display_id_leaves_the_earlier_turn_inline() {
+        use super::test_support::{anonymous_turn, rename};
+        // A reconnect restarted the provider's turn numbers: both turns are
+        // `turn-1` with one ASR span id, so the ledger keeps only the later.
+        let (_, earlier, _) = anonymous_turn("turn-1", "system", 1.0);
+        let (event, later, span) = anonymous_turn("turn-1", "system", 9.0);
+        let mut speakers = SpeakerTimeline::replay("session", [span.clone()]).expect("replay");
+        rename(&mut speakers, &span, "Ada");
+        let mut segments = [earlier, later];
+        resolve_segment_speakers(&mut segments, &[event], &speakers);
+        let labels: Vec<_> = segments
+            .iter()
+            .map(|segment| segment.speaker_label.as_deref())
+            .collect();
+        assert_eq!(labels, [Some("Speaker 1"), Some("Ada")]);
     }
 }

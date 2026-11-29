@@ -4642,6 +4642,11 @@ fn emit_transcript_and_extract_with_meta(
     let extraction_count = extraction_count.clone();
     let graph_update_count = graph_update_count.clone();
     ctx.commit_and_publish(asr_payload, move |ctx, payload, recovered| {
+        // The turn's own speaker revision lands first, so the readers in
+        // `publish_accepted_final` resolve a renamed speaker's name.
+        if let Some(initial) = &asr_meta.initial_speaker {
+            initial.publish(ctx);
+        }
         publish_accepted_final(
             ctx,
             segment.clone(),
@@ -4653,9 +4658,6 @@ fn emit_transcript_and_extract_with_meta(
             &graph_update_count,
             asr_meta.promoted_interim,
         );
-        if let Some(initial) = &asr_meta.initial_speaker {
-            initial.publish(ctx);
-        }
         if let Some(split) = &asr_meta.split_turn {
             let accepted_turn = split
                 .lock()
@@ -12199,6 +12201,109 @@ mod tests_status {
         assert_eq!(turn.speaker_label.as_deref(), Some("Ada"));
         assert_eq!(context, "[Ada]: turn turn-1?\n[Ada]: turn turn-2?");
 
+        drop(ctx);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #610: an AssemblyAI turn carries its own speaker revision. A question
+    /// after a rename is attributed to the name, because that revision is
+    /// applied before the turn's readers run.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+    )]
+    fn assemblyai_question_after_a_rename_is_attributed_to_the_named_speaker() {
+        use crate::identity::{ClusterRef, ManualEdit};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = unique_tempdir("assemblyai-question-after-rename");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let app_handle = super::shared_test_app_handle();
+        let ctx = super::shared_to_transcript_context(
+            moonshine_shared_for_app(&app, app_handle.clone()),
+            LlmProvider::default(),
+            false,
+            "assemblyai",
+        );
+        let extractions = Arc::new(AtomicU64::new(0));
+        let updates = Arc::new(AtomicU64::new(0));
+        let numbers = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let emit = |n: u64, text: &str| {
+            let span_id = format!("assemblyai:system:turn-{n}");
+            let payload = events::AsrSpanRevisionPayload {
+                transcript_segment_id: Some(format!("{span_id}@final")),
+                span_id,
+                provider: "assemblyai".to_string(),
+                source_id: "system".to_string(),
+                provider_item_id: None,
+                speaker_id: Some("A".to_string()),
+                speaker_label: Some("Speaker A".to_string()),
+                channel: None,
+                text: text.to_string(),
+                start_time: 2.0 * n as f64,
+                end_time: 2.0 * n as f64 + 1.0,
+                confidence: 0.9,
+                is_final: true,
+                stability: events::AsrSpanStability::Final,
+                revision_number: 1,
+                supersedes: None,
+                turn_id: Some(format!("turn-{n}")),
+                end_of_turn: true,
+                raw_event_ref: None,
+                capture_latency_ms: None,
+                asr_latency_ms: None,
+                received_at_ms: 1_700_000_000_000 + n,
+            };
+            let initial =
+                super::assemblyai_initial_turn_speaker(&payload, &numbers.lock().unwrap()).map(
+                    |revision| super::InitialTurnSpeaker {
+                        revision,
+                        numbers: numbers.clone(),
+                    },
+                );
+            assert!(super::emit_provider_span_revision_payload(
+                payload,
+                None,
+                initial,
+                &ctx,
+                n + 1,
+                &extractions,
+                &updates,
+            ));
+        };
+        emit(0, "Welcome back to the show.");
+        let first = app.speaker_timeline.lock().unwrap().latest_spans[0].clone();
+        super::emit_and_dispatch_speaker_relabel_batch(
+            &app,
+            &app_handle,
+            &app.current_session_id(),
+            &ClusterRef::origin(&first).unwrap(),
+            ManualEdit::Name("Ada".into()),
+        )
+        .expect("rename the speaker");
+
+        let (proposal_tx, proposal_rx) = std::sync::mpsc::channel();
+        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
+            if let Ok(payload) =
+                serde_json::from_str::<events::AgentProposalPayload>(event.payload())
+                && payload.kind == events::AgentProposalKind::Question
+            {
+                let _ = proposal_tx.send(payload);
+            }
+        });
+        emit(1, "What did the team decide about pricing?");
+        let payload = proposal_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the question proposal");
+        assert_eq!(payload.title, "Question from Ada");
+        assert_eq!(payload.speaker_label.as_deref(), Some("Ada"));
+
+        app_handle.unlisten(listener);
         drop(ctx);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
