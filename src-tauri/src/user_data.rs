@@ -20,35 +20,7 @@ fn home_data_root() -> Option<PathBuf> {
 // not enumerate real sessions, even on hosts that ignore HOME and USERPROFILE.
 #[cfg(test)]
 fn home_data_root() -> Option<PathBuf> {
-    static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-    extern "C" fn remove_fallback() {
-        if let Some(root) = FALLBACK.get()
-            && let Err(error) = fs::remove_dir_all(root)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
-                "libtest fallback cleanup failed: {:?}",
-                error.kind()
-            );
-        }
-    }
-
-    Some(env_data_root().unwrap_or_else(|| {
-        FALLBACK
-            .get_or_init(|| {
-                // Rust statics do not run Drop at process exit. Register once,
-                // even if several test or writer threads resolve the first root.
-                // SAFETY: this C callback has static lifetime and never unwinds.
-                #[allow(unsafe_code)]
-                let registered = unsafe { libc::atexit(remove_fallback) };
-                assert_eq!(registered, 0, "cannot register libtest fallback cleanup");
-                std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
-            })
-            .clone()
-    }))
+    Some(env_data_root().unwrap_or_else(tests::process_fallback))
 }
 
 fn env_data_root() -> Option<PathBuf> {
@@ -319,6 +291,36 @@ pub(crate) fn check_home_guard<G>(set: impl FnOnce(&Path) -> G) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) fn process_fallback() -> PathBuf {
+        static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+        extern "C" fn remove_fallback() {
+            if let Some(root) = FALLBACK.get()
+                && let Err(error) = fs::remove_dir_all(root)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "libtest fallback cleanup failed: {:?}",
+                    error.kind()
+                );
+            }
+        }
+
+        FALLBACK
+            .get_or_init(|| {
+                // Rust statics do not run Drop at process exit. Register once,
+                // even if several test or writer threads resolve the first root.
+                // SAFETY: this C callback has static lifetime and never unwinds.
+                #[allow(unsafe_code)]
+                let registered = unsafe { libc::atexit(remove_fallback) };
+                assert_eq!(registered, 0, "cannot register libtest fallback cleanup");
+                std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
+            })
+            .clone()
+    }
 
     #[test]
     fn normal_libtest_exit_removes_only_its_fallback() {
