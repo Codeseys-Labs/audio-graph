@@ -1472,6 +1472,7 @@ fn prune_pending_agent_proposals(pending: &mut HashMap<String, events::AgentProp
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_agent_proposal_task(
     segment: TranscriptSegment,
     expected_session_id: String,
@@ -1480,6 +1481,7 @@ fn spawn_agent_proposal_task(
     pending_agent_proposals: Arc<Mutex<HashMap<String, events::AgentProposalPayload>>>,
     active_session_id: Arc<RwLock<String>>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
+    speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
 ) {
     let text = segment.text.trim().to_string();
     if text.is_empty() || text == "[speech]" {
@@ -1496,6 +1498,7 @@ fn spawn_agent_proposal_task(
             pending_agent_proposals,
             active_session_id,
             transcript_ledger,
+            speaker_timeline,
         );
     });
 }
@@ -1514,6 +1517,7 @@ fn run_agent_proposal_task(
     pending_agent_proposals: Arc<Mutex<HashMap<String, events::AgentProposalPayload>>>,
     active_session_id: Arc<RwLock<String>>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
+    speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
 ) -> bool {
     let shadow = app_handle
         .try_state::<crate::state::AppState>()
@@ -1527,13 +1531,14 @@ fn run_agent_proposal_task(
         pending_agent_proposals,
         active_session_id,
         transcript_ledger,
+        speaker_timeline,
         shadow,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_agent_proposal_task_with_shadow(
-    segment: TranscriptSegment,
+    mut segment: TranscriptSegment,
     text: String,
     expected_session_id: String,
     source_span_id: String,
@@ -1541,6 +1546,7 @@ fn run_agent_proposal_task_with_shadow(
     pending_agent_proposals: Arc<Mutex<HashMap<String, events::AgentProposalPayload>>>,
     active_session_id: Arc<RwLock<String>>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
+    speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
     shadow: Option<crate::decision::shadow::ShadowWork>,
 ) -> bool {
     let shadow_records = if let Some(work) = &shadow {
@@ -1594,7 +1600,7 @@ fn run_agent_proposal_task_with_shadow(
     } else {
         Vec::new()
     };
-    let Some(_generation_guard) = lock_current_session_generation(
+    let Some(ledger) = lock_current_session_generation(
         &active_session_id,
         &transcript_ledger,
         &expected_session_id,
@@ -1618,7 +1624,6 @@ fn run_agent_proposal_task_with_shadow(
         Some("Reviewing transcript segment"),
     );
 
-    let speaker = segment.speaker_label.as_deref().unwrap_or("Unknown");
     let Some(kind) = agent_proposal_kind(&text) else {
         emit_stage_latency(
             &app_handle,
@@ -1635,6 +1640,19 @@ fn run_agent_proposal_task_with_shadow(
         );
         return true;
     };
+    // The segment keeps its ingestion-time label. After a rename the speaker
+    // timeline holds the name (lazy speaker identification §5.3).
+    {
+        let speakers = speaker_timeline.lock().unwrap_or_else(|p| p.into_inner());
+        if speakers.session_id == expected_session_id {
+            crate::timeline::resolve_segment_speakers(
+                std::slice::from_mut(&mut segment),
+                &ledger.latest_spans,
+                &speakers,
+            );
+        }
+    }
+    let speaker = segment.speaker_label.as_deref().unwrap_or("Unknown");
     let confidence = if segment.confidence.is_finite() {
         segment.confidence.clamp(0.0, 1.0)
     } else {
@@ -1747,7 +1765,7 @@ fn run_agent_proposal_task_with_shadow(
     // extend a critical section also taken by the live ASR ingest path
     // (`record_asr_span_revision_event`) and projection scheduling, which
     // this ticket's "observation only" constraint forbids.
-    drop(_generation_guard);
+    drop(ledger);
 
     // audio-graph-81a5: card creation telemetry. Best-effort re-read of the
     // just-persisted per-session card list for the running count — this is
@@ -4738,6 +4756,7 @@ fn publish_accepted_final(
         ctx.pending_agent_proposals.clone(),
         ctx.active_session_id.clone(),
         ctx.transcript_ledger.clone(),
+        ctx.speaker_timeline.clone(),
     );
 
     // 4. Update pipeline status counts.
@@ -4771,45 +4790,59 @@ fn publish_accepted_final(
     // loop heartbeat (flush_pending_if_due) and shutdown (flush_pending_now).
     // Build a sliding window of recent transcript as context so the extractor
     // can resolve references and connect this segment to the conversation.
-    let context = {
-        const CONTEXT_WINDOW: usize = 6;
-        match ctx.transcript_buffer.read() {
-            Ok(buffer) => {
-                let n = buffer.len();
-                // Take the CONTEXT_WINDOW segments BEFORE the current one (the
-                // current segment was just pushed at the tail in step 1).
-                let start = n.saturating_sub(CONTEXT_WINDOW + 1);
-                let end = n.saturating_sub(1);
-                buffer
-                    .iter()
-                    .take(end)
-                    .skip(start)
-                    .map(|s| {
-                        format!(
-                            "[{}]: {}",
-                            s.speaker_label.as_deref().unwrap_or("Unknown"),
-                            s.text
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            Err(_) => String::new(),
-        }
-    };
+    let (turn, context) = extraction_prompt_turns(ctx, segment);
     coalesce_submit(
         ctx,
-        segment.text.clone(),
-        segment
-            .speaker_label
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string()),
+        turn.text,
+        turn.speaker_label.unwrap_or_else(|| "Unknown".to_string()),
         context,
         extraction_segment_id,
-        segment.start_time,
+        turn.start_time,
         extraction_count,
         graph_update_count,
     );
+}
+
+/// The extraction prompt's turn and context for `segment`, the newest turn in
+/// the buffer: the turns before it, as `[speaker]: text` lines. Both keep
+/// their ingestion-time labels in the buffer and are resolved through the
+/// speaker timeline here, so a speaker the user named is sent by name (lazy
+/// speaker identification §5.3).
+fn extraction_prompt_turns(
+    ctx: &TranscriptProcessingContext,
+    segment: TranscriptSegment,
+) -> (TranscriptSegment, String) {
+    const CONTEXT_WINDOW: usize = 6;
+    let mut turns: Vec<TranscriptSegment> = match ctx.transcript_buffer.read() {
+        Ok(buffer) => {
+            let n = buffer.len();
+            // Take the CONTEXT_WINDOW segments BEFORE the current one (the
+            // current segment was just pushed at the tail in step 1).
+            let start = n.saturating_sub(CONTEXT_WINDOW + 1);
+            let end = n.saturating_sub(1);
+            buffer.iter().take(end).skip(start).cloned().collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    turns.push(segment);
+    crate::timeline::resolve_live_segment_speakers(
+        &mut turns,
+        &ctx.transcript_ledger,
+        &ctx.speaker_timeline,
+    );
+    let turn = turns.pop().expect("the pushed turn");
+    let context = turns
+        .iter()
+        .map(|s| {
+            format!(
+                "[{}]: {}",
+                s.speaker_label.as_deref().unwrap_or("Unknown"),
+                s.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (turn, context)
 }
 
 #[allow(dead_code)]
@@ -7075,6 +7108,7 @@ pub(crate) fn run_speech_processor_diarization_only(
                         shared.pending_agent_proposals.clone(),
                         shared.active_session_id.clone(),
                         shared.transcript_ledger.clone(),
+                        shared.speaker_timeline.clone(),
                     );
 
                     if let Ok(mut status) = shared.pipeline_status.write() {
@@ -7088,17 +7122,22 @@ pub(crate) fn run_speech_processor_diarization_only(
                         }
                     }
 
-                    // Knowledge Graph Extraction — fire-and-forget
+                    // Knowledge Graph Extraction — fire-and-forget. The turn
+                    // is sent under its timeline speaker, as in
+                    // `extraction_prompt_turns`.
+                    let mut turn = final_segment.clone();
+                    crate::timeline::resolve_live_segment_speakers(
+                        std::slice::from_mut(&mut turn),
+                        &shared.transcript_ledger,
+                        &shared.speaker_timeline,
+                    );
                     let expected_session_id = active_session_id_snapshot(&shared.active_session_id);
                     spawn_extraction_task(
-                        final_segment.text.clone(),
-                        final_segment
-                            .speaker_label
-                            .clone()
-                            .unwrap_or_else(|| "Unknown".to_string()),
+                        turn.text,
+                        turn.speaker_label.unwrap_or_else(|| "Unknown".to_string()),
                         String::new(),
-                        final_segment.id.clone(),
-                        final_segment.start_time,
+                        turn.id,
+                        turn.start_time,
                         &ExtractionDeps {
                             active_session_id: &shared.active_session_id,
                             transcript_ledger: &shared.transcript_ledger,
@@ -11501,6 +11540,7 @@ mod tests_status {
         let pending_agent_proposals = app.pending_agent_proposals.clone();
         let active_session_id = app.session_id.clone();
         let transcript_ledger = app.transcript_ledger.clone();
+        let speaker_timeline = app.speaker_timeline.clone();
         let segment = TranscriptSegment {
             id: "old-proposal-segment".to_string(),
             source_id: "system".to_string(),
@@ -11543,6 +11583,7 @@ mod tests_status {
                 pending_agent_proposals,
                 active_session_id,
                 transcript_ledger,
+                speaker_timeline,
             )
         });
 
@@ -12018,6 +12059,7 @@ mod tests_status {
             app.pending_agent_proposals.clone(),
             app.session_id.clone(),
             app.transcript_ledger.clone(),
+            app.speaker_timeline.clone(),
         );
         assert!(
             handled,
@@ -12038,6 +12080,126 @@ mod tests_status {
         assert_eq!(cards[0].answer, None);
 
         app_handle.unlisten(listener);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #610: a question asked after the user names its speaker is titled and
+    /// attributed with that name, in the notification and in the persisted
+    /// card, though the segment still carries the provider's `Speaker 1`.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn question_after_a_rename_is_attributed_to_the_named_speaker() {
+        use crate::identity::{ClusterRef, ManualEdit};
+        use crate::timeline::test_support::anonymous_turn;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = unique_tempdir("question-after-rename");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let app_handle = super::shared_test_app_handle();
+        let session_id = app.current_session_id();
+        let sink = RecordingDiarizationEventSink::default();
+        let ctx = DiarizationDispatchContext {
+            event_sink: &sink,
+            speaker_timeline: &app.speaker_timeline,
+            transcript_ledger: &app.transcript_ledger,
+            knowledge_graph: &app.knowledge_graph,
+            graph_snapshot: &app.graph_snapshot,
+            session_id: &session_id,
+        };
+        let dispatch = |event: crate::projections::TranscriptEvent,
+                        span: &crate::projections::DiarizationSpanRevision| {
+            app.transcript_ledger
+                .lock()
+                .unwrap()
+                .apply_event(event)
+                .expect("accept the turn");
+            let payload = serde_json::from_value(serde_json::to_value(span).unwrap()).unwrap();
+            assert!(emit_and_dispatch_diarization_span_revision(&ctx, payload).accepted);
+        };
+        let (earlier_event, _, earlier_span) = anonymous_turn("turn-1", "system", 1.0);
+        dispatch(earlier_event, &earlier_span);
+        super::emit_and_dispatch_speaker_relabel_batch(
+            &app,
+            &app_handle,
+            &session_id,
+            &ClusterRef::origin(&earlier_span).unwrap(),
+            ManualEdit::Name("Ada".into()),
+        )
+        .expect("rename the speaker");
+        let (event, mut question, span) = anonymous_turn("turn-2", "system", 5.0);
+        question.text = "What did the team decide about pricing?".to_string();
+        let span_id = event.span_id.clone();
+        dispatch(event, &span);
+
+        let (proposal_tx, proposal_rx) = std::sync::mpsc::channel();
+        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
+            if let Ok(payload) =
+                serde_json::from_str::<events::AgentProposalPayload>(event.payload())
+            {
+                let _ = proposal_tx.send(payload);
+            }
+        });
+        assert!(run_agent_proposal_task(
+            question.clone(),
+            question.text.clone(),
+            session_id.clone(),
+            span_id,
+            app_handle.clone(),
+            app.pending_agent_proposals.clone(),
+            app.session_id.clone(),
+            app.transcript_ledger.clone(),
+            app.speaker_timeline.clone(),
+        ));
+        let payload = proposal_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("AGENT_PROPOSAL must have been emitted");
+        assert_eq!(payload.kind, events::AgentProposalKind::Question);
+        assert_eq!(payload.title, "Question from Ada");
+        assert_eq!(payload.speaker_label.as_deref(), Some("Ada"));
+        let cards = FileMemoryRepository::user_data()
+            .load_live_assist_cards(&session_id)
+            .expect("load persisted live-assist cards");
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].proposal.title, "Question from Ada");
+        assert_eq!(cards[0].proposal.speaker_label.as_deref(), Some("Ada"));
+
+        app_handle.unlisten(listener);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #610: the live graph extraction prompt sends the turn and its context
+    /// under the name the user gave their speaker.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+    )]
+    fn extraction_prompt_after_a_rename_names_the_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = unique_tempdir("extraction-after-rename");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let ctx = super::shared_to_transcript_context(
+            moonshine_shared_for_app(&app, super::shared_test_app_handle()),
+            LlmProvider::default(),
+            false,
+            "deepgram",
+        );
+        let mut turns = crate::timeline::test_support::seed_renamed_turns(&app, 3, "Ada");
+        let (turn, context) = super::extraction_prompt_turns(&ctx, turns.pop().unwrap());
+        assert_eq!(turn.speaker_label.as_deref(), Some("Ada"));
+        assert_eq!(context, "[Ada]: turn turn-1?\n[Ada]: turn turn-2?");
+
+        drop(ctx);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12097,6 +12259,7 @@ mod tests_status {
             app.pending_agent_proposals.clone(),
             app.session_id.clone(),
             app.transcript_ledger.clone(),
+            app.speaker_timeline.clone(),
             Some(work),
         ));
         let payload = rx.recv_timeout(Duration::from_secs(1)).unwrap();

@@ -3518,25 +3518,66 @@ pub async fn get_transcript(
     since: Option<f64>,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<TranscriptSegment>> {
-    let buffer = state
+    live_transcript_segments(state.inner(), |seg| {
+        let source_match = source_id
+            .as_ref()
+            .map(|id| &seg.source_id == id)
+            .unwrap_or(true);
+        let time_match = since.map(|t| seg.start_time >= t).unwrap_or(true);
+        source_match && time_match
+    })
+}
+
+/// The live transcript segments `keep` accepts. The buffer keeps each
+/// segment's ingestion-time speaker; these resolve through the live speaker
+/// timeline, so a speaker the user named reads by name (lazy speaker
+/// identification §5.3).
+fn live_transcript_segments(
+    state: &AppState,
+    keep: impl Fn(&TranscriptSegment) -> bool,
+) -> AppResult<Vec<TranscriptSegment>> {
+    let mut segments: Vec<TranscriptSegment> = state
         .transcript_buffer
         .read()
-        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?;
-
-    let segments: Vec<TranscriptSegment> = buffer
+        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?
         .iter()
-        .filter(|seg| {
-            let source_match = source_id
-                .as_ref()
-                .map(|id| &seg.source_id == id)
-                .unwrap_or(true);
-            let time_match = since.map(|t| seg.start_time >= t).unwrap_or(true);
-            source_match && time_match
-        })
+        .filter(|seg| keep(seg))
         .cloned()
         .collect();
-
+    crate::timeline::resolve_live_segment_speakers(
+        &mut segments,
+        &state.transcript_ledger,
+        &state.speaker_timeline,
+    );
     Ok(segments)
+}
+
+/// The last `count` live transcript turns as prompt context: `[speaker]: text`
+/// lines, oldest first, under a `Recent Transcript:` header, or empty before
+/// the first turn. Speakers resolve as in [`live_transcript_segments`].
+fn recent_transcript_context(state: &AppState, count: usize) -> AppResult<String> {
+    let mut recent: Vec<TranscriptSegment> = {
+        let transcript = state
+            .transcript_buffer
+            .read()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        let skip = transcript.len().saturating_sub(count);
+        transcript.iter().skip(skip).cloned().collect()
+    };
+    if recent.is_empty() {
+        return Ok(String::new());
+    }
+    crate::timeline::resolve_live_segment_speakers(
+        &mut recent,
+        &state.transcript_ledger,
+        &state.speaker_timeline,
+    );
+    let mut context = String::from("\nRecent Transcript:\n");
+    for seg in &recent {
+        let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
+        context.push_str(&format!("[{}]: {}\n", speaker, seg.text));
+    }
+    Ok(context)
 }
 
 /// Get the current pipeline status.
@@ -3658,13 +3699,7 @@ fn prepare_chat_request(
         kg.snapshot()
     };
 
-    let recent_transcript: Vec<TranscriptSegment> = {
-        let transcript = state
-            .transcript_buffer
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        transcript.iter().rev().take(10).cloned().collect()
-    };
+    let recent_transcript = recent_transcript_context(state, 10)?;
 
     let graph_context = {
         // Top-k retrieval instead of dumping the whole graph: keeps the prompt
@@ -3676,13 +3711,7 @@ fn prepare_chat_request(
             &message,
             MAX_CONTEXT_NODES,
         );
-        if !recent_transcript.is_empty() {
-            ctx.push_str("\nRecent Transcript:\n");
-            for seg in recent_transcript.iter().rev() {
-                let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
-                ctx.push_str(&format!("[{}]: {}\n", speaker, seg.text));
-            }
-        }
+        ctx.push_str(&recent_transcript);
         ctx
     };
 
@@ -4494,13 +4523,7 @@ async fn synthesize_notes_admitted(
         kg.snapshot()
     };
 
-    let recent_transcript: Vec<TranscriptSegment> = {
-        let transcript = state
-            .transcript_buffer
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        transcript.iter().rev().take(60).cloned().collect()
-    };
+    let recent_transcript = recent_transcript_context(state, 60)?;
 
     // Whole-conversation context: an empty query makes build_graph_chat_context
     // fall back to the most-central nodes (ADR-0014), and we attach a wider
@@ -4508,13 +4531,7 @@ async fn synthesize_notes_admitted(
     const MAX_NOTES_NODES: usize = 80;
     let mut graph_context =
         crate::graph::entities::build_graph_chat_context(&snapshot, "", MAX_NOTES_NODES);
-    if !recent_transcript.is_empty() {
-        graph_context.push_str("\nRecent Transcript:\n");
-        for seg in recent_transcript.iter().rev() {
-            let speaker = seg.speaker_label.as_deref().unwrap_or("Unknown");
-            graph_context.push_str(&format!("[{}]: {}\n", speaker, seg.text));
-        }
-    }
+    graph_context.push_str(&recent_transcript);
 
     let prompt = "Write structured notes for this conversation as Markdown, using \
          only the knowledge graph and transcript in the provided context (do not \
@@ -5882,7 +5899,17 @@ fn prepare_card_answer_request(
 
     let runtime = state.projection_runtime_handle();
     let ledger = runtime.transcript_ledger_snapshot();
-    let (window, evidence_span_ids) = anchored_or_tail_transcript_window(&ledger, source_span_ids);
+    let (mut window, evidence_span_ids) =
+        anchored_or_tail_transcript_window(&ledger, source_span_ids);
+    {
+        let speakers = state
+            .speaker_timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if speakers.session_id == ledger.session_id {
+            crate::timeline::resolve_event_speakers(&mut window, &speakers);
+        }
+    }
 
     let evidence_graph_ids =
         top_k_graph_node_ids_for_query(&snapshot, question_text, CARD_ANSWER_MAX_GRAPH_NODES);
@@ -9404,14 +9431,11 @@ pub fn list_running_processes() -> Vec<ProcessInfo> {
 // Persistence commands (transcript + knowledge graph)
 // ---------------------------------------------------------------------------
 
-/// Export the full in-memory transcript buffer as a JSON string.
+/// Export the full in-memory transcript buffer as a JSON string, speakers
+/// resolved as in [`get_transcript`].
 #[tauri::command]
 pub async fn export_transcript(state: State<'_, AppState>) -> AppResult<String> {
-    let buffer = state
-        .transcript_buffer
-        .read()
-        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?;
-    let segments: Vec<TranscriptSegment> = buffer.iter().cloned().collect();
+    let segments = live_transcript_segments(state.inner(), |_| true)?;
     serde_json::to_string_pretty(&segments)
         .map_err(|e| format!("Failed to serialize transcript: {}", e))
         .map_err(AppError::from)
@@ -10330,10 +10354,30 @@ fn load_session_transcript_impl(session_id: String) -> AppResult<Vec<TranscriptS
     let transcript_bytes = artifact_len_for_log(
         &crate::user_data::resolve_transcript_events_path(&session_id).unwrap_or_default(),
     );
-    let transcript =
-        read_session_transcript_snapshot(&FileMemoryRepository::user_data(), &session_id)
-            .map(|snapshot| snapshot.transcript)
-            .map_err(AppError::from)?;
+    let repository = FileMemoryRepository::user_data();
+    let snapshot =
+        read_session_transcript_snapshot(&repository, &session_id).map_err(AppError::from)?;
+    let mut transcript = snapshot.transcript;
+    let speaker_history = match session_speaker_history(
+        &repository,
+        &session_id,
+        "load_session_transcript",
+    ) {
+        Ok((_, history)) => history,
+        Err(_) => {
+            log::warn!(
+                "load_session_transcript session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
+            );
+            Vec::new()
+        }
+    };
+    resolve_stored_segment_speakers(
+        &session_id,
+        "load_session_transcript",
+        &mut transcript,
+        &snapshot.events,
+        &speaker_history,
+    );
     let response_bytes = response_len_for_log(&transcript);
     let elapsed_ms = read_start.elapsed().as_millis();
     let log_line = format!(
@@ -10345,6 +10389,65 @@ fn load_session_transcript_impl(session_id: String) -> AppResult<Vec<TranscriptS
         log::info!("{log_line}");
     }
     Ok(transcript)
+}
+
+/// A stored session's speaker history (audio-graph-0b33): the persisted
+/// speaker log the live path writes (audio-graph-719d), with the byte count
+/// the ceiling measured. A session that never emitted diarization rows loads
+/// an empty vec, the same fallback an oversized log degrades to (see the
+/// comment above `live_graph_ceiling` in [`load_session_for_admitted_session`]).
+fn session_speaker_history(
+    repository: &FileMemoryRepository,
+    session_id: &str,
+    command: &str,
+) -> AppResult<(u64, Vec<crate::projections::DiarizationSpanRevision>)> {
+    let diarization_ceiling = enforce_artifact_ceiling(
+        &crate::user_data::resolve_diarization_events_path(session_id)?,
+        MAX_DIARIZATION_EVENTS_BYTES,
+        "diarization_events",
+    );
+    match diarization_ceiling {
+        Ok(bytes) => {
+            let events = repository
+                .load_speaker_revision_stream(session_id)?
+                .speaker_history(session_id)?
+                .unwrap_or_default();
+            Ok((bytes, events))
+        }
+        Err(AppError::ArtifactTooLarge {
+            size_bytes,
+            ceiling_bytes,
+            ..
+        }) => {
+            log::warn!(
+                "{command} session_id={session_id} artifact_class=diarization_events size_bytes={size_bytes} ceiling_bytes={ceiling_bytes} degrading_to=empty_vec"
+            );
+            Ok((size_bytes, Vec::new()))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// A stored session's display segments keep their ingestion-time speaker.
+/// Resolve them through the session's speaker history, so a speaker the user
+/// named loads by name (lazy speaker identification §5.3). A history that
+/// does not replay leaves the stored labels.
+fn resolve_stored_segment_speakers(
+    session_id: &str,
+    command: &str,
+    transcript: &mut [TranscriptSegment],
+    events: &[crate::projections::TranscriptEvent],
+    speaker_history: &[crate::projections::DiarizationSpanRevision],
+) {
+    if speaker_history.is_empty() {
+        return;
+    }
+    match crate::projections::SpeakerTimeline::replay(session_id, speaker_history.iter().cloned()) {
+        Ok(speakers) => crate::timeline::resolve_segment_speakers(transcript, events, &speakers),
+        Err(_) => log::warn!(
+            "{command} session_id={session_id} artifact_class=diarization_events degrading_to=inline_speakers"
+        ),
+    }
 }
 
 /// Load a past session's data-movement ledger (seed audio-graph-70a3) for the
@@ -10570,7 +10673,7 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
         &crate::user_data::resolve_transcript_events_path(session_id).unwrap_or_default(),
     );
     let transcript_snapshot = read_admitted_session_transcript_snapshot(&repository, session_id)?;
-    let transcript = transcript_snapshot.transcript;
+    let mut transcript = transcript_snapshot.transcript;
     let transcript_events = transcript_snapshot.events;
 
     // `load_session` bundles several artifacts behind one response, all
@@ -10614,37 +10717,11 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
         }
         Err(other) => return Err(other),
     };
-    // Diarization span revisions (audio-graph-0b33): the persisted speaker log
-    // the live path now writes (audio-graph-719d). Surfacing it lets the
-    // frontend resolve trusted latest-wins speaker attribution on reload rather
-    // than trusting the inline ASR labels. A session that never emitted
-    // diarization rows loads an empty vec — same fallback an oversized log
-    // degrades to (see the comment above `live_graph_ceiling`).
-    let diarization_ceiling = enforce_artifact_ceiling(
-        &crate::user_data::resolve_diarization_events_path(session_id)?,
-        MAX_DIARIZATION_EVENTS_BYTES,
-        "diarization_events",
-    );
-    let (diarization_bytes, diarization_events) = match diarization_ceiling {
-        Ok(bytes) => {
-            let events = repository
-                .load_speaker_revision_stream(session_id)?
-                .speaker_history(session_id)?
-                .unwrap_or_default();
-            (bytes, events)
-        }
-        Err(AppError::ArtifactTooLarge {
-            size_bytes,
-            ceiling_bytes,
-            ..
-        }) => {
-            log::warn!(
-                "load_session session_id={session_id} artifact_class=diarization_events size_bytes={size_bytes} ceiling_bytes={ceiling_bytes} degrading_to=empty_vec"
-            );
-            (size_bytes, Vec::new())
-        }
-        Err(other) => return Err(other),
-    };
+    // Diarization span revisions: surfacing them lets the frontend resolve
+    // trusted latest-wins speaker attribution on reload rather than trusting
+    // the inline ASR labels.
+    let (diarization_bytes, diarization_events) =
+        session_speaker_history(&repository, session_id, "load_session")?;
     let live_assist_ceiling = enforce_artifact_ceiling(
         &crate::user_data::resolve_live_assist_current_path(session_id)?,
         MAX_LIVE_ASSIST_CARDS_BYTES,
@@ -10666,7 +10743,7 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
     };
     // Replay validates the persisted transcript history before returning it,
     // but the historical ledger is never installed into live AppState.
-    let _validated_ledger =
+    let validated_ledger =
         crate::projections::TranscriptLedger::replay(session_id, transcript_events.clone())
             .map_err(|e| {
                 format!(
@@ -10674,6 +10751,13 @@ fn load_session_for_admitted_session(session_id: &str) -> AppResult<LoadedSessio
                     session_id, e
                 )
             })?;
+    resolve_stored_segment_speakers(
+        session_id,
+        "load_session",
+        &mut transcript,
+        &validated_ledger.latest_spans,
+        &diarization_events,
+    );
 
     let loaded = LoadedSession {
         transcript_receipt_evidence: transcript_snapshot.receipt_evidence,
@@ -29185,6 +29269,123 @@ mod tests {
 
     fn chat_history_json(state: &AppState) -> serde_json::Value {
         serde_json::to_value(state.chat_history.read().unwrap().messages()).unwrap()
+    }
+
+    /// #610: what a reader sends for the two turns
+    /// [`crate::timeline::test_support::seed_renamed_turns`] seeds, once the
+    /// user has named their speaker `Ada`.
+    const RENAMED_TRANSCRIPT: &str = "[Ada]: turn turn-1?\n[Ada]: turn turn-2?\n";
+
+    fn seed_renamed_speaker(state: &AppState) {
+        crate::timeline::test_support::seed_renamed_turns(state, 2, "Ada");
+    }
+
+    #[test]
+    fn live_transcript_readers_name_a_renamed_speaker() {
+        let state = AppState::new();
+        seed_renamed_speaker(&state);
+
+        let segments = live_transcript_segments(&state, |_| true).expect("transcript");
+        let labels: Vec<_> = segments
+            .iter()
+            .map(|segment| segment.speaker_label.as_deref())
+            .collect();
+        assert_eq!(labels, [Some("Ada"); 2]);
+        assert!(
+            state
+                .transcript_buffer
+                .read()
+                .unwrap()
+                .iter()
+                .all(|segment| segment.speaker_label.as_deref() == Some("Speaker 1")),
+            "the stored segments keep their ingestion-time label"
+        );
+
+        let chat = prepare_chat_request(
+            &state,
+            "who asked?".to_string(),
+            chat_history_generation(&state),
+        )
+        .expect("prepare the chat request");
+        assert!(chat.graph_context.contains(RENAMED_TRANSCRIPT));
+        let card = prepare_card_answer_request(&state, &[], "who asked?")
+            .expect("prepare the card answer");
+        assert!(card.graph_context.contains(RENAMED_TRANSCRIPT));
+    }
+
+    #[test]
+    fn notes_synthesis_sends_a_renamed_speaker_by_name() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (endpoint, request) = rt.block_on(crate::llm::streaming::spawn_capturing_sse_mock(
+            r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#,
+        ));
+        let state = AppState::new();
+        *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
+        seed_renamed_speaker(&state);
+        let gated =
+            read_settings_for_session_content(&state, "notes_synthesis").expect("gated settings");
+        let _ = rt.block_on(synthesize_notes_admitted(&state, &gated));
+        let sent = rt
+            .block_on(request)
+            .expect("the notes request reached the provider")
+            .to_string();
+        assert!(sent.contains(&RENAMED_TRANSCRIPT.replace('\n', "\\n")));
+        assert!(!sent.contains("Speaker 1"));
+    }
+
+    #[test]
+    fn stored_session_readers_name_a_renamed_speaker() {
+        use crate::timeline::test_support::{anonymous_turn, rename};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-session-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session_id = "load-session-renamed-speaker";
+        let repository = FileMemoryRepository::user_data();
+        let turns = [
+            anonymous_turn("turn-1", "system", 1.0),
+            anonymous_turn("turn-2", "system", 3.0),
+        ];
+        for (event, _, span) in &turns {
+            repository
+                .append_transcript_event(session_id, event)
+                .expect("append transcript event");
+            repository
+                .append_diarization_span_revision(session_id, span)
+                .expect("append speaker revision");
+        }
+        let mut speakers = crate::projections::SpeakerTimeline::replay(
+            session_id,
+            turns.iter().map(|(_, _, span)| span.clone()),
+        )
+        .expect("replay the speakers");
+        let batch = rename(&mut speakers, &turns[0].2, "Ada");
+        repository
+            .append_speaker_relabel_batch(session_id, &batch)
+            .expect("append the rename");
+
+        let labels = |segments: &[TranscriptSegment]| -> Vec<Option<String>> {
+            segments
+                .iter()
+                .map(|segment| segment.speaker_label.clone())
+                .collect()
+        };
+        let ada = [Some("Ada".to_string()), Some("Ada".to_string())];
+        let loaded = load_session_impl(session_id.to_string()).expect("load the session");
+        assert_eq!(labels(&loaded.transcript), ada);
+        let transcript =
+            load_session_transcript_impl(session_id.to_string()).expect("load the transcript");
+        assert_eq!(labels(&transcript), ada);
+        assert!(
+            loaded
+                .transcript_events
+                .iter()
+                .all(|event| event.speaker_label.as_deref() == Some("Speaker 1")),
+            "the canonical events keep their ingestion-time label"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     type ChatFrames = tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>;

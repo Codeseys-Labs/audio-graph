@@ -41,11 +41,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use crate::graph::temporal::TemporalKnowledgeGraph;
 use crate::projections::{
-    DiarizationSpanRevision, REDACTED_DEBUG_VALUE, SpeakerTimeline, TranscriptLedger, millis,
+    DiarizationSpanRevision, REDACTED_DEBUG_VALUE, SpeakerTimeline, TranscriptEvent,
+    TranscriptLedger, millis,
 };
+use crate::state::TranscriptSegment;
 
 /// One row of the session timeline: a surviving transcript span, resolved to its
 /// latest-wins speaker and linked forward to the live graph edges it produced.
@@ -246,6 +249,15 @@ pub(crate) fn candidate_keys(transcript_segment_id: Option<&str>, span_id: &str)
 pub(crate) fn speaker_attribution_index(
     speakers: &SpeakerTimeline,
 ) -> HashMap<String, &DiarizationSpanRevision> {
+    attribution_winners(speakers, |_| true)
+}
+
+/// [`speaker_attribution_index`], restricted to the transcript ids `wanted`
+/// accepts.
+fn attribution_winners<'a>(
+    speakers: &'a SpeakerTimeline,
+    wanted: impl Fn(&str) -> bool,
+) -> HashMap<String, &'a DiarizationSpanRevision> {
     let mut winners: HashMap<String, &DiarizationSpanRevision> = HashMap::new();
     for span in &speakers.latest_spans {
         for key in span
@@ -253,6 +265,9 @@ pub(crate) fn speaker_attribution_index(
             .iter()
             .chain(span.basis_asr_span_ids.iter())
         {
+            if !wanted(key) {
+                continue;
+            }
             let wins = match winners.get(key.as_str()) {
                 None => true,
                 Some(current) => {
@@ -326,6 +341,275 @@ pub(crate) fn resolve_speaker<'a>(
                     || span.basis_asr_span_ids.is_empty()
                     || span.basis_asr_span_ids.iter().any(|id| id == event_span_id))
         })
+}
+
+/// Resolve display transcript segments' speakers through the speaker timeline,
+/// in place.
+///
+/// A stored segment keeps the label it was ingested with. After a speaker is
+/// named, every reader resolves through the timeline instead (lazy speaker
+/// identification §5.3), so each backend reader that shows or sends a
+/// segment's speaker calls this first. A segment is matched to its ledger
+/// event by source and display id (and start, when a display id repeats), and
+/// then joined exactly as [`build_session_timeline`] joins that event, through
+/// [`resolve_speaker`]. A segment the timeline does not attribute keeps its
+/// inline speaker.
+pub(crate) fn resolve_segment_speakers(
+    segments: &mut [TranscriptSegment],
+    events: &[TranscriptEvent],
+    speakers: &SpeakerTimeline,
+) {
+    if segments.is_empty() || speakers.latest_spans.is_empty() {
+        return;
+    }
+    let resolved: Vec<Option<&DiarizationSpanRevision>> = {
+        let wanted: HashSet<(&str, &str)> = segments
+            .iter()
+            .map(|segment| (segment.source_id.as_str(), segment.id.as_str()))
+            .collect();
+        let mut span_ids: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+        for event in events {
+            let display = event
+                .transcript_segment_id
+                .as_deref()
+                .unwrap_or(&event.span_id);
+            let key = (event.source_id.as_str(), display);
+            if wanted.contains(&key) {
+                span_ids
+                    .entry(key)
+                    .or_default()
+                    .push((millis(event.start_time), event.span_id.as_str()));
+            }
+        }
+        let ledger_span_ids: Vec<&str> = segments
+            .iter()
+            .map(|segment| {
+                let start = millis(segment.start_time);
+                span_ids
+                    .get(&(segment.source_id.as_str(), segment.id.as_str()))
+                    .and_then(|spans| spans.iter().find(|(s, _)| *s == start).or(spans.last()))
+                    .map_or(segment.id.as_str(), |&(_, id)| id)
+            })
+            .collect();
+        let keys: HashSet<&str> = segments
+            .iter()
+            .map(|segment| segment.id.as_str())
+            .chain(ledger_span_ids.iter().copied())
+            .collect();
+        let winners = attribution_winners(speakers, |key| keys.contains(key));
+        segments
+            .iter()
+            .zip(&ledger_span_ids)
+            .map(|(segment, span_id)| {
+                resolve_speaker(&segment.source_id, Some(&segment.id), span_id, &winners)
+            })
+            .collect()
+    };
+    for (segment, winner) in segments.iter_mut().zip(resolved) {
+        if let Some(winner) = winner {
+            segment.speaker_id = winner.speaker_id.clone();
+            segment.speaker_label = winner.speaker_label.clone();
+        }
+    }
+}
+
+/// [`resolve_segment_speakers`] for transcript events, which carry their own
+/// ASR span id: the join [`build_session_timeline`] makes, in place.
+pub(crate) fn resolve_event_speakers(events: &mut [TranscriptEvent], speakers: &SpeakerTimeline) {
+    if events.is_empty() || speakers.latest_spans.is_empty() {
+        return;
+    }
+    let resolved: Vec<Option<&DiarizationSpanRevision>> = {
+        let keys: HashSet<&str> = events
+            .iter()
+            .flat_map(|event| {
+                [
+                    event
+                        .transcript_segment_id
+                        .as_deref()
+                        .unwrap_or(&event.span_id),
+                    event.span_id.as_str(),
+                ]
+            })
+            .collect();
+        let winners = attribution_winners(speakers, |key| keys.contains(key));
+        events
+            .iter()
+            .map(|event| {
+                resolve_speaker(
+                    &event.source_id,
+                    event.transcript_segment_id.as_deref(),
+                    &event.span_id,
+                    &winners,
+                )
+            })
+            .collect()
+    };
+    for (event, winner) in events.iter_mut().zip(resolved) {
+        if let Some(winner) = winner {
+            event.speaker_id = winner.speaker_id.clone();
+            event.speaker_label = winner.speaker_label.clone();
+        }
+    }
+}
+
+/// [`resolve_segment_speakers`] against the live ledger and speaker timeline.
+/// Locks the ledger, then the timeline (the documented order), so the caller
+/// must hold neither, nor the knowledge graph. Resolves nothing while the two
+/// belong to different sessions, as during a rotation.
+pub(crate) fn resolve_live_segment_speakers(
+    segments: &mut [TranscriptSegment],
+    transcript_ledger: &Mutex<TranscriptLedger>,
+    speaker_timeline: &Mutex<SpeakerTimeline>,
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let ledger = transcript_ledger
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let speakers = speaker_timeline
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if ledger.session_id == speakers.session_id {
+        resolve_segment_speakers(segments, &ledger.latest_spans, &speakers);
+    }
+}
+
+/// Fixtures for the readers' tests: a turn as the live path stores it, and the
+/// rename the Speaker identity panel makes.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::events::{
+        AsrSpanRevisionPayload, AsrSpanStability, DiarizationSpanRevisionPayload,
+        DiarizationSpanStability,
+    };
+
+    /// One final turn from provider diarization: its ledger event, its display
+    /// segment and its diarization span, all with the anonymous label the
+    /// provider gave (`Speaker 1`, speaker id `1`).
+    pub(crate) fn anonymous_turn(
+        id: &str,
+        source: &str,
+        start: f64,
+    ) -> (TranscriptEvent, TranscriptSegment, DiarizationSpanRevision) {
+        let span_id = format!("deepgram:{source}:{id}");
+        let text = format!("turn {id}?");
+        let event = TranscriptEvent::from(AsrSpanRevisionPayload {
+            span_id: span_id.clone(),
+            provider: "deepgram".to_string(),
+            source_id: source.to_string(),
+            provider_item_id: None,
+            transcript_segment_id: Some(id.to_string()),
+            speaker_id: Some("1".to_string()),
+            speaker_label: Some("Speaker 1".to_string()),
+            channel: None,
+            text: text.clone(),
+            start_time: start,
+            end_time: start + 1.0,
+            confidence: 0.9,
+            is_final: true,
+            stability: AsrSpanStability::Final,
+            revision_number: 1,
+            supersedes: None,
+            turn_id: None,
+            end_of_turn: true,
+            raw_event_ref: None,
+            capture_latency_ms: None,
+            asr_latency_ms: None,
+            received_at_ms: 1_700_000_000_000,
+        });
+        let segment = TranscriptSegment {
+            id: id.to_string(),
+            source_id: source.to_string(),
+            speaker_id: Some("1".to_string()),
+            speaker_label: Some("Speaker 1".to_string()),
+            text,
+            start_time: start,
+            end_time: start + 1.0,
+            confidence: 0.9,
+        };
+        let span = DiarizationSpanRevision::from(DiarizationSpanRevisionPayload {
+            identity: None,
+            span_id: format!("deepgram:{source}:{}:1", millis(start)),
+            provider: "deepgram".to_string(),
+            timeline_id: source.to_string(),
+            source_id: Some(source.to_string()),
+            speaker_id: Some("1".to_string()),
+            speaker_label: Some("Speaker 1".to_string()),
+            channel: None,
+            start_time: start,
+            end_time: start + 1.0,
+            confidence: Some(0.9),
+            is_final: true,
+            stability: DiarizationSpanStability::Final,
+            revision_number: 1,
+            supersedes: None,
+            basis_asr_span_ids: vec![span_id],
+            basis_transcript_segment_ids: vec![id.to_string()],
+            raw_event_ref: None,
+            capture_latency_ms: None,
+            asr_latency_ms: None,
+            received_at_ms: 1_700_000_000_000,
+        });
+        (event, segment, span)
+    }
+
+    /// Name `span`'s cluster `name`, as the Speaker identity panel's rename
+    /// does. Returns the batch, for a test that persists it.
+    pub(crate) fn rename(
+        speakers: &mut SpeakerTimeline,
+        span: &DiarizationSpanRevision,
+        name: &str,
+    ) -> crate::identity::relabel::SpeakerRelabelBatch {
+        let cluster = crate::identity::ClusterRef::origin(span).expect("a cluster span");
+        let batch = crate::identity::manual_batch(
+            speakers,
+            &cluster,
+            crate::identity::ManualEdit::Name(name.to_string()),
+            1_700_000_000_500,
+            || unreachable!("a rename does not restore the original label"),
+        )
+        .expect("rename the cluster");
+        speakers
+            .admit_batch(&batch, || Ok(()))
+            .expect("admit the rename");
+        batch
+    }
+
+    /// Live state with `count` turns of one provider speaker (`turn-1`, …, on
+    /// `system`), then the user's rename of that speaker to `name`. The buffer
+    /// and the ledger keep the provider's `Speaker 1`. Returns the segments.
+    pub(crate) fn seed_renamed_turns(
+        state: &crate::state::AppState,
+        count: usize,
+        name: &str,
+    ) -> Vec<TranscriptSegment> {
+        let turns: Vec<_> = (1..=count)
+            .map(|n| anonymous_turn(&format!("turn-{n}"), "system", (2 * n - 1) as f64))
+            .collect();
+        let session_id = state.transcript_ledger.lock().unwrap().session_id.clone();
+        for (event, segment, _) in &turns {
+            state
+                .transcript_ledger
+                .lock()
+                .unwrap()
+                .apply_event(event.clone())
+                .expect("accept the turn");
+            state
+                .transcript_buffer
+                .write()
+                .unwrap()
+                .push_back(segment.clone());
+        }
+        let mut speakers =
+            SpeakerTimeline::replay(session_id, turns.iter().map(|(_, _, span)| span.clone()))
+                .expect("replay the speakers");
+        rename(&mut speakers, &turns[0].2, name);
+        *state.speaker_timeline.lock().unwrap() = speakers;
+        turns.into_iter().map(|(_, segment, _)| segment).collect()
+    }
 }
 
 #[cfg(test)]
@@ -991,5 +1275,30 @@ mod tests {
             Some("Later Received"),
             "an exact revision tie must be broken by the later received_at_ms"
         );
+    }
+
+    #[test]
+    fn a_named_speaker_reaches_display_segments_on_its_own_source_only() {
+        use super::test_support::{anonymous_turn, rename};
+        let (event, segment, span) = anonymous_turn("turn-1", "system", 1.0);
+        // Another source reuses the display id; its speaker is not renamed.
+        let (other_event, other_segment, other_span) = anonymous_turn("turn-1", "mic", 1.0);
+        let (_, unattributed, _) = anonymous_turn("turn-2", "system", 3.0);
+        let events = [event, other_event];
+        let mut speakers =
+            SpeakerTimeline::replay("session", [span.clone(), other_span]).expect("replay");
+        let labels = |segments: &[TranscriptSegment]| {
+            segments
+                .iter()
+                .map(|segment| segment.speaker_label.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        let mut segments = [segment, other_segment, unattributed];
+        resolve_segment_speakers(&mut segments, &events, &speakers);
+        assert_eq!(labels(&segments), ["Speaker 1"; 3]);
+
+        rename(&mut speakers, &span, "Ada");
+        resolve_segment_speakers(&mut segments, &events, &speakers);
+        assert_eq!(labels(&segments), ["Ada", "Speaker 1", "Speaker 1"]);
     }
 }
