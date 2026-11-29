@@ -254,10 +254,10 @@ pub(crate) fn speaker_attribution_index(
 
 /// [`speaker_attribution_index`], restricted to the transcript ids `wanted`
 /// accepts.
-fn attribution_winners<'a>(
-    speakers: &'a SpeakerTimeline,
+fn attribution_winners(
+    speakers: &SpeakerTimeline,
     wanted: impl Fn(&str) -> bool,
-) -> HashMap<String, &'a DiarizationSpanRevision> {
+) -> HashMap<String, &DiarizationSpanRevision> {
     let mut winners: HashMap<String, &DiarizationSpanRevision> = HashMap::new();
     for span in &speakers.latest_spans {
         for key in span
