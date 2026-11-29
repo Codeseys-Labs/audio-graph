@@ -148,23 +148,35 @@ fn io_error(error: &std::io::Error) -> LegacyCredentialError {
         return LegacyCredentialError(Code::Locked);
     }
     LegacyCredentialError(match error.kind() {
-        ErrorKind::NotFound => Code::Missing,
+        // Reads treat an absent file as an empty store before this point, so a
+        // missing path here vanished mid-write: a retry recreates it.
+        ErrorKind::NotFound => Code::StoreUnavailable,
         ErrorKind::PermissionDenied => Code::AccessDenied,
         ErrorKind::WouldBlock => Code::Locked,
-        ErrorKind::InvalidData => Code::CorruptRecord,
+        // A directory where a credential file belongs, as the read path reports it.
+        ErrorKind::InvalidData | ErrorKind::IsADirectory => Code::CorruptRecord,
         ErrorKind::NotConnected | ErrorKind::ConnectionRefused => Code::StoreUnavailable,
         _ => Code::Internal,
     })
 }
 
-fn keyring_error(error: keyring::Error) -> LegacyCredentialError {
+/// The keychain call a failure came from. Only a Secret Service prompt needs
+/// it: see `secret_service_code`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeychainOp {
+    Read,
+    Write,
+    Delete,
+}
+
+fn keyring_error(error: keyring::Error, op: KeychainOp) -> LegacyCredentialError {
     use keyring::Error;
     LegacyCredentialError(match error {
         Error::NoEntry => Code::Missing,
         Error::NoStorageAccess(native) => {
-            return native_error(native.as_ref(), Code::StoreUnavailable);
+            return native_error(native.as_ref(), Code::StoreUnavailable, op);
         }
-        Error::PlatformFailure(native) => return native_error(native.as_ref(), Code::Internal),
+        Error::PlatformFailure(native) => return native_error(native.as_ref(), Code::Internal, op),
         Error::BadEncoding(_) | Error::BadDataFormat(_, _) | Error::BadStoreFormat(_) => {
             Code::CorruptRecord
         }
@@ -177,25 +189,118 @@ fn keyring_error(error: keyring::Error) -> LegacyCredentialError {
     })
 }
 
+/// Map the platform error keyring boxes. Windows has no typed route: its
+/// store keeps the Win32 code in a private type, so only the fallback applies.
+/// The downcasts match one exact type; scripts/check-credential-error-types.py
+/// keeps the app's copies the ones keyring's stores box.
 fn native_error(
     native: &(dyn std::error::Error + 'static),
     fallback: Code,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] op: KeychainOp,
 ) -> LegacyCredentialError {
     if let Some(error) = native.downcast_ref::<std::io::Error>() {
         return io_error(error);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(error) = native.downcast_ref::<secret_service::Error>() {
+        return LegacyCredentialError(secret_service_code(error, op));
+    }
     #[cfg(target_os = "macos")]
     if let Some(error) = native.downcast_ref::<security_framework::base::Error>() {
-        return LegacyCredentialError(match error.code() {
-            -25308 => Code::Locked,             // errSecInteractionNotAllowed
-            -25293 | -61 => Code::AccessDenied, // errSecAuthFailed, wrPermErr
-            -128 => Code::Cancelled,            // errSecUserCanceled
-            -25291 | -25294 => Code::StoreUnavailable,
-            -25295 => Code::CorruptRecord,
-            _ => Code::Internal,
-        });
+        return LegacyCredentialError(keychain_status_code(error.code()));
     }
     LegacyCredentialError(fallback)
+}
+
+/// Secret Service failures, as the typed `secret_service::Error` keyring boxes.
+#[cfg(target_os = "linux")]
+fn secret_service_code(error: &secret_service::Error, op: KeychainOp) -> Code {
+    use secret_service::Error;
+    match error {
+        Error::Locked => Code::Locked,
+        // A prompt the user dismissed. On a read the only prompt is the unlock,
+        // so the store is still locked. A write or delete can also prompt to
+        // confirm creating or deleting an item in an unlocked collection, and
+        // the error does not say which prompt it was: only "cancelled" is true.
+        Error::Prompt => match op {
+            KeychainOp::Read => Code::Locked,
+            KeychainOp::Write | KeychainOp::Delete => Code::Cancelled,
+        },
+        // No session bus, no provider on it, or no default collection:
+        // starting or retrying the service helps.
+        Error::Unavailable | Error::NoResult => Code::StoreUnavailable,
+        Error::Zbus(error) => zbus_code(error),
+        Error::ZbusFdo(error) => fdo_code(error),
+        // Message encoding or session encryption failed in this process.
+        _ => Code::Internal,
+    }
+}
+
+/// A failed D-Bus call to the Secret Service provider. A provider's error
+/// reply arrives as `MethodError`; its name is a protocol identifier from the
+/// Secret Service and D-Bus specifications, not message text, so matching it
+/// is not message parsing. The description beside it is never read.
+#[cfg(target_os = "linux")]
+fn zbus_code(error: &zbus5::Error) -> Code {
+    use zbus5::Error;
+    match error {
+        Error::MethodError(name, _, _) => match name.as_str() {
+            "org.freedesktop.Secret.Error.IsLocked" => Code::Locked,
+            "org.freedesktop.DBus.Error.AccessDenied"
+            | "org.freedesktop.DBus.Error.AuthFailed"
+            | "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired" => Code::AccessDenied,
+            "org.freedesktop.DBus.Error.NotSupported" => Code::StoreUnsupported,
+            _ => Code::StoreUnavailable,
+        },
+        Error::FDO(error) => fdo_code(error),
+        Error::Unsupported => Code::StoreUnsupported,
+        // Message encoding failed in this process.
+        Error::Variant(_) => Code::Internal,
+        // No bus, no reply, or a broken connection.
+        _ => Code::StoreUnavailable,
+    }
+}
+
+/// The standard D-Bus errors, as credential v2's Secret Service adapter
+/// classifies them.
+#[cfg(target_os = "linux")]
+fn fdo_code(error: &zbus5::fdo::Error) -> Code {
+    use zbus5::fdo::Error;
+    match error {
+        Error::ZBus(error) => zbus_code(error),
+        Error::AccessDenied(_)
+        | Error::AuthFailed(_)
+        | Error::InteractiveAuthorizationRequired(_) => Code::AccessDenied,
+        Error::NotSupported(_) => Code::StoreUnsupported,
+        _ => Code::StoreUnavailable,
+    }
+}
+
+/// Security.framework keychain OSStatus values. The statuses credential v2's
+/// macOS adapter classifies the same way for every operation are classified as
+/// it does, so they read the same before and after the v2 cutover. The ones v2
+/// classifies per operation (-25302 data too large, -25299 duplicate item,
+/// -26275 decode) stay `internal` here. The call sites know the operation, but
+/// v2 reads -26275 and -25302 as `corrupt_record` on a read, and in this
+/// backend `corrupt_record` shows the credential-file repair text: the very
+/// thing -25295 was moved away from.
+#[cfg(any(target_os = "macos", test))]
+fn keychain_status_code(status: i32) -> Code {
+    match status {
+        // errSecInteractionNotAllowed, errSecInteractionRequired
+        -25308 | -25315 => Code::Locked,
+        -128 => Code::Cancelled, // errSecUserCanceled
+        // wrPermErr, errSecReadOnly, errSecAuthFailed, errSecReadOnlyAttr,
+        // errSecDataNotModifiable, errSecMissingEntitlement, errSecRestrictedAPI
+        -61 | -25292 | -25293 | -25309 | -25317 | -34018 | -34020 => Code::AccessDenied,
+        // errSecNotAvailable, errSecNoSuchKeychain, errSecInvalidKeychain,
+        // errSecNoDefaultKeychain, errSecNoStorageModule, errSecInDarkWake,
+        // errSecServiceNotAvailable: the keychain itself, never the credential file.
+        -25291 | -25294 | -25295 | -25307 | -25312 | -25320 | -67585 => Code::StoreUnavailable,
+        // errSecUnimplemented, errSecWrongSecVersion
+        -4 | -25310 => Code::StoreUnsupported,
+        _ => Code::Internal,
+    }
 }
 
 pub(crate) fn validate_key(key: &str) -> Result<(), LegacyCredentialError> {
@@ -216,6 +321,11 @@ fn read_yaml_bytes(path: &Path) -> Result<Option<Vec<u8>>, LegacyCredentialError
                 Err(e) => Err(io_error(&e)),
                 Ok(_) => Err(LegacyCredentialError(Code::StoreUnavailable)),
             }
+        }
+        // A directory where the file belongs reads as access denied on Windows
+        // and as a directory error elsewhere; on every platform the file needs repair.
+        Err(_) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+            Err(LegacyCredentialError(Code::CorruptRecord))
         }
         Err(error) => Err(io_error(&error)),
     }
@@ -1063,39 +1173,42 @@ impl Default for KeychainCredentialBackend {
 impl OsKeychainStore {
     const SERVICE: &'static str = "audio-graph";
 
-    fn entry(&self, key: &str) -> Result<keyring::Entry, LegacyCredentialError> {
+    fn entry(&self, key: &str, op: KeychainOp) -> Result<keyring::Entry, LegacyCredentialError> {
         if !is_allowed_key(key) {
             return Err(LegacyCredentialError(Code::InvalidCredentialSet));
         }
-        keyring::Entry::new(Self::SERVICE, &format!("provider:{key}")).map_err(keyring_error)
+        keyring::Entry::new(Self::SERVICE, &format!("provider:{key}"))
+            .map_err(|e| keyring_error(e, op))
     }
 }
 
 impl KeychainStore for OsKeychainStore {
     fn get_key(&self, key: &str) -> Result<Option<String>, LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::KeychainRead, || {
-            let entry = self.entry(key)?;
+            let entry = self.entry(key, KeychainOp::Read)?;
             match entry.get_password() {
                 Ok(value) => Ok(Some(value)),
                 Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(keyring_error(e)),
+                Err(e) => Err(keyring_error(e, KeychainOp::Read)),
             }
         })
     }
 
     fn set_key(&self, key: &str, value: &str) -> Result<(), LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::KeychainWrite, || {
-            let entry = self.entry(key)?;
-            entry.set_password(value).map_err(keyring_error)
+            let entry = self.entry(key, KeychainOp::Write)?;
+            entry
+                .set_password(value)
+                .map_err(|e| keyring_error(e, KeychainOp::Write))
         })
     }
 
     fn delete_key(&self, key: &str) -> Result<(), LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::KeychainDelete, || {
-            let entry = self.entry(key)?;
+            let entry = self.entry(key, KeychainOp::Delete)?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(keyring_error(e)),
+                Err(e) => Err(keyring_error(e, KeychainOp::Delete)),
             }
         })
     }
@@ -1703,6 +1816,10 @@ fn rename_with_retry(from: &Path, to: &Path) -> Result<(), LegacyCredentialError
     for attempt in 0..MAX_ATTEMPTS {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
+            // A directory now stands where the file belongs. Windows reports
+            // that as access denied, so check the target rather than the kind;
+            // no retry helps.
+            Err(_) if to.is_dir() => return Err(LegacyCredentialError(Code::CorruptRecord)),
             Err(e) => {
                 last_err = Some(e);
                 if attempt + 1 < MAX_ATTEMPTS {
@@ -1990,8 +2107,218 @@ mod tests {
                 Code::Internal,
             ),
         ] {
-            assert_closed(keyring_error(native), expected, &canaries);
+            assert_closed(keyring_error(native, KeychainOp::Read), expected, &canaries);
         }
+    }
+
+    /// Every OSStatus the keychain mapping names, plus ones it leaves unmapped.
+    const KEYCHAIN_STATUSES: &[(i32, Code)] = &[
+        (-25308, Code::Locked),
+        (-25315, Code::Locked),
+        (-128, Code::Cancelled),
+        (-61, Code::AccessDenied),
+        (-25292, Code::AccessDenied),
+        (-25293, Code::AccessDenied),
+        (-25309, Code::AccessDenied),
+        (-25317, Code::AccessDenied),
+        (-34018, Code::AccessDenied),
+        (-34020, Code::AccessDenied),
+        (-25291, Code::StoreUnavailable),
+        (-25294, Code::StoreUnavailable),
+        (-25295, Code::StoreUnavailable),
+        (-25307, Code::StoreUnavailable),
+        (-25312, Code::StoreUnavailable),
+        (-25320, Code::StoreUnavailable),
+        (-67585, Code::StoreUnavailable),
+        (-4, Code::StoreUnsupported),
+        (-25310, Code::StoreUnsupported),
+        (-25299, Code::Internal),
+        (-26275, Code::Internal),
+    ];
+
+    #[test]
+    fn keychain_statuses_map_to_a_code_the_user_can_act_on() {
+        for &(status, code) in KEYCHAIN_STATUSES {
+            assert_eq!(keychain_status_code(status), code, "OSStatus {status}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn security_framework_errors_map_through_either_keyring_wrapper() {
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for &(status, code) in KEYCHAIN_STATUSES {
+            for op in [KeychainOp::Read, KeychainOp::Write, KeychainOp::Delete] {
+                for wrap in [
+                    keyring::Error::NoStorageAccess,
+                    keyring::Error::PlatformFailure,
+                ] {
+                    let native = security_framework::base::Error::from_code(status);
+                    let text = native.to_string();
+                    let canaries: Vec<&str> = [text.as_str()]
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .collect();
+                    assert_closed(keyring_error(wrap(Box::new(native)), op), code, &canaries);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secret_service_failures_map_to_a_code_the_user_can_act_on() {
+        use secret_service::Error;
+        use zbus5::fdo::Error as Fdo;
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        // A provider's D-Bus error reply, carrying prose no mapping may read.
+        fn reply(name: &'static str) -> zbus5::Error {
+            let call = zbus5::Message::method_call("/org/freedesktop/secrets", "GetSecrets")
+                .unwrap()
+                .build(&())
+                .unwrap();
+            zbus5::Error::from(
+                zbus5::Message::error(&call.header(), name)
+                    .unwrap()
+                    .build(&("canary-alder-detail",))
+                    .unwrap(),
+            )
+        }
+        fn every(code: Code) -> [Code; 3] {
+            [code; 3]
+        }
+        // A native error, and its codes for a read, a write and a delete.
+        type Case = (fn() -> Error, [Code; 3]);
+        let cases: [Case; 18] = [
+            (|| Error::Locked, every(Code::Locked)),
+            (
+                || Error::Prompt,
+                [Code::Locked, Code::Cancelled, Code::Cancelled],
+            ),
+            (|| Error::Unavailable, every(Code::StoreUnavailable)),
+            (|| Error::NoResult, every(Code::StoreUnavailable)),
+            (
+                || Error::Zbus(reply("org.freedesktop.Secret.Error.IsLocked")),
+                every(Code::Locked),
+            ),
+            (
+                || Error::Zbus(reply("org.freedesktop.DBus.Error.AccessDenied")),
+                every(Code::AccessDenied),
+            ),
+            (
+                || Error::Zbus(reply("org.freedesktop.DBus.Error.NotSupported")),
+                every(Code::StoreUnsupported),
+            ),
+            (
+                || Error::Zbus(reply("org.freedesktop.Secret.Error.NoSession")),
+                every(Code::StoreUnavailable),
+            ),
+            (
+                || {
+                    Error::Zbus(zbus5::Error::FDO(Box::new(Fdo::AuthFailed(
+                        "canary-alder-auth".into(),
+                    ))))
+                },
+                every(Code::AccessDenied),
+            ),
+            (
+                || Error::ZbusFdo(Fdo::AccessDenied("canary-alder-denied".into())),
+                every(Code::AccessDenied),
+            ),
+            (
+                || {
+                    Error::ZbusFdo(Fdo::InteractiveAuthorizationRequired(
+                        "canary-alder-interactive".into(),
+                    ))
+                },
+                every(Code::AccessDenied),
+            ),
+            (
+                || Error::ZbusFdo(Fdo::NotSupported("canary-alder-unsupported".into())),
+                every(Code::StoreUnsupported),
+            ),
+            (
+                || Error::ZbusFdo(Fdo::ZBus(reply("org.freedesktop.Secret.Error.IsLocked"))),
+                every(Code::Locked),
+            ),
+            (
+                || Error::Zbus(zbus5::Error::Unsupported),
+                every(Code::StoreUnsupported),
+            ),
+            (
+                || {
+                    Error::Zbus(zbus5::Error::Variant(zbus5::zvariant::Error::Message(
+                        "canary-alder-variant".into(),
+                    )))
+                },
+                every(Code::Internal),
+            ),
+            (
+                || Error::Zbus(zbus5::Error::InterfaceNotFound),
+                every(Code::StoreUnavailable),
+            ),
+            (
+                || Error::ZbusFdo(Fdo::ServiceUnknown("canary-alder-service".into())),
+                every(Code::StoreUnavailable),
+            ),
+            (
+                || Error::Crypto("canary-alder-crypto"),
+                every(Code::Internal),
+            ),
+        ];
+        for (native, codes) in cases {
+            for (op, code) in [KeychainOp::Read, KeychainOp::Write, KeychainOp::Delete]
+                .into_iter()
+                .zip(codes)
+            {
+                for wrap in [
+                    keyring::Error::NoStorageAccess,
+                    keyring::Error::PlatformFailure,
+                ] {
+                    let text = native().to_string();
+                    assert_closed(
+                        keyring_error(wrap(Box::new(native())), op),
+                        code,
+                        &[&text, "canary-alder"],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn credential_file_failures_name_the_same_fix_on_every_platform() {
+        let dir = std::env::temp_dir().join(format!("canary-aspen-path-{}", uuid::Uuid::new_v4()));
+        // A directory where each file belongs.
+        fs::create_dir_all(dir.join("credentials.yaml")).unwrap();
+        fs::create_dir_all(dir.join("state.yaml")).unwrap();
+        let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        for error in [
+            YamlCredentialBackend::with_path(dir.join("credentials.yaml"))
+                .load()
+                .unwrap_err(),
+            CredentialMigrationStateBackend::with_path(dir.join("state.yaml"))
+                .load()
+                .err()
+                .expect("a directory is not a state file"),
+        ] {
+            assert_closed(error, Code::CorruptRecord, &["canary-aspen"]);
+        }
+        // A write whose temp file vanished before its rename: a retry recreates it.
+        assert_closed(
+            rename_with_retry(&dir.join("gone.yaml.tmp"), &dir.join("target.yaml")).unwrap_err(),
+            Code::StoreUnavailable,
+            &["canary-aspen"],
+        );
+        // A directory that appeared where the file belongs after the read.
+        let tmp = dir.join("replacement.yaml.tmp");
+        fs::write(&tmp, "aws_region: canary-aspen-value").unwrap();
+        assert_closed(
+            rename_with_retry(&tmp, &dir.join("credentials.yaml")).unwrap_err(),
+            Code::CorruptRecord,
+            &["canary-aspen"],
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2601,35 +2928,41 @@ mod tests {
             }
         }
 
-        fn entry(&self, key: &str) -> Result<keyring::Entry, LegacyCredentialError> {
+        fn entry(
+            &self,
+            key: &str,
+            op: KeychainOp,
+        ) -> Result<keyring::Entry, LegacyCredentialError> {
             if !is_allowed_key(key) {
                 return Err(LegacyCredentialError(Code::InvalidCredentialSet));
             }
             keyring::Entry::new(&self.service, &format!("{}:{key}", self.account_namespace))
-                .map_err(keyring_error)
+                .map_err(|e| keyring_error(e, op))
         }
     }
 
     impl KeychainStore for ScopedOsKeychainStore {
         fn get_key(&self, key: &str) -> Result<Option<String>, LegacyCredentialError> {
-            let entry = self.entry(key)?;
+            let entry = self.entry(key, KeychainOp::Read)?;
             match entry.get_password() {
                 Ok(value) => Ok(Some(value)),
                 Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(keyring_error(e)),
+                Err(e) => Err(keyring_error(e, KeychainOp::Read)),
             }
         }
 
         fn set_key(&self, key: &str, value: &str) -> Result<(), LegacyCredentialError> {
-            let entry = self.entry(key)?;
-            entry.set_password(value).map_err(keyring_error)
+            let entry = self.entry(key, KeychainOp::Write)?;
+            entry
+                .set_password(value)
+                .map_err(|e| keyring_error(e, KeychainOp::Write))
         }
 
         fn delete_key(&self, key: &str) -> Result<(), LegacyCredentialError> {
-            let entry = self.entry(key)?;
+            let entry = self.entry(key, KeychainOp::Delete)?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(keyring_error(e)),
+                Err(e) => Err(keyring_error(e, KeychainOp::Delete)),
             }
         }
     }
