@@ -13,6 +13,7 @@ real configuration directory. Python 3.10 or later, standard library only.
 | `candidate_n.py` | "Candidate N": no new on-disk field. A key that is not `migrated`, `superseded` or `deleted` is one for which the file may be authoritative. Policies are parameters. |
 | `candidate_n_order.md` | The per-state write order that `candidate_n.py`'s `REPAIRED` policy passes. |
 | `run_variants.py`, `run_v1_pairs.py` | Drivers for further policies, including V1 (below). |
+| `candidate_v1.py` | V1 with the refinements settled for #599 (policy `FINAL`): #590's delete, a keychain read back after an error at a commit point, the deleted-key save committing with `superseded`, and the measured brand-new-key variants. Also checks a partly locked keychain and the marks a refused keychain write leaves. Extends `candidate_n.py` without editing it. |
 
 ## What is checked
 
@@ -40,6 +41,7 @@ change in the file's readability.
 | Table as proposed (`model.py`) | 256,792 | many, from one fault upward |
 | `REPAIRED` (`candidate_n.py`) | 11,710 single, 951,621 paired | 0 |
 | V1 (`run_v1_pairs.py`) | 11,930 single, 981,757 paired | only from state E |
+| Final (`candidate_v1.py`) | 20,334 single, 2,586,409 paired | only from state E |
 
 `REPAIRED` reaches zero by making every `migrated` key unavailable while the
 file is unreadable. V1 keeps the previous build's behaviour there (the keychain
@@ -56,6 +58,8 @@ Neither policy makes a promise for an older build writing the same files.
 python -B candidate_n.py --quick
 python -I -B run_variants.py .
 python -I -B run_v1_pairs.py .
+python -I -B candidate_v1.py --reproduce
+python -I -B candidate_v1.py
 ```
 
-The paired run takes about a minute.
+`run_v1_pairs.py` and `--reproduce` take about a minute each. `candidate_v1.py` runs six policies in about 30 minutes; `--quick` skips the pairs. The design document lists its results.
