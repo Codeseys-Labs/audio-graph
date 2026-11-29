@@ -664,17 +664,59 @@ the timeline**, which the `1586` fix ensures.
 **Notes, placeholders** (#257, implemented): readers overlay the current name at read time.
 
 A generated note that cites a speaker by the placeholder this app made (`Speaker 1`) keeps those
-words in storage. `note_speakers::resolve_note_speakers` overlays the name on the live notes view
-and on a loaded session's notes, through the speaker timeline (§5.3). The stored text, the patch
-log and the basis do not change, so every later rename, merge and unbind resolves from the same
-words. A placeholder is resolved only when it is whole, names one speaker within the transcript
-the note covers, and was not said in that transcript. Otherwise the words stay as they are.
+words in storage. `note_speakers::resolve_note_speakers` overlays the name in the note's displayed
+title, body, blocks and tags: in the live notes view, and in a loaded session's notes. The stored
+text, the patch log, the basis and the prompts do not change, so every later rename, merge and
+unbind resolves from the same words. The overlay never matches a person's name.
 
-This narrows the two rules below to what they protect: people's names and user text, which the
-overlay never matches. Re-projection, described next, is still the plan for an earlier *name* in
-a note and for a provider's one-turn correction. It is not implemented. It costs a model call per
-affected note, cannot run without a provider or after Stop, and cannot promise that the note
-survives or uses the name.
+**Governing rule: when anything is uncertain, show the stored words.** An unresolved reference
+stays anonymous. A wrong name is worse than that. A reference is named only when all of this holds:
+
+1. **The exact label.** The timeline displayed this exact anonymous label (token and lane) on a
+   transcript event the note covers. Labels are recorded as each speaker revision is applied, with
+   the cluster, the transcript ids, and the first time of each, and are never removed. Left alone:
+   a label nobody displayed, a lane the timeline never displayed (including the hex source lane the
+   prompt adds when two sources share a label), a bare `Speaker 1` for a lane label, a provider's
+   label of another shape (`spk_0`), another letter case, and any label a user chose, whatever
+   its shape. If a user-chosen name contains the placeholder, the placeholder is left alone.
+2. **One cluster, then and now.** On the covered events only one cluster displayed the label, no
+   event has it from no cluster, and each of those events still belongs to that cluster. No other
+   cluster had displayed it by the end of what the note covers, or by the time the note was
+   written. Left alone: a label two sources share, and a label under which the provider later moved
+   any covered turn to another speaker. The cluster carries one name that a user confirmed, on
+   every span. After an unbind the stored words are shown.
+3. **The pinned transcript.** Every revision the note's basis pins, the compacted prefix included
+   (by its hash), is still the current one. Left alone: every reference of a note that covers a
+   turn revised since, or whose basis the transcript cannot place.
+4. **Not speech.** In no eligible revision, current or replaced, that the note could have read did
+   anyone say "speaker" before a number (digits or English words, fillers between, across
+   segments) or before the label's letters, or "first speaker". A number blocks every numbered
+   label of that note, not only its own.
+5. **Standing alone.** Before it: the start of a line, a bullet or a heading, closing punctuation,
+   `(`, or a lower-case word that does not introduce a name or a label ("the", "called",
+   "keynote"), or one of a few words that start a sentence. After it: the end of a line,
+   punctuation and then a space, `(`, or a lower-case word. A possessive is named: the point of
+   `Speaker 1` is the point of the same person under any name. Left alone: `E1 Speaker 2`,
+   `Speaker 2 Award` and so any title in title case, quotation marks, links, hyphens, dashes,
+   and other scripts before or after.
+6. **No number near it.** No number, English number word or single capital letter among the two
+   words before and the four words after, in any language, letter case or direction, except the
+   token of another whole `Speaker <token>`. So `Speaker 1 y 2` is left alone, and so is
+   `Speaker 1 expects progress within 10 years`.
+7. **Not code.** Nothing from the first backtick, `~~~`, `<code` or `<pre` on, and no line that
+   starts with four spaces or a tab.
+
+Limits. Speech is recognized by the English word "speaker": a label that a model translated from
+speech in another language is not. A note that covers a turn the recognizer revised after the last
+notes view keeps its name on screen until the next view; a correction of a speaker sends one at
+once. Notes saved before there was a projection log are resolved from the same speaker log.
+Without a readable speaker log the stored words are shown.
+
+This replaces the two rules below for placeholders only. They still hold for people's names and for
+user text. Re-projection, described next, is still the plan for an earlier *name* in a note and for
+a provider's one-turn correction. It is not implemented. It costs a model call per affected note,
+cannot run without a provider or after Stop, and cannot promise that the note survives or uses the
+name.
 
 **Notes** (`262a`; depends on `4796`): **re-project affected notes for every relabel scope**.
 
@@ -721,7 +763,9 @@ label.
    speaker-bearing prompts resolve labels from the timeline, the prompt builder must cite the
    diarization spans it used, through `from_transcript_events_and_speaker_spans`. Then:
    - **Every relabel kind:** invalidate affected generated notes and schedule re-projection of
-     their source windows (§5.4); no deterministic name-token rewrite is safe. Any in-flight LLM
+     their source windows (§5.4; planned, not implemented). No deterministic rewrite of a name
+     token is safe, and none is made: the placeholder overlay in §5.4 stores nothing, cites
+     nothing and leaves every uncertain reference anonymous. Any in-flight LLM
      job whose basis cites the old revisions is classified `Revised`
      (`classify_basis_currency`, `projections.rs:1150-1166`) and rescheduled with the new labels
      (ADR-0031, ADR-0045 coalescing slots).

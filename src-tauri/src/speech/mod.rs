@@ -176,6 +176,9 @@ trait DiarizationEventSink {
     fn emit_diarization_span_revision(&self, payload: &events::DiarizationSpanRevisionPayload);
     fn emit_graph_delta(&self, delta: &GraphDelta);
     fn emit_graph_update(&self, snapshot: &GraphSnapshot);
+    /// An already displayed span changed speaker, so a note may no longer be
+    /// sure of a name it shows (#257). Called with no lock held.
+    fn refresh_notes(&self, _session_id: &str) {}
 }
 
 struct TauriDiarizationEventSink<'a> {
@@ -197,6 +200,21 @@ impl DiarizationEventSink for TauriDiarizationEventSink<'_> {
 
     fn emit_graph_update(&self, snapshot: &GraphSnapshot) {
         events::emit_or_log(self.app_handle, events::GRAPH_UPDATE, snapshot);
+    }
+
+    fn refresh_notes(&self, session_id: &str) {
+        use tauri::Manager;
+        if let Some(state) = self.app_handle.try_state::<crate::state::AppState>() {
+            publish_notes(
+                &state.projection_runtime_handle(),
+                &state.transcript_ledger,
+                &state.speaker_timeline,
+                session_id,
+                |notes| {
+                    events::emit_or_log(self.app_handle, events::MATERIALIZED_NOTES_UPDATE, notes)
+                },
+            );
+        }
     }
 }
 
@@ -611,7 +629,7 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
         )
     };
 
-    let (outcome, delta, snapshot) = {
+    let (outcome, delta, snapshot, corrected) = {
         let mut timeline = match dispatch_ctx.speaker_timeline.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -684,6 +702,10 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
             log::warn!("Speaker revision not committed");
             return rejected();
         }
+        let corrected = pos.is_some_and(|i| {
+            let old = &timeline.latest_spans[i];
+            old.speaker_id != revision.speaker_id || old.speaker_label != revision.speaker_label
+        }) && timeline.latest_spans.iter().any(|s| s.identity.is_some());
         let remap = timeline.apply_validated_event(pos, revision);
         let mut graph = match dispatch_ctx.knowledge_graph.lock() {
             Ok(guard) => guard,
@@ -699,9 +721,9 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
             if let Ok(mut cached) = dispatch_ctx.graph_snapshot.write() {
                 *cached = snapshot.clone();
             }
-            (outcome, delta, Some(snapshot))
+            (outcome, delta, Some(snapshot), corrected)
         } else {
-            (outcome, None, None)
+            (outcome, None, None, corrected)
         }
     };
 
@@ -715,6 +737,11 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
     if let Some(snapshot) = snapshot {
         dispatch_ctx.event_sink.emit_graph_update(&snapshot);
     }
+    if corrected {
+        dispatch_ctx
+            .event_sink
+            .refresh_notes(dispatch_ctx.session_id);
+    }
 
     outcome
 }
@@ -727,24 +754,50 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
     cluster: &crate::identity::ClusterRef,
     edit: crate::identity::ManualEdit,
 ) -> Result<usize, String> {
-    relabel_speaker_batch(state, app, session_id, cluster, edit, |notes| {
-        events::emit_or_log(app, events::MATERIALIZED_NOTES_UPDATE, notes);
+    relabel_speaker_batch(state, session_id, cluster, edit, |view| match view {
+        RelabelView::Span(span) => {
+            events::emit_or_log(app, events::DIARIZATION_SPAN_REVISION, span)
+        }
+        RelabelView::GraphDelta(delta) => events::emit_or_log(app, events::GRAPH_DELTA, delta),
+        RelabelView::Graph(graph) => events::emit_or_log(app, events::GRAPH_UPDATE, graph),
+        RelabelView::Notes(notes) => {
+            events::emit_or_log(app, events::MATERIALIZED_NOTES_UPDATE, notes)
+        }
     })
+}
+
+/// What one committed relabel batch shows, in the order it is sent.
+enum RelabelView<'a> {
+    Span(&'a DiarizationSpanRevision),
+    GraphDelta(&'a GraphDelta),
+    Graph(&'a GraphSnapshot),
+    Notes(&'a MaterializedNotes),
 }
 
 fn relabel_speaker_batch(
     state: &crate::state::AppState,
-    app: &AppHandle,
     session_id: &str,
     cluster: &crate::identity::ClusterRef,
     edit: crate::identity::ManualEdit,
-    emit_notes: impl FnOnce(&MaterializedNotes),
+    mut emit: impl FnMut(RelabelView<'_>),
 ) -> Result<usize, String> {
     use crate::identity::relabel::RemapScope;
+    // Held until both views are out, so no other notes view comes between them.
+    // The notes are read first: a patch that lands later publishes itself.
+    let runtime = state.projection_runtime_handle();
+    let _order = runtime
+        .notes_publication
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let notes = runtime.materialized_notes_snapshot_for_session(session_id);
     let ledger = state
         .transcript_ledger
         .lock()
         .map_err(|_| "transcript ledger unavailable")?;
+    let notes_ledger = notes
+        .as_ref()
+        .filter(|notes| !notes.notes.is_empty())
+        .map(|_| ledger.clone());
     let mut timeline = state
         .speaker_timeline
         .lock()
@@ -817,27 +870,22 @@ fn relabel_speaker_batch(
     if let Ok(mut cached) = state.graph_snapshot.write() {
         *cached = snapshot.clone()
     }
+    // The graph above and the notes below show this committed batch, nothing
+    // later.
+    let notes_speakers = notes_ledger.is_some().then(|| timeline.clone());
     drop(graph);
     drop(timeline);
     for revision in &batch.revisions {
-        events::emit_or_log(app, events::DIARIZATION_SPAN_REVISION, revision);
+        emit(RelabelView::Span(revision));
     }
     if let Some(delta) = delta {
-        events::emit_or_log(app, events::GRAPH_DELTA, &delta);
+        emit(RelabelView::GraphDelta(&delta));
     }
-    events::emit_or_log(app, events::GRAPH_UPDATE, &snapshot);
-    // Notes follow the same committed batch as the graph above (#257).
-    publish_notes(
-        &state.projection_runtime_handle(),
-        &state.transcript_ledger,
-        &state.speaker_timeline,
-        session_id,
-        |notes| {
-            if !notes.notes.is_empty() {
-                emit_notes(notes);
-            }
-        },
-    );
+    emit(RelabelView::Graph(&snapshot));
+    if let (Some(mut notes), Some(ledger), Some(speakers)) = (notes, notes_ledger, notes_speakers) {
+        crate::note_speakers::resolve_note_speakers(&mut notes, &ledger, &speakers);
+        emit(RelabelView::Notes(&notes));
+    }
     Ok(edges_retconned)
 }
 
@@ -4491,9 +4539,14 @@ fn publish_notes(
     let Some(mut notes) = runtime.materialized_notes_snapshot_for_session(session_id) else {
         return;
     };
-    {
+    // One revision of both, copied so that no capture path waits on the text.
+    let names = {
         let ledger = transcript_ledger.lock().unwrap_or_else(|p| p.into_inner());
         let speakers = speaker_timeline.lock().unwrap_or_else(|p| p.into_inner());
+        crate::note_speakers::can_resolve(&notes, &speakers)
+            .then(|| (ledger.clone(), speakers.clone()))
+    };
+    if let Some((ledger, speakers)) = names {
         crate::note_speakers::resolve_note_speakers(&mut notes, &ledger, &speakers);
     }
     emit(&notes);
@@ -10921,6 +10974,7 @@ mod tests_status {
         revisions: Arc<AtomicUsize>,
         graph_deltas: Arc<AtomicUsize>,
         graph_updates: Arc<AtomicUsize>,
+        notes_refreshes: Arc<AtomicUsize>,
     }
 
     impl RecordingDiarizationEventSink {
@@ -10951,6 +11005,10 @@ mod tests_status {
 
         fn emit_graph_update(&self, _snapshot: &GraphSnapshot) {
             self.graph_updates.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn refresh_notes(&self, _session_id: &str) {
+            self.notes_refreshes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -12179,7 +12237,6 @@ mod tests_status {
         let dir = unique_tempdir("notes-after-rename");
         let _guard = DataDirGuard::set(&dir);
         let app = AppState::new();
-        let app_handle = super::shared_test_app_handle();
         let session = app.current_session_id();
         let diarization = RecordingDiarizationEventSink::default();
         let ctx = DiarizationDispatchContext {
@@ -12262,23 +12319,32 @@ mod tests_status {
         note_patch(1, "Speaker 1 asked, Speaker 2 answered.");
 
         let published = std::cell::RefCell::new(Vec::new());
-        let rename = |cluster: &ClusterRef, name: &str| {
+        let graphs = std::cell::RefCell::new(Vec::new());
+        let rename_while = |cluster: &ClusterRef, name: &str, while_sending: &dyn Fn()| {
             super::relabel_speaker_batch(
                 &app,
-                &app_handle,
                 &session,
                 cluster,
                 ManualEdit::Name(name.into()),
-                |notes| published.borrow_mut().push(notes.clone()),
+                |view| match view {
+                    super::RelabelView::Graph(graph) => {
+                        graphs.borrow_mut().push(graph.clone());
+                        while_sending();
+                    }
+                    super::RelabelView::Notes(notes) => published.borrow_mut().push(notes.clone()),
+                    _ => {}
+                },
             )
             .expect("rename the speaker");
         };
+        let rename = |cluster: &ClusterRef, name: &str| rename_while(cluster, name, &|| {});
         let bodies = |notes: &MaterializedNotes| -> Vec<String> {
             notes.notes.iter().map(|note| note.body.clone()).collect()
         };
         let graph_names = || -> BTreeSet<String> {
-            let graph = app.knowledge_graph.lock().unwrap();
-            graph.snapshot().nodes.into_iter().map(|n| n.name).collect()
+            let graphs = graphs.borrow();
+            let nodes = &graphs.last().expect("a graph view").nodes;
+            nodes.iter().map(|n| n.name.clone()).collect()
         };
         let names =
             |list: &[&str]| -> BTreeSet<String> { list.iter().map(|n| n.to_string()).collect() };
@@ -12317,6 +12383,59 @@ mod tests_status {
                     .expect("saved notes")
             ),
             ["Speaker 1 asked, Speaker 2 answered.", "Speaker 2 closed."]
+        );
+
+        // A later edit lands between the two views of one batch: both still
+        // show the batch that was committed.
+        rename_while(&one, "E1 Final", &|| {
+            let mut timeline = app.speaker_timeline.lock().unwrap();
+            let batch = crate::identity::manual_batch(
+                &timeline,
+                &one,
+                ManualEdit::Name("E1 Later".into()),
+                super::current_unix_millis(),
+                || unreachable!("a rename does not restore the original label"),
+            )
+            .unwrap();
+            timeline.apply_batch(&batch).unwrap();
+        });
+        assert_eq!(graph_names(), names(&["E1 Final", "E1 Guest"]));
+        assert_eq!(
+            bodies(published.borrow().last().unwrap())[0],
+            "E1 Final asked, E1 Guest answered."
+        );
+
+        // The provider moves the turn to the other speaker: the notes view is
+        // sent again, and no longer trusts the placeholder.
+        assert_eq!(diarization.notes_refreshes.load(Ordering::SeqCst), 0);
+        let mut corrected = {
+            let timeline = app.speaker_timeline.lock().unwrap();
+            let span = timeline
+                .latest_spans
+                .iter()
+                .find(|span| one.matches_origin(span));
+            span.unwrap().clone()
+        };
+        corrected.identity = None;
+        corrected.revision_number = 2;
+        corrected.provider_revision_number = None;
+        corrected.supersedes = None;
+        corrected.speaker_id = Some("Speaker 2".into());
+        corrected.speaker_label = Some("Speaker 2".into());
+        let payload = serde_json::from_value(serde_json::to_value(&corrected).unwrap()).unwrap();
+        assert!(emit_and_dispatch_diarization_span_revision(&ctx, payload).accepted);
+        assert_eq!(diarization.notes_refreshes.load(Ordering::SeqCst), 1);
+        super::publish_notes(
+            &app.projection_runtime_handle(),
+            &app.transcript_ledger,
+            &app.speaker_timeline,
+            &session,
+            |notes| {
+                assert_eq!(
+                    bodies(notes),
+                    ["Speaker 1 asked, E1 Guest answered.", "E1 Guest closed."]
+                );
+            },
         );
 
         drop(dispatch);

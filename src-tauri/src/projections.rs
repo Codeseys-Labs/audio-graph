@@ -780,7 +780,7 @@ pub struct SpeakerTimeline {
     /// Kept by [`Self::apply_event`] and [`Self::admit_batch`]. Empty in
     /// `LedgerHistory` snapshots, which no note reader uses.
     #[serde(skip)]
-    pub(crate) displayed_placeholders: crate::note_speakers::DisplayedPlaceholders,
+    pub(crate) displayed_labels: crate::note_speakers::DisplayedLabels,
 }
 
 impl PartialEq for SpeakerTimeline {
@@ -801,7 +801,7 @@ impl SpeakerTimeline {
             accepted_event_count: 0,
             latest_spans: Vec::new(),
             forward_bindings: Default::default(),
-            displayed_placeholders: Default::default(),
+            displayed_labels: Default::default(),
         }
     }
 
@@ -868,7 +868,7 @@ impl SpeakerTimeline {
         if pos.is_some() || event.identity.as_ref().is_some_and(|s| s.batch.is_some()) {
             self.forward_bindings.invalidate();
         }
-        self.displayed_placeholders.record(&event);
+        self.displayed_labels.record(&event);
         let remap = if let Some(i) = pos {
             let current = &mut self.latest_spans[i];
             let remap = Self::detect_label_remap(current.speaker_label.as_deref(), &event);
@@ -981,7 +981,7 @@ impl SpeakerTimeline {
         persist()?;
         self.forward_bindings.invalidate();
         for (pos, span) in positions.into_iter().zip(&batch.revisions) {
-            self.displayed_placeholders.record(span);
+            self.displayed_labels.record(span);
             self.latest_spans[pos] = span.clone();
         }
         self.accepted_event_count = count;
@@ -1157,6 +1157,10 @@ pub struct TranscriptLedger {
     pub session_id: String,
     pub accepted_event_count: u64,
     pub latest_spans: Vec<TranscriptEvent>,
+    /// Kept by every path that applies an event, except `LedgerHistory`
+    /// snapshots, which no note reader uses.
+    #[serde(skip)]
+    pub(crate) spoken_words: crate::note_speakers::SpokenWords,
 }
 
 impl TranscriptLedger {
@@ -1168,6 +1172,7 @@ impl TranscriptLedger {
             session_id: session_id.into(),
             accepted_event_count: 0,
             latest_spans: Vec::new(),
+            spoken_words: Default::default(),
         }
     }
 
@@ -1189,8 +1194,10 @@ impl TranscriptLedger {
             .find(|span| span.span_id == event.span_id)
         {
             validate_transcript_replacement(current, &event)?;
+            self.spoken_words.record(&event);
             *current = event;
         } else {
+            self.spoken_words.record(&event);
             self.latest_spans.push(event);
         }
         self.accepted_event_count += 1;
@@ -1617,6 +1624,7 @@ impl TranscriptLiveIndex {
         let old = self.positions.get(&event.span_id).copied();
         if let Some(i) = old {
             validate_transcript_replacement(&spans[i], &event)?;
+            ledger.spoken_words.record(&event);
             changed_from = i;
             let fits = i
                 .checked_sub(1)
@@ -1631,6 +1639,8 @@ impl TranscriptLiveIndex {
                 return Ok(());
             }
             spans.remove(i);
+        } else {
+            ledger.spoken_words.record(&event);
         }
         let at = if spans
             .last()
@@ -2521,8 +2531,10 @@ impl TranscriptLedger {
     ) -> Result<TranscriptLedger, TranscriptLedgerError> {
         let mut map = BTreeMap::new();
         let mut accepted = 0u64;
+        let mut spoken_words = crate::note_speakers::SpokenWords::default();
         for event in events_prefix {
             fast_apply_transcript_event(&mut map, event.clone())?;
+            spoken_words.record(event);
             accepted += 1;
         }
         let mut ledger = TranscriptLedger {
@@ -2530,6 +2542,7 @@ impl TranscriptLedger {
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
             latest_spans: map.into_values().collect(),
+            spoken_words,
         };
         ledger.sort_latest_spans();
         Ok(ledger)
@@ -4198,6 +4211,7 @@ impl<'a> LedgerHistory<'a> {
             session_id: self.session_id.to_string(),
             accepted_event_count: self.transcript_accepted,
             latest_spans: self.transcript_map.values().cloned().collect(),
+            spoken_words: Default::default(),
         };
         ledger.sort_latest_spans();
         ledger
@@ -4212,7 +4226,7 @@ impl<'a> LedgerHistory<'a> {
     fn materialize_speaker_timeline(&self) -> SpeakerTimeline {
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
-            displayed_placeholders: Default::default(),
+            displayed_labels: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: self.session_id.to_string(),
             accepted_event_count: self.speaker_accepted,
@@ -4234,7 +4248,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
-            displayed_placeholders: Default::default(),
+            displayed_labels: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
@@ -4261,6 +4275,7 @@ impl<'a> LedgerHistory<'a> {
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
             latest_spans: map.into_values().collect(),
+            spoken_words: Default::default(),
         };
         ledger.sort_latest_spans();
         ledger
@@ -4280,7 +4295,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
-            displayed_placeholders: Default::default(),
+            displayed_labels: Default::default(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,

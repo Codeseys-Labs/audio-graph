@@ -12415,7 +12415,7 @@ fn gather_projection_lens_state(
     let view = rebuild_projection_view(session_id, &history, &transcript, speakers.clone())?;
     let speakers = StoredNoteSpeakers {
         transcript,
-        speakers: speakers.unwrap_or_default(),
+        speakers,
     };
     Ok((history, view, speakers))
 }
@@ -12424,7 +12424,8 @@ fn gather_projection_lens_state(
 /// last projection patch included.
 struct StoredNoteSpeakers {
     transcript: Vec<crate::projections::TranscriptEvent>,
-    speakers: Vec<crate::projections::DiarizationSpanRevision>,
+    /// `None` when there is no projection log to read it beside.
+    speakers: Option<Vec<crate::projections::DiarizationSpanRevision>>,
 }
 
 impl StoredNoteSpeakers {
@@ -12432,20 +12433,30 @@ impl StoredNoteSpeakers {
     /// names the user gave those speakers since (#257). A history that does
     /// not replay leaves the stored words.
     fn resolve(self, session_id: &str, notes: &mut crate::projections::MaterializedNotes) {
-        if self.speakers.iter().all(|span| span.identity.is_none()) {
+        const COMMAND: &str = "load_session_notes_artifacts";
+        let speakers = match self.speakers {
+            Some(speakers) => Ok(speakers),
+            None => {
+                session_speaker_history(&FileMemoryRepository::user_data(), session_id, COMMAND)
+                    .map(|(_, speakers)| speakers)
+            }
+        };
+        if let Ok(speakers) = &speakers
+            && speakers.iter().all(|span| span.identity.is_none())
+        {
             return;
         }
         let ledger = crate::projections::TranscriptLedger::replay_source_prefix(
             session_id,
             &self.transcript,
         );
-        let speakers = crate::projections::SpeakerTimeline::replay(session_id, self.speakers);
-        if let (Ok(ledger), Ok(speakers)) = (ledger, speakers) {
+        let speakers = speakers
+            .ok()
+            .and_then(|rows| crate::projections::SpeakerTimeline::replay(session_id, rows).ok());
+        if let (Ok(ledger), Some(speakers)) = (ledger, speakers) {
             crate::note_speakers::resolve_note_speakers(notes, &ledger, &speakers);
         } else {
-            log::warn!(
-                "load_session_notes_artifacts session_id={session_id} degrading_to=stored_note_speakers"
-            );
+            log::warn!("{COMMAND} session_id={session_id} degrading_to=stored_note_speakers");
         }
     }
 }
@@ -35758,6 +35769,38 @@ mod tests {
                 .body,
             stored
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #257, F6: notes saved before there was a projection log still load
+    /// under the name the speaker log holds.
+    #[test]
+    fn load_session_notes_without_a_projection_log_name_a_renamed_speaker() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("load-legacy-notes-renamed-speaker");
+        let _guard = HomeGuard::set(&dir);
+        let session = "load-legacy-notes-renamed-speaker";
+        seed_stored_renamed_session(session);
+        let repository = FileMemoryRepository::user_data();
+        let events = repository
+            .load_transcript_event_stream(session)
+            .unwrap()
+            .into_payloads();
+        let basis = crate::projections::ProjectionBasis::from_transcript_events(&events);
+        let mut notes = stale_materialized_notes(session, basis);
+        notes.notes[0].body = "Speaker 1 agreed.".into();
+        repository
+            .save_materialized_notes(session, &notes)
+            .expect("save the notes");
+        let loaded = load_session_notes_artifacts_impl(session.to_string())
+            .expect("load the notes")
+            .notes
+            .expect("notes");
+        assert_eq!(loaded.notes[0].body, "Ada agreed.");
+        assert!(loaded.projection_log_head.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
