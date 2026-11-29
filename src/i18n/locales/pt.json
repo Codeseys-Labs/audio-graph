@@ -1775,6 +1775,7 @@
     "fallbackBody": "Ainda não conseguimos verificar sua configuração salva. Você pode visualizar uma sessão de exemplo para ver como as notas e o grafo funcionam, tentar novamente ou abrir as configurações para adicionar um provedor.",
     "credentialSavedCleanupWarning": "Credencial salva. Um valor antigo no arquivo de credenciais legado pode substituí-la. Remova a entrada antiga antes de usar esta credencial.",
     "legacyFileWarning": "O chaveiro do sistema está disponível. O AudioGraph não conseguiu ler o arquivo de credenciais legado. {{reason}}",
+    "keychainUnavailable": "O chaveiro do sistema está indisponível, então o AudioGraph está usando o arquivo de credenciais. As chaves salvas no chaveiro voltarão a aparecer quando ele estiver disponível. Você ainda pode adicionar chaves nas Configurações. {{reason}}",
     "unreadableTitle": "Não conseguimos ler suas credenciais",
     "unreadableBody": "Não conseguimos ler seu armazenamento de credenciais agora — ele pode estar temporariamente indisponível ou um arquivo de credenciais salvo pode precisar de atenção. Tente novamente primeiro, caso seja temporário. Se você já salvou chaves antes, elas ainda podem ser recuperáveis, então abra as configurações para revisá-las antes de inseri-las novamente.",
     "fallbackPreviewSample": "Visualizar sessão de exemplo",

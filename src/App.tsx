@@ -150,6 +150,7 @@ import SystemDrawer from "./components/SystemDrawer";
 // currently closed. Renders nothing until its own shortcut opens it.
 import SettingsFindPalette from "./components/settings/SettingsFindPalette";
 import { ONBOARDING_HANDOFF_SEEN_KEY } from "./constants/storageKeys";
+import type { RuntimeDiagnostic } from "./generated/runtimeDiagnostic";
 import { useConverseFrontLeg } from "./hooks/useConverseFrontLeg";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { useNativeCapture } from "./hooks/useNativeCapture";
@@ -167,6 +168,10 @@ import type { AppSettings, CredentialPresence, ModelStatus } from "./types";
 // planned-route chip can read the SAME predicate this probe uses — see
 // `utils/durableRoute.ts`'s doc comment.
 import { hasConfiguredDurableNotesRoute } from "./utils/durableRoute";
+import {
+  syncKeychainUnavailableNotice,
+  useKeychainUnavailableNoticeShown,
+} from "./utils/keychainUnavailableNotice";
 import "./styles/index.css";
 
 import {
@@ -867,6 +872,10 @@ function App() {
   // re-probe during this session — the user can reach the same UI via
   // Settings when they're ready.
   const [expressSetupVisible, setExpressSetupVisible] = useState(false);
+  // A Settings presence read can report the keychain unavailable after the
+  // startup probe saw it available. Saved keys may then be hidden, so the
+  // first-run offer waits until the notice clears or the user dismisses it.
+  const keychainNoticeShown = useKeychainUnavailableNoticeShown();
   // Post-Express hand-off nudge (B20). Shown once, after the quickstart is
   // dismissed, to point the user at "select a source → Start". Dismissible
   // and non-recurring (localStorage show-once).
@@ -970,11 +979,14 @@ function App() {
   const runCredentialProbe = useCallback(async () => {
     setProbeCompleted(false);
     try {
-      const { presence, legacy_file_warning: warning } = await invoke<{
+      const {
+        presence,
+        legacy_file_warning: warning,
+        keychain_unavailable: keychainUnavailable,
+      } = await invoke<{
         presence: CredentialPresence[];
-        legacy_file_warning:
-          | import("./generated/runtimeDiagnostic").RuntimeDiagnostic
-          | null;
+        legacy_file_warning: RuntimeDiagnostic | null;
+        keychain_unavailable: RuntimeDiagnostic | null;
       }>("load_credential_presence_cmd", { includeDiagnostics: true });
       const store = useAudioGraphStore.getState();
       const warningId = "legacy-credential-file";
@@ -989,6 +1001,7 @@ function App() {
           }),
         });
       }
+      syncKeychainUnavailableNotice(keychainUnavailable);
       // SHELL-R3 (plan §R3, ADR-0046): persisted (not just a local variable)
       // so NowStrip's planned-route chip can call the SAME
       // `hasConfiguredDurableNotesRoute` read this probe performs, rather
@@ -1021,6 +1034,7 @@ function App() {
       // belong to an acknowledged session/draft audit scope (ADR-0028).
       setExpressSetupVisible(
         !warning &&
+          !keychainUnavailable &&
           !hasConfiguredDurableNotesRoute(
             settings,
             presence,
@@ -1275,8 +1289,8 @@ function App() {
       {shortcutsOpen && <ShortcutsHelpModal onClose={closeShortcuts} />}
 
       {/* First-time quickstart — suppressed once Settings is open so the
-          two modals don't stack. */}
-      {expressSetupVisible && !settingsOpen && (
+          two modals don't stack, and while the keychain notice is showing. */}
+      {expressSetupVisible && !settingsOpen && !keychainNoticeShown && (
         <Suspense fallback={null}>
           <ExpressSetup
             onDismiss={dismissExpressSetup}

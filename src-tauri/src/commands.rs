@@ -12437,13 +12437,13 @@ pub fn delete_credential_cmd(
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::credentials::LegacyCredentialError>> {
     crate::credentials::validate_key(&key)?;
-    crate::credentials::delete_credential(&key)?;
+    let delete_warning = crate::credentials::delete_credential_with_warning(&key)?;
     bump_provider_credential_epoch();
     refresh_after_credential_write(
         state.inner(),
         &key,
         None,
-        None,
+        delete_warning,
         crate::credentials::load_credentials(),
     )
 }
@@ -12495,6 +12495,7 @@ pub enum CredentialPresenceResponse {
     WithDiagnostics {
         presence: Vec<CredentialPresence>,
         legacy_file_warning: Option<crate::credentials::LegacyCredentialError>,
+        keychain_unavailable: Option<crate::credentials::LegacyCredentialError>,
     },
 }
 
@@ -12513,6 +12514,7 @@ pub fn load_credential_presence_cmd(
         CredentialPresenceResponse::WithDiagnostics {
             presence,
             legacy_file_warning: snapshot.legacy_file_warning,
+            keychain_unavailable: snapshot.keychain_unavailable,
         }
     } else {
         CredentialPresenceResponse::Rows(presence)
