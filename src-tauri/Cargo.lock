@@ -581,6 +581,7 @@ dependencies = [
  "hex",
  "hkdf",
  "keyring",
+ "libc",
  "llama-cpp-2",
  "log",
  "mistralrs",
