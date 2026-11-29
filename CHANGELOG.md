@@ -118,6 +118,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session that rotated meanwhile, or still in flight when New Session is
   pressed. At most two blocking model calls may be outstanding at once
   (#550).
+- Keychain failures from the legacy credential backend now name the fix. On
+  Linux a locked Secret Service collection, or an unlock prompt dismissed
+  while reading, reports a locked store with an unlock step. A prompt dismissed
+  while saving or deleting reports a cancelled operation. A denied D-Bus call
+  reports denied access, an unsupported one an unsupported store, and a
+  missing session bus or keyring service an unavailable store instead of an
+  unexpected failure. On macOS an invalid or missing keychain no longer shows
+  the damaged-credential text, and a read-only keychain reports denied access.
+  A directory in place of `credentials.yaml` or its state file reports a
+  damaged file on every platform, also when it appears just before a save, and
+  a write whose temporary file vanished reports an unavailable store instead of
+  a missing credential (#541).
 - Deleting a credential records its deletion before touching the keychain or
   the legacy `credentials.yaml`, so a delete reported as done never comes back
   on the next load. A delete the keychain refuses now reports a warning while
