@@ -1,6 +1,6 @@
 # Real-session run, 2026-11-28: E1 baseline
 
-E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minute, two-speaker podcast was played through the desktop app as system audio on Windows and driven through the app's own UI. The procedure is [`real-session-runbook.md`](real-session-runbook.md). This report holds counts, durations, closed codes, provider names and pass or fail only; no transcript, note or graph text.
+E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minute, two-speaker podcast was played through the desktop app as system audio on Windows and driven through the app's own UI. The procedure, revised after this run, is [`real-session-runbook.md`](real-session-runbook.md); its section 9 lists what E1's driver did differently. This report holds counts, durations, closed codes, provider names and pass or fail only; no transcript, note or graph text.
 
 **Result: 5 pass, 3 fail.** Capture, transcription, diarization, notes, graph growth and Stop work. Speaker naming works in the transcript, speaker list and graphs, but not in question notifications or notes. The final words at Stop never reach notes or the graph. A reloaded session shows only its last 200 transcript segments. Stage status stays "Running" after Stop. Five bugs were filed (#607–#611) and one existing issue was updated (#257).
 
@@ -11,13 +11,13 @@ E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minu
 | Code | `7865043e` (`master` `216148c` plus the #605 commit-state document; same tree as `7f5c64b2`, #606). #603 merged to `master` after the run and is not in this build |
 | Build | `bun run tauri build --no-bundle --ci --config src-tauri/tauri.e2e.conf.json -- --locked --no-default-features --features cloud,wdio-e2e`, `VITE_WDIO_E2E=1`. Cold build 12 min 07 s |
 | Why these features | The saved settings use cloud ASR with provider diarization (`diarization.mode: provider`) and a cloud LLM. Speaker identification is not feature-gated. `wdio-e2e` links the embedded WebDriver used to drive the UI |
-| Providers | STT and diarization: Deepgram, `nova-3-general`, provider diarization on. LLM (notes, graph, extraction, question cards): OpenRouter, `openai/gpt-oss-120b`, with the saved provider allow-list. All from the owner's saved settings; nothing was changed |
+| Providers | STT and diarization: Deepgram, `nova-3-general`, provider diarization on. LLM (notes, graph, extraction, question cards): OpenRouter, `openai/gpt-oss-120b`, with the saved provider allow-list. All from the owner's saved settings; nothing was changed. E1's driver read these through `load_settings_cmd`; the revised runbook records only the provider names the strip shows |
 | Machine | Windows 11 (`win32 10.0.22631`), x64 |
 | Audio | Dwarkesh Patel podcast, episode with Andrej Karpathy, first 34 min downloaded to `%TEMP%` and played with `ffplay`. Default output: a virtual output device, muted at 5 % volume during the run; loopback still received the full signal. Restored to unmuted, 100 % |
 | Source | `System Default` (`SystemDefault`), the only source selected |
-| Data root | `AUDIOGRAPH_DATA_DIR` = an isolated folder under `%TEMP%` (see "Left on the machine"). Settings and credentials stayed in their normal locations and were only read |
+| Data root | `AUDIOGRAPH_DATA_DIR` = an isolated folder under `%TEMP%` (see "Left on the machine"). Settings and credentials stayed in their normal locations; the driver did not save them, and the app's own startup reads them |
 | Driver | WebdriverIO with `@wdio/tauri-service`'s embedded provider; one sample every 20 s, speakers named at 8 min, Stop at 25 min |
-| Runs | A 3-minute smoke (session `0149cfb3`), then the 25-minute run (session `1312338d`), then a relaunch that reopened the 25-minute session to time its lenses |
+| Runs | A 3-minute smoke (`smoke`), then the 25-minute run (`long`), then a relaunch on the same data root that reopened `long` to time its lenses (`relaunch`) |
 
 ## Checks
 
@@ -28,9 +28,9 @@ E1 of [#605](https://github.com/Codeseys-Labs/audio-graph/issues/605). A 25-minu
 | c. Speaker identification as designed | **Fail** ([#610](https://github.com/Codeseys-Labs/audio-graph/issues/610), [#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)) | Both renames succeeded (details below). The name reached the transcript, the speaker list and both graphs, and survived reload. A question notification 9.7 min after the rename still used `Speaker 1`. 0 of 331 notes name either speaker; the one note that cites an anonymous label kept it |
 | d. Notes produced | **Pass** | First notes within 22 s of Start. 331 notes at Stop; across the 63 live samples the count never fell and rose at all but one. Notes lane: 374 jobs started, 372 completed, 372 patches accepted, 1 generation failure, 0 apply failures |
 | e. Knowledge graph built | **Pass** | Live graph: 392 nodes and 452 edges at Stop (from 3 and 2 at 22 s). Materialized graph: 607 nodes and 1,200 edges. Neither count fell at any of the 63 live samples. Graph lane: 378 jobs started, 372 completed, 2 generation failures, 3 apply failures (`patch_apply_failed`) |
-| f. Stop is clean | **Pass** | Stop to "Ready" 2.57 s (smoke 1.34 s). The final words arrived: 387 segments at the click, 388 five seconds later; the last word ended 2.0 s before the click. Their projection is missing (see g) |
+| f. Stop is clean | **Pass** (counted by segments) | Back at "Ready" 2.57 s after Stop (smoke 1.34 s). The saved transcript holds the same 388 segments as the live transcript after Stop (387 at the click, 388 five seconds later). E1 compared segment counts, not the last segment's id, which the revised runbook requires. The last saved segment ends 2.0 s before the click; whether the last seconds of speech were transcribed was not measured. That segment's projection is missing (see g) |
 | g. Session reloads with the same content | **Fail** ([#608](https://github.com/Codeseys-Labs/audio-graph/issues/608), [#611](https://github.com/Codeseys-Labs/audio-graph/issues/611), [#607](https://github.com/Codeseys-Labs/audio-graph/issues/607)) | Stored counts match the end of the live session exactly: 388 segments, 331 notes, 607 / 1,200 materialized graph, 392 / 452 live graph, 512 speaker revisions. But the Transcript lens mounts only 200 of the 388 segments, with no way to reach the first half (#611). The Graph lens says "This view does not yet include all saved transcript revisions", because the final spans were never projected (#608). The session row read `active` with no duration after Stop, then `crashed` after the harness ended the app (#607) |
-| h. No crash, error toast or stuck state | **Fail** ([#609](https://github.com/Codeseys-Labs/audio-graph/issues/609)) | No crash, 0 error toasts, 0 alerts, no stuck live state. `entity_extraction` and `graph` stage status stayed `Running` for the 120 s watched after Stop. Full log tally below |
+| h. No crash, error toast or stuck state | **Fail** ([#609](https://github.com/Codeseys-Labs/audio-graph/issues/609)) | No crash; 0 error toasts and 0 alerts seen in the 20 s samples (E1 had no notification observer, so a toast shown and dismissed between samples would be missed); no stuck live state. `entity_extraction` and `graph` stage status stayed `Running` for the 120 s watched after Stop. Full log tally below |
 
 ### c. Speaker identification: what was exercised
 
@@ -56,13 +56,13 @@ Not exercised: **This is me** (needs a configured display name and a microphone 
 
 | Source | Count | Closed code or kind |
 |---|---|---|
-| Error toasts (`notification--error`) | 0 | |
-| Other toasts | 2 | `notification--info`, question cards |
+| Error toasts (`notification--error`) seen in samples | 0 | |
+| Other toasts seen in samples | 2 | `notification--info`, question cards |
 | `role="alert"` regions | 0 | |
 | Log `ERROR` | 0 | |
 | Log `WARN`, `audio_graph::speech` | 3 | `Projection job apply failed`, `kind=Graph`, `error_code=patch_apply_failed` |
 | Log `WARN`, `audio_graph::speech` | 3 | `Projection job generation failed`, `kind=Notes` ×1, `kind=Graph` ×2; the line carries no error code |
-| Log `WARN`, `audio_graph::credentials` | 1 | Legacy plaintext entry shadows a different keychain value for an unused provider (existing #416; logged at every launch) |
+| Log `WARN`, `audio_graph::credentials` | 1 | One known credential-store warning (#416) |
 | ASR reconnects | 0 | The one Deepgram `disconnected` line is the Stop close-drain |
 | Stage status after Stop | `entity_extraction` and `graph` `Running` | #609 |
 
@@ -105,13 +105,13 @@ Nothing blocked the run. Worked around:
 
 - `yt-dlp` returned `HTTP Error 403: Forbidden` until it was given a JavaScript runtime (`--js-runtimes node`), and `--download-sections` did not finish in 10 minutes; the full download took about 25 seconds.
 - From Git Bash, an absolute `-o` path for `yt-dlp` was written to `C:\c\Users\...`. The stray folder was deleted.
-- The long run inherited `E1_DATA` and `E1_METRICS` from the smoke run's shell, so both sessions share one data root and one raw metrics file. The metrics were split by timestamp afterwards. The runbook now sets every variable explicitly.
-- The driver waited a fixed 4 s per lens on reload, too short for Notes and Graph on this session. A relaunch on the same data root re-timed the lenses; the runbook's driver now waits for the lens to load.
+- The long run inherited `E1_DATA` and `E1_METRICS` from the smoke run's shell, so both sessions share one data root and one raw metrics file. The metrics were split by timestamp afterwards. The revised runbook gives each run its own directory and accepts no overrides.
+- The driver waited a fixed 4 s per lens on reload, too short for Notes and Graph on this session. A relaunch on the same data root re-timed the lenses; the revised driver polls each lens to a terminal state and makes the relaunch part of every run.
 
 ## Left on the machine
 
-- Evidence folder `%TEMP%\audiograph-e1-20261128\` (about 17 MB): data root `smoke-data\` holding the smoke session `0149cfb3-…`, the 25-minute session `1312338d-…` and an empty session `8169d730-…` from the relaunch; `metrics-smoke.jsonl`, `metrics-run.jsonl`, `metrics-reload.jsonl`; app and WebDriver logs under `logs\` and `wdio-logs\` (the app logs are trace level and stay local); issue drafts; the endpoint helper scripts. The podcast audio, its partial downloads and the Python environment were deleted.
+- Evidence folder `%TEMP%\audiograph-e1-20261128\` (about 17 MB): data root `smoke-data\` holding the `smoke` and `long` sessions and an empty session created by `relaunch`; `metrics-smoke.jsonl`, `metrics-run.jsonl`, `metrics-reload.jsonl`; app and WebDriver logs under `logs\` and `wdio-logs\` (the app logs are trace level and stay local); issue drafts; the endpoint helper scripts. The podcast audio, its partial downloads and the Python environment were deleted.
 - Real data root `~\.audiograph`: untouched. The metadata fingerprint from `e2e/dataRoot.ts` was identical before and after.
 - `%APPDATA%\audio-graph\logs\`: three more archived logs (44 files before, 47 after), one per app launch.
 - Audio: default output unmuted at 100 %, as before. No `ffplay`, `yt-dlp` or `audio-graph` process left running.
-- The driver files were removed from the checkout; their text is in the runbook.
+- The driver files were removed from the checkout. The runbook now holds the revised driver; the driver E1 actually ran is in the runbook as of commit `b9dd261`.
