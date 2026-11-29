@@ -10646,6 +10646,11 @@ mod tests_status {
         prev_userprofile: Option<std::ffi::OsString>,
     }
 
+    #[test]
+    fn home_guard_isolates_session_storage_and_recovery() {
+        crate::user_data::check_home_guard(DataDirGuard::set);
+    }
+
     impl DataDirGuard {
         #[allow(unsafe_code)]
         fn set(dir: &Path) -> Self {

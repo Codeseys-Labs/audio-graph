@@ -400,6 +400,18 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: xvfb-run -a cargo test --locked -p audio-graph --lib --no-default-features --features cloud playback -- --nocapture --test-threads=1
 
+      - name: Assert tests left the runner's session storage empty
+        if: always() && matrix.os == 'linux'
+        shell: bash
+        run: |
+          if [[ -d "$HOME/.audiograph" ]]; then
+            entry=$(find "$HOME/.audiograph" -mindepth 1 -print -quit)
+            if [[ -n "$entry" ]]; then
+              echo "::error::Tests wrote to the runner's AudioGraph session storage"
+              exit 1
+            fi
+          fi
+
       - name: Cargo test (cloud-only)
         if: matrix.os != 'linux'
         working-directory: audio-graph/src-tauri
