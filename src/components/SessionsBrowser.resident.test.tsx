@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import {
   afterEach,
   beforeAll,
@@ -18,7 +19,7 @@ import {
 } from "vitest";
 import i18n from "../i18n";
 import { useReviewStore } from "../session/reviewStore";
-import { loadedSession, segment } from "../session/reviewTestUtils";
+import { deferred, loadedSession, segment } from "../session/reviewTestUtils";
 import { useAudioGraphStore } from "../store";
 import { NO_PIPELINE_STATUS } from "../store/captureFacts";
 import {
@@ -26,7 +27,11 @@ import {
   resetCaptureBackend,
 } from "../test/captureBackend";
 import { preloadGraphLens } from "../test/lazyChunks";
-import type { PendingFinalizingSession, SessionMetadata } from "../types";
+import type {
+  LoadedSession,
+  PendingFinalizingSession,
+  SessionMetadata,
+} from "../types";
 import NowStrip from "./NowStrip";
 import SessionsBrowser from "./SessionsBrowser";
 
@@ -154,11 +159,12 @@ function seedJustStoppedB(rows: SessionMetadata[]): void {
   });
 }
 
-function mockBackend(): void {
+function mockBackend(load?: (id: string) => Promise<LoadedSession>): void {
   mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "list_sessions") return useAudioGraphStore.getState().sessions;
     if (cmd === "load_session") {
       const sessionId = sessionIdOf(args);
+      if (load) return load(sessionId);
       return loadedSession(`${sessionId}-1`, `text of ${sessionId}`, "Alice");
     }
     if (cmd === "purge_expired_sessions") return [];
@@ -269,6 +275,55 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(moreActions()).not.toBeNull();
     expect(loadSessionIds()).toEqual([]);
     expect(mockedInvoke).not.toHaveBeenCalledWith("synthesize_notes");
+  });
+
+  it.each([
+    "before",
+    "after",
+  ] as const)("keeps Transcript selected when the pointer is released %s the row load finishes", async (timing) => {
+    seedJustStoppedB([SESSION_B]);
+    const user = userEvent.setup();
+    const rowLoad = deferred<LoadedSession>();
+    const reviewLoad = deferred<LoadedSession>();
+    const snapshot: LoadedSession = {
+      transcript: [],
+      transcript_events: [],
+      graph: useAudioGraphStore.getInitialState().graphSnapshot,
+    };
+    mockBackend(
+      vi
+        .fn()
+        .mockReturnValueOnce(rowLoad.promise)
+        .mockReturnValue(reviewLoad.promise),
+    );
+    render(<SessionsBrowser />);
+    fireEvent.click(await screen.findByTestId("session-select-session-b"));
+    expect(loadSessionIds()).toEqual([SESSION_B.id]);
+
+    const tab = () => screen.getByRole("tab", { name: /^transcript$/i });
+    const pointer = (keys: string) =>
+      act(async () => user.pointer({ keys, target: tab() }));
+    await pointer("[MouseLeft>]");
+    if (timing === "before") {
+      await pointer("[/MouseLeft]");
+      expect(tab()).toHaveAttribute("aria-selected", "true");
+    }
+    await act(async () => rowLoad.resolve(snapshot));
+    expect(loadSessionIds()).toEqual([SESSION_B.id, SESSION_B.id]);
+    if (timing === "after") {
+      await pointer("[/MouseLeft]");
+    }
+    expect(screen.getByRole("tabpanel")).toHaveTextContent(
+      i18n.t("sessions.review.loading"),
+    );
+    await act(async () => reviewLoad.resolve(snapshot));
+    expect(tab()).toHaveAttribute("aria-selected", "true");
+    expect(document.getElementById("sessions-lens-panel-transcript")).toBe(
+      screen.getByRole("tabpanel"),
+    );
+    expect(screen.getByRole("tabpanel")).toHaveTextContent(
+      i18n.t("sessions.review.emptyTranscript"),
+    );
   });
 
   it("selecting A loads A (clearing the slot), and returning to B loads B through the ordinary click path", async () => {
