@@ -1564,7 +1564,7 @@ async fn run_io_with_keepalive_interval(
         let awaiting_flux = on_flux_connected.is_some();
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline), if !awaiting_flux => {
-                if let Err(message) = peer.probe(write_guard, writer).await {
+                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }

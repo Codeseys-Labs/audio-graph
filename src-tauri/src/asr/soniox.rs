@@ -64,7 +64,7 @@ const KEEPALIVE_INTERVAL_SECS: u64 = 8;
 // accepts the empty terminator but never responds must release the worker.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SonioxParsedMessage {
     pub revisions: Vec<SonioxParsedRevision>,
     pub finished: bool,
@@ -160,6 +160,8 @@ struct SonioxActiveTurn {
 
 #[derive(Deserialize)]
 struct SonioxResponse {
+    #[serde(rename = "type")]
+    message_type: Option<String>,
     #[serde(default)]
     tokens: Option<Vec<SonioxToken>>,
     #[serde(default)]
@@ -324,7 +326,6 @@ impl SonioxRealtimeParser {
     ) -> Result<SonioxParsedMessage, SonioxParseError> {
         let response: SonioxResponse =
             serde_json::from_str(text).map_err(|_| SonioxParseError::InvalidJson)?;
-        self.response_sequence += 1;
 
         // Error responses have no transcription output. Convert their private
         // fields before returning from the parser.
@@ -336,6 +337,13 @@ impl SonioxRealtimeParser {
         } else {
             response.diagnostic()
         };
+        // A Pong has no transcript sequence. Its receipt has already refreshed
+        // the connection deadline, independently of provider acceptance.
+        if response.message_type.as_deref() == Some("pong") && !duration_reached && error.is_none()
+        {
+            return Ok(SonioxParsedMessage::default());
+        }
+        self.response_sequence += 1;
         if duration_reached || error.is_some() {
             return Ok(SonioxParsedMessage {
                 revisions: Vec::new(),
@@ -1040,7 +1048,7 @@ async fn run_io_with_keepalive_interval(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline), if finish_deadline.is_none() => {
-                if let Err(message) = peer.probe(write_guard, writer).await {
+                if let Err(message) = peer.probe(write_guard.send_text(writer, AsrTransportPayloadKind::Terminal, r#"{"type":"ping"}"#.to_owned())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }
@@ -1365,6 +1373,47 @@ fn is_marker_only(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silent_session_uses_provider_ping_and_pong_without_advancing_recognition() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_))))); // start
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(ping)))
+                if ping.as_str() == r#"{"type":"ping"}"#));
+            socket
+                .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                .await
+                .unwrap();
+            socket.close(None).await.unwrap();
+        })
+        .await;
+        let config = test_config();
+        let (mut writer, mut reader) = open_ws_url(&config, &url).await.unwrap();
+        let (_audio, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut parser = SonioxRealtimeParser::new("river");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(22),
+            run_io_with_keepalive_interval(
+                &mut writer,
+                &mut reader,
+                &mut audio_rx,
+                &events,
+                &AsrSessionStop::default(),
+                &Arc::default(),
+                &mut parser,
+                &AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy),
+                Duration::from_secs(60),
+                Some(|| panic!("Pong cannot confirm transcription")),
+            ),
+        )
+        .await
+        .expect("client never sent its probe");
+        assert!(matches!(outcome, DisconnectKind::ServerClose(_)));
+        assert_eq!(parser.response_sequence, 0);
+        assert!(received.try_recv().is_err());
+        peer.await.unwrap();
+    }
 
     #[tokio::test]
     async fn stop_ends_a_silent_finalization_after_the_terminator() {

@@ -874,6 +874,7 @@ fn assemblyai_v3_websocket_url(config: &AssemblyAIConfig) -> Result<url::Url, Ru
         query.append_pair("speech_model", DEFAULT_MODEL);
         query.append_pair("sample_rate", "16000");
         query.append_pair("encoding", "pcm_s16le");
+        query.append_pair("session_heartbeat", "true");
         if config.enable_diarization {
             query.append_pair("speaker_labels", "true");
         }
@@ -1197,7 +1198,7 @@ async fn run_io_with_keepalive_interval(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline) => {
-                if let Err(message) = peer.probe(write_guard, writer).await {
+                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }
@@ -1334,6 +1335,11 @@ fn handle_server_message_with_begin(
     };
 
     let message_type = parsed.get("type").and_then(Value::as_str);
+    // The receive loop already recorded this liveness signal. Its timing
+    // and audio counters do not belong in events, logs or setup acceptance.
+    if message_type == Some("Heartbeat") {
+        return None;
+    }
     if let Some(message_type) = AssemblyAiServerMessageType::from_wire(message_type) {
         if message_type == AssemblyAiServerMessageType::Termination
             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
@@ -2010,6 +2016,19 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_does_not_confirm_a_session_or_forward_provider_counters() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let result = handle_server_message_with_begin(
+            r#"{"type":"Heartbeat","total_audio_received_ms":100,"total_duration_ms":200}"#,
+            &tx,
+            &mut Some(|| panic!("Heartbeat cannot replace Begin")),
+            &AsrSessionStop::default(),
+        );
+        assert!(result.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn v3_websocket_url_uses_universal_35_binary_params() {
         let mut config = test_config();
         config.enable_diarization = true;
@@ -2024,6 +2043,10 @@ mod tests {
         assert_eq!(
             query.get("speech_model").map(String::as_str),
             Some(DEFAULT_MODEL)
+        );
+        assert_eq!(
+            query.get("session_heartbeat").map(String::as_str),
+            Some("true")
         );
         assert_eq!(query.get("sample_rate").map(String::as_str), Some("16000"));
         assert_eq!(query.get("encoding").map(String::as_str), Some("pcm_s16le"));

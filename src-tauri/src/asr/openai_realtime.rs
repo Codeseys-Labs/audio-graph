@@ -1116,7 +1116,7 @@ async fn run_io(ctx: RunIoCtx<'_>, now: impl Fn() -> tokio::time::Instant) -> Di
 
         tokio::select! {
             _ = tokio::time::sleep_until(peer.deadline), if ready_at.is_some() => {
-                if let Err(message) = peer.probe(write_guard, writer).await {
+                if let Err(message) = peer.probe(write_guard.send_ping(writer, Vec::new())).await {
                     return DisconnectKind::NetworkError(message);
                 }
             }

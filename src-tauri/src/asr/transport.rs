@@ -27,8 +27,8 @@ pub(super) type AsrWsReader = futures_util::stream::SplitStream<AsrWsStream>;
 // send before that queue fills at the normal capture cadence.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Silence is valid audio. Probe the WebSocket peer, never the transcript.
-// RFC 6455 §5.5.2 requires a Pong unless the endpoint has received Close.
+// Silence is valid audio. Use the provider heartbeat or a WebSocket Ping
+// (RFC 6455 §5.5.2) independently of transcript and setup events.
 const INBOUND_IDLE: Duration = Duration::from_secs(15);
 const PROBE_GRACE: Duration = Duration::from_secs(10);
 
@@ -51,18 +51,14 @@ impl PeerLiveness {
 
     pub async fn probe(
         &mut self,
-        guard: AsrWsWriteGuard<'_>,
-        writer: &mut AsrWsWriter,
+        ping: impl Future<Output = Result<(), AsrTransportWriteError>>,
     ) -> Result<(), RuntimeDiagnostic> {
         if self.probe_outstanding {
             return Err(super::websocket_diagnostic(
                 super::RuntimeErrorCode::NetworkUnreachable,
             ));
         }
-        guard
-            .send_ping(writer, Vec::new())
-            .await
-            .map_err(|error| websocket_write_error(&error))?;
+        ping.await.map_err(|error| websocket_write_error(&error))?;
         self.probe_outstanding = true;
         self.deadline = tokio::time::Instant::now() + PROBE_GRACE;
         Ok(())
@@ -259,7 +255,10 @@ mod tests {
         let guard = AsrWsWriteGuard::new("asr.test", ProviderContentEgressPolicy::allow());
         let mut peer_liveness = PeerLiveness::new();
         for _ in 0..2 {
-            peer_liveness.probe(guard, &mut writer).await.unwrap();
+            peer_liveness
+                .probe(guard.send_ping(&mut writer, Vec::new()))
+                .await
+                .unwrap();
             let reply = tokio::time::timeout(Duration::from_secs(3), reader.next())
                 .await
                 .unwrap();
