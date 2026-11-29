@@ -193,6 +193,8 @@ jobs:
       - name: Launch smoke — binary must survive 10s under Xvfb (linux)
         if: matrix.os == 'linux'
         run: |
+          AUDIOGRAPH_DATA_DIR=$(mktemp -d)
+          export AUDIOGRAPH_DATA_DIR
           set +e
           timeout 10 xvfb-run -a dist-bin/audio-graph > app-launch.log 2>&1
           code=$?

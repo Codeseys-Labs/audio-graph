@@ -29,7 +29,7 @@ use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::CredentialStore;
-use crate::playback::{AudioPlayer, PlaybackConfig};
+use crate::playback::{AudioPlayer, PlaybackConfig, PlaybackError};
 use crate::settings::TtsProvider;
 use crate::tts::deepgram_aura::DeepgramAuraProvider;
 use crate::tts::{TtsConfig, TtsErrorKind, TtsEvent, TtsProvider as TtsProviderTrait, TtsSession};
@@ -98,17 +98,19 @@ impl SpeakAloudPipe {
                     .map_err(|error| format!("tts_session_open:{error}"))?;
 
                 // Open the audio device at the TTS source rate so we don't
-                // pitch-shift. cpal Stream open is sync-on-thread so this
-                // returns quickly.
-                player
-                    .open_default_for(
-                        PlaybackConfig {
-                            source_sample_rate: *sample_rate,
-                            source_channels: 1,
-                        },
-                        RuntimeOperation::SpeechSynthesis,
-                    )
-                    .map_err(|_| "playback_device_unavailable".to_owned())?;
+                // pitch-shift. A barge-in can interrupt this wait.
+                match player.open_default_for(
+                    PlaybackConfig {
+                        source_sample_rate: *sample_rate,
+                        source_channels: 1,
+                    },
+                    RuntimeOperation::SpeechSynthesis,
+                ) {
+                    Ok(()) => {}
+                    // Barge-in ends this utterance. Dropping the Aura session closes it.
+                    Err(PlaybackError::Cancelled) => return Ok(None),
+                    Err(_) => return Err("playback_device_unavailable".to_owned()),
+                }
 
                 // Spawn the audio-pump task: drain TtsEventStream, push
                 // AudioChunk samples into the player.
@@ -250,10 +252,9 @@ async fn pump_audio(
 ) {
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                player.cancel();
-                return;
-            }
+            // The pipe already cancelled playback. A newer utterance may own it now.
+            biased;
+            _ = cancel.cancelled() => return,
             next = events.next() => {
                 match next {
                     None => {
@@ -621,6 +622,25 @@ mod tests {
         token.cancel();
         // Returns promptly via the select! cancel arm.
         handle.await.expect("pump task joins");
+    }
+
+    #[tokio::test]
+    async fn cancelled_pump_does_not_cancel_playback_for_the_next_utterance() {
+        let player = AudioPlayer::new();
+        let token = CancellationToken::new();
+        SpeakAloudPipe::from_parts(
+            Box::new(FakeSession::default()),
+            player.clone(),
+            token.clone(),
+        )
+        .cancel()
+        .unwrap();
+        assert!(player.is_cancelled());
+        player.resume();
+        // A terminal event from the old utterance is ready when its pump wakes.
+        let events = futures_util::stream::iter([TtsError::from_http_status(503, true).into()]);
+        pump_audio(Box::pin(events), player.clone(), token).await;
+        assert!(!player.is_cancelled());
     }
 
     #[tokio::test]

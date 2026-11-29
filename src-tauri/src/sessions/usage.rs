@@ -439,6 +439,11 @@ mod tests {
         prev_data_dir: Option<std::ffi::OsString>,
     }
 
+    #[test]
+    fn home_guard_isolates_session_storage_and_recovery() {
+        crate::user_data::check_home_guard(HomeGuard::set);
+    }
+
     impl HomeGuard {
         #[allow(unsafe_code)] // env mutation, safe while USAGE_TEST_LOCK is held
         fn set(dir: &std::path::Path) -> Self {
