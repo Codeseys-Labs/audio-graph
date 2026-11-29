@@ -89,7 +89,7 @@ P="$E1/venv/Scripts/python.exe"
 "$P" "$E1/vol.py" unmute; "$P" "$E1/vol.py" set 1.0
 ```
 
-On the E1 machine (default output: SteelSeries Sonar virtual device) the muted endpoint delivered the full test tone to loopback (RMS 0.021, peak 0.125, the tone's own amplitude). If your device returns near-zero RMS while muted, delete the `vol("mute")` call from the driver and keep only the low volume.
+On the E1 machine (default output: a virtual output device) the muted endpoint delivered the full test tone to loopback (RMS 0.021, peak 0.125, the tone's own amplitude). If your device returns near-zero RMS while muted, delete the `vol("mute")` call from the driver and keep only the low volume.
 
 `vol.py`:
 
