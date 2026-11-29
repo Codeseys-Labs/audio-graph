@@ -10068,6 +10068,15 @@ impl AccumulatedSegment {
 // poisoned process-global test locks and cascaded ~40 failures. We build the app
 // exactly once, leak it for 'static, and share its AppHandle — every test that
 // only needs to .emit()/.listen_any() reuses the handle. (seed audio-graph-65f0)
+//
+// Its Rust-side event bus is not a reliable observation point. Tauri 2 takes
+// its handler map with `try_lock` (`tauri::event::Listeners`): a `listen_any`,
+// emit or `unlisten` that meets another thread's emit is queued and replayed
+// only by a later emit that reaches a handler, so it may never happen. A
+// handler that panics poisons that map, and every later listener in the
+// process then stops receiving. So a test must not rely on an emit reaching
+// its listener while other threads may emit, and a handler must never panic
+// (#625, #523).
 #[cfg(test)]
 pub(crate) fn shared_test_app_handle() -> tauri::AppHandle {
     static SHARED: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
@@ -11181,6 +11190,22 @@ mod tests_status {
         panic!("timed out waiting for {label}");
     }
 
+    /// The question proposal `run_agent_proposal_task` committed to the pending
+    /// map. `AGENT_PROPOSAL` carries this same payload. Tests read it here,
+    /// not from a listener: see [`super::shared_test_app_handle`].
+    fn committed_question(app: &AppState) -> Option<events::AgentProposalPayload> {
+        let pending = app
+            .pending_agent_proposals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut questions = pending
+            .values()
+            .filter(|proposal| proposal.kind == events::AgentProposalKind::Question);
+        let question = questions.next().cloned();
+        assert!(questions.next().is_none(), "one question proposal");
+        question
+    }
+
     fn moonshine_test_app() -> (tauri::AppHandle, tauri::AppHandle) {
         // Returns (kept-alive handle, handle) to preserve the prior 2-tuple shape
         // at call sites; both are the shared process-wide handle now.
@@ -11949,15 +11974,6 @@ mod tests_status {
             confidence: 0.9,
         };
 
-        let (proposal_tx, proposal_rx) = std::sync::mpsc::channel();
-        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
-            if let Ok(payload) =
-                serde_json::from_str::<events::AgentProposalPayload>(event.payload())
-            {
-                let _ = proposal_tx.send(payload);
-            }
-        });
-
         let handled = run_agent_proposal_task(
             segment.clone(),
             segment.text.clone(),
@@ -11974,9 +11990,7 @@ mod tests_status {
             "a well-formed question must be handled, not discarded as stale"
         );
 
-        let payload = proposal_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("AGENT_PROPOSAL must have been emitted");
+        let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.signal, Some(events::SignalGrade::Strong));
 
         let cards = FileMemoryRepository::user_data()
@@ -11987,7 +12001,6 @@ mod tests_status {
         assert_eq!(cards[0].origin, Some(events::CardOrigin::Transcript));
         assert_eq!(cards[0].answer, None);
 
-        app_handle.unlisten(listener);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12045,14 +12058,6 @@ mod tests_status {
         let span_id = event.span_id.clone();
         dispatch(event, &span);
 
-        let (proposal_tx, proposal_rx) = std::sync::mpsc::channel();
-        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
-            if let Ok(payload) =
-                serde_json::from_str::<events::AgentProposalPayload>(event.payload())
-            {
-                let _ = proposal_tx.send(payload);
-            }
-        });
         assert!(run_agent_proposal_task(
             question.clone(),
             question.text.clone(),
@@ -12064,9 +12069,7 @@ mod tests_status {
             app.transcript_ledger.clone(),
             app.speaker_timeline.clone(),
         ));
-        let payload = proposal_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("AGENT_PROPOSAL must have been emitted");
+        let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.kind, events::AgentProposalKind::Question);
         assert_eq!(payload.title, "Question from Ada");
         assert_eq!(payload.speaker_label.as_deref(), Some("Ada"));
@@ -12077,7 +12080,6 @@ mod tests_status {
         assert_eq!(cards[0].proposal.title, "Question from Ada");
         assert_eq!(cards[0].proposal.speaker_label.as_deref(), Some("Ada"));
 
-        app_handle.unlisten(listener);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12193,23 +12195,22 @@ mod tests_status {
         )
         .expect("rename the speaker");
 
-        let (proposal_tx, proposal_rx) = std::sync::mpsc::channel();
-        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
-            if let Ok(payload) =
-                serde_json::from_str::<events::AgentProposalPayload>(event.payload())
-                && payload.kind == events::AgentProposalKind::Question
-            {
-                let _ = proposal_tx.send(payload);
-            }
-        });
         emit(1, "What did the team decide about pricing?");
-        let payload = proposal_rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("the question proposal");
+        // The pipeline runs the proposal on the agent pool. Its card is the
+        // task's last write, so wait for it rather than for an emit.
+        let cards = || {
+            FileMemoryRepository::user_data()
+                .load_live_assist_cards(&app.current_session_id())
+                .unwrap_or_default()
+        };
+        wait_until("the question's card", || !cards().is_empty());
+        let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.title, "Question from Ada");
         assert_eq!(payload.speaker_label.as_deref(), Some("Ada"));
+        let cards = cards();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].proposal.title, "Question from Ada");
 
-        app_handle.unlisten(listener);
         drop(ctx);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12255,12 +12256,6 @@ mod tests_status {
             end_time: 2.0,
             confidence: 0.9,
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let listener = app_handle.listen_any(events::AGENT_PROPOSAL, move |event| {
-            let payload: events::AgentProposalPayload =
-                serde_json::from_str(event.payload()).unwrap();
-            tx.send(payload).unwrap();
-        });
         assert!(super::run_agent_proposal_task_with_shadow(
             segment.clone(),
             segment.text.clone(),
@@ -12273,7 +12268,7 @@ mod tests_status {
             app.speaker_timeline.clone(),
             Some(work),
         ));
-        let payload = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.kind, events::AgentProposalKind::Question);
         assert_eq!(payload.signal, Some(events::SignalGrade::Strong));
         let records = payload.decision_provenance.as_ref().unwrap();
@@ -12323,7 +12318,6 @@ mod tests_status {
                 .unwrap()
                 .contains(&segment.text)
         );
-        app_handle.unlisten(listener);
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -13657,10 +13651,16 @@ mod tests_status {
         let app_handle = super::shared_test_app_handle();
         let turns = Arc::new(Mutex::new(Vec::new()));
         let observed = turns.clone();
+        // Never panics: a handler that panics poisons the shared handle's
+        // event bus for every later test (see `shared_test_app_handle`).
         let listener = app_handle.listen_any(events::TURN_EVENT, move |e| {
-            let turn: events::TurnEventPayload = serde_json::from_str(e.payload()).unwrap();
-            if turn.source_id == "flux-receipt-source" {
-                observed.lock().unwrap().push(turn.text);
+            if let Ok(turn) = serde_json::from_str::<events::TurnEventPayload>(e.payload())
+                && turn.source_id == "flux-receipt-source"
+            {
+                observed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(turn.text);
             }
         });
         let run = |flux_word: &str, nova_word: &str, turn: u64| {
@@ -13936,9 +13936,10 @@ mod tests_status {
         let app_handle = super::shared_test_app_handle();
         let (updates, received) = std::sync::mpsc::channel();
         let listener = app_handle.listen_any(events::TRANSCRIPT_UPDATE, move |event| {
-            let segment: TranscriptSegment = serde_json::from_str(event.payload()).unwrap();
-            if segment.text == "retained words" {
-                updates.send(segment).unwrap();
+            if let Ok(segment) = serde_json::from_str::<TranscriptSegment>(event.payload())
+                && segment.text == "retained words"
+            {
+                let _ = updates.send(segment);
             }
         });
         let rejected: RuntimeDiagnostic =
