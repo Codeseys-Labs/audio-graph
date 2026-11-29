@@ -1144,7 +1144,7 @@ async fn run_io_with_keepalive_interval(
                                 };
                             }
                             Ok(ServerMessage::Finished) if finish_deadline.is_some() => {
-                                let _ = write_guard.close(writer).await;
+                                write_guard.close_after_drain(writer, FINISH_TIMEOUT + Duration::from_millis(500)).await;
                                 return DisconnectKind::UserRequested;
                             }
                             Ok(_) => {}
@@ -1443,6 +1443,55 @@ mod tests {
                 .await
                 .unwrap();
         assert!(deadline.unwrap() >= released + FINISH_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn delayed_finished_after_stop_receives_close() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(
+                matches!(socket.next().await, Some(Ok(Message::Text(text))) if text.is_empty())
+            );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            socket
+                .send(Message::Text(r#"{"tokens":[],"finished":true}"#.into()))
+                .await
+                .unwrap();
+            socket.next().await
+        })
+        .await;
+        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+        let stop_signal = Arc::new(AsrSessionStop::default());
+        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+        stop_signal.request(AsrStopReason::UserRequested);
+        audio.send(AudioCmd::Stop).unwrap();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            session_task(SonioxSessionCtx {
+                writer,
+                reader,
+                config: test_config(),
+                audio_rx,
+                event_tx,
+                connected: Arc::default(),
+                stop_signal,
+                pending_chunks: Arc::default(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
+            })
+            .await;
+            assert!(
+                events
+                    .try_iter()
+                    .any(|event| matches!(event, SonioxEvent::Finished))
+            );
+            let frame = peer.await.unwrap();
+            assert!(
+                matches!(frame, Some(Ok(Message::Close(_)))),
+                "expected Close, got {frame:?}"
+            );
+        })
+        .await
+        .expect("closing handshake hung");
     }
 
     #[tokio::test]
