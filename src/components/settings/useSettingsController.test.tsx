@@ -31,6 +31,11 @@ import {
 //      existing buildOpenRouterRoutingPolicy path.
 const mockedInvoke = vi.mocked(invoke);
 
+/** Settings always reads presence with diagnostics; a healthy keychain has none. */
+function presenceAnswer(presence: CredentialPresence[]) {
+  return { presence, legacy_file_warning: null, keychain_unavailable: null };
+}
+
 /**
  * Minimal OpenRouter AppSettings so the controller's hydrate effect populates
  * the reducer with `openrouterModel` / `openrouterBaseUrl` and marks the LLM
@@ -88,15 +93,17 @@ function stubInvoke(
   mockedInvoke.mockImplementation(async (cmd: string) => {
     switch (cmd) {
       case "load_credential_presence_cmd":
-        return savedKey
-          ? [
-              {
-                key: "openrouter_api_key",
-                present: true,
-                source: "credentials_yaml",
-              },
-            ]
-          : [];
+        return presenceAnswer(
+          savedKey
+            ? [
+                {
+                  key: "openrouter_api_key",
+                  present: true,
+                  source: "credentials_yaml",
+                },
+              ]
+            : [],
+        );
       case "list_openrouter_model_endpoints_cmd":
         return ENDPOINTS;
       case "list_openrouter_providers_cmd":
@@ -342,7 +349,7 @@ describe("useSettingsController — handleSelectProductMode", () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       switch (cmd) {
         case "load_credential_presence_cmd":
-          return [];
+          return presenceAnswer([]);
         case "get_provider_readiness_cmd":
           return [];
         default:
@@ -1163,7 +1170,7 @@ describe("useSettingsController — a credential write fences readiness", () => 
       notify: vi.fn(() => "ntf-test"),
     } as never);
     answers = {
-      load_credential_presence_cmd: () => PRESENT,
+      load_credential_presence_cmd: () => presenceAnswer(PRESENT),
       // Key A verified under epoch 1.
       get_provider_readiness_cmd: () => [verdict("ready", 1)],
     };
@@ -1195,7 +1202,8 @@ describe("useSettingsController — a credential write fences readiness", () => 
     const replyForA = deferred<ProviderReadiness[]>();
     const presence = deferred<CredentialPresence[]>();
     answers.get_provider_readiness_cmd = () => replyForA.promise;
-    answers.load_credential_presence_cmd = () => presence.promise;
+    answers.load_credential_presence_cmd = () =>
+      presence.promise.then(presenceAnswer);
     act(() => {
       void view.result.current.refreshProviderReadiness();
     });
@@ -1311,21 +1319,19 @@ describe("useSettingsController — keychain-unavailable notice", () => {
   const noticeIds = () =>
     useAudioGraphStore.getState().notifications.map(({ id }) => id);
   const answerPresence = (keychainUnavailable: typeof LOCKED | null) =>
-    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return args
-          ? {
-              presence: [
-                {
-                  key: "openrouter_api_key",
-                  present: true,
-                  source: "file_fallback",
-                },
-              ],
-              legacy_file_warning: null,
-              keychain_unavailable: keychainUnavailable,
-            }
-          : [];
+        return {
+          presence: [
+            {
+              key: "openrouter_api_key",
+              present: true,
+              source: "file_fallback",
+            },
+          ],
+          legacy_file_warning: null,
+          keychain_unavailable: keychainUnavailable,
+        };
       }
       if (cmd === "get_provider_readiness_cmd") return [];
       return undefined;
@@ -1406,5 +1412,12 @@ describe("useSettingsController — keychain-unavailable notice", () => {
       ]),
     );
     expect(noticeIds()).toEqual(["keychain-unavailable"]);
+  });
+
+  it("shows the notice when a refresh reports the keychain unavailable, though none was showing", async () => {
+    useAudioGraphStore.setState({ notifications: [] } as never);
+    answerPresence(LOCKED);
+    renderHook(() => useSettingsController());
+    await waitFor(() => expect(noticeIds()).toEqual(["keychain-unavailable"]));
   });
 });

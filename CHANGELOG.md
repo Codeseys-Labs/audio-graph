@@ -112,11 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the key stays hidden, and an unwritable state file fails the delete with
   nothing changed. In `keychain_with_file_fallback` mode a key saved while the
   keychain was unavailable now wins over the keychain's older copy from the
-  first read after the keychain returns, which then replaces that copy; an
-  unavailable keychain shows a notice instead of first-run setup, and the
-  notice clears once Settings sees the keychain back. Rewrites of
-  `credentials.yaml` and `credentials-state.yaml` keep top-level fields this
-  version does not know (#546).
+  first read after the keychain returns, which then replaces that copy, and a
+  save reported as done is never undone by a later load. An unavailable
+  keychain shows a notice instead of first-run setup, and every Settings
+  presence refresh shows or clears it. Rewrites of `credentials.yaml` and
+  `credentials-state.yaml` keep top-level fields this version does not know
+  (#546).
 - Notes and Graph now publish changes after their projection log confirms the
   write. Historical Review shows when an existing projection trails its
   transcript or needs repair after an interrupted write. Export includes

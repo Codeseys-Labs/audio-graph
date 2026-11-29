@@ -5,13 +5,6 @@ import { runtimeDiagnosticPresentation } from "./runtimeDiagnostic";
 
 const NOTICE_ID = "keychain-unavailable";
 
-/** Whether the keychain-unavailable notice is on screen. */
-export function keychainUnavailableNoticeShown(): boolean {
-  return useAudioGraphStore
-    .getState()
-    .notifications.some((notification) => notification.id === NOTICE_ID);
-}
-
 /**
  * Show the sticky notice while file-fallback mode reads the file because the
  * keychain is unavailable (the keys may still be in the keychain, so an empty

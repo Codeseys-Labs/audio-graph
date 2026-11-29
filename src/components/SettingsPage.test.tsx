@@ -11,7 +11,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useAudioGraphStore } from "../store";
 import { failedReadiness, runtimeFailure } from "../test/readinessFixtures";
-import type { AppSettings, AudioSourceInfo, ProviderReadiness } from "../types";
+import type {
+  AppSettings,
+  AudioSourceInfo,
+  CredentialPresence,
+  ProviderReadiness,
+} from "../types";
 import SettingsPage from "./SettingsPage";
 import SettingsFindPalette from "./settings/SettingsFindPalette";
 import { ROUTE_INDEX } from "./settings/settingsRoutes";
@@ -46,6 +51,11 @@ function failPlaintextCredentialLoadback(args?: unknown): never {
   throw new Error(
     "load_credential_cmd should not be invoked by frontend tests; use load_credential_presence_cmd and provider readiness instead.",
   );
+}
+
+/** Settings always reads presence with diagnostics; a healthy keychain has none. */
+function presenceAnswer(presence: CredentialPresence[]) {
+  return { presence, legacy_file_warning: null, keychain_unavailable: null };
 }
 
 // A minimal AppSettings fixture that hydrates the reducer into a known state.
@@ -281,7 +291,7 @@ describe("SettingsPage", () => {
       // Saved-key state comes from credential presence/readiness, never
       // plaintext credential loadback.
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return [];
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -477,7 +487,7 @@ describe("SettingsPage", () => {
     let saveSettingsCmdFails = true;
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return [];
       if (cmd === "list_aws_profiles") return [];
       if (cmd === "save_settings_cmd" && saveSettingsCmdFails) {
@@ -634,7 +644,7 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: true,
@@ -650,7 +660,7 @@ describe("SettingsPage", () => {
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -1003,7 +1013,7 @@ describe("SettingsPage", () => {
     };
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return [readinessEntry];
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -1643,7 +1653,7 @@ describe("SettingsPage", () => {
       },
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return [];
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -1711,7 +1721,7 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: true,
@@ -1722,7 +1732,7 @@ describe("SettingsPage", () => {
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -1782,13 +1792,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "gemini_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -1867,13 +1877,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "gemini_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -1952,7 +1962,7 @@ describe("SettingsPage", () => {
       },
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") {
         return [
           {
@@ -2026,13 +2036,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -2188,7 +2198,7 @@ describe("SettingsPage", () => {
   it("announces blocked and stale provider readiness updates in the hidden status summary", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") {
         return [
           {
@@ -2247,7 +2257,7 @@ describe("SettingsPage", () => {
   it("demotes a stale active-provider 'ready' to Unchecked in the hidden status summary, matching its visible chip (fix pass: the sr-only rollup used to count raw status and could contradict the chip in the same panel)", async () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") {
         return [
           {
@@ -2286,13 +2296,13 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: false,
             source: "missing",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -2356,7 +2366,7 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
       // No saved credentials at all — the by-key credential-health list is empty.
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") {
         return [
           {
@@ -2393,7 +2403,8 @@ describe("SettingsPage", () => {
   it("cancels an in-flight provider readiness request when Settings unmounts", async () => {
     let resolveReadiness: (readiness: ProviderReadiness[]) => void = () => {};
     mockedInvoke.mockImplementation((cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return Promise.resolve([]);
+      if (cmd === "load_credential_presence_cmd")
+        return Promise.resolve(presenceAnswer([]));
       if (cmd === "get_provider_readiness_cmd") {
         return new Promise<ProviderReadiness[]>((resolve) => {
           resolveReadiness = resolve;
@@ -2475,13 +2486,13 @@ describe("SettingsPage", () => {
     // configured. The panel must instead show a neutral "Status unavailable".
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         throw new Error("readiness backend unreachable");
@@ -2594,7 +2605,7 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
@@ -2605,7 +2616,7 @@ describe("SettingsPage", () => {
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
@@ -2733,13 +2744,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openai_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -2806,13 +2817,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openai_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -2873,13 +2884,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openai_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -2935,13 +2946,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openai_api_key",
             present: true,
             source: "os_keychain",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -3018,13 +3029,13 @@ describe("SettingsPage", () => {
   }) => {
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key,
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -3090,13 +3101,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openai_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -3193,7 +3204,7 @@ describe("SettingsPage", () => {
       },
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -3234,7 +3245,7 @@ describe("SettingsPage", () => {
       },
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -3276,13 +3287,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -3334,7 +3345,7 @@ describe("SettingsPage", () => {
       },
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
       return undefined;
@@ -3361,13 +3372,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -3404,13 +3415,13 @@ describe("SettingsPage", () => {
     ];
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "google_service_account_path",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return readiness;
       if (cmd === "list_aws_profiles") return [];
@@ -3477,13 +3488,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "get_provider_readiness_cmd") {
@@ -3920,13 +3931,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") {
         return [
@@ -4351,13 +4362,13 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "list_aws_profiles") return [];
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "openrouter_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       return undefined;
@@ -4367,7 +4378,12 @@ describe("SettingsPage", () => {
     goToTab(/language model/i);
 
     await waitFor(() =>
-      expect(mockedInvoke).toHaveBeenCalledWith("load_credential_presence_cmd"),
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "load_credential_presence_cmd",
+        {
+          includeDiagnostics: true,
+        },
+      ),
     );
     const llmGroup = screen
       .getByRole("heading", { name: /LLM Provider/i, level: 3 })
@@ -4470,13 +4486,13 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "list_aws_profiles") return [];
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "groq_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "get_provider_readiness_cmd") {
@@ -4564,13 +4580,13 @@ describe("SettingsPage", () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "list_aws_profiles") return [];
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "groq_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       return undefined;
@@ -4634,13 +4650,13 @@ describe("SettingsPage", () => {
   it("uses a saved Gemini key for testing without hydrating it into the field", async () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "gemini_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "list_aws_profiles") return [];
@@ -4686,13 +4702,13 @@ describe("SettingsPage", () => {
   it("uses a saved Deepgram key for STT testing without hydrating it into the field", async () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "get_provider_readiness_cmd") {
@@ -5029,13 +5045,13 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "assemblyai_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "list_aws_profiles") return [];
@@ -5106,13 +5122,13 @@ describe("SettingsPage", () => {
   it("uses a saved Deepgram key for Aura TTS testing without re-entering it", async () => {
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           {
             key: "deepgram_api_key",
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "list_aws_profiles") return [];
@@ -5158,7 +5174,7 @@ describe("SettingsPage", () => {
     );
     resetStore({ saveSettings });
     mockedInvoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_credential_presence_cmd") return [];
+      if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
       if (cmd === "get_provider_readiness_cmd") return [];
       if (cmd === "list_aws_profiles") return [];
       if (cmd === "save_credential_cmd") return undefined;
@@ -5398,10 +5414,10 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           { key: "aws_access_key", present: true, source: "credentials_yaml" },
           { key: "aws_secret_key", present: true, source: "credentials_yaml" },
-        ];
+        ]);
       }
       if (cmd === "get_provider_readiness_cmd") return [];
       if (cmd === "list_aws_profiles") return [];
@@ -5511,7 +5527,7 @@ describe("SettingsPage", () => {
     });
     mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "load_credential_presence_cmd") {
-        return [
+        return presenceAnswer([
           { key: "aws_access_key", present: true, source: "credentials_yaml" },
           { key: "aws_secret_key", present: true, source: "credentials_yaml" },
           {
@@ -5519,7 +5535,7 @@ describe("SettingsPage", () => {
             present: true,
             source: "credentials_yaml",
           },
-        ];
+        ]);
       }
       if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback(args);
       if (cmd === "list_aws_profiles") return [];
@@ -5724,13 +5740,13 @@ describe("SettingsPage", () => {
       resetStore({ saveSettings });
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_presence_cmd") {
-          return [
+          return presenceAnswer([
             {
               key: "cerebras_api_key",
               present: true,
               source: "credentials_yaml",
             },
-          ];
+          ]);
         }
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
@@ -5837,13 +5853,13 @@ describe("SettingsPage", () => {
       ];
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_presence_cmd") {
-          return [
+          return presenceAnswer([
             {
               key: "cerebras_api_key",
               present: true,
               source: "credentials_yaml",
             },
-          ];
+          ]);
         }
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
@@ -5927,7 +5943,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "test_cerebras_connection_cmd") {
@@ -5974,7 +5990,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "list_cerebras_models_cmd") {
@@ -6027,13 +6043,13 @@ describe("SettingsPage", () => {
       ];
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_presence_cmd") {
-          return [
+          return presenceAnswer([
             {
               key: "sambanova_api_key",
               present: true,
               source: "credentials_yaml",
             },
-          ];
+          ]);
         }
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
@@ -6098,7 +6114,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "test_sambanova_connection_cmd") {
@@ -6152,7 +6168,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "save_credential_cmd") return undefined;
@@ -6527,13 +6543,13 @@ describe("SettingsPage", () => {
       ];
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_presence_cmd") {
-          return [
+          return presenceAnswer([
             {
               key: "openrouter_api_key",
               present: true,
               source: "credentials_yaml",
             },
-          ];
+          ]);
         }
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
@@ -6961,7 +6977,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "list_openai_compatible_llm_models_cmd") {
@@ -6996,7 +7012,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "list_openai_compatible_llm_models_cmd") {
@@ -7028,7 +7044,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "list_deepgram_models_cmd") return fixtureModels;
@@ -7065,7 +7081,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         return undefined;
@@ -7100,7 +7116,7 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === "load_credential_cmd")
           failPlaintextCredentialLoadback(args);
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "list_openai_compatible_llm_models_cmd") {
@@ -7382,7 +7398,7 @@ describe("SettingsPage", () => {
     it("renders a Go-to action only for a route-carrying (401) save error, and it navigates + focuses the field", async () => {
       mockedInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "save_settings_cmd") {
@@ -7415,7 +7431,7 @@ describe("SettingsPage", () => {
     it("renders no Go-to action for a non-route-carrying (technical/unknown) save error", async () => {
       mockedInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
-        if (cmd === "load_credential_presence_cmd") return [];
+        if (cmd === "load_credential_presence_cmd") return presenceAnswer([]);
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];
         if (cmd === "save_settings_cmd") {
@@ -7563,7 +7579,9 @@ describe("SettingsPage", () => {
       mockedInvoke.mockImplementation(async (cmd: string) => {
         if (cmd === "load_credential_cmd") failPlaintextCredentialLoadback();
         if (cmd === "load_credential_presence_cmd") {
-          return [{ key: "openai_api_key", present: true, source: "manual" }];
+          return presenceAnswer([
+            { key: "openai_api_key", present: true, source: "manual" },
+          ]);
         }
         if (cmd === "get_provider_readiness_cmd") {
           return [
@@ -7603,7 +7621,9 @@ describe("SettingsPage", () => {
         // presence instead of routing through T2's law would render
         // "Ready" here anyway.
         if (cmd === "load_credential_presence_cmd") {
-          return [{ key: "openai_api_key", present: true, source: "manual" }];
+          return presenceAnswer([
+            { key: "openai_api_key", present: true, source: "manual" },
+          ]);
         }
         if (cmd === "get_provider_readiness_cmd") return [];
         if (cmd === "list_aws_profiles") return [];

@@ -40,10 +40,7 @@ import {
   errorToMessage,
   notifyCredentialWarning,
 } from "../../utils/errorToMessage";
-import {
-  keychainUnavailableNoticeShown,
-  syncKeychainUnavailableNotice,
-} from "../../utils/keychainUnavailableNotice";
+import { syncKeychainUnavailableNotice } from "../../utils/keychainUnavailableNotice";
 import type { AcceleratorPreset } from "../../utils/openrouterCatalog";
 import Icon from "../Icon";
 import type { CredentialPresenceLookup } from "../ProviderReadinessPanel";
@@ -401,13 +398,10 @@ async function saveCredentialIfPresent(
 }
 
 /**
- * Presence rows. While the keychain-unavailable notice is up, read them with
- * diagnostics too, so the notice clears once the keychain is back.
+ * Presence rows. Every read carries the keychain-unavailable signal, so the
+ * notice shows whenever a read reports it and clears once one does not.
  */
 async function loadCredentialPresence(): Promise<CredentialPresence[]> {
-  if (!keychainUnavailableNoticeShown()) {
-    return invoke<CredentialPresence[]>("load_credential_presence_cmd");
-  }
   const response = await invoke<{
     presence: CredentialPresence[];
     keychain_unavailable: RuntimeDiagnostic | null;
