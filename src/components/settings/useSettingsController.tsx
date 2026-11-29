@@ -16,6 +16,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { safeInvoke as invoke } from "../../analytics/safeInvoke";
+import type { RuntimeDiagnostic } from "../../generated/runtimeDiagnostic";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { useAudioGraphStore } from "../../store";
 import type {
@@ -39,6 +40,7 @@ import {
   errorToMessage,
   notifyCredentialWarning,
 } from "../../utils/errorToMessage";
+import { syncKeychainUnavailableNotice } from "../../utils/keychainUnavailableNotice";
 import type { AcceleratorPreset } from "../../utils/openrouterCatalog";
 import Icon from "../Icon";
 import type { CredentialPresenceLookup } from "../ProviderReadinessPanel";
@@ -393,6 +395,19 @@ async function saveCredentialIfPresent(
 ): Promise<void> {
   if (!value.trim()) return;
   await useAudioGraphStore.getState().saveCredential(key, value);
+}
+
+/**
+ * Presence rows. Every read carries the keychain-unavailable signal, so the
+ * notice shows whenever a read reports it and clears once one does not.
+ */
+async function loadCredentialPresence(): Promise<CredentialPresence[]> {
+  const response = await invoke<{
+    presence: CredentialPresence[];
+    keychain_unavailable: RuntimeDiagnostic | null;
+  }>("load_credential_presence_cmd", { includeDiagnostics: true });
+  syncKeychainUnavailableNotice(response.keychain_unavailable);
+  return response.presence;
 }
 
 function credentialPresenceFromEntries(
@@ -2190,9 +2205,7 @@ export function useSettingsController() {
 
   const refreshCredentialPresence = async () => {
     try {
-      const presence = await invoke<CredentialPresence[]>(
-        "load_credential_presence_cmd",
-      );
+      const presence = await loadCredentialPresence();
       setProviderReadinessError(null);
       setCredentialPresence(credentialPresenceFromEntries(presence));
     } catch (e) {
@@ -2976,9 +2989,7 @@ export function useSettingsController() {
     // readback.
     (async () => {
       try {
-        const presence = await invoke<CredentialPresence[]>(
-          "load_credential_presence_cmd",
-        );
+        const presence = await loadCredentialPresence();
         if (!cancelled) {
           setCredentialPresence(credentialPresenceFromEntries(presence));
         }
