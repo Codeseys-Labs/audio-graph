@@ -925,6 +925,59 @@ impl FileMemoryRepository {
         self.data_root.as_deref()
     }
 
+    /// [`LocalMemoryRepository::upsert_live_assist_card`], unless
+    /// `abandoned` says the caller gave up on it once this write holds the
+    /// card files: asked under the same exclusion that guards the write, so
+    /// no resume can separate the check from the write. Returns whether it
+    /// wrote.
+    pub fn upsert_live_assist_card_unless(
+        &self,
+        session_id: &str,
+        card: &LiveAssistCardRecord,
+        abandoned: impl FnOnce() -> bool,
+    ) -> Result<bool, String> {
+        validate_live_assist_card(session_id, card)?;
+        let _write_guard = LIVE_ASSIST_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if abandoned() {
+            return Ok(false);
+        }
+        self.write_live_assist_card(session_id, card).map(|()| true)
+    }
+
+    /// Append `card` to the session's card audit and replace it in the
+    /// session's current cards; the caller holds `LIVE_ASSIST_WRITE_LOCK`.
+    fn write_live_assist_card(
+        &self,
+        session_id: &str,
+        card: &LiveAssistCardRecord,
+    ) -> Result<(), String> {
+        append_jsonl(
+            card,
+            &self.live_assist_audit_path(session_id)?,
+            "live assist card",
+        )?;
+
+        let current_path = self.live_assist_current_path(session_id)?;
+        let mut current: Vec<LiveAssistCardRecord> = load_json_array_or_empty(&current_path)?;
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|existing| existing.proposal.id == card.proposal.id)
+        {
+            *existing = card.clone();
+        } else {
+            current.push(card.clone());
+        }
+        current.sort_by(|a, b| {
+            a.proposal
+                .created_at_ms
+                .cmp(&b.proposal.created_at_ms)
+                .then(a.proposal.id.cmp(&b.proposal.id))
+        });
+        save_json(&current, &current_path)
+    }
+
     fn data_root(&self) -> Result<PathBuf, String> {
         match self.explicit_root() {
             Some(root) => {
@@ -1867,29 +1920,7 @@ impl LocalMemoryRepository for FileMemoryRepository {
         let _write_guard = LIVE_ASSIST_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        append_jsonl(
-            card,
-            &self.live_assist_audit_path(session_id)?,
-            "live assist card",
-        )?;
-
-        let current_path = self.live_assist_current_path(session_id)?;
-        let mut current: Vec<LiveAssistCardRecord> = load_json_array_or_empty(&current_path)?;
-        if let Some(existing) = current
-            .iter_mut()
-            .find(|existing| existing.proposal.id == card.proposal.id)
-        {
-            *existing = card.clone();
-        } else {
-            current.push(card.clone());
-        }
-        current.sort_by(|a, b| {
-            a.proposal
-                .created_at_ms
-                .cmp(&b.proposal.created_at_ms)
-                .then(a.proposal.id.cmp(&b.proposal.id))
-        });
-        save_json(&current, &current_path)
+        self.write_live_assist_card(session_id, card)
     }
 
     fn load_live_assist_card_audit(

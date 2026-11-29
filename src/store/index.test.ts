@@ -4416,6 +4416,53 @@ describe("AudioGraphStore", () => {
     expect(s.isChatLoading).toBe(false);
   });
 
+  it("shows no blocking reply for a turn the user cleared while it was in flight", async () => {
+    useAudioGraphStore.setState({ settings: selectableSettings() });
+    let reply: (response: unknown) => void = () => {};
+    let clearReturns: () => void = () => {};
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "start_streaming_chat") {
+        throw new Error("streaming unsupported by provider");
+      }
+      if (cmd === "send_chat_message") {
+        return new Promise((resolve) => {
+          reply = resolve;
+        });
+      }
+      if (cmd === "clear_chat_history") {
+        return new Promise<void>((resolve) => {
+          clearReturns = resolve;
+        });
+      }
+      return undefined;
+    });
+
+    const send = useAudioGraphStore.getState().sendChatMessage("old question");
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("send_chat_message", {
+        message: "old question",
+      }),
+    );
+    // Clear is pressed; the reply already on its way arrives before Clear
+    // returns.
+    const clearing = useAudioGraphStore.getState().clearChatHistory();
+    reply({
+      message: { role: "assistant", content: "the old reply" },
+      tokens_used: 1,
+    });
+    await send;
+    expect(
+      useAudioGraphStore
+        .getState()
+        .chatMessages.some((m) => m.content === "the old reply"),
+    ).toBe(false);
+    clearReturns();
+    await clearing;
+    const s = useAudioGraphStore.getState();
+    expect(s.chatMessages).toEqual([]);
+    expect(s.isChatLoading).toBe(false);
+  });
+
   it("shows a start the backend refused as cancelled instead of retrying it", async () => {
     const CANCELLED_DIAGNOSTIC = {
       kind: "runtime",

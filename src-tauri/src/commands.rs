@@ -3701,20 +3701,21 @@ impl Drop for ChatRequestRegistration {
 }
 
 /// Register a chat request's cancel token where clearing the chat finds it,
-/// with the history generation the request read, for as long as the
-/// returned guard lives. Called before the request's producer is spawned,
-/// so a clear can never land between the spawn and the registration. A
-/// clear that landed since the request read `history_generation` cancels it
-/// here: Clear bumps the generation before it cancels the registered
-/// requests, so one of the two sees the other.
+/// with the history generation the request read and whether it `speaks` its
+/// reply aloud, for as long as the returned guard lives. Called before the
+/// request's producer is spawned, so a clear can never land between the
+/// spawn and the registration. A clear that landed since the request read
+/// `history_generation` cancels it here: Clear bumps the generation before
+/// it cancels the registered requests, so one of the two sees the other.
 fn register_chat_request(
     state: &AppState,
     cancel: &tokio_util::sync::CancellationToken,
     history_generation: u64,
+    speaks: bool,
 ) -> ChatRequestRegistration {
     let key = state
         .chat_requests
-        .register(history_generation, cancel.clone());
+        .register(history_generation, speaks, cancel.clone());
     if chat_history_generation(state) != history_generation {
         cancel.cancel();
     }
@@ -3728,12 +3729,13 @@ fn register_chat_request(
 /// request that read an older one. A request not sent yet is never sent,
 /// and the reply of one already sent is discarded (best effort: a request
 /// the provider has already answered completes, and records nothing). A
-/// request that read the new generation is the next chat, and runs. Card
-/// answers are not chat requests and run on.
+/// request that read the new generation, or a newer one a later clear set,
+/// is a chat after this clear, and runs. Card answers are not chat requests
+/// and run on.
 fn clear_chat(
     history: &std::sync::RwLock<crate::state::ChatHistory>,
     chat_requests: &crate::state::ChatRequests,
-) {
+) -> crate::state::ClearedChats {
     let generation = {
         let mut history = history
             .write()
@@ -3743,10 +3745,14 @@ fn clear_chat(
     };
     #[cfg(test)]
     chat_stream_test::during_clear();
-    let cancelled = chat_requests.cancel_other_generations(generation);
-    if cancelled > 0 {
-        log::info!("Clearing the chat cancelled {cancelled} chat request(s) in flight");
+    let cleared = chat_requests.cancel_older_generations(generation);
+    if cleared.cancelled > 0 {
+        log::info!(
+            "Clearing the chat cancelled {} chat request(s) in flight",
+            cleared.cancelled
+        );
     }
+    cleared
 }
 
 /// Run `forward` only while the chat is still at `generation`, holding the
@@ -4166,7 +4172,9 @@ fn spawn_stream_task(
     // between the spawn and the registration. A clear that already landed
     // since this request read its history cancels it here.
     let cancel = tokio_util::sync::CancellationToken::new();
-    let chat_request = register_chat_request(state, &cancel, history_generation);
+    let speaks = settings.speak_aloud
+        && !matches!(settings.tts_provider, crate::settings::TtsProvider::None);
+    let chat_request = register_chat_request(state, &cancel, history_generation, speaks);
     state
         .stream_registry
         .register(request_id.clone(), cancel.clone());
@@ -4682,7 +4690,8 @@ pub async fn send_chat_message(
         // any other way (its reply, an error, a timeout, or the caller going
         // away), so no producer outlives it.
         let cancel = tokio_util::sync::CancellationToken::new();
-        let _chat_request = register_chat_request(state.inner(), &cancel, history_generation);
+        let _chat_request =
+            register_chat_request(state.inner(), &cancel, history_generation, false);
         let rx = stream_chat_with_request(request, cancel.clone());
         let _cancel_on_exit = cancel.drop_guard();
         // Chat history keeps neither turn of a call that did not complete.
@@ -4892,8 +4901,20 @@ pub async fn get_chat_history(state: State<'_, AppState>) -> AppResult<Vec<ChatM
 /// (see [`clear_chat`]).
 #[tauri::command]
 pub async fn clear_chat_history(state: State<'_, AppState>) -> AppResult<()> {
-    clear_chat(&state.chat_history, &state.chat_requests);
+    clear_chat_and_its_speech(state.inner());
     Ok(())
+}
+
+/// [`clear_chat`], then stop playback before returning when a chat it
+/// cancelled speaks aloud: that chat's consumer cancels its own speech only
+/// once it sees the clear, and audio of clauses already sent to the TTS
+/// provider could play meanwhile. Playback stays silenced until the next
+/// utterance opens the player; text already sent to the provider is still
+/// synthesized there (it cannot be recalled), and its audio is dropped.
+fn clear_chat_and_its_speech(state: &AppState) {
+    if clear_chat(&state.chat_history, &state.chat_requests).speaking {
+        state.audio_player.cancel();
+    }
 }
 
 /// Strip the canned question-proposal prefix to recover the raw question text
@@ -6657,17 +6678,28 @@ fn finalize_card_answer(
             card.updated_at_ms = unix_millis();
             #[cfg(test)]
             card_finalize_test::stall(&ctx.card_id, card_finalize_test::StallPoint::BeforeWrite);
-            // Checked again right before the write: an attempt that gave up
-            // while this worker read the card writes nothing. A write already
-            // inside its final system call cannot be recalled.
-            if abandoned.load(Ordering::SeqCst) {
-                return Err(llm_internal_diagnostic());
-            }
+            // Checked again once this write holds the card files, under the
+            // exclusion every card write takes: an attempt that gave up while
+            // this worker read the card, or waited for another card's write,
+            // writes nothing. A write already past that check cannot be
+            // recalled.
+            let written = FileMemoryRepository::user_data().upsert_live_assist_card_unless(
+                &ctx.session_id,
+                &card,
+                || {
+                    #[cfg(test)]
+                    card_finalize_test::stall(
+                        &ctx.card_id,
+                        card_finalize_test::StallPoint::HoldingTheCardFiles,
+                    );
+                    abandoned.load(Ordering::SeqCst)
+                },
+            );
             // The write error names the session's file path, so only a fixed
             // message is logged.
-            match FileMemoryRepository::user_data().upsert_live_assist_card(&ctx.session_id, &card)
-            {
-                Ok(()) => {
+            match written {
+                Ok(false) => Err(llm_internal_diagnostic()),
+                Ok(true) => {
                     // Announced only into its own session, under the session
                     // lock a rotation takes, so no rotation lands between the
                     // check and the event.
@@ -6676,6 +6708,8 @@ fn finalize_card_answer(
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if *live == ctx.session_id {
+                        #[cfg(test)]
+                        card_finalize_test::announcing();
                         events::emit_or_log(app, events::AGENT_CARD_UPDATE, card);
                     }
                     Ok(())
@@ -6791,7 +6825,8 @@ async fn finish_card_answer(
 }
 
 /// Test-only: hold one card's finalization at one point of it, as a stalled
-/// filesystem would: at its start, or right before it writes the card.
+/// filesystem would: at its start, right before it writes the card, or
+/// while its write holds the card files.
 #[cfg(test)]
 mod card_finalize_test {
     use std::collections::HashMap;
@@ -6801,6 +6836,7 @@ mod card_finalize_test {
     pub(super) enum StallPoint {
         Start,
         BeforeWrite,
+        HoldingTheCardFiles,
     }
 
     /// Per card: where it stalls, the stall's release, a sender told once
@@ -6864,6 +6900,22 @@ mod card_finalize_test {
             .as_mut()
             .and_then(|stalled| stalled.remove(card_id));
         drop(finished);
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static ANNOUNCING: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Run `hook` in the next finalization right before it announces its
+    /// card, while it holds the session lock.
+    pub(super) fn arm_announcing(hook: impl FnOnce() + Send + 'static) {
+        *ANNOUNCING.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(hook));
+    }
+
+    pub(super) fn announcing() {
+        let hook = ANNOUNCING.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -30511,7 +30563,7 @@ mod tests {
             history.read().unwrap().generation()
         };
         let old = CancellationToken::new();
-        let old_key = requests.register(generation(&history), old.clone());
+        let old_key = requests.register(generation(&history), false, old.clone());
         let fresh = CancellationToken::new();
         let fresh_key = std::sync::Arc::new(std::sync::Mutex::new(None));
         chat_stream_test::arm_during_clear({
@@ -30519,7 +30571,8 @@ mod tests {
                 (requests.clone(), fresh.clone(), Arc::clone(&fresh_key));
             let history_generation = generation(&history) + 1;
             move || {
-                *fresh_key.lock().unwrap() = Some(requests.register(history_generation, fresh));
+                *fresh_key.lock().unwrap() =
+                    Some(requests.register(history_generation, false, fresh));
             }
         });
         clear_chat(&history, &requests);
@@ -30537,6 +30590,90 @@ mod tests {
                 .expect("registered during the clear"),
         );
         assert!(requests.is_empty());
+    }
+
+    /// A clear that resumes after a newer clear never cancels the chat
+    /// registered after that newer one: it cancels only the chats older than
+    /// the generation it set itself (#584 re-check, point 1).
+    #[test]
+    fn an_older_clear_never_cancels_a_chat_a_newer_clear_let_run() {
+        // The clear hook is process-wide: the chat tests that clear hold this.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let history = Arc::new(std::sync::RwLock::new(crate::state::ChatHistory::default()));
+        let requests = crate::state::ChatRequests::default();
+        let newest = CancellationToken::new();
+        let newest_key = Arc::new(std::sync::Mutex::new(None));
+        // Clear A has set its generation and pauses before it cancels: Clear
+        // B runs whole, and the next chat registers at B's generation.
+        chat_stream_test::arm_during_clear({
+            let (history, requests, newest, newest_key) = (
+                Arc::clone(&history),
+                requests.clone(),
+                newest.clone(),
+                Arc::clone(&newest_key),
+            );
+            move || {
+                clear_chat(&history, &requests);
+                let generation = history.read().unwrap().generation();
+                *newest_key.lock().unwrap() = Some(requests.register(generation, false, newest));
+            }
+        });
+        clear_chat(&history, &requests);
+        assert!(
+            !newest.is_cancelled(),
+            "the chat after the newer clear runs"
+        );
+        requests.finish(
+            newest_key
+                .lock()
+                .unwrap()
+                .take()
+                .expect("registered after the newer clear"),
+        );
+        assert!(requests.is_empty());
+    }
+
+    /// A clear that cancels a chat speaking aloud stops playback before it
+    /// returns; one that cancels only silent chats leaves playback alone
+    /// (#584 re-check, point 3).
+    #[test]
+    fn a_clear_stops_playback_only_when_a_chat_it_cancelled_speaks() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("clear-stops-speech");
+        let _guard = HomeGuard::set(&dir);
+        let state = AppState::new();
+        let generation = || chat_history_generation(&state);
+
+        let silent = CancellationToken::new();
+        let silent_key = state
+            .chat_requests
+            .register(generation(), false, silent.clone());
+        clear_chat_and_its_speech(&state);
+        assert!(silent.is_cancelled());
+        assert!(
+            !state.audio_player.is_cancelled(),
+            "a silent chat's clear leaves playback alone"
+        );
+
+        let speaking = CancellationToken::new();
+        let speaking_key = state
+            .chat_requests
+            .register(generation(), true, speaking.clone());
+        clear_chat_and_its_speech(&state);
+        assert!(speaking.is_cancelled());
+        assert!(
+            state.audio_player.is_cancelled(),
+            "playback stops before the clear returns"
+        );
+
+        state.chat_requests.finish(silent_key);
+        state.chat_requests.finish(speaking_key);
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A speech sink that records what it was asked to say and how it ended.
@@ -31103,6 +31240,161 @@ mod tests {
         let card = existing_live_assist_card(&session_id, card_id).expect("the card");
         assert!(card.answer.is_none(), "the abandoned write wrote no answer");
         card_finalize_test::finished(card_id);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two cards of one session: the first card's write stalls while it
+    /// holds the card files and its attempt gives up. The second card's
+    /// write waits for the files rather than overlap it, and the first,
+    /// resumed, writes nothing once it was abandoned (#584 re-check, point
+    /// 5).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stalled_card_write_neither_overlaps_another_card_nor_writes_once_abandoned() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-two-cards-one-session");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let (stalled_card, other_card) = ("stalled-card", "other-card");
+        for card_id in [stalled_card, other_card] {
+            let seed = answer_engine_test_card(
+                card_id,
+                &session_id,
+                events::AgentProposalKind::Question,
+                Some(events::SignalGrade::Strong),
+                vec!["span-1".to_string()],
+            );
+            FileMemoryRepository::user_data()
+                .upsert_live_assist_card(&session_id, &seed)
+                .expect("seed the card");
+        }
+
+        let (release, stalled) = crossbeam_channel::bounded::<()>(1);
+        let (reached_tx, reached) = crossbeam_channel::unbounded::<()>();
+        let (finished_tx, _finished) = crossbeam_channel::bounded::<()>(0);
+        card_finalize_test::arm(
+            stalled_card,
+            card_finalize_test::StallPoint::HoldingTheCardFiles,
+            stalled,
+            reached_tx,
+            finished_tx,
+        );
+        let finalize = |card_id: &'static str, abandoned: Arc<std::sync::atomic::AtomicBool>| {
+            let session_id = session_id.clone();
+            let app_handle = crate::speech::shared_test_app_handle();
+            std::thread::spawn(move || {
+                finalize_card_answer(
+                    &app_handle,
+                    &answer_engine_context(&session_id, card_id, false),
+                    events::CardAnswerStatus::Answered,
+                    format!("the answer of {card_id}"),
+                    Some("stop".to_string()),
+                    None,
+                    None,
+                    &abandoned,
+                )
+            })
+        };
+        let stalled_abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalled_write = finalize(stalled_card, Arc::clone(&stalled_abandoned));
+        reached
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the first write holds the card files");
+        let other_write = finalize(
+            other_card,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        // The first attempt gives up, as its bound would; then its write
+        // resumes.
+        stalled_abandoned.store(true, Ordering::SeqCst);
+        release.send(()).expect("resume the stalled write");
+        assert_eq!(
+            stalled_write.join().expect("the stalled write returns"),
+            Err(llm_internal_diagnostic())
+        );
+        assert_eq!(
+            other_write.join().expect("the other write returns"),
+            Ok(()),
+            "the other card's write waited for the files and succeeded"
+        );
+        let stalled = existing_live_assist_card(&session_id, stalled_card).expect("the card");
+        assert!(
+            stalled.answer.is_none(),
+            "the abandoned write wrote no answer"
+        );
+        let other = existing_live_assist_card(&session_id, other_card).expect("the card");
+        assert_eq!(
+            other.answer.map(|answer| answer.text),
+            Some(format!("the answer of {other_card}"))
+        );
+        card_finalize_test::finished(stalled_card);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A written card answer is announced only into its own session, and
+    /// while it holds the session lock a rotation takes, so no rotation can
+    /// land between that check and the event (#550; the emit had no test).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_card_answer_is_announced_while_it_holds_the_session_lock() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("card-answer-announced-under-lock");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let card_id = "announced-card";
+        let seed = answer_engine_test_card(
+            card_id,
+            &session_id,
+            events::AgentProposalKind::Question,
+            Some(events::SignalGrade::Strong),
+            vec!["span-1".to_string()],
+        );
+        FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&session_id, &seed)
+            .expect("seed the card");
+        let ctx = answer_engine_context(&session_id, card_id, false);
+        let rotation_waits = Arc::new(std::sync::Mutex::new(None));
+        card_finalize_test::arm_announcing({
+            let (live_session, rotation_waits) =
+                (Arc::clone(&ctx.live_session), Arc::clone(&rotation_waits));
+            move || {
+                *rotation_waits.lock().unwrap() = Some(live_session.try_write().is_err());
+            }
+        });
+        let written = finalize_card_answer(
+            &crate::speech::shared_test_app_handle(),
+            &ctx,
+            events::CardAnswerStatus::Answered,
+            "the answer".to_string(),
+            Some("stop".to_string()),
+            None,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        assert_eq!(written, Ok(()));
+        assert_eq!(
+            *rotation_waits.lock().unwrap(),
+            Some(true),
+            "the card is announced while a rotation would wait for it"
+        );
 
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(dir);

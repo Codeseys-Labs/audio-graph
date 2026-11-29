@@ -3506,6 +3506,15 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     lastChatTurnId += 1;
     const turnId = `chat-turn-${lastChatTurnId}`;
     const clearsAtSend = chatClears;
+    // Nothing that arrives after a Clear press is shown for this turn, on
+    // the streaming path or the blocking one: the backend cannot recall a
+    // reply already on its way when Clear lands.
+    const cleared = () => chatClears !== clearsAtSend;
+    const dropClearedTurn = () =>
+      set((state) => ({
+        chatMessages: state.chatMessages.filter((m) => m.turnId !== turnId),
+        ...releaseChatTurn(state, turnId),
+      }));
     const userMsg: ChatThreadMessage = { role: "user", content: message };
     const assistantPlaceholder: ChatThreadMessage = {
       role: "assistant",
@@ -3542,7 +3551,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
 
     const flushDeltas = () => {
       flushTimer = null;
-      if (requestId === null || pendingDelta.length === 0) return;
+      if (requestId === null || pendingDelta.length === 0 || cleared()) return;
       const delta = pendingDelta;
       const finishReason = latestFinishReason;
       pendingDelta = "";
@@ -3569,6 +3578,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     const applyTerminal = () => {
       const current = terminal;
       if (current === null || current.event === "delta") return;
+      if (cleared()) return dropClearedTurn();
       // Drain queued deltas first so the assistant message reflects everything
       // received before finalizing with the authoritative full_text.
       drainNow();
@@ -3579,6 +3589,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
 
     const channel = new Channel<ChatStreamEvent>();
     channel.onmessage = (msg) => {
+      if (cleared()) {
+        if (msg.event !== "delta") dropClearedTurn();
+        return;
+      }
       if (msg.event === "delta") {
         pendingDelta += msg.data.delta;
         if (msg.data.finish_reason) latestFinishReason = msg.data.finish_reason;
@@ -3629,11 +3643,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       channel.onmessage = () => {};
       // Never retry a send the user cleared meanwhile, or one the backend
       // refused because the chat was cleared before it was sent.
-      if (chatClears !== clearsAtSend) {
-        set((state) => ({
-          chatMessages: state.chatMessages.filter((m) => m.turnId !== turnId),
-          ...releaseChatTurn(state, turnId),
-        }));
+      if (cleared()) {
+        dropClearedTurn();
         return;
       }
       const startDiagnostic =
@@ -3662,6 +3673,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const response = await invoke<ChatResponse>("send_chat_message", {
         message,
       });
+      if (cleared()) {
+        dropClearedTurn();
+        return;
+      }
       set((state) => ({
         chatMessages: replaceChatTurn(
           state.chatMessages,
@@ -3671,6 +3686,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         ...releaseChatTurn(state, turnId),
       }));
     } catch (e) {
+      if (cleared()) {
+        dropClearedTurn();
+        return;
+      }
       // A failed LLM call rejects with the closed diagnostic; it renders
       // through the same failed-turn bubble as a failed stream.
       const diagnostic = parseRuntimeDiagnosticAppError(e)?.diagnostic;
@@ -3937,6 +3956,11 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   sessionsLoading: false,
   loadedSessionId: null,
   liveSessionId: null,
+  sessionRotationsIssued: 0,
+  issueNewSession: () =>
+    set((state) => ({
+      sessionRotationsIssued: state.sessionRotationsIssued + 1,
+    })),
   // Invariant: `pendingFinalizingSession` names the session whose data is
   // resident in the global store after Stop; any action that replaces or
   // clears that data must clear it.

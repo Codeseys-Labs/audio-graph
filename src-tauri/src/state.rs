@@ -141,17 +141,44 @@ pub struct ChatRequests {
 #[derive(Default)]
 struct ChatRequestEntries {
     next_key: u64,
-    entries: HashMap<u64, (u64, tokio_util::sync::CancellationToken)>,
+    entries: HashMap<u64, ChatRequestEntry>,
+}
+
+struct ChatRequestEntry {
+    generation: u64,
+    speaks: bool,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// What clearing the chat cancelled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClearedChats {
+    pub cancelled: usize,
+    /// One of them speaks its reply aloud.
+    pub speaking: bool,
 }
 
 impl ChatRequests {
     /// Register `cancel` for a request that read the history at
-    /// `generation`. Returns the key [`Self::finish`] removes it by.
-    pub fn register(&self, generation: u64, cancel: tokio_util::sync::CancellationToken) -> u64 {
+    /// `generation`, and `speaks` its reply aloud or not. Returns the key
+    /// [`Self::finish`] removes it by.
+    pub fn register(
+        &self,
+        generation: u64,
+        speaks: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> u64 {
         let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let key = registry.next_key;
         registry.next_key += 1;
-        registry.entries.insert(key, (generation, cancel));
+        registry.entries.insert(
+            key,
+            ChatRequestEntry {
+                generation,
+                speaks,
+                cancel,
+            },
+        );
         key
     }
 
@@ -171,27 +198,31 @@ impl ChatRequests {
             .is_empty()
     }
 
-    /// Cancel and drop every request that read a generation other than
-    /// `generation`, the one a clear just set. Returns how many.
-    pub fn cancel_other_generations(&self, generation: u64) -> usize {
-        let cancelled: Vec<_> = {
+    /// Cancel and drop every request that read a generation older than
+    /// `generation`, the one a clear set. One that read it, or a newer one a
+    /// later clear set, is a chat after that clear and runs: a clear that
+    /// resumes after a newer one never cancels the newer one's chats.
+    pub fn cancel_older_generations(&self, generation: u64) -> ClearedChats {
+        let cancelled: Vec<ChatRequestEntry> = {
             let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let stale: Vec<u64> = registry
                 .entries
                 .iter()
-                .filter(|(_, (read, _))| *read != generation)
+                .filter(|(_, entry)| entry.generation < generation)
                 .map(|(key, _)| *key)
                 .collect();
             stale
                 .into_iter()
                 .filter_map(|key| registry.entries.remove(&key))
-                .map(|(_, cancel)| cancel)
                 .collect()
         };
-        for cancel in &cancelled {
-            cancel.cancel();
+        for entry in &cancelled {
+            entry.cancel.cancel();
         }
-        cancelled.len()
+        ClearedChats {
+            cancelled: cancelled.len(),
+            speaking: cancelled.iter().any(|entry| entry.speaks),
+        }
     }
 }
 

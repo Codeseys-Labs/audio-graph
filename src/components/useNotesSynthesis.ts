@@ -35,8 +35,11 @@ interface SynthesizedNotes {
 
 /**
  * Whether notes made for `sessionId` belong to the window's live session:
- * the one it rotated to (`liveSessionId`), or, before any rotation, the one
- * it started with.
+ * the one it rotated to (`liveSessionId`), or, before any rotation in this
+ * window (after a load or a reload, `liveSessionId` is null), whatever
+ * session the backend made them for: it makes notes only for its live
+ * session, and a synthesis in flight at a New Session is dropped (see
+ * `sessionRotationsIssued`).
  */
 function forLiveSession(
   sessionId: string,
@@ -113,8 +116,15 @@ export function useNotesSynthesis(): NotesSynthesisController {
     }
     setLoading(true);
     setError(null);
+    // A New Session issued while this runs retires it: its notes, or its
+    // error, are dropped whenever they arrive, even before the rotation's
+    // reply names the new session.
+    const rotations = useAudioGraphStore.getState().sessionRotationsIssued;
+    const retired = () =>
+      useAudioGraphStore.getState().sessionRotationsIssued !== rotations;
     try {
       const notes = await invoke<SynthesizedNotes>("synthesize_notes");
+      if (retired()) return;
       setMade({
         result: {
           markdown: notes.markdown,
@@ -125,6 +135,7 @@ export function useNotesSynthesis(): NotesSynthesisController {
         sessionId: notes.session_id,
       });
     } catch (e) {
+      if (retired()) return;
       setError(errorToMessage(e));
     } finally {
       setLoading(false);

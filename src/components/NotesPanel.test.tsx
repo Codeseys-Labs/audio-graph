@@ -283,6 +283,35 @@ describe("NotesPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("drops notes in flight when New Session is issued, even before its reply names the new session", async () => {
+    let deliver: (notes: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+    );
+    render(<NotesPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: /synthesize notes/i }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("synthesize_notes"),
+    );
+    // New Session is pressed; its rotation has not replied yet, so the
+    // window still names no live session.
+    act(() => useAudioGraphStore.getState().issueNewSession());
+    await act(async () => {
+      deliver({
+        markdown: "Notes of the session being left",
+        session_id: "session-a",
+      });
+    });
+    expect(useAudioGraphStore.getState().liveSessionId).toBeNull();
+    expect(
+      screen.queryByText(/Notes of the session being left/),
+    ).not.toBeInTheDocument();
+  });
+
   it("announces provider readiness errors in the active language", async () => {
     await i18n.changeLanguage("pt");
     resetStore({ settings: null });

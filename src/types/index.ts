@@ -3457,6 +3457,8 @@ export interface AudioGraphStore {
    * rotation names the live session it rotated to.
    */
   resetSessionView: (liveSessionId?: string) => void;
+  /** Count a New Session press, before its rotation is sent (#550). */
+  issueNewSession: () => void;
   loadSampleSessionPreview: (language?: string) => void;
   /**
    * Fetch the session seek-timeline for `sessionId` from the backend fold and
@@ -3786,6 +3788,12 @@ export interface AudioGraphStore {
    * synthesized notes) are taken only for this session (#550).
    */
   liveSessionId: string | null;
+  /**
+   * The New Session presses this window has issued. A notes synthesis in
+   * flight at one is retired: its result is dropped whenever it arrives,
+   * even before the rotation's reply names the new session (#550).
+   */
+  sessionRotationsIssued: number;
   /**
    * The optimistic "finalizing" row for the just-stopped session (SHELL-R2,
    * plan §R2, ADR-0046), or `null` when no capture has stopped yet this session
