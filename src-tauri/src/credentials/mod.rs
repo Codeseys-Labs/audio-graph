@@ -469,19 +469,10 @@ struct CredentialMigrationState {
     /// Native writes supersede these legacy file entries until cleanup succeeds.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     superseded_keys: BTreeSet<String>,
-    /// Saved to the file while the keychain was unavailable, so the file holds
-    /// a newer value than any keychain copy until a load copies it across.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    file_fallback_keys: BTreeSet<String>,
 }
 
 impl CredentialMigrationState {
-    const FIELDS: &'static [&'static str] = &[
-        "migrated_keys",
-        "deleted_keys",
-        "superseded_keys",
-        "file_fallback_keys",
-    ];
+    const FIELDS: &'static [&'static str] = &["migrated_keys", "deleted_keys", "superseded_keys"];
 }
 
 impl std::fmt::Debug for CredentialStore {
@@ -636,7 +627,6 @@ impl CredentialMigrationState {
     fn mark_migrated(&mut self, key: &str) {
         if is_allowed_key(key) {
             self.deleted_keys.remove(key);
-            self.file_fallback_keys.remove(key);
             self.migrated_keys.insert(key.to_string());
         }
     }
@@ -644,7 +634,6 @@ impl CredentialMigrationState {
     fn mark_deleted(&mut self, key: &str) {
         if is_allowed_key(key) {
             self.migrated_keys.remove(key);
-            self.file_fallback_keys.remove(key);
             self.deleted_keys.insert(key.to_string());
         }
     }
@@ -659,10 +648,9 @@ impl CredentialMigrationState {
         }
     }
 
-    /// A file-fallback write keeps its marker: its keychain copy is stale.
     fn mark_present_keys(&mut self, store: &CredentialStore) {
         for &key in ALLOWED_CREDENTIAL_KEYS {
-            if store.is_present(key).unwrap_or(false) && !self.file_fallback_keys.contains(key) {
+            if store.is_present(key).unwrap_or(false) {
                 self.mark_migrated(key);
             }
         }
@@ -692,7 +680,6 @@ impl CredentialMigrationState {
                 self.migrated_keys.remove(key);
                 self.deleted_keys.remove(key);
                 self.superseded_keys.remove(key);
-                self.file_fallback_keys.insert(key.to_owned());
             }
         }
     }
@@ -943,9 +930,31 @@ impl CredentialMigrationStateBackend {
         })
     }
 
+    fn mark_imported_keys(&self, keys: &[&str]) -> Result<(), LegacyCredentialError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.update(|state| {
+            for key in keys {
+                state.mark_migrated(key);
+            }
+            Ok(())
+        })
+    }
+
     fn mark_store_snapshot(&self, store: &CredentialStore) -> Result<(), LegacyCredentialError> {
         self.update(|state| {
             state.mark_store_snapshot(store);
+            Ok(())
+        })
+    }
+
+    fn mark_present_keys(&self, store: &CredentialStore) -> Result<(), LegacyCredentialError> {
+        if store.present_count() == 0 {
+            return Ok(());
+        }
+        self.update(|state| {
+            state.mark_present_keys(store);
             Ok(())
         })
     }
@@ -1215,33 +1224,14 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
 
         match self.keychain.load() {
             Ok(mut store) => {
-                let mut state = self.state.load()?;
+                let state = self.state.load()?;
                 state.clear_deleted_keys(&mut store)?;
                 let mut key_sources =
                     credential_source_map_from_store(&store, self.keychain.source_label());
-                // A failed import still reads from the file: in pure keychain
-                // mode that is the legacy file, not a fallback.
-                let unimported = if self.fallback_to_yaml {
-                    "file_fallback"
-                } else {
-                    self.yaml.source_label()
-                };
-                let file_store = self.yaml.load_secondary();
-                self.promote_file_fallback_writes(
-                    &mut store,
-                    &mut state,
-                    file_store.as_ref().ok(),
-                    &mut key_sources,
-                    unimported,
-                )?;
-                if store.present_count() > 0 {
-                    self.record(
-                        &mut state,
-                        "Credential presence bookkeeping deferred",
-                        |state| state.mark_present_keys(&store),
-                    );
+                if let Err(error) = self.state.mark_present_keys(&store) {
+                    log::warn!("Credential presence bookkeeping deferred: {error}");
                 }
-                let mut file_store = match file_store {
+                let mut file_store = match self.yaml.load_secondary() {
                     Ok(file_store) => file_store,
                     Err(warning) => {
                         let mut snapshot = CredentialSnapshot::with_key_sources(
@@ -1264,20 +1254,19 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
                 let imported_keys =
                     self.keychain
                         .import_missing_from_yaml(&mut store, &file_store, &state)?;
-                if !imported_keys.is_empty() {
-                    self.record(
-                        &mut state,
-                        "Credential import bookkeeping deferred",
-                        |state| {
-                            for key in &imported_keys {
-                                state.mark_migrated(key);
-                            }
-                        },
-                    );
+                if let Err(error) = self.state.mark_imported_keys(&imported_keys) {
+                    log::warn!("Credential import bookkeeping deferred: {error}");
                 }
                 for key in imported_keys {
                     key_sources.insert(key, "imported_file");
                 }
+                // A failed import still reads from the file: in pure keychain
+                // mode that is the legacy file, not a fallback.
+                let unimported = if self.fallback_to_yaml {
+                    "file_fallback"
+                } else {
+                    self.yaml.source_label()
+                };
                 for &key in ALLOWED_CREDENTIAL_KEYS {
                     if store.is_present(key)? {
                         key_sources.entry(key).or_insert(unimported);
@@ -1315,94 +1304,11 @@ impl<S: KeychainStore> DefaultCredentialBackend<S> {
         }
     }
 
-    /// Apply `change` to this load's view of the state and to the state file,
-    /// so the rest of the load decides on what it has just recorded.
-    fn record(
-        &self,
-        state: &mut CredentialMigrationState,
-        deferred: &str,
-        change: impl Fn(&mut CredentialMigrationState),
-    ) {
-        change(state);
-        if let Err(error) = self.state.update(|disk| {
-            change(disk);
-            Ok(())
-        }) {
-            log::warn!("{deferred}: {error}");
-        }
-    }
-
-    /// A value saved to the file while the keychain was unavailable is newer
-    /// than the keychain's copy: serve it, and copy it into the keychain so the
-    /// stale copy cannot win later. While the file cannot be read the key is
-    /// missing, never stale. A file that no longer holds the key leaves the
-    /// keychain's value standing.
-    fn promote_file_fallback_writes(
-        &self,
-        store: &mut CredentialStore,
-        state: &mut CredentialMigrationState,
-        file_store: Option<&CredentialStore>,
-        key_sources: &mut BTreeMap<&'static str, &'static str>,
-        unimported: &'static str,
-    ) -> Result<(), LegacyCredentialError> {
-        for &key in ALLOWED_CREDENTIAL_KEYS {
-            if !state.file_fallback_keys.contains(key) || state.is_deleted(key) {
-                continue;
-            }
-            let Some(file_store) = file_store else {
-                set_field(store, key, None)?;
-                key_sources.remove(key);
-                continue;
-            };
-            let Some(newer) = file_store
-                .get(key)?
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            else {
-                self.record(state, "Credential fallback bookkeeping deferred", |state| {
-                    state.file_fallback_keys.remove(key);
-                });
-                continue;
-            };
-            set_field(store, key, Some(newer.to_owned()))?;
-            match self.keychain.set(key, newer) {
-                Ok(()) => {
-                    self.record(state, "Credential fallback bookkeeping deferred", |state| {
-                        state.mark_migrated(key)
-                    });
-                    key_sources.insert(key, "imported_file");
-                }
-                Err(error) => {
-                    log::warn!("Credential fallback import deferred: {error}");
-                    key_sources.insert(key, unimported);
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn load_filtered_yaml_fallback(&self) -> Result<CredentialStore, LegacyCredentialError> {
         let mut store = self.yaml.load()?;
         let state = self.state.load()?;
         state.clear_tracked_keys(&mut store)?;
         Ok(store)
-    }
-
-    fn save_to_file_fallback(
-        &self,
-        key: &str,
-        value: &str,
-        keychain_error: LegacyCredentialError,
-    ) -> Result<Option<LegacyCredentialError>, LegacyCredentialError> {
-        log::warn!(
-            "OS credential store unavailable; saving to YAML credential fallback: {keychain_error}"
-        );
-        self.yaml.set(key, value)?;
-        let mut fallback_store = CredentialStore::default();
-        set_field(&mut fallback_store, key, Some(value.trim().to_string()))?;
-        self.state
-            .mark_file_fallback_store(&fallback_store)
-            .map(|()| None)
     }
 
     /// Collect plaintext `credentials.yaml` values that should OVERRIDE the
@@ -1529,16 +1435,6 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
                 if state.is_deleted(key) {
                     return Ok(None);
                 }
-                if state.file_fallback_keys.contains(key) {
-                    // Saved to the file while the keychain was unavailable:
-                    // newer than the keychain's copy, which must not stand in.
-                    let Ok(file) = self.yaml.load_secondary() else {
-                        return Ok(None);
-                    };
-                    if let Some(newer) = file.get(key)?.map(str::trim).filter(|v| !v.is_empty()) {
-                        return Ok(Some(newer.to_owned()));
-                    }
-                }
                 // An existing native value only takes a file override after migration.
                 // A missing native value only imports an untracked file entry.
                 let migrated = state.migrated_keys.contains(key);
@@ -1565,12 +1461,6 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
         self.set_with_warning(key, value)?.map_or(Ok(()), Err)
     }
 
-    /// A save reported as done, with or without a warning, is never undone by
-    /// a later load. A load copies a file-fallback write over the keychain's
-    /// value, so that marker is retired before the keychain write, and a save
-    /// that cannot retire it fails with nothing changed. A save whose
-    /// bookkeeping fails succeeds with a warning only once the file can no
-    /// longer serve an older value over it.
     fn set_with_warning(
         &self,
         key: &str,
@@ -1580,24 +1470,12 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
         if self.file_backend {
             return self.yaml.set(key, value).map(|()| None);
         }
-        let saving = !value.trim().is_empty();
-        let mut was_deleted = false;
-        let mut retired_marker = false;
-        if saving {
-            let state = self.state.load()?;
-            was_deleted = state.is_deleted(key);
-            if state.file_fallback_keys.contains(key) {
-                self.state.update(|state| {
-                    state.mark_migrated(key);
-                    Ok(())
-                })?;
-                retired_marker = true;
-            }
-        }
         match self.keychain.set(key, value) {
-            Ok(()) if !saving => Ok(None),
+            Ok(()) if value.trim().is_empty() => Ok(None),
             Ok(()) => {
+                let mut was_deleted = false;
                 if let Err(error) = self.state.update(|state| {
+                    was_deleted = state.is_deleted(key);
                     state.mark_migrated(key);
                     state.superseded_keys.insert(key.to_owned());
                     Ok(())
@@ -1609,34 +1487,28 @@ impl<S: KeychainStore> CredentialBackend for DefaultCredentialBackend<S> {
                         return Err(error);
                     }
                     log::warn!("Credential saved without migration bookkeeping: {error}");
-                    // Without the superseded mark only a cleared file entry keeps a
-                    // later load from serving the file's older value over this one.
-                    return match self.yaml.clear_key(key) {
-                        Ok(()) => Ok(Some(error)),
-                        Err(_) => Err(LegacyCredentialError(Code::LegacyCleanupRequired)),
+                    let warning = if self.yaml.clear_key(key).is_err() {
+                        LegacyCredentialError(Code::LegacyCleanupRequired)
+                    } else {
+                        error
                     };
+                    return Ok(Some(warning));
                 }
                 self.finish_superseded(key);
                 Ok(None)
             }
-            Err(e) => {
-                let saved = if self.fallback_to_yaml {
-                    self.save_to_file_fallback(key, value, e)
-                } else {
-                    Err(e)
-                };
-                if saved.is_err()
-                    && retired_marker
-                    && let Err(error) = self.state.update(|state| {
-                        state.migrated_keys.remove(key);
-                        state.file_fallback_keys.insert(key.to_owned());
-                        Ok(())
-                    })
-                {
-                    log::warn!("Credential fallback marker not restored: {error}");
-                }
-                saved
+            Err(e) if self.fallback_to_yaml => {
+                log::warn!(
+                    "OS credential store unavailable; saving to YAML credential fallback: {e}"
+                );
+                self.yaml.set(key, value)?;
+                let mut fallback_store = CredentialStore::default();
+                set_field(&mut fallback_store, key, Some(value.trim().to_string()))?;
+                self.state
+                    .mark_file_fallback_store(&fallback_store)
+                    .map(|()| None)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -2332,16 +2204,11 @@ mod tests {
 
         fs::write(&path, &malformed).unwrap();
         fs::create_dir(state_path.with_extension("yaml.tmp")).unwrap();
-        // Neither the superseded mark nor a cleared entry can be recorded, so a
-        // repaired file would serve its older entry over the rotation: the save
-        // is not reported as done, though the keychain already holds it.
-        assert_closed(
-            backend
-                .set_with_warning("aws_region", "canary-beech-rotated")
-                .unwrap_err(),
-            Code::LegacyCleanupRequired,
-            &["canary-beech"],
-        );
+        let warning = backend
+            .set_with_warning("aws_region", "canary-beech-rotated")
+            .unwrap()
+            .unwrap();
+        assert_closed(warning, Code::LegacyCleanupRequired, &["canary-beech"]);
         assert_eq!(
             fake.value("aws_region").as_deref(),
             Some("canary-beech-rotated")
@@ -2625,8 +2492,6 @@ mod tests {
         reject_import: Option<&'static str>,
         unreadable_key: Option<&'static str>,
         undeletable_key: Option<&'static str>,
-        /// Runs after a successful `set_key`, to fail what comes next.
-        after_set: Option<Rc<dyn Fn()>>,
         values: Rc<RefCell<BTreeMap<String, String>>>,
     }
 
@@ -2676,9 +2541,6 @@ mod tests {
             self.values
                 .borrow_mut()
                 .insert(key.to_string(), value.to_string());
-            if let Some(after_set) = &self.after_set {
-                after_set();
-            }
             Ok(())
         }
 
@@ -4183,6 +4045,7 @@ mod tests {
                 &state.load().unwrap(),
             )
             .unwrap();
+        state.mark_imported_keys(&imported).unwrap();
 
         assert_eq!(fake.value("openai_api_key").as_deref(), Some("sk-keychain"));
         assert_eq!(fake.value("deepgram_api_key").as_deref(), Some("dg-yaml"));
@@ -4815,461 +4678,6 @@ mod tests {
         );
         crate::test_log_capture::assert_thread_logs_exclude(&["canary-hazel"]);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// `openai_api_key` holds "old" in the keychain. While the keychain is
-    /// unavailable the user saves "new", after deleting the key first when
-    /// `delete_first`. The returned backend is a fresh instance over the same
-    /// files with the keychain back, so it also stands for a restart between
-    /// the save and the unlock.
-    fn saved_while_the_keychain_was_unavailable(
-        delete_first: bool,
-    ) -> (
-        PathBuf,
-        FakeKeychainStore,
-        DefaultCredentialBackend<FakeKeychainStore>,
-    ) {
-        let dir = std::env::temp_dir().join(format!("canary-rowan-path-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        let yaml = YamlCredentialBackend::with_path(dir.join("credentials.yaml"));
-        let state = CredentialMigrationStateBackend::with_path(dir.join("state.yaml"));
-        let keychain = FakeKeychainStore::default();
-        let unlocked = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
-            yaml: yaml.clone(),
-            state: state.clone(),
-            file_backend: false,
-            fallback_to_yaml: true,
-        };
-        assert_eq!(
-            unlocked
-                .set_with_warning("openai_api_key", "canary-rowan-old")
-                .unwrap(),
-            None
-        );
-        let locked = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(FakeUnavailableKeychainStore),
-            yaml,
-            state,
-            file_backend: false,
-            fallback_to_yaml: true,
-        };
-        if delete_first {
-            assert_eq!(locked.delete_with_warning("openai_api_key").unwrap(), None);
-            assert_eq!(locked.get("openai_api_key").unwrap(), None);
-        }
-        assert_eq!(
-            locked
-                .set_with_warning("openai_api_key", "canary-rowan-new")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            locked.get("openai_api_key").unwrap().as_deref(),
-            Some("canary-rowan-new")
-        );
-        assert_eq!(
-            keychain.value("openai_api_key").as_deref(),
-            Some("canary-rowan-old")
-        );
-        let unlocked = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
-            ..unlocked
-        };
-        (dir, keychain, unlocked)
-    }
-
-    #[test]
-    fn a_value_saved_while_the_keychain_was_unavailable_wins_the_first_get_after_unlock() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        for delete_first in [true, false] {
-            let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(delete_first);
-            assert_eq!(
-                unlocked.get("openai_api_key").unwrap().as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert_eq!(
-                unlocked.load().unwrap().openai_api_key.as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert_eq!(
-                keychain.value("openai_api_key").as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert_eq!(
-                unlocked.get("openai_api_key").unwrap().as_deref(),
-                Some("canary-rowan-new")
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-    }
-
-    #[test]
-    fn a_value_saved_while_the_keychain_was_unavailable_wins_the_first_load_after_unlock() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        for delete_first in [true, false] {
-            let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(delete_first);
-            let snapshot = unlocked.load_with_source().unwrap();
-            assert_eq!(
-                snapshot.store.openai_api_key.as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert_eq!(snapshot.source_for("openai_api_key"), "imported_file");
-            // The stale copy is replaced, so it cannot win any later read.
-            assert_eq!(
-                keychain.value("openai_api_key").as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert!(unlocked.state.load().unwrap().file_fallback_keys.is_empty());
-            assert_eq!(
-                unlocked.get("openai_api_key").unwrap().as_deref(),
-                Some("canary-rowan-new")
-            );
-            assert_eq!(
-                unlocked.load().unwrap().openai_api_key.as_deref(),
-                Some("canary-rowan-new")
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-    }
-
-    #[test]
-    fn a_value_saved_while_the_keychain_was_unavailable_is_missing_not_stale_while_unreadable() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(false);
-        let original = fs::read(dir.join("credentials.yaml")).unwrap();
-        fs::write(dir.join("credentials.yaml"), "canary-rowan-prose").unwrap();
-        assert_eq!(unlocked.get("openai_api_key").unwrap(), None);
-        let snapshot = unlocked.load_with_source().unwrap();
-        assert_eq!(snapshot.source_for("openai_api_key"), "missing");
-        assert_eq!(
-            snapshot.legacy_file_warning,
-            Some(LegacyCredentialError(Code::CorruptRecord))
-        );
-        assert_eq!(
-            keychain.value("openai_api_key").as_deref(),
-            Some("canary-rowan-old")
-        );
-        fs::write(dir.join("credentials.yaml"), original).unwrap();
-        assert_eq!(
-            unlocked.load().unwrap().openai_api_key.as_deref(),
-            Some("canary-rowan-new")
-        );
-        assert_eq!(
-            keychain.value("openai_api_key").as_deref(),
-            Some("canary-rowan-new")
-        );
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_fallback_save_cut_off_before_its_marker_still_wins_after_unlock() {
-        let dir = std::env::temp_dir().join(format!("canary-rowan-path-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        let keychain = FakeKeychainStore::default();
-        let unlocked = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(keychain.clone()),
-            yaml: YamlCredentialBackend::with_path(dir.join("credentials.yaml")),
-            state: CredentialMigrationStateBackend::with_path(dir.join("state.yaml")),
-            file_backend: false,
-            fallback_to_yaml: true,
-        };
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        assert_eq!(
-            unlocked
-                .set_with_warning("openai_api_key", "canary-rowan-old")
-                .unwrap(),
-            None
-        );
-        // The fallback save wrote the file, then stopped before its marker.
-        fs::write(
-            dir.join("credentials.yaml"),
-            "openai_api_key: canary-rowan-new\n",
-        )
-        .unwrap();
-        assert_eq!(
-            unlocked.get("openai_api_key").unwrap().as_deref(),
-            Some("canary-rowan-new")
-        );
-        let snapshot = unlocked.load_with_source().unwrap();
-        assert_eq!(
-            snapshot.store.openai_api_key.as_deref(),
-            Some("canary-rowan-new")
-        );
-        assert_eq!(snapshot.source_for("openai_api_key"), "file_override");
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    const ROWAN_V2: &str = "canary-rowan-v2";
-
-    /// The saved-while-unavailable fixture (keychain "old"; file and marker
-    /// "new"), after the unlock, with `store` as the keychain over its values.
-    fn marked_after_unlock(
-        store: FakeKeychainStore,
-    ) -> (
-        PathBuf,
-        FakeKeychainStore,
-        DefaultCredentialBackend<FakeKeychainStore>,
-    ) {
-        let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(false);
-        let backend = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore {
-                values: keychain.values.clone(),
-                ..store
-            }),
-            ..unlocked
-        };
-        (dir, keychain, backend)
-    }
-
-    /// What a first `get`, then a `load`, serve for `openai_api_key` through a
-    /// healthy keychain over the same values and files.
-    fn reads_after(
-        keychain: &FakeKeychainStore,
-        backend: &DefaultCredentialBackend<FakeKeychainStore>,
-    ) -> (Option<String>, Option<String>) {
-        let healthy = DefaultCredentialBackend {
-            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore {
-                values: keychain.values.clone(),
-                ..Default::default()
-            }),
-            ..backend.clone()
-        };
-        let got = healthy.get("openai_api_key").unwrap();
-        let loaded = healthy.load().unwrap().openai_api_key.clone();
-        (got, loaded)
-    }
-
-    fn both(value: &str) -> (Option<String>, Option<String>) {
-        (Some(value.to_owned()), Some(value.to_owned()))
-    }
-
-    #[test]
-    fn a_save_that_cannot_retire_the_fallback_marker_changes_nothing() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        let (dir, keychain, backend) = marked_after_unlock(FakeKeychainStore::default());
-        // The state file and credentials.yaml are readable but not writable.
-        let blocked = [dir.join("state.yaml.tmp"), dir.join("credentials.yaml.tmp")];
-        for path in &blocked {
-            fs::create_dir(path).unwrap();
-        }
-        assert_closed(
-            backend
-                .set_with_warning("openai_api_key", ROWAN_V2)
-                .unwrap_err(),
-            Code::LegacyCleanupRequired,
-            &["canary-rowan"],
-        );
-        assert_eq!(
-            keychain.value("openai_api_key").as_deref(),
-            Some("canary-rowan-old")
-        );
-        assert_eq!(reads_after(&keychain, &backend), both("canary-rowan-new"));
-        for path in &blocked {
-            fs::remove_dir(path).unwrap();
-        }
-        assert_eq!(reads_after(&keychain, &backend), both("canary-rowan-new"));
-        // Once writable, the save goes through and stays.
-        assert_eq!(
-            backend
-                .set_with_warning("openai_api_key", ROWAN_V2)
-                .unwrap(),
-            None
-        );
-        assert_eq!(reads_after(&keychain, &backend), both(ROWAN_V2));
-        assert_eq!(keychain.value("openai_api_key").as_deref(), Some(ROWAN_V2));
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_save_the_keychain_refuses_keeps_the_newest_value_winning() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        let refusing = || FakeKeychainStore {
-            reject_import: Some("openai_api_key"),
-            ..Default::default()
-        };
-        // File-fallback mode saves to the file instead, under a new marker.
-        let (dir, keychain, backend) = marked_after_unlock(refusing());
-        assert_eq!(
-            backend
-                .set_with_warning("openai_api_key", ROWAN_V2)
-                .unwrap(),
-            None
-        );
-        assert_eq!(reads_after(&keychain, &backend), both(ROWAN_V2));
-        assert_eq!(keychain.value("openai_api_key").as_deref(), Some(ROWAN_V2));
-        fs::remove_dir_all(dir).unwrap();
-
-        // When the file write fails too, the marker is restored.
-        let (dir, keychain, backend) = marked_after_unlock(refusing());
-        let blocked = dir.join("credentials.yaml.tmp");
-        fs::create_dir(&blocked).unwrap();
-        assert_closed(
-            backend
-                .set_with_warning("openai_api_key", ROWAN_V2)
-                .unwrap_err(),
-            Code::LegacyCleanupRequired,
-            &["canary-rowan"],
-        );
-        fs::remove_dir(&blocked).unwrap();
-        assert!(
-            backend
-                .state
-                .load()
-                .unwrap()
-                .file_fallback_keys
-                .contains("openai_api_key")
-        );
-        assert_eq!(reads_after(&keychain, &backend), both("canary-rowan-new"));
-        fs::remove_dir_all(dir).unwrap();
-
-        // Pure keychain mode has no fallback: the save fails, the marker stays.
-        let (dir, keychain, backend) = marked_after_unlock(refusing());
-        let backend = DefaultCredentialBackend {
-            fallback_to_yaml: false,
-            ..backend
-        };
-        assert_closed(
-            backend
-                .set_with_warning("openai_api_key", ROWAN_V2)
-                .unwrap_err(),
-            Code::PayloadTooLarge,
-            &["canary-rowan"],
-        );
-        assert!(
-            backend
-                .state
-                .load()
-                .unwrap()
-                .file_fallback_keys
-                .contains("openai_api_key")
-        );
-        assert_eq!(reads_after(&keychain, &backend), both("canary-rowan-new"));
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A keychain that blocks `blocked` (relative to the fixture directory)
-    /// right after it stores the value.
-    fn blocking_after_set(blocked: &'static [&'static str]) -> impl Fn(&Path) -> FakeKeychainStore {
-        move |dir: &Path| {
-            let paths: Vec<PathBuf> = blocked.iter().map(|name| dir.join(name)).collect();
-            FakeKeychainStore {
-                after_set: Some(Rc::new(move || {
-                    for path in &paths {
-                        fs::create_dir(path).unwrap();
-                    }
-                })),
-                ..Default::default()
-            }
-        }
-    }
-
-    #[test]
-    fn a_save_whose_bookkeeping_fails_after_the_keychain_write_never_reverts() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        for (blocked, expected, served) in [
-            // The state write fails and the file clear succeeds: a warning, and
-            // nothing older is left to win.
-            (
-                &["state.yaml.tmp"][..],
-                Ok(Some(Code::LegacyCleanupRequired)),
-                ROWAN_V2,
-            ),
-            // Both fail: the file's older value would win, so the save fails.
-            (
-                &["state.yaml.tmp", "credentials.yaml.tmp"][..],
-                Err(Code::LegacyCleanupRequired),
-                "canary-rowan-new",
-            ),
-            // Only the file clear fails: the superseded mark hides the entry.
-            (&["credentials.yaml.tmp"][..], Ok(None), ROWAN_V2),
-        ] {
-            let (dir, keychain, unlocked) = saved_while_the_keychain_was_unavailable(false);
-            let backend = DefaultCredentialBackend {
-                keychain: KeychainCredentialBackend::with_store(FakeKeychainStore {
-                    values: keychain.values.clone(),
-                    ..blocking_after_set(blocked)(&dir)
-                }),
-                ..unlocked
-            };
-            let outcome = backend.set_with_warning("openai_api_key", ROWAN_V2);
-            assert_eq!(
-                outcome
-                    .map(|warning| warning.map(|error| error.0))
-                    .map_err(|error| error.0),
-                expected,
-                "{blocked:?}"
-            );
-            assert_eq!(keychain.value("openai_api_key").as_deref(), Some(ROWAN_V2));
-            assert_eq!(
-                reads_after(&keychain, &backend),
-                both(served),
-                "{blocked:?}"
-            );
-            for name in blocked {
-                fs::remove_dir(dir.join(name)).unwrap();
-            }
-            assert_eq!(
-                reads_after(&keychain, &backend),
-                both(served),
-                "{blocked:?}"
-            );
-            fs::remove_dir_all(dir).unwrap();
-        }
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
-    }
-
-    #[test]
-    fn a_save_cut_off_between_its_steps_never_reverts_to_a_stale_value() {
-        let _capture = crate::test_log_capture::ThreadLogCapture::start();
-        // What each step of the save leaves on disk, cut off right after it.
-        let retire_marker = |backend: &DefaultCredentialBackend<FakeKeychainStore>| {
-            backend
-                .state
-                .update(|state| {
-                    state.mark_migrated("openai_api_key");
-                    Ok(())
-                })
-                .unwrap();
-        };
-        let write_keychain = |keychain: &FakeKeychainStore| {
-            keychain.set_initial("openai_api_key", ROWAN_V2);
-        };
-        let supersede = |backend: &DefaultCredentialBackend<FakeKeychainStore>| {
-            backend
-                .state
-                .update(|state| {
-                    state.mark_migrated("openai_api_key");
-                    state.superseded_keys.insert("openai_api_key".to_owned());
-                    Ok(())
-                })
-                .unwrap();
-        };
-        for (steps, served) in [
-            (1, "canary-rowan-new"),
-            (2, "canary-rowan-new"),
-            (3, ROWAN_V2),
-        ] {
-            let (dir, keychain, backend) = marked_after_unlock(FakeKeychainStore::default());
-            retire_marker(&backend);
-            if steps >= 2 {
-                write_keychain(&keychain);
-            }
-            if steps >= 3 {
-                supersede(&backend);
-            }
-            assert_eq!(reads_after(&keychain, &backend), both(served), "{steps}");
-            // The next load settles it; a later read never goes back.
-            assert_eq!(reads_after(&keychain, &backend), both(served), "{steps}");
-            fs::remove_dir_all(dir).unwrap();
-        }
-        crate::test_log_capture::assert_thread_logs_exclude(&["canary-rowan"]);
     }
 
     /// What healthy keychain, `keychain_with_file_fallback` and file mode load,

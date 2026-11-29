@@ -110,10 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the legacy `credentials.yaml`, so a delete reported as done never comes back
   on the next load. A delete the keychain refuses now reports a warning while
   the key stays hidden, and an unwritable state file fails the delete with
-  nothing changed. In `keychain_with_file_fallback` mode a key saved while the
-  keychain was unavailable now wins over the keychain's older copy from the
-  first read after the keychain returns, which then replaces that copy, and a
-  save reported as done is never undone by a later load. An unavailable
+  nothing changed. In `keychain_with_file_fallback` mode an unavailable
   keychain shows a notice instead of first-run setup, and every Settings
   presence refresh shows or clears it. Rewrites of `credentials.yaml` and
   `credentials-state.yaml` keep top-level fields this version does not know
