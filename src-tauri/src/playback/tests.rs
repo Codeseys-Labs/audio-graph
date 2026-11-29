@@ -152,7 +152,7 @@ fn output_resampler_reset_discards_partial_input() {
 
 #[test]
 fn audio_player_cancel_resets_16k_resampler_state_before_resume() {
-    let player = AudioPlayer::with_capacity(50_000);
+    let player = AudioPlayer::new();
     let rb = HeapRb::<i16>::new(50_000);
     let (prod, mut cons) = rb.split();
     *player.producer.lock().unwrap_or_else(|p| p.into_inner()) = Some(
@@ -248,7 +248,7 @@ pub(crate) fn command_canary_player() -> (AudioPlayer, std::thread::JoinHandle<(
                 Ok((*device).to_owned())
             })
             .unwrap_err();
-        attempt.finish(|| Err(missing));
+        attempt.finish(Instant::now, || Err(missing));
 
         let Ok(AudioCommand::OpenStream {
             device_name,
@@ -261,7 +261,9 @@ pub(crate) fn command_canary_player() -> (AudioPlayer, std::thread::JoinHandle<(
         };
         assert!(device_name.is_none());
         assert_eq!(operation, RuntimeOperation::ProviderRequest);
-        attempt.finish(|| Err(BuildStreamError::from(backend_error()).into()));
+        attempt.finish(Instant::now, || {
+            Err(BuildStreamError::from(backend_error()).into())
+        });
     });
     (player, worker)
 }
@@ -326,6 +328,12 @@ fn playback_diagnostic_mapping_uses_closed_native_codes() {
             Code::CapacityExhausted,
             true,
             Action::RetryAfterDelay,
+        ),
+        (
+            PlaybackError::DriverUnresponsive,
+            Code::ProviderUnavailable,
+            false,
+            Action::RestartApplication,
         ),
         (
             PlaybackError::Cancelled,
@@ -541,69 +549,62 @@ mod open_lifecycle {
     }
 
     fn fixture() -> (AudioPlayer, Device) {
-        let (player, cmds) = AudioPlayer::channel(128);
         let counts = Arc::new(Counts::default());
         let observed = counts.clone();
-        let producer = player.producer.clone();
-        let cancel = player.cancel.clone();
         let (entered, waiting) = bounded(1);
         let (release, gate) = bounded(1);
         let play_entered = entered.clone();
         let play_gate = gate.clone();
-        let worker = thread::spawn(move || {
-            audio_thread_main(
-                cmds,
-                producer,
-                cancel,
-                move |name, config, _, ring, _| {
-                    let mode = name.unwrap_or_default();
-                    observed.built.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(
-                        observed.live.fetch_add(1, Ordering::SeqCst),
-                        0,
-                        "overlapping streams"
-                    );
-                    let stream = Stream {
-                        counts: observed.clone(),
-                        drop_gate: matches!(mode.as_str(), "hold play" | "hold drop")
-                            .then(|| (entered.clone(), gate.clone())),
-                        ring,
-                        mode,
-                    };
-                    match stream.mode.as_str() {
-                        "build error" => return Err(PlaybackError::BuildStream),
-                        "build panic" => panic!("private willow device"),
-                        "hold build" => {
-                            entered.send(()).unwrap();
-                            gate.recv().unwrap();
-                        }
-                        _ => {}
+        let (player, worker) = AudioPlayer::with_capacity(
+            128,
+            move |name, config, _, ring, _| {
+                let mode = name.unwrap_or_default();
+                observed.built.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    observed.live.fetch_add(1, Ordering::SeqCst),
+                    0,
+                    "overlapping streams"
+                );
+                let stream = Stream {
+                    counts: observed.clone(),
+                    drop_gate: matches!(mode.as_str(), "hold play" | "hold drop")
+                        .then(|| (entered.clone(), gate.clone())),
+                    ring,
+                    mode,
+                };
+                match stream.mode.as_str() {
+                    "build error" => return Err(PlaybackError::BuildStream),
+                    "build panic" => panic!("private willow device"),
+                    "hold build" => {
+                        entered.send(()).unwrap();
+                        gate.recv().unwrap();
                     }
-                    let rate = if stream.mode == "producer error" {
-                        0
-                    } else {
-                        config.source_sample_rate
-                    };
-                    Ok(BuiltPlaybackStream {
-                        stream,
-                        device_sample_rate: rate,
-                    })
-                },
-                move |stream| {
-                    stream.counts.played.fetch_add(1, Ordering::SeqCst);
-                    match stream.mode.as_str() {
-                        "play panic" => panic!("private willow driver"),
-                        "play error" => Err(PlaybackError::PlayStream),
-                        "hold play" => {
-                            play_entered.send(()).unwrap();
-                            play_gate.recv().unwrap();
-                            Ok(())
-                        }
-                        _ => Ok(()),
+                    _ => {}
+                }
+                let rate = if stream.mode == "producer error" {
+                    0
+                } else {
+                    config.source_sample_rate
+                };
+                Ok(BuiltPlaybackStream {
+                    stream,
+                    device_sample_rate: rate,
+                })
+            },
+            move |stream| {
+                stream.counts.played.fetch_add(1, Ordering::SeqCst);
+                match stream.mode.as_str() {
+                    "play panic" => panic!("private willow driver"),
+                    "play error" => Err(PlaybackError::PlayStream),
+                    "hold play" => {
+                        play_entered.send(()).unwrap();
+                        play_gate.recv().unwrap();
+                        Ok(())
                     }
-                },
-            )
-        });
+                    _ => Ok(()),
+                }
+            },
+        );
         (
             player,
             Device {
@@ -666,6 +667,7 @@ mod open_lifecycle {
                     source_channels: 1,
                 },
                 RuntimeOperation::ProviderRequest,
+                Instant::now(),
                 timeout,
             )
         };
@@ -730,6 +732,130 @@ mod open_lifecycle {
     }
 
     #[test]
+    fn stalled_worker_stops_offering_retries_at_the_grace_boundary() {
+        let (player, device) = fixture();
+        let open = player
+            .enqueue_open(
+                Some("hold build".into()),
+                PlaybackConfig::default(),
+                RuntimeOperation::ProviderRequest,
+                Instant::now(),
+                HANG,
+            )
+            .unwrap();
+        device.entered.recv_timeout(HANG).unwrap();
+        player.cancel();
+        let since = {
+            let attempt = open.attempt.upgrade().unwrap();
+            let OpenPhase::Revoked(when) = *attempt.phase.lock().unwrap() else {
+                panic!("cancel must revoke the blocked open");
+            };
+            when
+        };
+        assert_eq!(open.wait(), Err(PlaybackError::Cancelled));
+        let boundary = since + REVOKED_WORKER_GRACE;
+        for (submitted, expected) in [
+            (boundary - Duration::from_nanos(1), PlaybackError::Busy),
+            (boundary, PlaybackError::DriverUnresponsive),
+            (boundary + HANG, PlaybackError::DriverUnresponsive),
+        ] {
+            let error = player
+                .enqueue_open(
+                    None,
+                    PlaybackConfig::default(),
+                    RuntimeOperation::ProviderRequest,
+                    submitted,
+                    OPEN_TIMEOUT,
+                )
+                .err();
+            assert_eq!(error, Some(expected));
+        }
+        assert_eq!(device.counts.built.load(Ordering::SeqCst), 1);
+        device.release.send(()).unwrap();
+        idle(&player);
+        reopen_and_join(player, device);
+    }
+
+    #[test]
+    fn finish_decides_publication_at_the_exact_deadline_while_revocation_contends() {
+        let deadline = Instant::now() + HANG;
+        for (sample, expected) in [
+            (deadline - Duration::from_nanos(1), Ok(())),
+            (deadline, Err(PlaybackError::Timeout)),
+        ] {
+            let (reply, result) = bounded(1);
+            let attempt = OpenAttempt {
+                deadline,
+                phase: Mutex::new(OpenPhase::Preparing(reply)),
+                on_worker: AtomicBool::new(true),
+            };
+            let published = AtomicBool::new(false);
+            let (locked, under_lock) = bounded(1);
+            let (racing, revoking) = bounded(1);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    under_lock.recv_timeout(HANG).unwrap();
+                    let contended = matches!(
+                        attempt.phase.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    );
+                    racing.send(()).unwrap();
+                    attempt.revoke();
+                    assert!(
+                        contended,
+                        "finish must sample the clock under the phase lock"
+                    );
+                });
+                attempt.finish(
+                    || {
+                        locked.send(()).unwrap();
+                        revoking.recv_timeout(HANG).unwrap();
+                        sample
+                    },
+                    || {
+                        published.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                );
+            });
+            assert_eq!(result.try_recv(), Ok(expected));
+            assert_eq!(published.load(Ordering::SeqCst), expected.is_ok());
+            assert!(result.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn with_capacity_connects_the_player_ring_and_cancellation_to_the_device_callback() {
+        let (connected, callback) = bounded(1);
+        let (player, worker) = AudioPlayer::with_capacity(
+            4,
+            move |_, config, _, ring, cancel| {
+                connected.send((ring, cancel)).unwrap();
+                Ok(BuiltPlaybackStream {
+                    stream: (),
+                    device_sample_rate: config.source_sample_rate,
+                })
+            },
+            |()| Ok(()),
+        );
+        player.open_default(PlaybackConfig::default()).unwrap();
+        let (mut ring, cancel) = callback.recv_timeout(HANG).unwrap();
+        assert_eq!(player.push_samples(&[2, 3, 5, 7, 11]), 4);
+        let mut pcm = [0; 4];
+        assert_eq!(ring.pop_slice(&mut pcm), 4);
+        assert_eq!(pcm, [2, 3, 5, 7]);
+        player.cancel();
+        assert!(cancel.load(Ordering::SeqCst));
+        player.resume();
+        assert!(!cancel.load(Ordering::SeqCst));
+        player.stop().unwrap();
+        idle(&player);
+        assert_eq!(player.sample_rates(), None);
+        drop(player);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn cancel_and_stop_revoke_pending_opens_and_the_next_open_plays() {
         for (stop, resume) in [(true, true), (false, true), (false, false)] {
             let (player, device) = fixture();
@@ -738,6 +864,7 @@ mod open_lifecycle {
                     Some("hold build".into()),
                     PlaybackConfig::default(),
                     RuntimeOperation::ProviderRequest,
+                    Instant::now(),
                     HANG,
                 )
                 .unwrap();
@@ -747,6 +874,7 @@ mod open_lifecycle {
                     None,
                     PlaybackConfig::default(),
                     RuntimeOperation::ProviderRequest,
+                    Instant::now(),
                     HANG,
                 )
                 .unwrap();
@@ -779,6 +907,7 @@ mod open_lifecycle {
                     None,
                     PlaybackConfig::default(),
                     RuntimeOperation::ProviderRequest,
+                    Instant::now(),
                     Duration::ZERO,
                 )
                 .unwrap();
@@ -802,6 +931,7 @@ mod open_lifecycle {
                 None,
                 PlaybackConfig::default(),
                 RuntimeOperation::ProviderRequest,
+                Instant::now(),
                 HANG,
             )
             .unwrap();
@@ -824,6 +954,7 @@ mod open_lifecycle {
                 None,
                 PlaybackConfig::default(),
                 RuntimeOperation::ProviderRequest,
+                Instant::now(),
                 HANG * 4,
             )
             .unwrap();
