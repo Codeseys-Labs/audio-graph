@@ -15691,6 +15691,9 @@ mod tests_status {
         ignore = "Tauri/Tao App construction requires the macOS main thread"
     )]
     fn last_source_stop_projects_the_tail_of_both_in_flight_lanes() {
+        use super::capture_coverage::test_probe::{Control, Phase};
+        use tauri::Listener;
+
         crate::user_data::in_private_test_process(|| {
             let state = AppState::new();
             let app = super::shared_test_app_handle();
@@ -15720,15 +15723,15 @@ mod tests_status {
                     })
                 });
             let (dispatch, _) = projection_dispatch_for_app(&state, generator);
+            let coverage = Control::arm();
             let check = crate::persistence::begin_projection_capture(&state);
-            super::capture_coverage::launch(&state, check.clone(), dispatch.clone());
-            wait_until("initial coverage", || {
-                !state
-                    .projection_schedulers
-                    .lock()
-                    .unwrap()
-                    .owns_coverage_check(&session, &check)
-            });
+            super::capture_coverage::launch(&state, check, dispatch.clone());
+            for phase in [Phase::BeforeRead, Phase::BeforeInstall] {
+                coverage.wait(phase);
+                coverage.resume();
+            }
+            coverage.wait(Phase::Done);
+            drop(coverage);
             let observe = |span, text| {
                 assert!(record_asr_span_revision_event_and_observe_projection(
                     None,
@@ -15764,15 +15767,8 @@ mod tests_status {
                 .unwrap()
                 .insert_synthetic_handle("system", false);
             state.is_transcribing.store(true, Ordering::SeqCst);
-            // Let the two older generators finish only after Stop has raised
-            // its fence. Both completions owe a follow-up for the second span.
-            let stopping = state.projection_lane_stopping.clone();
-            let old_jobs = std::thread::spawn(move || {
-                wait_until("Stop fence", || stopping.load(Ordering::SeqCst));
-                for _ in 0..2 {
-                    resume.send(()).unwrap();
-                }
-            });
+            // The original generators stay blocked through Stop. Their
+            // completion must dispatch the follow-up for the second span.
             tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
                 "system".into(),
                 &state,
@@ -15781,7 +15777,6 @@ mod tests_status {
             ))
             .unwrap();
             reset.join().unwrap();
-            old_jobs.join().unwrap();
             {
                 let status = state.pipeline_status.read().unwrap();
                 assert!(
@@ -15793,17 +15788,27 @@ mod tests_status {
                     "Graph owes the stopped transcript tail"
                 );
             }
+            let (settled, idle) = std::sync::mpsc::channel();
+            let listener = app.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
+                if let Ok(status) = serde_json::from_str::<PipelineStatus>(event.payload())
+                    && matches!(status.entity_extraction, StageStatus::Idle)
+                    && matches!(status.graph, StageStatus::Idle)
+                {
+                    let _ = settled.send(());
+                }
+            });
+            for _ in 0..2 {
+                resume.send(()).unwrap();
+            }
             for _ in 0..2 {
                 started.recv_timeout(Duration::from_secs(30)).unwrap();
             }
             for _ in 0..2 {
                 release.send(()).unwrap();
             }
-            wait_until("stopped stages settled", || {
-                let status = state.pipeline_status.read().unwrap();
-                matches!(status.entity_extraction, StageStatus::Idle)
-                    && matches!(status.graph, StageStatus::Idle)
-            });
+            idle.recv_timeout(Duration::from_secs(65))
+                .expect("terminal stage event");
+            app.unlisten(listener);
             let applied = load_projection_events(&session).unwrap();
             for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
                 let last = applied
