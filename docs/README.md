@@ -9,6 +9,8 @@ Entry point for all AudioGraph documentation. See the main [`README`](../README.
 - [`adr/0001-parallel-realtime-pipeline.md`](adr/0001-parallel-realtime-pipeline.md) — accepted ADR for the split realtime topology and provider routing rules.
 - [`adr/0002-openai-realtime-provider.md`](adr/0002-openai-realtime-provider.md) — proposed ADR for `gpt-realtime-whisper` STT and `gpt-realtime-2` speech-to-speech support.
 - [`adr/0003-speech-to-speech-agent-provider-matrix.md`](adr/0003-speech-to-speech-agent-provider-matrix.md) — proposed ADR for Gemini, OpenAI Realtime, and local/hybrid vLLM speech-to-speech agents.
+- [`adr/0055-decide-the-on-disk-layout-before-the-first-release.md`](adr/0055-decide-the-on-disk-layout-before-the-first-release.md) — accepted ADR: the on-disk layout is unchanged for now and is decided before the first non-rc release.
+- [`adr/0056-pause-credential-v2-with-a-dated-default.md`](adr/0056-pause-credential-v2-with-a-dated-default.md) — accepted ADR: credential v2 is paused, with a dated default of removal.
 - [`designs/provider-architecture.md`](designs/provider-architecture.md) — implemented provider-abstraction design across product modes and pipeline stages.
 - [`designs/provider-refactor.md`](designs/provider-refactor.md) — refactor plan toward that target.
 - [`designs/session-management.md`](designs/session-management.md) — session lifecycle, persistence, recovery.
@@ -31,6 +33,13 @@ Entry point for all AudioGraph documentation. See the main [`README`](../README.
 - [`reviews/gap-analysis.md`](reviews/gap-analysis.md) — outstanding gaps across the product.
 - [`reviews/ux-first-run-review.md`](reviews/ux-first-run-review.md) — first-run UX audit.
 - [`reviews/2026-05-29-deep-critique/synthesis.md`](reviews/2026-05-29-deep-critique/synthesis.md) — 6-facet parallel adversarial critique (concurrency, architecture, security, frontend, performance, executive) with a prioritized improvement plan.
+
+- [`reviews/2026-11-29-panel-storage-and-credential-decisions.md`](reviews/2026-11-29-panel-storage-and-credential-decisions.md) — record of five panel decisions on storage and credentials.
+
+## Research
+
+- [`research/2026-11-29-storage-map.md`](research/2026-11-29-storage-map.md) — what the app writes, where and in which format, as of `fd2bb8dc`.
+- [`research/2026-11-29-credential-digest.md`](research/2026-11-29-credential-digest.md) — where the credential work stood at `fd2bb8dc`.
 
 ## Documentation audits
 
