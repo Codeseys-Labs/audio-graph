@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Transcript view no longer hides everything before the last 200 segments, live or when a saved session is reloaded in Sessions. A notice says how many earlier segments are not shown, and a "Show earlier" button reveals them 200 at a time while keeping your place; a live session no longer scrolls under you while you read earlier text (#611).
+- After you rename a speaker, these use the new name instead of `Speaker N`
+  (#610): question notifications and their cards, the Notes panel's
+  Participants, the transcript the app returns live and for a stored session,
+  the transcript export, and the transcript sent with chat, notes synthesis,
+  card answers and live graph extraction. Notes, cards and chat answers written
+  before the rename keep the label they were written with (#257).
 - Keychain failures from the legacy credential backend now name the fix. On
   Linux a locked Secret Service collection, or an unlock prompt dismissed
   while reading, reports a locked store with an unlock step. A prompt dismissed
