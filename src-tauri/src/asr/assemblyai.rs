@@ -104,6 +104,8 @@ pub enum AssemblyAIEvent {
     #[serde(rename = "reconnecting")]
     Reconnecting {
         attempt: u32,
+        // The speech worker maps this scheduling value to an IPC delay bucket.
+        #[serde(skip_serializing, default)]
         backoff_secs: u64,
         reason: AsrReconnectReason,
     },
@@ -1082,9 +1084,7 @@ async fn session_task_with_backoff(
                         }
                     };
 
-                    log::info!(
-                        "AssemblyAI session: reconnecting (attempt {attempt}, backoff {backoff}s)"
-                    );
+                    log::info!("AssemblyAI session: reconnecting (attempt {attempt})");
                     let _ = event_tx.send(AssemblyAIEvent::Reconnecting {
                         attempt,
                         backoff_secs: backoff,
@@ -1094,7 +1094,7 @@ async fn session_task_with_backoff(
                     });
 
                     stop_signal
-                        .wait_for_backoff(backoff_duration(backoff))
+                        .wait_for_stop_or_timeout(backoff_duration(backoff))
                         .await;
                     if stop_signal.reason().is_some() {
                         continue;
@@ -1371,6 +1371,8 @@ fn assemblyai_error_diagnostic(code: Option<u64>) -> RuntimeDiagnostic {
     websocket_diagnostic(match code {
         Some(1008 | 3007) => Code::RequestRejected,
         Some(1011) => Code::ProviderUnavailable,
+        // Both invalid messages and the configured inactivity timeout use
+        // 3006. Without parsing prose we can only retry within the budget.
         Some(3006) => Code::ProtocolError,
         Some(3008) => Code::Timeout,
         _ => Code::Internal,
@@ -1474,7 +1476,9 @@ mod tests {
                 r#"{"type":"Begin","id":"loopback session","expires_at":1800000000}"#,
             )]
         } else {
-            Vec::new()
+            vec![ws_fixture::ServerStep::send_text(
+                r#"{"type":"Error","error_code":3006,"error":"quiet meadow"}"#,
+            )]
         };
         let (endpoints, servers): (Vec<_>, Vec<_>) =
             close_each_attempt(steps).await.into_iter().unzip();
@@ -1525,6 +1529,11 @@ mod tests {
         let ladder_events: Vec<_> = events
             .iter()
             .filter(|event| {
+                if let AssemblyAIEvent::Advisory { message } = event {
+                    assert!(!confirmed);
+                    assert_eq!(*message, websocket_diagnostic(Code::ProtocolError));
+                    return false;
+                }
                 !matches!(
                     event,
                     AssemblyAIEvent::Reconnected | AssemblyAIEvent::ServerMessage { .. }

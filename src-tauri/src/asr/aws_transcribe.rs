@@ -804,7 +804,7 @@ async fn advance_reconnect_ladder<F: Future<Output = ()>>(
                 backoff_secs,
                 reason,
             });
-            log::info!("AWS Transcribe: reconnecting (attempt {attempt}, backoff {backoff_secs}s)");
+            log::info!("AWS Transcribe: reconnecting (attempt {attempt})");
 
             let total = Duration::from_secs(backoff_secs);
             let mut slept = Duration::ZERO;
