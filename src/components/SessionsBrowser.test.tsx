@@ -781,7 +781,7 @@ describe("SessionsBrowser component", () => {
         // A Stop pressed here may have left its outcome unknown.
         captureUnknown: false,
         unknownStart: null,
-        unknownStop: false,
+        unknownStops: [],
         startPending: null,
         stopsPending: [],
         selectedSourceIds: [],

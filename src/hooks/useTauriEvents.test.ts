@@ -44,7 +44,7 @@ function resetStore() {
     captureStatus: "idle",
     captureUnknown: false,
     unknownStart: null,
-    unknownStop: false,
+    unknownStops: [],
     startPending: null,
     stopsPending: [],
     // Attached already: the hook's attach is then a no-op, and these tests
@@ -208,7 +208,7 @@ describe("useTauriEvents", () => {
     expect(reads()).toBe(3);
   });
 
-  it("reads every 3 s only while the shown capture is not idle, a Start is in flight or its state is unknown, and stops on unmount", async () => {
+  it("reads every 3 s only while the shown capture is not idle, a Start or Stop is in flight or its state is unknown, and stops on unmount", async () => {
     const { unmount } = renderHook(() => useTauriEvents());
     await waitForAllHandlers();
     await vi.waitFor(() => expect(reads()).toBe(1));
@@ -248,10 +248,24 @@ describe("useTauriEvents", () => {
       vi.advanceTimersByTime(9_000);
       expect(reads()).toBe(before);
 
+      // A Stop in flight behind an idle snapshot that does not settle it.
+      act(() =>
+        useAudioGraphStore.setState({
+          stopsPending: [{ press: 1, command: { epoch: 1, seq: 3 } }],
+        }),
+      );
+      before = reads();
+      vi.advanceTimersByTime(3_000);
+      expect(reads()).toBe(before + 1);
+      act(() => useAudioGraphStore.setState({ stopsPending: [] }));
+      before = reads();
+      vi.advanceTimersByTime(9_000);
+      expect(reads()).toBe(before);
+
       act(() =>
         useAudioGraphStore.setState({
           captureUnknown: true,
-          unknownStop: true,
+          unknownStops: [{ epoch: 1, seq: 3 }],
         }),
       );
       before = reads();
@@ -454,6 +468,38 @@ describe("useTauriEvents", () => {
         text: "hel",
       });
     });
+  });
+
+  it("drops a buffered asr-partial when the shown session rotates before it flushes", async () => {
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(snapshot({ session: { id: "s-1", epoch: 1 } }));
+    renderHook(() => useTauriEvents());
+    await waitForAllHandlers();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      handlers.get("asr-partial")?.(
+        makeEvent("asr-partial", {
+          provider: "deepgram",
+          source_id: "system-default",
+          text: "old session",
+          start_time: 0,
+          end_time: 0.5,
+          confidence: 0.7,
+          timestamp_ms: 1_700_000_000_000,
+        }),
+      );
+      // A New Session's snapshot rotates it before the throttle flushes.
+      act(() =>
+        useAudioGraphStore
+          .getState()
+          .setPipelineStatus(snapshot({ session: { id: "s-2", epoch: 2 } })),
+      );
+      act(() => vi.advanceTimersByTime(150));
+      expect(useAudioGraphStore.getState().asrPartial).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("routes asr-span-revision payload into the store", async () => {

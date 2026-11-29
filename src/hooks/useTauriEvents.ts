@@ -308,14 +308,20 @@ export function useTauriEvents(): void {
   );
   const addGeminiTranscript = useAudioGraphStore((s) => s.addGeminiTranscript);
 
-  // While the shown capture is pending, running or stopping, a Start is in
-  // flight, or the state is unknown (no snapshot applied since load, or a
-  // command's outcome lost), it is read again every few seconds: a lost
-  // emission, a failed attach or a failed first read is never shown for
-  // long, focus or not. One interval, cleared once idle and on unmount.
+  // While the shown capture is pending, running or stopping, a Start or Stop
+  // of this window is in flight, or the state is unknown (no snapshot applied
+  // since load, or a command's outcome lost), it is read again every few
+  // seconds: a lost emission, a failed attach or a failed first read is never
+  // shown for long, focus or not. A Stop in flight keeps reads armed until
+  // it settles, by a snapshot or by its own reply (which every invoke gets,
+  // so reads end even if no snapshot ever retires its command). One
+  // interval, cleared once idle and on unmount.
   const reconcilePeriodically = useAudioGraphStore(
     (s) =>
-      s.captureStatus !== "idle" || s.captureUnknown || s.startPending !== null,
+      s.captureStatus !== "idle" ||
+      s.captureUnknown ||
+      s.startPending !== null ||
+      s.stopsPending.length > 0,
   );
   useEffect(() => {
     if (!reconcilePeriodically) return;
@@ -367,10 +373,19 @@ export function useTauriEvents(): void {
       latestThrottles.push(t);
       return t;
     }
-    const asrPartialThrottle = latestThrottle<AsrPartialEvent>(
-      setAsrPartial,
-      EVENT_THROTTLE_MS,
-    );
+    // A buffered partial is dropped if the shown session rotated before it
+    // flushed: the rotation's reset cleared the live transcript it belongs
+    // to. Before the first snapshot no session is shown (`null`).
+    const shownSession = () => {
+      const { pipelineStatus } = useAudioGraphStore.getState();
+      return pipelineStatus.revision < 0 ? null : pipelineStatus.session.epoch;
+    };
+    const asrPartialThrottle = latestThrottle<{
+      partial: AsrPartialEvent;
+      session: number | null;
+    }>(({ partial, session }) => {
+      if (shownSession() === session) setAsrPartial(partial);
+    }, EVENT_THROTTLE_MS);
     const latencyThrottle = latestThrottle<PipelineLatencyEvent>(
       setPipelineLatency,
       EVENT_THROTTLE_MS,
@@ -394,7 +409,10 @@ export function useTauriEvents(): void {
           addTranscriptSegment(event.payload);
         }),
         safeListen<AsrPartialEvent>(ASR_PARTIAL, (event) => {
-          asrPartialThrottle.push(event.payload);
+          asrPartialThrottle.push({
+            partial: event.payload,
+            session: shownSession(),
+          });
         }),
         safeListen<AsrSpanRevisionEvent>(ASR_SPAN_REVISION, (event) => {
           addAsrSpanRevision(event.payload);

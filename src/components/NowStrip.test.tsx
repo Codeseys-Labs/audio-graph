@@ -208,6 +208,23 @@ describe("NowStrip", () => {
     expect(screen.getByRole("button", { name: /^start$/i })).toBeEnabled();
   });
 
+  it("offers Start again once the store settles a start whose invoke has not returned", async () => {
+    // The start's reply never arrives; a snapshot settled it, so the store
+    // shows idle with nothing of this window's in flight.
+    actions.startCaptureAndTranscribe.mockImplementationOnce(
+      () => new Promise<void>(() => {}),
+    );
+    resetStore({ selectedSourceIds: ["system-default"] });
+    render(<NowStrip />);
+    fireEvent.click(screen.getByRole("button", { name: /^start$/i }));
+    await waitFor(() =>
+      expect(actions.startCaptureAndTranscribe).toHaveBeenCalledTimes(1),
+    );
+    const start = screen.getByRole("button", { name: /^start$/i });
+    expect(start).toBeEnabled();
+    expect(start).toHaveAttribute("aria-busy", "false");
+  });
+
   it("shows a pressed Stop button while capturing and calls stopCapture", async () => {
     resetStore({
       isCapturing: true,

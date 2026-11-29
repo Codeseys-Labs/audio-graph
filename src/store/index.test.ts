@@ -4,6 +4,7 @@ import i18n from "../i18n";
 import {
   captureBackendReply,
   resetCaptureBackend,
+  seedRunningCapture,
   snapshot,
   statusFor,
 } from "../test/captureBackend";
@@ -24,6 +25,14 @@ import {
   NO_PIPELINE_STATUS,
 } from "./captureFacts";
 import { useAudioGraphStore } from "./index";
+
+/**
+ * The commands `mock` was called with, by name: a command absent here was
+ * never sent, with any arguments or none.
+ */
+function sentCommands(mock: typeof invoke = invoke): string[] {
+  return vi.mocked(mock).mock.calls.map(([cmd]) => cmd);
+}
 
 const RATE_LIMITED_DIAGNOSTIC = {
   kind: "runtime",
@@ -213,7 +222,7 @@ describe("AudioGraphStore", () => {
       captureStatus: "idle",
       captureUnknown: false,
       unknownStart: null,
-      unknownStop: false,
+      unknownStops: [],
       startPending: null,
       stopsPending: [],
       // This realm is attached, as the hook leaves it on mount.
@@ -459,10 +468,7 @@ describe("AudioGraphStore", () => {
     const capture = { epoch: 3, seq: 1 };
     vi.mocked(invoke).mockResolvedValue(undefined);
     await useAudioGraphStore.getState().stopTranscribe();
-    expect(invoke).not.toHaveBeenCalledWith(
-      "stop_transcribe",
-      expect.anything(),
-    );
+    expect(sentCommands()).not.toContain("stop_transcribe");
 
     useAudioGraphStore.getState().setPipelineStatus(
       statusFor(capture, "running", {
@@ -554,10 +560,7 @@ describe("AudioGraphStore", () => {
     expect(state.error).toBe(
       action === "startTranscribe" ? null : "an earlier error",
     );
-    expect(invoke).not.toHaveBeenCalledWith(
-      "capture_attach",
-      expect.anything(),
-    );
+    expect(sentCommands()).not.toContain("capture_attach");
   });
 
   it("shows a committed capture as recording until idle, whatever this window saw of it, but never a start cancelled before it committed", () => {
@@ -3903,7 +3906,7 @@ describe("AudioGraphStore", () => {
         },
       ],
     ]);
-    expect(invoke).not.toHaveBeenCalledWith("stop_capture", expect.anything());
+    expect(sentCommands()).not.toContain("stop_capture");
     const state = useAudioGraphStore.getState();
     expect(state.isCapturing).toBe(false);
     expect(state.startPending).toBeNull();
@@ -3951,7 +3954,7 @@ describe("AudioGraphStore", () => {
     expect(
       await useAudioGraphStore.getState().loadSessionTranscript("historical"),
     ).toEqual([]);
-    expect(invoke).not.toHaveBeenCalledWith("load_session", expect.anything());
+    expect(sentCommands()).not.toContain("load_session");
 
     const { id } = lastStartArgs();
     await start.reply({
@@ -4168,7 +4171,7 @@ describe("AudioGraphStore", () => {
     state = useAudioGraphStore.getState();
     // The Stop's snapshot retires the start; its own outcome is unknown.
     expect(state.unknownStart).toBeNull();
-    expect(state.unknownStop).toBe(true);
+    expect(state.unknownStops).toHaveLength(1);
     expect(state.captureUnknown).toBe(true);
     expect(captureToggle(state).offersStop).toBe(true);
   });
@@ -4340,7 +4343,7 @@ describe("AudioGraphStore", () => {
     const state = useAudioGraphStore.getState();
     // Its snapshot is applied as state; it settles nothing.
     if (code !== null) expect(state.pipelineStatus).toBe(idle);
-    expect(state.unknownStop).toBe(true);
+    expect(state.unknownStops).toHaveLength(1);
     expect(state.captureUnknown).toBe(true);
     expect(captureToggle(state).offersStop).toBe(true);
   });
@@ -4414,7 +4417,7 @@ describe("AudioGraphStore", () => {
     // That read is what the backend holds: the lost Stop is no longer
     // unknown.
     await vi.waitFor(() =>
-      expect(useAudioGraphStore.getState().unknownStop).toBe(false),
+      expect(useAudioGraphStore.getState().unknownStops).toEqual([]),
     );
   });
 
@@ -4528,7 +4531,7 @@ describe("AudioGraphStore", () => {
     expect(stopArgs()).toHaveLength(2);
     const state = useAudioGraphStore.getState();
     expect(state.stopsPending).toEqual([]);
-    expect(state.unknownStop).toBe(false);
+    expect(state.unknownStops).toEqual([]);
     expect(state.error).toBe(i18n.t("errors.captureControl.takenOver"));
   });
 
@@ -4545,10 +4548,7 @@ describe("AudioGraphStore", () => {
     expect(state.startPending).toBeNull();
     expect(state.unknownStart).toBeNull();
     expect(state.error).toBeNull();
-    expect(invoke).not.toHaveBeenCalledWith(
-      "capture_attach",
-      expect.anything(),
-    );
+    expect(sentCommands()).not.toContain("capture_attach");
   });
 
   it.each([
@@ -4610,6 +4610,9 @@ describe("AudioGraphStore", () => {
     const core = await import("@tauri-apps/api/core");
     const { useAudioGraphStore: reloaded } = await import("./index");
     const adopted: CaptureId = { epoch: 4, seq: 7 };
+    // The backend the reload attaches to still runs and transcribes it.
+    resetCaptureBackend();
+    seedRunningCapture(adopted, 2);
     vi.mocked(core.invoke).mockImplementation(async (cmd, args) =>
       cmd === "capture_attach"
         ? {
@@ -4645,17 +4648,37 @@ describe("AudioGraphStore", () => {
     expect(attaches).toEqual([
       ["capture_attach", { realm: expect.stringMatching(/^[0-9a-f]{32}$/) }],
     ]);
-    expect(core.invoke).not.toHaveBeenCalledWith(
-      "start_capture",
-      expect.anything(),
-    );
+    expect(sentCommands(core.invoke)).not.toContain("start_capture");
 
     await reloaded.getState().stopCapture();
     expect(core.invoke).toHaveBeenCalledWith("stop_capture", {
       command: { epoch: 5, seq: 1 },
     });
     state = reloaded.getState();
+    // It ended the adopted capture, not nothing.
+    expect(state.pipelineStatus.last_ended?.id).toEqual(adopted);
     expect(state.isCapturing).toBe(false);
+  });
+
+  it("keeps the built-in sample opened before a first snapshot that shows nothing live, and fences it when that snapshot shows capture", () => {
+    useAudioGraphStore.getState().loadSampleSessionPreview();
+    const sample = useAudioGraphStore.getState().transcriptSegments;
+    expect(sample.length).toBeGreaterThan(0);
+    useAudioGraphStore.getState().setPipelineStatus(snapshot());
+    let state = useAudioGraphStore.getState();
+    expect(state.samplePreviewActive).toBe(true);
+    expect(state.transcriptSegments).toEqual(sample);
+
+    // Another realm's first snapshot shows a capture running: the store
+    // is the capture's.
+    useAudioGraphStore.setState({ pipelineStatus: NO_PIPELINE_STATUS });
+    useAudioGraphStore.getState().loadSampleSessionPreview();
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(statusFor({ epoch: 1, seq: 1 }, "running"));
+    state = useAudioGraphStore.getState();
+    expect(state.samplePreviewActive).toBe(false);
+    expect(state.transcriptSegments).toEqual([]);
   });
 
   it("shows a failed attachment's closed error, and the next Start retries it without starting", async () => {
@@ -4684,7 +4707,7 @@ describe("AudioGraphStore", () => {
     );
     // The retry is the same realm's attach, and nothing started.
     expect(invoke).toHaveBeenCalledWith("capture_attach", { realm });
-    expect(invoke).not.toHaveBeenCalledWith("start_capture", expect.anything());
+    expect(sentCommands()).not.toContain("start_capture");
     expect(useAudioGraphStore.getState().startPending).toBeNull();
   });
   it("passes the selected backend source descriptor when starting capture", async () => {
@@ -6571,7 +6594,7 @@ describe("AudioGraphStore", () => {
     expect(invoke).toHaveBeenCalledWith("stop_converse", {
       command: { epoch: 1, seq: 1 },
     });
-    expect(invoke).not.toHaveBeenCalledWith("stop_gemini", expect.anything());
+    expect(sentCommands()).not.toContain("stop_gemini");
     // The mode ends when the snapshot read after the reply says so.
     await vi.waitFor(() =>
       expect(useAudioGraphStore.getState().isGeminiActive).toBe(false),
@@ -6593,7 +6616,7 @@ describe("AudioGraphStore", () => {
     expect(invoke).toHaveBeenCalledWith("stop_gemini", {
       command: { epoch: 1, seq: 1 },
     });
-    expect(invoke).not.toHaveBeenCalledWith("stop_converse", expect.anything());
+    expect(sentCommands()).not.toContain("stop_converse");
     await vi.waitFor(() =>
       expect(useAudioGraphStore.getState().activeGeminiCommand).toBeNull(),
     );
@@ -6669,7 +6692,7 @@ describe("stopCapture — SHELL-R2 session routing", () => {
       pipelineStatus: NO_PIPELINE_STATUS,
       captureUnknown: false,
       unknownStart: null,
-      unknownStop: false,
+      unknownStops: [],
       startPending: null,
       stopsPending: [],
       // This realm sent the start and the transcription start below.
@@ -6894,6 +6917,35 @@ describe("stopCapture — SHELL-R2 session routing", () => {
 
     expect(useAudioGraphStore.getState().pendingFinalizingSession).toBeNull();
   });
+
+  it.each([
+    ["while the store shows a reviewed session", "past-session", 0],
+    ["when the snapshot that ends it also rotates the session", null, 1],
+  ] as const)("lands on the ended session %s, with no row claiming its data is resident", (_name, loadedSessionId, epoch) => {
+    useAudioGraphStore.setState({ loadedSessionId });
+    const reply = captureBackendReply("stop_capture", {
+      command: { epoch: 9, seq: 3 },
+    });
+    if (
+      typeof reply !== "object" ||
+      reply === null ||
+      !("snapshot" in reply) ||
+      !isPipelineStatus(reply.snapshot)
+    ) {
+      throw new Error("no snapshot");
+    }
+    useAudioGraphStore.getState().setPipelineStatus({
+      ...reply.snapshot,
+      session: { id: "session-abc", epoch },
+    });
+    const state = useAudioGraphStore.getState();
+    expect(state.nav).toEqual({
+      dest: "sessions",
+      sessionId: "session-abc",
+      lens: "notes",
+    });
+    expect(state.pendingFinalizingSession).toBeNull();
+  });
 });
 
 describe("openSessionsBrowser — SHELL-R2 navigates instead of opening a modal", () => {
@@ -6938,7 +6990,7 @@ describe("startCaptureAndTranscribe — SHELL-R3 merged Start (ADR-0046)", () =>
       captureStatus: "idle",
       captureUnknown: false,
       unknownStart: null,
-      unknownStop: false,
+      unknownStops: [],
       startPending: null,
       stopsPending: [],
       captureAttach: "ready",

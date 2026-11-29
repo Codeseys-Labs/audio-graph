@@ -20,6 +20,7 @@ import {
   type Budgets,
   CaptureSimulation,
   exploreExhaustively,
+  ModelBackend,
   NO_BUDGET,
   type RealmFactory,
   type RealmNet,
@@ -235,9 +236,13 @@ async function scripted(
   return failures;
 }
 
+/** Every simulation `manual` built, closed after each test even if it throws. */
+const manualSimulations: CaptureSimulation[] = [];
+
 /** A simulation stepped by hand: `take` runs the first choice named so. */
 async function manual(limits: Partial<Budgets>, defects: BackendDefects = {}) {
   const sim = new CaptureSimulation(productionRealm, budgets(limits), defects);
+  manualSimulations.push(sim);
   await sim.loadRealm();
   const labels = () => sim.choices().map((c) => c.label);
   const take = async (label: string | RegExp) => {
@@ -316,8 +321,10 @@ async function flushScheduledReactWork(): Promise<void> {
 }
 
 afterEach(async () => {
-  // Unmount every realm this test mounted (its hooks clear their reconcile
-  // intervals), then flush what React still holds for them.
+  // Close every hand-stepped simulation (its realm's store subscription
+  // ends with it), unmount every realm this test mounted (its hooks clear
+  // their reconcile intervals), then flush what React still holds for them.
+  for (const sim of manualSimulations.splice(0)) sim.close();
   cleanup();
   await flushScheduledReactWork();
 });

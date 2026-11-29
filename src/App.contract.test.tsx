@@ -227,7 +227,7 @@ function seedChromeStoreDefaults() {
     captureStatus: "idle",
     captureUnknown: false,
     unknownStart: null,
-    unknownStop: false,
+    unknownStops: [],
     startPending: null,
     stopsPending: [],
     pipelineStatus: NO_PIPELINE_STATUS,

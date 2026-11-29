@@ -136,12 +136,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including a reloaded page's, never starts or ends anything a newer command
   of that window did not, and a Stop delivered late still ends what it was
   sent to end. A Stop whose reply is lost is settled once the status shows
-  idle past it, so Start comes back. A tray Stop ends only what was running
-  when it was clicked. A tray Stop or a lost device lands the window on the
+  idle past it, so Start comes back. A tray Stop ends what was running, or
+  asked to start, when it was clicked, and nothing started after the click.
+  A tray Stop or a lost device lands the window on the
   ended session once, as its own Stop does, and a start cancelled before it
   ran lands nothing. A transcription start that cannot run its
   speech thread, or whose capture began stopping, is undone and reported with
-  a closed reason.
+  a closed reason. A Start is reserved the moment it is pressed, so a second
+  press or shortcut in the same moment starts nothing, and a Start's failure
+  is not shown once a later Start was pressed. A Stop whose reply is lost
+  stays unknown until a status read that began after it, and an earlier
+  Stop's reply never clears a later one's. The status is read every few
+  seconds while a Stop is in flight. When the window shows another session,
+  or the snapshot also starts a new one, an ended capture lands without a
+  "Finalizing…" row claiming its data is loaded. A partial transcript
+  buffered before a new session is dropped, and the sample session opened
+  before the first status read stays when nothing is recording. Stop ends
+  every source of a multi-source capture together, within one bound.
 - Deleting a credential records its deletion before touching the keychain or
   the legacy `credentials.yaml`, so a delete reported as done never comes back
   on the next load. A delete the keychain refuses now reports a warning while

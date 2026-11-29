@@ -10,6 +10,7 @@ import shapes from "../test/fixtures/capture-ipc-shapes.json";
 import {
   CAPTURE_FAILURE_REASONS,
   type PipelineStatus,
+  type StageStatus,
   type StaleCommandReason,
   type TranscriptionRefusalReason,
 } from "../types";
@@ -59,12 +60,44 @@ const STALE_COMMAND_REASONS: Record<StaleCommandReason, true> = {
   out_of_order: true,
 };
 
+/** The fields each stage variant carries besides its `type`. */
+const STAGE_FIELDS: Record<StageStatus["type"], readonly string[]> = {
+  Idle: [],
+  Running: ["processed_count"],
+  Error: ["diagnostic"],
+  Reconnecting: ["reason", "retry_delay"],
+  Degraded: ["diagnostic", "reason"],
+};
+
 describe("the capture IPC shapes the backend sends", () => {
   it("names exactly the snapshot fields the renderer's type declares, and the store accepts it", () => {
     expect(Object.keys(shapes.snapshot).sort()).toEqual(
       Object.keys(SNAPSHOT_KEYS).sort(),
     );
     expect(isPipelineStatus(shapes.snapshot)).toBe(true);
+  });
+
+  it("serializes every stage variant with the fields the renderer reads", () => {
+    const stages = [
+      shapes.snapshot.capture,
+      shapes.snapshot.pipeline,
+      shapes.snapshot.asr,
+      shapes.snapshot.diarization,
+      shapes.snapshot.entity_extraction,
+      shapes.snapshot.graph,
+    ];
+    expect([...new Set(stages.map((stage) => stage.type))].sort()).toEqual(
+      Object.keys(STAGE_FIELDS).sort(),
+    );
+    for (const stage of stages) {
+      const fields = Object.entries(STAGE_FIELDS).find(
+        ([type]) => type === stage.type,
+      )?.[1];
+      expect(fields).toBeDefined();
+      expect(Object.keys(stage).sort()).toEqual(
+        ["type", ...(fields ?? [])].sort(),
+      );
+    }
   });
 
   it("accepts every start and stop reply, each outcome in its closed set", () => {
@@ -88,6 +121,12 @@ describe("the capture IPC shapes the backend sends", () => {
 
   it("reads the snapshot and the closed reason of every refusal", () => {
     const { errors } = shapes;
+    // One refusal per closed reason, each read as the contract shapes it.
+    expect(
+      errors.capture_start_failed
+        .map((refusal) => refusal.message.reason)
+        .sort(),
+    ).toEqual([...CAPTURE_FAILURE_REASONS].sort());
     for (const refusal of errors.capture_start_failed) {
       expect(isAppErrorPayload(refusal)).toBe(true);
       expect(refusal.code).toBe("capture_start_failed");

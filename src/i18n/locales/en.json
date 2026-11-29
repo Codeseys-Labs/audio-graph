@@ -1709,7 +1709,7 @@
       "endedIncomplete": "Capture stopped, but some of its cleanup did not finish. If something looks wrong, restart AudioGraph."
     },
     "captureAttach": {
-      "failed": "AudioGraph couldn't connect to audio capture. Press Start to try again."
+      "failed": "AudioGraph couldn't connect to audio capture. Press Start or Stop, whichever is shown, to try again."
     },
     "captureControl": {
       "takenOver": "Another AudioGraph window took control of capture, so nothing was done. Press again to retry."

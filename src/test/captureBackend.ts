@@ -107,6 +107,19 @@ export function resetCaptureBackend(sessionId = "session-0"): void {
   backend = { ...freshBackend(), sessionId };
 }
 
+/**
+ * Capture `id` left running and transcribed (as `generation`) by the page a
+ * reload ended, in attachment `id.epoch`: the next attach issues the epoch
+ * after it, and adopts that capture.
+ */
+export function seedRunningCapture(id: CaptureId, generation: number): void {
+  backend.attachments = id.epoch;
+  backend.capture = { id, phase: "running" };
+  backend.retired = newer(backend.retired, id);
+  backend.generation = generation;
+  backend.transcription = { capture: id, generation };
+}
+
 function older(a: CaptureId, b: CaptureId): CaptureId {
   return compareCaptureIds(a, b) <= 0 ? a : b;
 }
@@ -176,6 +189,10 @@ export function captureBackendReply(cmd: string, args?: unknown): unknown {
         backend.capture.phase === "idle" ||
         compareCaptureIds(backend.capture.id, command) > 0
       ) {
+        return { outcome: "not_running", snapshot: publish() };
+      }
+      // A late Stop never changes a capture started after it.
+      if (compareCaptureIds(backend.capture.id, command) > 0) {
         return { outcome: "not_running", snapshot: publish() };
       }
       backend.lastEnded = {

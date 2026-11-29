@@ -1809,7 +1809,7 @@ pub enum DiarizationDegradationReason {
 }
 
 impl DiarizationDegradationReason {
-    fn diagnostic(self) -> RuntimeDiagnostic {
+    pub(crate) fn diagnostic(self) -> RuntimeDiagnostic {
         let code = match self {
             Self::EngineNotCompiled => RuntimeErrorCode::Unsupported,
             Self::ClusteringAssetsNotDownloaded | Self::AssetNotDownloaded | Self::AssetInvalid => {

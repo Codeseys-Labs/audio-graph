@@ -69,6 +69,10 @@ pub struct StatusAuthority {
 struct Inner {
     status: RwLock<PipelineStatus>,
     flags: TruthFlags,
+    /// The newest capture id the capture manager knows, as of its last
+    /// publish: what the tray's Stop ends, readable without the manager's
+    /// lock. Never serialized.
+    newest_capture: RwLock<events::CaptureId>,
     emitter: RwLock<Option<tauri::AppHandle>>,
     #[cfg(test)]
     recorder: std::sync::Mutex<Option<Vec<PipelineStatus>>>,
@@ -85,6 +89,7 @@ impl StatusAuthority {
             inner: Arc::new(Inner {
                 status: RwLock::new(PipelineStatus::new(session_id)),
                 flags,
+                newest_capture: RwLock::default(),
                 emitter: RwLock::new(None),
                 #[cfg(test)]
                 recorder: std::sync::Mutex::new(None),
@@ -115,6 +120,26 @@ impl StatusAuthority {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    /// The newest capture id the capture manager knows, as of its last
+    /// publish. Takes no capture-manager lock.
+    pub(crate) fn newest_capture(&self) -> events::CaptureId {
+        *self
+            .inner
+            .newest_capture
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Mirror the capture manager's newest capture id. Called with the
+    /// manager's lock held, on every capture publish.
+    pub(crate) fn set_newest_capture(&self, id: events::CaptureId) {
+        *self
+            .inner
+            .newest_capture
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = id;
     }
 
     /// Apply `change` as one revision and emit it.

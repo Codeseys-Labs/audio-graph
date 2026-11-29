@@ -335,6 +335,9 @@ describe("AudioGraph desktop shell (embedded WebdriverIO/Tauri E2E)", () => {
       // has ended.
       retired_through:
         phase === "running" ? { epoch: 0, seq: 0 } : acknowledged,
+      // No end recorded: this spec checks the toggle and its error, not the
+      // landing an ended capture makes.
+      last_ended: null,
       transcription: null,
       realtime: { gemini: false, converse: false, openai_realtime: false },
       session: { id: "e2e-session", epoch: 0 },

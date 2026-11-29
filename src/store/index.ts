@@ -249,12 +249,23 @@ async function nextCommand(): Promise<CommandId | null> {
     );
     if (attached === null) return null;
   }
-  const { captureEpoch: epoch, commandSeq } = useAudioGraphStore.getState();
-  if (epoch === null) return null;
-  const command = { epoch, seq: commandSeq + 1 };
+  const { captureEpoch: epoch } = useAudioGraphStore.getState();
+  return epoch === null ? null : numberCommand(epoch);
+}
+
+/** The next command id of attachment `epoch`, numbered now. */
+function numberCommand(epoch: number): CommandId {
+  const command = {
+    epoch,
+    seq: useAudioGraphStore.getState().commandSeq + 1,
+  };
   useAudioGraphStore.setState({ commandSeq: command.seq });
   return command;
 }
+
+// The number of this realm's latest Start press: a Start's outcome is shown
+// only while no later Start was pressed.
+let startPresses = 0;
 
 // The latest re-attachment after a `stale_attachment` refusal, under its new
 // realm token: refusals arriving together join it rather than supersede this
@@ -1571,37 +1582,43 @@ function exitSamplePreviewState(active: boolean) {
 
 /**
  * What the window does when the capture it shows ends, whoever ended it:
- * land on the ended session's notes, with an optimistic "Finalizing…" row.
+ * land on the ended session's notes. When the store still holds that
+ * session's live data (`resident`), with an optimistic "Finalizing…" row:
  * `sessions.json` may not have the session's finished entry yet (the 1d92
  * gap); SessionsBrowser's merge check drops the row the instant a real
  * `listSessions()` result contains this id (see `mergeSessionRows`).
+ * Otherwise no row claims its data is resident, and the session loads as
+ * any other does once it is indexed.
  */
 function captureEndLanding(
   state: AudioGraphStore,
   sessionId: string,
+  resident: boolean,
 ): Partial<AudioGraphStore> {
   const startedAt = state.captureStartTime;
   return {
     persistenceQueueBackpressure: {},
     nav: { dest: "sessions", sessionId, lens: "notes" },
-    pendingFinalizingSession: {
-      id: sessionId,
-      title: null,
-      created_at: startedAt ?? Date.now(),
-      ended_at: Date.now(),
-      duration_seconds: startedAt
-        ? Math.max(0, Math.round((Date.now() - startedAt) / 1000))
-        : null,
-      status: "active",
-      segment_count: state.transcriptSegments.length,
-      speaker_count: state.speakers.length,
-      entity_count: state.graphSnapshot.nodes.length,
-      transcript_path: "",
-      graph_path: "",
-      deleted: false,
-      deleted_at: null,
-      optimistic: true,
-    },
+    pendingFinalizingSession: resident
+      ? {
+          id: sessionId,
+          title: null,
+          created_at: startedAt ?? Date.now(),
+          ended_at: Date.now(),
+          duration_seconds: startedAt
+            ? Math.max(0, Math.round((Date.now() - startedAt) / 1000))
+            : null,
+          status: "active",
+          segment_count: state.transcriptSegments.length,
+          speaker_count: state.speakers.length,
+          entity_count: state.graphSnapshot.nodes.length,
+          transcript_path: "",
+          graph_path: "",
+          deleted: false,
+          deleted_at: null,
+          optimistic: true,
+        }
+      : null,
   };
 }
 
@@ -3185,7 +3202,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     const previous = state.pipelineStatus;
     // The session aggregates reset once per epoch advance, and on the first
     // snapshot a realm applies: content that arrived before it belongs to no
-    // session this window has seen, so it is fenced as a rotation's is.
+    // session this window has seen, so it is fenced as a rotation's is. The
+    // built-in sample opened before a first snapshot that shows nothing live
+    // stays: the store holds only the sample (live content ends it).
     const rotated =
       previous.revision < 0 || status.session.epoch > previous.session.epoch;
     if (rotated) historicalLoadGeneration += 1;
@@ -3194,7 +3213,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // A committed capture ended since the applied snapshot, however it
     // ended: this window's Stop, the tray's, or its last source lost. The
     // window lands on its session once, from the snapshots alone, whatever
-    // it saw of that capture before.
+    // it saw of that capture before. Its data is resident only if the store
+    // showed that live session and this snapshot does not reset it.
     const ended = captureEndedSince(previous, status);
     const landing =
       ended !== null ? captureEndLanding(state, ended.session_id) : {};
@@ -3207,7 +3227,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         : null;
     const view = snapshotView(status);
     set({
-      ...(rotated ? sessionViewReset(state) : {}),
+      ...(rotated && !keepsSample ? sessionViewReset(state) : {}),
       ...landing,
       pipelineStatus: status,
       ...view,
@@ -3229,13 +3249,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         (stop) => stop.command === null || !stopSettledBy(status, stop.command),
       ),
       unknownStart,
-      captureUnknown: unknownStart !== null || state.unknownStop,
+      captureUnknown: unknownStart !== null || state.unknownStops.length > 0,
     });
     // Best-effort refresh so the rail picks up the ended session's real entry
     // (and the optimistic row clears itself) as soon as the index catches up.
     if (ended !== null) void get().listSessions(200);
   },
   reconcileCapture: async () => {
+    // The Stops whose outcome is unknown when this read begins: only those
+    // can it settle. A Stop whose reply is lost after the read sampled the
+    // backend may have run after that sample.
+    const reconciling = get().unknownStops;
     let status: unknown;
     try {
       // Read every few seconds while capture is not idle: a failing backend
@@ -3323,7 +3347,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   // No snapshot is applied yet: the backend may hold a capture.
   captureUnknown: true,
   unknownStart: null,
-  unknownStop: false,
+  unknownStops: [],
   startPending: null,
   stopsPending: [],
   commandSeq: 0,
@@ -3358,11 +3382,13 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     }
     // A historical load in flight at the press must not land.
     historicalLoadGeneration += 1;
+    startPresses += 1;
+    const press = startPresses;
     // The capture id is this start's command id: the next number of this
-    // realm's attachment, shared with every other ordered command, numbered
-    // at once since it is attached.
-    const id = await nextCommand();
-    if (id === null) return null;
+    // realm's attachment, shared with every other ordered command. It is
+    // numbered and reserved in the same step as the press, before anything
+    // yields: a second Start sees it in flight, and a Stop is offered.
+    const id = numberCommand(captureEpoch);
     set((current) => ({
       // The spinner: session loaders refuse from here until the start
       // settles, so no historical session lands in the store the capture is
@@ -3580,8 +3606,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         outcome.kind === "replied"
           ? isCaptureCommandReply(outcome.reply, STOP_OUTCOMES)
           : outcome.kind === "stale" || isStopFailure(outcome.error);
+      // Told and run (not stale): it settles every earlier command's lost
+      // outcome too, since a late delivery of one ends only what this one
+      // already ended; never a later one's.
+      const executed =
+        outcome.kind === "replied"
+          ? told
+          : outcome.kind === "refused" && isStopFailure(outcome.error);
       const message = shownError(outcome);
       set((current) => {
+        // Numbered by `orderedCommand` before any outcome but `unsent`.
+        const command = sent;
         // A later command of this window owns the error line: this Stop's
         // reply only adds its own failure to it.
         const overtaken =
@@ -3589,8 +3624,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
           (current.captureEpoch !== sent.epoch ||
             current.commandSeq > sent.seq);
         return {
-          unknownStop: !told,
-          captureUnknown: captureUnknownOf({ ...current, unknownStop: !told }),
+          unknownStops,
+          captureUnknown: captureUnknownOf({ ...current, unknownStops }),
           ...(message !== null || !overtaken ? { error: message } : {}),
         };
       });

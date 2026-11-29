@@ -271,13 +271,21 @@ impl CaptureStartFailure {
     }
 
     /// Source `index` failed after every earlier source became ready; those
-    /// were rolled back and the later ones never attempted.
-    fn during_prepare(index: usize, reason: CaptureFailureReason, source_count: usize) -> Self {
+    /// were rolled back and the later ones never attempted. A start
+    /// cancelled before it attempted `index` never attempted it either.
+    fn during_prepare(
+        index: usize,
+        reason: CaptureFailureReason,
+        attempted: bool,
+        source_count: usize,
+    ) -> Self {
         let sources = (0..source_count)
             .map(|position| match position.cmp(&index) {
                 std::cmp::Ordering::Less => CaptureSourceOutcome::RolledBack,
-                std::cmp::Ordering::Equal => CaptureSourceOutcome::Failed { reason },
-                std::cmp::Ordering::Greater => CaptureSourceOutcome::NotAttempted,
+                std::cmp::Ordering::Equal if attempted => CaptureSourceOutcome::Failed { reason },
+                std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => {
+                    CaptureSourceOutcome::NotAttempted
+                }
             })
             .collect();
         Self {
@@ -698,7 +706,8 @@ pub(crate) fn prepare_capture_sources(
     let mut ready = Vec::with_capacity(count);
     for (index, request) in requests.into_iter().enumerate() {
         let label = capture_log_label(&request.target);
-        let (reason, starting) = if cancel_requested(&ticket.cancel_rx) {
+        let attempted = !cancel_requested(&ticket.cancel_rx);
+        let (reason, starting) = if !attempted {
             (CaptureFailureReason::Cancelled, None)
         } else {
             match spawn_capture_worker(
@@ -748,7 +757,7 @@ pub(crate) fn prepare_capture_sources(
         let unjoined =
             stop_prepared_workers(ready, release_owner, Instant::now() + hooks.join_timeout);
         return Err(CaptureStartRollback {
-            failure: CaptureStartFailure::during_prepare(index, reason, count),
+            failure: CaptureStartFailure::during_prepare(index, reason, attempted, count),
             unjoined,
         });
     }
@@ -1838,7 +1847,7 @@ pub struct AudioCaptureManager {
     /// (a start's id is its command id): a command must be newer, or be a
     /// repeated delivery of this one.
     last_command: CaptureId,
-    /// The command that last started each realtime mode, by
+    /// The start command that last turned each realtime mode on, by
     /// [`RealtimeMode`]: a late stop leaves a mode a newer start turned on.
     realtime_started_by: [CaptureId; 3],
     /// The committed aggregate that owns `sources` (or last owned them).
@@ -2173,31 +2182,20 @@ impl AudioCaptureManager {
         }
     }
 
-    /// Admit the start of realtime `mode` as ordered command `command`.
-    pub(crate) fn admit_realtime_start(
-        &mut self,
-        mode: RealtimeMode,
-        command: CaptureId,
-    ) -> Result<CommandAdmission, crate::error::StaleCommandReason> {
-        let admission = self.admit_command(command)?;
-        if admission == CommandAdmission::New {
-            self.realtime_started_by[mode as usize] = command;
-        }
-        Ok(admission)
+    /// Start command `command` turned realtime `mode` on. Recorded only once
+    /// the mode is on, so a start that failed or was refused leaves the
+    /// marker of the start that did turn it on.
+    pub(crate) fn mark_realtime_started(&mut self, mode: RealtimeMode, command: CaptureId) {
+        self.realtime_started_by[mode as usize] = command;
     }
 
-    /// Admit the stop of realtime `mode` as ordered command `command`;
-    /// returns whether it acts: a late stop leaves a mode a newer start
-    /// turned on.
-    pub(crate) fn admit_realtime_stop(
-        &mut self,
-        mode: RealtimeMode,
-        command: CaptureId,
-    ) -> Result<bool, crate::error::StaleCommandReason> {
-        Ok(match self.admit_stop(command)? {
-            StopAdmission::Late => self.realtime_started_by[mode as usize] < command,
-            StopAdmission::InOrder => true,
-        })
+    /// Whether admitted stop command `command` acts on realtime `mode`: only
+    /// when an older start turned it on, so a late stop leaves a mode a newer
+    /// start turned on. Decided under the session lifecycle: a realtime start
+    /// holds it until its outcome, so this sees the outcome of every start
+    /// that ran before it, never one in flight.
+    pub(crate) fn realtime_stop_acts(&self, mode: RealtimeMode, command: CaptureId) -> bool {
+        self.realtime_started_by[mode as usize] < command
     }
 
     /// Register start `id` (its command id) before it waits for the session
@@ -2264,16 +2262,22 @@ impl AudioCaptureManager {
     /// Clear `id`'s registration. Idempotent; called on every exit. A start
     /// that never committed ends here.
     pub(crate) fn release_capture_start(&mut self, id: CaptureId) {
-        if self
+        if self.clear_capture_start(id) {
+            self.last_ended = Some((id, false));
+        }
+    }
+
+    /// Clear `id`'s registration without ending it; returns whether it was
+    /// registered.
+    fn clear_capture_start(&mut self, id: CaptureId) -> bool {
+        let registered = self
             .pending_start
             .as_ref()
-            .is_some_and(|pending| pending.id == id)
-        {
+            .is_some_and(|pending| pending.id == id);
+        if registered {
             self.pending_start = None;
-            if self.capture_id != id {
-                self.last_ended = Some((id, false));
-            }
         }
+        registered
     }
 
     /// Every capture up to and including `through` is to end: raise the
@@ -2389,13 +2393,32 @@ impl AudioCaptureManager {
     pub(crate) fn stop_committed_through(&mut self, through: CaptureId) -> Option<CaptureId> {
         let id = self.owned_capture_id().filter(|id| *id <= through)?;
         self.ending = Some(id);
-        let source_ids: Vec<String> = self.sources.keys().cloned().collect();
-        for source_id in source_ids {
-            if self.stop_capture(&source_id).is_err() {
-                log::error!("A capture source was gone before its stop");
-            }
-        }
+        self.stop_owned_sources();
         Some(id)
+    }
+
+    /// Stop every owned source: signal all of them before joining any, so
+    /// none forwards audio while another is joined, then join them against
+    /// one deadline and retire those still running. Returns the stopped ids.
+    fn stop_owned_sources(&mut self) -> Vec<String> {
+        let handles: Vec<(String, CaptureHandle)> = self.sources.drain().collect();
+        for (_, handle) in &handles {
+            handle.stop_signal.store(true, Ordering::Release);
+        }
+        let deadline = Instant::now() + self.hooks.join_timeout;
+        let mut stopped = Vec::with_capacity(handles.len());
+        let mut unjoined = Vec::new();
+        for (source_id, handle) in handles {
+            if let Some(thread) = handle.thread
+                && let Some(still_running) = join_capture_worker(thread, deadline)
+            {
+                unjoined.push(still_running);
+            }
+            stopped.push(source_id);
+        }
+        self.retire_capture_workers(unjoined);
+        log::info!("Stopped {} capture source(s)", stopped.len());
+        stopped
     }
 
     /// Aggregate `id` lost its last source: it reads as stopping until
@@ -2487,7 +2510,9 @@ impl AudioCaptureManager {
                 .pending_start
                 .as_ref()
                 .is_some_and(|pending| pending.id == id && pending.cancel_tx.is_some());
-        self.release_capture_start(id);
+        // A start that does not commit ends uncommitted; one that commits
+        // leaves the previous end in place.
+        let uncommitted_end = self.clear_capture_start(id).then_some(id);
         let dead_member = |captures: &[PreparedCapture]| {
             captures
                 .iter()
@@ -2530,19 +2555,19 @@ impl AudioCaptureManager {
                 .or_else(|| dead_member(&captures))
         };
         if let Some(failure) = refusal {
-            self.stop_uncommitted(captures, release);
+            self.stop_uncommitted(captures, release, uncommitted_end);
             return Err(CaptureCommitError::Refused(failure));
         }
         if let Err(error) = record_started() {
             // The row may or may not be durable: never close it blindly.
-            self.stop_uncommitted(captures, release);
+            self.stop_uncommitted(captures, release, uncommitted_end);
             self.uncertain_capture_start = Some(ledger_session.to_string());
             return Err(CaptureCommitError::Record(error));
         }
         // Liveness at the release: a member that died during the append
         // fails the whole start, before any worker forwards audio.
         if let Some(failure) = dead_member(&captures) {
-            self.stop_uncommitted(captures, release);
+            self.stop_uncommitted(captures, release, uncommitted_end);
             if !record_stopped() {
                 self.uncertain_capture_start = Some(ledger_session.to_string());
             }
@@ -2577,10 +2602,20 @@ impl AudioCaptureManager {
         Ok(id)
     }
 
-    fn stop_uncommitted(&mut self, captures: Vec<PreparedCapture>, release: BatchReleaseOwner) {
+    /// Stop the workers of a start that did not commit, and record its
+    /// uncommitted end if it was still registered.
+    fn stop_uncommitted(
+        &mut self,
+        captures: Vec<PreparedCapture>,
+        release: BatchReleaseOwner,
+        ended: Option<CaptureId>,
+    ) {
         let unjoined =
             stop_prepared_workers(captures, release, Instant::now() + self.hooks.join_timeout);
         self.retire_capture_workers(unjoined);
+        if let Some(id) = ended {
+            self.last_ended = Some((id, false));
+        }
     }
 
     /// Stop capturing audio from the specified source.
@@ -2636,18 +2671,7 @@ impl AudioCaptureManager {
         if let Some(pending) = self.pending_start.as_mut() {
             pending.cancel_tx = None;
         }
-        let ids: Vec<String> = self.sources.keys().cloned().collect();
-        let mut stopped = Vec::new();
-
-        for id in &ids {
-            match self.stop_capture(id) {
-                Ok(()) => stopped.push(id.clone()),
-                Err(e) => log::error!("Failed to stop a capture source: {}", e),
-            }
-        }
-
-        log::info!("Stopped {} capture(s)", stopped.len());
-        stopped
+        self.stop_owned_sources()
     }
 
     /// The committed aggregate, when at least one committed source is live
@@ -3890,38 +3914,59 @@ mod handle_lifecycle_tests {
 
     /// A stop is never refused for its order, and acts only on what an older
     /// command started: a late realtime stop leaves a mode a newer start
-    /// turned on. Only a superseded attachment's stop is stale.
+    /// turned on, and only a start that turned its mode on counts. Only a
+    /// superseded attachment's stop is stale.
     #[test]
     fn a_late_stop_acts_only_on_what_an_older_command_started() {
         use crate::error::StaleCommandReason;
         let mut mgr = AudioCaptureManager::new();
         assert_eq!(mgr.attach("realm-a"), Ok(1));
-        assert_eq!(
-            mgr.admit_realtime_start(RealtimeMode::Gemini, id(1, 2)),
-            Ok(CommandAdmission::New)
-        );
+        assert_eq!(mgr.admit_command(id(1, 2)), Ok(CommandAdmission::New));
+        mgr.mark_realtime_started(RealtimeMode::Gemini, id(1, 2));
         assert_eq!(mgr.admit_command(id(1, 3)), Ok(CommandAdmission::New));
         assert_eq!(mgr.admit_stop(id(1, 1)), Ok(StopAdmission::Late));
         // Sent before the Gemini start: Gemini stays; Converse was not
         // started after it.
-        assert_eq!(
-            mgr.admit_realtime_stop(RealtimeMode::Gemini, id(1, 1)),
-            Ok(false)
-        );
-        assert_eq!(
-            mgr.admit_realtime_stop(RealtimeMode::Converse, id(1, 1)),
-            Ok(true)
-        );
-        // Sent after it, however late: it acts.
+        assert!(!mgr.realtime_stop_acts(RealtimeMode::Gemini, id(1, 1)));
+        assert!(mgr.realtime_stop_acts(RealtimeMode::Converse, id(1, 1)));
+        // A newer start that was admitted but did not turn Gemini on leaves
+        // a stop sent before it free to end what the older start turned on.
         assert_eq!(mgr.admit_command(id(1, 5)), Ok(CommandAdmission::New));
-        assert_eq!(
-            mgr.admit_realtime_stop(RealtimeMode::Gemini, id(1, 4)),
-            Ok(true)
-        );
+        assert_eq!(mgr.admit_stop(id(1, 4)), Ok(StopAdmission::Late));
+        assert!(mgr.realtime_stop_acts(RealtimeMode::Gemini, id(1, 4)));
         assert_eq!(mgr.attach("realm-b"), Ok(2));
         assert_eq!(
             mgr.admit_stop(id(1, 6)),
             Err(StaleCommandReason::StaleAttachment)
+        );
+    }
+
+    /// A start cancelled before it attempted a source reports that source
+    /// and every later one not attempted, and the ready ones rolled back;
+    /// only an attempted source reports a failure.
+    #[test]
+    fn a_cancelled_prepare_reports_unattempted_sources_as_not_attempted() {
+        let cancelled = CaptureFailureReason::Cancelled;
+        let before_second = CaptureStartFailure::during_prepare(1, cancelled, false, 3);
+        assert_eq!(before_second.reason, cancelled);
+        assert_eq!(before_second.source_index, None);
+        assert_eq!(
+            before_second.sources,
+            [
+                CaptureSourceOutcome::RolledBack,
+                CaptureSourceOutcome::NotAttempted,
+                CaptureSourceOutcome::NotAttempted,
+            ]
+        );
+        // Cancelled while the second source was starting: it was attempted.
+        let during_second = CaptureStartFailure::during_prepare(1, cancelled, true, 3);
+        assert_eq!(
+            during_second.sources,
+            [
+                CaptureSourceOutcome::RolledBack,
+                CaptureSourceOutcome::Failed { reason: cancelled },
+                CaptureSourceOutcome::NotAttempted,
+            ]
         );
     }
 

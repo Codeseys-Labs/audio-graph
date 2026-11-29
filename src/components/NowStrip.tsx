@@ -154,7 +154,6 @@ function NowStrip() {
     return () => clearInterval(interval);
   }, [isCapturing]);
 
-  const [capturePending, setCapturePending] = useState(false);
 
   const elapsed =
     isCapturing && captureStartTime !== null
@@ -189,16 +188,14 @@ function NowStrip() {
     selectedSourceIds,
   });
   const showStop = toggle.offersStop;
+  // The store reserves a Start or Stop synchronously on the press and
+  // settles it from the snapshot or its own reply: no local pending flag,
+  // which would wait for a promise the snapshot may already have settled.
   const handleToggleCapture = useCallback(async () => {
-    setCapturePending(true);
-    try {
-      if (showStop) {
-        await stopCapture();
-      } else {
-        await startCaptureAndTranscribe();
-      }
-    } finally {
-      setCapturePending(false);
+    if (showStop) {
+      await stopCapture();
+    } else {
+      await startCaptureAndTranscribe();
     }
   }, [showStop, startCaptureAndTranscribe, stopCapture]);
 
@@ -264,7 +261,7 @@ function NowStrip() {
           type="button"
           className={`py-(--space-3) px-(--space-8) rounded-md text-base font-semibold cursor-pointer transition-[background-color,border-color,opacity] duration-(--motion-base) ease-(--ease-standard) border-2 border-transparent leading-[1.4] ${showStop ? "bg-accent-red text-(--on-accent-red) border-accent-red hover:bg-(--accent-red-hover) hover:border-(--accent-red-hover)" : "bg-accent-green text-(--on-accent-green) border-accent-green enabled:hover:bg-(--accent-green-hover) enabled:hover:border-(--accent-green-hover) disabled:opacity-40 disabled:cursor-not-allowed"}`}
           onClick={handleToggleCapture}
-          disabled={!showStop && (!canStart || capturePending)}
+          disabled={!showStop && !canStart}
           aria-label={
             showStop
               ? stopping
@@ -273,7 +270,7 @@ function NowStrip() {
               : t("controlBar.start")
           }
           aria-pressed={showStop}
-          aria-busy={capturePending || starting || stopping}
+          aria-busy={starting || stopping}
         >
           {showStop ? (
             <>
@@ -285,7 +282,7 @@ function NowStrip() {
               <Icon name="start" size={16} /> {t("controlBar.start")}
             </>
           )}
-          {(capturePending || starting) && !stopping && (
+          {starting && !stopping && (
             <span className="ml-(--space-2) opacity-70" aria-hidden="true">
               …
             </span>

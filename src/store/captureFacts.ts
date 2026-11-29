@@ -99,7 +99,10 @@ export function snapshotView(status: PipelineStatus): SnapshotView {
  * any: the window lands on its session once, from the snapshots alone. A
  * capture that ended before this realm's first snapshot is not one it saw
  * end (a reload after a Stop does not land again), nor is a start that
- * ended before it committed.
+ * ended before it committed. An end is new when it differs from the one
+ * `previous` showed, not when its id is larger: a refused Start records an
+ * uncommitted end with a larger id than the capture still running, whose
+ * later end must land.
  */
 export function captureEndedSince(
   previous: PipelineStatus,
@@ -191,13 +194,13 @@ export function captureToggle(
 export function captureUnknownOf(
   state: Pick<
     AudioGraphStore,
-    "pipelineStatus" | "unknownStart" | "unknownStop"
+    "pipelineStatus" | "unknownStart" | "unknownStops"
   >,
 ): boolean {
   return (
     state.pipelineStatus.revision < 0 ||
     state.unknownStart !== null ||
-    state.unknownStop
+    state.unknownStops.length > 0
   );
 }
 
@@ -224,7 +227,7 @@ export function liveCaptureHoldsStore(
     | "isTranscribing"
     | "startPending"
     | "unknownStart"
-    | "unknownStop"
+    | "unknownStops"
   >,
 ): boolean {
   return (
@@ -232,7 +235,7 @@ export function liveCaptureHoldsStore(
     state.isTranscribing ||
     state.startPending !== null ||
     state.unknownStart !== null ||
-    state.unknownStop
+    state.unknownStops.length > 0
   );
 }
 
@@ -278,6 +281,49 @@ const STAGES = [
   "entity_extraction",
   "graph",
 ] as const;
+
+function isDiagnostic(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    "detail" in value &&
+    typeof value.kind === "string" &&
+    typeof value.detail === "object" &&
+    value.detail !== null
+  );
+}
+
+/** One stage: a closed `StageStatus` variant with the fields it requires. */
+function isStageStatus(value: unknown): value is StageStatus {
+  if (typeof value !== "object" || value === null || !("type" in value)) {
+    return false;
+  }
+  switch (value.type) {
+    case "Idle":
+      return true;
+    case "Running":
+      return "processed_count" in value && isCount(value.processed_count);
+    case "Error":
+      return "diagnostic" in value && isDiagnostic(value.diagnostic);
+    case "Reconnecting":
+      return (
+        "reason" in value &&
+        "retry_delay" in value &&
+        typeof value.reason === "string" &&
+        typeof value.retry_delay === "string"
+      );
+    case "Degraded":
+      return (
+        "diagnostic" in value &&
+        "reason" in value &&
+        isDiagnostic(value.diagnostic) &&
+        typeof value.reason === "string"
+      );
+    default:
+      return false;
+  }
+}
 
 /** A complete snapshot, as the contract shapes it. */
 export function isPipelineStatus(value: unknown): value is PipelineStatus {

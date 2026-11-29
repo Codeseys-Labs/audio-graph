@@ -499,8 +499,15 @@ export class ModelBackend {
     }
   }
 
-  /** Deliver `cmd` again, its reply discarded. */
+  /**
+   * Deliver `cmd` again as a probe, its reply discarded: nothing it leaves
+   * waiting (a repeated start's wait for the preparing one, a Stop's wait
+   * for a teardown) stays behind, so no later commit or teardown answers a
+   * delivery the scheduler never chose.
+   */
   replay(cmd: string, args: unknown): void {
+    const startWaiters = this.pending?.waiters.length ?? 0;
+    const teardownWaiters = this.teardown?.waiters.length ?? 0;
     this.run(cmd, args, noAnswer);
   }
 
@@ -1385,8 +1392,16 @@ export class CaptureSimulation {
     invocation: Invocation;
     id: CaptureId | null;
   }> = [];
-  /** The loaded realm's last Stop reply told nothing, and no read since. */
-  private stopUntold = false;
+  /**
+   * The loaded realm's Stop commands whose reply told nothing: each
+   * unsettled until a read that began after it, or a later Stop's told
+   * reply, settles it.
+   */
+  private untoldStops: CaptureId[] = [];
+  /** The untold Stops each of the loaded realm's status reads may settle. */
+  private readsBegun = new Map<Invocation, CaptureId[]>();
+  /** The command each of the loaded realm's Stop invocations sent. */
+  private stopCommands = new Map<Invocation, CaptureId>();
   /**
    * Every capture-control delivery that ran over a working transport, in
    * order: each is delivered again after every later command (item 3).
@@ -1479,9 +1494,12 @@ export class CaptureSimulation {
             } else if (cmd === "stop_capture") {
               this.stopsInFlight.push({ invocation, id });
               if (id !== null) {
+                this.stopCommands.set(invocation, id);
                 this.lastStopId =
                   this.lastStopId === null ? id : maxId(this.lastStopId, id);
               }
+            } else if (cmd === "get_pipeline_status") {
+              this.readsBegun.set(invocation, [...this.untoldStops]);
             }
           }
           this.push({
@@ -1519,7 +1537,9 @@ export class CaptureSimulation {
     this.owedSegments = [];
     this.untoldStarts = [];
     this.stopsInFlight = [];
-    this.stopUntold = false;
+    this.untoldStops = [];
+    this.readsBegun = new Map();
+    this.stopCommands = new Map();
     this.realm = await this.factory(this.netFor(this.realmNumber));
     this.push({
       kind: "subscribe",
@@ -1587,13 +1607,36 @@ export class CaptureSimulation {
       this.stopsInFlight = this.stopsInFlight.filter(
         (inFlight) => inFlight.invocation !== invocation,
       );
-      this.stopUntold = !told;
-    } else if (
-      cmd === "get_pipeline_status" &&
-      outcome.ok &&
-      isPipelineStatus(outcome.value)
-    ) {
-      this.stopUntold = false;
+      // Its command, even if a snapshot settled the Stop before this answer.
+      const id = this.stopCommands.get(invocation) ?? null;
+      this.stopCommands.delete(invocation);
+      if (id !== null) {
+        // An executed Stop settles every earlier command's lost outcome: a
+        // late delivery of one ends only what this one already ended. A
+        // stale one settles only itself.
+        const executed =
+          told &&
+          (outcome.ok ||
+            (typeof outcome.error === "object" &&
+              outcome.error !== null &&
+              "code" in outcome.error &&
+              outcome.error.code !== "stale_command"));
+        if (executed) {
+          this.untoldStops = this.untoldStops.filter(
+            (untold) => compareIds(untold, id) > 0,
+          );
+        } else if (!told) {
+          this.untoldStops = [...this.untoldStops, id];
+        }
+      }
+    } else if (cmd === "get_pipeline_status") {
+      const settles = this.readsBegun.get(invocation) ?? [];
+      this.readsBegun.delete(invocation);
+      if (outcome.ok && isPipelineStatus(outcome.value)) {
+        this.untoldStops = this.untoldStops.filter(
+          (untold) => !settles.some((id) => sameId(id, untold)),
+        );
+      }
     }
   }
 
@@ -1818,8 +1861,9 @@ export class CaptureSimulation {
         };
         const hadPending = this.backend.pending !== null;
         const hadTeardown = this.backend.teardown !== null;
-        // A delivery lost in the transport, or whose cleanup does not
-        // finish, did not run as delivered: it is not repeated below.
+        // A delivery lost in the transport did not run: it is not repeated
+        // below. A Stop whose cleanup fails ran: it ended the capture, and
+        // is repeated as every other delivery is.
         const faulted =
           (message.cmd === "capture_attach" && this.backend.nextAttachFails) ||
           (message.cmd === "stop_capture" &&
@@ -2223,12 +2267,13 @@ export class CaptureSimulation {
   /**
    * Oracle 7: the window offers Stop exactly while it cannot vouch for an
    * idle backend: no snapshot applied since load, the latest applied one
-   * not idle, or a command of its own unsettled; and while the state is
-   * unknown, pending, running or stopping (or a Start is in flight), a read
-   * is scheduled. A start is settled only by a reply in its closed set, a
-   * refusal the contract names, or a snapshot that settles its id; a stop
-   * by its reply, or by a snapshot that settles it; and a Start press only
-   * once it sends no further start (see {@link netFor}).
+   * not idle, or a command of its own unsettled; and while it cannot vouch,
+   * as the deliveries (not its own flags) say, a read is scheduled. A start
+   * is settled only by a reply in its closed set, a refusal the contract
+   * names, or a snapshot that settles its id; a stop by its reply, or by a
+   * snapshot that settles it; a stop whose reply told nothing by a read
+   * that began after it, or a later stop's told reply; and a Start press
+   * only once it sends no further start (see {@link netFor}).
    */
   private vouchFailure(view: RendererView): string | null {
     const unvouched = this.unvouched();
@@ -2257,7 +2302,10 @@ export class CaptureSimulation {
     const [start] = this.unsettledStarts;
     if (start !== undefined) return `while start ${idText(start)} is unsettled`;
     if (this.stopsInFlight.length > 0) return "while a Stop is unsettled";
-    if (this.stopUntold) return "while a Stop's outcome is unknown";
+    const [untold] = this.untoldStops;
+    if (untold !== undefined) {
+      return `while Stop ${idText(untold)}'s outcome is unknown`;
+    }
     return null;
   }
 

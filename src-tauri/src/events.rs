@@ -1405,7 +1405,11 @@ mod tests {
                 phase: CapturePhase::Running,
                 committed: true,
             },
-            newer,
+            older,
+        );
+        assert!(
+            status.retired_through() < status.capture_state().id,
+            "a running capture is never retired"
         );
         let transcription = status.begin_transcription(newer);
         assert!(status.set_backpressure(newer, 1, true));
@@ -1417,7 +1421,7 @@ mod tests {
             serde_json::json!({
                 "revision": 1,
                 "capture_state": {"id": {"epoch": 3, "seq": 0}, "phase": "running", "committed": true},
-                "retired_through": {"epoch": 3, "seq": 0},
+                "retired_through": {"epoch": 2, "seq": 9},
                 "last_ended": null,
                 "transcription": {"capture": {"epoch": 3, "seq": 0}, "generation": transcription.generation},
                 "realtime": {"gemini": true, "converse": false, "openai_realtime": false},
@@ -1434,15 +1438,15 @@ mod tests {
 
         // A retired-through watermark never moves back; a rotation keeps the
         // capture and begins the next session epoch with clean stages.
-        status.set_capture(
-            CaptureState {
-                id: newer,
-                phase: CapturePhase::Idle,
-                committed: false,
-            },
-            older,
-        );
+        let idle = CaptureState {
+            id: newer,
+            phase: CapturePhase::Idle,
+            committed: false,
+        };
+        status.set_capture(idle, newer);
         assert_eq!(status.retired_through(), newer);
+        status.set_capture(idle, older);
+        assert_eq!(status.retired_through(), newer, "it never moves back");
         assert!(matches!(status.capture(), StageStatus::Idle));
         // The capture that ended keeps the session it was captured in.
         assert!(status.record_ended(Some((newer, true))));

@@ -1709,7 +1709,7 @@
       "endedIncomplete": "A captura parou, mas parte da limpeza não terminou. Se algo parecer errado, reinicie o AudioGraph."
     },
     "captureAttach": {
-      "failed": "O AudioGraph não conseguiu se conectar à captura de áudio. Pressione Iniciar para tentar novamente."
+      "failed": "O AudioGraph não conseguiu se conectar à captura de áudio. Pressione Iniciar ou Parar, o que estiver visível, para tentar novamente."
     },
     "captureControl": {
       "takenOver": "Outra janela do AudioGraph assumiu o controle da captura, então nada foi feito. Pressione novamente para tentar de novo."

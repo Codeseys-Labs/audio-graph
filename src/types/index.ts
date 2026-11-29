@@ -3205,7 +3205,11 @@ export interface CaptureId {
  * attachment, and the next number of the one counter every ordered command
  * of that attachment shares, from 1 after each attach. The backend executes
  * a command only if it is newer than every command it has executed from
- * that attachment. A start's command id is its capture id.
+ * that attachment, and recognizes a repeated delivery of the latest one. A
+ * Stop is the one exception to that order: delivered after a later command
+ * ran (Stop 1 after Start 2), it is still executed, and ends what commands
+ * before it started (captures at or below its id), never what a later one
+ * started. A start's command id is its capture id.
  */
 export type CommandId = CaptureId;
 
@@ -3762,8 +3766,8 @@ export interface AudioGraphStore {
   backpressuredSources: string[];
   /**
    * The renderer cannot vouch for the shown state: no snapshot was applied
-   * since load, or `unknownStart` or `unknownStop` is set. Stop stays
-   * available and the state reconciles.
+   * since load, `unknownStart` is set, or `unknownStops` is not empty. Stop
+   * stays available and the state reconciles.
    */
   captureUnknown: boolean;
   /**
@@ -3773,8 +3777,13 @@ export interface AudioGraphStore {
    * (`retired_through` at or above it).
    */
   unknownStart: CaptureId | null;
-  /** A Stop whose reply was lost or unreadable; the next status read clears it. */
-  unknownStop: boolean;
+  /**
+   * The commands of this window's Stops whose reply was lost or unreadable.
+   * A status read settles those recorded before it began; a later Stop that
+   * ran settles the earlier ones (a late delivery of one ends only what it
+   * ended), never a later one.
+   */
+  unknownStops: readonly CommandId[];
   /**
    * Spinner: the id of the Start in flight. Settled by its own readable
    * outcome, or by a snapshot that settles that id as `unknownStart` is.

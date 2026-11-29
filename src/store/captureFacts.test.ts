@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { snapshot, statusFor } from "../test/captureBackend";
+import {
+  captureBackendReply,
+  resetCaptureBackend,
+  snapshot,
+  statusFor,
+} from "../test/captureBackend";
 import type { CaptureId } from "../types";
 import {
+  captureEndedSince,
   captureToggle,
   captureUnknownOf,
   compareCaptureIds,
@@ -19,6 +25,7 @@ import {
   snapshotView,
   staleCommandReason,
   startSettledBy,
+  stopSettledBy,
 } from "./captureFacts";
 
 const id = (epoch: number, seq: number): CaptureId => ({ epoch, seq });
@@ -28,6 +35,28 @@ describe("capture ids", () => {
     expect(compareCaptureIds(id(1, 9), id(2, 0))).toBeLessThan(0);
     expect(compareCaptureIds(id(2, 3), id(2, 1))).toBeGreaterThan(0);
     expect(compareCaptureIds(id(2, 3), id(2, 3))).toBe(0);
+  });
+});
+
+describe("the capture backend test double", () => {
+  it("shows the retirement a Stop made when it finds the backend idle, so a read settles that Stop", () => {
+    resetCaptureBackend();
+    captureBackendReply("capture_attach", { realm: "double" });
+    const command = id(1, 1);
+    const reply = captureBackendReply("stop_capture", { command });
+    const status = replySnapshot(reply);
+    expect(status).not.toBeNull();
+    if (status === null) return;
+    expect(stopSettledBy(status, command)).toBe(true);
+    // A Stop later than a capture it finds running never changes it.
+    captureBackendReply("start_capture", { id: id(1, 3), sources: [] });
+    const late = replySnapshot(
+      captureBackendReply("stop_capture", { command: id(1, 2) }),
+    );
+    expect(late?.capture_state).toMatchObject({
+      id: id(1, 3),
+      phase: "running",
+    });
   });
 });
 
@@ -162,7 +191,7 @@ describe("captureUnknownOf", () => {
     const known = {
       pipelineStatus: snapshot(),
       unknownStart: null,
-      unknownStop: false,
+      unknownStops: [],
     };
     expect(
       captureUnknownOf({ ...known, pipelineStatus: NO_PIPELINE_STATUS }),
@@ -170,6 +199,42 @@ describe("captureUnknownOf", () => {
     expect(captureUnknownOf({ ...known, unknownStart: id(1, 1) })).toBe(true);
     expect(captureUnknownOf({ ...known, unknownStop: true })).toBe(true);
     expect(captureUnknownOf(known)).toBe(false);
+  });
+});
+
+describe("captureEndedSince", () => {
+  const running = id(1, 2);
+  const refused = id(1, 3);
+  const ended = (at: CaptureId, committed: boolean) => ({
+    id: at,
+    committed,
+    session_id: "s-1",
+  });
+  it("lands on a committed end that differs from the one shown before, even below a refused Start's uncommitted end", () => {
+    // A Start refused while 1:2 runs records its uncommitted end, with the
+    // larger id; 1:2's own end, later, still lands.
+    const afterRefusal = statusFor(running, "running", {
+      revision: 2,
+      last_ended: ended(refused, false),
+    });
+    const afterEnd = statusFor(running, "idle", {
+      revision: 3,
+      last_ended: ended(running, true),
+    });
+    expect(captureEndedSince(afterRefusal, afterEnd)).toEqual(
+      ended(running, true),
+    );
+    // The same end shown again lands nothing; nor does an uncommitted one.
+    expect(
+      captureEndedSince(afterEnd, { ...afterEnd, revision: 4 }),
+    ).toBeNull();
+    expect(
+      captureEndedSince(afterEnd, {
+        ...afterEnd,
+        revision: 4,
+        last_ended: ended(id(1, 4), false),
+      }),
+    ).toBeNull();
   });
 });
 
@@ -191,9 +256,38 @@ describe("reply guards", () => {
     expect(
       isPipelineStatus({
         ...status,
-        capture_state: { id: id(0, 0), phase: "toString" },
+        capture_state: { id: id(0, 0), phase: "toString", committed: false },
       }),
     ).toBe(false);
+    // Each stage is a closed variant with the fields it requires.
+    expect(isPipelineStatus({ ...status, asr: { type: "garbled" } })).toBe(
+      false,
+    );
+    expect(isPipelineStatus({ ...status, capture: { type: "Running" } })).toBe(
+      false,
+    );
+    expect(
+      isPipelineStatus({
+        ...status,
+        asr: { type: "Reconnecting", reason: "connection_lost" },
+      }),
+    ).toBe(false);
+    expect(
+      isPipelineStatus({
+        ...status,
+        diarization: { type: "Degraded", reason: "asset_invalid" },
+      }),
+    ).toBe(false);
+    expect(isPipelineStatus({ ...status, graph: { type: "Error" } })).toBe(
+      false,
+    );
+    expect(
+      isPipelineStatus({
+        ...status,
+        capture: { type: "Running", processed_count: 3 },
+        asr: { type: "Idle" },
+      }),
+    ).toBe(true);
     expect(isPipelineStatus({ ...status, transcription: { capture: 1 } })).toBe(
       false,
     );
