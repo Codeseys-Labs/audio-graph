@@ -69,7 +69,7 @@ With both stores unavailable in fallback mode, a load fails with the file's code
 
 #590's `get` returns the file's error for every key there, deleted ones included (listed under Changes against #590).
 
-How a load reports a key that reads unavailable: the value is left out of the snapshot and its source is `error`, which the frontend already labels ("Credential store error"). That needs a change to `CredentialSnapshot::source_for` (see What the implementation must define). The snapshot carries the reason as on #590: `legacy_file_warning` when the file is unreadable, `keychain_unavailable` when the keychain is. `get` returns the unavailable store's error.
+How a load reports a key that reads unavailable: the value is left out of the snapshot and its source is `error`, which the frontend already labels ("Credential store error"). That needs a change to `CredentialSnapshot::source_for` (see Definitions the code needs). The snapshot carries the reason as on #590: `legacy_file_warning` when the file is unreadable, `keychain_unavailable` when the keychain is. `get` returns the unavailable store's error.
 
 ## Two classes of finding
 
@@ -233,7 +233,7 @@ State E is a `migrated` key whose file entry was edited by hand to a non-empty v
 
 It is wider than a save that succeeds:
 - **A failed save can lose the override for good.** The save writes `S +superseded`, then the keychain refuses, and the save reports failure. But `superseded` stays. Once the file is readable, the key reads the older keychain value, and the next healthy load deletes the file's override. Whether to remove `superseded` again on that refusal is the open decision under "Marks a refused keychain write leaves behind".
-- **A third value can appear.** If, on the same path, the keychain write fails and its read back fails too, the save returns `commit_unknown`. Reads then return the older keychain value: neither the override nor the requested value.
+- **A third value can appear.** If, on the same path, the keychain write fails and its read back fails too, the save returns `commit_unknown`. Reads can then return the older keychain value: neither the override nor the requested value.
 
 Master and #590 do not honour the override while the file is unreadable either. Every safety finding the model reports for the final design starts in E or E empty, and so does every "absent while a committed value exists" record. Tests pin the successful-save behaviour and the failed-save loss.
 
@@ -250,7 +250,7 @@ Saving an untracked key whose keychain entry is empty, while the file is unreada
 
 A user with a corrupt leftover `credentials.yaml` cannot add a new provider key until the file is repaired or removed. The refusal stands, and it may not ship without its message: see "Acceptance criteria" under "For the implementation (#598)".
 
-Without them, the user would see:
+Without that message, the user would see:
 - the key listed as "Missing", with "Add the missing key" as the advice;
 - then "The saved credential record is damaged." when they follow it;
 - nothing naming the leftover file.
@@ -362,7 +362,7 @@ Named reproductions under the final policy:
 
 Outside the enumeration:
 - **Partly locked keychain:** 87 reachable states × file readable or not × both modes. That is 348 comparisons of `get` with a whole-store load. The comparison uses two projections of the same read function, so it cannot fail; it restates the rule and counts where the two differ: `get` returns the keychain's value and the load returns unavailable, or absent for C in fallback mode.
-- **Leftover marks:** these are asserted. D plus `superseded` (keychain-only, equal and empty variants), A and C plus `migrated`, and E and E empty after `S −migrated` never read a value the state before them would not. Their availability differences are the ones listed under "Marks a refused keychain write leaves behind".
+- **Leftover marks:** these are asserted. D plus `superseded` (keychain-only, equal and empty variants), A and C plus `migrated`, and E and E empty after `S −migrated` never read a value that differs from the one the state before them read. Their availability differences are the ones listed under "Marks a refused keychain write leaves behind".
 
 ### What the model does not check
 
@@ -375,7 +375,7 @@ Outside the enumeration:
 
   The healthy golden needs its own test.
 - **Older builds.** `FINAL` does not run the older-build audit; only `candidate_n.py`'s policies do.
-- **Pruning.** Each run keeps the shortest trace per end state and outcome, which has an effect on the counts. The model-side review on #599 measured it on the ten named fixtures, unpruned:
+- **Pruning.** Each run keeps the shortest trace per end state and outcome, which has an effect on the counts. The model-side review on #599 measured it on the ten named fixtures, unpruned (the figures are that review's and were not re-measured here):
   - 10 more safety rules, all from E;
   - 3 more `os_keychain`-mode refusals, so the 39 new refusals above are an undercount.
 
