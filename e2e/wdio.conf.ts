@@ -24,6 +24,13 @@ import { realDataFingerprint } from "./dataRoot.js";
 const appBinaryPath =
   process.env.APP_BINARY_PATH ?? "../src-tauri/target/release/audio-graph";
 
+// Allocate while loading the config. WDIO can log a failed onPrepare hook
+// and continue launching the binary. The service must always pass a safe root.
+const appDataRoot = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
+process.once("exit", () =>
+  rmSync(appDataRoot, { recursive: true, force: true }),
+);
+
 // `WebdriverIO.Capabilities` (the globally-merged interface) only picks up
 // `'wdio:tauriServiceOptions'`, not `'tauri:options'` — that field lives on
 // the separately-exported `TauriCapabilities` type, so this needs its own
@@ -41,11 +48,8 @@ export const config: WebdriverIO.Config = {
   runner: "local",
   // WDIO calls this launcher hook before the Tauri service starts the binary.
   onPrepare() {
+    process.env.AUDIOGRAPH_DATA_DIR = appDataRoot;
     process.env.AUDIOGRAPH_E2E_HOME_DIGEST = realDataFingerprint();
-    const root = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
-    process.env.AUDIOGRAPH_DATA_DIR = root;
-    // The service stops the app after onComplete; keep the root until then.
-    process.once("exit", () => rmSync(root, { recursive: true, force: true }));
   },
   // Resolved relative to THIS config file's own directory (`e2e/`), not the
   // process cwd -- @wdio/config's ConfigParser sets `rootDir =
@@ -60,6 +64,7 @@ export const config: WebdriverIO.Config = {
       "@wdio/tauri-service",
       {
         appBinaryPath,
+        env: { AUDIOGRAPH_DATA_DIR: appDataRoot },
         // Explicit rather than relying on auto-detection (which only
         // defaults to 'embedded' on macOS / when TAURI_WEBDRIVER_PORT is
         // set) — a future @wdio/tauri-service major bump must not silently
