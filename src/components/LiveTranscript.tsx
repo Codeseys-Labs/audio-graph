@@ -44,12 +44,16 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { TRANSCRIPT_WINDOW_SIZE } from "../constants/transcript";
+import {
+  LIVE_TRANSCRIPT_STORE_CAP,
+  TRANSCRIPT_WINDOW_SIZE,
+} from "../constants/transcript";
 import {
   useSessionInteractions,
   useTranscriptView,
 } from "../session/SessionViewProvider";
 import { useAudioGraphStore } from "../store";
+import type { TranscriptSegment } from "../types";
 import {
   downloadAsFile,
   filenameTimestamp,
@@ -72,6 +76,29 @@ const FALLBACK_COLORS = [
   "#ec4899",
   "#6b7280",
 ];
+
+/**
+ * The first row whose bottom edge is below the top of the scroll container
+ * (the row at the top of the viewport) and where it is on screen, or null.
+ * Rows are in document order, so a binary search finds it in O(log n) reads.
+ */
+function readReference(
+  container: HTMLElement | null,
+): { id: string; top: number } | null {
+  if (!container) return null;
+  const rows = container.querySelectorAll<HTMLElement>("[data-segment-id]");
+  const viewportTop = container.getBoundingClientRect().top;
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom > viewportTop) high = mid;
+    else low = mid + 1;
+  }
+  const row = rows[low];
+  const id = row?.getAttribute("data-segment-id");
+  return row && id ? { id, top: row.getBoundingClientRect().top } : null;
+}
 
 function LiveTranscript() {
   const { t } = useTranslation();
@@ -146,10 +173,15 @@ function LiveTranscript() {
   // wider window when they scroll back to the bottom.
   const userExpandedRef = useRef(false);
   const firstVisibleIdRef = useRef<string | null>(null);
-  const prependRestoreRef = useRef<{
-    height: number;
-    top: number;
-    focusLog: boolean;
+  // Keyboard focus parked on the log when the control it was on goes away.
+  const focusLogRef = useRef(false);
+  // The row the reader is looking at, as read from the DOM just before a
+  // render changes the mounted rows (see `readReference`), and the window
+  // that was last committed (to tell a live append/eviction from a reset).
+  const referenceRef = useRef<{ id: string; top: number } | null>(null);
+  const committedRef = useRef<{
+    segments: readonly TranscriptSegment[];
+    startIndex: number;
   } | null>(null);
   // Polite SR confirmation of "show earlier" (the control itself may unmount).
   const [earlierAnnouncement, setEarlierAnnouncement] = useState("");
@@ -353,22 +385,47 @@ function LiveTranscript() {
   // set (and still present), else the sliding tail. An anchored start does not
   // slide as live segments arrive, so rows are never dropped from under a
   // reader; a stale id (another session's segments) falls back to the tail.
+  // Did this render's `segments` continue the committed ones (an append,
+  // possibly evicting the oldest rows) rather than replace them (a new
+  // session, or another reviewed session)? Judged by the newest committed
+  // row still being present.
+  const continuesPrevious = useMemo(() => {
+    const previous = committedRef.current?.segments;
+    if (!previous || previous.length === 0) return true;
+    const newestId = previous[previous.length - 1].id;
+    return segments.some((s) => s.id === newestId);
+  }, [segments]);
   const startIndex = useMemo(() => {
     const tailStart = Math.max(0, segments.length - TRANSCRIPT_WINDOW_SIZE);
     if (windowStartId === null) return tailStart;
     const anchored = segments.findIndex((s) => s.id === windowStartId);
-    return anchored === -1 ? tailStart : Math.min(anchored, tailStart);
-  }, [segments, windowStartId]);
+    // The anchor is gone: the store evicted it (it keeps a bounded number of
+    // live rows) while the session carries on, so the window now starts at the
+    // oldest surviving row; keep it wide rather than collapsing to the tail
+    // and dropping the row the reader is on. A replaced transcript falls back
+    // to the tail.
+    if (anchored === -1) return continuesPrevious ? 0 : tailStart;
+    return Math.min(anchored, tailStart);
+  }, [segments, windowStartId, continuesPrevious]);
 
-  // The Capture panel stays mounted across sessions: when the transcript is
-  // replaced (new session) an anchor that no longer exists must be dropped, or
-  // it would block pinning for every later session.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: only segment replacement should trigger the check
+  // Keep the anchor valid after an eviction, and forget everything about the
+  // previous session when the transcript is replaced (the Capture panel stays
+  // mounted across sessions): a stale anchor would otherwise block pinning, and
+  // a stale "show earlier" status would keep describing the old transcript.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only segment changes should trigger the check
   useEffect(() => {
-    if (windowStartId === null) return;
-    if (segments.some((s) => s.id === windowStartId)) return;
-    userExpandedRef.current = false;
-    setWindowStartId(null);
+    if (!continuesPrevious) {
+      userExpandedRef.current = false;
+      setWindowStartId(null);
+      setEarlierAnnouncement("");
+      return;
+    }
+    if (
+      windowStartId !== null &&
+      !segments.some((s) => s.id === windowStartId)
+    ) {
+      setWindowStartId(segments[0]?.id ?? null);
+    }
   }, [segments]);
   const visibleSegments = useMemo(
     () => segments.slice(startIndex),
@@ -377,24 +434,40 @@ function LiveTranscript() {
   const hiddenCount = startIndex;
   firstVisibleIdRef.current = visibleSegments[0]?.id ?? null;
 
-  // Reveal the next step of earlier segments, keeping the reader's place: the
-  // scroll metrics are captured here and restored in the layout effect below
-  // once the rows are prepended (the browser would otherwise keep scrollTop
-  // and shove the viewed text down by the height of the new rows).
+  // The live store keeps only its latest `LIVE_TRANSCRIPT_STORE_CAP` segments:
+  // once a live transcript has that many, everything revealed is all the live
+  // view can ever show, and older text lives only in the saved session.
+  const liveHistoryTruncated =
+    !isReview && segments.length >= LIVE_TRANSCRIPT_STORE_CAP;
+
+  // Keep the reader's place when the mounted rows change: the row at the top
+  // of the viewport is measured now, while the DOM still shows the previous
+  // window, and put back at the same screen position by the layout effect
+  // below. Measuring the row (not summing heights) also covers whatever else
+  // moved, e.g. the notice above the log disappearing on the last reveal.
+  // Skipped while following the tail, where the auto-follow effect owns the
+  // scroll position.
+  const committed = committedRef.current;
+  if (
+    committed !== null &&
+    (committed.segments !== segments || committed.startIndex !== startIndex)
+  ) {
+    referenceRef.current = wasNearBottomRef.current
+      ? null
+      : readReference(scrollRef.current);
+  }
+
+  // Reveal the next step of earlier segments. Scroll position is restored in
+  // the layout effect below once the rows are prepended.
   const showEarlier = useCallback(
     (event: MouseEvent<HTMLElement>) => {
-      const el = scrollRef.current;
       const newStart = Math.max(0, startIndex - TRANSCRIPT_WINDOW_SIZE);
       const first = segments[newStart];
-      if (!el || !first) return;
-      prependRestoreRef.current = {
-        height: el.scrollHeight,
-        top: el.scrollTop,
-        // The control unmounts once nothing is hidden; park keyboard focus
-        // on the log rather than letting it fall to the body.
-        focusLog:
-          newStart === 0 && document.activeElement === event.currentTarget,
-      };
+      if (!first) return;
+      // The control unmounts once nothing is hidden; park keyboard focus on
+      // the log rather than letting it fall to the body.
+      focusLogRef.current =
+        newStart === 0 && document.activeElement === event.currentTarget;
       userExpandedRef.current = true;
       setMuteLog(true);
       // Cancel auto-follow so arriving live segments cannot pull the reader
@@ -402,27 +475,39 @@ function LiveTranscript() {
       wasNearBottomRef.current = false;
       setWindowStartId(first.id);
       setEarlierAnnouncement(
-        newStart === 0
-          ? t("transcript.earlierShownAll")
-          : t("transcript.earlierShown", {
+        newStart > 0
+          ? t("transcript.earlierShown", {
               count: startIndex - newStart,
               remaining: newStart,
-            }),
+            })
+          : liveHistoryTruncated
+            ? t("transcript.earlierUnavailableLive", {
+                count: LIVE_TRANSCRIPT_STORE_CAP,
+              })
+            : t("transcript.earlierShownAll"),
       );
     },
-    [segments, startIndex, t],
+    [segments, startIndex, liveHistoryTruncated, t],
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: startIndex changing is the intentional "rows were prepended" trigger
   useLayoutEffect(() => {
-    const restore = prependRestoreRef.current;
-    if (!restore) return;
-    prependRestoreRef.current = null;
     const el = scrollRef.current;
+    const reference = referenceRef.current;
+    referenceRef.current = null;
+    committedRef.current = { segments, startIndex };
     if (!el) return;
-    el.scrollTop = restore.top + (el.scrollHeight - restore.height);
-    if (restore.focusLog) el.focus({ preventScroll: true });
-  }, [startIndex]);
+    if (focusLogRef.current) {
+      focusLogRef.current = false;
+      el.focus({ preventScroll: true });
+    }
+    if (!reference) return;
+    const row = el.querySelector<HTMLElement>(
+      `[data-segment-id="${CSS.escape(reference.id)}"]`,
+    );
+    if (!row) return;
+    const delta = row.getBoundingClientRect().top - reference.top;
+    if (delta !== 0) el.scrollTop += delta;
+  }, [segments, startIndex]);
 
   return (
     <div
@@ -495,11 +580,14 @@ function LiveTranscript() {
           {t("transcript.exportFailed", { error: exportError })}
         </div>
       )}
-      {hiddenCount > 0 && (
+      {hiddenCount > 0 ? (
         // Static text (not a live region): the count moves with every live
         // segment, and announcing that would drown the transcript itself. The
         // reveal is confirmed once, via the status region above.
-        <div className="mb-(--space-4) flex items-center justify-between gap-(--space-3) py-(--space-3) px-(--space-4) text-xs text-(--text-on-tint-info) bg-(--tint-accent-info) border border-(--tint-border-accent-info) rounded-sm shrink-0">
+        <div
+          data-testid="transcript-window-notice"
+          className="mb-(--space-4) flex items-center justify-between gap-(--space-3) py-(--space-3) px-(--space-4) text-xs text-(--text-on-tint-info) bg-(--tint-accent-info) border border-(--tint-border-accent-info) rounded-sm shrink-0"
+        >
           <span>{t("transcript.earlierHidden", { count: hiddenCount })}</span>
           <button type="button" className="ag-btn-micro" onClick={showEarlier}>
             {t("transcript.showEarlier", {
@@ -507,6 +595,17 @@ function LiveTranscript() {
             })}
           </button>
         </div>
+      ) : (
+        liveHistoryTruncated && (
+          <div
+            data-testid="transcript-window-notice"
+            className="mb-(--space-4) py-(--space-3) px-(--space-4) text-xs text-(--text-on-tint-info) bg-(--tint-accent-info) border border-(--tint-border-accent-info) rounded-sm shrink-0"
+          >
+            {t("transcript.earlierUnavailableLive", {
+              count: LIVE_TRANSCRIPT_STORE_CAP,
+            })}
+          </div>
+        )
       )}
 
       <div

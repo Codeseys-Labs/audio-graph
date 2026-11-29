@@ -1260,7 +1260,8 @@
     "showEarlier_other": "Show {{count}} earlier segments",
     "earlierShown_one": "{{count}} earlier segment shown, {{remaining}} still hidden",
     "earlierShown_other": "{{count}} earlier segments shown, {{remaining}} still hidden",
-    "earlierShownAll": "All earlier segments are shown"
+    "earlierShownAll": "All earlier segments are shown",
+    "earlierUnavailableLive": "The live view keeps only the latest {{count}} segments, so anything earlier is not available here. Read the full transcript in Sessions after you stop."
   },
   "chat": {
     "title": "Chat",

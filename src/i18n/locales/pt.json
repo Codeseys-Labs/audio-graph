@@ -1260,7 +1260,8 @@
     "showEarlier_other": "Mostrar {{count}} segmentos anteriores",
     "earlierShown_one": "{{count}} segmento anterior mostrado. Ocultos restantes: {{remaining}}",
     "earlierShown_other": "{{count}} segmentos anteriores mostrados. Ocultos restantes: {{remaining}}",
-    "earlierShownAll": "Todos os segmentos anteriores estão visíveis"
+    "earlierShownAll": "Todos os segmentos anteriores estão visíveis",
+    "earlierUnavailableLive": "A visualização ao vivo mantém apenas os últimos {{count}} segmentos, então qualquer trecho anterior não está disponível aqui. Leia a transcrição completa em Sessões depois de parar."
   },
   "chat": {
     "title": "Chat",
