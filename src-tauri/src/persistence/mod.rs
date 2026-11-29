@@ -291,6 +291,55 @@ static DATA_MOVEMENT_APPEND_LOCK: Mutex<()> = Mutex::new(());
 /// the file whole (the rename is atomic), so a poisoned lock is taken over.
 static LIVE_ASSIST_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Take `LIVE_ASSIST_WRITE_LOCK` for a write of card `card_id`. In tests,
+/// [`live_assist_lock_probe`] is told when that write found the card files
+/// held by another write and had to wait for it.
+fn live_assist_write_guard(card_id: &str) -> std::sync::MutexGuard<'static, ()> {
+    #[cfg(test)]
+    if matches!(
+        LIVE_ASSIST_WRITE_LOCK.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ) {
+        live_assist_lock_probe::waited(card_id);
+    }
+    #[cfg(not(test))]
+    let _ = card_id;
+    LIVE_ASSIST_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Test-only: which card writes had to wait for the card files.
+#[cfg(test)]
+pub(crate) mod live_assist_lock_probe {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static WAITING: Mutex<Option<HashMap<String, crossbeam_channel::Sender<()>>>> =
+        Mutex::new(None);
+
+    /// Tell `waited` once a write of `card_id` finds the card files held by
+    /// another write.
+    pub(crate) fn arm(card_id: &str, waited: crossbeam_channel::Sender<()>) {
+        WAITING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(card_id.to_string(), waited);
+    }
+
+    pub(super) fn waited(card_id: &str) {
+        let waited = WAITING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|waiting| waiting.remove(card_id));
+        if let Some(waited) = waited {
+            let _ = waited.send(());
+        }
+    }
+}
+
 fn load_session_index_from_path(path: &Path) -> Result<Vec<SessionMetadata>, String> {
     match fs::read_to_string(path) {
         Ok(contents) => match serde_json::from_str(&contents) {
@@ -937,9 +986,7 @@ impl FileMemoryRepository {
         abandoned: impl FnOnce() -> bool,
     ) -> Result<bool, String> {
         validate_live_assist_card(session_id, card)?;
-        let _write_guard = LIVE_ASSIST_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _write_guard = live_assist_write_guard(&card.proposal.id);
         if abandoned() {
             return Ok(false);
         }
@@ -1917,9 +1964,7 @@ impl LocalMemoryRepository for FileMemoryRepository {
         card: &LiveAssistCardRecord,
     ) -> Result<(), String> {
         validate_live_assist_card(session_id, card)?;
-        let _write_guard = LIVE_ASSIST_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _write_guard = live_assist_write_guard(&card.proposal.id);
         self.write_live_assist_card(session_id, card)
     }
 

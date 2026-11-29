@@ -31259,19 +31259,18 @@ mod tests {
     }
 
     /// Two cards of one session: the first card's write stalls while it
-    /// holds the card files and its attempt gives up. Resumed, it writes
-    /// nothing, since the abandonment check runs under the card-file lock;
-    /// the other card's write, started meanwhile, still writes its answer
-    /// (#584 re-check, point 5). That the other write waits for the files
-    /// rather than overlap them is what
-    /// `concurrent_live_assist_card_writes_in_one_session_keep_every_card`
-    /// proves; this test does not.
+    /// holds the card files and its attempt gives up. The other card's
+    /// write, started meanwhile, waits for the files: it finds them held
+    /// (`live_assist_lock_probe`) and has not returned while the first is
+    /// stalled. Then it writes its answer, and the first, resumed, writes
+    /// nothing, since the abandonment check runs under the card-file lock
+    /// (#584 re-check, point 5).
     #[test]
     #[cfg_attr(
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
-    fn a_card_write_abandoned_while_it_holds_the_card_files_writes_nothing() {
+    fn a_stalled_card_write_makes_another_card_wait_and_writes_nothing_once_abandoned() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -31325,9 +31324,18 @@ mod tests {
         reached
             .recv_timeout(Duration::from_secs(20))
             .expect("the first write holds the card files");
+        let (waited_tx, waited) = crossbeam_channel::bounded::<()>(1);
+        crate::persistence::live_assist_lock_probe::arm(other_card, waited_tx);
         let other_write = finalize(
             other_card,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        waited
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the other card's write finds the card files held");
+        assert!(
+            !other_write.is_finished(),
+            "the other card's write waits while the first holds the card files"
         );
         // The first attempt gives up, as its bound would; then its write
         // resumes.
@@ -31418,26 +31426,57 @@ mod tests {
 
     /// While a stuck card write holds the card files, Dismiss leaves the
     /// thread that delivered its IPC message free (in the app, the window's
-    /// main thread): it runs on the async runtime and answers once the write
-    /// returns (#616). Driven through the mock runtime's IPC entry point
-    /// (`on_message`), which runs a synchronous command on the calling
-    /// thread.
+    /// main thread): it waits for the files on the async runtime and answers
+    /// once the write returns (#616).
     #[test]
     #[cfg_attr(
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn dismiss_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free() {
+        assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+            "dismiss_agent_proposal",
+            serde_json::json!({ "proposalId": "proposal-to-dismiss" }),
+        );
+    }
+
+    /// As `dismiss_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free`,
+    /// for Clear proposals (#616).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn clearing_proposals_waiting_on_a_stuck_card_write_leaves_the_ipc_thread_free() {
+        assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+            "clear_agent_proposals",
+            serde_json::json!({}),
+        );
+    }
+
+    /// Send `cmd` through the mock runtime's IPC entry point
+    /// (`Webview::on_message`, which runs a synchronous command on the
+    /// calling thread) while another card's write stalls holding the card
+    /// files. The IPC call must return while the command's own card write
+    /// waits for the files (`live_assist_lock_probe`), and the command must
+    /// answer only once the stalled write returned.
+    fn assert_a_proposal_command_waits_for_a_stuck_card_write_off_the_ipc_thread(
+        cmd: &'static str,
+        body: serde_json::Value,
+    ) {
         use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse};
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("dismiss-off-the-main-thread");
+        let dir = unique_tempdir("proposal-command-off-the-main-thread");
         let _guard = HomeGuard::set(&dir);
 
         let app = tauri::test::mock_builder()
             .manage(AppState::new())
-            .invoke_handler(tauri::generate_handler![dismiss_agent_proposal])
+            .invoke_handler(tauri::generate_handler![
+                dismiss_agent_proposal,
+                clear_agent_proposals
+            ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("build the mock app");
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -31445,8 +31484,9 @@ mod tests {
             .expect("build the mock webview");
         let state = app.state::<AppState>();
         let session_id = state.current_session_id();
+        let proposal_id = "proposal-to-dismiss";
         let proposal = events::AgentProposalPayload {
-            id: "proposal-to-dismiss".to_string(),
+            id: proposal_id.to_string(),
             source_segment_id: "segment-1".to_string(),
             source_id: "source-1".to_string(),
             speaker_label: None,
@@ -31505,13 +31545,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(20))
             .expect("the stalled write holds the card files");
 
-        // Dismiss is delivered while the write is stuck.
+        // The command is delivered while the write is stuck.
+        let (waited_tx, waited) = crossbeam_channel::bounded::<()>(1);
+        crate::persistence::live_assist_lock_probe::arm(proposal_id, waited_tx);
         let (responded_tx, responded) = crossbeam_channel::bounded(1);
         let (returned_tx, returned) = crossbeam_channel::bounded(1);
         let ipc = std::thread::spawn(move || {
             webview.on_message(
                 tauri::webview::InvokeRequest {
-                    cmd: "dismiss_agent_proposal".into(),
+                    cmd: cmd.into(),
                     callback: CallbackFn(0),
                     error: CallbackFn(1),
                     url: if cfg!(windows) {
@@ -31521,9 +31563,7 @@ mod tests {
                     }
                     .parse()
                     .unwrap(),
-                    body: InvokeBody::Json(serde_json::json!({
-                        "proposalId": "proposal-to-dismiss"
-                    })),
+                    body: InvokeBody::Json(body),
                     headers: Default::default(),
                     invoke_key: tauri::test::INVOKE_KEY.into(),
                 },
@@ -31535,11 +31575,14 @@ mod tests {
         });
         assert!(
             returned.recv_timeout(Duration::from_secs(10)).is_ok(),
-            "the IPC thread returns while the card write is stuck"
+            "{cmd}: the IPC thread returns while the card write is stuck"
         );
+        waited
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{cmd}: its card write finds the card files held"));
         assert!(
             responded.try_recv().is_err(),
-            "Dismiss waits for the card files"
+            "{cmd}: it answers only once it has the card files"
         );
 
         release.send(()).expect("resume the stalled write");
@@ -31549,10 +31592,10 @@ mod tests {
         );
         let response = responded
             .recv_timeout(Duration::from_secs(20))
-            .expect("Dismiss answers once the write returned");
+            .unwrap_or_else(|_| panic!("{cmd}: it answers once the write returned"));
         assert!(
             matches!(response, InvokeResponse::Ok(_)),
-            "Dismiss succeeds"
+            "{cmd}: it succeeds"
         );
         ipc.join().expect("the IPC thread ends");
         card_finalize_test::finished(stalled_card);
