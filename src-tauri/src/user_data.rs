@@ -20,10 +20,7 @@ fn home_data_root() -> Option<PathBuf> {
 // not enumerate real sessions, even on hosts that ignore HOME and USERPROFILE.
 #[cfg(test)]
 fn home_data_root() -> Option<PathBuf> {
-    static FALLBACK: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
-        std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
-    });
-    Some(env_data_root().unwrap_or_else(|| FALLBACK.clone()))
+    Some(env_data_root().unwrap_or_else(tests::process_fallback))
 }
 
 fn env_data_root() -> Option<PathBuf> {
@@ -294,6 +291,66 @@ pub(crate) fn check_home_guard<G>(set: impl FnOnce(&Path) -> G) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) fn process_fallback() -> PathBuf {
+        static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+        extern "C" fn remove_fallback() {
+            if let Some(root) = FALLBACK.get()
+                && let Err(error) = fs::remove_dir_all(root)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "libtest fallback cleanup failed: {:?}",
+                    error.kind()
+                );
+            }
+        }
+
+        FALLBACK
+            .get_or_init(|| {
+                // Rust statics do not run Drop at process exit. Register once,
+                // even if several test or writer threads resolve the first root.
+                // SAFETY: this C callback has static lifetime and never unwinds.
+                #[allow(unsafe_code)]
+                let registered = unsafe { libc::atexit(remove_fallback) };
+                assert_eq!(registered, 0, "cannot register libtest fallback cleanup");
+                std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
+            })
+            .clone()
+    }
+
+    #[test]
+    fn normal_libtest_exit_removes_only_its_fallback() {
+        const CHILD: &str = "AUDIOGRAPH_TEST_FALLBACK_EXIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let root = data_root().unwrap();
+            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+            fs::write(root.join("willow"), b"leaf").unwrap();
+            return;
+        }
+        in_private_test_process(|| {
+            let fixture = env_data_root().unwrap();
+            fs::write(fixture.join("keep"), b"leaf").unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env_remove(DATA_DIR_ENV)
+                .env("TMPDIR", &fixture)
+                .env("TEMP", &fixture)
+                .env("TMP", &fixture)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed; 0 failed")
+            );
+            assert_eq!(fs::read_dir(&fixture).unwrap().count(), 1);
+            assert_eq!(fs::read(fixture.join("keep")).unwrap(), b"leaf");
+        });
+    }
 
     #[test]
     #[allow(unsafe_code)]
