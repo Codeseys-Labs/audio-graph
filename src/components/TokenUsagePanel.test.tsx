@@ -625,6 +625,8 @@ describe("TokenUsagePanel", () => {
     expect(lifetimeTotal).toHaveTextContent("1,500");
 
     expect(mocked).toHaveBeenCalledWith("new_session_cmd");
+    // The window now takes results only for the session it rotated to.
+    expect(useAudioGraphStore.getState().liveSessionId).toBe("fresh-session");
     expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
     expect(useAudioGraphStore.getState().transcriptSegments).toEqual([]);
     expect(useAudioGraphStore.getState().chatMessages).toEqual([]);

@@ -200,6 +200,7 @@ describe("AudioGraphStore", () => {
       isTranscribing: false,
       captureStartTime: null,
       loadedSessionId: null,
+      liveSessionId: null,
       error: null,
       graphSnapshot: {
         nodes: [],
@@ -4540,6 +4541,7 @@ describe("AudioGraphStore", () => {
     });
     useAudioGraphStore.setState({
       loadedSessionId: "session-b",
+      liveSessionId: null,
       liveAssistCards: [],
     });
 
@@ -4554,6 +4556,20 @@ describe("AudioGraphStore", () => {
     expect(
       useAudioGraphStore.getState().liveAssistCards.map((c) => c.proposal.id),
     ).toEqual(["loaded-card"]);
+
+    // Live again, after New Session rotated to session-c: a late answer of a
+    // card of the session it rotated away from is not taken (#550).
+    useAudioGraphStore.getState().resetSessionView("session-c");
+    useAudioGraphStore
+      .getState()
+      .upsertLiveAssistCard(cardFor("session-a", "late-answer"));
+    expect(useAudioGraphStore.getState().liveAssistCards).toEqual([]);
+    useAudioGraphStore
+      .getState()
+      .upsertLiveAssistCard(cardFor("session-c", "live-answer"));
+    expect(
+      useAudioGraphStore.getState().liveAssistCards.map((c) => c.proposal.id),
+    ).toEqual(["live-answer"]);
   });
 
   // -----------------------------------------------------------------------

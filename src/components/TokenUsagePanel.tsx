@@ -434,15 +434,16 @@ function TokenUsagePanel() {
     if (newSessionPending) return;
     setNewSessionPending(true);
     void (async () => {
+      let liveSessionId: string;
       try {
-        await invoke<string>("new_session_cmd");
+        liveSessionId = await invoke<string>("new_session_cmd");
       } catch (err) {
         // Keep the visible usage bound to the current session when rotation
         // fails; clearing it would falsely imply a new backend session exists.
         console.error("Failed to start a new session:", err);
         return;
       }
-      resetSessionView();
+      resetSessionView(liveSessionId);
       try {
         const fresh = await invoke<SessionUsage>("get_current_session_usage");
         const next = sessionUsageToTotals(fresh);

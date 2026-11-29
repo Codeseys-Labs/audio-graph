@@ -2040,11 +2040,14 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   upsertLiveAssistCard: (card: LiveAssistCardRecord) =>
     set((state) => {
       // While a historical session is loaded, a card from another session (a
-      // live answer finishing meanwhile) stays out of its queue. General
-      // event fencing by session is #142.
+      // live answer finishing meanwhile) stays out of its queue, and so does
+      // one for a session this window has rotated away from. General event
+      // fencing by session is #142.
       if (
-        state.loadedSessionId !== null &&
-        card.session_id !== state.loadedSessionId
+        state.loadedSessionId !== null
+          ? card.session_id !== state.loadedSessionId
+          : state.liveSessionId !== null &&
+            card.session_id !== state.liveSessionId
       ) {
         return {};
       }
@@ -2560,10 +2563,11 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
             approvingAgentProposalIds: [],
           },
     ),
-  resetSessionView: () => {
+  resetSessionView: (liveSessionId) => {
     historicalLoadGeneration += 1;
     set((state) => ({
       ...exitSamplePreviewState(state.samplePreviewActive),
+      liveSessionId: liveSessionId ?? null,
       pendingFinalizingSession: null,
       transcriptSegments: [],
       asrPartial: null,
@@ -3932,6 +3936,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   sessions: [],
   sessionsLoading: false,
   loadedSessionId: null,
+  liveSessionId: null,
   // Invariant: `pendingFinalizingSession` names the session whose data is
   // resident in the global store after Stop; any action that replaces or
   // clears that data must clear it.

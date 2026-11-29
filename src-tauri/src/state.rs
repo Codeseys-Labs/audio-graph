@@ -129,6 +129,72 @@ impl ChatHistory {
     }
 }
 
+/// The chat requests in flight, from both chat commands, each with the
+/// chat-history generation it read. Clearing the chat cancels those of an
+/// older generation, never one that already read the cleared history's
+/// (#550). Card answers are not chat requests and are not here.
+#[derive(Clone, Default)]
+pub struct ChatRequests {
+    inner: Arc<Mutex<ChatRequestEntries>>,
+}
+
+#[derive(Default)]
+struct ChatRequestEntries {
+    next_key: u64,
+    entries: HashMap<u64, (u64, tokio_util::sync::CancellationToken)>,
+}
+
+impl ChatRequests {
+    /// Register `cancel` for a request that read the history at
+    /// `generation`. Returns the key [`Self::finish`] removes it by.
+    pub fn register(&self, generation: u64, cancel: tokio_util::sync::CancellationToken) -> u64 {
+        let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let key = registry.next_key;
+        registry.next_key += 1;
+        registry.entries.insert(key, (generation, cancel));
+        key
+    }
+
+    pub fn finish(&self, key: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .remove(&key);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .is_empty()
+    }
+
+    /// Cancel and drop every request that read a generation other than
+    /// `generation`, the one a clear just set. Returns how many.
+    pub fn cancel_other_generations(&self, generation: u64) -> usize {
+        let cancelled: Vec<_> = {
+            let mut registry = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let stale: Vec<u64> = registry
+                .entries
+                .iter()
+                .filter(|(_, (read, _))| *read != generation)
+                .map(|(key, _)| *key)
+                .collect();
+            stale
+                .into_iter()
+                .filter_map(|key| registry.entries.remove(&key))
+                .map(|(_, cancel)| cancel)
+                .collect()
+        };
+        for cancel in &cancelled {
+            cancel.cancel();
+        }
+        cancelled.len()
+    }
+}
+
 /// Live projection job thread handles, keyed by `(kind, job_id)`
 /// (audio-graph-9cc1 / ADR-0045 decision 4, drain half).
 ///
@@ -148,6 +214,12 @@ pub struct AppState {
     /// (transcript writer is the exception — it owns a file handle and is
     /// respawned on rotation, see [`AppState::rotate_session`]).
     pub session_id: Arc<RwLock<String>>,
+
+    /// How many rotations the live session has had, bumped under the
+    /// `session_id` write lock, so `(session_id, session_epoch)` read under
+    /// its read lock names one session even if an id were ever reused
+    /// ([`AppState::current_session`]).
+    session_epoch: Arc<AtomicU64>,
 
     /// Buffer of transcript segments (most recent last).
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
@@ -287,7 +359,7 @@ pub struct AppState {
     /// Blocking executor calls outstanding from the commands, timed-out ones
     /// still parked included; capped so repeated timeouts cannot pile up work
     /// (#550).
-    pub blocking_llm_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub blocking_llm_calls: Arc<crate::commands::BlockingLlmCalls>,
 
     /// Registry of in-flight streaming-chat requests keyed by `request_id`.
     /// `start_streaming_chat` inserts a `(request_id, CancellationToken)`
@@ -296,10 +368,8 @@ pub struct AppState {
     /// (plan A3 / ADR-0006).
     pub stream_registry: StreamRegistry,
 
-    /// The cancellation tokens of the chat requests in flight, from both chat
-    /// commands, which clearing the chat cancels (#550). Card answers are not
-    /// chat requests and are not here.
-    pub chat_requests: StreamRegistry,
+    /// The chat requests in flight, which clearing the chat cancels (#550).
+    pub chat_requests: ChatRequests,
 
     /// TTS audio playback (Wave B / audio-graph-8d75 / ADR-0004 consumer).
     /// Owns a dedicated `std::thread` running the cpal `Stream`. Exposed as
@@ -336,6 +406,12 @@ pub struct AppState {
     /// and card write land. Unlike a `stream_registry` entry, cancelling the
     /// stream does not clear it; the answer task does, once it has finished.
     pub card_answer_in_flight: Arc<AtomicBool>,
+    /// The cards whose answer write has not returned yet. A write that
+    /// outlives its bound frees `card_answer_in_flight` (so rotation and
+    /// other cards proceed) but keeps its card here until it returns, and a
+    /// new attempt for that card is refused as `Busy` meanwhile, so two
+    /// writes of one card never run at once.
+    pub card_answer_writers: Arc<Mutex<HashSet<String>>>,
 
     // ── Audio capture infrastructure ────────────────────────────────────
     /// The capture manager (behind Mutex because AudioCaptureManager has &mut self methods).
@@ -953,6 +1029,7 @@ impl AppState {
 
         Self {
             session_id: Arc::new(RwLock::new(session_id)),
+            session_epoch: Arc::new(AtomicU64::new(0)),
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
             transcript_writer: Arc::new(Mutex::new(transcript_writer)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
@@ -977,9 +1054,9 @@ impl AppState {
             openrouter_client,
             mistralrs_engine,
             llm_executor,
-            blocking_llm_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocking_llm_calls: Arc::default(),
             stream_registry: StreamRegistry::new(),
-            chat_requests: StreamRegistry::new(),
+            chat_requests: ChatRequests::default(),
             audio_player: crate::playback::AudioPlayer::new(),
             chat_history: Arc::new(RwLock::new(ChatHistory::default())),
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
@@ -987,6 +1064,7 @@ impl AppState {
             agent_auto_answer_session_count: Arc::new(AtomicU64::new(0)),
             agent_auto_answer_last_dispatch_ms: Arc::new(AtomicU64::new(0)),
             card_answer_in_flight: Arc::new(AtomicBool::new(false)),
+            card_answer_writers: Arc::new(Mutex::new(HashSet::new())),
             capture_manager: Arc::new(Mutex::new(AudioCaptureManager::new())),
             pipeline_tx,
             pipeline_rx,
@@ -1029,6 +1107,25 @@ impl AppState {
             Ok(g) => g.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// The live session's id and epoch, read together: a rotation changes
+    /// both under the `session_id` write lock, so this pair names exactly one
+    /// session.
+    pub fn current_session(&self) -> (String, u64) {
+        let id = self
+            .session_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (id.clone(), self.session_epoch.load(Ordering::SeqCst))
+    }
+
+    /// Whether an answer write of `card_id` has not returned yet.
+    pub fn card_answer_writer_active(&self, card_id: &str) -> bool {
+        self.card_answer_writers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(card_id)
     }
 
     pub fn projection_runtime_handle(&self) -> ProjectionRuntimeHandle {
@@ -1284,6 +1381,7 @@ impl AppState {
                 Err(poisoned) => poisoned.into_inner(),
             };
             *guard = new_session_id.to_string();
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
         }
 
         drop(publication);
