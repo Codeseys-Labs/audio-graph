@@ -306,6 +306,12 @@ jobs:
         working-directory: audio-graph
         run: python3 scripts/check-zbus6-features.py
 
+      - name: Verify the credential error types keyring boxes
+        working-directory: audio-graph
+        # The legacy backend downcasts keyring's boxed platform errors; a
+        # second resolved copy would turn every mapped code into the fallback.
+        run: python3 scripts/check-credential-error-types.py
+
       - name: Cargo check
         working-directory: audio-graph/src-tauri
         run: cargo check --locked

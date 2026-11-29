@@ -189,11 +189,10 @@ impl SseDecoder {
         if is_error_event {
             // The payload may be a bare error object or an envelope; either
             // way only its structured fields are read.
-            let code = serde_json::from_str::<serde_json::Value>(&data)
-                .map_or(Code::Internal, |frame| {
-                    fault_code(&frame, self.credential_sent)
-                });
-            return Some(SseEvent::Error(diagnostic(code, INFERENCE)));
+            let error = serde_json::from_str::<serde_json::Value>(&data)
+                .map(|frame| fault_diagnostic(&frame, self.credential_sent))
+                .unwrap_or_else(|_| diagnostic(Code::Internal, INFERENCE));
+            return Some(SseEvent::Error(error));
         }
 
         if !have_data {
@@ -213,8 +212,8 @@ impl SseDecoder {
         // as an error so it isn't deserialized into an empty `StreamChunk` and
         // dropped. A normal token chunk has no top-level `error` field, so this
         // never misclassifies real deltas.
-        if let Some(code) = fault_in_data(&data, self.credential_sent) {
-            return Some(SseEvent::Error(diagnostic(code, INFERENCE)));
+        if let Some(error) = fault_in_data(&data, self.credential_sent) {
+            return Some(SseEvent::Error(error));
         }
 
         Some(SseEvent::Data(data))
@@ -223,19 +222,19 @@ impl SseDecoder {
 
 /// `Some` when a `data:` frame is a provider fault rather than a token chunk.
 /// A healthy chunk may carry `"error": null` or `"error": false`.
-fn fault_in_data(data: &str, credential_sent: bool) -> Option<Code> {
+fn fault_in_data(data: &str, credential_sent: bool) -> Option<RuntimeDiagnostic> {
     let frame: serde_json::Value = serde_json::from_str(data).ok()?;
     let has_error = frame
         .get("error")
         .is_some_and(|error| !error.is_null() && error.as_bool() != Some(false));
     let is_error = frame.get("type").and_then(|kind| kind.as_str()) == Some("error");
-    (has_error || is_error).then(|| fault_code(&frame, credential_sent))
+    (has_error || is_error).then(|| fault_diagnostic(&frame, credential_sent))
 }
 
 /// Classify a provider fault from its structured code fields. The message is
 /// never read: a fault with no recognized code is `internal`, not a guess from
 /// prose and not an outage worth retrying.
-fn fault_code(frame: &serde_json::Value, credential_sent: bool) -> Code {
+fn fault_diagnostic(frame: &serde_json::Value, credential_sent: bool) -> RuntimeDiagnostic {
     let error = frame.get("error").filter(|error| error.is_object());
     [
         error.and_then(|error| error.get("code")),
@@ -247,24 +246,27 @@ fn fault_code(frame: &serde_json::Value, credential_sent: bool) -> Code {
     ]
     .into_iter()
     .flatten()
-    .find_map(|value| structured_code(value, credential_sent))
-    .unwrap_or(Code::Internal)
+    .find_map(|value| structured_diagnostic(value, credential_sent))
+    .unwrap_or_else(|| diagnostic(Code::Internal, INFERENCE))
 }
 
 /// An HTTP status (a JSON number or its three-digit decimal string) or an
 /// allowlisted provider token. Both match exactly: no case folding and no
 /// lenient number parsing.
-fn structured_code(value: &serde_json::Value, credential_sent: bool) -> Option<Code> {
+fn structured_diagnostic(
+    value: &serde_json::Value,
+    credential_sent: bool,
+) -> Option<RuntimeDiagnostic> {
     if let Some(status) = value.as_u64() {
         return u16::try_from(status)
             .ok()
-            .and_then(|status| status_category(status, credential_sent));
+            .and_then(|status| status_diagnostic(status, credential_sent));
     }
     let token = value.as_str()?;
     if token.len() == 3 && token.bytes().all(|byte| byte.is_ascii_digit()) {
-        return status_category(token.parse().ok()?, credential_sent);
+        return status_diagnostic(token.parse().ok()?, credential_sent);
     }
-    Some(match token {
+    let code = match token {
         "rate_limit"
         | "rate_limited"
         | "rate_limit_error"
@@ -285,15 +287,15 @@ fn structured_code(value: &serde_json::Value, credential_sent: bool) -> Option<C
         | "not_found_error"
         | "request_too_large" => Code::RequestRejected,
         _ => return None,
-    })
+    };
+    Some(diagnostic(code, INFERENCE))
 }
 
-/// The contract's category for an HTTP failure status a provider reported in a
-/// structured field.
-fn status_category(status: u16, credential_sent: bool) -> Option<Code> {
-    (400..=599)
-        .contains(&status)
-        .then(|| RuntimeErrorDiagnostic::from_http_status(status, credential_sent, INFERENCE).code)
+/// Use the same classification as an HTTP failure before the stream opened.
+fn status_diagnostic(status: u16, credential_sent: bool) -> Option<RuntimeDiagnostic> {
+    (400..=599).contains(&status).then(|| {
+        RuntimeErrorDiagnostic::from_http_status(status, credential_sent, INFERENCE).into()
+    })
 }
 
 /// Find the first occurrence of `needle` in `haystack`. Linear scan; for the
@@ -487,6 +489,27 @@ mod tests {
     }
 
     #[test]
+    fn in_band_http_status_preserves_the_http_recovery_contract() {
+        for prefix in ["", "event: error\n"] {
+            for (value, status, sent) in [
+                ("402", 402, true),
+                ("\"503\"", 503, false),
+                ("401", 401, false),
+                ("401", 401, true),
+            ] {
+                let mut decoder = SseDecoder::new().with_credential_sent(sent);
+                decoder.feed(format!("{prefix}data: {{\"error\":{{\"status\":{value},\"message\":\"pond\"}}}}\n\n").as_bytes());
+                assert_eq!(
+                    decoder.next_event(),
+                    Some(SseEvent::Error(
+                        RuntimeErrorDiagnostic::from_http_status(status, sent, INFERENCE).into()
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn structured_fault_codes_classify_without_reading_the_message() {
         // Each message contradicts its code: only the code may decide.
         for (frame, code) in [
@@ -540,7 +563,10 @@ mod tests {
                 Code::Internal,
             ),
         ] {
-            assert_eq!(fault_in_data(frame, false), Some(code), "{frame}");
+            assert!(
+                matches!(fault_in_data(frame, false), Some(RuntimeDiagnostic::Runtime(error)) if error.code == code),
+                "{frame}"
+            );
         }
     }
 
@@ -552,18 +578,22 @@ mod tests {
             r#"{"error":{"code":"+429"}}"#,
             r#"{"error":{"code":" 429"}}"#,
         ] {
-            assert_eq!(fault_in_data(frame, false), Some(Code::Internal), "{frame}");
+            assert_eq!(
+                fault_in_data(frame, false),
+                Some(diagnostic(Code::Internal, INFERENCE)),
+                "{frame}"
+            );
         }
 
-        for (credential_sent, code) in [
-            (true, Code::CredentialRejected),
-            (false, Code::RequestRejected),
-        ] {
+        for credential_sent in [true, false] {
             let mut dec = SseDecoder::new().with_credential_sent(credential_sent);
             dec.feed(b"data: {\"error\":{\"code\":401}}\n\n");
             assert_eq!(
                 dec.next_event(),
-                Some(SseEvent::Error(diagnostic(code, INFERENCE)))
+                Some(SseEvent::Error(
+                    RuntimeErrorDiagnostic::from_http_status(401, credential_sent, INFERENCE)
+                        .into()
+                ))
             );
         }
     }
