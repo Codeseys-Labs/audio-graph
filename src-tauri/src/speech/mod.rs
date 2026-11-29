@@ -18180,17 +18180,10 @@ mod tests_status {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Session-pinning of the SPAWN-time notes-snapshot clone (seed
-    /// audio-graph-253c part 2): unlike ordinary same-session staleness
-    /// (pinned above), a snapshot whose session id does not match this job's
-    /// own must NEVER reach the prompt. `run_projection_job` must pass `None`
-    /// — never the (unrelated) OTHER session's notes — for a job whose
-    /// `session_id` a rotation has already outrun by the time it runs (see
-    /// `ProjectionRuntimeHandle::materialized_notes_snapshot_for_session`'s
-    /// doc for why: `materialized_projection_state` is one `Arc<Mutex<_>>`
-    /// reused across rotations, not swapped).
+    /// A job whose session rotated before it read the ledger must never hand
+    /// the incoming session's transcript or materialized notes to its generator.
     #[test]
-    fn run_projection_job_omits_notes_snapshot_when_job_session_id_does_not_match_current_state() {
+    fn run_projection_job_skips_generation_when_rotation_precedes_its_ledger_read() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -18235,34 +18228,16 @@ mod tests_status {
         }
         notes_job.session_id = "a-different-session".to_string();
 
-        let captured_notes: Arc<Mutex<Option<Option<MaterializedNotes>>>> =
-            Arc::new(Mutex::new(None));
-        let captured_for_closure = captured_notes.clone();
-        let (generator, _calls) =
-            FnProjectionPatchGenerator::new(move |job, _ledger, notes, sequence, created_at_ms| {
-                *captured_for_closure
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(notes);
-                Ok(ProjectionPatchOutcome {
-                    patch: test_projection_patch(&job, sequence, created_at_ms),
-                    tokens_used: 1,
-                    no_op_filtered_count: 0,
-                })
-            });
-        let (dispatch, _event_sink) = projection_dispatch_for_app(&app, generator);
-
-        run_projection_job(dispatch, notes_job);
-
-        let received = captured_notes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .expect("generator was called");
         assert!(
-            received.is_none(),
-            "a job whose session id does not match the current materialized \
-             state's session must receive None, never the OTHER session's notes"
+            app.projection_runtime_handle()
+                .materialized_notes_snapshot_for_session(&notes_job.session_id)
+                .is_none()
         );
+        let (generator, calls) =
+            FnProjectionPatchGenerator::new(|_, _, _, _, _| panic!("stale job reached provider"));
+        let (dispatch, _) = projection_dispatch_for_app(&app, generator);
+        run_projection_job(dispatch, notes_job);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
