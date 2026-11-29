@@ -41,9 +41,10 @@
 //! streaming clients (`backoff_for_attempt`).
 
 use super::{
-    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId, asr_diagnostic,
-    is_terminal_reconnect_error, required_api_key, websocket_close, websocket_diagnostic,
-    websocket_error, websocket_upgrade_error, websocket_write_error,
+    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId,
+    SESSION_SETUP_TIMEOUT, asr_diagnostic, is_terminal_reconnect_error, required_api_key,
+    websocket_close, websocket_diagnostic, websocket_error, websocket_upgrade_error,
+    websocket_write_error,
 };
 use crate::error::AppError;
 use audio_graph_ipc_contract::runtime_diagnostic::{
@@ -86,7 +87,6 @@ const OPENAI_REALTIME_ASR_PROVIDER: &str = "asr.openai_realtime_transcription";
 /// with a continuous silence-padded stream, so this only fires when the audio
 /// cadence actually stalls.
 const KEEPALIVE_INTERVAL_SECS: u64 = 8;
-const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Events emitted by the OpenAI Realtime transcription client to downstream
@@ -126,6 +126,8 @@ pub enum OpenAiRealtimeEvent {
     #[serde(rename = "reconnecting")]
     Reconnecting {
         attempt: u32,
+        // The speech worker maps this scheduling value to an IPC delay bucket.
+        #[serde(skip_serializing, default)]
         backoff_secs: u64,
         reason: AsrReconnectReason,
     },
@@ -881,9 +883,7 @@ async fn session_task_with_timing(
                         }
                     };
 
-                    log::info!(
-                        "OpenAI Realtime session: reconnecting (attempt {attempt}, backoff {backoff}s)"
-                    );
+                    log::info!("OpenAI Realtime session: reconnecting (attempt {attempt})");
                     let _ = event_tx.send(OpenAiRealtimeEvent::Reconnecting {
                         attempt,
                         backoff_secs: backoff,
@@ -1528,6 +1528,60 @@ mod tests {
             websocket_diagnostic(Code::Timeout).to_string(),
         );
         assert!(client.stop_signal.reason() == Some(AsrStopReason::BacklogTimeout));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn permanent_setup_error_ends_the_socket_once_without_readiness() {
+        for (wire, expected) in [
+            ("insufficient_quota", Code::CapacityExhausted),
+            ("billing_hard_limit_reached", Code::CapacityExhausted),
+            ("credit_balance_exhausted", Code::CapacityExhausted),
+            ("organization_spend_limit_exceeded", Code::CapacityExhausted),
+            ("project_spend_limit_exceeded", Code::CapacityExhausted),
+            ("organization_usage_limit_exceeded", Code::CapacityExhausted),
+            ("model_not_found", Code::InvalidConfiguration),
+        ] {
+            let (url, peer) = ws_fixture::spawn_scripted_server(vec![
+                ws_fixture::ServerStep::expect_any_text(),
+                ws_fixture::ServerStep::send_text(r#"{"type":"session.created"}"#),
+                ws_fixture::ServerStep::send_text(format!(
+                    r#"{{"type":"error","error":{{"code":"{wire}"}}}}"#
+                )),
+            ])
+            .await;
+            let config = test_config();
+            let (writer, reader) = open_ws_url(&config, &url).await.unwrap();
+            let (_audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                session_task_with_timing(
+                    OpenAiRealtimeSessionCtx {
+                        writer,
+                        reader,
+                        audio_rx,
+                        event_tx,
+                        config,
+                        connected: Arc::default(),
+                        stop_signal: Arc::default(),
+                        disconnected_emitted: Arc::default(),
+                        pending_chunks: Arc::default(),
+                        reconnect_opener: Some(Arc::new(|_| panic!("terminal frame reopened"))),
+                        run_io_entries: None,
+                    },
+                    |_| Duration::ZERO,
+                    SESSION_SETUP_TIMEOUT,
+                    tokio::time::Instant::now,
+                ),
+            )
+            .await
+            .unwrap();
+            peer.await.unwrap();
+            assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(),
+                [OpenAiRealtimeEvent::Disconnected, OpenAiRealtimeEvent::Error {message}]
+                    if *message == websocket_diagnostic(expected)
+                        && matches!(message, RuntimeDiagnostic::Runtime(error) if !error.retryable)));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
