@@ -1366,6 +1366,126 @@ describe("capture snapshot simulation: the re-check 7 findings", () => {
   });
 });
 
+describe("capture snapshot simulation: the round-9 review threads", () => {
+  it("a Stop in flight behind an idle snapshot that predates it keeps a read scheduled, as does its lost reply until a read settles it", async () => {
+    const { sim, take, takeAll, started } = await manual({
+      starts: 1,
+      stops: 1,
+      trayStops: 1,
+      lostReplies: 1,
+      reconciles: 1,
+    });
+    await started();
+    // A Stop is numbered; the tray ends the capture before it is delivered,
+    // and the idle snapshots retire only what the tray's click covered.
+    await take("press Stop");
+    await take("tray Stop");
+    await take("tray task");
+    await take("teardown");
+    await takeAll(/^event pipeline-status/);
+    let view = sim.view();
+    expect(view.captureStatus).toBe("idle");
+    expect(view.stopOffered).toBe(true);
+    expect(view.readScheduled).toBe(true);
+    // Delivered, and its reply lost: unknown, and reads stay armed.
+    await take("deliver stop_capture");
+    await take(/^lose reply stop_capture/);
+    await take("reply stop_capture");
+    view = sim.view();
+    expect(view.unknown).toBe(true);
+    expect(view.readScheduled).toBe(true);
+    // A read that began after it settles it, and the reads end.
+    await sim.drain();
+    await take("reconcile");
+    await sim.drain();
+    view = sim.view();
+    expect(view.unknown).toBe(false);
+    expect(view.stopOffered).toBe(false);
+    expect(view.readScheduled).toBe(false);
+    expect(await sim.invariantFailures()).toEqual([]);
+  });
+
+  it("requires a read from what the deliveries say, not from the window's own unknown flag", async () => {
+    // A window that reads only while it shows capture, and never says it is
+    // unknown.
+    const blind: RealmFactory = async (net) => {
+      const realm = await productionRealm(net);
+      return {
+        ...realm,
+        view: () => {
+          const view = realm.view();
+          return {
+            ...view,
+            unknown: false,
+            readScheduled:
+              view.readScheduled &&
+              (view.captureStatus !== "idle" || view.startInFlight),
+          };
+        },
+      };
+    };
+    const sim = new CaptureSimulation(blind, budgets({}));
+    manualSimulations.push(sim);
+    await sim.loadRealm();
+    const subscribe = sim
+      .choices()
+      .find((c) => c.label.startsWith("subscribe"));
+    if (!subscribe) throw new Error("no subscribe");
+    await sim.step(subscribe);
+    expect(await sim.invariantFailures()).toContainEqual(
+      expect.stringMatching(/^7: .*no read is scheduled before any snapshot/),
+    );
+  });
+
+  it("keeps a Stop whose cleanup failed in the replay history: it ran", async () => {
+    const { sim, take, started } = await manual(
+      { starts: 2, stops: 1, cleanupFailures: 1 },
+      // A Stop that ends the newest capture, whatever its command names.
+      { stopEndsNewest: true },
+    );
+    await started();
+    await take("press Stop");
+    await take("next Stop fails (cleanup)");
+    await sim.drain();
+    expect(sim.view().captureStatus).toBe("idle");
+    await take("press Start");
+    await take("deliver start_capture");
+    await take("commit");
+    await sim.drain();
+    expect(await sim.invariantFailures()).toContainEqual(
+      expect.stringMatching(
+        /^9: a repeated delivery of stop_capture .* changed the backend/,
+      ),
+    );
+  });
+
+  it("a replay probe leaves nothing waiting on the scheduled backend", () => {
+    const backend = new ModelBackend(() => {});
+    const attached = backend.execute(
+      "capture_attach",
+      { realm: "probe" },
+      () => {},
+    );
+    const epoch =
+      "ok" in attached && attached.ok
+        ? Reflect.get(Object(attached.value), "epoch")
+        : null;
+    if (typeof epoch !== "number") throw new Error("no attachment");
+    const start = { id: { epoch, seq: 1 }, sources: [] };
+    backend.execute("start_capture", start, () => {});
+    expect(backend.pending?.waiters).toHaveLength(1);
+    backend.replay("start_capture", start);
+    expect(backend.pending?.waiters).toHaveLength(1);
+    backend.commit();
+    // Running: a Stop waits for its teardown, and a probe of it does not.
+    const stop = { command: { epoch, seq: 2 } };
+    backend.execute("stop_capture", stop, () => {});
+    expect(backend.teardown?.waiters).toHaveLength(1);
+    backend.replay("stop_capture", stop);
+    expect(backend.teardown?.waiters).toHaveLength(1);
+  });
+});
+
 describe("capture snapshot simulation: exhaustive within small bounds", () => {
   // Each run starts attached; a reload's own startup is explored. The delay
   // bound caps how many older messages deliveries overtake in total. Each

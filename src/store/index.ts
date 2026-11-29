@@ -3207,6 +3207,11 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // stays: the store holds only the sample (live content ends it).
     const rotated =
       previous.revision < 0 || status.session.epoch > previous.session.epoch;
+    const keepsSample =
+      previous.revision < 0 &&
+      state.samplePreviewActive &&
+      status.capture_state.phase === "idle" &&
+      status.transcription === null;
     if (rotated) historicalLoadGeneration += 1;
     const { id } = status.capture_state;
     const sameCapture = compareCaptureIds(previous.capture_state.id, id) === 0;
@@ -3217,7 +3222,16 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // showed that live session and this snapshot does not reset it.
     const ended = captureEndedSince(previous, status);
     const landing =
-      ended !== null ? captureEndLanding(state, ended.session_id) : {};
+      ended !== null
+        ? captureEndLanding(
+            state,
+            ended.session_id,
+            !rotated &&
+              !state.samplePreviewActive &&
+              state.loadedSessionId === null &&
+              previous.session.id === ended.session_id,
+          )
+        : {};
     // One rule for a Start in flight and one whose outcome is unknown: a
     // snapshot showing that id registered, or retired, settles it, whether
     // or not its own reply ever arrives.
@@ -3281,11 +3295,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     if (!isPipelineStatus(status)) return;
     get().setPipelineStatus(status);
     // A fresh read is what the backend holds now, whatever a Stop whose
-    // reply was lost did.
-    set((state) => ({
-      unknownStop: false,
-      captureUnknown: captureUnknownOf({ ...state, unknownStop: false }),
-    }));
+    // reply was lost before it began did.
+    set((state) => {
+      const unknownStops = state.unknownStops.filter(
+        (untold) =>
+          !reconciling.some((id) => compareCaptureIds(id, untold) === 0),
+      );
+      return {
+        unknownStops,
+        captureUnknown: captureUnknownOf({ ...state, unknownStops }),
+      };
+    });
   },
   pipelineLatencies: {},
   setPipelineLatency: (sample: PipelineLatencyEvent) =>
@@ -3502,7 +3522,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     } finally {
       void get().reconcileCapture();
     }
-    set({ error });
+    // A later Start owns the error line: this one's outcome is not shown
+    // over the newer Start's.
+    if (press === startPresses) set({ error });
     return id;
   },
   // ONE START (SHELL-R3, plan §R3, ADR-0046): the NOW STRIP's Start button
@@ -3620,9 +3642,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // A later command of this window owns the error line: this Stop's
         // reply only adds its own failure to it.
         const overtaken =
-          sent !== null &&
-          (current.captureEpoch !== sent.epoch ||
-            current.commandSeq > sent.seq);
+          command !== null &&
+          (current.captureEpoch !== command.epoch ||
+            current.commandSeq > command.seq);
+        const unknownStops =
+          command === null || (told && !executed)
+            ? current.unknownStops
+            : executed
+              ? current.unknownStops.filter(
+                  (untold) => compareCaptureIds(untold, command) > 0,
+                )
+              : [...current.unknownStops, command];
         return {
           unknownStops,
           captureUnknown: captureUnknownOf({ ...current, unknownStops }),

@@ -29,7 +29,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -79,7 +79,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -125,7 +125,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -171,7 +171,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -223,63 +223,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
-        "epoch": 0
-      },
-      "backpressure": [],
-      "capture": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "pipeline": {
-        "type": "Idle"
-      },
-      "asr": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "diarization": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "entity_extraction": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "graph": {
-        "type": "Running",
-        "processed_count": 0
-      }
-    },
-    {
-      "revision": 6,
-      "capture_state": {
-        "id": {
-          "epoch": 1,
-          "seq": 1
-        },
-        "phase": "running",
-        "committed": true
-      },
-      "retired_through": {
-        "epoch": 1,
-        "seq": 0
-      },
-      "last_ended": null,
-      "transcription": {
-        "capture": {
-          "epoch": 1,
-          "seq": 1
-        },
-        "generation": 2
-      },
-      "realtime": {
-        "gemini": false,
-        "converse": false,
-        "openai_realtime": false
-      },
-      "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -335,7 +279,63 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "diarization": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "entity_extraction": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "graph": {
+        "type": "Running",
+        "processed_count": 0
+      }
+    },
+    {
+      "revision": 6,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "running",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": {
+        "capture": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "generation": 2
+      },
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -385,7 +385,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -435,7 +435,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -481,7 +481,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+        "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
         "epoch": 0
       },
       "backpressure": [],
@@ -528,7 +528,7 @@
       "openai_realtime": false
     },
     "session": {
-      "id": "2fcd5fc9-7c60-4d40-a58e-4f3725ef9acb",
+      "id": "c933442c-155a-4654-8ddb-87dfa89ecc0d",
       "epoch": 0
     },
     "backpressure": [],

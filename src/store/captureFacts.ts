@@ -111,7 +111,9 @@ export function captureEndedSince(
   const ended = status.last_ended;
   if (previous.revision < 0 || ended === null || !ended.committed) return null;
   const before = previous.last_ended;
-  return before === null || compareCaptureIds(ended.id, before.id) > 0
+  return before === null ||
+    compareCaptureIds(ended.id, before.id) !== 0 ||
+    !before.committed
     ? ended
     : null;
 }
@@ -399,15 +401,7 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
         isCaptureId(entry.capture) &&
         isCount(entry.source_index),
     ) &&
-    STAGES.every((stage) => {
-      const status: unknown = Reflect.get(value, stage);
-      return (
-        typeof status === "object" &&
-        status !== null &&
-        "type" in status &&
-        typeof status.type === "string"
-      );
-    })
+    STAGES.every((stage) => isStageStatus(Reflect.get(value, stage)))
   );
 }
 

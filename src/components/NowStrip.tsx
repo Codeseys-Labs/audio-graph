@@ -154,7 +154,6 @@ function NowStrip() {
     return () => clearInterval(interval);
   }, [isCapturing]);
 
-
   const elapsed =
     isCapturing && captureStartTime !== null
       ? formatElapsed(Math.floor((nowMs - captureStartTime) / 1000))

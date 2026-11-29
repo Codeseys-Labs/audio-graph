@@ -185,10 +185,10 @@ export function captureBackendReply(cmd: string, args?: unknown): unknown {
       const command = idArg(args, "command");
       if (command === null) throw new Error("stop_capture without a command");
       backend.retired = newer(backend.retired, command);
-      if (
-        backend.capture.phase === "idle" ||
-        compareCaptureIds(backend.capture.id, command) > 0
-      ) {
+      if (backend.capture.phase === "idle") {
+        // Idle already: it shows the retirement this Stop made, so a read
+        // settles the Stop if its reply is lost.
+        backend.capture = { id: backend.retired, phase: "idle" };
         return { outcome: "not_running", snapshot: publish() };
       }
       // A late Stop never changes a capture started after it.

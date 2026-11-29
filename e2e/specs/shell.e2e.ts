@@ -330,7 +330,11 @@ describe("AudioGraph desktop shell (embedded WebdriverIO/Tauri E2E)", () => {
     const runningStage = { type: "Running", processed_count: 0 };
     const snapshotAt = (revision: number, phase: "running" | "idle") => ({
       revision,
-      capture_state: { id: acknowledged, phase },
+      capture_state: {
+        id: acknowledged,
+        phase,
+        committed: phase === "running",
+      },
       // Never at or above a capture that runs; the acknowledged one once it
       // has ended.
       retired_through:

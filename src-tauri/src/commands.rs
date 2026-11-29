@@ -8371,8 +8371,7 @@ async fn start_gemini_impl(
     crate::provider_registry::ensure_provider_id_start_enabled("realtime_agent.gemini_live")?;
 
     // Guard: an acknowledged capture must be running, not merely flagged.
-    let capture =
-        acknowledged_capture(state.inner(), "Cannot start Gemini: capture is not running")?;
+    let capture = acknowledged_capture(state, "Cannot start Gemini: capture is not running")?;
 
     // Guard: don't double-start
     {
@@ -9454,6 +9453,11 @@ async fn start_converse_impl(
         }
     }
 
+    mark_realtime_started(
+        state,
+        crate::audio::capture::RealtimeMode::Converse,
+        command,
+    );
     log::info!("converse session started (Gemini AUDIO)");
     Ok(())
 }
@@ -9534,10 +9538,13 @@ pub async fn stop_converse(
 /// [`stop_converse`] on borrowed state.
 async fn stop_converse_impl(command: events::CaptureId, state: &AppState) -> AppResult<()> {
     log::info!("stop_converse called");
-    if !admit(state.inner(), |manager| {
-        manager.admit_realtime_stop(crate::audio::capture::RealtimeMode::Converse, command)
-    })? {
-        log::info!("A late stop left a newer realtime start running");
+    let Some(_session_lifecycle) = admit_realtime_stop(
+        state,
+        crate::audio::capture::RealtimeMode::Converse,
+        command,
+    )
+    .await?
+    else {
         return Ok(());
     };
 
@@ -10126,6 +10133,11 @@ pub async fn stop_openai_realtime(
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
+    stop_openai_realtime_impl(command, state.inner()).await
+}
+
+/// [`stop_openai_realtime`] on borrowed state.
+async fn stop_openai_realtime_impl(command: events::CaptureId, state: &AppState) -> AppResult<()> {
     log::info!("stop_openai_realtime called");
     let Some(_session_lifecycle) = admit_realtime_stop(
         state,
@@ -28498,6 +28510,408 @@ mod tests {
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
+    fn a_tray_stop_ends_a_start_registered_before_its_click() {
+        capture_scenario("tray-stop-registered-start", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let (a, b) = (id(1), id(2));
+            start_capture_impl(a, capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("A starts");
+            // A's teardown is held behind the session lifecycle.
+            let lifecycle = state.session_lifecycle.lock().await;
+            let stop_a = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(StopTarget::Command(after(a)), &state).await }
+            });
+            yield_until("A stopping", || {
+                shown_capture(&state) == capture_in(a, CapturePhase::Stopping)
+            })
+            .await;
+            let start_b = tokio::spawn({
+                let (state, app) = (Arc::clone(&state), app.clone());
+                async move { start_capture_impl(b, capture_requests(&["system"]), &state, &app).await }
+            });
+            yield_until("B registered", || newest_capture_id(&state) == b).await;
+
+            let target = tray_stop_target(&state);
+            let tray = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(target, &state).await }
+            });
+            yield_until("the tray Stop cancels B", || {
+                manager_retired_through(&state) >= b
+            })
+            .await;
+            drop(lifecycle);
+
+            stop_a.await.unwrap().expect("the Stop of A");
+            let failure = refused_start(start_b.await.unwrap().unwrap_err(), b);
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(
+                tray.await.unwrap().expect("the tray Stop").outcome,
+                StopOutcome::Stopped
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            assert_eq!(controls.workers.try_iter().count(), 1, "B spawned nothing");
+        });
+    }
+
+    /// A Stop that cancels a start before it attempted any source reports
+    /// every source not attempted, not failed.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_cancelled_before_its_first_source_reports_none_attempted() {
+        capture_scenario("start-cancelled-before-prepare", |state, app| async move {
+            let controls = script_capture(&state, Vec::new(), SCRIPTED_BOUND, SCRIPTED_BOUND);
+            let start_id = attach(&state)(1);
+            // The start registers, then waits behind the session lifecycle.
+            let lifecycle = state.session_lifecycle.lock().await;
+            let start = tokio::spawn({
+                let (state, app) = (Arc::clone(&state), app.clone());
+                async move {
+                    start_capture_impl(
+                        start_id,
+                        capture_requests(&["system", "device:mic"]),
+                        &state,
+                        &app,
+                    )
+                    .await
+                }
+            });
+            yield_until("the start registered", || {
+                newest_capture_id(&state) == start_id
+            })
+            .await;
+            let stop = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(StopTarget::Command(after(start_id)), &state).await }
+            });
+            yield_until("the Stop cancels the start", || {
+                manager_retired_through(&state) >= start_id
+            })
+            .await;
+            drop(lifecycle);
+
+            let failure = refused_start(start.await.unwrap().unwrap_err(), start_id);
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(failure.source_index, None);
+            assert_eq!(
+                failure.sources,
+                [
+                    CaptureSourceOutcome::NotAttempted,
+                    CaptureSourceOutcome::NotAttempted,
+                ]
+            );
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert_eq!(
+                stop.await.unwrap().expect("the Stop").outcome,
+                StopOutcome::Stopped
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+        });
+    }
+
+    /// A Stop signals every source of the capture before it joins any: a
+    /// source slow to see Stop does not keep the others forwarding audio.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_signals_every_source_before_it_joins_any() {
+        // Well inside the join bound: a source signalled only once another
+        // source's join ended would see Stop only after this.
+        const SIGNAL_BOUND: Duration = Duration::from_secs(5);
+        capture_scenario("stop-signals-every-source", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::ReadyThenHoldStop,
+                    ScriptedStart::ReadyThenHoldStop,
+                ],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .expect("both sources start");
+            let workers = [
+                controls.next_worker(SCRIPTED_BOUND),
+                controls.next_worker(SCRIPTED_BOUND),
+            ];
+            // Each holds its exit, and so its join, until both saw Stop.
+            let observer = std::thread::spawn(move || {
+                for worker in &workers {
+                    worker.wait_for(ScriptedEvent::StopObserved, SIGNAL_BOUND);
+                }
+                for worker in &workers {
+                    worker.release();
+                }
+            });
+            let stopped = stop(&state, id(1)).await;
+            observer
+                .join()
+                .expect("both sources saw Stop before either exited");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            assert_capture_idle(&state);
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                0,
+                "both released workers were joined"
+            );
+        });
+    }
+
+    /// A Stop joins every source against one deadline: sources that hold
+    /// their exit cost one join bound, not one each, and are retired.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_joins_every_source_against_one_deadline() {
+        const JOIN_BUDGET: Duration = Duration::from_secs(1);
+        capture_scenario("stop-one-join-deadline", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::ReadyThenHoldStop,
+                    ScriptedStart::ReadyThenHoldStop,
+                ],
+                SCRIPTED_BOUND,
+                JOIN_BUDGET,
+            );
+            let id = attach(&state);
+            start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .expect("both sources start");
+            let workers = [
+                controls.next_worker(SCRIPTED_BOUND),
+                controls.next_worker(SCRIPTED_BOUND),
+            ];
+            let began = std::time::Instant::now();
+            let stopped = state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .stop_committed_through(after(id(1)));
+            let took = began.elapsed();
+            assert_eq!(stopped, Some(id(1)));
+            // Each would wait out a whole budget of its own one after the other.
+            assert!(took < JOIN_BUDGET * 2, "the joins took {took:?}");
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                2,
+                "both held workers were retired"
+            );
+            end_capture(&state, id(1)).await.expect("the teardown");
+            assert_capture_idle(&state);
+            for worker in &workers {
+                worker.release();
+            }
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+        });
+    }
+
+    /// A start that commits leaves the previous end in place: it is running,
+    /// and never also reads as ended.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_committed_start_keeps_the_previous_end() {
+        capture_scenario("start-keeps-previous-end", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let last_ended = || state.capture_manager.lock().unwrap().last_ended();
+            let shown_ended = |snapshot: &PipelineStatus| {
+                snapshot
+                    .last_ended()
+                    .map(|ended| (ended.id, ended.committed))
+            };
+
+            let first = start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the first start");
+            assert_eq!(last_ended(), None);
+            assert_eq!(shown_ended(&first.snapshot), None);
+            stop(&state, id(1)).await;
+            let ended = Some((id(1), true));
+            assert_eq!(last_ended(), ended);
+
+            let second = start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the second start");
+            assert_eq!(last_ended(), ended);
+            assert_eq!(shown_ended(&second.snapshot), ended);
+            stop(&state, id(2)).await;
+            assert_eq!(last_ended(), Some((id(2), true)));
+        });
+    }
+
+    const REALTIME_MODES: [crate::audio::capture::RealtimeMode; 3] = [
+        crate::audio::capture::RealtimeMode::Gemini,
+        crate::audio::capture::RealtimeMode::Converse,
+        crate::audio::capture::RealtimeMode::OpenaiRealtime,
+    ];
+
+    async fn start_realtime(
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+        state: &AppState,
+        app: tauri::AppHandle,
+    ) -> AppResult<()> {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => start_gemini_impl(command, state, app).await,
+            RealtimeMode::Converse => start_converse_impl(command, state, app).await,
+            RealtimeMode::OpenaiRealtime => start_openai_realtime_impl(command, state, app).await,
+        }
+    }
+
+    async fn stop_realtime(
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+        state: &AppState,
+    ) -> AppResult<()> {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => stop_gemini_impl(command, state).await,
+            RealtimeMode::Converse => stop_converse_impl(command, state).await,
+            RealtimeMode::OpenaiRealtime => stop_openai_realtime_impl(command, state).await,
+        }
+    }
+
+    fn realtime_flag(
+        modes: &mut events::RealtimeModes,
+        mode: crate::audio::capture::RealtimeMode,
+    ) -> &mut bool {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => &mut modes.gemini,
+            RealtimeMode::Converse => &mut modes.converse,
+            RealtimeMode::OpenaiRealtime => &mut modes.openai_realtime,
+        }
+    }
+
+    fn realtime_on(state: &AppState, mode: crate::audio::capture::RealtimeMode) -> bool {
+        *realtime_flag(&mut state.status.read(|status| status.realtime()), mode)
+    }
+
+    /// Start `command` turned `mode` on, as a start that succeeded does
+    /// (every realtime provider route is deferred, so none can here).
+    fn turn_realtime_on(
+        state: &AppState,
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+    ) {
+        admit(state, |manager| manager.admit_command(command)).expect("admitted");
+        mark_realtime_started(state, mode, command);
+        publish_test_realtime(state, |modes| *realtime_flag(modes, mode) = true);
+    }
+
+    /// Start (1) turned a mode on; Stop (2), sent after it, is delayed; Start
+    /// (3) is refused. Stop (2) then still ends what Start (1) turned on: a
+    /// refused start is not one that turned the mode on.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_late_realtime_stop_still_ends_the_mode_after_a_newer_start_was_refused() {
+        capture_scenario("realtime-refused-start", |state, app| async move {
+            let id = attach(&state);
+            for (n, mode) in (1..).zip(REALTIME_MODES) {
+                let running = id(n);
+                let late_stop = after(running);
+                let refused = after(late_stop);
+                turn_realtime_on(&state, mode, running);
+                let refusal = start_realtime(mode, refused, &state, app.clone()).await;
+                assert!(
+                    matches!(refusal, Err(AppError::ProviderDeferred { .. })),
+                    "{mode:?}: {refusal:?}"
+                );
+                stop_realtime(mode, late_stop, &state)
+                    .await
+                    .expect("the late stop");
+                assert!(!realtime_on(&state, mode), "{mode:?} kept running");
+            }
+        });
+    }
+
+    /// A realtime stop decides under the session lifecycle: a start sent
+    /// after it that turned the mode on while the stop waited keeps running.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_realtime_stop_leaves_a_mode_a_newer_start_turned_on_while_it_waited() {
+        capture_scenario("realtime-stop-recheck", |state, _app| async move {
+            let id = attach(&state);
+            for (n, mode) in (1..).zip(REALTIME_MODES) {
+                let stop_command = id(n);
+                let newer_start = after(stop_command);
+                // A realtime start holds the lifecycle until its outcome.
+                let lifecycle = state.session_lifecycle.lock().await;
+                let stop = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    async move { stop_realtime(mode, stop_command, &state).await }
+                });
+                yield_until("the stop admitted", || {
+                    newest_capture_id(&state) == stop_command
+                })
+                .await;
+                turn_realtime_on(&state, mode, newer_start);
+                drop(lifecycle);
+                stop.await.unwrap().expect("the stop");
+                assert!(realtime_on(&state, mode), "{mode:?} was stopped");
+                // A stop sent after that start ends it.
+                stop_realtime(mode, after(newer_start), &state)
+                    .await
+                    .expect("the next stop");
+                assert!(!realtime_on(&state, mode), "{mode:?} kept running");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
     fn a_capture_error_names_the_source_kind_and_never_the_selection_string() {
         const SELECTION: &str = "app-name:CanaryMeetingApp";
         capture_scenario("capture-error-kind", |state, app| async move {
@@ -28909,7 +29323,7 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn a_member_that_dies_while_the_start_row_is_recorded_fails_the_start_before_release() {
-        run_bounded(CAPTURE_SCENARIO_BOUND, || {
+        run_bounded("commit-member-dies", CAPTURE_SCENARIO_BOUND, || {
             for closing_row_written in [true, false] {
                 let (mut manager, id, prepared, controls) = prepared_scripted_start(
                     vec![ScriptedStart::Ready, ScriptedStart::ReadyThenExit],
@@ -29328,7 +29742,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let dir = unique_tempdir("transcribe-replaced-capture");
         let _guard = HomeGuard::set(&dir);
-        run_bounded(CAPTURE_SCENARIO_BOUND, || {
+        run_bounded("transcribe-replaced", CAPTURE_SCENARIO_BOUND, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -29418,7 +29832,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let dir = unique_tempdir("transcribe-attach-as-source-dies");
         let _guard = HomeGuard::set(&dir);
-        run_bounded(CAPTURE_SCENARIO_BOUND, || {
+        run_bounded("transcribe-source-dies", CAPTURE_SCENARIO_BOUND, || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

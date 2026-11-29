@@ -509,6 +509,8 @@ export class ModelBackend {
     const startWaiters = this.pending?.waiters.length ?? 0;
     const teardownWaiters = this.teardown?.waiters.length ?? 0;
     this.run(cmd, args, noAnswer);
+    this.pending?.waiters.splice(startWaiters);
+    this.teardown?.waiters.splice(teardownWaiters);
   }
 
   private attach(realm: string | null): CommandOutcome {
@@ -1867,7 +1869,7 @@ export class CaptureSimulation {
         const faulted =
           (message.cmd === "capture_attach" && this.backend.nextAttachFails) ||
           (message.cmd === "stop_capture" &&
-            this.backend.nextStopFails !== null);
+            this.backend.nextStopFails === "transport");
         const late =
           first &&
           command !== null &&
@@ -2282,6 +2284,9 @@ export class CaptureSimulation {
     }
     if (view.stopOffered && unvouched === null && !view.stopUnsent) {
       return "Stop is offered, not Start, though the applied snapshot is idle and nothing of this window's is unsettled";
+    }
+    if (unvouched !== null && !view.readScheduled) {
+      return `no read is scheduled ${unvouched}`;
     }
     if (
       (view.unknown || view.captureStatus !== "idle" || view.startInFlight) &&

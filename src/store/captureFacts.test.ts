@@ -197,7 +197,7 @@ describe("captureUnknownOf", () => {
       captureUnknownOf({ ...known, pipelineStatus: NO_PIPELINE_STATUS }),
     ).toBe(true);
     expect(captureUnknownOf({ ...known, unknownStart: id(1, 1) })).toBe(true);
-    expect(captureUnknownOf({ ...known, unknownStop: true })).toBe(true);
+    expect(captureUnknownOf({ ...known, unknownStops: [id(1, 2)] })).toBe(true);
     expect(captureUnknownOf(known)).toBe(false);
   });
 });

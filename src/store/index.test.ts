@@ -4614,17 +4614,10 @@ describe("AudioGraphStore", () => {
     resetCaptureBackend();
     seedRunningCapture(adopted, 2);
     vi.mocked(core.invoke).mockImplementation(async (cmd, args) =>
-      cmd === "capture_attach"
-        ? {
-            epoch: 5,
-            snapshot: statusFor(adopted, "running", {
-              transcription: { capture: adopted, generation: 2 },
-            }),
-          }
-        : // The status reads after the attach say nothing here.
-          cmd === "get_pipeline_status"
-          ? undefined
-          : captureBackendReply(cmd, args),
+      // The status reads after the attach say nothing here.
+      cmd === "get_pipeline_status"
+        ? undefined
+        : captureBackendReply(cmd, args),
     );
 
     // No Start is offered, or deferred, before the attachment replies.
@@ -4679,6 +4672,125 @@ describe("AudioGraphStore", () => {
     state = useAudioGraphStore.getState();
     expect(state.samplePreviewActive).toBe(false);
     expect(state.transcriptSegments).toEqual([]);
+  });
+
+  it("reserves a Start as it is pressed: a second Start in the same turn sends nothing, and a Stop in it is sent", async () => {
+    useAudioGraphStore.setState({ selectedSourceIds: ["system-default"] });
+    vi.mocked(invoke).mockResolvedValue(undefined);
+    const store = useAudioGraphStore.getState();
+    const first = store.startCapture();
+    const second = store.startCapture();
+    const stop = store.stopCapture();
+    expect(await second).toBeNull();
+    await Promise.all([first, stop]);
+    expect(sentCommands().filter((cmd) => cmd === "start_capture")).toEqual([
+      "start_capture",
+    ]);
+    expect(sentCommands()).toContain("stop_capture");
+  });
+
+  it("shows a Start's refusal only while no later Start was pressed", async () => {
+    useAudioGraphStore.setState({ selectedSourceIds: ["system-default"] });
+    let refuseFirst: (error: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd !== "start_capture") return undefined;
+      const { id } = args as { id: CaptureId };
+      if (id.seq === 1) {
+        return new Promise((_resolve, reject) => {
+          refuseFirst = reject;
+        });
+      }
+      return { outcome: "started", snapshot: statusFor(id, "running") };
+    });
+    const first = useAudioGraphStore.getState().startCapture();
+    // A snapshot retires Start 1:1 before its reply: Start is offered again.
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(snapshot({ retired_through: { epoch: 1, seq: 1 } }));
+    const refusalSnapshot = snapshot({
+      retired_through: { epoch: 1, seq: 1 },
+    });
+    expect(captureToggle(useAudioGraphStore.getState()).offersStop).toBe(false);
+    await useAudioGraphStore.getState().startCapture();
+    expect(useAudioGraphStore.getState().isCapturing).toBe(true);
+    refuseFirst({
+      code: "capture_start_failed",
+      message: {
+        reason: "device_unavailable",
+        source_index: 0,
+        sources: [{ status: "failed", reason: "device_unavailable" }],
+        snapshot: refusalSnapshot,
+      },
+    });
+    await first;
+    const state = useAudioGraphStore.getState();
+    expect(state.isCapturing).toBe(true);
+    expect(state.error).toBeNull();
+  });
+
+  it("keeps a Stop's outcome unknown through a status read that began before its reply was lost", async () => {
+    const capture = { epoch: 1, seq: 1 };
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(statusFor(capture, "running"));
+    const reads: Array<(status: unknown) => void> = [];
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "get_pipeline_status") {
+        return new Promise((resolve) => {
+          reads.push(resolve);
+        });
+      }
+      if (cmd === "stop_capture") throw new Error("lost in transit");
+      return undefined;
+    });
+    // A read samples the backend, then the Stop's reply is lost.
+    const read = useAudioGraphStore.getState().reconcileCapture();
+    const sampled = statusFor(capture, "running");
+    await useAudioGraphStore.getState().stopCapture();
+    expect(useAudioGraphStore.getState().unknownStops).toHaveLength(1);
+    reads[0]?.(sampled);
+    await read;
+    let state = useAudioGraphStore.getState();
+    expect(state.unknownStops).toHaveLength(1);
+    expect(state.captureUnknown).toBe(true);
+    // The read the Stop's completion began settles it.
+    reads[1]?.(statusFor(capture, "running"));
+    await vi.waitFor(() =>
+      expect(useAudioGraphStore.getState().unknownStops).toEqual([]),
+    );
+    state = useAudioGraphStore.getState();
+    expect(state.captureUnknown).toBe(false);
+  });
+
+  it("never lets an earlier Stop's told outcome settle a later Stop's lost one", async () => {
+    const capture = { epoch: 1, seq: 1 };
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(statusFor(capture, "running"));
+    let answerFirst: (reply: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd !== "stop_capture") return undefined;
+      const { command } = args as { command: CaptureId };
+      if (command.seq === 1) {
+        return new Promise((resolve) => {
+          answerFirst = resolve;
+        });
+      }
+      throw new Error("lost in transit");
+    });
+    const first = useAudioGraphStore.getState().stopCapture();
+    await useAudioGraphStore.getState().stopCapture();
+    expect(useAudioGraphStore.getState().unknownStops).toEqual([
+      { epoch: 1, seq: 2 },
+    ]);
+    answerFirst({
+      outcome: "stopped",
+      snapshot: statusFor(capture, "stopping"),
+    });
+    await first;
+    const state = useAudioGraphStore.getState();
+    expect(state.unknownStops).toEqual([{ epoch: 1, seq: 2 }]);
+    expect(state.captureUnknown).toBe(true);
   });
 
   it("shows a failed attachment's closed error, and the next Start retries it without starting", async () => {
