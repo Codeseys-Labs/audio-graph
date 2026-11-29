@@ -68,7 +68,7 @@ How a load reports a key that reads unavailable: the value is left out of the sn
 
 ## Two classes of finding
 
-- **Safety (never allowed):** a read returns a value older than the committed one; or the value of a save that reported failure; or the value of a save that has not committed. Also, the committed value being in no store.
+- **Safety (never allowed):** a read returns a value older than the committed one; or the value of a save that reported failure; or the value of a save that has not committed. Also, the committed value being in no store. `commit_unknown` is a third outcome, neither success nor failure: it is returned as an error, but after it a read may return the old value or the new one.
 - **Availability (listed and judged):** a read changes between a value and unavailable or absent without a commit, or an operation is refused that #590 accepts.
 
 The model also records reads that return **absent while a committed value exists and the keychain is available**. It lists them separately: they hide the user's key. The final design has them only from state E.
