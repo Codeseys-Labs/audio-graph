@@ -717,6 +717,17 @@ mod open_lifecycle {
     }
 
     #[test]
+    fn dropped_open_command_reports_worker_loss_without_waiting_for_the_deadline() {
+        let (player, rx) = AudioPlayer::channel(128);
+        let worker = thread::spawn(move || drop(rx.recv().unwrap()));
+        assert_eq!(
+            player.open_default(PlaybackConfig::default()),
+            Err(PlaybackError::ThreadDead)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn disconnected_worker_refuses_open_before_acquiring_a_device() {
         let (player, rx) = AudioPlayer::channel(128);
         drop(rx);
