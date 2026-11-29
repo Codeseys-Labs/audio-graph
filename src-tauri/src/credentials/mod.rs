@@ -4596,9 +4596,11 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let yaml_path = dir.join("credentials.yaml");
         let state_path = dir.join("state.yaml");
+        // `aws_profile` is a known key whose plain scalar YAML reads as a
+        // number; it must keep loading as a string.
         fs::write(
             &yaml_path,
-            "openai_api_key: canary-hazel-old\nfuture_api_key: canary-hazel-future\nfuture_options:\n  region: canary-hazel-region\n",
+            "openai_api_key: canary-hazel-old\naws_profile: 123456789012\nfuture_api_key: canary-hazel-future\nfuture_count: 3\nfuture_flag: true\nfuture_options:\n  region: canary-hazel-region\n",
         )
         .unwrap();
         fs::write(
@@ -4609,7 +4611,15 @@ mod tests {
         let yaml = YamlCredentialBackend::with_path(&yaml_path);
         let state = CredentialMigrationStateBackend::with_path(&state_path);
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert_eq!(
+            yaml.load().unwrap().aws_profile.as_deref(),
+            Some("123456789012")
+        );
         yaml.set("openai_api_key", "canary-hazel-new").unwrap();
+        assert_eq!(
+            yaml.load().unwrap().aws_profile.as_deref(),
+            Some("123456789012")
+        );
         state.mark_deleted("openai_api_key").unwrap();
         let file: serde_yaml::Value =
             serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
@@ -4626,6 +4636,31 @@ mod tests {
             Some("canary-hazel-marker")
         );
         assert!(state.load().unwrap().is_deleted("openai_api_key"));
+        // A keychain-mode delete clears the file entry through `clear_key`.
+        let keychain = DefaultCredentialBackend {
+            keychain: KeychainCredentialBackend::with_store(FakeKeychainStore::default()),
+            yaml: yaml.clone(),
+            state: state.clone(),
+            file_backend: false,
+            fallback_to_yaml: false,
+        };
+        keychain.delete("aws_profile").unwrap();
+        let file: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
+        assert!(file["aws_profile"].is_null());
+        assert_eq!(file["future_api_key"].as_str(), Some("canary-hazel-future"));
+        assert_eq!(file["future_count"].as_u64(), Some(3));
+        assert_eq!(file["future_flag"].as_bool(), Some(true));
+        assert_eq!(
+            file["future_options"]["region"].as_str(),
+            Some("canary-hazel-region")
+        );
+        let marker: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            marker["future_marker"].as_str(),
+            Some("canary-hazel-marker")
+        );
         // An empty file has nothing to keep and still takes a write.
         fs::write(&yaml_path, "").unwrap();
         yaml.set("openai_api_key", "canary-hazel-new").unwrap();
