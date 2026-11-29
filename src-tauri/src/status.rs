@@ -33,9 +33,15 @@ impl TruthFlags {
         let write = |flag: &RwLock<bool>, value: bool| {
             *flag.write().unwrap_or_else(PoisonError::into_inner) = value;
         };
+        // Capturing through stopping: the workers keep capturing until the
+        // teardown joins them, so the window still hides to the tray and no
+        // rotation starts before the capture is idle.
         write(
             &self.is_capturing,
-            status.capture_state().phase == CapturePhase::Running,
+            matches!(
+                status.capture_state().phase,
+                CapturePhase::Running | CapturePhase::Stopping
+            ),
         );
         self.is_transcribing
             .store(status.transcription().is_some(), Ordering::SeqCst);

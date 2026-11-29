@@ -27204,7 +27204,10 @@ mod tests {
             drop(manager);
             assert_eq!(
                 *self.state.is_capturing.read().unwrap(),
-                read.capture_state().phase == CapturePhase::Running
+                matches!(
+                    read.capture_state().phase,
+                    CapturePhase::Running | CapturePhase::Stopping
+                )
             );
             assert_eq!(
                 self.state.is_transcribing.load(Ordering::SeqCst),
@@ -27630,7 +27633,9 @@ mod tests {
                 capture_in(id(1), CapturePhase::Stopping)
             );
             assert_eq!(during.transcription(), None);
-            assert!(!capturing && !transcribing);
+            // Still capturing until the teardown joins the workers: the
+            // window hides to the tray and no rotation starts meanwhile.
+            assert!(capturing && !transcribing);
             assert_eq!(
                 stopped.snapshot.capture_state(),
                 capture_in(after(id(1)), CapturePhase::Idle)
