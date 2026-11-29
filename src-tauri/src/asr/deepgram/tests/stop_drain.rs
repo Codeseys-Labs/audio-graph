@@ -65,7 +65,7 @@ async fn stop_with_briefly_full_buffer(resume_ms: u64, queued_chunk: bool) -> Ve
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_on_briefly_full_buffer_keeps_final_words() {
     for queued_chunk in [false, true] {
-        let events = stop_with_briefly_full_buffer(150, queued_chunk).await;
+        let events = stop_with_briefly_full_buffer(60, queued_chunk).await;
         assert!(matches!(events.as_slice(), [
             DeepgramEvent::Transcript { text, .. }, DeepgramEvent::Turn { .. },
             DeepgramEvent::Disconnected
