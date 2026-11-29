@@ -58,9 +58,11 @@ after acceptance — to change one, write a new ADR that supersedes it.
 | [0049] | Route System-One Decisions Through a Named Decision Route Table | accepted | Sits beside ADR-0038 (mirrors its no-walker discipline); extends ADR-0033/0034 to `decision.*` producers (local shadow vs Cloud admission); feeds ADR-0037's judge and ADR-0050 batch records; M1/M2 shadow landed in PR #112 (`audio-graph-0ac0`); authority deferred to #328; ratified 2026-11-27 (epic #133, seed `audio-graph-8b3e`) | 2026-11-27 |
 | [0050] | Bind Speaker Identity Lazily Through `speaker_revisions` v2 Relabel Batches | accepted | Implements `docs/designs/lazy-speaker-identification.md`; refines ADR-0043 without advancing ADR-0041/0042 Session floor; embeds ADR-0049 `DecisionRecord`s at batch level; seed `audio-graph-c32b` | 2026-11-26 |
 | [0051] | Screen Snapshots Evidence Storage, v1 Basis Isolation, and Offline OCR Baseline | proposed | Phase 0 contract for `docs/designs/conversation-aware-screen-snapshots.md`; preserves golden v1 hashes; selects Tesseract 5 + `tessdata_fast` Apache-2.0 baseline; seed `audio-graph-40ad` / `058f` | 2026-11-26 |
-| [0052] | Serialize Credential v2 Operations on One Backend Worker | accepted | Narrows ADR-0019 for v2; dormant core only (#149, #156), Tauri composition tracked in #157 | 2026-11-27 |
-| [0053] | Use a Purpose-Built Linux Secret Service Client | accepted | Dormant protocol and qualification rules for #152; enforcement amended by ADR-0054 | 2026-11-28 |
-| [0054] | Isolate the Credential Native Boundary | accepted | Addendum to ADR-0053; crate move follows #573 and factory activation is separate | 2026-11-28 |
+| [0052] | Serialize Credential v2 Operations on One Backend Worker | accepted | Narrows ADR-0019 for v2; dormant core only (#149, #156), Tauri composition tracked in #157; rollout deferred by ADR-0056 | 2026-11-27 |
+| [0053] | Use a Purpose-Built Linux Secret Service Client | accepted | Dormant protocol and qualification rules for #152; enforcement amended by ADR-0054; rollout deferred by ADR-0056 | 2026-11-28 |
+| [0054] | Isolate the Credential Native Boundary | accepted | Addendum to ADR-0053; crate move follows #573 and factory activation is separate; rollout deferred by ADR-0056 | 2026-11-28 |
+| [0055] | Decide the On-Disk Layout Before the First Release | accepted | Layout unchanged for now; preparation in #639; closes as frozen at layout 1 on 2027-03-01 if not reopened | 2026-11-29 |
+| [0056] | Pause Credential v2 With a Dated Default | accepted | Defers the rollout of ADR-0052, 0053 and 0054 without superseding them; default is removal on 2027-02-01 (#521) | 2026-11-29 |
 
 [0001]: 0001-parallel-realtime-pipeline.md
 [0002]: 0002-openai-realtime-provider.md
@@ -116,6 +118,8 @@ after acceptance — to change one, write a new ADR that supersedes it.
 [0052]: 0052-credential-runtime-worker-and-v2-cutover.md
 [0053]: 0053-use-a-purpose-built-linux-secret-service-client.md
 [0054]: 0054-isolate-the-credential-native-boundary.md
+[0055]: 0055-decide-the-on-disk-layout-before-the-first-release.md
+[0056]: 0056-pause-credential-v2-with-a-dated-default.md
 
 > **ADR-0043 lineage warning:** The immutable restored ADR was authored in a
 > non-ancestor canonical-log lineage. Its internal ADR-0035 and ADR-0036
@@ -185,7 +189,8 @@ after acceptance — to change one, write a new ADR that supersedes it.
 
 1. Pick the next number from this index.
 2. Copy the structure from a recent file.
-3. Write status as `proposed`.
+3. Write status as `proposed`. An ADR may be recorded as `accepted` when the
+   owner has delegated the decision and the record names the delegation.
 4. Update this README with the new entry (alphabetic / numeric order).
 5. Commit the ADR + the README update in one commit:
    `docs(adr): add ADR-NNNN <title>`.
