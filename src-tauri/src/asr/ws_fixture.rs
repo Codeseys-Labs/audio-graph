@@ -100,6 +100,44 @@ pub(super) async fn connect_client(url: &str) -> ClientSocket {
     socket
 }
 
+/// Returns a handshaken loopback pair with a full send buffer. Keep the
+/// server half alive and unpolled to hold the client's next write pending.
+pub(super) async fn backpressured_pair() -> (ClientSocket, ServerSocket) {
+    use tokio::net::TcpSocket;
+    let listener = TcpSocket::new_v4().unwrap();
+    listener.set_recv_buffer_size(4096).unwrap();
+    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = listener.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dial = async {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        let tcp = socket.connect(addr).await.unwrap();
+        tokio_tungstenite::client_async(format!("ws://{addr}"), MaybeTlsStream::Plain(tcp))
+            .await
+            .unwrap()
+            .0
+    };
+    let accept = async {
+        accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap()
+    };
+    let (mut client, server) = tokio::join!(dial, accept);
+    // Winsock can accept even a large first write immediately. Fill the
+    // established connection with valid frames until a flush stays pending
+    // while the peer remains open and never polls its reader.
+    let padding = Message::Binary(vec![0; 64 * 1024].into());
+    for _ in 0..256 {
+        let flush = client.send(padding.clone());
+        match tokio::time::timeout(Duration::from_millis(100), flush).await {
+            Err(_) => return (client, server),
+            Ok(sent) => sent.expect("loopback peer must remain connected"),
+        }
+    }
+    panic!("could not backpressure the loopback socket");
+}
+
 async fn run_scripted_server(
     mut websocket: ServerSocket,
     steps: Vec<ServerStep>,

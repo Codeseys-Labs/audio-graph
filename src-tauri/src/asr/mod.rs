@@ -6,7 +6,7 @@
 //! `TranscriptSegment`s.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use audio_graph_ipc_contract::credential_contract::{
@@ -68,45 +68,57 @@ impl AsrReconnectReason {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-#[repr(u8)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AsrStopReason {
-    UserRequested = 1,
-    BacklogTimeout = 2,
+    UserRequested,
+    BacklogTimeout,
 }
 
 /// The first stop reason survives caller cleanup after a failed audio send.
-#[derive(Default)]
-struct AsrSessionStop(AtomicU8);
+#[derive(Debug, Default)]
+struct AsrSessionStop {
+    requested: Mutex<Option<(AsrStopReason, tokio::time::Instant)>>,
+    wake: tokio::sync::Notify,
+}
 
 impl AsrSessionStop {
+    fn requested(&self) -> Option<(AsrStopReason, tokio::time::Instant)> {
+        *self.requested.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn reason(&self) -> Option<AsrStopReason> {
-        match self.0.load(Ordering::SeqCst) {
-            0 => None,
-            1 => Some(AsrStopReason::UserRequested),
-            2 => Some(AsrStopReason::BacklogTimeout),
-            _ => unreachable!("invalid ASR stop reason"),
-        }
+        self.requested().map(|(reason, _)| reason)
     }
 
     fn request(&self, reason: AsrStopReason) {
-        let _ = self
-            .0
-            .compare_exchange(0, reason as u8, Ordering::SeqCst, Ordering::SeqCst);
+        self.requested
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| (reason, tokio::time::Instant::now()));
+        self.wake.notify_waiters();
     }
 
     fn reset(&self) {
-        self.0.store(0, Ordering::SeqCst);
+        *self.requested.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn stopped(&self) {
+        // Register before checking the latch so a racing Stop cannot be missed.
+        let notified = self.wake.notified();
+        if self.reason().is_none() {
+            notified.await;
+        }
     }
 
     async fn wait_for_stop_or_timeout(&self, delay: Duration) {
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
-        while self.reason().is_none() {
-            tokio::select! {
-                _ = &mut sleep => break,
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+        let _ = tokio::time::timeout(delay, self.stopped()).await;
+    }
+
+    async fn while_running<T>(&self, operation: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.stopped() => None,
+            result = operation => Some(result),
         }
     }
 }
@@ -223,6 +235,7 @@ fn websocket_write_error(error: &transport::AsrTransportWriteError) -> RuntimeDi
         transport::AsrTransportWriteError::Policy => {
             websocket_diagnostic(RuntimeErrorCode::PolicyBlocked)
         }
+        transport::AsrTransportWriteError::Abandoned(code) => websocket_diagnostic(*code),
         transport::AsrTransportWriteError::Write { diagnostic, .. } => diagnostic.clone(),
     }
 }

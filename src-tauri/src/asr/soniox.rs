@@ -19,7 +19,9 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use super::reconnect::backoff_for_attempt;
 use super::reconnect::{ReconnectStep, next_reconnect_step};
 use super::transport::{AsrTransportPayloadKind, AsrWsReader, AsrWsWriteGuard, AsrWsWriter};
-use futures_util::{SinkExt, StreamExt};
+#[cfg(test)]
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{
@@ -52,14 +54,17 @@ const RECONNECT_AUDIO_BUFFER_MAX_CHUNKS: usize = crate::reconnect::reconnect_bac
 );
 pub const DEFAULT_MODEL: &str = "stt-rt-v5";
 /// Idle keepalive cadence (M2 / audio-graph-63be). Soniox's realtime protocol
-/// reserves the empty binary frame as the *finalize* signal, so it cannot be
+/// uses an empty text frame as the end-of-stream signal, so it cannot be
 /// reused as an idle no-op; we send a WebSocket `Ping` control frame during
 /// quiet periods instead. The mixer normally keeps `last_outbound` warm with a
 /// continuous silence-padded stream, so this only fires when the audio cadence
 /// actually stalls.
 const KEEPALIVE_INTERVAL_SECS: u64 = 8;
+// Allow a healthy peer to send its final tokens after Stop. A peer that
+// accepts the empty terminator but never responds must release the worker.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SonioxParsedMessage {
     pub revisions: Vec<SonioxParsedRevision>,
     pub finished: bool,
@@ -155,6 +160,8 @@ struct SonioxActiveTurn {
 
 #[derive(Deserialize)]
 struct SonioxResponse {
+    #[serde(rename = "type")]
+    message_type: Option<String>,
     #[serde(default)]
     tokens: Option<Vec<SonioxToken>>,
     #[serde(default)]
@@ -319,7 +326,6 @@ impl SonioxRealtimeParser {
     ) -> Result<SonioxParsedMessage, SonioxParseError> {
         let response: SonioxResponse =
             serde_json::from_str(text).map_err(|_| SonioxParseError::InvalidJson)?;
-        self.response_sequence += 1;
 
         // Error responses have no transcription output. Convert their private
         // fields before returning from the parser.
@@ -331,6 +337,13 @@ impl SonioxRealtimeParser {
         } else {
             response.diagnostic()
         };
+        // A Pong has no transcript sequence. Its receipt has already refreshed
+        // the connection deadline, independently of provider acceptance.
+        if response.message_type.as_deref() == Some("pong") && !duration_reached && error.is_none()
+        {
+            return Ok(SonioxParsedMessage::default());
+        }
+        self.response_sequence += 1;
         if duration_reached || error.is_some() {
             return Ok(SonioxParsedMessage {
                 revisions: Vec::new(),
@@ -772,8 +785,7 @@ async fn session_task_with_backoff(
     backoff_duration: impl Fn(u64) -> Duration,
     now: impl Fn() -> tokio::time::Instant,
 ) {
-    let mut writer = ctx.writer;
-    let mut reader = ctx.reader;
+    let mut socket = Some((ctx.writer, ctx.reader));
     let mut audio_rx = ctx.audio_rx;
     let config = ctx.config;
     let event_tx = ctx.event_tx;
@@ -792,7 +804,7 @@ async fn session_task_with_backoff(
     let mut parser = SonioxRealtimeParser::new(config.source_id.clone());
     let write_guard = AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy);
 
-    loop {
+    while let Some((mut writer, mut reader)) = socket.take() {
         #[cfg(test)]
         if let Some(entries) = &run_io_entries {
             entries.fetch_add(1, Ordering::SeqCst);
@@ -818,6 +830,8 @@ async fn session_task_with_backoff(
             }),
         )
         .await;
+        // An abandoned frame must never be flushed on the next connection.
+        drop((writer, reader));
 
         connected.store(false, Ordering::SeqCst);
         if crate::reconnect::should_reset_reconnect_budget(ready_at, &now) {
@@ -932,16 +946,17 @@ async fn session_task_with_backoff(
                     }
 
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else {
+                        continue;
+                    };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
                         Ok((new_writer, new_reader)) => {
-                            writer = new_writer;
-                            reader = new_reader;
+                            socket = Some((new_writer, new_reader));
                             // Finalize (not silently abandon) the pre-drop turn so
                             // its provisional span is superseded rather than left
                             // orphaned as a never-finalized partial in the ledger
@@ -992,7 +1007,7 @@ async fn run_io(
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
     parser: &mut SonioxRealtimeParser,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     on_accepted: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
@@ -1010,6 +1025,16 @@ async fn run_io(
     .await
 }
 
+async fn finish_stream(
+    guard: &AsrWsWriteGuard<'_>,
+    writer: &mut AsrWsWriter,
+) -> Result<tokio::time::Instant, super::transport::AsrTransportWriteError> {
+    guard
+        .send_text(writer, AsrTransportPayloadKind::Terminal, String::new())
+        .await?;
+    Ok(tokio::time::Instant::now() + FINISH_TIMEOUT)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_io_with_keepalive_interval(
     writer: &mut AsrWsWriter,
@@ -1019,23 +1044,28 @@ async fn run_io_with_keepalive_interval(
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
     parser: &mut SonioxRealtimeParser,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_accepted: Option<impl FnOnce()>,
 ) -> DisconnectKind {
-    let mut finishing = false;
+    let mut finish_deadline = None;
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::new();
     let mut last_outbound = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(finish_deadline.unwrap_or(last_outbound)), if finish_deadline.is_some() => {
+                return DisconnectKind::UserRequested;
+            }
             // Idle keepalive: a WS Ping control frame during quiet periods keeps
             // the Soniox socket warm when the audio cadence stalls (M2 /
-            // audio-graph-63be). Suppressed once `finishing` so it never races
+            // audio-graph-63be). Suppressed during finalization so it never races
             // the finalize/close handshake, and guarded by `last_outbound` so it
             // never fires while audio is actively flowing.
-            _ = keep_alive.tick(), if !finishing => {
+            _ = keep_alive.tick(), if finish_deadline.is_none() => {
                 if last_outbound.elapsed() >= keepalive_interval {
                     if let Err(e) = write_guard.send_ping(writer, Vec::new()).await {
                         let message = websocket_write_error(&e);
@@ -1046,7 +1076,7 @@ async fn run_io_with_keepalive_interval(
                 }
             }
 
-            cmd = audio_rx.recv(), if !finishing => {
+            cmd = audio_rx.recv(), if finish_deadline.is_none() => {
                 match cmd {
                     Some(AudioCmd::Chunk(bytes)) => {
                         // INVARIANT (decrement-before-send; review m3): this
@@ -1074,33 +1104,38 @@ async fn run_io_with_keepalive_interval(
                         last_outbound = tokio::time::Instant::now();
                     }
                     Some(AudioCmd::Stop) => {
-                        finishing = true;
-                        let _ = write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                        match finish_stream(&write_guard, writer).await {
+                            Ok(deadline) => finish_deadline = Some(deadline),
+                            Err(_) => return DisconnectKind::UserRequested,
+                        }
                     }
                     None => {
-                        let _ = write_guard
-                            .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                        let _ = finish_stream(&write_guard, writer).await;
                         return DisconnectKind::WriterEnded;
                     }
                 }
             }
 
-            result = reader.next() => {
+            incoming = peer.read_or_probe(reader.next(), finish_deadline.is_none()) => {
+                let Some(result) = incoming else {
+                    if let Err(message) = peer.probe(write_guard.send_text(writer, AsrTransportPayloadKind::Terminal, r#"{"type":"ping"}"#.to_owned())).await {
+                        return DisconnectKind::NetworkError(message);
+                    }
+                    continue;
+                };
                 let Some(result) = result else {
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received();
                 match result {
                     Ok(Message::Text(text)) => {
                         match handle_server_message_with_acceptance(
                             &text, event_tx, parser, &mut on_accepted,
                         ) {
                             Ok(message @ (ServerMessage::DurationRollover | ServerMessage::RetryLater)) => {
-                                let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
-                                return if finishing || stop_signal.reason() == Some(AsrStopReason::UserRequested) {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write_guard.close(writer)).await;
+                                return if finish_deadline.is_some() || stop_signal.reason() == Some(AsrStopReason::UserRequested) {
                                     DisconnectKind::UserRequested
                                 } else if matches!(message, ServerMessage::DurationRollover) {
                                     DisconnectKind::DurationRollover
@@ -1108,13 +1143,13 @@ async fn run_io_with_keepalive_interval(
                                     DisconnectKind::ProviderRetryLater
                                 };
                             }
-                            Ok(ServerMessage::Finished) if finishing => {
-                                let _ = writer.close().await;
+                            Ok(ServerMessage::Finished) if finish_deadline.is_some() => {
+                                write_guard.close_after_drain(writer, FINISH_TIMEOUT + Duration::from_millis(500)).await;
                                 return DisconnectKind::UserRequested;
                             }
                             Ok(_) => {}
                             Err(_) if stop_signal.reason() == Some(AsrStopReason::UserRequested)
-                                || (finishing && stop_signal.reason().is_none()) =>
+                                || (finish_deadline.is_some() && stop_signal.reason().is_none()) =>
                             {
                                 return DisconnectKind::UserRequested;
                             }
@@ -1122,7 +1157,7 @@ async fn run_io_with_keepalive_interval(
                         }
                     }
                     Ok(Message::Close(frame)) => {
-                        let locally_closed = stop_signal.reason() == Some(AsrStopReason::UserRequested) || finishing;
+                        let locally_closed = stop_signal.reason() == Some(AsrStopReason::UserRequested) || finish_deadline.is_some();
                         let diagnostic = if locally_closed {
                             websocket_diagnostic(Code::Cancelled)
                         } else {
@@ -1343,6 +1378,167 @@ fn is_marker_only(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn silent_session_uses_provider_ping_and_pong_without_advancing_recognition() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_))))); // start
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(ping)))
+                if ping.as_str() == r#"{"type":"ping"}"#));
+            socket
+                .send(Message::Text(r#"{"type":"pong"}"#.into()))
+                .await
+                .unwrap();
+            socket.close(None).await.unwrap();
+        })
+        .await;
+        let config = test_config();
+        let (mut writer, mut reader) = open_ws_url(&config, &url).await.unwrap();
+        let (_audio, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        let (events, received) = crossbeam_channel::unbounded();
+        let mut parser = SonioxRealtimeParser::new("river");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(22),
+            run_io_with_keepalive_interval(
+                &mut writer,
+                &mut reader,
+                &mut audio_rx,
+                &events,
+                &AsrSessionStop::default(),
+                &Arc::default(),
+                &mut parser,
+                &AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy),
+                Duration::from_secs(60),
+                Some(|| panic!("Pong cannot confirm transcription")),
+            ),
+        )
+        .await
+        .expect("client never sent its probe");
+        assert!(matches!(outcome, DisconnectKind::ServerClose(_)));
+        assert_eq!(parser.response_sequence, 0);
+        assert!(received.try_recv().is_err());
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_terminator_preserves_the_entire_response_window() {
+        let (socket, mut peer) = ws_fixture::backpressured_pair().await;
+        let (mut writer, _reader) = socket.split();
+        let guard = AsrWsWriteGuard::new(
+            "asr.soniox",
+            crate::asr::ProviderContentEgressPolicy::allow(),
+        );
+        let send = finish_stream(&guard, &mut writer);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let released = tokio::time::Instant::now();
+        let drain = async {
+            while let Some(Ok(frame)) = peer.next().await {
+                if frame.is_empty() {
+                    break;
+                }
+            }
+        };
+        let (deadline, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, drain) })
+                .await
+                .unwrap();
+        assert!(deadline.unwrap() >= released + FINISH_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn delayed_finished_after_stop_receives_close() {
+        let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+            assert!(
+                matches!(socket.next().await, Some(Ok(Message::Text(text))) if text.is_empty())
+            );
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            socket
+                .send(Message::Text(r#"{"tokens":[],"finished":true}"#.into()))
+                .await
+                .unwrap();
+            socket.next().await
+        })
+        .await;
+        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+        let stop_signal = Arc::new(AsrSessionStop::default());
+        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+        stop_signal.request(AsrStopReason::UserRequested);
+        audio.send(AudioCmd::Stop).unwrap();
+        let (event_tx, events) = crossbeam_channel::unbounded();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            session_task(SonioxSessionCtx {
+                writer,
+                reader,
+                config: test_config(),
+                audio_rx,
+                event_tx,
+                connected: Arc::default(),
+                stop_signal,
+                pending_chunks: Arc::default(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
+            })
+            .await;
+            assert!(
+                events
+                    .try_iter()
+                    .any(|event| matches!(event, SonioxEvent::Finished))
+            );
+            let frame = peer.await.unwrap();
+            assert!(
+                matches!(frame, Some(Ok(Message::Close(_)))),
+                "expected Close, got {frame:?}"
+            );
+        })
+        .await
+        .expect("closing handshake hung");
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_silent_finalization_after_the_terminator() {
+        for explicit_stop in [true, false] {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let (url, peer) = ws_fixture::spawn_server(|mut socket| async move {
+                assert!(
+                    matches!(socket.next().await, Some(Ok(Message::Text(text))) if text.is_empty())
+                );
+                released.await.unwrap();
+            })
+            .await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let stop_signal = Arc::new(AsrSessionStop::default());
+            let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+            if explicit_stop {
+                stop_signal.request(AsrStopReason::UserRequested);
+                audio.send(AudioCmd::Stop).unwrap();
+            } else {
+                drop(audio);
+            }
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            let worker = session_task(SonioxSessionCtx {
+                writer,
+                reader,
+                config: test_config(),
+                audio_rx,
+                event_tx,
+                connected: Arc::default(),
+                stop_signal,
+                pending_chunks: Arc::default(),
+                run_io_entries: None,
+                reconnect_opener: Some(Arc::new(|_| panic!("Stop must not reconnect"))),
+            });
+            tokio::time::timeout(Duration::from_secs(4), worker)
+                .await
+                .expect("silent finalization held the worker");
+            assert!(matches!(
+                events.try_iter().collect::<Vec<_>>().as_slice(),
+                [SonioxEvent::Disconnected]
+            ));
+            release.send(()).unwrap();
+            peer.await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn reconnect_exhausts_budget_when_every_socket_closes_before_readiness() {
         assert_reconnect_exhausts_when_sockets_flap(false).await;
@@ -1445,7 +1641,7 @@ mod tests {
                 )
             };
             let (url, peer) = ws_fixture::spawn_scripted_server(vec![
-                ws_fixture::ServerStep::expect_binary(Vec::<u8>::new()),
+                ws_fixture::ServerStep::expect_text(""),
                 terminal,
             ])
             .await;
@@ -2402,19 +2598,18 @@ mod tests {
             let mut frames = Vec::new();
             while let Some(frame) = websocket.next().await {
                 match frame.expect("server frame") {
+                    Message::Text(text) if text.is_empty() => {
+                        websocket
+                            .send(Message::Text(
+                                r#"{"tokens":[],"final_audio_proc_ms":220,"total_audio_proc_ms":240,"finished":true}"#
+                                    .into(),
+                            ))
+                            .await
+                            .expect("send finished response");
+                        break;
+                    }
                     Message::Binary(bytes) => {
-                        let is_empty = bytes.is_empty();
                         frames.push(bytes.to_vec());
-                        if is_empty {
-                            websocket
-                                .send(Message::Text(
-                                    r#"{"tokens":[],"final_audio_proc_ms":220,"total_audio_proc_ms":240,"finished":true}"#
-                                        .into(),
-                                ))
-                                .await
-                                .expect("send finished response");
-                            break;
-                        }
                         websocket
                             .send(Message::Text(
                                 r#"{"tokens":[{"text":"hello","start_ms":100,"end_ms":220,"confidence":0.91,"is_final":false,"speaker":"1","language":"en"}],"total_audio_proc_ms":240}"#
@@ -2511,8 +2706,7 @@ mod tests {
             .await
             .expect("server should report client frames")
             .expect("server oneshot dropped");
-        assert_eq!(frames.first().map(Vec::as_slice), Some(&[1, 2, 3, 4][..]));
-        assert_eq!(frames.last().map(Vec::as_slice), Some(&[][..]));
+        assert_eq!(frames, [vec![1, 2, 3, 4]]);
 
         tokio::time::timeout(Duration::from_secs(1), server)
             .await
@@ -2755,18 +2949,17 @@ mod tests {
                         let mut binary_frames = Vec::new();
                         while let Some(frame) = websocket.next().await {
                             match frame.expect("reconnected Soniox server frame") {
+                                Message::Text(text) if text.is_empty() => {
+                                    websocket
+                                        .send(Message::Text(
+                                            r#"{"tokens":[],"finished":true}"#.into(),
+                                        ))
+                                        .await
+                                        .expect("send fake finished response");
+                                    break;
+                                }
                                 Message::Binary(bytes) => {
-                                    let is_empty = bytes.is_empty();
                                     binary_frames.push(bytes.to_vec());
-                                    if is_empty {
-                                        websocket
-                                            .send(Message::Text(
-                                                r#"{"tokens":[],"finished":true}"#.into(),
-                                            ))
-                                            .await
-                                            .expect("send fake finished response");
-                                        break;
-                                    }
                                 }
                                 Message::Close(_) => break,
                                 _ => {}
@@ -2877,14 +3070,7 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        assert_eq!(
-            binary_frames.first().map(Vec::as_slice),
-            Some(&[0x73, 0x6f, 0x6e][..])
-        );
-        assert!(
-            binary_frames.iter().any(Vec::is_empty),
-            "stop command should send the terminal empty binary frame on the reconnected socket"
-        );
+        assert_eq!(binary_frames, [vec![0x73, 0x6f, 0x6e]]);
 
         tokio::time::timeout(Duration::from_secs(1), initial_server)
             .await
@@ -2927,7 +3113,7 @@ mod tests {
                 )
             });
         writer
-            .send(Message::Binary(Vec::new().into()))
+            .send(Message::Text("".into()))
             .await
             .unwrap_or_else(|error| {
                 panic!(
