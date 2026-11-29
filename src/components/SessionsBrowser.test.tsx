@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAudioGraphStore } from "../store";
+import { NO_PIPELINE_STATUS } from "../store/captureFacts";
 import type { PendingFinalizingSession, SessionMetadata } from "../types";
 import NowStrip from "./NowStrip";
 import SessionsBrowser, {
@@ -795,14 +796,32 @@ describe("SessionsBrowser component", () => {
       confidence: 1,
     };
 
+    const LIVE_CAPTURE = { epoch: 1, seq: 1 };
+
     function startLiveCapture(): void {
       useAudioGraphStore.setState({
         isCapturing: true,
+        captureStatus: "running",
+        pipelineStatus: {
+          ...NO_PIPELINE_STATUS,
+          revision: 0,
+          capture_state: {
+            id: LIVE_CAPTURE,
+            phase: "running",
+            committed: true,
+          },
+        },
         isTranscribing: true,
         selectedSourceIds: ["system-default"],
         captureStartTime: Date.now(),
         transcriptSegments: [LIVE_SEGMENT],
         loadedSessionId: null,
+        // This realm is attached, and started the live capture as its
+        // first command.
+        captureAttach: "ready",
+        captureEpoch: LIVE_CAPTURE.epoch,
+        captureRealm: "test-realm",
+        commandSeq: LIVE_CAPTURE.seq,
       });
     }
 
@@ -813,6 +832,14 @@ describe("SessionsBrowser component", () => {
 
     afterEach(() => {
       useAudioGraphStore.setState({
+        captureStatus: "idle",
+        pipelineStatus: NO_PIPELINE_STATUS,
+        // A Stop pressed here may have left its outcome unknown.
+        captureUnknown: false,
+        unknownStart: null,
+        unknownStops: [],
+        startPending: null,
+        stopsPending: [],
         selectedSourceIds: [],
         captureStartTime: null,
         transcriptSegments: [],
@@ -889,9 +916,10 @@ describe("SessionsBrowser component", () => {
         fireEvent.click(screen.getByRole("button", { name: "Stop" }));
       });
 
+      // Its next command: it ends the live capture and everything before.
       await waitFor(() =>
         expect(mockedInvoke).toHaveBeenCalledWith("stop_capture", {
-          sourceId: "system-default",
+          command: { epoch: LIVE_CAPTURE.epoch, seq: LIVE_CAPTURE.seq + 1 },
         }),
       );
     });
@@ -1024,7 +1052,10 @@ describe("SessionsBrowser component", () => {
         deleted_at: 1_700_000_000_000,
       }),
     ]);
-    useAudioGraphStore.setState({ isCapturing: true });
+    useAudioGraphStore.setState({
+      isCapturing: true,
+      captureStatus: "running",
+    });
     render(<SessionsBrowser />);
 
     await openRowMenu("Active During Live");
@@ -1055,6 +1086,12 @@ describe("SessionsBrowser component", () => {
 describe("SessionDetail lens tab roving (SHELL-R2)", () => {
   beforeEach(() => {
     mockedInvoke.mockReset();
+    // No live capture holds the store: the lenses open on Notes.
+    useAudioGraphStore.setState({
+      isCapturing: false,
+      captureStatus: "idle",
+      isTranscribing: false,
+    });
     localStorage.clear();
     mockedInvoke.mockImplementation(async (cmd: string) => {
       if (cmd === "list_sessions")

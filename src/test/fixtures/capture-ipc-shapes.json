@@ -1,0 +1,2564 @@
+{
+  "snapshot": {
+    "revision": 1,
+    "capture_state": {
+      "id": {
+        "epoch": 2,
+        "seq": 3
+      },
+      "phase": "running",
+      "committed": true
+    },
+    "retired_through": {
+      "epoch": 2,
+      "seq": 2
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 2,
+        "seq": 2
+      },
+      "committed": true,
+      "session_id": "fixture-session"
+    },
+    "transcription": {
+      "capture": {
+        "epoch": 2,
+        "seq": 3
+      },
+      "generation": 1
+    },
+    "realtime": {
+      "gemini": true,
+      "converse": false,
+      "openai_realtime": false
+    },
+    "session": {
+      "id": "fixture-session",
+      "epoch": 0
+    },
+    "backpressure": [
+      {
+        "capture": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "source_index": 0
+      }
+    ],
+    "transcript_not_saving": "storage_full",
+    "transcript_captions_lost": true,
+    "transcript_crash_safety_unverified": true,
+    "capture": {
+      "type": "Running",
+      "processed_count": 0
+    },
+    "pipeline": {
+      "type": "Idle"
+    },
+    "asr": {
+      "type": "Reconnecting",
+      "reason": "connection_lost",
+      "retry_delay": "medium"
+    },
+    "diarization": {
+      "type": "Degraded",
+      "reason": "engine_not_compiled",
+      "diagnostic": {
+        "kind": "runtime",
+        "detail": {
+          "code": "unsupported",
+          "retryable": false,
+          "recovery_action": "review_configuration",
+          "context": {
+            "operation": "transcription",
+            "transport": "native"
+          }
+        }
+      }
+    },
+    "entity_extraction": {
+      "type": "Error",
+      "diagnostic": {
+        "kind": "runtime",
+        "detail": {
+          "code": "timeout",
+          "retryable": false,
+          "recovery_action": "none",
+          "context": {
+            "operation": "language_model_inference"
+          }
+        }
+      }
+    },
+    "graph": {
+      "type": "Idle"
+    }
+  },
+  "start_replies": [
+    {
+      "outcome": "started",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running",
+          "committed": true
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Reconnecting",
+          "reason": "connection_lost",
+          "retry_delay": "medium"
+        },
+        "diarization": {
+          "type": "Degraded",
+          "reason": "engine_not_compiled",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "unsupported",
+              "retryable": false,
+              "recovery_action": "review_configuration",
+              "context": {
+                "operation": "transcription",
+                "transport": "native"
+              }
+            }
+          }
+        },
+        "entity_extraction": {
+          "type": "Error",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "timeout",
+              "retryable": false,
+              "recovery_action": "none",
+              "context": {
+                "operation": "language_model_inference"
+              }
+            }
+          }
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    },
+    {
+      "outcome": "repeated",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running",
+          "committed": true
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Reconnecting",
+          "reason": "connection_lost",
+          "retry_delay": "medium"
+        },
+        "diarization": {
+          "type": "Degraded",
+          "reason": "engine_not_compiled",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "unsupported",
+              "retryable": false,
+              "recovery_action": "review_configuration",
+              "context": {
+                "operation": "transcription",
+                "transport": "native"
+              }
+            }
+          }
+        },
+        "entity_extraction": {
+          "type": "Error",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "timeout",
+              "retryable": false,
+              "recovery_action": "none",
+              "context": {
+                "operation": "language_model_inference"
+              }
+            }
+          }
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    }
+  ],
+  "stop_replies": [
+    {
+      "outcome": "stopped",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running",
+          "committed": true
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Reconnecting",
+          "reason": "connection_lost",
+          "retry_delay": "medium"
+        },
+        "diarization": {
+          "type": "Degraded",
+          "reason": "engine_not_compiled",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "unsupported",
+              "retryable": false,
+              "recovery_action": "review_configuration",
+              "context": {
+                "operation": "transcription",
+                "transport": "native"
+              }
+            }
+          }
+        },
+        "entity_extraction": {
+          "type": "Error",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "timeout",
+              "retryable": false,
+              "recovery_action": "none",
+              "context": {
+                "operation": "language_model_inference"
+              }
+            }
+          }
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    },
+    {
+      "outcome": "not_running",
+      "snapshot": {
+        "revision": 1,
+        "capture_state": {
+          "id": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "phase": "running",
+          "committed": true
+        },
+        "retired_through": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
+        },
+        "transcription": {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "generation": 1
+        },
+        "realtime": {
+          "gemini": true,
+          "converse": false,
+          "openai_realtime": false
+        },
+        "session": {
+          "id": "fixture-session",
+          "epoch": 0
+        },
+        "backpressure": [
+          {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "source_index": 0
+          }
+        ],
+        "transcript_not_saving": "storage_full",
+        "transcript_captions_lost": true,
+        "transcript_crash_safety_unverified": true,
+        "capture": {
+          "type": "Running",
+          "processed_count": 0
+        },
+        "pipeline": {
+          "type": "Idle"
+        },
+        "asr": {
+          "type": "Reconnecting",
+          "reason": "connection_lost",
+          "retry_delay": "medium"
+        },
+        "diarization": {
+          "type": "Degraded",
+          "reason": "engine_not_compiled",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "unsupported",
+              "retryable": false,
+              "recovery_action": "review_configuration",
+              "context": {
+                "operation": "transcription",
+                "transport": "native"
+              }
+            }
+          }
+        },
+        "entity_extraction": {
+          "type": "Error",
+          "diagnostic": {
+            "kind": "runtime",
+            "detail": {
+              "code": "timeout",
+              "retryable": false,
+              "recovery_action": "none",
+              "context": {
+                "operation": "language_model_inference"
+              }
+            }
+          }
+        },
+        "graph": {
+          "type": "Idle"
+        }
+      }
+    }
+  ],
+  "attachment": {
+    "epoch": 2,
+    "snapshot": {
+      "revision": 1,
+      "capture_state": {
+        "id": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "phase": "running",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 2,
+        "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "committed": true,
+        "session_id": "fixture-session"
+      },
+      "transcription": {
+        "capture": {
+          "epoch": 2,
+          "seq": 3
+        },
+        "generation": 1
+      },
+      "realtime": {
+        "gemini": true,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "fixture-session",
+        "epoch": 0
+      },
+      "backpressure": [
+        {
+          "capture": {
+            "epoch": 2,
+            "seq": 3
+          },
+          "source_index": 0
+        }
+      ],
+      "transcript_not_saving": "storage_full",
+      "transcript_captions_lost": true,
+      "transcript_crash_safety_unverified": true,
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Reconnecting",
+        "reason": "connection_lost",
+        "retry_delay": "medium"
+      },
+      "diarization": {
+        "type": "Degraded",
+        "reason": "engine_not_compiled",
+        "diagnostic": {
+          "kind": "runtime",
+          "detail": {
+            "code": "unsupported",
+            "retryable": false,
+            "recovery_action": "review_configuration",
+            "context": {
+              "operation": "transcription",
+              "transport": "native"
+            }
+          }
+        }
+      },
+      "entity_extraction": {
+        "type": "Error",
+        "diagnostic": {
+          "kind": "runtime",
+          "detail": {
+            "code": "timeout",
+            "retryable": false,
+            "recovery_action": "none",
+            "context": {
+              "operation": "language_model_inference"
+            }
+          }
+        }
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    }
+  },
+  "errors": {
+    "capture_start_failed": [
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "invalid_source",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "not_attempted"
+            },
+            {
+              "status": "failed",
+              "reason": "invalid_source"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "permission_denied",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "permission_denied"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "device_unavailable",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "device_unavailable"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "unsupported",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "unsupported"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "backend_unavailable",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "backend_unavailable"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "startup_timeout",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "startup_timeout"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "worker_exited",
+          "source_index": 1,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "failed",
+              "reason": "worker_exited"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "cancelled",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "rolled_back"
+            },
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "still_preparing",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "already_running",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "previous_capture_stopping",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "capture_start_failed",
+        "message": {
+          "reason": "previous_capture_reconciling",
+          "source_index": null,
+          "sources": [
+            {
+              "status": "not_attempted"
+            }
+          ],
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ],
+    "capture_stop_failed": {
+      "code": "capture_stop_failed",
+      "message": {
+        "snapshot": {
+          "revision": 1,
+          "capture_state": {
+            "id": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "phase": "running",
+            "committed": true
+          },
+          "retired_through": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "last_ended": {
+            "id": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "committed": true,
+            "session_id": "fixture-session"
+          },
+          "transcription": {
+            "capture": {
+              "epoch": 2,
+              "seq": 3
+            },
+            "generation": 1
+          },
+          "realtime": {
+            "gemini": true,
+            "converse": false,
+            "openai_realtime": false
+          },
+          "session": {
+            "id": "fixture-session",
+            "epoch": 0
+          },
+          "backpressure": [
+            {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "source_index": 0
+            }
+          ],
+          "transcript_not_saving": "storage_full",
+          "transcript_captions_lost": true,
+          "transcript_crash_safety_unverified": true,
+          "capture": {
+            "type": "Running",
+            "processed_count": 0
+          },
+          "pipeline": {
+            "type": "Idle"
+          },
+          "asr": {
+            "type": "Reconnecting",
+            "reason": "connection_lost",
+            "retry_delay": "medium"
+          },
+          "diarization": {
+            "type": "Degraded",
+            "reason": "engine_not_compiled",
+            "diagnostic": {
+              "kind": "runtime",
+              "detail": {
+                "code": "unsupported",
+                "retryable": false,
+                "recovery_action": "review_configuration",
+                "context": {
+                  "operation": "transcription",
+                  "transport": "native"
+                }
+              }
+            }
+          },
+          "entity_extraction": {
+            "type": "Error",
+            "diagnostic": {
+              "kind": "runtime",
+              "detail": {
+                "code": "timeout",
+                "retryable": false,
+                "recovery_action": "none",
+                "context": {
+                  "operation": "language_model_inference"
+                }
+              }
+            }
+          },
+          "graph": {
+            "type": "Idle"
+          }
+        }
+      }
+    },
+    "transcription_refused": [
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "capture_not_running",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "capture_lost",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "transcription_refused",
+        "message": {
+          "reason": "start_failed",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ],
+    "capture_attach_superseded": {
+      "code": "capture_attach_superseded"
+    },
+    "stale_command": [
+      {
+        "code": "stale_command",
+        "message": {
+          "reason": "stale_attachment",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      },
+      {
+        "code": "stale_command",
+        "message": {
+          "reason": "out_of_order",
+          "snapshot": {
+            "revision": 1,
+            "capture_state": {
+              "id": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "phase": "running",
+              "committed": true
+            },
+            "retired_through": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
+            },
+            "transcription": {
+              "capture": {
+                "epoch": 2,
+                "seq": 3
+              },
+              "generation": 1
+            },
+            "realtime": {
+              "gemini": true,
+              "converse": false,
+              "openai_realtime": false
+            },
+            "session": {
+              "id": "fixture-session",
+              "epoch": 0
+            },
+            "backpressure": [
+              {
+                "capture": {
+                  "epoch": 2,
+                  "seq": 3
+                },
+                "source_index": 0
+              }
+            ],
+            "transcript_not_saving": "storage_full",
+            "transcript_captions_lost": true,
+            "transcript_crash_safety_unverified": true,
+            "capture": {
+              "type": "Running",
+              "processed_count": 0
+            },
+            "pipeline": {
+              "type": "Idle"
+            },
+            "asr": {
+              "type": "Reconnecting",
+              "reason": "connection_lost",
+              "retry_delay": "medium"
+            },
+            "diarization": {
+              "type": "Degraded",
+              "reason": "engine_not_compiled",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "unsupported",
+                  "retryable": false,
+                  "recovery_action": "review_configuration",
+                  "context": {
+                    "operation": "transcription",
+                    "transport": "native"
+                  }
+                }
+              }
+            },
+            "entity_extraction": {
+              "type": "Error",
+              "diagnostic": {
+                "kind": "runtime",
+                "detail": {
+                  "code": "timeout",
+                  "retryable": false,
+                  "recovery_action": "none",
+                  "context": {
+                    "operation": "language_model_inference"
+                  }
+                }
+              }
+            },
+            "graph": {
+              "type": "Idle"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

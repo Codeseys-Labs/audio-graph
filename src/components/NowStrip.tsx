@@ -77,6 +77,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useAudioGraphStore } from "../store";
+import { captureStarting, captureToggle } from "../store/captureFacts";
 import {
   describePlannedRoute,
   hasConfiguredDurableNotesRoute,
@@ -103,6 +104,16 @@ const HEALTH_TONE: Record<"healthy" | "degraded" | "error", string> = {
 function NowStrip() {
   const { t } = useTranslation();
   const isCapturing = useAudioGraphStore((s) => s.isCapturing);
+  const captureStatus = useAudioGraphStore((s) => s.captureStatus);
+  // Stop is offered while the backend holds, or may hold, a capture: its
+  // state is pending, running, stopping or unknown, or a Start or Stop of
+  // this window is in flight. It stays enabled throughout (Stop is
+  // idempotent).
+  const captureUnknown = useAudioGraphStore((s) => s.captureUnknown);
+  const startPending = useAudioGraphStore((s) => s.startPending);
+  const stopsPending = useAudioGraphStore((s) => s.stopsPending);
+  const stopping = captureStatus === "stopping" || stopsPending.length > 0;
+  const starting = captureStarting({ startPending, captureStatus });
   // SHELL-R4 (plan §R4, ADR-0046): read alongside `isCapturing` so the
   // relocated `.workspace-switcher__state` region below can reproduce the
   // exact 4-way ternary the destination bar used to render.
@@ -143,8 +154,6 @@ function NowStrip() {
     return () => clearInterval(interval);
   }, [isCapturing]);
 
-  const [capturePending, setCapturePending] = useState(false);
-
   const elapsed =
     isCapturing && captureStartTime !== null
       ? formatElapsed(Math.floor((nowMs - captureStartTime) / 1000))
@@ -168,20 +177,28 @@ function NowStrip() {
       ? null
       : Math.max(0, Math.floor((nowMs - lastNotesSavedAtMs) / 1000));
 
+  const captureAttach = useAudioGraphStore((s) => s.captureAttach);
+  const toggle = captureToggle({
+    captureStatus,
+    captureUnknown,
+    startPending,
+    stopsPending,
+    captureAttach,
+    selectedSourceIds,
+  });
+  const showStop = toggle.offersStop;
+  // The store reserves a Start or Stop synchronously on the press and
+  // settles it from the snapshot or its own reply: no local pending flag,
+  // which would wait for a promise the snapshot may already have settled.
   const handleToggleCapture = useCallback(async () => {
-    setCapturePending(true);
-    try {
-      if (isCapturing) {
-        await stopCapture();
-      } else {
-        await startCaptureAndTranscribe();
-      }
-    } finally {
-      setCapturePending(false);
+    if (showStop) {
+      await stopCapture();
+    } else {
+      await startCaptureAndTranscribe();
     }
-  }, [isCapturing, startCaptureAndTranscribe, stopCapture]);
+  }, [showStop, startCaptureAndTranscribe, stopCapture]);
 
-  const canStart = selectedSourceIds.length > 0 && !isCapturing;
+  const canStart = toggle.startEnabled;
 
   // Route chip: settings-derived only, "planned:" never "observed" — see
   // this file's doc comment and utils/durableRoute.ts.
@@ -241,25 +258,30 @@ function NowStrip() {
       <div className="now-strip__center flex items-center gap-(--space-4) flex-1 justify-center">
         <button
           type="button"
-          className={`py-(--space-3) px-(--space-8) rounded-md text-base font-semibold cursor-pointer transition-[background-color,border-color,opacity] duration-(--motion-base) ease-(--ease-standard) border-2 border-transparent leading-[1.4] ${isCapturing ? "bg-accent-red text-(--on-accent-red) border-accent-red hover:bg-(--accent-red-hover) hover:border-(--accent-red-hover)" : "bg-accent-green text-(--on-accent-green) border-accent-green enabled:hover:bg-(--accent-green-hover) enabled:hover:border-(--accent-green-hover) disabled:opacity-40 disabled:cursor-not-allowed"}`}
+          className={`py-(--space-3) px-(--space-8) rounded-md text-base font-semibold cursor-pointer transition-[background-color,border-color,opacity] duration-(--motion-base) ease-(--ease-standard) border-2 border-transparent leading-[1.4] ${showStop ? "bg-accent-red text-(--on-accent-red) border-accent-red hover:bg-(--accent-red-hover) hover:border-(--accent-red-hover)" : "bg-accent-green text-(--on-accent-green) border-accent-green enabled:hover:bg-(--accent-green-hover) enabled:hover:border-(--accent-green-hover) disabled:opacity-40 disabled:cursor-not-allowed"}`}
           onClick={handleToggleCapture}
-          disabled={(!canStart && !isCapturing) || capturePending}
+          disabled={!showStop && !canStart}
           aria-label={
-            isCapturing ? t("controlBar.stop") : t("controlBar.start")
+            showStop
+              ? stopping
+                ? t("controlBar.stopping")
+                : t("controlBar.stop")
+              : t("controlBar.start")
           }
-          aria-pressed={isCapturing}
-          aria-busy={capturePending}
+          aria-pressed={showStop}
+          aria-busy={starting || stopping}
         >
-          {isCapturing ? (
+          {showStop ? (
             <>
-              <Icon name="stop" size={16} /> {t("controlBar.stop")}
+              <Icon name="stop" size={16} />{" "}
+              {stopping ? t("controlBar.stopping") : t("controlBar.stop")}
             </>
           ) : (
             <>
               <Icon name="start" size={16} /> {t("controlBar.start")}
             </>
           )}
-          {capturePending && (
+          {starting && !stopping && (
             <span className="ml-(--space-2) opacity-70" aria-hidden="true">
               …
             </span>
@@ -272,7 +294,9 @@ function NowStrip() {
             test 4 and its `.workspace-switcher__state` selector needed zero
             edits), only the position in the tree changed. */}
         <div className="workspace-switcher__state" aria-live="polite">
-          {isCapturing ? (
+          {captureUnknown ? (
+            <span>{t("controlBar.statusUnknown")}</span>
+          ) : isCapturing ? (
             <span>{t("workspace.stateLive")}</span>
           ) : samplePreviewActive ? (
             <span>{t("workspace.stateSample")}</span>

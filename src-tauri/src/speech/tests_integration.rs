@@ -34,7 +34,7 @@ use crate::audio::pipeline::ProcessedAudioChunk;
 use crate::diarization::{
     DiarizationConfig, DiarizationInput, DiarizationWorker, DiarizedTranscript,
 };
-use crate::events::{AsrSpanRevisionPayload, AsrSpanStability, PipelineStatus, StageStatus};
+use crate::events::{AsrSpanRevisionPayload, AsrSpanStability, StageStatus};
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::TemporalKnowledgeGraph;
@@ -262,13 +262,13 @@ fn process_one(
     ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
 )]
 fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
+    let dir = unique_tempdir("missing-whisper-fallback");
+    let _guard = DataDirGuard::set(&dir);
+
     // Shared process-wide gtk app handle (seed audio-graph-65f0).
     let app_handle = super::shared_test_app_handle();
-    let models_dir = std::env::temp_dir().join(format!(
-        "audio-graph-missing-whisper-test-{}",
-        uuid::Uuid::new_v4()
-    ));
-    fs::create_dir_all(&models_dir).expect("create temp models dir");
+    let models_dir = dir.join("models");
+    fs::create_dir(&models_dir).expect("create temp models dir");
 
     let (processed_tx, processed_rx) = crossbeam_channel::unbounded();
     let is_transcribing = Arc::new(AtomicBool::new(true));
@@ -286,7 +286,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
 
     let transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>> =
         Arc::new(RwLock::new(VecDeque::new()));
-    let pipeline_status = Arc::new(RwLock::new(PipelineStatus::default()));
+    let pipeline_status = crate::status::StatusAuthority::detached();
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
@@ -300,6 +300,12 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
         openrouter_client.clone(),
         mistralrs_engine.clone(),
     );
+    let transcript_event_writer = Arc::new(Mutex::new(Some(
+        TranscriptEventWriter::spawn("test-session")
+            .expect("fallback fixture needs a durable transcript writer"),
+    )));
+    let projection_job_workers = Arc::new(Mutex::new(Vec::new()));
+    let projection_lane_stopping = Arc::new(AtomicBool::new(false));
 
     run_speech_processor(
         SpeechChannels {
@@ -311,15 +317,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             transcript_writer: Arc::new(Mutex::new(None)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             retired_session_workers: Arc::new(Mutex::new(Vec::new())),
-            transcript_event_writer: Arc::new(Mutex::new(Some(
-                TranscriptEventWriter::repository(
-                    "test-session",
-                    Arc::new(crate::persistence::FileMemoryRepository::with_data_root(
-                        &models_dir,
-                    )),
-                )
-                .expect("fallback fixture needs a durable transcript writer"),
-            ))),
+            transcript_event_writer: transcript_event_writer.clone(),
             transcript_ledger: Arc::new(Mutex::new(crate::projections::TranscriptLedger::new(
                 "test-session",
             ))),
@@ -332,8 +330,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             projection_runtime: crate::state::ProjectionRuntimeHandle::in_memory_for_tests(
                 "test-session",
             ),
-            projection_job_workers: Arc::new(Mutex::new(Vec::new())),
-            projection_lane_stopping: Arc::new(AtomicBool::new(false)),
+            projection_job_workers: projection_job_workers.clone(),
+            projection_lane_stopping: projection_lane_stopping.clone(),
             active_session_id: Arc::new(RwLock::new("test-session".to_string())),
             pipeline_status: pipeline_status.clone(),
             app_handle,
@@ -347,7 +345,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
         },
         SpeechConfig {
-            models_dir: models_dir.clone(),
+            models_dir,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
@@ -357,7 +355,9 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
         "missing-whisper.bin".to_string(),
     );
 
-    let _ = fs::remove_dir_all(&models_dir);
+    let writer = transcript_event_writer.lock().unwrap().take().unwrap();
+    assert!(writer.shutdown_with_timeout(Duration::from_secs(3)));
+    stop_and_drain_projection_lane(&projection_lane_stopping, &projection_job_workers);
 
     let buffer = transcript_buffer.read().expect("transcript buffer lock");
     assert_eq!(
@@ -377,7 +377,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
         "diarization should assign speaker_label"
     );
 
-    let status = pipeline_status.read().expect("pipeline status lock");
+    let status = pipeline_status.snapshot();
+    let status = status.stages();
     let expected_diagnostic = RuntimeDiagnostic::Runtime(RuntimeErrorDiagnostic::new(
         RuntimeErrorCode::ProviderUnavailable,
         false,
@@ -445,6 +446,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
          Running, got {:?}",
         status.diarization
     );
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// audio-graph-653a findings 2 + 4 regression: `run_deepgram_event_receiver`
@@ -478,7 +481,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
 
     let transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>> =
         Arc::new(RwLock::new(VecDeque::new()));
-    let pipeline_status = Arc::new(RwLock::new(PipelineStatus::default()));
+    let pipeline_status = crate::status::StatusAuthority::detached();
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
@@ -692,7 +695,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
 
     let transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>> =
         Arc::new(RwLock::new(VecDeque::new()));
-    let pipeline_status = Arc::new(RwLock::new(PipelineStatus::default()));
+    let pipeline_status = crate::status::StatusAuthority::detached();
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
@@ -1001,7 +1004,7 @@ fn assemblyai_unformatted_final_waits_for_formatted_final_side_effects() {
         session_id,
     )));
     let projection_schedulers = Arc::new(Mutex::new(ProjectionSchedulers::new(session_id)));
-    let pipeline_status = Arc::new(RwLock::new(PipelineStatus::default()));
+    let pipeline_status = crate::status::StatusAuthority::detached();
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
@@ -1566,7 +1569,7 @@ impl DeepgramReceiverHarness {
 
         let transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>> =
             Arc::new(RwLock::new(VecDeque::new()));
-        let pipeline_status = Arc::new(RwLock::new(PipelineStatus::default()));
+        let pipeline_status = crate::status::StatusAuthority::detached();
         let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
         let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
         let graph_extractor = Arc::new(RuleBasedExtractor::new());

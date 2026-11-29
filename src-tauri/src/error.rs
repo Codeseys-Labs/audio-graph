@@ -102,8 +102,75 @@ pub enum AppError {
         size_bytes: u64,
         ceiling_bytes: u64,
     },
+    /// A capture start was refused or failed and nothing was left running.
+    /// Closed and content-free: sources are identified by request position.
+    CaptureStartFailed(Box<CaptureStartRefusal>),
+    /// A capture Stop did not complete cleanly. The snapshot says whether the
+    /// capture still runs.
+    CaptureStopFailed(Box<CaptureStopFailure>),
+    /// A transcription start was refused because its capture is not the
+    /// live one, or failed before its speech thread ran.
+    TranscriptionRefused(Box<TranscriptionRefusal>),
+    /// A capture attach from a renderer realm a later attach superseded: a
+    /// late delivery from a reloaded page. Nothing changed.
+    CaptureAttachSuperseded,
+    /// An ordered command that must not execute: its attachment was
+    /// superseded, or a newer command of its attachment already executed.
+    /// Nothing changed.
+    StaleCommand(Box<StaleCommand>),
     /// Catch-all for errors not yet migrated to a typed variant.
     Unknown(String),
+}
+
+/// A refused capture start as the renderer receives it: the closed failure
+/// and the status snapshot after it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CaptureStartRefusal {
+    #[serde(flatten)]
+    pub failure: crate::audio::capture::CaptureStartFailure,
+    pub snapshot: crate::events::PipelineStatus,
+}
+
+/// A capture Stop that did not complete cleanly, with the status snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CaptureStopFailure {
+    pub snapshot: crate::events::PipelineStatus,
+}
+
+/// Why a transcription start was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionRefusalReason {
+    /// The capture it names is not the live one.
+    CaptureNotRunning,
+    /// Its capture stopped while transcription was starting.
+    CaptureLost,
+    /// Its speech thread could not be started; the start was undone.
+    StartFailed,
+}
+
+/// A refused transcription start, with the status snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TranscriptionRefusal {
+    pub reason: TranscriptionRefusalReason,
+    pub snapshot: crate::events::PipelineStatus,
+}
+
+/// Why an ordered command was refused as stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleCommandReason {
+    /// Another renderer realm attached since its epoch was issued.
+    StaleAttachment,
+    /// A newer command of its attachment already executed.
+    OutOfOrder,
+}
+
+/// A refused stale command, with the status snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StaleCommand {
+    pub reason: StaleCommandReason,
+    pub snapshot: crate::events::PipelineStatus,
 }
 
 /// Borrowed mirror of the pre-ec13 wire contract. Keeping the legacy mapping
@@ -137,6 +204,11 @@ enum LegacyAppErrorWire<'a> {
         size_bytes: u64,
         ceiling_bytes: u64,
     },
+    CaptureStartFailed(&'a CaptureStartRefusal),
+    CaptureStopFailed(&'a CaptureStopFailure),
+    TranscriptionRefused(&'a TranscriptionRefusal),
+    CaptureAttachSuperseded,
+    StaleCommand(&'a StaleCommand),
     PrivacyPolicyBlocked {
         mode: &'a str,
         action: &'a str,
@@ -203,6 +275,13 @@ impl serde::Serialize for AppError {
                 size_bytes: *size_bytes,
                 ceiling_bytes: *ceiling_bytes,
             },
+            Self::CaptureStartFailed(refusal) => LegacyAppErrorWire::CaptureStartFailed(refusal),
+            Self::CaptureStopFailed(failure) => LegacyAppErrorWire::CaptureStopFailed(failure),
+            Self::TranscriptionRefused(refusal) => {
+                LegacyAppErrorWire::TranscriptionRefused(refusal)
+            }
+            Self::CaptureAttachSuperseded => LegacyAppErrorWire::CaptureAttachSuperseded,
+            Self::StaleCommand(stale) => LegacyAppErrorWire::StaleCommand(stale),
             Self::PrivacyPolicyBlocked {
                 mode,
                 action,
@@ -285,6 +364,40 @@ impl fmt::Display for AppError {
                 "{} artifact is {} bytes, exceeding the {}-byte ceiling; this session predates the artifact-size fix",
                 artifact_class, size_bytes, ceiling_bytes
             ),
+            AppError::CaptureStartFailed(refusal) => match refusal.failure.source_index {
+                Some(index) => write!(
+                    f,
+                    "Capture start failed: {} (source {})",
+                    refusal.failure.reason,
+                    index + 1
+                ),
+                None => write!(f, "Capture start failed: {}", refusal.failure.reason),
+            },
+            AppError::CaptureStopFailed(_) => write!(f, "Capture stop did not complete cleanly"),
+            AppError::TranscriptionRefused(refusal) => match refusal.reason {
+                TranscriptionRefusalReason::CaptureNotRunning => {
+                    write!(f, "Cannot start transcription: capture is not running")
+                }
+                TranscriptionRefusalReason::CaptureLost => write!(
+                    f,
+                    "Cannot start transcription: capture stopped while transcription was starting"
+                ),
+                TranscriptionRefusalReason::StartFailed => {
+                    write!(f, "Transcription could not start; nothing was left running")
+                }
+            },
+            AppError::CaptureAttachSuperseded => {
+                write!(f, "A superseded window's capture attach was refused")
+            }
+            AppError::StaleCommand(stale) => match stale.reason {
+                StaleCommandReason::StaleAttachment => {
+                    write!(f, "A command from a superseded window was refused")
+                }
+                StaleCommandReason::OutOfOrder => write!(
+                    f,
+                    "A command older than one already executed from this window was refused"
+                ),
+            },
             AppError::Unknown(msg) => write!(f, "{}", msg),
         }
     }

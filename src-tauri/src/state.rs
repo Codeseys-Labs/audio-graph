@@ -18,7 +18,6 @@ use crate::audio::consumer::{
     ProcessedAudioMixingMode, ProcessedAudioSourceFilter,
 };
 use crate::audio::pipeline::{AudioPipelineInput, ProcessedAudioChunk, ProcessedPipelineMessage};
-use crate::events::PipelineStatus;
 use crate::gemini::GeminiLiveClient;
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
@@ -246,12 +245,6 @@ pub struct AppState {
     /// respawned on rotation, see [`AppState::rotate_session`]).
     pub session_id: Arc<RwLock<String>>,
 
-    /// How many rotations the live session has had, bumped under the
-    /// `session_id` write lock, so `(session_id, session_epoch)` read under
-    /// its read lock names one session even if an id were ever reused
-    /// ([`AppState::current_session`]).
-    session_epoch: Arc<AtomicU64>,
-
     /// Buffer of transcript segments (most recent last).
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
 
@@ -346,15 +339,16 @@ pub struct AppState {
     /// Handle to the graph auto-save background thread.
     pub graph_autosave_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 
-    /// Current pipeline status.
-    pub pipeline_status: Arc<RwLock<PipelineStatus>>,
+    /// The one authority for what the window displays: the revisioned
+    /// snapshot, and the truth flags below, which it alone writes (#141).
+    pub status: crate::status::StatusAuthority,
 
-    /// Whether capture is currently active.
+    /// Whether capture is currently active. Written only by `status`.
     pub is_capturing: Arc<RwLock<bool>>,
 
     /// Whether transcribe mode is active (AtomicBool for lock-free flag checks
     /// from the speech processor thread — fixes Bug 2: stop_transcribe now
-    /// actually terminates the speech processor).
+    /// actually terminates the speech processor). Written only by `status`.
     pub is_transcribing: Arc<AtomicBool>,
 
     // ── Knowledge graph infrastructure ──────────────────────────────────
@@ -991,6 +985,9 @@ impl AppState {
             crossbeam_channel::bounded::<ProcessedAudioChunk>(1024);
         let is_transcribing = Arc::new(AtomicBool::new(false));
         let is_gemini_active = Arc::new(RwLock::new(false));
+        let is_capturing = Arc::new(RwLock::new(false));
+        let is_converse_active = Arc::new(RwLock::new(false));
+        let is_openai_realtime_active = Arc::new(RwLock::new(false));
         let processed_audio_consumers = Arc::new(ProcessedAudioConsumerRegistry::new());
         if let Err(e) = processed_audio_consumers.register(ProcessedAudioConsumerRegistration {
             descriptor: ProcessedAudioConsumerDescriptor {
@@ -1018,15 +1015,24 @@ impl AppState {
         // Spawn transcript writers (best-effort — if base dir is unavailable, None)
         let transcript_writer = TranscriptWriter::spawn(&session_id);
         let transcript_event_writer = TranscriptEventWriter::spawn(&session_id);
-        let pipeline_status = PipelineStatus {
-            transcript_crash_safety_unverified: transcript_event_writer
+        let session_id_handle = Arc::new(RwLock::new(session_id.clone()));
+        let status = crate::status::StatusAuthority::new(crate::status::TruthFlags {
+            is_capturing: is_capturing.clone(),
+            is_transcribing: is_transcribing.clone(),
+            is_gemini_active: is_gemini_active.clone(),
+            is_converse_active: is_converse_active.clone(),
+            is_openai_realtime_active: is_openai_realtime_active.clone(),
+            session_id: session_id_handle.clone(),
+        });
+        status.publish(|status| {
+            let saving = status.transcript_saving_mut();
+            saving.transcript_crash_safety_unverified = transcript_event_writer
                 .as_ref()
-                .is_some_and(TranscriptEventWriter::is_unqualified),
-            transcript_not_saving: transcript_event_writer
+                .is_some_and(TranscriptEventWriter::is_unqualified);
+            saving.transcript_not_saving = transcript_event_writer
                 .is_none()
-                .then_some(crate::events::TranscriptSavingFailure::WriterAbsent),
-            ..Default::default()
-        };
+                .then_some(crate::events::TranscriptSavingFailure::WriterAbsent);
+        });
         let projection_event_writer = ProjectionEventWriter::spawn(&session_id);
         let transcript_ledger = TranscriptLedger::new(session_id.clone());
         let speaker_timeline = SpeakerTimeline::new(session_id.clone());
@@ -1067,8 +1073,7 @@ impl AppState {
         let decision_shadow = Arc::new(crate::decision::shadow::ShadowRuntime::new(&session_id));
 
         Self {
-            session_id: Arc::new(RwLock::new(session_id)),
-            session_epoch: Arc::new(AtomicU64::new(0)),
+            session_id: session_id_handle,
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
             transcript_writer: Arc::new(Mutex::new(transcript_writer)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
@@ -1084,8 +1089,8 @@ impl AppState {
             projection_lane_stopping: Arc::new(AtomicBool::new(false)),
             graph_snapshot: Arc::new(RwLock::new(GraphSnapshot::default())),
             graph_autosave_thread: Arc::new(Mutex::new(None)),
-            pipeline_status: Arc::new(RwLock::new(pipeline_status)),
-            is_capturing: Arc::new(RwLock::new(false)),
+            status,
+            is_capturing,
             is_transcribing,
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
@@ -1121,11 +1126,11 @@ impl AppState {
             gemini_client: Arc::new(Mutex::new(None)),
             gemini_audio_thread: Arc::new(Mutex::new(None)),
             gemini_event_thread: Arc::new(Mutex::new(None)),
-            is_converse_active: Arc::new(RwLock::new(false)),
+            is_converse_active,
             converse_capture_gate: Arc::new(AtomicBool::new(false)),
             converse_thread: Arc::new(Mutex::new(None)),
             converse_audio_thread: Arc::new(Mutex::new(None)),
-            is_openai_realtime_active: Arc::new(RwLock::new(false)),
+            is_openai_realtime_active,
             openai_realtime_client: Arc::new(Mutex::new(None)),
             openai_realtime_capture_gate: Arc::new(AtomicBool::new(false)),
             openai_realtime_audio_thread: Arc::new(Mutex::new(None)),
@@ -1149,15 +1154,14 @@ impl AppState {
         }
     }
 
-    /// The live session's id and epoch, read together: a rotation changes
-    /// both under the `session_id` write lock, so this pair names exactly one
-    /// session.
+    /// The live session's id and epoch, read together from the status
+    /// snapshot: a rotation changes both in one publish, so this pair names
+    /// exactly one session.
     pub fn current_session(&self) -> (String, u64) {
-        let id = self
-            .session_id
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (id.clone(), self.session_epoch.load(Ordering::SeqCst))
+        self.status.read(|status| {
+            let session = status.session();
+            (session.id.clone(), session.epoch)
+        })
     }
 
     /// Whether an answer write of `card_id` has not returned yet.
@@ -1383,16 +1387,7 @@ impl AppState {
             .store(0, Ordering::SeqCst);
         self.agent_auto_answer_last_dispatch_ms
             .store(0, Ordering::SeqCst);
-        {
-            let mut status = match self.pipeline_status.write() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *status = PipelineStatus {
-                transcript_crash_safety_unverified: new_transcript_event_writer.is_unqualified(),
-                ..PipelineStatus::default()
-            };
-        }
+        let crash_safety_unverified = new_transcript_event_writer.is_unqualified();
 
         // No producer can enter while `session_lifecycle` is held by the
         // command. Remove any residual chunks from the just-stopped session so
@@ -1420,15 +1415,11 @@ impl AppState {
             .replace(new_projection_event_writer);
         // Publish the new ownership epoch last. Readers can observe either the
         // complete old session or the complete new session, never a new id with
-        // old writers/graphs/buffers.
-        {
-            let mut guard = match self.session_id.write() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            *guard = new_session_id.to_string();
-            self.session_epoch.fetch_add(1, Ordering::SeqCst);
-        }
+        // old writers/graphs/buffers. The snapshot enters the new session in
+        // the same step that writes the session id.
+        self.status.publish(|status| {
+            status.begin_session(new_session_id.to_string(), crash_safety_unverified);
+        });
 
         drop(publication);
         if let Some(old) = old_display
@@ -1756,6 +1747,12 @@ mod rotation_tests {
 
     #[test]
     fn downloads_in_flight_rejects_duplicate_filename() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("duplicate-download-filename");
+        let _guard = HomeGuard::set(&dir);
+
         // AUD-MDL1 / #58 P2: the concurrent-download guard is a HashSet keyed by
         // filename. The first claim inserts (returns true); a second claim of the
         // same filename must observe it already present (returns false) so
@@ -1786,6 +1783,7 @@ mod rotation_tests {
 
         // Drain any spawned writers so their threads don't linger past the test.
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2620,6 +2618,12 @@ mod rotation_tests {
 
     #[test]
     fn rotate_session_clears_transcript_and_graph_aggregates_before_publish() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotate-clear-aggregates");
+        let _guard = HomeGuard::set(&dir);
+
         let app = AppState::new();
         app.transcript_buffer
             .write()
@@ -2683,6 +2687,7 @@ mod rotation_tests {
         );
 
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2850,7 +2855,12 @@ mod rotation_tests {
 
     #[test]
     fn current_session_id_readable_while_rotation_in_progress() {
-        // Pure in-memory smoke test — no HOME mutation needed.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotation-session-id-readable");
+        let _guard = HomeGuard::set(&dir);
+
         let app = Arc::new(AppState::new());
         let reader_app = app.clone();
 
@@ -2880,10 +2890,17 @@ mod rotation_tests {
         );
 
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rotate_session_rejects_concurrent_entry() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotate-reject-concurrent");
+        let _guard = HomeGuard::set(&dir);
+
         // Directly exercise the compare_exchange guard by flipping the flag
         // manually. The second rotate MUST observe the flag-set state and
         // return AlreadyRotating without touching session_id or the writer.
@@ -2922,15 +2939,8 @@ mod rotation_tests {
         assert!(matches!(outcome, RotateOutcome::Rotated(_)));
         assert_eq!(app.current_session_id(), "now-it-lands");
 
-        {
-            let mut guard = app
-                .transcript_writer
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(w) = guard.take() {
-                w.shutdown();
-            }
-        }
+        drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Torture test: 1000 threads alternating rotate_session / current_session_id

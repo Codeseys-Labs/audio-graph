@@ -1486,11 +1486,13 @@ fn validate_asr_capture_selection(
             let provider_name = descriptor
                 .source_policy_label
                 .unwrap_or(descriptor.display_name);
+            // Content-free: the count, never the source ids or device names.
             Err(format!(
                 "{provider_name} currently supports one active audio source at a time. \
-                 Stop extra sources or switch to a provider with multi-source capture support \
-                 before transcribing. Active sources: {}",
-                source_ids.into_iter().collect::<Vec<_>>().join(", ")
+                 Stop the capture and start it again with one source, or switch to a \
+                 provider with multi-source capture support, before transcribing \
+                 ({} sources are active).",
+                source_ids.len()
             ))
         }
         crate::provider_registry::ProviderSourcePolicy::SingleSession
@@ -2263,7 +2265,7 @@ fn ensure_audio_pipeline_workers(state: &AppState, app: &tauri::AppHandle) -> Ap
                     let mut pipeline = AudioPipeline::new(rx, tx);
                     pipeline.run();
                 })
-                .map_err(|error| format!("Failed to spawn pipeline thread: {error}"))?;
+                .map_err(|error| format!("Failed to spawn pipeline thread ({:?})", error.kind()))?;
             *pipeline_handle = Some(handle);
             log::info!("Pipeline thread spawned");
         }
@@ -2322,7 +2324,7 @@ fn ensure_audio_pipeline_workers(state: &AppState, app: &tauri::AppHandle) -> Ap
                     total_dropped
                 );
             })
-            .map_err(|error| format!("Failed to spawn dispatcher thread: {error}"))?;
+            .map_err(|error| format!("Failed to spawn dispatcher thread ({:?})", error.kind()))?;
         *dispatcher_handle = Some(handle);
         log::info!("Audio dispatcher thread spawned");
     }
@@ -2352,61 +2354,389 @@ async fn reset_audio_pipeline_session(state: &AppState) -> AppResult<()> {
             })?
     })
     .await
-    .map_err(|error| AppError::Unknown(format!("audio reset task failed: {error}")))?
+    .map_err(|_| AppError::Unknown("audio reset task failed".to_string()))?
     .map_err(AppError::Unknown)
 }
 
-/// Start capturing audio from the specified source.
+/// One source in a capture start request.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSourceRequest {
+    pub source_id: String,
+    #[serde(default)]
+    pub capture_target: Option<String>,
+    #[serde(default)]
+    pub source: Option<AudioSourceInfo>,
+}
+
+/// A capture-control command's reply: its closed outcome, and the status
+/// snapshot taken after its effect (#141). The renderer applies the snapshot
+/// iff its revision is newer than the last it applied.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CommandReply<O> {
+    pub outcome: O,
+    pub snapshot: PipelineStatus,
+}
+
+impl<O> CommandReply<O> {
+    fn new(outcome: O, state: &AppState) -> Self {
+        Self {
+            outcome,
+            snapshot: state.status.snapshot(),
+        }
+    }
+}
+
+/// What a start (of capture or of transcription) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartOutcome {
+    Started,
+    /// A repeated delivery of the start that is running: nothing changed.
+    Repeated,
+}
+
+/// What a stop did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    Stopped,
+    /// Nothing it names was running (a repeated or stale stop).
+    NotRunning,
+}
+
+/// What `capture_attach` gives a renderer: its epoch, and the snapshot.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CaptureAttachment {
+    pub epoch: u64,
+    pub snapshot: PipelineStatus,
+}
+
+/// Publish what `manager` holds, with `extra` (which reports whether it
+/// changed anything else), as one revision if anything changed. Returns the
+/// snapshot after it. The caller holds the manager lock: manager, then status.
+/// The newest capture id is mirrored on every call, changed snapshot or not.
+pub(crate) fn publish_capture_state(
+    status: &crate::status::StatusAuthority,
+    manager: &crate::audio::AudioCaptureManager,
+    extra: impl FnOnce(&mut PipelineStatus) -> bool,
+) -> PipelineStatus {
+    status.set_newest_capture(manager.newest_capture_id());
+    let (capture, retired_through, ended) = (
+        manager.capture_state(),
+        manager.retired_through(),
+        manager.last_ended(),
+    );
+    status
+        .publish_if(|snapshot| {
+            let changed =
+                snapshot.capture_state() != capture || snapshot.retired_through() < retired_through;
+            snapshot.set_capture(capture, retired_through);
+            let ended = snapshot.record_ended(ended);
+            extra(snapshot) | changed | ended
+        })
+        .unwrap_or_else(|| status.snapshot())
+}
+
+/// Attach renderer realm `realm`: issue it a new capture epoch, fence every
+/// start an earlier realm left in flight, and return the snapshot so a
+/// capture that is still running is adopted. Called once per JavaScript
+/// realm, so a reload cancels the starts the previous page left pending; a
+/// repeated delivery from the same realm changes nothing, and a late one
+/// from a superseded realm is refused (`capture_attach_superseded`).
+///
+/// This assumes one live realm: the app has one window (`main`, behind the
+/// single-instance plugin), so an attachment supersedes only a realm a
+/// reload ended, whose late commands still arrive but which can neither
+/// re-attach nor retry. A second window would need this changed first: a
+/// re-attachment must not supersede, nor cancel the start of, another live
+/// window, and a Stop it retries must not end that window's later capture.
+#[tauri::command]
+pub async fn capture_attach(
+    realm: String,
+    state: State<'_, AppState>,
+) -> AppResult<CaptureAttachment> {
+    capture_attach_impl(&realm, state.inner())
+}
+
+/// Longest realm or operation token a renderer may present.
+const CAPTURE_TOKEN_MAX_LEN: usize = 64;
+
+fn valid_capture_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= CAPTURE_TOKEN_MAX_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn capture_attach_impl(realm: &str, state: &AppState) -> AppResult<CaptureAttachment> {
+    if !valid_capture_token(realm) {
+        return Err(AppError::Unknown("Invalid capture realm".to_string()));
+    }
+    let mut manager = state
+        .capture_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let epoch =
+        manager
+            .attach(realm)
+            .map_err(|crate::audio::capture::AttachRefusal::Superseded| {
+                AppError::CaptureAttachSuperseded
+            })?;
+    let snapshot = publish_capture_state(&state.status, &manager, |_| false);
+    log::info!("A renderer attached to capture control");
+    Ok(CaptureAttachment { epoch, snapshot })
+}
+
+/// The refusal of a stale ordered command, with the snapshot now.
+fn stale_command(state: &AppState, reason: crate::error::StaleCommandReason) -> AppError {
+    AppError::StaleCommand(Box::new(crate::error::StaleCommand {
+        reason,
+        snapshot: state.status.snapshot(),
+    }))
+}
+
+/// Admit an ordered command through `admit` (see
+/// [`crate::audio::AudioCaptureManager::admit_command`] and its stop and
+/// realtime forms); a stale one is refused with the snapshot and must change
+/// nothing. An admitted command retires every id at or below it, so the
+/// snapshot says so at once: a delivery of it later changes nothing.
+fn admit<T>(
+    state: &AppState,
+    admit: impl FnOnce(
+        &mut crate::audio::AudioCaptureManager,
+    ) -> Result<T, crate::error::StaleCommandReason>,
+) -> AppResult<T> {
+    let admission = {
+        let mut manager = state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let admission = admit(&mut manager);
+        if admission.is_ok() {
+            publish_capture_state(&state.status, &manager, |_| false);
+        }
+        admission
+    };
+    admission.map_err(|reason| {
+        log::info!("A stale command changed nothing");
+        stale_command(state, reason)
+    })
+}
+
+/// Start capture `id`: every selected source as one aggregate.
+///
+/// Every source must acknowledge its rsac build -> start -> subscribe before
+/// any of them releases audio, and capture becomes Running only then. On any
+/// failure every prepared source is stopped and joined (or retired, fencing
+/// the next start), no CaptureStarted row stays open, and the capture and
+/// transcription gates stay idle. The start is published as pending when it
+/// registers. Every error means `id` did not commit and never will; a refusal
+/// names the failing source by its position in `sources`. Success and refusal
+/// both carry the snapshot after the start. A start is an ordered command
+/// whose id is its command id: one older than a command already executed
+/// from its attachment, or of a superseded attachment, is refused as
+/// `stale_command`. Commands are delivered at least once: a repeated
+/// delivery of the live capture's start returns `repeated` and changes
+/// nothing, and one of the start still preparing returns that start's
+/// outcome.
 #[tauri::command]
 pub async fn start_capture(
-    source_id: String,
-    capture_target: Option<String>,
-    source: Option<AudioSourceInfo>,
+    id: events::CaptureId,
+    sources: Vec<CaptureSourceRequest>,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
-) -> AppResult<()> {
-    start_capture_impl(source_id, capture_target, source, state.inner(), &app).await
+) -> AppResult<CommandReply<StartOutcome>> {
+    start_capture_impl(id, sources, state.inner(), &app).await
 }
+
+/// Why a start did not commit: a closed refusal, or another error.
+enum CaptureStartError {
+    Refused(crate::audio::capture::CaptureStartFailure),
+    Failed(AppError),
+}
+
+impl From<AppError> for CaptureStartError {
+    fn from(error: AppError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<String> for CaptureStartError {
+    fn from(error: String) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// Clears a start's registration on every exit, including a panic, after
+/// publishing its outcome to repeated deliveries of it, and publishes what
+/// the manager holds once it is gone.
+struct CaptureStartRegistration<'a> {
+    state: &'a AppState,
+    id: events::CaptureId,
+    settled: Arc<tokio::sync::watch::Sender<Option<crate::audio::capture::CaptureSettlement>>>,
+    /// `None` until the start has an outcome: a panic publishes `Failed`.
+    settlement: Option<crate::audio::capture::CaptureSettlement>,
+}
+
+impl Drop for CaptureStartRegistration<'_> {
+    fn drop(&mut self) {
+        self.settled.send_replace(Some(
+            self.settlement
+                .take()
+                .unwrap_or(crate::audio::capture::CaptureSettlement::Failed),
+        ));
+        let mut manager = self
+            .state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        manager.release_capture_start(self.id);
+        publish_capture_state(&self.state.status, &manager, |_| false);
+    }
+}
+
+/// Longest a repeated delivery of a preparing start waits for its outcome
+/// before answering `still_preparing`.
+const CAPTURE_REPEAT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Implementation of [`start_capture`] that operates on borrowed state/app so it
 /// can be exercised from tests without constructing a per-test Tauri/tao app.
 async fn start_capture_impl(
-    source_id: String,
-    capture_target: Option<String>,
-    source: Option<AudioSourceInfo>,
+    id: events::CaptureId,
+    requests: Vec<CaptureSourceRequest>,
     state: &AppState,
     app: &tauri::AppHandle,
-) -> AppResult<()> {
-    log::info!("start_capture called for source: {}", source_id);
+) -> AppResult<CommandReply<StartOutcome>> {
+    match commit_capture_start(id, requests, state, app).await {
+        Ok(outcome) => Ok(CommandReply::new(outcome, state)),
+        Err(CaptureStartError::Refused(failure)) => Err(AppError::CaptureStartFailed(Box::new(
+            crate::error::CaptureStartRefusal {
+                failure,
+                snapshot: state.status.snapshot(),
+            },
+        ))),
+        Err(CaptureStartError::Failed(error)) => Err(error),
+    }
+}
+
+/// Register, prepare and commit start `id`. Returns once it committed, or
+/// once the delivery it repeats did; every other outcome left nothing
+/// running.
+async fn commit_capture_start(
+    id: events::CaptureId,
+    requests: Vec<CaptureSourceRequest>,
+    state: &AppState,
+    app: &tauri::AppHandle,
+) -> Result<StartOutcome, CaptureStartError> {
+    use crate::audio::capture::{CaptureRegistration, CaptureSettlement, CaptureStartFailure};
+
+    let count = requests.len();
+    log::info!("start_capture called for {count} source(s)");
+    // Identity first: a repeated delivery of the live capture's start, or of
+    // the start still preparing, is recognised whatever its other arguments.
+    // Registered (and published as pending) before waiting for the lifecycle
+    // lock, so a Stop, attach or app shutdown from here on cancels this start.
+    let registration = {
+        let mut manager = state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let registration = manager.register_capture_start(id);
+        publish_capture_state(&state.status, &manager, |_| false);
+        registration
+    }
+    .map_err(|error| match error {
+        crate::audio::capture::StartAdmissionError::Refused(reason) => {
+            CaptureStartError::Refused(CaptureStartFailure::refused(reason, count))
+        }
+        crate::audio::capture::StartAdmissionError::Stale(reason) => {
+            CaptureStartError::Failed(stale_command(state, reason))
+        }
+    })?;
+    let ticket = match registration {
+        CaptureRegistration::Registered(ticket) => ticket,
+        CaptureRegistration::Live => return Ok(StartOutcome::Repeated),
+        CaptureRegistration::Preparing(settled) => {
+            return settled_repeated_start(settled, count, CAPTURE_REPEAT_SETTLE_TIMEOUT).await;
+        }
+    };
+    let mut registration = CaptureStartRegistration {
+        state,
+        id,
+        settled: Arc::clone(&ticket.settled),
+        settlement: None,
+    };
+    let outcome = prepare_and_commit_capture_start(ticket, requests, state, app).await;
+    registration.settlement = Some(match &outcome {
+        Ok(_) => CaptureSettlement::Committed,
+        Err(CaptureStartError::Refused(failure)) => CaptureSettlement::Refused(failure.clone()),
+        Err(CaptureStartError::Failed(_)) => CaptureSettlement::Failed,
+    });
+    outcome
+}
+
+/// [`commit_capture_start`] for a registered start: validate its sources,
+/// prepare every one and commit them as one aggregate.
+async fn prepare_and_commit_capture_start(
+    ticket: crate::audio::capture::CaptureStartTicket,
+    requests: Vec<CaptureSourceRequest>,
+    state: &AppState,
+    app: &tauri::AppHandle,
+) -> Result<StartOutcome, CaptureStartError> {
+    use crate::audio::capture::{CaptureFailureReason, CaptureSourceStart, CaptureStartFailure};
+
+    let count = requests.len();
+    if count == 0 {
+        return Err(CaptureStartError::Refused(CaptureStartFailure::refused(
+            CaptureFailureReason::InvalidSource,
+            0,
+        )));
+    }
+    // Resolve every entry before any side effect. Aliases ("system" and
+    // "system-default", "device:<id>" and a raw MMDevice id) resolve to the
+    // same target and would capture one device twice.
+    let mut starts: Vec<CaptureSourceStart> = Vec::with_capacity(count);
+    for (index, request) in requests.into_iter().enumerate() {
+        let resolved =
+            resolve_capture_start_target(request.source_id, request.capture_target, request.source);
+        let Ok((source_id, target, descriptor)) = resolved else {
+            return Err(CaptureStartError::Refused(
+                CaptureStartFailure::invalid_source(index, count),
+            ));
+        };
+        if starts
+            .iter()
+            .any(|start| start.source_id == source_id || start.target == target)
+        {
+            return Err(CaptureStartError::Refused(
+                CaptureStartFailure::invalid_source(index, count),
+            ));
+        }
+        starts.push(CaptureSourceStart {
+            source_id,
+            target,
+            descriptor,
+        });
+    }
+
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state)?;
 
-    let (source_id, target, source_descriptor) =
-        resolve_capture_start_target(source_id, capture_target, source)?;
-
-    // Reject duplicate, unreconciled, or still-retiring generations before
+    // Reject a live, unreconciled, or still-retiring generation before
     // writer/pipeline preflight creates observable process-lifetime state.
-    // The manager repeats this check when it takes final source ownership.
     state
         .capture_manager
         .lock()
         .map_err(|error| format!("Capture manager lock error: {error}"))?
-        .validate_capture_start(&source_id)?;
-
-    if state.is_transcribing.load(Ordering::SeqCst) {
-        let asr_provider = state
-            .app_settings
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?
-            .asr_provider
-            .clone();
-        let active_sources = state
-            .capture_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?
-            .active_captures();
-        validate_asr_capture_selection(&asr_provider, &active_sources, Some(&source_id))?;
-    }
+        .validate_capture_start()
+        .map_err(|reason| {
+            CaptureStartError::Refused(CaptureStartFailure::refused(reason, count))
+        })?;
+    // A previous start's CaptureStarted row whose append failed is resolved
+    // before this start records anything.
+    close_uncertain_capture_start(state)?;
 
     // Resolve the user-configured capture format from the in-memory settings
     // cache, falling back to defaults if the cache is uninitialised or the
@@ -2432,128 +2762,239 @@ async fn start_capture_impl(
     // a worker-spawn failure cannot leave an untracked live source.
     ensure_session_writers_ready(state)?;
     ensure_audio_pipeline_workers(state, app)?;
+    reset_audio_pipeline_session(state).await?;
 
-    let starting_first_source = state
+    // Wait for every source's real rsac acknowledgement off the async
+    // runtime and without the manager lock; prepared workers stay unowned,
+    // unlisted and silent until the commit below.
+    let prepared = {
+        let pipeline_tx = state.pipeline_tx.clone();
+        let app_handle = app.clone();
+        let status = state.status.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = crate::audio::capture::prepare_capture_sources(
+                &ticket,
+                starts,
+                pipeline_tx,
+                app_handle,
+                status,
+                capture_sample_rate,
+                capture_channels,
+            );
+            (ticket, result)
+        })
+        .await
+        .map_err(|_| {
+            CaptureStartError::Refused(CaptureStartFailure::refused(
+                CaptureFailureReason::WorkerExited,
+                count,
+            ))
+        })?
+    };
+    let (ticket, prepared) = prepared;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(rollback) => {
+            state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_capture_workers(rollback.unjoined);
+            return Err(CaptureStartError::Refused(rollback.failure));
+        }
+    };
+
+    // The single commit transition, under the manager lock: cancel versus
+    // commit, the CaptureStarted row, liveness at the release, releasing every
+    // worker at once, and the Running fact. Stop's cancel, attach and app
+    // shutdown go through this lock, so they see either no row and nothing
+    // owned, or a published capture.
+    let ledger_session = state.current_session_id();
+    let mut manager = state
+        .capture_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    manager
+        .commit_prepared_captures(
+            ticket.id,
+            prepared,
+            &ledger_session,
+            || {
+                append_capture_lifecycle_movement(
+                    state,
+                    crate::persistence::DataMovementEventType::CaptureStarted,
+                )
+                .map_err(|_| AppError::Unknown("Failed to record the capture start".to_string()))
+            },
+            // The Started row is known to be on the ledger here.
+            || {
+                append_capture_lifecycle_movement(
+                    state,
+                    crate::persistence::DataMovementEventType::CaptureStopped,
+                )
+                .is_ok()
+            },
+        )
+        .map_err(|error| match error {
+            crate::audio::capture::CaptureCommitError::Refused(failure) => {
+                CaptureStartError::Refused(failure)
+            }
+            crate::audio::capture::CaptureCommitError::Record(error) => {
+                CaptureStartError::Failed(error)
+            }
+        })?;
+    // The Running snapshot, with the flag it mirrors, in the commit's step.
+    publish_capture_state(&state.status, &manager, |status| {
+        status.stages_mut().pipeline = StageStatus::Running { processed_count: 0 };
+        true
+    });
+    drop(manager);
+    log::info!("Started capture of {count} source(s)");
+    Ok(StartOutcome::Started)
+}
+
+/// What a repeated delivery of a start that is still preparing answers: the
+/// outcome that start published, whoever owns the capture since, or
+/// `still_preparing` if it has none within `limit`.
+async fn settled_repeated_start(
+    mut settled: tokio::sync::watch::Receiver<Option<crate::audio::capture::CaptureSettlement>>,
+    count: usize,
+    limit: std::time::Duration,
+) -> Result<StartOutcome, CaptureStartError> {
+    use crate::audio::capture::{CaptureFailureReason, CaptureSettlement, CaptureStartFailure};
+    let settlement = match tokio::time::timeout(limit, settled.wait_for(Option::is_some)).await {
+        Ok(Ok(settlement)) => settlement.clone(),
+        // The sender always publishes before it is dropped.
+        Ok(Err(_closed)) => Some(CaptureSettlement::Failed),
+        Err(_elapsed) => None,
+    };
+    match settlement {
+        Some(CaptureSettlement::Committed) => Ok(StartOutcome::Repeated),
+        Some(CaptureSettlement::Refused(failure)) => Err(CaptureStartError::Refused(failure)),
+        Some(CaptureSettlement::Failed) => Err(CaptureStartError::Failed(AppError::Unknown(
+            "The capture start this repeats failed".to_string(),
+        ))),
+        None => Err(CaptureStartError::Refused(CaptureStartFailure::refused(
+            CaptureFailureReason::StillPreparing,
+            count,
+        ))),
+    }
+}
+
+/// Close a previous start's CaptureStarted row whose append failed, if it
+/// did reach the ledger. Leaves the uncertainty recorded (and refuses the
+/// start) when the ledger cannot be read or the closing row cannot be
+/// written.
+fn close_uncertain_capture_start(state: &AppState) -> AppResult<()> {
+    let Some(session_id) = state
         .capture_manager
         .lock()
         .map_err(|error| format!("Capture manager lock error: {error}"))?
-        .active_captures()
-        .is_empty();
-    if starting_first_source {
-        reset_audio_pipeline_session(state).await?;
-    }
-
-    // Start capture via the manager and wait for its real rsac
-    // build -> start -> subscribe acknowledgement.
-    {
-        let mut manager = state
-            .capture_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        manager.start_capture(
-            &source_id,
-            target,
-            source_descriptor,
-            state.pipeline_tx.clone(),
-            app.clone(),
-            capture_sample_rate,
-            capture_channels,
-        )?;
-    }
-
-    if starting_first_source
-        && let Err(error) = append_capture_lifecycle_movement(
-            state,
-            crate::persistence::DataMovementEventType::CaptureStarted,
-        )
-    {
-        let rollback = state
-            .capture_manager
-            .lock()
-            .map_err(|lock_error| format!("Capture rollback lock error: {lock_error}"))?
-            .stop_capture(&source_id);
-        if let Err(rollback_error) = rollback {
-            log::error!(
-                "Capture lifecycle ledger failed and source rollback also failed: {}",
-                rollback_error
-            );
-        }
-        // A flush/fsync error is an uncertain commit: the Started bytes may be
-        // present even though the append returned Err. Best-effort a matching
-        // Stop after the prepared worker is rolled back; if neither row is
-        // durable the report remains conservatively Incomplete/Unknown.
-        if let Err(stop_error) = append_capture_lifecycle_movement(
-            state,
-            crate::persistence::DataMovementEventType::CaptureStopped,
-        ) {
-            log::error!("Capture-start rollback audit also failed: {stop_error}");
-        }
-        return Err(error);
-    }
-
-    let commit_result = {
-        let mut manager = state
-            .capture_manager
-            .lock()
-            .map_err(|error| format!("Capture commit lock error: {error}"))?;
-        manager
-            .commit_capture_start(&source_id)
-            .inspect_err(|_error| {
-                let _ = manager.stop_capture(&source_id);
-            })
+        .take_uncertain_capture_start()
+    else {
+        return Ok(());
     };
-    if let Err(error) = commit_result {
-        // CaptureStarted is already durable for a first source, but no audio
-        // was released. Close the lifecycle immediately so Review does not
-        // retain an open capture solely because the worker died at commit.
-        if starting_first_source
-            && let Err(audit_error) = append_capture_lifecycle_movement(
-                state,
-                crate::persistence::DataMovementEventType::CaptureStopped,
-            )
-        {
-            log::error!("Failed to append compensating capture stop: {audit_error}");
+    let privacy_mode = state
+        .app_settings
+        .read()
+        .map(|settings| settings.privacy_mode)
+        .unwrap_or_default();
+    if close_unmatched_capture_start(&session_id, privacy_mode).is_err() {
+        if let Ok(mut manager) = state.capture_manager.lock() {
+            manager.mark_capture_start_uncertain(session_id);
         }
-        return Err(AppError::Unknown(error));
+        return Err(AppError::Unknown(
+            "Failed to record the capture start".to_string(),
+        ));
     }
-
-    // Publish Running only after writer, consumer, and rsac acknowledgements.
-    if let Ok(mut capturing) = state.is_capturing.write() {
-        *capturing = true;
-    }
-    if let Ok(mut status) = state.pipeline_status.write() {
-        status.capture = StageStatus::Running { processed_count: 0 };
-        status.pipeline = StageStatus::Running { processed_count: 0 };
-    }
-
-    // Emit initial pipeline status event
-    if let Ok(status) = state.pipeline_status.read() {
-        let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
-    }
-
-    log::info!("Started capture for source: {}", source_id);
     Ok(())
 }
 
-/// Stop capturing audio from the specified source.
+/// Count `session_id`'s capture lifecycle rows and append CaptureStopped only
+/// for a CaptureStarted row that has no match: the close for a start row
+/// whose append reported failure but may have landed. Used by the next start
+/// and by app shutdown.
+pub(crate) fn close_unmatched_capture_start(
+    session_id: &str,
+    privacy_mode: crate::settings::PrivacyMode,
+) -> Result<(), String> {
+    use crate::persistence::DataMovementEventType as Movement;
+    let events = crate::persistence::load_data_movement_events(session_id)?;
+    let count = |kind: Movement| {
+        events
+            .iter()
+            .filter(|event| event.event_type == kind)
+            .count()
+    };
+    if count(Movement::CaptureStarted) > count(Movement::CaptureStopped) {
+        append_capture_lifecycle_movement_for(session_id, privacy_mode, Movement::CaptureStopped)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// What a Stop ends: for a renderer's Stop, every capture up to and
+/// including its command id (everything its attachment started before it,
+/// and every capture of an earlier attachment); for the tray, every capture
+/// up to the newest id when it was clicked.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StopTarget {
+    Command(events::CaptureId),
+    Tray(events::CaptureId),
+}
+
+/// Stop every capture up to and including ordered command `command`: a
+/// later capture has a bigger id and keeps running. A stale command (older
+/// than one already executed from its attachment, or of a superseded
+/// attachment) is refused as `stale_command` and changes nothing; a repeated
+/// delivery ends the same captures again, a no-op.
 ///
-/// If this was the last active capture, also stops transcription (if running)
-/// since there is no more audio to transcribe.
+/// The cancel watermark is raised and the committed aggregate it covers
+/// published as stopping before the lifecycle lock is awaited, so a start at
+/// or below the target that has not registered yet is refused when it
+/// arrives, and a pending one is cancelled. Under the lifecycle lock the
+/// committed aggregate is stopped if its id is at or below the target. The
+/// capture reads as stopping until its teardown finishes, which also stops
+/// transcription and the realtime modes. The reply carries the snapshot
+/// after the Stop; a Stop that did not complete cleanly fails with it.
 #[tauri::command]
 pub async fn stop_capture(
-    source_id: String,
+    command: events::CaptureId,
     state: State<'_, AppState>,
-    app: tauri::AppHandle,
-) -> AppResult<()> {
-    stop_capture_impl(source_id, state.inner(), &app, None).await
+) -> AppResult<CommandReply<StopOutcome>> {
+    stop_capture_impl(StopTarget::Command(command), state.inner()).await
+}
+
+/// The tray's Stop: a backend action, so it works with no window, a hidden
+/// window and one still loading, and leaves the backend as a window Stop
+/// does. The renderer learns of it from the snapshot. Its target is taken
+/// at the click ([`tray_stop_target`]), so a capture started while this
+/// Stop waited to run has a bigger id and keeps running.
+pub(crate) fn stop_capture_from_tray(app: tauri::AppHandle) {
+    let target = tray_stop_target(app.state::<AppState>().inner());
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if let Err(error) = stop_capture_impl(target, state.inner()).await {
+            log::warn!("The tray Stop: {error}");
+        }
+    });
+}
+
+/// What a tray Stop clicked now ends: every capture up to the newest id the
+/// capture manager knew at its last publish, so a start registered before
+/// the click is ended too, and one registered after it is not. Read from
+/// the status, not the capture manager: the click runs on the event loop,
+/// and a Stop's bounded joins hold the manager's lock.
+fn tray_stop_target(state: &AppState) -> StopTarget {
+    StopTarget::Tray(state.status.newest_capture())
 }
 
 /// Reconcile an acknowledged capture worker that exited without a Stop request.
 ///
 /// The capture thread cannot mutate `AppState` directly while it owns rsac, so
-/// it schedules this backend cleanup after marking its handle finished. Reusing
-/// the normal Stop implementation keeps last-source transcription/provider
-/// teardown and pipeline-status emission identical to an explicit user stop.
+/// it schedules this backend cleanup after marking its handle finished. When
+/// the last source of the aggregate is gone, the teardown is the same as an
+/// explicit Stop's.
 pub(crate) fn schedule_capture_exit_reconciliation(
     app: tauri::AppHandle,
     source_id: String,
@@ -2561,21 +3002,10 @@ pub(crate) fn schedule_capture_exit_reconciliation(
 ) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        if let Err(error) = stop_capture_impl(
-            source_id.clone(),
-            state.inner(),
-            &app,
-            Some(expected_finished),
-        )
-        .await
+        if let Err(error) =
+            reconcile_lost_capture_source(&source_id, &expected_finished, state.inner()).await
         {
-            // A concurrent explicit Stop may have removed the handle first. In
-            // that case its lifecycle path already performed reconciliation.
-            log::warn!(
-                "capture exit reconciliation for source {} did not run to completion: {}",
-                source_id,
-                error
-            );
+            log::warn!("capture exit reconciliation did not run to completion: {error}");
         }
     });
 }
@@ -2583,56 +3013,148 @@ pub(crate) fn schedule_capture_exit_reconciliation(
 /// Implementation of [`stop_capture`] that operates on borrowed state/app so it
 /// can be exercised from tests without constructing a per-test Tauri/tao app.
 pub(crate) async fn stop_capture_impl(
-    source_id: String,
+    target: StopTarget,
     state: &AppState,
-    app: &tauri::AppHandle,
-    expected_finished: Option<Arc<AtomicBool>>,
-) -> AppResult<()> {
-    log::info!("stop_capture called for source: {}", source_id);
+) -> AppResult<CommandReply<StopOutcome>> {
+    log::info!("stop_capture called");
+    let (through, accepted) = {
+        let mut manager = state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let through = match &target {
+            StopTarget::Command(command) => match manager.admit_stop(*command) {
+                Ok(_) => *command,
+                Err(reason) => {
+                    drop(manager);
+                    log::info!("A stale Stop changed nothing");
+                    return Err(stale_command(state, reason));
+                }
+            },
+            StopTarget::Tray(through) => *through,
+        };
+        let cancelled = manager.cancel_through(through);
+        if cancelled {
+            log::info!("Stop cancelled a capture start still in progress");
+        }
+        // Stopping from the moment the Stop is accepted: nothing joins or
+        // waits before this publish. Transcription stays on until the
+        // teardown has drained the audio already queued for it (see
+        // `end_capture`), so that audio is still transcribed.
+        let stopping = manager.accept_stop_through(through);
+        publish_capture_state(&state.status, &manager, |_| stopping);
+        (through, cancelled || stopping)
+    };
     let _session_lifecycle = state.session_lifecycle.lock().await;
-
-    let remaining;
+    let stopped = state
+        .capture_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stop_committed_through(through);
+    if let Some(stopped) = stopped
+        && let Err(cleanup_errors) = end_capture(state, stopped, CaptureEnding::UserStop).await
     {
+        log::error!("Capture stopped with {cleanup_errors} cleanup or audit error(s)");
+        return Err(AppError::CaptureStopFailed(Box::new(
+            crate::error::CaptureStopFailure {
+                snapshot: state.status.snapshot(),
+            },
+        )));
+    }
+    let outcome = if stopped.is_some() || accepted {
+        StopOutcome::Stopped
+    } else {
+        StopOutcome::NotRunning
+    };
+    Ok(CommandReply::new(outcome, state))
+}
+
+/// Remove the dead source `source_id` if the manager still owns exactly the
+/// handle that reported it, together with any sibling that died too. One
+/// source of several dying does not end the aggregate; the last one does.
+async fn reconcile_lost_capture_source(
+    source_id: &str,
+    expected_finished: &Arc<AtomicBool>,
+    state: &AppState,
+) -> AppResult<()> {
+    let _session_lifecycle = state.session_lifecycle.lock().await;
+    let ended = {
         let mut manager = state
             .capture_manager
             .lock()
             .map_err(|e| format!("Lock error: {}", e))?;
-        let removed = match expected_finished.as_ref() {
-            Some(expected) => manager.stop_capture_if_matches(&source_id, expected)?,
-            None => {
-                manager.stop_capture(&source_id)?;
-                true
-            }
-        };
-        if !removed {
-            log::info!(
-                "Ignoring stale capture-exit reconciliation for replacement source: {}",
-                source_id
-            );
+        let aggregate = manager.owned_capture_id();
+        if !manager.stop_capture_if_matches(source_id, expected_finished)? {
+            log::info!("Ignoring stale capture-exit reconciliation for a replacement source");
             return Ok(());
         }
         let sibling_fatal_sources = manager.stop_finished_captures();
         if !sibling_fatal_sources.is_empty() {
             log::info!(
-                "Reconciled sibling fatal capture source(s) in the same lifecycle transition: {:?}",
-                sibling_fatal_sources
+                "Reconciled {} sibling fatal capture source(s) in the same lifecycle transition",
+                sibling_fatal_sources.len()
             );
         }
-        remaining = manager.owned_capture_count();
+        aggregate.filter(|_| manager.owned_capture_count() == 0)
+    };
+    if let Some(id) = ended {
+        end_capture(state, id, CaptureEnding::SourceLost)
+            .await
+            .map_err(|cleanup_errors| {
+                AppError::Unknown(format!(
+                    "Capture ended with {cleanup_errors} cleanup or audit error(s)"
+                ))
+            })?;
     }
+    Ok(())
+}
 
-    if remaining == 0 {
+/// How a capture's last source ended. Only a user Stop (the window's or the
+/// tray's) settles the stopped capture's final projections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CaptureEnding {
+    UserStop,
+    SourceLost,
+}
+
+/// The last source of capture `id` is gone: stop transcription and the
+/// realtime modes, close the movement ledger, and publish the capture idle.
+/// It reads as stopping from the start of the teardown. Transcription ends
+/// once the audio pipeline's drain barrier has delivered every chunk queued
+/// before it, so audio captured before the Stop is still transcribed. After
+/// the final speech workers have drained, a user Stop of a transcribing
+/// capture begins its Stop projection pass.
+/// Returns the number of cleanup steps that failed.
+async fn end_capture(
+    state: &AppState,
+    id: events::CaptureId,
+    ending: CaptureEnding,
+) -> Result<(), usize> {
+    {
         let mut cleanup_error_count = 0usize;
-        if let Ok(mut capturing) = state.is_capturing.write() {
-            *capturing = false;
+        {
+            let mut manager = state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            manager.begin_ending(id);
+            publish_capture_state(&state.status, &manager, |_| true);
         }
+        #[cfg(test)]
+        end_capture_test::before_drain(state);
         if let Err(error) = reset_audio_pipeline_session(state).await {
             cleanup_error_count += 1;
             log::error!("Audio pipeline session reset failed during capture stop: {error}");
         }
-        // Capture the admission before closing it. Only a user Stop settles projections.
-        let settle_projections =
-            state.is_transcribing.swap(false, Ordering::SeqCst) && expected_finished.is_none();
+        // No more audio flows, so transcription stops with the capture.
+        // Capture the admission before closing it. Only a user Stop settles
+        // projections.
+        let mut transcribing = false;
+        state.status.publish(|status| {
+            transcribing = status.transcription().is_some();
+            status.end_transcription();
+        });
+        let settle_projections = transcribing && ending == CaptureEnding::UserStop;
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -2702,13 +3224,10 @@ pub(crate) async fn stop_capture_impl(
         })
         .await;
         // Also stop Gemini notes if running.
-        let gemini_was_active = match state.is_gemini_active.write() {
-            Ok(mut gemini_active) if *gemini_active => {
-                *gemini_active = false;
-                true
-            }
-            _ => false,
-        };
+        let gemini_was_active = state
+            .status
+            .publish_if(|status| std::mem::take(&mut status.realtime_mut().gemini))
+            .is_some();
         if gemini_was_active {
             unregister_runtime_processed_audio_consumer(
                 &state.processed_audio_consumers,
@@ -2763,11 +3282,7 @@ pub(crate) async fn stop_capture_impl(
         // Also stop native converse if it owns the shared Gemini client. This
         // mirrors stop_converse so a last-capture stop cannot leave playback,
         // provider client state, or the gemini-converse runtime consumer alive.
-        let converse_active = state
-            .is_converse_active
-            .read()
-            .map(|active| *active)
-            .unwrap_or(false);
+        let converse_active = state.status.read(|status| status.realtime().converse);
         if converse_active && let Err(error) = stop_converse_runtime(state, "capture stop").await {
             cleanup_error_count += 1;
             log::error!("Native converse cleanup failed during capture stop: {error}");
@@ -2776,31 +3291,28 @@ pub(crate) async fn stop_capture_impl(
         // processed-audio consumer. Last-source cleanup must tear it down too,
         // even if the foreground mode/provider selection changed after start.
         let openai_realtime_active = state
-            .is_openai_realtime_active
-            .read()
-            .map(|active| *active)
-            .unwrap_or(false);
+            .status
+            .read(|status| status.realtime().openai_realtime);
         if openai_realtime_active
             && let Err(error) = stop_openai_realtime_runtime(state, "capture stop").await
         {
             cleanup_error_count += 1;
             log::error!("OpenAI realtime cleanup failed during capture stop: {error}");
         }
-        if let Ok(mut status) = state.pipeline_status.write() {
-            status.capture = StageStatus::Idle;
-            status.pipeline = StageStatus::Idle;
-            status.asr = StageStatus::Idle;
-            status.diarization = StageStatus::Idle;
-            status.entity_extraction = StageStatus::Idle;
-            status.graph = StageStatus::Idle;
+        {
+            let mut manager = state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            manager.finish_ending(id);
+            publish_capture_state(&state.status, &manager, |status| {
+                *status.stages_mut() = events::Stages::all(StageStatus::Idle);
+                status.clear_backpressure();
+                true
+            });
         }
-
         if settle_projections {
-            speech::finish_capture_projections(state, app);
-        }
-        // Emit updated pipeline status
-        if let Ok(status) = state.pipeline_status.read() {
-            let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
+            speech::finish_capture_projections(state);
         }
         if let Err(error) = append_capture_lifecycle_movement(
             state,
@@ -2810,14 +3322,36 @@ pub(crate) async fn stop_capture_impl(
             log::error!("Capture-stop movement audit append failed: {error}");
         }
         if cleanup_error_count > 0 {
-            return Err(AppError::Unknown(format!(
-                "Capture stopped with {cleanup_error_count} cleanup or audit error(s)"
-            )));
+            return Err(cleanup_error_count);
         }
     }
 
-    log::info!("Stopped capture for source: {}", source_id);
+    log::info!("Ended a capture");
     Ok(())
+}
+
+/// Test-only: run a hook in the next [`end_capture`] after it published the
+/// capture stopping and before the audio pipeline's drain barrier.
+#[cfg(test)]
+mod end_capture_test {
+    use super::AppState;
+    use std::sync::Mutex;
+
+    static BEFORE_DRAIN: Mutex<Option<fn(&AppState)>> = Mutex::new(None);
+
+    pub(super) fn arm_before_drain(hook: fn(&AppState)) {
+        *BEFORE_DRAIN.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    pub(super) fn before_drain(state: &AppState) {
+        let hook = BEFORE_DRAIN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(state);
+        }
+    }
 }
 
 /// Sync the system tray recording indicator with the frontend's capture state
@@ -2877,36 +3411,174 @@ async fn aws_preflight_probe(
     Ok(())
 }
 
-fn acknowledged_transcription_sources(state: &AppState) -> AppResult<Vec<String>> {
-    // The caller holds session_lifecycle. A prepared capture cannot appear
-    // here: start_capture commits it (or rolls it back) under the same lock.
+/// The committed capture a transcription or realtime start may attach to:
+/// Running, with at least one acknowledged, live source. The caller holds
+/// session_lifecycle, so a prepared start cannot be seen half-done here.
+fn acknowledged_capture(
+    state: &AppState,
+    refusal: &str,
+) -> AppResult<crate::audio::capture::AcknowledgedCapture> {
     let capturing = *state
         .is_capturing
         .read()
         .map_err(|e| AppError::Unknown(format!("Lock error: {}", e)))?;
-    if capturing {
-        let sources = state
+    let acknowledged = if capturing {
+        state
             .capture_manager
             .lock()
             .map_err(|e| AppError::Unknown(format!("Lock error: {}", e)))?
-            .active_captures();
-        if !sources.is_empty() {
-            return Ok(sources);
-        }
-    }
-    Err(AppError::SessionInvalid {
-        reason: "Cannot start transcription: capture is not running".to_string(),
+            .acknowledged_capture()
+    } else {
+        None
+    };
+    acknowledged.ok_or_else(|| AppError::SessionInvalid {
+        reason: refusal.to_string(),
     })
 }
 
-/// Start transcription (streaming processed audio → ASR).
+const TRANSCRIPTION_CAPTURE_NOT_RUNNING: &str =
+    "Cannot start transcription: capture is not running";
+const TRANSCRIPTION_CAPTURE_LOST: &str =
+    "Cannot start transcription: capture stopped while transcription was starting";
+
+/// Refuse with `refusal` unless `expected` is still the live acknowledged
+/// capture. Starts that attach to capture call this again right before they
+/// activate, since a stream can die during their preflight.
+fn ensure_capture_still_acknowledged(
+    state: &AppState,
+    expected: &crate::audio::capture::AcknowledgedCapture,
+    refusal: &str,
+) -> AppResult<()> {
+    match acknowledged_capture(state, refusal) {
+        Ok(current) if current.id == expected.id => Ok(()),
+        _ => Err(AppError::SessionInvalid {
+            reason: refusal.to_string(),
+        }),
+    }
+}
+
+/// Undoes a transcription start's writes on a failing exit before its speech
+/// thread runs: the transcription it published, the stages it set Running,
+/// and the lanes' restart. Disarmed once the thread exists; the coverage
+/// check begins only after that.
+struct TranscriptionStartRollback<'a> {
+    state: &'a AppState,
+    lanes_were_stopping: bool,
+    stages: events::Stages,
+    armed: bool,
+}
+
+impl<'a> TranscriptionStartRollback<'a> {
+    fn arm(state: &'a AppState) -> Self {
+        Self {
+            state,
+            lanes_were_stopping: state.projection_lane_stopping.load(Ordering::SeqCst),
+            stages: state.status.read(|status| status.stages().clone()),
+            armed: true,
+        }
+    }
+
+    /// Undo now; returns the snapshot after the undo.
+    fn undo(mut self) -> PipelineStatus {
+        self.armed = false;
+        self.restore()
+    }
+
+    fn restore(&mut self) -> PipelineStatus {
+        self.state
+            .projection_lane_stopping
+            .store(self.lanes_were_stopping, Ordering::SeqCst);
+        let stages = std::mem::take(&mut self.stages);
+        self.state.status.publish(|status| {
+            status.end_transcription();
+            *status.stages_mut() = stages;
+        })
+    }
+}
+
+impl Drop for TranscriptionStartRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            log::warn!("A transcription start failed before its speech thread ran; it was undone");
+            self.restore();
+        }
+    }
+}
+
+/// Test-only: make the next speech-thread spawn on this thread fail, as an
+/// exhausted OS would.
+#[cfg(test)]
+mod speech_spawn_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn arm() {
+        FAIL_NEXT.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn check() -> crate::error::Result<()> {
+        if FAIL_NEXT.with(|fail| fail.replace(false)) {
+            return Err(crate::error::AppError::Unknown(
+                "Failed to spawn speech processor thread".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Test-only: run `hook` on this thread just before the next transcription
+/// start publishes, as a Stop accepted at that moment would.
+#[cfg(test)]
+mod transcription_publish_hook {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NEXT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn arm(hook: impl FnOnce() + 'static) {
+        NEXT.with(|next| *next.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = NEXT.with(|next| next.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+/// Start transcription (streaming processed audio → ASR) for capture
+/// `capture_id`, as ordered command `command`.
 ///
-/// Requires capture to already be running. Spawns a speech processor thread
-/// that reads from the processed audio channel (pipeline output), accumulates
-/// chunks into ~2s segments, then runs ASR + diarization + entity extraction.
+/// A stale command is refused as `stale_command`, and a repeated delivery of
+/// it answers `repeated` and starts nothing, whatever its first delivery's
+/// outcome: a delivery never starts a transcription its first delivery did
+/// not. Refused unless `capture_id` is the live acknowledged capture, so a
+/// delayed start continuation cannot attach transcription to a replacement
+/// capture; one while a transcription of this capture runs answers
+/// `repeated`. A failure after the start was published is undone and
+/// answers `transcription_refused` / `start_failed` with the snapshot after
+/// the undo. Spawns a speech processor thread that reads from the processed
+/// audio channel (pipeline output), accumulates chunks into ~2s segments,
+/// then runs ASR + diarization + entity extraction.
 #[tauri::command]
-pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn start_transcribe(
+    capture_id: events::CaptureId,
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<CommandReply<StartOutcome>> {
     log::info!("start_transcribe called");
+    // Ordered on arrival, before waiting for the lifecycle: a command sent
+    // later and admitted first makes this one stale.
+    if admit(state.inner(), |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(CommandReply::new(StartOutcome::Repeated, state.inner()));
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_workers_quiesced(state.inner())?;
 
@@ -2916,13 +3588,25 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
     let settings = read_settings_for_session_content(state.inner(), "asr_session")?;
     enforce_transcribe_provider_start(&settings)?;
 
-    let active_sources = acknowledged_transcription_sources(state.inner())?;
-
-    // Guard: don't double-start
-    if state.is_transcribing.load(Ordering::SeqCst) {
-        return Err(AppError::SessionInvalid {
-            reason: "Transcription is already running".to_string(),
-        });
+    let refused = |reason| {
+        AppError::TranscriptionRefused(Box::new(crate::error::TranscriptionRefusal {
+            reason,
+            snapshot: state.status.snapshot(),
+        }))
+    };
+    let capture = acknowledged_capture(state.inner(), TRANSCRIPTION_CAPTURE_NOT_RUNNING)
+        .map_err(|_| refused(crate::error::TranscriptionRefusalReason::CaptureNotRunning))?;
+    if capture.id != capture_id {
+        return Err(refused(
+            crate::error::TranscriptionRefusalReason::CaptureNotRunning,
+        ));
+    }
+    if state.status.read(|status| {
+        status
+            .transcription()
+            .is_some_and(|transcription| transcription.capture == capture_id)
+    }) {
+        return Ok(CommandReply::new(StartOutcome::Repeated, state.inner()));
     }
 
     // Pre-flight validation: verify the selected providers are ready before
@@ -2959,7 +3643,7 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
             llm_provider.requires_cloud_content_transfer(),
         )?;
 
-        validate_asr_capture_selection(&asr_provider, &active_sources, None)
+        validate_asr_capture_selection(&asr_provider, &capture.sources, None)
             .map_err(AppError::Unknown)?;
 
         if let Some(err) = local_asr_provider_availability_error(&asr_provider) {
@@ -3146,20 +3830,30 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
     sync_llm_clients(state.inner()).await?;
     // A capture worker can finish during preflight even though its lifecycle
     // reconciliation is still waiting for this command to release the lock.
-    acknowledged_transcription_sources(state.inner())?;
+    // Transcription attaches only to the same acknowledged capture, checked
+    // last before anything (the projection lanes included) is started.
+    ensure_capture_still_acknowledged(state.inner(), &capture, TRANSCRIPTION_CAPTURE_LOST)
+        .map_err(|_| refused(crate::error::TranscriptionRefusalReason::CaptureLost))?;
+
+    log::info!("Transcription attaching to the acknowledged capture");
 
     // Install new coverage only after every fallible start step succeeds.
     // A freshly spawned processor waits for that installation before admitting ASR.
     let (admit_speech, admitted) = std::sync::mpsc::channel();
+    // Until the speech thread exists, every failing exit undoes what this
+    // start wrote, so nothing reads as running.
+    let mut rollback = TranscriptionStartRollback::arm(state.inner());
 
     // 1. Start speech processor thread (ASR + Diarization orchestrator).
     //    The speech processor reads directly from the processed audio channel,
     //    accumulates chunks into ~2s segments, and runs ASR inline.
-    {
+    // Every failing exit from here on is undone and answered as the closed
+    // `start_failed`, carrying the snapshot after the undo.
+    let spawned = (|| -> AppResult<bool> {
         let mut sp_handle = state
             .speech_processor_thread
             .lock()
-            .map_err(|e| AppError::Unknown(format!("Lock error: {}", e)))?;
+            .map_err(|_| AppError::Unknown("Speech processor slot unavailable".to_string()))?;
 
         // audio-graph-1609 ordering fix: clear `projection_lane_stopping`
         // here — strictly BEFORE the speech processor thread actually
@@ -3204,11 +3898,32 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
         // the spawn, closes the race the same way the
         // `projection_lane_stopping` clear above already does: nothing that
         // could write a competing status exists yet at this line.
-        if let Ok(mut status) = state.pipeline_status.write() {
-            status.asr = StageStatus::Running { processed_count: 0 };
-            status.diarization = StageStatus::Running { processed_count: 0 };
-            status.entity_extraction = StageStatus::Running { processed_count: 0 };
-            status.graph = StageStatus::Running { processed_count: 0 };
+        // The transcription and its stages are published here too, in one
+        // step, so the flag the speech thread polls is already set when it
+        // starts; a failure before the thread runs undoes both (`rollback`).
+        // A Stop accepted since the capture check above already published
+        // the capture as stopping: the transcription is not begun.
+        #[cfg(test)]
+        transcription_publish_hook::run();
+        let begun = state.status.publish_if(|status| {
+            let running = events::CaptureState {
+                id: capture.id,
+                phase: events::CapturePhase::Running,
+                committed: true,
+            };
+            if status.capture_state() != running {
+                return false;
+            }
+            status.begin_transcription(capture.id);
+            let stages = status.stages_mut();
+            stages.asr = StageStatus::Running { processed_count: 0 };
+            stages.diarization = StageStatus::Running { processed_count: 0 };
+            stages.entity_extraction = StageStatus::Running { processed_count: 0 };
+            stages.graph = StageStatus::Running { processed_count: 0 };
+            true
+        });
+        if begun.is_none() {
+            return Ok(false);
         }
 
         if sp_handle.is_none() {
@@ -3218,7 +3933,7 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
             let is_transcribing = state.is_transcribing.clone();
 
             let transcript_buffer = state.transcript_buffer.clone();
-            let pipeline_status = state.pipeline_status.clone();
+            let pipeline_status = state.status.clone();
             let app_handle = app.clone();
             let knowledge_graph = state.knowledge_graph.clone();
             let graph_snapshot_clone = state.graph_snapshot.clone();
@@ -3295,6 +4010,8 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
             let active_session_id = state.session_id.clone();
             let retired_session_workers = state.retired_session_workers.clone();
 
+            #[cfg(test)]
+            speech_spawn_fault::check()?;
             let handle = std::thread::Builder::new()
                 .name("speech-processor".to_string())
                 .spawn(move || {
@@ -3344,17 +4061,38 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
                         whisper_model,
                     );
                 })
-                .map_err(|e| {
-                    AppError::Unknown(format!("Failed to spawn speech processor thread: {}", e))
+                .map_err(|_| {
+                    AppError::Unknown("Failed to spawn speech processor thread".to_string())
                 })?;
             *sp_handle = Some(handle);
             log::info!("Speech processor thread spawned for transcribe");
         }
+        Ok(true)
+    })();
+    match spawned {
+        Ok(true) => {}
+        Ok(false) => {
+            log::info!("Capture began stopping before transcription started; nothing started");
+            return Err(AppError::TranscriptionRefused(Box::new(
+                crate::error::TranscriptionRefusal {
+                    reason: crate::error::TranscriptionRefusalReason::CaptureLost,
+                    snapshot: rollback.undo(),
+                },
+            )));
+        }
+        Err(_) => {
+            log::warn!("A transcription start could not run its speech thread; it was undone");
+            return Err(AppError::TranscriptionRefused(Box::new(
+                crate::error::TranscriptionRefusal {
+                    reason: crate::error::TranscriptionRefusalReason::StartFailed,
+                    snapshot: rollback.undo(),
+                },
+            )));
+        }
     }
 
-    // 3. Update state flags.
+    rollback.armed = false;
     let coverage_check = crate::persistence::begin_projection_capture(state.inner());
-    state.is_transcribing.store(true, Ordering::SeqCst);
     let _ = admit_speech.send(());
     speech::spawn_capture_verification(state.inner(), &app, &settings, coverage_check);
     // `projection_lane_stopping` is reset earlier in this function now
@@ -3382,38 +4120,70 @@ pub async fn start_transcribe(state: State<'_, AppState>, app: tauri::AppHandle)
     // clock at restart time for a live, under-budget `last_failed_basis` is
     // a real follow-up, not something this fix does.
     //
-    // The `pipeline_status` `Running{0}` pre-set used to live here too, and
-    // for the same reason as `projection_lane_stopping` above, it doesn't
-    // anymore (audio-graph-586b review follow-up) — see the comment at its
-    // new call site, before the speech-processor thread spawns in step 1.
-    // This read+emit still belongs here: it reflects whatever the spawned
-    // thread's own status writes (including a legitimate `Degraded`) have
-    // settled to by now, rather than re-asserting a fixed "healthy" snapshot
-    // that could race and overwrite them.
-    if let Ok(status) = state.pipeline_status.read() {
-        let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
-    }
+    // The `Running{0}` pre-set used to live here too, and for the same reason
+    // as `projection_lane_stopping` above, it doesn't anymore
+    // (audio-graph-586b review follow-up) — see the comment at its new call
+    // site, before the speech-processor thread spawns in step 1. The spawned
+    // thread's own status writes (including a legitimate `Degraded`) are
+    // each published, so nothing needs re-emitting here.
 
     log::info!("Started transcription (streaming mode)");
-    Ok(())
+    Ok(CommandReply::new(StartOutcome::Started, state.inner()))
 }
 
-/// Stop transcription without stopping capture.
+/// Stop transcription `generation` of capture `capture_id` without stopping
+/// capture, as ordered command `command`. A stale command is refused as
+/// `stale_command`; a stop of any other transcription (a late or repeated
+/// delivery) changes nothing and answers `not_running`.
 ///
-/// Sets the AtomicBool flag to false so the speech processor thread exits
-/// on its next `recv_timeout` cycle (Bug 2 fix), then cleans up the thread handle.
+/// The snapshot stops saying transcription runs first, which clears the flag
+/// the speech processor polls so it exits on its next `recv_timeout` cycle
+/// (Bug 2 fix); then its threads are joined and the stages go idle.
 #[tauri::command]
-pub async fn stop_transcribe(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
-    stop_transcribe_impl(state.inner(), &app).await
+pub async fn stop_transcribe(
+    capture_id: events::CaptureId,
+    generation: u64,
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+) -> AppResult<CommandReply<StopOutcome>> {
+    // Addressed: however late, it stops only that transcription.
+    admit(state.inner(), |manager| manager.admit_stop(command))?;
+    stop_transcribe_impl(
+        state.inner(),
+        events::Transcription {
+            capture: capture_id,
+            generation,
+        },
+    )
+    .await
 }
 
 /// Implementation behind the `stop_transcribe` Tauri command, split out so
 /// tests can drive it directly against a plain `&AppState` (same convention
 /// as `stop_capture`/`stop_capture_impl`) instead of needing a constructible
 /// `tauri::State`.
-async fn stop_transcribe_impl(state: &AppState, app: &tauri::AppHandle) -> AppResult<()> {
+async fn stop_transcribe_impl(
+    state: &AppState,
+    target: events::Transcription,
+) -> AppResult<CommandReply<StopOutcome>> {
     log::info!("stop_transcribe called");
     let _session_lifecycle = state.session_lifecycle.lock().await;
+
+    // Addressed: only the transcription this stop names ends. Ending it
+    // clears the flag the speech processor polls, in the same step.
+    let stopping = state
+        .status
+        .publish_if(|status| {
+            let named = status.transcription() == Some(target);
+            if named {
+                status.end_transcription();
+            }
+            named
+        })
+        .is_some();
+    if !stopping {
+        return Ok(CommandReply::new(StopOutcome::NotRunning, state));
+    }
 
     state.projection_lane_stopping.store(true, Ordering::SeqCst);
     state
@@ -3423,9 +4193,6 @@ async fn stop_transcribe_impl(state: &AppState, app: &tauri::AppHandle) -> AppRe
         .cancel_coverage_check();
     let projection_job_workers = state.projection_job_workers.clone();
     let projection_schedulers = state.projection_schedulers.clone();
-
-    // Signal the speech processor to stop via AtomicBool
-    state.is_transcribing.store(false, Ordering::SeqCst);
 
     // Join the worker threads (bounded) instead of just dropping the handles.
     // Dropping without joining let a fast Stop→Start race leave the OLD worker
@@ -3485,20 +4252,17 @@ async fn stop_transcribe_impl(state: &AppState, app: &tauri::AppHandle) -> AppRe
     .await
     .map_err(|error| AppError::Unknown(format!("Transcription worker drain failed: {error}")))?;
 
-    // Update pipeline status — ASR and downstream stages go idle
-    if let Ok(mut status) = state.pipeline_status.write() {
-        status.asr = StageStatus::Idle;
-        status.diarization = StageStatus::Idle;
-        status.entity_extraction = StageStatus::Idle;
-        status.graph = StageStatus::Idle;
-    }
-
-    if let Ok(status) = state.pipeline_status.read() {
-        let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
-    }
+    // ASR and downstream stages go idle.
+    state.status.publish(|status| {
+        let stages = status.stages_mut();
+        stages.asr = StageStatus::Idle;
+        stages.diarization = StageStatus::Idle;
+        stages.entity_extraction = StageStatus::Idle;
+        stages.graph = StageStatus::Idle;
+    });
 
     log::info!("Stopped transcription");
-    Ok(())
+    Ok(CommandReply::new(StopOutcome::Stopped, state))
 }
 
 /// Get the current knowledge graph snapshot.
@@ -3592,11 +4356,7 @@ fn recent_transcript_context(state: &AppState, count: usize) -> AppResult<String
 /// Get the current pipeline status.
 #[tauri::command]
 pub async fn get_pipeline_status(state: State<'_, AppState>) -> AppResult<PipelineStatus> {
-    let status = state
-        .pipeline_status
-        .read()
-        .map_err(|e| format!("Failed to read pipeline status: {}", e))?;
-    Ok(status.clone())
+    Ok(state.status.snapshot())
 }
 
 // ---------------------------------------------------------------------------
@@ -8341,27 +9101,37 @@ fn persist_gemini_turn_usage(
 /// Local transcription and Gemini notes can run simultaneously because the
 /// dispatcher fans out to separate registered consumers.
 #[tauri::command]
-pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn start_gemini(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
+    start_gemini_impl(command, state.inner(), app).await
+}
+
+/// [`start_gemini`] on borrowed state, so tests drive it without a Tauri
+/// `State`.
+async fn start_gemini_impl(
+    command: events::CaptureId,
+    state: &AppState,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("start_gemini called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state, |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
-    ensure_session_workers_quiesced(state.inner())?;
+    ensure_session_workers_quiesced(state)?;
 
     // Fixed provider route: reject before capture-state inspection, runtime
     // consumer registration, client construction, or transport connection.
     crate::provider_registry::ensure_provider_id_start_enabled("realtime_agent.gemini_live")?;
 
-    // Guard: capture must be running
-    {
-        let capturing = state
-            .is_capturing
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        if !*capturing {
-            return Err(AppError::SessionInvalid {
-                reason: "Cannot start Gemini: capture is not running".to_string(),
-            });
-        }
-    }
+    // Guard: an acknowledged capture must be running, not merely flagged.
+    let capture = acknowledged_capture(state, "Cannot start Gemini: capture is not running")?;
 
     // Guard: don't double-start
     {
@@ -8377,10 +9147,10 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
     }
 
     // Read Gemini settings
-    let settings = read_settings_for_session_content(state.inner(), "gemini_live_notes")?;
+    let settings = read_settings_for_session_content(state, "gemini_live_notes")?;
     enforce_session_content_policy(
         &app,
-        state.inner(),
+        state,
         &settings,
         "gemini_live_notes",
         "realtime_agent.gemini_live",
@@ -8448,31 +9218,36 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
 
     let event_rx = client.event_rx();
 
+    // The last stream can die while the client connects: attach only to the
+    // capture acknowledged above, immediately before activation.
+    if let Err(error) = ensure_capture_still_acknowledged(
+        state,
+        &capture,
+        "Cannot start Gemini: capture stopped while Gemini was starting",
+    ) {
+        unregister_runtime_processed_audio_consumer(
+            &state.processed_audio_consumers,
+            GEMINI_NOTES_AUDIO_CONSUMER_ID,
+        );
+        client.disconnect();
+        return Err(error);
+    }
+
     // Mark active before starting worker threads. `connect()` can queue an
     // initial Connected event; the event receiver checks this flag before
     // processing each buffered event.
-    match state.is_gemini_active.write() {
-        Ok(mut active) => {
-            *active = true;
-        }
-        Err(e) => {
-            unregister_runtime_processed_audio_consumer(
-                &state.processed_audio_consumers,
-                GEMINI_NOTES_AUDIO_CONSUMER_ID,
-            );
-            client.disconnect();
-            return Err(format!("Lock error: {}", e).into());
-        }
-    }
+    state
+        .status
+        .publish(|status| status.realtime_mut().gemini = true);
 
     // Store the client
     {
         let mut client_guard = match state.gemini_client.lock() {
             Ok(client_guard) => client_guard,
             Err(e) => {
-                if let Ok(mut active) = state.is_gemini_active.write() {
-                    *active = false;
-                }
+                state
+                    .status
+                    .publish(|status| status.realtime_mut().gemini = false);
                 unregister_runtime_processed_audio_consumer(
                     &state.processed_audio_consumers,
                     GEMINI_NOTES_AUDIO_CONSUMER_ID,
@@ -8527,9 +9302,9 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_gemini_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().gemini = false);
                     unregister_runtime_processed_audio_consumer(
                         &state.processed_audio_consumers,
                         GEMINI_NOTES_AUDIO_CONSUMER_ID,
@@ -8561,7 +9336,7 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
             let knowledge_graph = state.knowledge_graph.clone();
             let graph_snapshot = state.graph_snapshot.clone();
             let graph_extractor = state.graph_extractor.clone();
-            let pipeline_status = state.pipeline_status.clone();
+            let pipeline_status = state.status.clone();
             let llm_engine = state.llm_engine.clone();
             let api_client = state.api_client.clone();
             let mistralrs_engine = state.mistralrs_engine.clone();
@@ -8736,9 +9511,9 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_gemini_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().gemini = false);
                     unregister_runtime_processed_audio_consumer(
                         &state.processed_audio_consumers,
                         GEMINI_NOTES_AUDIO_CONSUMER_ID,
@@ -8770,8 +9545,47 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
         }
     }
 
+    mark_realtime_started(state, crate::audio::capture::RealtimeMode::Gemini, command);
     log::info!("Gemini Live pipeline started");
     Ok(())
+}
+
+/// Start `command` turned realtime `mode` on. The caller holds the session
+/// lifecycle, under which every realtime stop decides whether it acts.
+fn mark_realtime_started(
+    state: &AppState,
+    mode: crate::audio::capture::RealtimeMode,
+    command: events::CaptureId,
+) {
+    state
+        .capture_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mark_realtime_started(mode, command);
+}
+
+/// Admit realtime stop `command` and take the session lifecycle, returning
+/// its guard only if the stop acts on `mode`. It decides under the
+/// lifecycle, which every realtime start holds until its outcome: a late
+/// stop leaves a mode a newer start turned on, and still ends one an older
+/// start turned on when every newer start failed or was refused.
+async fn admit_realtime_stop(
+    state: &AppState,
+    mode: crate::audio::capture::RealtimeMode,
+    command: events::CaptureId,
+) -> AppResult<Option<tokio::sync::MutexGuard<'_, ()>>> {
+    admit(state, |manager| manager.admit_stop(command))?;
+    let session_lifecycle = state.session_lifecycle.lock().await;
+    if !state
+        .capture_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .realtime_stop_acts(mode, command)
+    {
+        log::info!("A late stop left a newer realtime start running");
+        return Ok(None);
+    }
+    Ok(Some(session_lifecycle))
 }
 
 /// Stop the Gemini Live pipeline.
@@ -8779,14 +9593,27 @@ pub async fn start_gemini(state: State<'_, AppState>, app: tauri::AppHandle) -> 
 /// Disconnects the client, signals worker threads to stop via the
 /// `is_gemini_active` flag, and cleans up thread handles.
 #[tauri::command]
-pub async fn stop_gemini(state: State<'_, AppState>, _app: tauri::AppHandle) -> AppResult<()> {
+pub async fn stop_gemini(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle,
+) -> AppResult<()> {
+    stop_gemini_impl(command, state.inner()).await
+}
+
+/// [`stop_gemini`] on borrowed state.
+async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppResult<()> {
     log::info!("stop_gemini called");
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+    let Some(_session_lifecycle) =
+        admit_realtime_stop(state, crate::audio::capture::RealtimeMode::Gemini, command).await?
+    else {
+        return Ok(());
+    };
 
     // 1. Set active flag to false (signals worker threads to exit)
-    if let Ok(mut active) = state.is_gemini_active.write() {
-        *active = false;
-    }
+    state
+        .status
+        .publish(|status| status.realtime_mut().gemini = false);
     unregister_runtime_processed_audio_consumer(
         &state.processed_audio_consumers,
         GEMINI_NOTES_AUDIO_CONSUMER_ID,
@@ -9013,25 +9840,35 @@ fn run_converse_audio_sender(
 /// `converse_capture_gate`, and a converse-event driver thread. Idempotent
 /// guards prevent double-start and require capture to be running.
 #[tauri::command]
-pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -> AppResult<()> {
+pub async fn start_converse(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
+    start_converse_impl(command, state.inner(), app).await
+}
+
+/// [`start_converse`] on borrowed state.
+async fn start_converse_impl(
+    command: events::CaptureId,
+    state: &AppState,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("start_converse called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state, |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
-    ensure_session_workers_quiesced(state.inner())?;
+    ensure_session_workers_quiesced(state)?;
 
     crate::provider_registry::ensure_provider_id_start_enabled("realtime_agent.gemini_live")?;
 
-    // Guard: capture must be running (we need user audio to send).
-    {
-        let capturing = state
-            .is_capturing
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        if !*capturing {
-            return Err(AppError::SessionInvalid {
-                reason: "Cannot start converse: capture is not running".to_string(),
-            });
-        }
-    }
+    // Guard: an acknowledged capture must be running (we need user audio to
+    // send), not merely flagged.
+    let capture = acknowledged_capture(state, "Cannot start converse: capture is not running")?;
     // Guard: don't double-start this mode. Cross-mode Gemini Live client
     // exclusivity is declared below through the processed-audio registry's
     // conflict group so future providers can reuse the same policy path.
@@ -9071,10 +9908,10 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
             .map_err(|e| format!("Lock error: {}", e))?;
         reap_finished_handle(&mut conv_handle, "converse driver")?;
     }
-    let settings = read_settings_for_session_content(state.inner(), "native_s2s_converse")?;
+    let settings = read_settings_for_session_content(state, "native_s2s_converse")?;
     enforce_session_content_policy(
         &app,
-        state.inner(),
+        state,
         &settings,
         "native_s2s_converse",
         "realtime_agent.gemini_live",
@@ -9152,28 +9989,32 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
         )
         .map_err(|error| warn_converse_playback_open("converse", error));
 
-    match state.is_converse_active.write() {
-        Ok(mut active) => {
-            *active = true;
-        }
-        Err(e) => {
-            unregister_runtime_processed_audio_consumer(
-                &state.processed_audio_consumers,
-                GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
-            );
-            client.disconnect();
-            let _ = state.audio_player.stop();
-            return Err(format!("Lock error: {}", e).into());
-        }
+    // The last stream can die while the client connects: attach only to the
+    // capture acknowledged above, immediately before activation.
+    if let Err(error) = ensure_capture_still_acknowledged(
+        state,
+        &capture,
+        "Cannot start converse: capture stopped while converse was starting",
+    ) {
+        unregister_runtime_processed_audio_consumer(
+            &state.processed_audio_consumers,
+            GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
+        );
+        client.disconnect();
+        let _ = state.audio_player.stop();
+        return Err(error);
     }
+    state
+        .status
+        .publish(|status| status.realtime_mut().converse = true);
     state.converse_capture_gate.store(true, Ordering::SeqCst);
     {
         let mut client_guard = match state.gemini_client.lock() {
             Ok(client_guard) => client_guard,
             Err(e) => {
-                if let Ok(mut active) = state.is_converse_active.write() {
-                    *active = false;
-                }
+                state
+                    .status
+                    .publish(|status| status.realtime_mut().converse = false);
                 state.converse_capture_gate.store(false, Ordering::SeqCst);
                 unregister_runtime_processed_audio_consumer(
                     &state.processed_audio_consumers,
@@ -9211,9 +10052,9 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_converse_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().converse = false);
                     state.converse_capture_gate.store(false, Ordering::SeqCst);
                     unregister_runtime_processed_audio_consumer(
                         &state.processed_audio_consumers,
@@ -9241,6 +10082,7 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
             .map_err(|e| format!("Lock error: {}", e))?;
         if conv_handle.is_none() {
             let is_active = state.is_converse_active.clone();
+            let status = state.status.clone();
             let processed_audio_consumers = state.processed_audio_consumers.clone();
             let mut sink = GeminiConverseSink {
                 gemini_client: state.gemini_client.clone(),
@@ -9315,9 +10157,7 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
                             log::warn!(
                                 "converse driver: terminal auth error — tearing down session"
                             );
-                            if let Ok(mut active) = is_active.write() {
-                                *active = false;
-                            }
+                            status.publish(|status| status.realtime_mut().converse = false);
                             break;
                         }
 
@@ -9338,9 +10178,9 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_converse_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().converse = false);
                     state.converse_capture_gate.store(false, Ordering::SeqCst);
                     unregister_runtime_processed_audio_consumer(
                         &state.processed_audio_consumers,
@@ -9373,14 +10213,19 @@ pub async fn start_converse(state: State<'_, AppState>, app: tauri::AppHandle) -
         }
     }
 
+    mark_realtime_started(
+        state,
+        crate::audio::capture::RealtimeMode::Converse,
+        command,
+    );
     log::info!("converse session started (Gemini AUDIO)");
     Ok(())
 }
 
 async fn stop_converse_runtime(state: &AppState, join_context: &'static str) -> AppResult<()> {
-    if let Ok(mut active) = state.is_converse_active.write() {
-        *active = false;
-    }
+    state
+        .status
+        .publish(|status| status.realtime_mut().converse = false);
     state.converse_capture_gate.store(false, Ordering::SeqCst);
     unregister_runtime_processed_audio_consumer(
         &state.processed_audio_consumers,
@@ -9442,11 +10287,28 @@ async fn stop_converse_runtime(state: &AppState, join_context: &'static str) -> 
 /// Stop the native converse session: disconnect the client, signal the worker
 /// threads via `is_converse_active`, flush playback, and join the threads.
 #[tauri::command]
-pub async fn stop_converse(state: State<'_, AppState>, _app: tauri::AppHandle) -> AppResult<()> {
-    log::info!("stop_converse called");
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+pub async fn stop_converse(
+    command: events::CaptureId,
+    state: State<'_, AppState>,
+    _app: tauri::AppHandle,
+) -> AppResult<()> {
+    stop_converse_impl(command, state.inner()).await
+}
 
-    stop_converse_runtime(state.inner(), "stop_converse").await?;
+/// [`stop_converse`] on borrowed state.
+async fn stop_converse_impl(command: events::CaptureId, state: &AppState) -> AppResult<()> {
+    log::info!("stop_converse called");
+    let Some(_session_lifecycle) = admit_realtime_stop(
+        state,
+        crate::audio::capture::RealtimeMode::Converse,
+        command,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    stop_converse_runtime(state, "stop_converse").await?;
 
     log::info!("converse session stopped");
     Ok(())
@@ -9594,27 +10456,37 @@ fn run_openai_realtime_audio_sender(
 /// and Gemini-converse pipelines.
 #[tauri::command]
 pub async fn start_openai_realtime(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<()> {
+    start_openai_realtime_impl(command, state.inner(), app).await
+}
+
+/// [`start_openai_realtime`] on borrowed state.
+async fn start_openai_realtime_impl(
+    command: events::CaptureId,
+    state: &AppState,
+    app: tauri::AppHandle,
+) -> AppResult<()> {
     log::info!("start_openai_realtime called");
+    // Ordered command: a repeated delivery starts nothing.
+    if admit(state, |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
-    ensure_session_workers_quiesced(state.inner())?;
+    ensure_session_workers_quiesced(state)?;
 
     crate::provider_registry::ensure_provider_id_start_enabled("realtime_agent.openai_realtime")?;
 
-    // Guard: capture must be running (we need user audio to send).
-    {
-        let capturing = state
-            .is_capturing
-            .read()
-            .map_err(|e| format!("Lock error: {}", e))?;
-        if !*capturing {
-            return Err(AppError::SessionInvalid {
-                reason: "Cannot start OpenAI Realtime: capture is not running".to_string(),
-            });
-        }
-    }
+    // Guard: an acknowledged capture must be running (we need user audio to
+    // send), not merely flagged.
+    let capture = acknowledged_capture(
+        state,
+        "Cannot start OpenAI Realtime: capture is not running",
+    )?;
     // Guard: don't double-start this mode.
     {
         if *state
@@ -9646,10 +10518,10 @@ pub async fn start_openai_realtime(
         reap_finished_handle(&mut event_handle, "openai-realtime driver")?;
     }
 
-    let settings = read_settings_for_session_content(state.inner(), "openai_realtime_s2s")?;
+    let settings = read_settings_for_session_content(state, "openai_realtime_s2s")?;
     enforce_session_content_policy(
         &app,
-        state.inner(),
+        state,
         &settings,
         "openai_realtime_s2s",
         "realtime_agent.openai_realtime",
@@ -9728,20 +10600,24 @@ pub async fn start_openai_realtime(
         )
         .map_err(|error| warn_converse_playback_open("openai-realtime", error));
 
-    match state.is_openai_realtime_active.write() {
-        Ok(mut active) => {
-            *active = true;
-        }
-        Err(e) => {
-            unregister_runtime_processed_audio_consumer(
-                &state.processed_audio_consumers,
-                OPENAI_REALTIME_AUDIO_CONSUMER_ID,
-            );
-            client.disconnect();
-            let _ = state.audio_player.stop();
-            return Err(format!("Lock error: {}", e).into());
-        }
+    // The last stream can die while the client connects: attach only to the
+    // capture acknowledged above, immediately before activation.
+    if let Err(error) = ensure_capture_still_acknowledged(
+        state,
+        &capture,
+        "Cannot start OpenAI Realtime: capture stopped while it was starting",
+    ) {
+        unregister_runtime_processed_audio_consumer(
+            &state.processed_audio_consumers,
+            OPENAI_REALTIME_AUDIO_CONSUMER_ID,
+        );
+        client.disconnect();
+        let _ = state.audio_player.stop();
+        return Err(error);
     }
+    state
+        .status
+        .publish(|status| status.realtime_mut().openai_realtime = true);
     state
         .openai_realtime_capture_gate
         .store(true, Ordering::SeqCst);
@@ -9749,9 +10625,9 @@ pub async fn start_openai_realtime(
         let mut client_guard = match state.openai_realtime_client.lock() {
             Ok(client_guard) => client_guard,
             Err(e) => {
-                if let Ok(mut active) = state.is_openai_realtime_active.write() {
-                    *active = false;
-                }
+                state
+                    .status
+                    .publish(|status| status.realtime_mut().openai_realtime = false);
                 state
                     .openai_realtime_capture_gate
                     .store(false, Ordering::SeqCst);
@@ -9784,9 +10660,9 @@ pub async fn start_openai_realtime(
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_openai_realtime_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().openai_realtime = false);
                     state
                         .openai_realtime_capture_gate
                         .store(false, Ordering::SeqCst);
@@ -9816,6 +10692,7 @@ pub async fn start_openai_realtime(
             .map_err(|e| format!("Lock error: {}", e))?;
         if event_handle.is_none() {
             let is_active = state.is_openai_realtime_active.clone();
+            let status = state.status.clone();
             let processed_audio_consumers = state.processed_audio_consumers.clone();
             let mut sink = OpenAiRealtimeConverseSink {
                 client: state.openai_realtime_client.clone(),
@@ -9882,9 +10759,7 @@ pub async fn start_openai_realtime(
                             log::warn!(
                                 "openai-realtime driver: terminal auth error — tearing down session"
                             );
-                            if let Ok(mut active) = is_active.write() {
-                                *active = false;
-                            }
+                            status.publish(|status| status.realtime_mut().openai_realtime = false);
                             break;
                         }
 
@@ -9901,9 +10776,9 @@ pub async fn start_openai_realtime(
                 }) {
                 Ok(handle) => handle,
                 Err(e) => {
-                    if let Ok(mut active) = state.is_openai_realtime_active.write() {
-                        *active = false;
-                    }
+                    state
+                        .status
+                        .publish(|status| status.realtime_mut().openai_realtime = false);
                     state
                         .openai_realtime_capture_gate
                         .store(false, Ordering::SeqCst);
@@ -9938,6 +10813,11 @@ pub async fn start_openai_realtime(
         }
     }
 
+    mark_realtime_started(
+        state,
+        crate::audio::capture::RealtimeMode::OpenaiRealtime,
+        command,
+    );
     log::info!("openai-realtime S2S session started (gpt-realtime-2 AUDIO)");
     Ok(())
 }
@@ -9946,9 +10826,9 @@ async fn stop_openai_realtime_runtime(
     state: &AppState,
     join_context: &'static str,
 ) -> AppResult<()> {
-    if let Ok(mut active) = state.is_openai_realtime_active.write() {
-        *active = false;
-    }
+    state
+        .status
+        .publish(|status| status.realtime_mut().openai_realtime = false);
     state
         .openai_realtime_capture_gate
         .store(false, Ordering::SeqCst);
@@ -10009,13 +10889,27 @@ async fn stop_openai_realtime_runtime(
 /// worker threads, flush playback, and join the threads.
 #[tauri::command]
 pub async fn stop_openai_realtime(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
-    log::info!("stop_openai_realtime called");
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+    stop_openai_realtime_impl(command, state.inner()).await
+}
 
-    stop_openai_realtime_runtime(state.inner(), "stop_openai_realtime").await?;
+/// [`stop_openai_realtime`] on borrowed state.
+async fn stop_openai_realtime_impl(command: events::CaptureId, state: &AppState) -> AppResult<()> {
+    log::info!("stop_openai_realtime called");
+    let Some(_session_lifecycle) = admit_realtime_stop(
+        state,
+        crate::audio::capture::RealtimeMode::OpenaiRealtime,
+        command,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    stop_openai_realtime_runtime(state, "stop_openai_realtime").await?;
 
     log::info!("openai-realtime S2S session stopped");
     Ok(())
@@ -12271,9 +13165,17 @@ pub fn clear_all_usage() -> AppResult<()> {
 /// Returns the new session ID.
 #[tauri::command]
 pub async fn new_session_cmd(
+    command: events::CaptureId,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<String> {
+    // Ordered command: a repeated delivery rotates nothing and names the
+    // current session.
+    if admit(state.inner(), |manager| manager.admit_command(command))?
+        == crate::audio::capture::CommandAdmission::Repeated
+    {
+        return Ok(state.current_session_id());
+    }
     let _session_lifecycle = state.session_lifecycle.lock().await;
     ensure_session_idle_for_rotation(state.inner())?;
     ensure_audio_pipeline_workers(state.inner(), &app)?;
@@ -14036,10 +14938,17 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
             false,
             RuntimeSafeRecoveryAction::ReviewPolicy,
         ),
+        // Capture-control refusals never come from a readiness probe; they
+        // are closed too, and mapped by kind like the rest.
         AppError::Io(_)
         | AppError::ModelNotFound { .. }
         | AppError::SessionInvalid { .. }
         | AppError::ArtifactTooLarge { .. }
+        | AppError::CaptureStartFailed(_)
+        | AppError::CaptureStopFailed(_)
+        | AppError::TranscriptionRefused(_)
+        | AppError::CaptureAttachSuperseded
+        | AppError::StaleCommand(_)
         | AppError::Unknown(_) => RuntimeDiagnostic::internal(context),
     }
 }
@@ -16057,6 +16966,12 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn add_question_to_graph_impl_normalizes_manual_write_timestamp_to_session_relative_seconds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("add-question-timestamp");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let app_handle = crate::speech::shared_test_app_handle();
 
@@ -16101,6 +17016,9 @@ mod tests {
              (looks like raw epoch seconds leaked through — master's bug)",
             question_node.first_seen
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16183,6 +17101,12 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn merge_graph_entities_impl_normalizes_retcon_timestamp_to_session_relative_seconds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("merge-entities-timestamp");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let app_handle = crate::speech::shared_test_app_handle();
 
@@ -16256,6 +17180,9 @@ mod tests {
             "expected session-relative seconds near 5.0, got {live_from} \
              (looks like raw epoch seconds leaked through)"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16315,6 +17242,12 @@ mod tests {
 
     #[test]
     fn read_settings_for_session_content_fails_closed_on_poisoned_lock() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("poisoned-content-settings");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings_lock = state.app_settings.clone();
         let _ = std::panic::catch_unwind(move || {
@@ -16338,6 +17271,9 @@ mod tests {
             !message.contains("patient said private diagnosis"),
             "settings-read error must not contain session content: {message}"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16709,7 +17645,7 @@ mod tests {
         let body = start_transcribe_body_whitespace_stripped();
 
         let preset_marker =
-            strip_whitespace("status.diarization = StageStatus::Running { processed_count: 0 };");
+            strip_whitespace("stages.diarization = StageStatus::Running { processed_count: 0 };");
         let preset_pos = find_unique_occurrence(
             &body,
             &preset_marker,
@@ -19782,34 +20718,28 @@ mod tests {
 
     #[test]
     fn new_session_rotation_requires_idle_capture_and_transcription() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotation-requires-idle");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
 
-        {
-            let mut capturing = state
-                .is_capturing
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *capturing = true;
-        }
+        publish_test_capture(&state, events::CapturePhase::Running);
         assert!(matches!(
             ensure_session_idle_for_rotation(&state),
             Err(AppError::SessionInvalid { .. })
         ));
 
-        {
-            let mut capturing = state
-                .is_capturing
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *capturing = false;
-        }
-        state.is_transcribing.store(true, Ordering::SeqCst);
+        publish_test_capture(&state, events::CapturePhase::Idle);
+        publish_test_transcription(&state);
         assert!(matches!(
             ensure_session_idle_for_rotation(&state),
             Err(AppError::SessionInvalid { .. })
         ));
 
-        state.is_transcribing.store(false, Ordering::SeqCst);
+        state.status.publish(|status| status.end_transcription());
         state
             .capture_manager
             .lock()
@@ -19827,10 +20757,17 @@ mod tests {
             .expect("remove synthetic active capture");
         assert!(ensure_session_idle_for_rotation(&state).is_ok());
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn timed_out_session_worker_fences_rotation_until_it_finishes() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("retired-worker-rotation-fence");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
@@ -19870,6 +20807,7 @@ mod tests {
             "reaped handles must not accumulate"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-9cc1 / ADR-0045 decision 4 (drain half) acceptance: no
@@ -19888,6 +20826,12 @@ mod tests {
     /// flag would still be `false` right after the call).
     #[test]
     fn drain_projection_job_workers_joins_finished_threads_of_both_kinds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("drain-projection-workers");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let notes_finished = Arc::new(AtomicBool::new(false));
         let graph_finished = Arc::new(AtomicBool::new(false));
@@ -19951,6 +20895,7 @@ mod tests {
             "both kinds finished promptly and must not be spilled into the rotation fence"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-9cc1 acceptance: a projection job that outlives the flush
@@ -19959,6 +20904,12 @@ mod tests {
     /// rotation stays blocked until that handle is actually joined.
     #[test]
     fn wedged_projection_job_spills_into_retired_workers_and_fences_rotation_until_joined() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("wedged-projection-worker");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let wedged = std::thread::spawn(move || {
@@ -20023,6 +20974,7 @@ mod tests {
             "reaped handles must not accumulate"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-fa56 field bug (session c95d21e6, build c9f167e): a
@@ -20404,13 +21356,11 @@ mod tests {
                 receipt.barrier,
                 crate::persistence::canonical_durability::CanonicalDurabilityBarrier::SyncedUnqualified
             );
-            assert!(
-                state
-                    .pipeline_status
-                    .read()
-                    .unwrap()
+            assert!(state.status.read(|status| {
+                status
+                    .transcript_saving()
                     .transcript_crash_safety_unverified
-            );
+            }));
             assert!(!*state.is_capturing.read().unwrap());
             drain_test_writers(&state);
             std::fs::write(
@@ -20457,6 +21407,12 @@ mod tests {
 
     #[test]
     fn missing_canonical_writer_blocks_capture_preflight() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("missing-canonical-writer");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let missing = state
             .transcript_event_writer
@@ -20479,10 +21435,17 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn active_session_is_never_a_destructive_delete_target() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("delete-active-session");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let active_session = state.current_session_id();
 
@@ -20493,10 +21456,17 @@ mod tests {
         assert!(ensure_not_active_session("historical-session", &state).is_ok());
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn projection_runtime_status_reports_scheduler_and_materializer_counts() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-runtime-status");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
 
         let initial = projection_runtime_status_for_state(&state).expect("initial status");
@@ -20545,6 +21515,7 @@ mod tests {
         assert_eq!(status.schedulers.graph.in_flight_span_count, 1);
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -21316,7 +22287,7 @@ mod tests {
         manager.manage(AppState::new());
         let state = manager.state::<AppState>();
         let app = crate::speech::shared_test_app_handle();
-        *state.is_capturing.write().unwrap() = true;
+        publish_test_capture(&state, CapturePhase::Running);
         state.projection_lane_stopping.store(true, Ordering::SeqCst);
         *state.app_settings.write().unwrap() = crate::settings::AppSettings {
             asr_provider: deepgram_without_credentials(),
@@ -21336,11 +22307,16 @@ mod tests {
                     .unwrap()
                     .insert_synthetic_handle("system", true);
             }
-            let err = start_transcribe(manager.state(), app.clone())
-                .await
-                .unwrap_err();
+            let err = start_transcribe(
+                events::CaptureId::default(),
+                next_command(&state),
+                manager.state(),
+                app.clone(),
+            )
+            .await
+            .unwrap_err();
             assert!(
-                matches!(err, AppError::SessionInvalid { ref reason } if reason == "Cannot start transcription: capture is not running"),
+                matches!(&err, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::CaptureNotRunning),
                 "finished handle present: {has_finished_handle}; got {err:?}"
             );
             assert!(!state.is_transcribing.load(Ordering::SeqCst));
@@ -21514,12 +22490,23 @@ mod tests {
             );
         };
 
-        *state.is_capturing.write().unwrap() = true;
+        // A synthetic handle belongs to the manager's initial capture id,
+        // which chained transcription starts below name.
         state
             .capture_manager
             .lock()
             .unwrap()
             .insert_synthetic_handle("system", false);
+        publish_manager_capture(&state);
+        // Every ordered command takes the next number of the manager's
+        // attachment epoch (0: none attached).
+        let issued = std::cell::Cell::new(0u64);
+        let command = || {
+            issued.set(issued.get() + 1);
+            json!({ "epoch": 0, "seq": issued.get() })
+        };
+        let synthetic_capture =
+            || json!({ "captureId": { "epoch": 0, "seq": 0 }, "command": command() });
         let mut settings = AppSettings {
             asr_provider: crate::settings::AsrProvider::LocalWhisper,
             llm_provider: LlmProvider::Api {
@@ -21530,22 +22517,34 @@ mod tests {
             ..Default::default()
         };
         persist(&settings);
-        for (command, provider_id, display_name) in [
-            ("start_transcribe", "asr.local_whisper", "Local Whisper"),
-            ("start_gemini", "realtime_agent.gemini_live", "Gemini Live"),
+        for (command, args, provider_id, display_name) in [
+            (
+                "start_transcribe",
+                synthetic_capture(),
+                "asr.local_whisper",
+                "Local Whisper",
+            ),
+            (
+                "start_gemini",
+                json!({ "command": command() }),
+                "realtime_agent.gemini_live",
+                "Gemini Live",
+            ),
             (
                 "start_converse",
+                json!({ "command": command() }),
                 "realtime_agent.gemini_live",
                 "Gemini Live",
             ),
             (
                 "start_openai_realtime",
+                json!({ "command": command() }),
                 "realtime_agent.openai_realtime",
                 "OpenAI Realtime voice agent",
             ),
         ] {
             assert_eq!(
-                invoke(command, json!({})),
+                invoke(command, args),
                 Err(json!({
                     "code": "provider_deferred",
                     "message": { "provider_id": provider_id, "display_name": display_name }
@@ -21555,13 +22554,18 @@ mod tests {
             assert_no_start_side_effects(command);
         }
 
-        for command in [
+        let stopped = invoke(
             "stop_transcribe",
-            "stop_gemini",
-            "stop_converse",
-            "stop_openai_realtime",
-        ] {
-            assert_eq!(invoke(command, json!({})), Ok(Value::Null), "{command}");
+            json!({ "captureId": { "epoch": 0, "seq": 0 }, "generation": 0, "command": command() }),
+        )
+        .expect("stop_transcribe");
+        assert_eq!(stopped["outcome"], "not_running");
+        for command_name in ["stop_gemini", "stop_converse", "stop_openai_realtime"] {
+            assert_eq!(
+                invoke(command_name, json!({ "command": command() })),
+                Ok(Value::Null),
+                "{command_name}"
+            );
         }
         let cancellation = CancellationToken::new();
         state
@@ -21595,7 +22599,7 @@ mod tests {
             persist(&settings);
             let row = format!("start_transcribe with {:?}", settings.llm_provider);
             assert_eq!(
-                invoke("start_transcribe", json!({})),
+                invoke("start_transcribe", synthetic_capture()),
                 Err(json!({
                     "code": "credential_missing",
                     "message": { "key": "deepgram_api_key" }
@@ -22023,6 +23027,16 @@ mod tests {
 
     #[test]
     fn settings_save_applies_local_provider_even_when_hydration_is_locked() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("settings-save-locked-hydration");
+        let _guard = HomeGuard::set(&dir);
+
+        // Windows' roaming AppData lookup requires the folder to exist.
+        #[cfg(target_os = "windows")]
+        std::fs::create_dir_all(dir.join("AppData").join("Roaming")).unwrap();
+
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.canary-lark-{}", uuid::Uuid::new_v4());
@@ -22069,10 +23083,19 @@ mod tests {
             crate::settings::AsrProvider::LocalWhisper
         ));
         assert!(state.api_client.lock().unwrap().is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn delete_evicts_each_cached_copy_when_reload_fails() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("delete-credential-reload-fails");
+        let _guard = HomeGuard::set(&dir);
+
         let _epoch = CREDENTIAL_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -22143,10 +23166,19 @@ mod tests {
         assert!(
             matches!(&cached.gemini.auth, crate::settings::GeminiAuthMode::ApiKey { api_key } if api_key == "canary-ash-unrelated")
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn credential_command_save_rebuilds_client_when_another_entry_is_locked() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("save-credential-rebuilds-client");
+        let _guard = HomeGuard::set(&dir);
+
         let _epoch = CREDENTIAL_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -22204,10 +23236,19 @@ mod tests {
             matches!(&cached.llm_provider, crate::settings::LlmProvider::Api { api_key, .. } if api_key == "canary-cedar-new")
         );
         crate::test_log_capture::assert_process_logs_exclude(&["canary-cedar-new"]);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rejected_credential_save_emits_no_key_value_length_or_fingerprint() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("reject-credential-save");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let capture = crate::test_log_capture::ThreadLogCapture::start();
         let key = "canary-poppy-field";
@@ -22225,10 +23266,19 @@ mod tests {
         // Even a derived hash or length emitted without the canary itself fails this check.
         assert!(capture.finish().is_empty());
         crate::test_log_capture::assert_process_logs_exclude(&[key, value]);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn save_credential_empty_value_skips_without_epoch_bump_or_rehydrate() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("save-empty-credential");
+        let _guard = HomeGuard::set(&dir);
+
         // Hold the shared epoch lock for the whole test: the before/after epoch
         // comparison below is only meaningful if no concurrent test bumps the
         // process-global counter in between.
@@ -22301,6 +23351,9 @@ mod tests {
             matches!(unknown, Err(crate::error::AppError::RuntimeDiagnostic(_))),
             "unknown key must be rejected even for an empty value"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -25450,6 +26503,12 @@ mod tests {
 
     #[test]
     fn sync_llm_api_client_replaces_stale_runtime_config() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("replace-stale-api-client");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let mut settings = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25502,10 +26561,19 @@ mod tests {
         assert_eq!(config.model, "gpt-4o-mini");
         assert_eq!(config.max_tokens, 1024);
         assert!((config.temperature - 0.2).abs() < f32::EPSILON);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn sync_llm_api_client_clears_when_provider_is_not_api() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("clear-api-client");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().expect("lock poisoned") = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25535,10 +26603,19 @@ mod tests {
         .expect("clear sync must succeed");
 
         assert!(state.api_client.lock().expect("lock poisoned").is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn stale_llm_client_sync_cannot_undo_a_newer_privacy_mode() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stale-llm-client-privacy");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let cloud = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25586,10 +26663,19 @@ mod tests {
             Some(client.content_egress_policy()),
             stale.api.map(|(_, policy)| policy)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_recovers_a_poisoned_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("recover-poisoned-llm-cache");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let cache = state.api_client.clone();
         let _ = std::thread::spawn(move || {
@@ -25619,10 +26705,19 @@ mod tests {
         assert!(!state.api_client.is_poisoned());
         assert!(state.api_client.lock().unwrap().is_none());
         assert!(state.openrouter_client.lock().unwrap().take().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_does_not_cache_a_client_that_failed_to_build() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-client-build-failure");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().unwrap() = openrouter_llm_settings();
         let sync = || {
@@ -25640,6 +26735,9 @@ mod tests {
         // The same settings build again instead of counting as current.
         assert_eq!(sync(), Ok(()));
         assert!(state.openrouter_client.lock().unwrap().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn cerebras_llm_settings(
@@ -25692,6 +26790,12 @@ mod tests {
 
     #[test]
     fn llm_client_sync_rejects_non_finite_configs_promptly() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("non-finite-llm-configs");
+        let _guard = HomeGuard::set(&dir);
+
         let endpoint = crate::settings::CEREBRAS_BASE_URL;
         let model = audio_graph_provider_registry::CEREBRAS_DEFAULT_MODEL;
         let openrouter =
@@ -25741,6 +26845,7 @@ mod tests {
                 "{template}"
             );
             assert!(!populated(), "{template}: the rejected slot kept a client");
+            drain_test_writers(&state);
         }
         let wire = serde_json::to_value(AppError::from(LlmClientSyncError::NonFiniteConfig))
             .expect("serialize the rejection");
@@ -25754,10 +26859,18 @@ mod tests {
                 &serde_json::json!("review_configuration")
             )
         );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_terminates_under_sustained_settings_churn() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-settings-churn");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().unwrap() =
             cerebras_llm_settings(crate::settings::PrivacyMode::ByokCloud);
@@ -25794,11 +26907,21 @@ mod tests {
             client.is_current(&config, policy),
             "the final attempt must publish the settings current at publication"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_publication_holds_the_settings_guard_across_both_swaps() {
         use std::sync::TryLockError::WouldBlock;
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-client-publication");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         // Seed the OpenRouter slot, then select an API provider: the next
         // publication installs the API slot first and clears the other second.
@@ -25857,6 +26980,9 @@ mod tests {
             "a settings writer landed before the second swap"
         );
         assert!(state.api_client.lock().unwrap().take().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -26010,8 +27136,10 @@ mod tests {
                 err
             );
             assert!(
-                err.contains("system-default") && err.contains("device:mic"),
-                "error should list active and pending sources, got: {}",
+                err.contains("2 sources are active")
+                    && !err.contains("system-default")
+                    && !err.contains("device:mic"),
+                "error should count the sources without naming them, got: {}",
                 err
             );
         }
@@ -26054,7 +27182,15 @@ mod tests {
         .expect_err("starting transcription with multiple sources should be rejected");
 
         assert!(err.contains("AssemblyAI streaming"));
-        assert!(err.contains("system-default") && err.contains("device:mic"));
+        assert!(err.contains("2 sources are active"));
+        assert!(!err.contains("system-default") && !err.contains("device:mic"));
+        // Stop ends the whole capture, and a start never adds or drops a
+        // source of a running one: restarting with one source is the way.
+        assert!(
+            err.contains("Stop the capture and start it again with one source")
+                && !err.contains("Stop extra sources"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -26107,6 +27243,12 @@ mod tests {
 
     #[test]
     fn set_log_level_does_not_persist_to_disk_on_repeated_calls() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("set-log-level");
+        let _guard = HomeGuard::set(&dir);
+
         // Simulate what `set_log_level` does to the in-memory cache: apply
         // the runtime level, then mutate `app_settings.log_level`. Repeating
         // this twice must leave the cache reflecting the final value and
@@ -26143,6 +27285,9 @@ mod tests {
         // Restore a sensible default so later tests in the same binary
         // aren't silently swallowing logs at warn.
         crate::logging::apply_log_level("info");
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn register_test_gemini_notes_consumer(state: &AppState) {
@@ -26162,87 +27307,3683 @@ mod tests {
     }
 
     fn set_running_capture_pipeline_status(state: &AppState) {
-        let mut status = state.pipeline_status.write().expect("pipeline status");
-        status.capture = StageStatus::Running { processed_count: 3 };
-        status.pipeline = StageStatus::Running { processed_count: 3 };
-        status.asr = StageStatus::Running { processed_count: 2 };
-        status.diarization = StageStatus::Running { processed_count: 2 };
-        status.entity_extraction = StageStatus::Running { processed_count: 1 };
-        status.graph = StageStatus::Running { processed_count: 1 };
+        state.status.publish(|status| {
+            let capture = status.capture_state();
+            let retired = status.retired_through();
+            status.set_capture(
+                crate::events::CaptureState {
+                    phase: crate::events::CapturePhase::Running,
+                    committed: true,
+                    ..capture
+                },
+                retired,
+            );
+            *status.stages_mut() = crate::events::Stages {
+                pipeline: StageStatus::Running { processed_count: 3 },
+                asr: StageStatus::Running { processed_count: 2 },
+                diarization: StageStatus::Running { processed_count: 2 },
+                entity_extraction: StageStatus::Running { processed_count: 1 },
+                graph: StageStatus::Running { processed_count: 1 },
+            };
+        });
     }
 
     fn assert_pipeline_status_idle(status: &PipelineStatus) {
-        assert!(matches!(status.capture, StageStatus::Idle));
-        assert!(matches!(status.pipeline, StageStatus::Idle));
-        assert!(matches!(status.asr, StageStatus::Idle));
-        assert!(matches!(status.diarization, StageStatus::Idle));
-        assert!(matches!(status.entity_extraction, StageStatus::Idle));
-        assert!(matches!(status.graph, StageStatus::Idle));
+        assert!(matches!(status.capture(), StageStatus::Idle));
+        let stages = status.stages();
+        assert!(matches!(stages.pipeline, StageStatus::Idle));
+        assert!(matches!(stages.asr, StageStatus::Idle));
+        assert!(matches!(stages.diarization, StageStatus::Idle));
+        assert!(matches!(stages.entity_extraction, StageStatus::Idle));
+        assert!(matches!(stages.graph, StageStatus::Idle));
+    }
+
+    /// A stop of everything the backend holds, as the tray sends when
+    /// clicked now.
+    fn test_stop_everything(state: &AppState) -> StopTarget {
+        StopTarget::Tray(
+            state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .newest_capture_id(),
+        )
+    }
+
+    /// The command id the renderer's next press sends.
+    fn next_command(state: &AppState) -> CaptureId {
+        state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next_command()
+    }
+
+    /// Stop the transcription the snapshot shows, as the renderer's Stop
+    /// Transcription does; with none shown, a stop that names nothing.
+    async fn stop_shown_transcription(state: &AppState) -> AppResult<CommandReply<StopOutcome>> {
+        let shown = state.status.read(|status| status.transcription());
+        stop_transcribe_impl(
+            state,
+            shown.unwrap_or(events::Transcription {
+                capture: events::CaptureId::default(),
+                generation: 0,
+            }),
+        )
+        .await
+    }
+
+    /// Test setup: publish the capture the manager last committed in `phase`,
+    /// whatever the manager holds — a fake of the state a command publishes,
+    /// committed while running or stopping.
+    fn publish_test_capture(state: &AppState, phase: CapturePhase) {
+        state.status.publish(|status| {
+            let capture = status.capture_state();
+            let retired = status.retired_through();
+            let committed = matches!(phase, CapturePhase::Running | CapturePhase::Stopping);
+            status.set_capture(
+                CaptureState {
+                    phase,
+                    committed,
+                    ..capture
+                },
+                retired,
+            );
+        });
+    }
+
+    /// Test setup: publish what the manager holds, as the commands do.
+    fn publish_manager_capture(state: &AppState) {
+        let manager = state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        publish_capture_state(&state.status, &manager, |_| false);
+    }
+
+    /// Test setup: publish a transcription of the shown capture.
+    fn publish_test_transcription(state: &AppState) {
+        state.status.publish(|status| {
+            status.begin_transcription(status.capture_state().id);
+        });
+    }
+
+    /// Test setup: publish realtime modes.
+    fn publish_test_realtime(state: &AppState, set: impl FnOnce(&mut events::RealtimeModes)) {
+        state.status.publish(|status| set(status.realtime_mut()));
     }
 
     // -----------------------------------------------------------------------
-    // PART 2.5 — capture start/stop command lifecycle (audio-graph-1d59).
+    // PART 2.5 — capture control by capture identity (audio-graph-1d59, #141).
     //
-    // These stay entirely at the command layer with synthetic capture handles
-    // so they can prove registry/flag/status cleanup without opening rsac
-    // hardware on the test host.
+    // Start tests drive `start_capture_impl` with scripted capture workers:
+    // the worker body follows the production startup handshake without
+    // opening rsac, so ownership, rollback, the movement ledger, the gates,
+    // the watermarks and the stamped status facts are all production code.
+    // Every scenario runs on its own thread, bounded whole, so a regression
+    // fails instead of hanging.
     // -----------------------------------------------------------------------
+
+    use crate::audio::capture::scripted::{
+        ScriptedControls, ScriptedEvent, ScriptedStart, scripted_hooks,
+    };
+    use crate::audio::capture::{CaptureFailureReason, CaptureSourceOutcome, CaptureStartFailure};
+    use crate::events::{CaptureId, CapturePhase, CaptureState};
+    /// Capture `id` in `phase`, as a committed capture shows it: running or
+    /// stopping, it committed.
+    fn capture_in(id: CaptureId, phase: CapturePhase) -> CaptureState {
+        CaptureState {
+            id,
+            phase,
+            committed: matches!(phase, CapturePhase::Running | CapturePhase::Stopping),
+        }
+    }
+
+    /// What the snapshot says about capture.
+    fn shown_capture(state: &AppState) -> CaptureState {
+        state.status.read(|status| status.capture_state())
+    }
+
+    /// Bounds a scripted worker never reaches unless the test means it to.
+    const SCRIPTED_BOUND: Duration = Duration::from_secs(10);
+    /// For a worker the test keeps stuck: any bound retires it.
+    const STUCK_WORKER_BOUND: Duration = Duration::from_millis(50);
+    /// A whole scenario; each wait inside it is bounded on its own.
+    const CAPTURE_SCENARIO_BOUND: Duration = Duration::from_secs(60);
+
+    /// Run `work` on its own thread, surfacing its panic if it panicked, and
+    /// abort the whole test process if it has not returned in `limit`.
+    fn run_bounded<T: Send + 'static>(
+        label: &str,
+        limit: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done, outcome) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = done.send(work());
+        });
+        match outcome.recv_timeout(limit) {
+            Ok(value) => value,
+            // Abort, not panic: nothing can stop the timed-out thread, and a
+            // panic would unwind through the caller's guards, which restore
+            // HOME and the data root and release TEST_HOME_LOCK while that
+            // thread still runs, so it could resume against another test's
+            // storage. Aborting ends the process before any guard restores.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("scenario {label} did not finish within {limit:?}; aborting the tests");
+                std::process::abort();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match worker.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => unreachable!("the work returned without a result"),
+            },
+        }
+    }
+
+    /// One capture scenario with a fresh HOME and `AppState`, on its own
+    /// current-thread runtime and thread, bounded whole. The HOME lock and
+    /// guard stay on the test thread.
+    fn capture_scenario<F, Fut>(label: &str, scenario: F)
+    where
+        F: FnOnce(Arc<AppState>, tauri::AppHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir(label);
+        let _guard = HomeGuard::set(&dir);
+        run_bounded(label, CAPTURE_SCENARIO_BOUND, move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a scenario runtime");
+            let state = Arc::new(AppState::new());
+            runtime.block_on(scenario(
+                Arc::clone(&state),
+                crate::speech::shared_test_app_handle(),
+            ));
+            drain_test_writers(&state);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A renderer realm token no other attach in this process used.
+    fn fresh_realm() -> String {
+        static NEXT_REALM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        format!("realm-{}", NEXT_REALM.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Attach as a new renderer realm does; returns a function numbering its
+    /// starts, with room after each for the commands pressed after it.
+    fn attach(state: &AppState) -> impl Fn(u64) -> CaptureId {
+        let attached = capture_attach_impl(&fresh_realm(), state).expect("attach");
+        let epoch = attached.epoch;
+        move |n| CaptureId { epoch, seq: n * 10 }
+    }
+
+    /// The command id of the press right after command `previous`.
+    fn after(previous: CaptureId) -> CaptureId {
+        CaptureId {
+            seq: previous.seq + 1,
+            ..previous
+        }
+    }
+
+    fn capture_requests(source_ids: &[&str]) -> Vec<CaptureSourceRequest> {
+        source_ids
+            .iter()
+            .map(|source_id| CaptureSourceRequest {
+                source_id: source_id.to_string(),
+                capture_target: None,
+                source: None,
+            })
+            .collect()
+    }
+
+    fn script_capture(
+        state: &AppState,
+        scripts: Vec<ScriptedStart>,
+        startup_timeout: Duration,
+        join_timeout: Duration,
+    ) -> ScriptedControls {
+        let (hooks, controls) = scripted_hooks(scripts, startup_timeout, join_timeout);
+        state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .set_worker_hooks(hooks);
+        controls
+    }
+
+    fn capture_start_refusal(error: AppError) -> crate::error::CaptureStartRefusal {
+        match error {
+            AppError::CaptureStartFailed(refusal) => *refusal,
+            other => panic!("expected a capture start failure, got {other:?}"),
+        }
+    }
+
+    /// The refusal of start `id`. Its snapshot never shows `id` pending or
+    /// running, and, unless the start it repeats is still preparing, shows
+    /// that `id` can no longer begin, or a capture older than it still live
+    /// (the watermark stays below every live capture until it ends).
+    fn refused_start(error: AppError, id: CaptureId) -> CaptureStartFailure {
+        let refusal = capture_start_refusal(error);
+        let shown = refusal.snapshot.capture_state();
+        if refusal.failure.reason != CaptureFailureReason::StillPreparing {
+            assert!(
+                shown != capture_in(id, CapturePhase::Pending)
+                    && shown != capture_in(id, CapturePhase::Running),
+                "{shown:?}"
+            );
+            let older_live = shown.id < id
+                && matches!(shown.phase, CapturePhase::Pending | CapturePhase::Running);
+            assert!(refusal.snapshot.retired_through() >= id || older_live);
+        }
+        refusal.failure
+    }
+
+    /// The refusal of a stale command.
+    fn stale_refusal(error: AppError) -> crate::error::StaleCommand {
+        match error {
+            AppError::StaleCommand(stale) => *stale,
+            other => panic!("expected a stale command refusal, got {other:?}"),
+        }
+    }
+
+    /// The window's Stop pressed right after start `id` was sent: it ends
+    /// every capture up to its own command id.
+    async fn stop(state: &AppState, id: CaptureId) -> CommandReply<StopOutcome> {
+        stop_capture_impl(StopTarget::Command(after(id)), state)
+            .await
+            .expect("the Stop succeeds")
+    }
+
+    /// The session's capture lifecycle rows in ledger order: `true` for
+    /// CaptureStarted, `false` for CaptureStopped.
+    fn capture_lifecycle_sequence(state: &AppState) -> Vec<bool> {
+        use crate::persistence::DataMovementEventType as Movement;
+        crate::persistence::load_data_movement_events(&state.current_session_id())
+            .expect("the movement ledger reads")
+            .iter()
+            .filter_map(|event| match event.event_type {
+                Movement::CaptureStarted => Some(true),
+                Movement::CaptureStopped => Some(false),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// (CaptureStarted, CaptureStopped) rows in the session's movement ledger.
+    fn capture_lifecycle_rows(state: &AppState) -> (usize, usize) {
+        let sequence = capture_lifecycle_sequence(state);
+        let started = sequence.iter().filter(|started| **started).count();
+        (started, sequence.len() - started)
+    }
+
+    fn assert_capture_idle(state: &AppState) {
+        assert!(!*state.is_capturing.read().unwrap());
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        let status = state.status.snapshot();
+        assert_pipeline_status_idle(&status);
+        assert_eq!(status.capture_state().phase, CapturePhase::Idle);
+        assert_eq!(status.transcription(), None);
+        assert!(status.backpressure().is_empty());
+        let manager = state.capture_manager.lock().unwrap();
+        assert_eq!(manager.owned_capture_count(), 0);
+        assert!(manager.acknowledged_capture().is_none());
+        drop(manager);
+        assert!(acknowledged_capture(state, "refused").is_err());
+    }
+
+    fn assert_capture_running(state: &AppState, id: CaptureId) {
+        assert!(*state.is_capturing.read().unwrap());
+        assert_eq!(shown_capture(state), capture_in(id, CapturePhase::Running));
+        assert_eq!(acknowledged_capture(state, "refused").unwrap().id, id);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_is_running_only_once_every_source_acknowledged_and_its_stop_ends_it() {
+        capture_scenario("start-capture-acknowledged", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::Ready,
+                    ScriptedStart::Ready,
+                    ScriptedStart::Ready,
+                ],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+
+            let first = start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .expect("both sources acknowledge");
+            assert_eq!(first.outcome, StartOutcome::Started);
+            assert_eq!(
+                first.snapshot.capture_state(),
+                capture_in(id(1), CapturePhase::Running)
+            );
+            assert_capture_running(&state, id(1));
+            let mut acknowledged = acknowledged_capture(&state, "refused").unwrap();
+            acknowledged.sources.sort();
+            assert_eq!(acknowledged.sources, ["device:mic", "system"]);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 0));
+
+            // Start before Stop: the Stop for this capture ends it whole.
+            let stopped = stop(&state, id(1)).await;
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            // Idle, with every id through the Stop's own command retired.
+            assert_eq!(
+                stopped.snapshot.capture_state(),
+                capture_in(after(id(1)), CapturePhase::Idle)
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+
+            // A restart is a new capture.
+            let second = start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("restart acknowledges");
+            assert_eq!(second.outcome, StartOutcome::Started);
+            assert_capture_running(&state, id(2));
+            stop(&state, id(2)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (2, 2));
+            assert_eq!(controls.workers.try_iter().count(), 3);
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                0,
+                "every stopped worker was joined"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_source_that_fails_to_open_fails_the_start_with_a_closed_reason() {
+        capture_scenario("start-capture-open-failure", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::Fail(rsac::AudioError::PermissionDenied {
+                        operation: "canary-op-7341".into(),
+                        details: Some("canary-detail-7341".into()),
+                    }),
+                    ScriptedStart::Fail(rsac::AudioError::DeviceNotFound {
+                        device_id: "canary-device-7341".into(),
+                    }),
+                ],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            crate::test_log_capture::install();
+
+            for (seq, expected) in [
+                (1, CaptureFailureReason::PermissionDenied),
+                (2, CaptureFailureReason::DeviceUnavailable),
+            ] {
+                let error =
+                    start_capture_impl(id(seq), capture_requests(&["system"]), &state, &app)
+                        .await
+                        .unwrap_err();
+                let wire = serde_json::to_string(&error).unwrap();
+                assert!(!wire.contains("canary"), "{wire}");
+                assert!(!error.to_string().contains("canary"), "{error}");
+                let refusal = capture_start_refusal(error);
+                assert_eq!(
+                    refusal.snapshot.capture_state(),
+                    capture_in(id(seq), CapturePhase::Idle)
+                );
+                assert!(refusal.snapshot.retired_through() >= id(seq));
+                assert_eq!(refusal.failure.reason, expected);
+                assert_eq!(refusal.failure.source_index, Some(0));
+                assert_eq!(
+                    refusal.failure.sources,
+                    [CaptureSourceOutcome::Failed { reason: expected }]
+                );
+                assert_capture_idle(&state);
+                assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+            }
+            crate::test_log_capture::assert_process_logs_exclude(&[
+                "canary-op-7341",
+                "canary-detail-7341",
+                "canary-device-7341",
+            ]);
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                0
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_bad_descriptor_is_refused_before_any_worker_or_preflight() {
+        capture_scenario("start-capture-bad-descriptor", |state, app| async move {
+            let controls = script_capture(&state, Vec::new(), SCRIPTED_BOUND, SCRIPTED_BOUND);
+            let id = attach(&state);
+
+            for (seq, requests) in [
+                (1, capture_requests(&["system", "app:canary-7341"])),
+                (2, capture_requests(&["system", "unknown-canary-7341"])),
+                // Two aliases of one target would capture the device twice.
+                (3, capture_requests(&["system", "system-default"])),
+            ] {
+                let error = start_capture_impl(id(seq), requests, &state, &app)
+                    .await
+                    .unwrap_err();
+                assert!(!serde_json::to_string(&error).unwrap().contains("canary"));
+                let failure = refused_start(error, id(seq));
+                assert_eq!(failure.reason, CaptureFailureReason::InvalidSource);
+                assert_eq!(failure.source_index, Some(1));
+                assert_eq!(
+                    failure.sources,
+                    [
+                        CaptureSourceOutcome::NotAttempted,
+                        CaptureSourceOutcome::Failed {
+                            reason: CaptureFailureReason::InvalidSource
+                        },
+                    ]
+                );
+            }
+            let empty = refused_start(
+                start_capture_impl(id(4), Vec::new(), &state, &app)
+                    .await
+                    .unwrap_err(),
+                id(4),
+            );
+            assert_eq!(empty.reason, CaptureFailureReason::InvalidSource);
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert!(state.pipeline_thread.lock().unwrap().is_none());
+            assert!(state.dispatcher_thread.lock().unwrap().is_none());
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn one_failing_source_of_three_rolls_back_the_ready_one_and_skips_the_rest() {
+        capture_scenario("start-capture-one-of-many", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::Ready,
+                    ScriptedStart::Fail(rsac::AudioError::StreamStartFailed {
+                        reason: "canary-7341".into(),
+                    }),
+                ],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+
+            let failure = refused_start(
+                start_capture_impl(
+                    id(1),
+                    capture_requests(&["system", "device:mic", "device:speakers"]),
+                    &state,
+                    &app,
+                )
+                .await
+                .unwrap_err(),
+                id(1),
+            );
+            assert_eq!(failure.reason, CaptureFailureReason::BackendUnavailable);
+            assert_eq!(failure.source_index, Some(1));
+            assert_eq!(
+                failure.sources,
+                [
+                    CaptureSourceOutcome::RolledBack,
+                    CaptureSourceOutcome::Failed {
+                        reason: CaptureFailureReason::BackendUnavailable
+                    },
+                    CaptureSourceOutcome::NotAttempted,
+                ]
+            );
+            assert_eq!(
+                controls.workers.try_iter().count(),
+                2,
+                "the third source was never attempted"
+            );
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                0,
+                "the ready worker was joined, not leaked"
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_that_times_out_retires_its_stuck_worker_and_fences_the_next_start() {
+        capture_scenario("start-capture-timeout", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Hang],
+                STUCK_WORKER_BOUND,
+                STUCK_WORKER_BOUND,
+            );
+            let id = attach(&state);
+
+            let failure = refused_start(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+                id(1),
+            );
+            assert_eq!(failure.reason, CaptureFailureReason::StartupTimeout);
+            assert_eq!(failure.source_index, Some(0));
+            assert_capture_idle(&state);
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                1
+            );
+
+            let fenced = refused_start(
+                start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+                id(2),
+            );
+            assert_eq!(fenced.reason, CaptureFailureReason::PreviousCaptureStopping);
+            assert_eq!(fenced.source_index, None);
+
+            controls.next_worker(SCRIPTED_BOUND).release();
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+            let _restart = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            start_capture_impl(id(3), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the next start succeeds once the stuck worker exited");
+            stop(&state, id(3)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_during_start_cancels_it_and_leaves_nothing_running() {
+        capture_scenario("start-capture-cancel", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Hang],
+                SCRIPTED_BOUND,
+                STUCK_WORKER_BOUND,
+            );
+            let workers = controls.workers.clone();
+            let id = attach(&state);
+
+            let (started, (stuck, stopped)) = tokio::join!(
+                start_capture_impl(
+                    id(1),
+                    capture_requests(&["system", "device:mic"]),
+                    &state,
+                    &app
+                ),
+                async {
+                    // Stop once the second worker is stuck before acknowledging.
+                    let stuck = tokio::task::spawn_blocking(move || {
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap();
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    (stuck, stop(&state, id(1)).await)
+                }
+            );
+            let failure = refused_start(started.unwrap_err(), id(1));
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(failure.source_index, None);
+            assert_eq!(
+                failure.sources,
+                [
+                    CaptureSourceOutcome::RolledBack,
+                    CaptureSourceOutcome::Failed {
+                        reason: CaptureFailureReason::Cancelled
+                    },
+                ]
+            );
+            assert_eq!(
+                stopped.outcome,
+                StopOutcome::Stopped,
+                "it cancelled the start"
+            );
+            assert_eq!(stopped.snapshot.capture_state().phase, CapturePhase::Idle);
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+            assert!(
+                state.capture_manager.lock().unwrap().retired_worker_count() >= 1,
+                "the stuck worker is retained, not leaked"
+            );
+            stuck.release();
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+            assert!(
+                !state
+                    .capture_manager
+                    .lock()
+                    .unwrap()
+                    .has_unquiesced_workers()
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_that_reaches_the_backend_before_its_start_refuses_that_start() {
+        capture_scenario("start-capture-stop-first", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+
+            let stopped = stop(&state, id(1)).await;
+            assert_eq!(stopped.outcome, StopOutcome::NotRunning);
+            assert!(stopped.snapshot.retired_through() >= id(1));
+            // The start, sent before that Stop, arrives after it: older than
+            // a command already executed.
+            let stale = stale_refusal(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert!(stale.snapshot.retired_through() >= id(1));
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+
+            // The next start is above the watermark.
+            start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("a new start acknowledges");
+            stop(&state, id(2)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stale_stop_leaves_a_replacement_capture_running() {
+        capture_scenario("start-capture-stale-stop", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+            stop(&state, id(1)).await;
+            start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+
+            // A delayed Stop for the first capture lands now: it ends only
+            // what is numbered at or below it, not the second capture.
+            let stale = stop(&state, id(1)).await;
+            assert_eq!(stale.outcome, StopOutcome::NotRunning);
+            assert_eq!(
+                stale.snapshot.capture_state(),
+                capture_in(id(2), CapturePhase::Running)
+            );
+            assert_capture_running(&state, id(2));
+            assert_eq!(capture_lifecycle_rows(&state), (2, 1));
+
+            stop(&state, id(2)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (2, 2));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_repeated_start_returns_the_outcome_of_the_delivery_it_repeats_and_changes_nothing() {
+        capture_scenario("start-capture-repeated", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::ReadyOnRelease],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let workers = controls.workers.clone();
+            let id = attach(&state);
+
+            // Delivered again while the first delivery prepares: it waits for
+            // that delivery and reports its outcome.
+            let (first, repeated) = tokio::join!(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app),
+                async {
+                    let worker = tokio::task::spawn_blocking(move || {
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    let mut repeated = std::pin::pin!(start_capture_impl(
+                        id(1),
+                        capture_requests(&["system"]),
+                        &state,
+                        &app
+                    ));
+                    tokio::select! {
+                        biased;
+                        _ = &mut repeated => panic!("the repeat waits for the first delivery"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                    worker.release();
+                    repeated.await
+                }
+            );
+            let first = first.expect("the first delivery commits");
+            let repeated = repeated.expect("the repeat reports the commit");
+            assert_eq!(first.outcome, StartOutcome::Started);
+            assert_eq!(repeated.outcome, StartOutcome::Repeated);
+            for reply in [&first, &repeated] {
+                assert_eq!(
+                    reply.snapshot.capture_state(),
+                    capture_in(id(1), CapturePhase::Running)
+                );
+            }
+
+            // Delivered again once live: the same success, and nothing new.
+            let again = start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("a repeated delivery of the live start");
+            assert_eq!(again.outcome, StartOutcome::Repeated);
+            assert_eq!(
+                again.snapshot.revision(),
+                repeated.snapshot.revision(),
+                "a repeated delivery publishes nothing"
+            );
+            assert_capture_running(&state, id(1));
+            assert_eq!(controls.workers.try_iter().count(), 0, "one worker only");
+            assert_eq!(capture_lifecycle_rows(&state), (1, 0));
+
+            stop(&state, id(1)).await;
+            // Once ended, a late delivery of that start is refused: it can
+            // never run.
+            let late = stale_refusal(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(late.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert!(late.snapshot.retired_through() >= id(1));
+            assert_eq!(controls.workers.try_iter().count(), 0);
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    /// A repeated delivery is recognised by its id before its sources are
+    /// checked: whatever else it carries, it never reports the live capture
+    /// as ended (#141 re-check 4, finding 1).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_repeated_start_with_other_sources_is_still_the_live_capture() {
+        capture_scenario(
+            "start-capture-repeated-other-sources",
+            |state, app| async move {
+                let controls = script_capture(
+                    &state,
+                    vec![ScriptedStart::Ready],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                let id = attach(&state);
+                let started =
+                    start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                        .await
+                        .unwrap();
+                for sources in [vec![], capture_requests(&["system", "system"])] {
+                    let again = start_capture_impl(id(1), sources, &state, &app)
+                        .await
+                        .expect("a repeated delivery of the live start");
+                    assert_eq!(again.outcome, StartOutcome::Repeated);
+                    assert_eq!(again.snapshot.revision(), started.snapshot.revision());
+                }
+                assert_capture_running(&state, id(1));
+                assert_eq!(controls.workers.try_iter().count(), 1, "one worker only");
+                stop(&state, id(1)).await;
+            },
+        );
+    }
+
+    /// A newer start refused while a capture runs names the live capture, so
+    /// nothing in its reply ranks above it. The refused id can never run: a
+    /// later delivery of it is refused the same way, and once the live
+    /// capture ends the watermark covers it. While the live capture runs the
+    /// watermark stays below it (#141 re-checks 4 and 5).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_refused_newer_start_names_the_live_capture() {
+        capture_scenario("start-capture-refused-newer", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+            for (seq, sources, reason) in [
+                (
+                    2,
+                    capture_requests(&["system"]),
+                    CaptureFailureReason::AlreadyRunning,
+                ),
+                (
+                    2,
+                    capture_requests(&["system"]),
+                    CaptureFailureReason::Cancelled,
+                ),
+                (3, vec![], CaptureFailureReason::InvalidSource),
+            ] {
+                let refusal = capture_start_refusal(
+                    start_capture_impl(id(seq), sources, &state, &app)
+                        .await
+                        .unwrap_err(),
+                );
+                assert_eq!(refusal.failure.reason, reason);
+                assert_eq!(
+                    refusal.snapshot.capture_state(),
+                    capture_in(id(1), CapturePhase::Running)
+                );
+                assert!(refusal.snapshot.retired_through() < id(1));
+            }
+            assert_capture_running(&state, id(1));
+            assert_eq!(capture_lifecycle_rows(&state), (1, 0));
+            let stopped = stop(&state, id(3)).await;
+            assert!(stopped.snapshot.retired_through() >= id(3));
+        });
+    }
+
+    /// A repeated delivery of a preparing start answers that start's own
+    /// outcome, even when a Stop ends it before the repeat wakes (#141
+    /// re-check 4, finding 2).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_repeated_start_reports_the_commit_it_repeats_after_a_stop() {
+        capture_scenario(
+            "start-capture-repeated-then-stop",
+            |state, app| async move {
+                let controls = script_capture(
+                    &state,
+                    vec![ScriptedStart::ReadyOnRelease],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                let workers = controls.workers.clone();
+                let id = attach(&state);
+                let mut first = std::pin::pin!(start_capture_impl(
+                    id(1),
+                    capture_requests(&["system"]),
+                    &state,
+                    &app
+                ));
+                let worker = tokio::select! {
+                    biased;
+                    _ = &mut first => panic!("the first delivery waits for its worker"),
+                    worker = tokio::task::spawn_blocking(move || {
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                    }) => worker.unwrap(),
+                };
+                let mut repeated = std::pin::pin!(start_capture_impl(
+                    id(1),
+                    capture_requests(&["system"]),
+                    &state,
+                    &app
+                ));
+                tokio::select! {
+                    biased;
+                    _ = &mut repeated => panic!("the repeat waits for the first delivery"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                worker.release();
+                first.await.expect("the first delivery commits");
+                stop(&state, id(1)).await;
+                let repeated = repeated.await.expect("the repeat reports the commit");
+                assert_eq!(repeated.outcome, StartOutcome::Repeated);
+                assert_eq!(
+                    repeated.snapshot.capture_state(),
+                    capture_in(after(id(1)), CapturePhase::Idle)
+                );
+                assert_capture_idle(&state);
+            },
+        );
+    }
+
+    /// The repeat's wait is bounded: with no outcome in time it answers the
+    /// closed `still_preparing`, and otherwise exactly what was published.
+    #[test]
+    fn a_repeated_start_waits_a_bounded_time_for_the_outcome_it_repeats() {
+        use crate::audio::capture::{CaptureSettlement, CaptureStartFailure};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limit = Duration::from_millis(20);
+            let (sender, settled) = tokio::sync::watch::channel(None);
+            let Err(CaptureStartError::Refused(pending)) =
+                settled_repeated_start(settled.clone(), 1, limit).await
+            else {
+                panic!("no outcome in time");
+            };
+            assert_eq!(pending.reason, CaptureFailureReason::StillPreparing);
+
+            let refused = CaptureStartFailure::refused(CaptureFailureReason::StartupTimeout, 1);
+            sender.send_replace(Some(CaptureSettlement::Refused(refused.clone())));
+            let Err(CaptureStartError::Refused(failure)) =
+                settled_repeated_start(settled.clone(), 1, limit).await
+            else {
+                panic!("the published refusal");
+            };
+            assert_eq!(failure, refused);
+            sender.send_replace(Some(CaptureSettlement::Committed));
+            assert!(matches!(
+                settled_repeated_start(settled.clone(), 1, limit).await,
+                Ok(StartOutcome::Repeated)
+            ));
+            drop(sender);
+            let (unsettled, settled) = tokio::sync::watch::channel(None);
+            drop(unsettled);
+            assert!(matches!(
+                settled_repeated_start(settled, 1, limit).await,
+                Err(CaptureStartError::Failed(_))
+            ));
+        });
+    }
+
+    /// A start of a renderer whose attachment was superseded is refused with
+    /// its own closed code, not the cancellation that acknowledges a Stop.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_from_a_superseded_attachment_is_refused_as_stale() {
+        capture_scenario("start-capture-stale-attachment", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            // An unloaded page's attach lands after this page's.
+            let overtaking = capture_attach_impl(&fresh_realm(), &state).expect("attach");
+            let stale = stale_refusal(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(
+                stale.reason,
+                crate::error::StaleCommandReason::StaleAttachment
+            );
+            assert_eq!(stale.snapshot.capture_state().phase, CapturePhase::Idle);
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            // Once re-attached, the page's start registers.
+            let fresh = attach(&state);
+            assert!(
+                fresh(1)
+                    > CaptureId {
+                        epoch: overtaking.epoch,
+                        seq: 0
+                    }
+            );
+            start_capture_impl(fresh(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the re-attached start runs");
+            stop(&state, fresh(1)).await;
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Status conformance (#141 decision of 2026-11-28): every published
+    // snapshot, in emission order, has a strictly higher revision; a reply's
+    // snapshot is at least as new as every emission before it; and once
+    // things settle the last emission is the status read, which agrees with
+    // the capture manager and the truth flags. Each scenario's deliveries are
+    // exported, with AUDIOGRAPH_EXPORT_CAPTURE_TRACES=1, to
+    // `src/test/fixtures/capture-traces/` for the renderer to replay.
+    // -----------------------------------------------------------------------
+
+    /// Every snapshot one scenario handed out, checked as it is handed out.
+    struct ConformanceTrace<'a> {
+        state: &'a AppState,
+        deliveries: Vec<PipelineStatus>,
+        /// Recorded emissions already taken into `deliveries`.
+        taken: usize,
+        last_emitted: u64,
+        /// The highest `retired_through` any delivery stated so far.
+        retired: CaptureId,
+    }
+
+    impl<'a> ConformanceTrace<'a> {
+        fn start(state: &'a AppState) -> Self {
+            state.status.record();
+            Self {
+                state,
+                deliveries: Vec::new(),
+                taken: 0,
+                last_emitted: state.status.read(|status| status.revision()),
+                retired: state.status.read(|status| status.retired_through()),
+            }
+        }
+
+        /// What a snapshot says can no longer begin never begins: no
+        /// delivery shows pending or running an id at or below what it or
+        /// any earlier delivery stated as retired.
+        fn deliver(&mut self, snapshot: &PipelineStatus) {
+            self.retired = self.retired.max(snapshot.retired_through());
+            let shown = snapshot.capture_state();
+            assert!(
+                !matches!(shown.phase, CapturePhase::Pending | CapturePhase::Running)
+                    || shown.id > self.retired,
+                "{shown:?} at or below retired {:?}",
+                self.retired
+            );
+            self.deliveries.push(snapshot.clone());
+        }
+
+        /// Take the emissions published since the last call.
+        fn emissions(&mut self) {
+            let recorded = self.state.status.recorded();
+            for snapshot in &recorded[self.taken..] {
+                assert!(
+                    snapshot.revision() > self.last_emitted,
+                    "emitted revisions strictly increase"
+                );
+                self.last_emitted = snapshot.revision();
+                self.deliver(snapshot);
+            }
+            self.taken = recorded.len();
+        }
+
+        /// A reply's (or a refusal's, or a read's) snapshot.
+        fn reply(&mut self, snapshot: &PipelineStatus) -> PipelineStatus {
+            self.emissions();
+            assert!(
+                snapshot.revision() >= self.last_emitted,
+                "a reply is at least as new as every emission before it"
+            );
+            self.deliver(snapshot);
+            snapshot.clone()
+        }
+
+        fn read(&mut self) -> PipelineStatus {
+            let snapshot = self.state.status.snapshot();
+            self.reply(&snapshot)
+        }
+
+        /// Check the settled state and export the trace as `name`, with the
+        /// deliveries `keep` selects.
+        fn settle(mut self, name: &str, keep: impl Fn(usize, &PipelineStatus) -> bool) {
+            self.emissions();
+            let read = self.state.status.snapshot();
+            let last = self.deliveries.last().expect("something was published");
+            assert_eq!(
+                serde_json::to_value(last).unwrap(),
+                serde_json::to_value(&read).unwrap(),
+                "the last delivery is the status read"
+            );
+            assert_eq!(read.revision(), self.last_emitted);
+            let manager = self
+                .state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(read.capture_state(), manager.capture_state());
+            assert_eq!(read.retired_through(), manager.retired_through());
+            drop(manager);
+            assert_eq!(
+                *self.state.is_capturing.read().unwrap(),
+                matches!(
+                    read.capture_state().phase,
+                    CapturePhase::Running | CapturePhase::Stopping
+                )
+            );
+            assert_eq!(
+                self.state.is_transcribing.load(Ordering::SeqCst),
+                read.transcription().is_some()
+            );
+            let realtime = read.realtime();
+            assert_eq!(
+                *self.state.is_gemini_active.read().unwrap(),
+                realtime.gemini
+            );
+            assert_eq!(
+                *self.state.is_converse_active.read().unwrap(),
+                realtime.converse
+            );
+            assert_eq!(
+                *self.state.is_openai_realtime_active.read().unwrap(),
+                realtime.openai_realtime
+            );
+            assert_eq!(self.state.current_session_id(), read.session().id);
+            if std::env::var_os("AUDIOGRAPH_EXPORT_CAPTURE_TRACES").is_some() {
+                let deliveries: Vec<_> = self
+                    .deliveries
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, snapshot)| keep(*index, snapshot))
+                    .map(|(_, snapshot)| snapshot)
+                    .collect();
+                let trace = serde_json::json!({
+                    "name": name,
+                    "deliveries": deliveries,
+                    "final": read,
+                });
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../src/test/fixtures/capture-traces");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join(format!("{name}.json")),
+                    serde_json::to_string_pretty(&trace).unwrap() + "\n",
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    /// The wire shape of the snapshot and of every capture-control reply and
+    /// refusal, as the renderer receives them across the Tauri boundary. The
+    /// committed fixture is what `captureIpcContract.test.ts` runs through the
+    /// store's validators, so a field renamed or added on one side only fails
+    /// this test or that one. `AUDIOGRAPH_EXPORT_CAPTURE_TRACES=1` rewrites
+    /// the fixture.
+    #[test]
+    fn capture_ipc_shapes_match_the_committed_fixture() {
+        use crate::error::{
+            CaptureStartRefusal, CaptureStopFailure, StaleCommand, StaleCommandReason,
+            TranscriptionRefusal, TranscriptionRefusalReason,
+        };
+        let capture = CaptureId { epoch: 2, seq: 3 };
+        let mut snapshot = PipelineStatus::new("fixture-session".to_string());
+        snapshot.bump_revision();
+        // The capture before it ended, committed, in this session.
+        snapshot.record_ended(Some((CaptureId { epoch: 2, seq: 2 }, true)));
+        snapshot.set_capture(
+            capture_in(capture, CapturePhase::Running),
+            CaptureId { epoch: 2, seq: 2 },
+        );
+        snapshot.begin_transcription(capture);
+        snapshot.set_backpressure(capture, 0, true);
+        snapshot.realtime_mut().gemini = true;
+        let saving = snapshot.transcript_saving_mut();
+        saving.transcript_not_saving = Some(events::TranscriptSavingFailure::StorageFull);
+        saving.transcript_captions_lost = true;
+        saving.transcript_crash_safety_unverified = true;
+        // Every stage variant appears once: capture Running, pipeline and
+        // graph Idle, and one each of the others. A new variant fails to
+        // compile below until the fixture shows it.
+        let degradation = crate::speech::DiarizationDegradationReason::EngineNotCompiled;
+        *snapshot.stages_mut() = events::Stages {
+            pipeline: StageStatus::Idle,
+            asr: StageStatus::Reconnecting {
+                reason: events::AsrReconnectReason::ConnectionLost,
+                retry_delay:
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeRetryDelayBucket::Medium,
+            },
+            diarization: StageStatus::Degraded {
+                reason: degradation,
+                diagnostic: degradation.diagnostic(),
+            },
+            entity_extraction: StageStatus::Error {
+                diagnostic: llm_timeout_diagnostic(),
+            },
+            graph: StageStatus::Idle,
+        };
+        let stages = snapshot.stages();
+        for stage in [
+            snapshot.capture(),
+            &stages.pipeline,
+            &stages.asr,
+            &stages.diarization,
+            &stages.entity_extraction,
+            &stages.graph,
+        ] {
+            match stage {
+                StageStatus::Idle
+                | StageStatus::Running { .. }
+                | StageStatus::Error { .. }
+                | StageStatus::Reconnecting { .. }
+                | StageStatus::Degraded { .. } => {}
+            }
+        }
+
+        let error = |error: AppError| serde_json::to_value(&error).unwrap();
+        let refusal = |failure| {
+            error(AppError::CaptureStartFailed(Box::new(
+                CaptureStartRefusal {
+                    failure,
+                    snapshot: snapshot.clone(),
+                },
+            )))
+        };
+        let transcription_refused = |reason| {
+            error(AppError::TranscriptionRefused(Box::new(
+                TranscriptionRefusal {
+                    reason,
+                    snapshot: snapshot.clone(),
+                },
+            )))
+        };
+        // Every transcription refusal reason appears: a new one fails to
+        // compile here until the fixture names it.
+        let reasons = [
+            TranscriptionRefusalReason::CaptureNotRunning,
+            TranscriptionRefusalReason::CaptureLost,
+            TranscriptionRefusalReason::StartFailed,
+        ];
+        for reason in reasons {
+            match reason {
+                TranscriptionRefusalReason::CaptureNotRunning
+                | TranscriptionRefusalReason::CaptureLost
+                | TranscriptionRefusalReason::StartFailed => {}
+            }
+        }
+        let stale = |reason| {
+            error(AppError::StaleCommand(Box::new(StaleCommand {
+                reason,
+                snapshot: snapshot.clone(),
+            })))
+        };
+        let stale_reasons = [
+            StaleCommandReason::StaleAttachment,
+            StaleCommandReason::OutOfOrder,
+        ];
+        for reason in stale_reasons {
+            match reason {
+                StaleCommandReason::StaleAttachment | StaleCommandReason::OutOfOrder => {}
+            }
+        }
+        // One capture start refusal per closed reason, each in a shape its
+        // reason produces: a new reason fails to compile here until the
+        // fixture names it.
+        let start_failures = [
+            CaptureFailureReason::InvalidSource,
+            CaptureFailureReason::PermissionDenied,
+            CaptureFailureReason::DeviceUnavailable,
+            CaptureFailureReason::Unsupported,
+            CaptureFailureReason::BackendUnavailable,
+            CaptureFailureReason::StartupTimeout,
+            CaptureFailureReason::WorkerExited,
+            CaptureFailureReason::Cancelled,
+            CaptureFailureReason::StillPreparing,
+            CaptureFailureReason::AlreadyRunning,
+            CaptureFailureReason::PreviousCaptureStopping,
+            CaptureFailureReason::PreviousCaptureReconciling,
+        ]
+        .map(|reason| match reason {
+            CaptureFailureReason::InvalidSource => CaptureStartFailure::invalid_source(1, 2),
+            // The second source failed once the first was ready.
+            CaptureFailureReason::PermissionDenied
+            | CaptureFailureReason::DeviceUnavailable
+            | CaptureFailureReason::Unsupported
+            | CaptureFailureReason::BackendUnavailable
+            | CaptureFailureReason::StartupTimeout
+            | CaptureFailureReason::WorkerExited => CaptureStartFailure {
+                reason,
+                source_index: Some(1),
+                sources: vec![
+                    CaptureSourceOutcome::RolledBack,
+                    CaptureSourceOutcome::Failed { reason },
+                    CaptureSourceOutcome::NotAttempted,
+                ],
+            },
+            // Cancelled once the first source was ready.
+            CaptureFailureReason::Cancelled => CaptureStartFailure {
+                reason,
+                source_index: None,
+                sources: vec![
+                    CaptureSourceOutcome::RolledBack,
+                    CaptureSourceOutcome::NotAttempted,
+                ],
+            },
+            CaptureFailureReason::StillPreparing
+            | CaptureFailureReason::AlreadyRunning
+            | CaptureFailureReason::PreviousCaptureStopping
+            | CaptureFailureReason::PreviousCaptureReconciling => {
+                CaptureStartFailure::refused(reason, 1)
+            }
+        });
+        let shapes = serde_json::json!({
+            "snapshot": snapshot,
+            "start_replies": [
+                CommandReply { outcome: StartOutcome::Started, snapshot: snapshot.clone() },
+                CommandReply { outcome: StartOutcome::Repeated, snapshot: snapshot.clone() },
+            ],
+            "stop_replies": [
+                CommandReply { outcome: StopOutcome::Stopped, snapshot: snapshot.clone() },
+                CommandReply { outcome: StopOutcome::NotRunning, snapshot: snapshot.clone() },
+            ],
+            "attachment": CaptureAttachment { epoch: 2, snapshot: snapshot.clone() },
+            "errors": {
+                "capture_start_failed": start_failures.map(refusal),
+                "capture_stop_failed": error(AppError::CaptureStopFailed(Box::new(
+                    CaptureStopFailure { snapshot: snapshot.clone() },
+                ))),
+                "transcription_refused": reasons.map(transcription_refused),
+                "capture_attach_superseded": error(AppError::CaptureAttachSuperseded),
+                "stale_command": stale_reasons.map(stale),
+            },
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/test/fixtures/capture-ipc-shapes.json");
+        let text = serde_json::to_string_pretty(&shapes).unwrap() + "\n";
+        if std::env::var_os("AUDIOGRAPH_EXPORT_CAPTURE_TRACES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let committed = std::fs::read_to_string(&path)
+            .expect("the committed capture IPC fixture")
+            .replace("\r\n", "\n");
+        assert!(
+            committed == text,
+            "the capture IPC shapes changed: regenerate {} with \
+             AUDIOGRAPH_EXPORT_CAPTURE_TRACES=1, then make src/types/index.ts \
+             and the store's validators accept them",
+            path.display()
+        );
+    }
+
+    /// Registration publishes pending, the commit running, Stop stopping and
+    /// then idle; a late repeat of the start is refused with a snapshot.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn conformance_a_start_its_commit_and_its_stop() {
+        capture_scenario("conformance-start-stop", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::ReadyOnRelease],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let workers = controls.workers.clone();
+            let mut trace = ConformanceTrace::start(&state);
+            let attached = capture_attach_impl(&fresh_realm(), &state).expect("attach");
+            trace.reply(&attached.snapshot);
+            let id = CaptureId {
+                epoch: attached.epoch,
+                seq: 1,
+            };
+
+            let mut start = std::pin::pin!(start_capture_impl(
+                id,
+                capture_requests(&["system"]),
+                &state,
+                &app
+            ));
+            // Barrier at registration: the worker is prepared, nothing
+            // committed.
+            let worker = tokio::select! {
+                biased;
+                _ = &mut start => panic!("the start waits for its worker"),
+                worker = tokio::task::spawn_blocking(move || {
+                    workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                }) => worker.unwrap(),
+            };
+            let pending = trace.read();
+            assert_eq!(
+                pending.capture_state(),
+                capture_in(id, CapturePhase::Pending)
+            );
+            assert!(!*state.is_capturing.read().unwrap());
+
+            // Barrier at commit.
+            worker.release();
+            let started = start.await.expect("the start commits");
+            let running = trace.reply(&started.snapshot);
+            assert_eq!(
+                running.capture_state(),
+                capture_in(id, CapturePhase::Running)
+            );
+
+            // Capture end: stopping, then idle.
+            let stopped = stop(&state, id).await;
+            trace.reply(&stopped.snapshot);
+            assert!(
+                trace
+                    .deliveries
+                    .iter()
+                    .any(|snapshot| snapshot.capture_state()
+                        == capture_in(id, CapturePhase::Stopping)),
+                "Stop publishes stopping before its cleanup"
+            );
+            assert_eq!(
+                stopped.snapshot.capture_state(),
+                capture_in(after(id), CapturePhase::Idle)
+            );
+            // A late delivery of the ended start: refused, and its snapshot
+            // shows the start can no longer begin.
+            let late = stale_refusal(
+                start_capture_impl(id, capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(late.reason, crate::error::StaleCommandReason::OutOfOrder);
+            let refused = trace.reply(&late.snapshot);
+            assert!(refused.retired_through() >= id);
+            trace.settle("start-commit-stop", |_, _| true);
+        });
+    }
+
+    /// One source of two dying keeps the capture running; the last one ends
+    /// it.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn conformance_partial_then_total_source_death() {
+        capture_scenario("conformance-source-death", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let mut trace = ConformanceTrace::start(&state);
+            let started = start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .unwrap();
+            trace.reply(&started.snapshot);
+            let system = controls.next_worker(SCRIPTED_BOUND);
+            controls.next_worker(SCRIPTED_BOUND).lose_stream();
+            let (source_id, finished) = controls
+                .exit_requests
+                .recv_timeout(SCRIPTED_BOUND)
+                .expect("a lost stream requests reconciliation");
+            reconcile_lost_capture_source(&source_id, &finished, &state)
+                .await
+                .unwrap();
+            assert_eq!(
+                trace.read().capture_state(),
+                capture_in(id(1), CapturePhase::Running)
+            );
+
+            system.lose_stream();
+            let (source_id, finished) = controls
+                .exit_requests
+                .recv_timeout(SCRIPTED_BOUND)
+                .expect("the last lost stream requests reconciliation");
+            reconcile_lost_capture_source(&source_id, &finished, &state)
+                .await
+                .unwrap();
+            assert_eq!(
+                trace.read().capture_state(),
+                capture_in(id(1), CapturePhase::Idle)
+            );
+            // The last emission is dropped in the exported trace: the read
+            // repairs it.
+            let dropped = trace.deliveries.len() - 2;
+            trace.settle("partial-then-total-source-death", move |index, _| {
+                index != dropped
+            });
+        });
+    }
+
+    /// A start registered behind a Stop that waits for the lifecycle is never
+    /// stated as retired while it can still begin, so a renderer that lost
+    /// its reply keeps addressing it; it begins once the Stop ends the
+    /// capture before it (#141 re-check 5, item 1).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn conformance_a_start_behind_a_waiting_stop_is_never_retired_before_it_ends() {
+        capture_scenario("conformance-start-behind-stop", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let (a, b) = (id(1), id(2));
+            let mut trace = ConformanceTrace::start(&state);
+            let started = start_capture_impl(a, capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+            trace.reply(&started.snapshot);
+
+            let lifecycle = state.session_lifecycle.lock().await;
+            let stop_a = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(StopTarget::Command(after(a)), &state).await }
+            });
+            let mut turns = 0;
+            while shown_capture(&state) != capture_in(a, CapturePhase::Stopping) {
+                assert!(turns < 1_000, "the Stop is accepted before the lifecycle");
+                turns += 1;
+                tokio::task::yield_now().await;
+            }
+            let start_b = tokio::spawn({
+                let (state, app) = (Arc::clone(&state), app.clone());
+                async move { start_capture_impl(b, capture_requests(&["system"]), &state, &app).await }
+            });
+            let registered = || {
+                state
+                    .capture_manager
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .newest_capture_id()
+                    == b
+            };
+            while !registered() {
+                assert!(turns < 2_000, "the start registers behind the Stop");
+                turns += 1;
+                tokio::task::yield_now().await;
+            }
+            let behind = trace.read();
+            assert_eq!(
+                behind.capture_state(),
+                capture_in(a, CapturePhase::Stopping)
+            );
+            assert!(
+                behind.retired_through() < b,
+                "{:?} would say B can no longer begin",
+                behind.retired_through()
+            );
+
+            drop(lifecycle);
+            let stopped = stop_a.await.unwrap().expect("the Stop of A");
+            trace.reply(&stopped.snapshot);
+            let started = start_b.await.unwrap().expect("B begins after A ends");
+            let running = trace.reply(&started.snapshot);
+            assert_eq!(
+                running.capture_state(),
+                capture_in(b, CapturePhase::Running)
+            );
+            let stopped = stop(&state, b).await;
+            trace.reply(&stopped.snapshot);
+            assert_eq!(capture_lifecycle_rows(&state), (2, 2));
+            trace.settle("start-behind-a-waiting-stop", |_, _| true);
+        });
+    }
+
+    /// The snapshot says stopping from the moment the Stop is accepted: a
+    /// status read while the Stop still joins the capture's worker shows it
+    /// stopping, with transcription ended (#141 re-check 5, item 4).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_status_read_while_the_stop_joins_its_worker_shows_stopping() {
+        capture_scenario("stop-joins-stopping", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::ReadyThenHoldStop],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+            publish_test_transcription(&state);
+            let worker = controls.next_worker(SCRIPTED_BOUND);
+            let reader = std::thread::spawn({
+                let state = Arc::clone(&state);
+                move || {
+                    worker.wait_for(ScriptedEvent::StopObserved, SCRIPTED_BOUND);
+                    let during = state.status.snapshot();
+                    let capturing = *state.is_capturing.read().unwrap();
+                    let transcribing = state.is_transcribing.load(Ordering::SeqCst);
+                    worker.release();
+                    (during, capturing, transcribing)
+                }
+            });
+            let stopped = stop(&state, id(1)).await;
+            let (during, capturing, transcribing) = reader.join().unwrap();
+            assert_eq!(
+                during.capture_state(),
+                capture_in(id(1), CapturePhase::Stopping)
+            );
+            // Transcription stays on through the joins: it ends once the
+            // teardown has drained the audio queued for it.
+            assert!(during.transcription().is_some());
+            // Still capturing until the teardown joins the workers: the
+            // window hides to the tray and no rotation starts meanwhile.
+            assert!(capturing && transcribing);
+            assert_eq!(stopped.snapshot.transcription(), None);
+            assert_eq!(
+                stopped.snapshot.capture_state(),
+                capture_in(after(id(1)), CapturePhase::Idle)
+            );
+            assert_capture_idle(&state);
+        });
+    }
+
+    /// One capture-control command as a renderer (or a reloaded page's late
+    /// delivery) sends it.
+    #[derive(Debug, Clone)]
+    enum Delivery {
+        Attach(String),
+        Start(CaptureId),
+        Stop(StopTarget),
+        /// An ordered command that starts and ends nothing here (a New
+        /// Session refused, a transcription stop with none running): only
+        /// its admission.
+        Other(CaptureId),
+    }
+
+    async fn deliver(delivery: &Delivery, state: &AppState, app: &tauri::AppHandle) {
+        match delivery {
+            Delivery::Attach(realm) => {
+                let _ = capture_attach_impl(realm, state);
+            }
+            Delivery::Start(id) => {
+                let _ = start_capture_impl(*id, capture_requests(&["system"]), state, app).await;
+            }
+            Delivery::Stop(target) => {
+                let _ = stop_capture_impl(*target, state).await;
+            }
+            Delivery::Other(command) => {
+                let _ = admit(state, |manager| manager.admit_command(*command));
+            }
+        }
+    }
+
+    /// Everything a delivery could change: the snapshot (its revision too),
+    /// what the manager holds, the movement ledger, and what was published.
+    fn backend_state(
+        state: &AppState,
+    ) -> (
+        serde_json::Value,
+        CaptureState,
+        CaptureId,
+        (usize, usize),
+        usize,
+    ) {
+        let manager = state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let held = (manager.capture_state(), manager.retired_through());
+        drop(manager);
+        (
+            serde_json::to_value(state.status.snapshot()).unwrap(),
+            held.0,
+            held.1,
+            capture_lifecycle_rows(state),
+            state.status.recorded().len(),
+        )
+    }
+
+    /// A repeated or late delivery of any capture-control command changes
+    /// nothing: after every command, each earlier one is delivered again
+    /// (#141 re-check 5, item 3). Commands are numbered per attachment.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn every_command_delivered_again_after_every_later_one_changes_nothing() {
+        capture_scenario("replayed-capture-commands", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                (0..4).map(|_| ScriptedStart::Ready).collect(),
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            state.status.record();
+            let mut delivered: Vec<Delivery> = Vec::new();
+            let (realm_a, realm_b) = (fresh_realm(), fresh_realm());
+            let epoch_of = |realm: &str| capture_attach_impl(realm, &state).unwrap().epoch;
+            let commands = |epoch| {
+                let id = move |seq| CaptureId { epoch, seq };
+                vec![
+                    Delivery::Start(id(1)),
+                    Delivery::Stop(StopTarget::Command(id(2))),
+                    Delivery::Other(id(3)),
+                    Delivery::Start(id(4)),
+                    Delivery::Stop(StopTarget::Command(id(5))),
+                ]
+            };
+            let mut script = vec![Delivery::Attach(realm_a.clone())];
+            for step in 0.. {
+                if step == 1 {
+                    script = commands(epoch_of(&realm_a));
+                    script.push(Delivery::Attach(realm_b.clone()));
+                } else if step == 7 {
+                    script = commands(epoch_of(&realm_b));
+                } else if script.is_empty() {
+                    break;
+                }
+                let next = script.remove(0);
+                deliver(&next, &state, &app).await;
+                for earlier in delivered.clone() {
+                    let before = backend_state(&state);
+                    deliver(&earlier, &state, &app).await;
+                    assert_eq!(
+                        backend_state(&state),
+                        before,
+                        "{earlier:?} delivered again after {next:?}"
+                    );
+                }
+                delivered.push(next);
+            }
+            assert_eq!(delivered.len(), 12);
+            assert_eq!(capture_lifecycle_rows(&state), (4, 4));
+            assert_capture_idle(&state);
+        });
+    }
+
+    /// A command's first delivery can come after later commands of its
+    /// window. A Stop sent before start B, first delivered while B runs,
+    /// ends only what is numbered at or below it: B keeps running (#141
+    /// re-check 6, finding 1). A Stop overtaken by a later command that
+    /// started nothing still ends the capture it was sent to end.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_late_stop_ends_only_what_was_started_before_it() {
+        capture_scenario("late-first-stop", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            // The window pressed Stop (command 1, its reply lost), then
+            // Start B (command 2); Rust sees B first.
+            let late_stop = CaptureId { seq: 1, ..id(1) };
+            let b = after(late_stop);
+            start_capture_impl(b, capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("B starts");
+            let before = backend_state(&state);
+            let late = stop_capture_impl(StopTarget::Command(late_stop), &state)
+                .await
+                .expect("a late Stop is answered");
+            assert_eq!(late.outcome, StopOutcome::NotRunning);
+            assert_eq!(
+                late.snapshot.capture_state(),
+                capture_in(b, CapturePhase::Running)
+            );
+            assert_eq!(
+                backend_state(&state),
+                before,
+                "the late Stop changed nothing"
+            );
+            assert_capture_running(&state, b);
+
+            // Stop pressed after B (its reply lost), then a command that
+            // starts nothing (Stop Transcription), delivered first.
+            let stop_b = after(b);
+            assert!(matches!(
+                admit(&state, |manager| manager.admit_command(after(stop_b))),
+                Ok(crate::audio::capture::CommandAdmission::New)
+            ));
+            let stopped = stop_capture_impl(StopTarget::Command(stop_b), &state)
+                .await
+                .expect("the overtaken Stop runs");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_repeated_stop_and_a_repeated_attach_change_nothing() {
+        capture_scenario("stop-capture-repeated", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let realm = fresh_realm();
+            let attached = capture_attach_impl(&realm, &state).expect("attach");
+            let id = |seq| CaptureId {
+                epoch: attached.epoch,
+                seq,
+            };
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+
+            // The same realm's attach delivered again: same epoch, nothing
+            // fenced, and the capture is still adopted.
+            let again = capture_attach_impl(&realm, &state).expect("attach again");
+            assert_eq!(again.epoch, attached.epoch);
+            assert_eq!(
+                again.snapshot.capture_state(),
+                capture_in(id(1), CapturePhase::Running)
+            );
+            assert_capture_running(&state, id(1));
+
+            let first = stop(&state, id(1)).await;
+            let repeated = stop(&state, id(1)).await;
+            assert_eq!(first.outcome, StopOutcome::Stopped);
+            assert_eq!(repeated.outcome, StopOutcome::NotRunning);
+            assert_eq!(
+                repeated.snapshot.revision(),
+                first.snapshot.revision(),
+                "a repeated Stop publishes nothing"
+            );
+            assert_eq!(
+                repeated.snapshot.capture_state(),
+                capture_in(after(id(1)), CapturePhase::Idle)
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+
+            // The realm's next start is not fenced by the repeated attach.
+            start_capture_impl(id(3), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the realm starts again");
+            stop(&state, id(3)).await;
+            assert_eq!(capture_lifecycle_rows(&state), (2, 2));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn the_tray_stop_ends_what_the_backend_holds_with_no_renderer() {
+        capture_scenario("tray-stop", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::ReadyOnRelease],
+                SCRIPTED_BOUND,
+                STUCK_WORKER_BOUND,
+            );
+            let workers = controls.workers.clone();
+
+            // No renderer has ever attached: nothing to stop, and no error.
+            let idle = stop_capture_impl(test_stop_everything(&state), &state)
+                .await
+                .expect("an idle tray Stop");
+            assert_eq!(idle.outcome, StopOutcome::NotRunning);
+            assert_capture_idle(&state);
+
+            // A committed capture whose renderer is gone.
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap();
+            let stopped = stop_capture_impl(test_stop_everything(&state), &state)
+                .await
+                .expect("the tray Stop ends the capture");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            assert_eq!(
+                stopped.snapshot.capture_state(),
+                capture_in(id(1), CapturePhase::Idle)
+            );
+            // The snapshot names it as the capture that ended, committed, in
+            // its session: the window lands on that session from this alone.
+            assert_eq!(
+                stopped.snapshot.last_ended(),
+                Some(&events::EndedCapture {
+                    id: id(1),
+                    committed: true,
+                    session_id: state.current_session_id(),
+                })
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            state.status.record();
+
+            // A start still preparing is cancelled.
+            let (started, stopped) = tokio::join!(
+                start_capture_impl(id(2), capture_requests(&["system"]), &state, &app),
+                async {
+                    // The second spawned worker belongs to this start.
+                    let worker = tokio::task::spawn_blocking(move || {
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap();
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    let stopped = stop_capture_impl(test_stop_everything(&state), &state).await;
+                    worker.release();
+                    stopped
+                }
+            );
+            let failure = refused_start(started.unwrap_err(), id(2));
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(
+                stopped.expect("the tray Stop").outcome,
+                StopOutcome::Stopped
+            );
+            // It stopped uncommitted, so it never read as recording, and it
+            // ended uncommitted: nothing lands for it.
+            let recorded = state.status.recorded();
+            assert!(recorded.iter().any(|snapshot| snapshot.capture_state()
+                == CaptureState {
+                    id: id(2),
+                    phase: CapturePhase::Stopping,
+                    committed: false,
+                }));
+            assert!(
+                recorded
+                    .iter()
+                    .all(|snapshot| !snapshot.capture_state().committed),
+                "a start cancelled before it committed never records"
+            );
+            assert_eq!(
+                state
+                    .status
+                    .read(|status| status.last_ended().map(|ended| (ended.id, ended.committed))),
+                Some((id(2), false))
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+        });
+    }
+
+    /// A tray Stop takes its target when it is clicked: one clicked during A
+    /// that runs only once A ended and B started on the same source ends
+    /// nothing of B (#141 re-check 7, finding 3).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_delayed_tray_stop_ends_nothing_started_after_its_click() {
+        capture_scenario("tray-stop-click-target", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("A starts");
+            // The tray's Stop clicked twice during A: the first runs at once,
+            // the second only later.
+            let first = tray_stop_target(&state);
+            let second = tray_stop_target(&state);
+            let stopped = stop_capture_impl(first, &state)
+                .await
+                .expect("the first tray Stop");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("B starts on the same source");
+
+            let late = stop_capture_impl(second, &state)
+                .await
+                .expect("the delayed tray Stop");
+            assert_eq!(late.outcome, StopOutcome::NotRunning);
+            assert_capture_running(&state, id(2));
+            assert_eq!(capture_lifecycle_rows(&state), (2, 1));
+
+            stop(&state, id(3)).await;
+            assert_capture_idle(&state);
+        });
+    }
+
+    /// Yield to the scenario's other tasks until `reached`, within a bound
+    /// on the number of turns.
+    async fn yield_until(what: &str, mut reached: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if reached() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("never reached: {what}");
+    }
+
+    fn newest_capture_id(state: &AppState) -> CaptureId {
+        state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .newest_capture_id()
+    }
+
+    fn manager_retired_through(state: &AppState) -> CaptureId {
+        state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retired_through()
+    }
+
+    /// A tray Stop covers everything asked for when it is clicked: clicked
+    /// while A is stopping and Start B is registered behind it, it ends B
+    /// too, which never begins.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_tray_stop_ends_a_start_registered_before_its_click() {
+        capture_scenario("tray-stop-registered-start", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let (a, b) = (id(1), id(2));
+            start_capture_impl(a, capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("A starts");
+            // A's teardown is held behind the session lifecycle.
+            let lifecycle = state.session_lifecycle.lock().await;
+            let stop_a = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(StopTarget::Command(after(a)), &state).await }
+            });
+            yield_until("A stopping", || {
+                shown_capture(&state) == capture_in(a, CapturePhase::Stopping)
+            })
+            .await;
+            let start_b = tokio::spawn({
+                let (state, app) = (Arc::clone(&state), app.clone());
+                async move { start_capture_impl(b, capture_requests(&["system"]), &state, &app).await }
+            });
+            yield_until("B registered", || newest_capture_id(&state) == b).await;
+
+            let target = tray_stop_target(&state);
+            let tray = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(target, &state).await }
+            });
+            yield_until("the tray Stop cancels B", || {
+                manager_retired_through(&state) >= b
+            })
+            .await;
+            drop(lifecycle);
+
+            stop_a.await.unwrap().expect("the Stop of A");
+            let failure = refused_start(start_b.await.unwrap().unwrap_err(), b);
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(
+                tray.await.unwrap().expect("the tray Stop").outcome,
+                StopOutcome::Stopped
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            assert_eq!(controls.workers.try_iter().count(), 1, "B spawned nothing");
+        });
+    }
+
+    /// A Stop that cancels a start before it attempted any source reports
+    /// every source not attempted, not failed.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_cancelled_before_its_first_source_reports_none_attempted() {
+        capture_scenario("start-cancelled-before-prepare", |state, app| async move {
+            let controls = script_capture(&state, Vec::new(), SCRIPTED_BOUND, SCRIPTED_BOUND);
+            let start_id = attach(&state)(1);
+            // The start registers, then waits behind the session lifecycle.
+            let lifecycle = state.session_lifecycle.lock().await;
+            let start = tokio::spawn({
+                let (state, app) = (Arc::clone(&state), app.clone());
+                async move {
+                    start_capture_impl(
+                        start_id,
+                        capture_requests(&["system", "device:mic"]),
+                        &state,
+                        &app,
+                    )
+                    .await
+                }
+            });
+            yield_until("the start registered", || {
+                newest_capture_id(&state) == start_id
+            })
+            .await;
+            let stop = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { stop_capture_impl(StopTarget::Command(after(start_id)), &state).await }
+            });
+            yield_until("the Stop cancels the start", || {
+                manager_retired_through(&state) >= start_id
+            })
+            .await;
+            drop(lifecycle);
+
+            let failure = refused_start(start.await.unwrap().unwrap_err(), start_id);
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(failure.source_index, None);
+            assert_eq!(
+                failure.sources,
+                [
+                    CaptureSourceOutcome::NotAttempted,
+                    CaptureSourceOutcome::NotAttempted,
+                ]
+            );
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert_eq!(
+                stop.await.unwrap().expect("the Stop").outcome,
+                StopOutcome::Stopped
+            );
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (0, 0));
+        });
+    }
+
+    /// A Stop signals every source of the capture before it joins any: a
+    /// source slow to see Stop does not keep the others forwarding audio.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_signals_every_source_before_it_joins_any() {
+        // Well inside the join bound: a source signalled only once another
+        // source's join ended would see Stop only after this.
+        const SIGNAL_BOUND: Duration = Duration::from_secs(5);
+        capture_scenario("stop-signals-every-source", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::ReadyThenHoldStop,
+                    ScriptedStart::ReadyThenHoldStop,
+                ],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .expect("both sources start");
+            let workers = [
+                controls.next_worker(SCRIPTED_BOUND),
+                controls.next_worker(SCRIPTED_BOUND),
+            ];
+            // Each holds its exit, and so its join, until both saw Stop.
+            let observer = std::thread::spawn(move || {
+                for worker in &workers {
+                    worker.wait_for(ScriptedEvent::StopObserved, SIGNAL_BOUND);
+                }
+                for worker in &workers {
+                    worker.release();
+                }
+            });
+            let stopped = stop(&state, id(1)).await;
+            observer
+                .join()
+                .expect("both sources saw Stop before either exited");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            assert_capture_idle(&state);
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                0,
+                "both released workers were joined"
+            );
+        });
+    }
+
+    /// A Stop joins every source against one deadline: sources that hold
+    /// their exit cost one join bound, not one each, and are retired.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_joins_every_source_against_one_deadline() {
+        const JOIN_BUDGET: Duration = Duration::from_secs(1);
+        capture_scenario("stop-one-join-deadline", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::ReadyThenHoldStop,
+                    ScriptedStart::ReadyThenHoldStop,
+                ],
+                SCRIPTED_BOUND,
+                JOIN_BUDGET,
+            );
+            let id = attach(&state);
+            start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .expect("both sources start");
+            let workers = [
+                controls.next_worker(SCRIPTED_BOUND),
+                controls.next_worker(SCRIPTED_BOUND),
+            ];
+            let began = std::time::Instant::now();
+            let stopped = state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .stop_committed_through(after(id(1)));
+            let took = began.elapsed();
+            assert_eq!(stopped, Some(id(1)));
+            // Each would wait out a whole budget of its own one after the other.
+            assert!(took < JOIN_BUDGET * 2, "the joins took {took:?}");
+            assert_eq!(
+                state.capture_manager.lock().unwrap().retired_worker_count(),
+                2,
+                "both held workers were retired"
+            );
+            end_capture(&state, id(1), CaptureEnding::UserStop)
+                .await
+                .expect("the teardown");
+            assert_capture_idle(&state);
+            for worker in &workers {
+                worker.release();
+            }
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+        });
+    }
+
+    /// A start that commits leaves the previous end in place: it is running,
+    /// and never also reads as ended.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_committed_start_keeps_the_previous_end() {
+        capture_scenario("start-keeps-previous-end", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let last_ended = || state.capture_manager.lock().unwrap().last_ended();
+            let shown_ended = |snapshot: &PipelineStatus| {
+                snapshot
+                    .last_ended()
+                    .map(|ended| (ended.id, ended.committed))
+            };
+
+            let first = start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the first start");
+            assert_eq!(last_ended(), None);
+            assert_eq!(shown_ended(&first.snapshot), None);
+            stop(&state, id(1)).await;
+            let ended = Some((id(1), true));
+            assert_eq!(last_ended(), ended);
+
+            let second = start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the second start");
+            assert_eq!(last_ended(), ended);
+            assert_eq!(shown_ended(&second.snapshot), ended);
+            stop(&state, id(2)).await;
+            assert_eq!(last_ended(), Some((id(2), true)));
+        });
+    }
+
+    const REALTIME_MODES: [crate::audio::capture::RealtimeMode; 3] = [
+        crate::audio::capture::RealtimeMode::Gemini,
+        crate::audio::capture::RealtimeMode::Converse,
+        crate::audio::capture::RealtimeMode::OpenaiRealtime,
+    ];
+
+    async fn start_realtime(
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+        state: &AppState,
+        app: tauri::AppHandle,
+    ) -> AppResult<()> {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => start_gemini_impl(command, state, app).await,
+            RealtimeMode::Converse => start_converse_impl(command, state, app).await,
+            RealtimeMode::OpenaiRealtime => start_openai_realtime_impl(command, state, app).await,
+        }
+    }
+
+    async fn stop_realtime(
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+        state: &AppState,
+    ) -> AppResult<()> {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => stop_gemini_impl(command, state).await,
+            RealtimeMode::Converse => stop_converse_impl(command, state).await,
+            RealtimeMode::OpenaiRealtime => stop_openai_realtime_impl(command, state).await,
+        }
+    }
+
+    fn realtime_flag(
+        modes: &mut events::RealtimeModes,
+        mode: crate::audio::capture::RealtimeMode,
+    ) -> &mut bool {
+        use crate::audio::capture::RealtimeMode;
+        match mode {
+            RealtimeMode::Gemini => &mut modes.gemini,
+            RealtimeMode::Converse => &mut modes.converse,
+            RealtimeMode::OpenaiRealtime => &mut modes.openai_realtime,
+        }
+    }
+
+    fn realtime_on(state: &AppState, mode: crate::audio::capture::RealtimeMode) -> bool {
+        *realtime_flag(&mut state.status.read(|status| status.realtime()), mode)
+    }
+
+    /// Start `command` turned `mode` on, as a start that succeeded does
+    /// (every realtime provider route is deferred, so none can here).
+    fn turn_realtime_on(
+        state: &AppState,
+        mode: crate::audio::capture::RealtimeMode,
+        command: CaptureId,
+    ) {
+        admit(state, |manager| manager.admit_command(command)).expect("admitted");
+        mark_realtime_started(state, mode, command);
+        publish_test_realtime(state, |modes| *realtime_flag(modes, mode) = true);
+    }
+
+    /// Start (1) turned a mode on; Stop (2), sent after it, is delayed; Start
+    /// (3) is refused. Stop (2) then still ends what Start (1) turned on: a
+    /// refused start is not one that turned the mode on.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_late_realtime_stop_still_ends_the_mode_after_a_newer_start_was_refused() {
+        capture_scenario("realtime-refused-start", |state, app| async move {
+            let id = attach(&state);
+            for (n, mode) in (1..).zip(REALTIME_MODES) {
+                let running = id(n);
+                let late_stop = after(running);
+                let refused = after(late_stop);
+                turn_realtime_on(&state, mode, running);
+                let refusal = start_realtime(mode, refused, &state, app.clone()).await;
+                assert!(
+                    matches!(refusal, Err(AppError::ProviderDeferred { .. })),
+                    "{mode:?}: {refusal:?}"
+                );
+                stop_realtime(mode, late_stop, &state)
+                    .await
+                    .expect("the late stop");
+                assert!(!realtime_on(&state, mode), "{mode:?} kept running");
+            }
+        });
+    }
+
+    /// A realtime stop decides under the session lifecycle: a start sent
+    /// after it that turned the mode on while the stop waited keeps running.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_realtime_stop_leaves_a_mode_a_newer_start_turned_on_while_it_waited() {
+        capture_scenario("realtime-stop-recheck", |state, _app| async move {
+            let id = attach(&state);
+            for (n, mode) in (1..).zip(REALTIME_MODES) {
+                let stop_command = id(n);
+                let newer_start = after(stop_command);
+                // A realtime start holds the lifecycle until its outcome.
+                let lifecycle = state.session_lifecycle.lock().await;
+                let stop = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    async move { stop_realtime(mode, stop_command, &state).await }
+                });
+                yield_until("the stop admitted", || {
+                    newest_capture_id(&state) == stop_command
+                })
+                .await;
+                turn_realtime_on(&state, mode, newer_start);
+                drop(lifecycle);
+                stop.await.unwrap().expect("the stop");
+                assert!(realtime_on(&state, mode), "{mode:?} was stopped");
+                // A stop sent after that start ends it.
+                stop_realtime(mode, after(newer_start), &state)
+                    .await
+                    .expect("the next stop");
+                assert!(!realtime_on(&state, mode), "{mode:?} kept running");
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_capture_error_names_the_source_kind_and_never_the_selection_string() {
+        const SELECTION: &str = "app-name:CanaryMeetingApp";
+        capture_scenario("capture-error-kind", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::ReadyThenPanic],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let (error_tx, error_rx) = crossbeam_channel::unbounded();
+            let listener = app.listen_any(events::CAPTURE_ERROR, move |event| {
+                let _ = error_tx.send(event.payload().to_string());
+            });
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&[SELECTION]), &state, &app)
+                .await
+                .unwrap();
+            controls.next_worker(SCRIPTED_BOUND).lose_stream();
+            let (source_id, finished) = controls
+                .exit_requests
+                .recv_timeout(SCRIPTED_BOUND)
+                .expect("the panic requests reconciliation");
+            let payload: serde_json::Value = serde_json::from_str(
+                &error_rx
+                    .recv_timeout(SCRIPTED_BOUND)
+                    .expect("a capture-error event"),
+            )
+            .unwrap();
+            app.unlisten(listener);
+            assert_eq!(
+                payload,
+                serde_json::json!({
+                    "capture_id": { "epoch": id(1).epoch, "seq": id(1).seq },
+                    "source_kind": "application",
+                    "error": "capture thread panicked",
+                    "recoverable": false,
+                })
+            );
+            assert!(!payload.to_string().contains("CanaryMeetingApp"));
+
+            reconcile_lost_capture_source(&source_id, &finished, &state)
+                .await
+                .unwrap();
+            assert_capture_idle(&state);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_older_than_an_executed_command_is_refused_before_anything_is_prepared() {
+        capture_scenario("start-capture-watermarks", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let refused = |error: AppError, seq: u64| {
+                let stale = stale_refusal(error);
+                assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+                assert!(stale.snapshot.retired_through() >= id(seq));
+            };
+
+            // Sent before a Stop that already executed.
+            stop(&state, id(5)).await;
+            for seq in [3, 5] {
+                refused(
+                    start_capture_impl(id(seq), capture_requests(&["system"]), &state, &app)
+                        .await
+                        .unwrap_err(),
+                    seq,
+                );
+            }
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert!(state.pipeline_thread.lock().unwrap().is_none());
+
+            start_capture_impl(id(6), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("newer than every executed command");
+            assert_eq!(controls.workers.try_iter().count(), 1);
+            // While it runs: the live id itself is a repeated delivery, an
+            // older one is refused.
+            assert_eq!(
+                start_capture_impl(id(6), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .expect("a repeated delivery of the live start")
+                    .outcome,
+                StartOutcome::Repeated
+            );
+            let stale = stale_refusal(
+                start_capture_impl(id(4), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+            assert_eq!(
+                stale.snapshot.capture_state(),
+                capture_in(id(6), CapturePhase::Running)
+            );
+            assert!(controls.workers.try_recv().is_err(), "no worker spawned");
+            assert_capture_running(&state, id(6));
+            stop(&state, id(6)).await;
+            assert_capture_idle(&state);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn attach_cancels_a_pending_start_and_a_committed_capture_survives_it() {
+        capture_scenario("start-capture-attach", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![
+                    ScriptedStart::Ready,
+                    ScriptedStart::Hang,
+                    ScriptedStart::Ready,
+                ],
+                SCRIPTED_BOUND,
+                STUCK_WORKER_BOUND,
+            );
+            let workers = controls.workers.clone();
+            let old = attach(&state);
+
+            // A reload while the old page's start is pending.
+            let (started, (stuck, new)) = tokio::join!(
+                start_capture_impl(
+                    old(1),
+                    capture_requests(&["system", "device:mic"]),
+                    &state,
+                    &app
+                ),
+                async {
+                    let stuck = tokio::task::spawn_blocking(move || {
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap();
+                        workers.recv_timeout(SCRIPTED_BOUND).unwrap()
+                    })
+                    .await
+                    .unwrap();
+                    (stuck, attach(&state))
+                }
+            );
+            let failure = refused_start(started.unwrap_err(), old(1));
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_capture_idle(&state);
+            stuck.release();
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .join_retired_workers(SCRIPTED_BOUND);
+
+            // The new page starts; then it reloads too.
+            start_capture_impl(new(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the new page's start acknowledges");
+            let reloaded = capture_attach_impl(&fresh_realm(), &state).expect("attach");
+            assert_eq!(
+                reloaded.snapshot.capture_state(),
+                capture_in(new(1), CapturePhase::Running)
+            );
+            assert_capture_running(&state, new(1));
+            // The reloaded page adopts the capture and stops it under its own
+            // floor, which is above every id of the earlier pages.
+            let floor = CaptureId {
+                epoch: reloaded.epoch,
+                seq: 0,
+            };
+            stop(&state, floor).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn one_source_of_several_dying_keeps_the_capture_running() {
+        capture_scenario("start-capture-one-source-lost", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(
+                id(1),
+                capture_requests(&["system", "device:mic"]),
+                &state,
+                &app,
+            )
+            .await
+            .unwrap();
+            let _system = controls.next_worker(SCRIPTED_BOUND);
+            controls.next_worker(SCRIPTED_BOUND).lose_stream();
+            let (source_id, finished) = controls
+                .exit_requests
+                .recv_timeout(SCRIPTED_BOUND)
+                .expect("a lost stream requests reconciliation");
+            reconcile_lost_capture_source(&source_id, &finished, &state)
+                .await
+                .unwrap();
+
+            assert_capture_running(&state, id(1));
+            assert_eq!(
+                acknowledged_capture(&state, "refused").unwrap().sources,
+                ["system"]
+            );
+            assert_eq!(capture_lifecycle_rows(&state), (1, 0));
+            stop(&state, id(1)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_whose_cleanup_fails_reports_the_ended_capture() {
+        capture_scenario("stop-capture-cleanup-failure", |state, _app| async move {
+            // A committed source with no audio pipeline to answer the Stop's
+            // session reset: the teardown runs, but not cleanly.
+            {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                publish_capture_state(&state.status, &manager, |_| false);
+            }
+            let error = stop_capture_impl(test_stop_everything(&state), &state)
+                .await
+                .unwrap_err();
+            let AppError::CaptureStopFailed(failure) = &error else {
+                panic!("expected a capture stop failure, got {error:?}");
+            };
+            assert_eq!(failure.snapshot.capture_state().phase, CapturePhase::Idle);
+            assert_eq!(
+                serde_json::to_value(&error).unwrap()["code"],
+                "capture_stop_failed"
+            );
+            assert_capture_idle(&state);
+        });
+    }
+
+    /// A manager with a registered start whose `sources` were prepared by
+    /// scripted workers, all of them Ready.
+    fn prepared_scripted_start(
+        scripts: Vec<ScriptedStart>,
+        sources: &[&str],
+        join_timeout: Duration,
+    ) -> (
+        crate::audio::AudioCaptureManager,
+        CaptureId,
+        crate::audio::capture::PreparedCaptures,
+        ScriptedControls,
+    ) {
+        let mut manager = crate::audio::AudioCaptureManager::new();
+        let (pipeline_tx, _pipeline_rx) = crossbeam_channel::bounded(4);
+        let (hooks, controls) = scripted_hooks(scripts, SCRIPTED_BOUND, join_timeout);
+        manager.set_worker_hooks(hooks);
+        let epoch = manager.attach("realm-a").unwrap();
+        let crate::audio::capture::CaptureRegistration::Registered(ticket) = manager
+            .register_capture_start(CaptureId { epoch, seq: 1 })
+            .unwrap()
+        else {
+            panic!("a new start registers");
+        };
+        let requests = sources
+            .iter()
+            .map(|source_id| crate::audio::capture::CaptureSourceStart {
+                source_id: source_id.to_string(),
+                target: parse_capture_target(source_id).unwrap(),
+                descriptor: None,
+            })
+            .collect();
+        let prepared = crate::audio::capture::prepare_capture_sources(
+            &ticket,
+            requests,
+            pipeline_tx,
+            crate::speech::shared_test_app_handle(),
+            crate::status::StatusAuthority::detached(),
+            48_000,
+            1,
+        )
+        .unwrap_or_else(|_| panic!("every source becomes ready"));
+        (manager, ticket.id, prepared, controls)
+    }
+
+    fn commit_refusal(error: crate::audio::capture::CaptureCommitError<()>) -> CaptureStartFailure {
+        match error {
+            crate::audio::capture::CaptureCommitError::Refused(failure) => failure,
+            crate::audio::capture::CaptureCommitError::Record(()) => {
+                panic!("expected a refusal, got a record failure")
+            }
+        }
+    }
+
+    /// The movement-ledger session a manager-level commit records under.
+    const LEDGER_SESSION: &str = "ledger-session";
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_cancel_that_lands_once_every_source_is_ready_stops_them_all_at_commit() {
+        run_bounded("commit-cancel-once-ready", CAPTURE_SCENARIO_BOUND, || {
+            let (mut manager, id, prepared, controls) = prepared_scripted_start(
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                &["system", "device:mic"],
+                SCRIPTED_BOUND,
+            );
+
+            assert!(manager.cancel_through(id));
+            let recorded = std::cell::Cell::new(false);
+            let failure = commit_refusal(
+                manager
+                    .commit_prepared_captures(
+                        id,
+                        prepared,
+                        LEDGER_SESSION,
+                        || {
+                            recorded.set(true);
+                            Ok(())
+                        },
+                        || panic!("no row to close"),
+                    )
+                    .unwrap_err(),
+            );
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(failure.sources, [CaptureSourceOutcome::RolledBack; 2]);
+            assert!(!recorded.get(), "a refused start records no lifecycle row");
+            assert_eq!(manager.owned_capture_count(), 0);
+            assert_eq!(manager.retired_worker_count(), 0);
+            assert_eq!(controls.workers.try_iter().count(), 2);
+            assert!(controls.exit_requests.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_source_lost_between_ready_and_commit_fails_the_commit_before_any_release() {
+        run_bounded("commit-source-lost", CAPTURE_SCENARIO_BOUND, || {
+            let (mut manager, id, prepared, controls) = prepared_scripted_start(
+                vec![ScriptedStart::Ready, ScriptedStart::ReadyThenExit],
+                &["system", "device:mic"],
+                SCRIPTED_BOUND,
+            );
+
+            let _first = controls.next_worker(SCRIPTED_BOUND);
+            let second = controls.next_worker(SCRIPTED_BOUND);
+            second.lose_stream();
+            second.wait_for(ScriptedEvent::Lost, SCRIPTED_BOUND);
+            let recorded = std::cell::Cell::new(false);
+            let failure = commit_refusal(
+                manager
+                    .commit_prepared_captures(
+                        id,
+                        prepared,
+                        LEDGER_SESSION,
+                        || {
+                            recorded.set(true);
+                            Ok(())
+                        },
+                        || panic!("no row to close"),
+                    )
+                    .unwrap_err(),
+            );
+            assert_eq!(failure.reason, CaptureFailureReason::WorkerExited);
+            assert_eq!(failure.source_index, Some(1));
+            assert_eq!(
+                failure.sources,
+                [
+                    CaptureSourceOutcome::RolledBack,
+                    CaptureSourceOutcome::Failed {
+                        reason: CaptureFailureReason::WorkerExited
+                    },
+                ]
+            );
+            assert!(
+                !recorded.get(),
+                "no row for an aggregate that never committed"
+            );
+            assert_eq!(manager.owned_capture_count(), 0);
+            assert!(manager.acknowledged_capture().is_none());
+            assert_eq!(manager.retired_worker_count(), 0, "both workers joined");
+            assert!(
+                controls.exit_requests.try_recv().is_err(),
+                "an unreleased worker is not a lost stream"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_member_that_dies_while_the_start_row_is_recorded_fails_the_start_before_release() {
+        run_bounded("commit-member-dies", CAPTURE_SCENARIO_BOUND, || {
+            for closing_row_written in [true, false] {
+                let (mut manager, id, prepared, controls) = prepared_scripted_start(
+                    vec![ScriptedStart::Ready, ScriptedStart::ReadyThenExit],
+                    &["system", "device:mic"],
+                    SCRIPTED_BOUND,
+                );
+                let _first = controls.next_worker(SCRIPTED_BOUND);
+                let second = controls.next_worker(SCRIPTED_BOUND);
+
+                let closed = std::cell::Cell::new(0);
+                let failure = commit_refusal(
+                    manager
+                        .commit_prepared_captures(
+                            id,
+                            prepared,
+                            LEDGER_SESSION,
+                            // The device disappears while the row is written.
+                            || {
+                                second.lose_stream();
+                                second.wait_for(ScriptedEvent::Lost, SCRIPTED_BOUND);
+                                Ok(())
+                            },
+                            || {
+                                closed.set(closed.get() + 1);
+                                closing_row_written
+                            },
+                        )
+                        .unwrap_err(),
+                );
+                assert_eq!(failure.reason, CaptureFailureReason::WorkerExited);
+                assert_eq!(failure.source_index, Some(1));
+                assert_eq!(
+                    failure.sources,
+                    [
+                        CaptureSourceOutcome::RolledBack,
+                        CaptureSourceOutcome::Failed {
+                            reason: CaptureFailureReason::WorkerExited
+                        },
+                    ]
+                );
+                assert_eq!(closed.get(), 1, "the written Started row is closed once");
+                assert_eq!(manager.owned_capture_count(), 0);
+                assert!(manager.acknowledged_capture().is_none());
+                assert_eq!(manager.retired_worker_count(), 0, "both workers joined");
+                assert!(
+                    controls.exit_requests.try_recv().is_err(),
+                    "a start that never released is not a lost stream"
+                );
+                assert_eq!(
+                    manager.take_uncertain_capture_start(),
+                    (!closing_row_written).then(|| LEDGER_SESSION.to_string()),
+                    "only a failed closing row leaves the start uncertain"
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_worker_that_stopped_waiting_and_wedged_fails_the_commit_without_blocking_it() {
+        run_bounded("commit-abandoned-wedged", CAPTURE_SCENARIO_BOUND, || {
+            let (mut manager, id, prepared, controls) = prepared_scripted_start(
+                vec![ScriptedStart::AbandonThenWedge],
+                &["system"],
+                STUCK_WORKER_BOUND,
+            );
+
+            let worker = controls.next_worker(SCRIPTED_BOUND);
+            worker.wait_for(ScriptedEvent::Abandoned, SCRIPTED_BOUND);
+            // The worker's teardown is wedged: the commit must neither wait on
+            // it nor record anything.
+            let recorded = std::cell::Cell::new(false);
+            let failure = commit_refusal(
+                manager
+                    .commit_prepared_captures(
+                        id,
+                        prepared,
+                        LEDGER_SESSION,
+                        || {
+                            recorded.set(true);
+                            Ok(())
+                        },
+                        || panic!("no row to close"),
+                    )
+                    .unwrap_err(),
+            );
+            assert_eq!(failure.reason, CaptureFailureReason::WorkerExited);
+            assert_eq!(failure.source_index, Some(0));
+            assert!(!recorded.get());
+            assert_eq!(manager.owned_capture_count(), 0);
+            assert_eq!(
+                manager.retired_worker_count(),
+                1,
+                "the wedged worker fences the next start"
+            );
+            assert_eq!(
+                manager.validate_capture_start(),
+                Err(CaptureFailureReason::PreviousCaptureStopping)
+            );
+
+            worker.release();
+            manager.join_retired_workers(SCRIPTED_BOUND);
+            assert_eq!(manager.validate_capture_start(), Ok(()));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_row_that_fails_to_record_stops_every_worker_and_closes_nothing() {
+        run_bounded("commit-start-row-fails", CAPTURE_SCENARIO_BOUND, || {
+            let (mut manager, id, prepared, controls) = prepared_scripted_start(
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                &["system", "device:mic"],
+                SCRIPTED_BOUND,
+            );
+
+            let error = manager
+                .commit_prepared_captures(
+                    id,
+                    prepared,
+                    LEDGER_SESSION,
+                    || Err::<(), _>("disk full"),
+                    || panic!("a Started row not known to be written is never closed blindly"),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::audio::capture::CaptureCommitError::Record("disk full")
+            ));
+            assert_eq!(manager.owned_capture_count(), 0);
+            assert!(manager.acknowledged_capture().is_none());
+            assert_eq!(manager.retired_worker_count(), 0);
+            assert!(controls.exit_requests.try_recv().is_err());
+            assert_eq!(
+                manager.take_uncertain_capture_start().as_deref(),
+                Some(LEDGER_SESSION),
+                "the next start resolves the uncertain row"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_start_row_that_fails_to_append_leaves_no_orphan_stop_on_the_ledger() {
+        capture_scenario("start-capture-append-failure", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            let ledger = crate::persistence::data_movement_ledger_path(&state.current_session_id())
+                .expect("a movement ledger path");
+            // A directory where the ledger file belongs: every append and
+            // every read fails.
+            std::fs::create_dir_all(&ledger).unwrap();
+
+            let error = start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AppError::Unknown(message) if message == "Failed to record the capture start"),
+                "{error:?}"
+            );
+            assert_capture_idle(&state);
+            // The next start must resolve that row first; the ledger is still
+            // unreadable, so it refuses before preparing anything.
+            let unresolved = start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&unresolved, AppError::Unknown(message) if message == "Failed to record the capture start"),
+                "{unresolved:?}"
+            );
+            assert_eq!(
+                controls.workers.try_iter().count(),
+                1,
+                "the unresolved start spawned no worker"
+            );
+
+            std::fs::remove_dir_all(&ledger).unwrap();
+            // Readable again: no Started row reached it, so nothing is closed,
+            // and this start records its own row.
+            start_capture_impl(id(3), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the start succeeds once the ledger is writable");
+            assert_eq!(
+                capture_lifecycle_sequence(&state),
+                [true],
+                "no orphan Stopped row"
+            );
+            stop(&state, id(3)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_sequence(&state), [true, false]);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn an_uncertain_start_row_on_the_ledger_is_closed_before_the_next_start_records() {
+        capture_scenario("start-capture-uncertain-row", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            // A previous start's Started row reached the ledger although its
+            // append reported a failure.
+            append_capture_lifecycle_movement(
+                &state,
+                crate::persistence::DataMovementEventType::CaptureStarted,
+            )
+            .unwrap();
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .mark_capture_start_uncertain(state.current_session_id());
+
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("the start closes the uncertain row, then acknowledges");
+            assert_eq!(
+                capture_lifecycle_sequence(&state),
+                [true, false, true],
+                "the uncertain row is closed before this start's own"
+            );
+            assert!(
+                state
+                    .capture_manager
+                    .lock()
+                    .unwrap()
+                    .take_uncertain_capture_start()
+                    .is_none()
+            );
+            stop(&state, id(1)).await;
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (2, 2));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_stop_after_every_source_is_ready_leaves_no_lifecycle_row() {
+        capture_scenario("start-capture-late-cancel", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::ReadyOnRelease],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+
+            // Another thread holds the manager lock (preparing never takes it)
+            // across the last Ready report, then cancels under it. The
+            // command's commit needs this lock, so it runs only after the
+            // cancel.
+            let manager = Arc::clone(&state.capture_manager);
+            let start = id(1);
+            let canceller = std::thread::spawn(move || {
+                let _first = controls.next_worker(SCRIPTED_BOUND);
+                let second = controls.next_worker(SCRIPTED_BOUND);
+                let mut guard = manager.lock().unwrap();
+                second.release();
+                second.wait_for(ScriptedEvent::Reported, SCRIPTED_BOUND);
+                assert!(guard.cancel_through(start));
+            });
+            let failure = refused_start(
+                start_capture_impl(
+                    id(1),
+                    capture_requests(&["system", "device:mic"]),
+                    &state,
+                    &app,
+                )
+                .await
+                .unwrap_err(),
+                id(1),
+            );
+            canceller.join().unwrap();
+
+            assert_eq!(failure.reason, CaptureFailureReason::Cancelled);
+            assert_eq!(failure.sources, [CaptureSourceOutcome::RolledBack; 2]);
+            assert_capture_idle(&state);
+            assert_eq!(
+                capture_lifecycle_rows(&state),
+                (0, 0),
+                "a start refused at commit writes no lifecycle row"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_second_start_is_refused_without_disturbing_the_running_capture() {
+        capture_scenario("start-capture-double-start", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+
+            // Two concurrent starts: the second is refused at registration.
+            let (first, concurrent) = tokio::join!(
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app),
+                start_capture_impl(id(2), capture_requests(&["device:mic"]), &state, &app),
+            );
+            first.expect("the first start acknowledges");
+            let concurrent = refused_start(concurrent.unwrap_err(), id(2));
+            assert_eq!(concurrent.reason, CaptureFailureReason::AlreadyRunning);
+
+            // A start while capturing is refused before any side effect.
+            let later = refused_start(
+                start_capture_impl(id(3), capture_requests(&["device:mic"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+                id(3),
+            );
+            assert_eq!(later.reason, CaptureFailureReason::AlreadyRunning);
+            assert_eq!(later.source_index, None);
+            assert_capture_running(&state, id(1));
+            assert_eq!(
+                acknowledged_capture(&state, "refused").unwrap().sources,
+                ["system"]
+            );
+            assert_eq!(controls.workers.try_iter().count(), 1);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 0));
+
+            stop(&state, id(3)).await;
+            assert_capture_idle(&state);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_device_that_disappears_after_acknowledgement_is_reconciled_to_idle() {
+        capture_scenario("start-capture-device-lost", |state, app| async move {
+            let controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["device:mic"]), &state, &app)
+                .await
+                .unwrap();
+
+            controls.next_worker(SCRIPTED_BOUND).lose_stream();
+            let (source_id, finished) = controls
+                .exit_requests
+                .recv_timeout(SCRIPTED_BOUND)
+                .expect("a lost stream requests reconciliation");
+            assert_eq!(source_id, "device:mic");
+            // Until reconciliation runs, nothing may attach to the dead capture,
+            // and no new capture may start over it.
+            assert!(acknowledged_capture(&state, "refused").is_err());
+            let fenced = refused_start(
+                start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .unwrap_err(),
+                id(2),
+            );
+            assert_eq!(
+                fenced.reason,
+                CaptureFailureReason::PreviousCaptureReconciling
+            );
+
+            reconcile_lost_capture_source(&source_id, &finished, &state)
+                .await
+                .unwrap();
+            assert_capture_idle(&state);
+            assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            assert!(
+                controls.exit_requests.try_recv().is_err(),
+                "reconciliation is requested once"
+            );
+        });
+    }
+
+    /// The transcription start a capture start's continuation chains carries
+    /// that capture's id, and is refused once another capture replaced it.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn transcription_chained_to_a_replaced_capture_is_refused() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("transcribe-replaced-capture");
+        let _guard = HomeGuard::set(&dir);
+        run_bounded("transcribe-replaced", CAPTURE_SCENARIO_BOUND, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a scenario runtime");
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let app = crate::speech::shared_test_app_handle();
+            runtime.block_on(async {
+                let state = manager.state::<AppState>();
+                // Settings that pass the transcription product gate, so the
+                // refusal below is the capture check's.
+                {
+                    let mut settings = state.app_settings.write().unwrap();
+                    settings.privacy_mode = crate::settings::PrivacyMode::ByokCloud;
+                    settings.asr_provider = crate::settings::AsrProvider::DeepgramStreaming {
+                        api_key: "fixture".into(),
+                        model: "nova-3".into(),
+                        enable_diarization: true,
+                        endpointing_ms: 300,
+                        utterance_end_ms: 1000,
+                        vad_events: true,
+                        eot_threshold: 0.5,
+                        eager_eot_threshold: 0.0,
+                        eot_timeout_ms: 0,
+                        max_speakers: 2,
+                        keyterms: vec![],
+                    };
+                }
+                let _controls = script_capture(
+                    state.inner(),
+                    vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                let id = attach(state.inner());
+                start_capture_impl(id(1), capture_requests(&["system"]), state.inner(), &app)
+                    .await
+                    .unwrap();
+                stop(state.inner(), id(1)).await;
+                start_capture_impl(id(2), capture_requests(&["system"]), state.inner(), &app)
+                    .await
+                    .unwrap();
+
+                let refused = start_transcribe(
+                    id(1),
+                    next_command(state.inner()),
+                    manager.state::<AppState>(),
+                    app.clone(),
+                )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&refused, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::CaptureNotRunning),
+                    "{refused:?}"
+                );
+                assert!(!state.is_transcribing.load(Ordering::SeqCst));
+                assert!(state.speech_processor_thread.lock().unwrap().is_none());
+                assert_capture_running(state.inner(), id(2));
+
+                stop(state.inner(), id(2)).await;
+                drain_test_writers(state.inner());
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Transcription can attach in the instant after the last source's
+    /// final check passed and before it activates (accepted, bounded): the
+    /// dead source's reconciliation, which waits for the same lifecycle
+    /// lock, then tears transcription down.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn transcription_that_attaches_as_the_last_source_dies_is_torn_down_by_reconciliation() {
+        const ATTACHING: &str = "Transcription attaching to the acknowledged capture";
+        fn attaching_records() -> usize {
+            crate::test_log_capture::process_records()
+                .iter()
+                .filter(|record| record.message == ATTACHING)
+                .count()
+        }
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("transcribe-attach-as-source-dies");
+        let _guard = HomeGuard::set(&dir);
+        run_bounded("transcribe-source-dies", CAPTURE_SCENARIO_BOUND, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a scenario runtime");
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let app = crate::speech::shared_test_app_handle();
+            runtime.block_on(async {
+                let state = manager.state::<AppState>();
+                {
+                    let mut settings = state.app_settings.write().unwrap();
+                    settings.privacy_mode = crate::settings::PrivacyMode::ByokCloud;
+                    settings.asr_provider = crate::settings::AsrProvider::DeepgramStreaming {
+                        api_key: "fixture".into(),
+                        model: "nova-3".into(),
+                        enable_diarization: true,
+                        endpointing_ms: 300,
+                        utterance_end_ms: 1000,
+                        vad_events: true,
+                        eot_threshold: 0.5,
+                        eager_eot_threshold: 0.0,
+                        eot_timeout_ms: 0,
+                        max_speakers: 2,
+                        keyterms: vec![],
+                    };
+                    settings.llm_provider = crate::settings::LlmProvider::Api {
+                        endpoint: crate::settings::CEREBRAS_BASE_URL.into(),
+                        api_key: "fixture".into(),
+                        model: audio_graph_provider_registry::CEREBRAS_DEFAULT_MODEL.into(),
+                    };
+                }
+                let controls = script_capture(
+                    state.inner(),
+                    vec![ScriptedStart::Ready],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                let id = attach(state.inner());
+                start_capture_impl(id(1), capture_requests(&["system"]), state.inner(), &app)
+                    .await
+                    .expect("the capture acknowledges");
+                let worker = controls.next_worker(SCRIPTED_BOUND);
+                // Stand in for the audio consumer while the real Start runs.
+                *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
+                crate::test_log_capture::install();
+                let before = attaching_records();
+
+                // Hold the scheduler lock the command takes right after its
+                // final capture check; lose the source once that check passed,
+                // and release the lock once the loss was reported.
+                let schedulers = state.projection_schedulers.clone();
+                let exit_requests = controls.exit_requests.clone();
+                let (held_tx, held) = std::sync::mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _schedulers = schedulers.lock().unwrap();
+                    held_tx.send(()).unwrap();
+                    let deadline = std::time::Instant::now() + SCRIPTED_BOUND;
+                    while attaching_records() == before {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "transcription never passed its final capture check"
+                        );
+                        std::thread::yield_now();
+                    }
+                    worker.lose_stream();
+                    exit_requests
+                        .recv_timeout(SCRIPTED_BOUND)
+                        .expect("the lost stream requests reconciliation")
+                });
+                held.recv_timeout(SCRIPTED_BOUND).unwrap();
+
+                start_transcribe(
+                    id(1),
+                    next_command(state.inner()),
+                    manager.state::<AppState>(),
+                    app.clone(),
+                )
+                .await
+                .expect("transcription attached before the loss was observed");
+                let (source_id, finished) = holder.join().unwrap();
+                assert_eq!(source_id, "system");
+                assert!(state.is_transcribing.load(Ordering::SeqCst));
+
+                // The dead source's reconciliation tears transcription down.
+                reconcile_lost_capture_source(&source_id, &finished, state.inner())
+                    .await
+                    .unwrap();
+                assert!(state.speech_processor_thread.lock().unwrap().is_none());
+                assert_capture_idle(state.inner());
+                assert_eq!(capture_lifecycle_rows(state.inner()), (1, 1));
+                drain_test_writers(state.inner());
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_an_acknowledged_live_source_opens_the_capture_gate() {
+        let state = AppState::new();
+        // The bare flag with no committed source is a phantom.
+        publish_test_capture(&state, CapturePhase::Running);
+        assert!(acknowledged_capture(&state, "refused").is_err());
+        let finished = state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .insert_synthetic_handle("system", false);
+        assert_eq!(
+            acknowledged_capture(&state, "refused").unwrap().sources,
+            ["system"]
+        );
+        // A dead source awaiting reconciliation closes the gate again.
+        finished.store(true, Ordering::SeqCst);
+        let refused = acknowledged_capture(&state, "refused").unwrap_err();
+        assert!(matches!(refused, AppError::SessionInvalid { ref reason } if reason == "refused"));
+        // A live source with the flag cleared is not Running either.
+        state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .insert_synthetic_handle("device:mic", false);
+        publish_test_capture(&state, CapturePhase::Idle);
+        assert!(acknowledged_capture(&state, "refused").is_err());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     #[cfg_attr(
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
-    // `_lock` is deliberately held across `.await`s to serialize process-global
-    // HOME mutation across tests on the single-threaded runtime.
+    // `_lock` and the client-cache guard are deliberately held across the
+    // command's first poll: the guard parks it inside the LLM client sync.
     #[allow(clippy::await_holding_lock)]
-    async fn start_capture_rejects_duplicate_live_source_without_side_effects() {
+    async fn start_transcribe_refuses_a_capture_lost_between_its_two_checks() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("start-capture-duplicate-live-source");
+        let dir = unique_tempdir("transcribe-capture-lost");
         let _guard = HomeGuard::set(&dir);
-
-        let state = AppState::new();
-        let app_handle = crate::speech::shared_test_app_handle();
-        state
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        let finished = state
             .capture_manager
             .lock()
-            .expect("capture manager")
+            .unwrap()
             .insert_synthetic_handle("system", false);
+        publish_manager_capture(&state);
+        state.projection_lane_stopping.store(true, Ordering::SeqCst);
+        {
+            let mut settings = state.app_settings.write().unwrap();
+            settings.privacy_mode = crate::settings::PrivacyMode::ByokCloud;
+            settings.asr_provider = crate::settings::AsrProvider::DeepgramStreaming {
+                api_key: "fixture".into(),
+                model: "nova-3".into(),
+                enable_diarization: true,
+                endpointing_ms: 300,
+                utterance_end_ms: 1000,
+                vad_events: true,
+                eot_threshold: 0.5,
+                eager_eot_threshold: 0.0,
+                eot_timeout_ms: 0,
+                max_speakers: 2,
+                keyterms: vec![],
+            };
+            settings.llm_provider = crate::settings::LlmProvider::Api {
+                endpoint: crate::settings::CEREBRAS_BASE_URL.into(),
+                api_key: "fixture".into(),
+                model: audio_graph_provider_registry::CEREBRAS_DEFAULT_MODEL.into(),
+            };
+        }
 
-        let (status_tx, status_rx) = std::sync::mpsc::channel();
-        let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
-            if let Ok(payload) = serde_json::from_str::<PipelineStatus>(event.payload()) {
-                let _ = status_tx.send(payload);
-            }
-        });
-
-        let err = start_capture_impl("system".to_string(), None, None, &state, &app_handle)
+        let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
+        let mut start = std::pin::pin!(start_transcribe(
+            capture_id,
+            next_command(&state),
+            manager.state::<AppState>(),
+            app.clone()
+        ));
+        {
+            // The sync locks this cache on a blocking thread, so the first
+            // poll runs the first capture check and preflight, then parks.
+            let _client_cache = state.api_client.lock().unwrap();
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(start.as_mut().poll(cx))).await;
+            assert!(first.is_pending(), "the command parks in the client sync");
+            // The source dies in that window; its reconciliation would wait
+            // for the lifecycle lock this command holds.
+            finished.store(true, Ordering::SeqCst);
+        }
+        let error = tokio::time::timeout(SCRIPTED_BOUND, start)
             .await
-            .expect_err("duplicate live source should reject before hardware open");
-        let message = err.to_string();
-        assert!(message.contains("already being captured"), "got: {message}");
-
-        let active = state
-            .capture_manager
-            .lock()
-            .expect("capture manager")
-            .active_captures();
-        assert_eq!(active, vec!["system".to_string()]);
-        assert!(state.pipeline_thread.lock().unwrap().is_none());
-        assert!(state.dispatcher_thread.lock().unwrap().is_none());
-        assert!(!*state.is_capturing.read().unwrap());
-        assert!(!state.is_transcribing.load(Ordering::SeqCst));
-        assert_pipeline_status_idle(&state.pipeline_status.read().unwrap());
+            .expect("the command finishes")
+            .unwrap_err();
         assert!(
-            status_rx
-                .recv_timeout(std::time::Duration::from_millis(150))
-                .is_err(),
-            "duplicate early error must not emit a pipeline status event"
+            matches!(&error, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::CaptureLost),
+            "{error:?}"
         );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.projection_lane_stopping.load(Ordering::SeqCst));
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
+        assert!(state.asr_worker_thread.lock().unwrap().is_none());
+        assert!(state.projection_job_workers.lock().unwrap().is_empty());
+        assert!(matches!(
+            state.status.snapshot().stages().asr,
+            StageStatus::Idle
+        ));
 
-        app_handle.unlisten(listener_id);
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -26276,10 +31017,12 @@ mod tests {
                 .lock()
                 .expect("capture manager")
                 .insert_synthetic_handle("system", false);
-            *state.is_capturing.write().unwrap() = true;
-            state.is_transcribing.store(true, Ordering::SeqCst);
-            *state.is_gemini_active.write().unwrap() = true;
-            *state.is_openai_realtime_active.write().unwrap() = true;
+            publish_manager_capture(&state);
+            publish_test_transcription(&state);
+            publish_test_realtime(&state, |realtime| {
+                realtime.gemini = true;
+                realtime.openai_realtime = true;
+            });
             state
                 .openai_realtime_capture_gate
                 .store(true, Ordering::SeqCst);
@@ -26333,14 +31076,9 @@ mod tests {
             id
         };
 
-        let (status_tx, status_rx) = std::sync::mpsc::channel();
-        let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
-            if let Ok(payload) = serde_json::from_str::<PipelineStatus>(event.payload()) {
-                let _ = status_tx.send(payload);
-            }
-        });
+        state.status.record();
 
-        stop_capture_impl("system".to_string(), &state, &app_handle, None)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed");
 
@@ -26400,14 +31138,15 @@ mod tests {
                 .any(|consumer| consumer.id == OPENAI_REALTIME_AUDIO_CONSUMER_ID),
             "final stop should unregister the OpenAI Realtime consumer"
         );
-        assert_pipeline_status_idle(&state.pipeline_status.read().unwrap());
+        assert_pipeline_status_idle(&state.status.snapshot());
 
-        let emitted = status_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+        let emitted = state
+            .status
+            .recorded()
+            .pop()
             .expect("final source stop should emit idle pipeline status");
         assert_pipeline_status_idle(&emitted);
 
-        app_handle.unlisten(listener_id);
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -26460,8 +31199,8 @@ mod tests {
             .lock()
             .expect("capture manager")
             .insert_synthetic_handle("system", false);
-        *state.is_capturing.write().unwrap() = true;
-        state.is_transcribing.store(true, Ordering::SeqCst);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
@@ -26512,7 +31251,7 @@ mod tests {
             "precondition: the graph lane's deferral must be armed before Stop"
         );
 
-        stop_capture_impl("system".to_string(), &state, &app_handle, None)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed even with an abandoned deferral");
 
@@ -26583,8 +31322,8 @@ mod tests {
             .lock()
             .expect("capture manager")
             .insert_synthetic_handle("system", false);
-        *state.is_capturing.write().unwrap() = true;
-        state.is_transcribing.store(true, Ordering::SeqCst);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
         state
             .projection_lane_stopping
             .store(false, Ordering::SeqCst);
@@ -26596,7 +31335,7 @@ mod tests {
             .display_transcript_write_misses
             .store(2, Ordering::SeqCst);
 
-        stop_capture_impl("system".to_string(), &state, &app_handle, None)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed even with pending display-row misses");
 
@@ -26688,12 +31427,12 @@ mod tests {
     }
 
     fn prepare_projection_capture_source(state: &AppState) {
-        *state.is_capturing.write().unwrap() = true;
         state
             .capture_manager
             .lock()
             .unwrap()
             .insert_synthetic_handle("system", false);
+        publish_manager_capture(state);
         {
             let mut settings = state.app_settings.write().unwrap();
             settings.privacy_mode = crate::settings::PrivacyMode::ByokCloud;
@@ -26785,17 +31524,18 @@ mod tests {
             )
             .unwrap();
             drop(appender);
+            let live = acknowledged_capture(&state, "benchmark").unwrap().id;
             let mut samples = vec![];
             for _ in 0..5 {
                 *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
                 let ready = crate::speech::test_probe::measure_first_job();
                 let start = std::time::Instant::now();
-                start_transcribe(manager.state(), app.clone())
+                start_transcribe(live, next_command(&state), manager.state(), app.clone())
                     .await
                     .unwrap();
                 let job = ready.recv_timeout(Duration::from_secs(90)).unwrap();
                 samples.push(job.duration_since(start).as_micros());
-                stop_transcribe_impl(&state, &app).await.unwrap();
+                stop_shown_transcription(&state).await.unwrap();
             }
             samples.sort_unstable();
             println!(
@@ -26904,9 +31644,15 @@ mod tests {
             assert!(repo.read_projection_history(&session, false).is_err());
         }
         let control = Control::arm();
-        start_transcribe(manager.state(), app.clone())
-            .await
-            .unwrap();
+        let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
+        start_transcribe(
+            capture_id,
+            next_command(&state),
+            manager.state(),
+            app.clone(),
+        )
+        .await
+        .unwrap();
         assert!(state.is_transcribing.load(Ordering::SeqCst));
         control.wait(Phase::BeforeRead);
         assert_eq!(
@@ -26961,7 +31707,7 @@ mod tests {
                 );
             }
         }
-        stop_transcribe_impl(&state, &app).await.unwrap();
+        stop_shown_transcription(&state).await.unwrap();
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -26993,15 +31739,21 @@ mod tests {
         ] {
             *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
             let old = Control::arm_for(phase == Phase::BeforeTranscript);
-            start_transcribe(manager.state(), app.clone())
-                .await
-                .unwrap();
+            let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
+            start_transcribe(
+                capture_id,
+                next_command(&state),
+                manager.state(),
+                app.clone(),
+            )
+            .await
+            .unwrap();
             old.wait(Phase::BeforeRead);
             if phase != Phase::BeforeRead {
                 old.resume();
                 old.wait(phase);
             }
-            stop_transcribe_impl(&state, &app).await.unwrap();
+            stop_shown_transcription(&state).await.unwrap();
             if rotate {
                 state.rotate_session("capture-verification-new");
                 assert_eq!(state.current_session_id(), "capture-verification-new");
@@ -27009,9 +31761,14 @@ mod tests {
             // A different capture of the same session also invalidates a result.
             *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
             let new = Control::arm();
-            start_transcribe(manager.state(), app.clone())
-                .await
-                .unwrap();
+            start_transcribe(
+                capture_id,
+                next_command(&state),
+                manager.state(),
+                app.clone(),
+            )
+            .await
+            .unwrap();
             new.wait(Phase::BeforeRead);
             old.resume();
             old.wait(Phase::Done);
@@ -27032,8 +31789,367 @@ mod tests {
                 assert_eq!(view.notes.transcript_coverage, None);
                 assert_eq!(view.graph.transcript_coverage, None);
             }
-            stop_transcribe_impl(&state, &app).await.unwrap();
+            stop_shown_transcription(&state).await.unwrap();
         }
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transcription start that is refused, or that repeats the one already
+    /// running, begins no coverage check and leaves the projection lanes as
+    /// they were (#141 round 5 with #571).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_refused_or_repeated_transcription_start_begins_no_coverage_check() {
+        use crate::speech::test_probe::{Control, Phase};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("capture-verification-repeat");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "refused").unwrap().id;
+        let coverage = |state: &AppState| {
+            let view = state.materialized_projection_state.lock().unwrap();
+            (
+                view.notes.transcript_coverage,
+                view.graph.transcript_coverage,
+            )
+        };
+
+        // For a capture that is not the live one: refused before the lanes.
+        let replaced = CaptureId {
+            epoch: live.epoch + 1,
+            seq: 0,
+        };
+        let refused =
+            start_transcribe(replaced, next_command(&state), manager.state(), app.clone())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&refused, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::CaptureNotRunning),
+            "{refused:?}"
+        );
+        assert_eq!(coverage(&state), (None, None));
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+
+        // The real start, verified to the end: both lanes current.
+        *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
+        let control = Control::arm();
+        let first = next_command(&state);
+        start_transcribe(live, first, manager.state(), app.clone())
+            .await
+            .unwrap();
+        control.wait(Phase::BeforeRead);
+        control.resume();
+        control.wait(Phase::BeforeInstall);
+        control.resume();
+        control.wait(Phase::Done);
+        assert_eq!(coverage(&state), (None, None));
+
+        // Delivered again, and pressed again while it runs: the same
+        // success, and nothing restarted. Beginning a new coverage check
+        // would mark both lanes behind again.
+        let repeated = start_transcribe(live, first, manager.state(), app.clone())
+            .await
+            .expect("a repeated delivery of the running start");
+        assert_eq!(repeated.outcome, StartOutcome::Repeated);
+        let second = next_command(&state);
+        let pressed = start_transcribe(live, second, manager.state(), app.clone())
+            .await
+            .expect("a press while it runs");
+        assert_eq!(pressed.outcome, StartOutcome::Repeated);
+        assert_eq!(coverage(&state), (None, None));
+        assert!(state.is_transcribing.load(Ordering::SeqCst));
+
+        let shown = state
+            .status
+            .read(|status| status.transcription())
+            .expect("transcribing");
+        stop_transcribe(
+            shown.capture,
+            shown.generation,
+            next_command(&state),
+            manager.state(),
+        )
+        .await
+        .unwrap();
+
+        // Either start delivered again after the Stop: older than a command
+        // already executed, so it starts nothing (#141 re-check 6, finding 4).
+        state.status.record();
+        let before = serde_json::to_value(state.status.snapshot()).unwrap();
+        for late in [second, first] {
+            let stale = stale_refusal(
+                start_transcribe(live, late, manager.state(), app.clone())
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(stale.reason, crate::error::StaleCommandReason::OutOfOrder);
+        }
+        assert!(state.status.recorded().is_empty(), "nothing is published");
+        assert_eq!(
+            serde_json::to_value(state.status.snapshot()).unwrap(),
+            before
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert_eq!(coverage(&state), (None, None));
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transcription start refused by its credential preflight, delivered
+    /// again once the credential is restored, starts nothing: only a new
+    /// press can (#141 re-check 6, finding 4).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_transcription_start_delivered_again_never_starts_what_its_first_delivery_did_not() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("transcription-credential-replay");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "credential").unwrap().id;
+        let restored = state.app_settings.read().unwrap().asr_provider.clone();
+        state.app_settings.write().unwrap().asr_provider = deepgram_without_credentials();
+
+        let command = next_command(&state);
+        let missing = start_transcribe(live, command, manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, AppError::CredentialMissing { .. }),
+            "{missing:?}"
+        );
+
+        state.app_settings.write().unwrap().asr_provider = restored;
+        state.status.record();
+        let replayed = start_transcribe(live, command, manager.state(), app.clone())
+            .await
+            .expect("a repeated delivery");
+        assert_eq!(replayed.outcome, StartOutcome::Repeated);
+        assert_eq!(replayed.snapshot.transcription(), None);
+        assert!(state.status.recorded().is_empty(), "nothing is published");
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transcription start whose speech thread cannot be spawned leaves
+    /// nothing that reads as running: not the flag, not the stages it set
+    /// Running, and no coverage check (#141 re-check 4, finding 5).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_failed_speech_thread_spawn_undoes_the_transcription_start() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("transcription-spawn-failure");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "spawn").unwrap().id;
+        state.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let stages =
+            |state: &AppState| state.status.read(|status| format!("{:?}", status.stages()));
+        let before = stages(&state);
+
+        speech_spawn_fault::arm();
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, AppError::TranscriptionRefused(refusal) if refusal.reason == crate::error::TranscriptionRefusalReason::StartFailed),
+            "{refused:?}"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert_eq!(state.status.read(|status| status.transcription()), None);
+        assert_eq!(stages(&state), before);
+        assert!(state.projection_lane_stopping.load(Ordering::SeqCst));
+        assert!(
+            !state
+                .projection_schedulers
+                .lock()
+                .unwrap()
+                .coverage_check_pending()
+        );
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A Stop accepted between the transcription start's last capture check
+    /// and its publish: the capture already reads as stopping, so the
+    /// transcription is not begun, not even briefly (#141 re-check 6, E).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_accepted_just_before_the_transcription_publish_begins_nothing() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("transcription-stop-race");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        let live = acknowledged_capture(&state, "stop-race").unwrap().id;
+        state.status.record();
+        transcription_publish_hook::arm({
+            let (capture_manager, status) =
+                (Arc::clone(&state.capture_manager), state.status.clone());
+            move || {
+                let mut manager = capture_manager.lock().unwrap();
+                let through = manager.newest_capture_id();
+                assert!(manager.accept_stop_through(through));
+                publish_capture_state(&status, &manager, |status| {
+                    status.end_transcription();
+                    true
+                });
+            }
+        });
+
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        let AppError::TranscriptionRefused(refusal) = refused else {
+            panic!("a closed refusal, got {refused:?}");
+        };
+        assert_eq!(
+            refusal.reason,
+            crate::error::TranscriptionRefusalReason::CaptureLost
+        );
+        assert_eq!(
+            refusal.snapshot.capture_state(),
+            capture_in(live, CapturePhase::Stopping)
+        );
+        assert!(
+            state
+                .status
+                .recorded()
+                .iter()
+                .all(|snapshot| snapshot.transcription().is_none()),
+            "no snapshot ever showed the transcription"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.speech_processor_thread.lock().unwrap().is_none());
+        drain_test_writers(&state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A transcription start that fails to spawn its thread publishes it
+    /// undone; a later start publishes a generation, and only a stop naming
+    /// that generation ends it — a late stop for another generation changes
+    /// nothing (#141 re-check 4).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    #[allow(clippy::await_holding_lock)]
+    async fn conformance_transcription_spawn_failure_and_addressed_stops() {
+        use crate::speech::test_probe::{Control, Phase};
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("conformance-transcription");
+        let _home = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        prepare_projection_capture_source(&state);
+        state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .set_synthetic_capture_id(CaptureId { epoch: 1, seq: 1 });
+        publish_manager_capture(&state);
+        let live = acknowledged_capture(&state, "conformance").unwrap().id;
+        let mut trace = ConformanceTrace::start(&state);
+
+        speech_spawn_fault::arm();
+        let refused = start_transcribe(live, next_command(&state), manager.state(), app.clone())
+            .await
+            .unwrap_err();
+        let wire = serde_json::to_string(&refused).unwrap();
+        assert!(!wire.contains("spawn"), "no operating-system text: {wire}");
+        let AppError::TranscriptionRefused(refusal) = refused else {
+            panic!("the spawn failure is a closed refusal");
+        };
+        assert_eq!(
+            refusal.reason,
+            crate::error::TranscriptionRefusalReason::StartFailed
+        );
+        // The refusal carries the snapshot after the undo, whatever was
+        // emitted before it.
+        assert_eq!(trace.reply(&refusal.snapshot).transcription(), None);
+        assert_eq!(trace.read().transcription(), None);
+
+        *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
+        let control = Control::arm();
+        let started = start_transcribe(live, next_command(&state), manager.state(), app.clone())
+            .await
+            .expect("the start succeeds");
+        control.wait(Phase::BeforeRead);
+        control.resume();
+        control.wait(Phase::BeforeInstall);
+        control.resume();
+        control.wait(Phase::Done);
+        let transcription = trace
+            .reply(&started.snapshot)
+            .transcription()
+            .expect("transcribing");
+        assert_eq!(transcription.capture, live);
+
+        let stale = events::Transcription {
+            generation: transcription.generation - 1,
+            ..transcription
+        };
+        let late = stop_transcribe_impl(&state, stale).await.unwrap();
+        assert_eq!(late.outcome, StopOutcome::NotRunning);
+        assert_eq!(
+            trace.reply(&late.snapshot).transcription(),
+            Some(transcription)
+        );
+
+        let stopped = stop_transcribe_impl(&state, transcription).await.unwrap();
+        assert_eq!(stopped.outcome, StopOutcome::Stopped);
+        assert_eq!(trace.reply(&stopped.snapshot).transcription(), None);
+        trace.settle("transcription-spawn-failure-and-addressed-stops", |_, _| {
+            true
+        });
+
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -27067,11 +32183,18 @@ mod tests {
                 .is_err()
             );
         });
-        let result =
-            start_transcribe(manager.state(), crate::speech::shared_test_app_handle()).await;
+        let live = acknowledged_capture(&state, "slot").unwrap().id;
+        let result = start_transcribe(
+            live,
+            next_command(&state),
+            manager.state(),
+            crate::speech::shared_test_app_handle(),
+        )
+        .await;
         state.speech_processor_thread.clear_poison();
         assert!(
-            matches!(result, Err(AppError::Unknown(reason)) if reason.starts_with("Lock error:"))
+            matches!(&result, Err(AppError::TranscriptionRefused(refusal)) if refusal.reason == crate::error::TranscriptionRefusalReason::StartFailed && refusal.snapshot.transcription().is_none()),
+            "{result:?}"
         );
         assert!(!state.is_transcribing.load(Ordering::SeqCst));
         {
@@ -27197,7 +32320,7 @@ mod tests {
         let app = crate::speech::shared_test_app_handle();
         let session = state.current_session_id();
         prepare_projection_capture_source(&state);
-        state.is_transcribing.store(true, Ordering::SeqCst);
+        publish_test_transcription(&state);
         let (notes, graph) = {
             seed_projection_basis(&state, projection_status_test_event("first"));
             let ledger = state.transcript_ledger.lock().unwrap();
@@ -27268,7 +32391,7 @@ mod tests {
             graph.id.clone(),
             worker,
         ));
-        stop_transcribe_impl(&state, &app).await.unwrap();
+        stop_shown_transcription(&state).await.unwrap();
         assert!(*state.is_capturing.read().unwrap());
         assert_eq!(state.current_session_id(), session);
         assert!(state.projection_lane_stopping.load(Ordering::SeqCst));
@@ -27282,9 +32405,15 @@ mod tests {
         *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
         use crate::speech::test_probe::{Control, Phase};
         let control = Control::arm();
-        start_transcribe(manager.state::<AppState>(), app.clone())
-            .await
-            .unwrap();
+        let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
+        start_transcribe(
+            capture_id,
+            next_command(&state),
+            manager.state::<AppState>(),
+            app.clone(),
+        )
+        .await
+        .unwrap();
         control.wait(Phase::BeforeRead);
         control.resume();
         control.wait(Phase::BeforeInstall);
@@ -27303,7 +32432,7 @@ mod tests {
         assert!(lanes.snapshot_queue().graph_deferred_retry_at_ms.is_none());
         drop(lanes);
         drop(ledger);
-        stop_transcribe_impl(&state, &app).await.unwrap();
+        stop_shown_transcription(&state).await.unwrap();
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -27334,8 +32463,7 @@ mod tests {
         let _guard = HomeGuard::set(&dir);
 
         let state = AppState::new();
-        let app_handle = crate::speech::shared_test_app_handle();
-        state.is_transcribing.store(true, Ordering::SeqCst);
+        publish_test_transcription(&state);
 
         // Seed the counter as if a display-write site had already detected 3
         // finals that reached a ledger but missed the display writer during
@@ -27344,7 +32472,7 @@ mod tests {
             .display_transcript_write_misses
             .store(3, Ordering::SeqCst);
 
-        stop_transcribe_impl(&state, &app_handle)
+        stop_shown_transcription(&state)
             .await
             .expect("stop_transcribe should succeed even with pending display-row misses");
 
@@ -27368,7 +32496,7 @@ mod tests {
     // `_lock` is deliberately held across `.await`s to serialize process-global
     // HOME mutation across tests on the single-threaded runtime.
     #[allow(clippy::await_holding_lock)]
-    async fn stop_capture_keeps_pipeline_running_when_other_sources_remain() {
+    async fn losing_one_source_of_several_keeps_the_pipeline_and_its_consumers_running() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -27376,30 +32504,25 @@ mod tests {
         let _guard = HomeGuard::set(&dir);
 
         let state = AppState::new();
-        let app_handle = crate::speech::shared_test_app_handle();
-        {
+        let lost = {
             let mut manager = state.capture_manager.lock().expect("capture manager");
-            manager.insert_synthetic_handle("system", false);
+            let lost = manager.insert_synthetic_handle("system", true);
             manager.insert_synthetic_handle("device:mic", false);
             drop(manager);
 
-            *state.is_capturing.write().unwrap() = true;
-            state.is_transcribing.store(true, Ordering::SeqCst);
-            *state.is_gemini_active.write().unwrap() = true;
+            publish_manager_capture(&state);
+            publish_test_transcription(&state);
+            publish_test_realtime(&state, |realtime| realtime.gemini = true);
             set_running_capture_pipeline_status(&state);
             register_test_gemini_notes_consumer(&state);
-        }
+            lost
+        };
 
-        let (status_tx, status_rx) = std::sync::mpsc::channel();
-        let listener_id = app_handle.listen_any(events::PIPELINE_STATUS_EVENT, move |event| {
-            if let Ok(payload) = serde_json::from_str::<PipelineStatus>(event.payload()) {
-                let _ = status_tx.send(payload);
-            }
-        });
+        state.status.record();
 
-        stop_capture_impl("system".to_string(), &state, &app_handle, None)
+        reconcile_lost_capture_source("system", &lost, &state)
             .await
-            .expect("stop should succeed while other sources remain");
+            .expect("reconciling one source of two succeeds");
 
         let active = state
             .capture_manager
@@ -27419,18 +32542,153 @@ mod tests {
                 .any(|consumer| consumer.id == GEMINI_NOTES_AUDIO_CONSUMER_ID),
             "non-final stop must preserve runtime consumer registrations"
         );
-        let status = state.pipeline_status.read().unwrap().clone();
-        assert!(matches!(status.capture, StageStatus::Running { .. }));
-        assert!(matches!(status.pipeline, StageStatus::Running { .. }));
-        assert!(matches!(status.asr, StageStatus::Running { .. }));
+        let status = state.status.snapshot();
+        assert!(matches!(status.capture(), StageStatus::Running { .. }));
+        assert!(matches!(
+            status.stages().pipeline,
+            StageStatus::Running { .. }
+        ));
+        assert!(matches!(status.stages().asr, StageStatus::Running { .. }));
         assert!(
-            status_rx
-                .recv_timeout(std::time::Duration::from_millis(150))
-                .is_err(),
-            "non-final stop must not emit the final idle pipeline status event"
+            state.status.recorded().is_empty(),
+            "non-final stop publishes nothing"
         );
 
-        app_handle.unlisten(listener_id);
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two processed chunks queued for transcription before the capture
+    /// ends, with no dispatcher running yet to deliver them.
+    fn queue_speech_chunks(state: &AppState) {
+        for _ in 0..2 {
+            state
+                .processed_tx
+                .send(ProcessedPipelineMessage::Chunk(ProcessedAudioChunk {
+                    source_id: Arc::from("system"),
+                    data: vec![0.0; 4],
+                    sample_rate: 16_000,
+                    num_frames: 4,
+                    timestamp: Some(Duration::from_millis(10)),
+                    metadata: Default::default(),
+                }))
+                .expect("queue a processed chunk");
+        }
+    }
+
+    /// Whether transcription was still on when the teardown's drain began.
+    static TRANSCRIBING_AT_DRAIN: AtomicBool = AtomicBool::new(false);
+
+    /// The teardown's pre-drain hook: the capture already reads stopping;
+    /// record whether transcription is still on, and only now start the
+    /// audio spine, which dispatches what was queued before the capture
+    /// ended.
+    fn start_the_spine_while_stopping(state: &AppState) {
+        assert_eq!(
+            state.status.snapshot().capture_state().phase,
+            events::CapturePhase::Stopping
+        );
+        TRANSCRIBING_AT_DRAIN.store(
+            state.is_transcribing.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        ensure_audio_pipeline_workers(state, &crate::speech::shared_test_app_handle())
+            .expect("start the audio spine");
+    }
+
+    /// Audio queued for transcription before a Stop is still delivered to
+    /// it: transcription ends after the pipeline's drain barrier, not when
+    /// the Stop is accepted (the capped review of `5c32e49`, blocker 1).
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    // `_lock` is deliberately held across `.await`s to serialize process-global
+    // HOME mutation across tests on the single-threaded runtime.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_stop_transcribes_the_audio_queued_before_it() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-drains-queued-speech");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        state
+            .capture_manager
+            .lock()
+            .expect("capture manager")
+            .insert_synthetic_handle("system", false);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
+        set_running_capture_pipeline_status(&state);
+        queue_speech_chunks(&state);
+        end_capture_test::arm_before_drain(start_the_spine_while_stopping);
+
+        stop_capture_impl(test_stop_everything(&state), &state)
+            .await
+            .expect("the Stop succeeds");
+
+        assert_eq!(
+            state.speech_audio_rx.try_iter().count(),
+            2,
+            "both chunks queued before the Stop reach transcription"
+        );
+        assert!(
+            TRANSCRIBING_AT_DRAIN.load(Ordering::SeqCst),
+            "transcription stays on until the drain"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+        assert!(state.status.snapshot().transcription().is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same when the last source is lost instead of stopped.
+    #[tokio::test(flavor = "current_thread")]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    // `_lock` is deliberately held across `.await`s to serialize process-global
+    // HOME mutation across tests on the single-threaded runtime.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_lost_last_source_transcribes_the_audio_queued_before_it() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("source-loss-drains-queued-speech");
+        let _guard = HomeGuard::set(&dir);
+
+        let state = AppState::new();
+        let lost = state
+            .capture_manager
+            .lock()
+            .expect("capture manager")
+            .insert_synthetic_handle("system", true);
+        publish_manager_capture(&state);
+        publish_test_transcription(&state);
+        set_running_capture_pipeline_status(&state);
+        queue_speech_chunks(&state);
+        end_capture_test::arm_before_drain(start_the_spine_while_stopping);
+
+        reconcile_lost_capture_source("system", &lost, &state)
+            .await
+            .expect("reconciling the last source succeeds");
+
+        assert_eq!(
+            state.speech_audio_rx.try_iter().count(),
+            2,
+            "both chunks queued before the loss reach transcription"
+        );
+        assert!(
+            TRANSCRIBING_AT_DRAIN.load(Ordering::SeqCst),
+            "transcription stays on until the drain"
+        );
+        assert!(!state.is_transcribing.load(Ordering::SeqCst));
+
         drain_test_writers(&state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -27454,9 +32712,16 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn stop_converse_runtime_clears_consumer_gate_and_worker_slots() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-converse-runtime");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
-        *state.is_converse_active.write().unwrap() = true;
+        publish_test_realtime(&state, |realtime| realtime.converse = true);
         state.converse_capture_gate.store(true, Ordering::SeqCst);
 
         let _rx = register_runtime_processed_audio_consumer(
@@ -27516,12 +32781,20 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn stop_openai_realtime_runtime_clears_consumer_gate_and_worker_slots() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-openai-realtime-runtime");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
-        *state.is_openai_realtime_active.write().unwrap() = true;
+        publish_test_realtime(&state, |realtime| realtime.openai_realtime = true);
         state
             .openai_realtime_capture_gate
             .store(true, Ordering::SeqCst);
@@ -27575,6 +32848,7 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -27832,6 +33106,12 @@ mod tests {
 
     #[test]
     fn rehydrate_clears_deleted_key_from_settings_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rehydrate-deleted-key");
+        let _guard = HomeGuard::set(&dir);
+
         // Regression: audio-graph-c4d0. The user revokes/deletes a key; the
         // reloaded store no longer holds it. The capture read-path clones this
         // cache, so it MUST no longer serve the stale (deleted) key — otherwise
@@ -27861,10 +33141,19 @@ mod tests {
             "",
             "after delete re-hydrate the cache must NOT serve the deleted key"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rehydrate_fills_new_key_into_settings_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rehydrate-new-key");
+        let _guard = HomeGuard::set(&dir);
+
         // Symmetric SAVE-path coverage (the #39 fix originally shipped without a
         // test). A running session holds a stale key in cache; the user saves a
         // NEW key; the reloaded store carries it. The cache must now serve the
@@ -27889,6 +33178,9 @@ mod tests {
             "fresh-deepgram-secret",
             "after save re-hydrate the cache must serve the freshly-saved key"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // =======================================================================
@@ -27974,6 +33266,12 @@ mod tests {
 
     #[test]
     fn spend_gate_disabled_refuses_first_for_both_auto_and_manual() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-disabled");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let disabled = crate::settings::AgentAutoAnswerSettings {
             enabled: false,
@@ -27994,10 +33292,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &disabled, "sess-gate", &card, false),
             Some(events::AnswerRefusalReason::Disabled)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_refuses_non_question_kinds_even_though_grade_defaults_strong() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-non-question");
+        let _guard = HomeGuard::set(&dir);
+
         // The renderer-untrusted case: `agent_signal_grade` (speech/mod.rs)
         // grades every non-question kind `Strong` by construction, so this
         // pins that the Rust gate does NOT trust `signal == Strong` alone —
@@ -28027,10 +33334,19 @@ mod tests {
                 "{kind:?} (manual)"
             );
         }
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_weak_or_fragment_signal_but_manual_does_not() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-weak-signal");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         for signal in [
@@ -28059,12 +33375,21 @@ mod tests {
                 "{signal:?} (manual)"
             );
         }
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_while_native_converse_is_active() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-converse");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
-        *state.is_converse_active.write().expect("lock") = true;
+        publish_test_realtime(&state, |realtime| realtime.converse = true);
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         let card = answer_engine_test_card(
             "card-1",
@@ -28082,10 +33407,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, false),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_busy_refuses_both_paths_without_cancelling_the_registered_stream() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-busy");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         let card = answer_engine_test_card(
@@ -28112,10 +33446,19 @@ mod tests {
         // gate REFUSES, it never reaches for `cancel`/`cancel_all`.
         assert!(!state.stream_registry.is_empty());
         assert!(!token.is_cancelled());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_within_the_minimum_interval_and_permits_after_a_reset() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-min-interval");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings {
             min_interval_secs: 45,
@@ -28146,10 +33489,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_at_the_per_session_cap() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-session-cap");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings {
             max_per_session: 12,
@@ -28179,10 +33531,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             Some(events::AnswerRefusalReason::Capped)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_permits_dispatch_when_every_auto_check_clears() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-permits");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         let card = answer_engine_test_card(
@@ -28196,10 +33557,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_when_the_card_itself_already_has_an_answer() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-answered-card");
+        let _guard = HomeGuard::set(&dir);
+
         // Fix-round finding (scope-honesty review, major): re-dispatching
         // the SAME already-answered card must refuse as `Duplicate` on the
         // auto path. `is_duplicate_answered_question` alone cannot catch
@@ -28228,6 +33598,9 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-self-answered", &answered, false),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // -----------------------------------------------------------------
@@ -29873,6 +35246,12 @@ mod tests {
 
     #[test]
     fn notes_synthesis_gated_on_one_endpoint_is_not_sent_to_one_saved_afterwards() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("notes-synthesis-endpoint-gate");
+        let _guard = HomeGuard::set(&dir);
+
         let reply = {
             let body = r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#;
             format!(
@@ -29918,6 +35297,9 @@ mod tests {
         assert_eq!(notes.markdown, "notes");
         assert_eq!(notes.session_id, state.current_session_id());
         assert!(contacted(&saved_contacted) && !contacted(&gated_contacted));
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A loopback provider that answers `response` once released, after

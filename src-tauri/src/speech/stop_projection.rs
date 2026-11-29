@@ -31,7 +31,7 @@ pub(super) fn may_dispatch(dispatch: &ProjectionDispatchContext, job: &Projectio
 
 /// Called with the lifecycle lock held, after the final speech workers have drained.
 /// Reuse this capture's admitted executor. Historical reads never enter this path.
-pub(crate) fn finish_capture_projections(state: &crate::state::AppState, app: &AppHandle) {
+pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
     let Some(dispatch) = state
         .capture_projection_dispatch
         .lock()
@@ -73,10 +73,9 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState, app: &A
         return;
     }
 
-    let status = state.pipeline_status.clone();
+    let status = state.status.clone();
     set_stage_activity(&status, progress);
     let lifecycle = state.session_lifecycle.clone();
-    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -96,7 +95,6 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState, app: &A
             };
             crate::persistence::save_scheduler_queue_state(&session, &changed);
             set_stage_activity(&status, progress);
-            emit_pipeline_status(&app, &status);
             if !progress.contains(&StopCoverage::Pending) {
                 return;
             }
@@ -104,8 +102,9 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState, app: &A
     });
 }
 
-fn set_stage_activity(status: &Arc<RwLock<PipelineStatus>>, lanes: [StopCoverage; 2]) {
-    let mut status = status.write().unwrap_or_else(|p| p.into_inner());
+/// Publish the two projection stages as `Running` while their lane is
+/// pending in the Stop pass, `Idle` otherwise.
+fn set_stage_activity(status: &crate::status::StatusAuthority, lanes: [StopCoverage; 2]) {
     let activity = |lane| {
         if lane == StopCoverage::Pending {
             StageStatus::Running { processed_count: 0 }
@@ -113,6 +112,9 @@ fn set_stage_activity(status: &Arc<RwLock<PipelineStatus>>, lanes: [StopCoverage
             StageStatus::Idle
         }
     };
-    status.entity_extraction = activity(lanes[0]);
-    status.graph = activity(lanes[1]);
+    status.publish(|status| {
+        let stages = status.stages_mut();
+        stages.entity_extraction = activity(lanes[0]);
+        stages.graph = activity(lanes[1]);
+    });
 }

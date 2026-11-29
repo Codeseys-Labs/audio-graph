@@ -12,8 +12,8 @@
  *   - Knowledge graph (`GraphSnapshot`, `GraphNode`, `GraphLink`,
  *     `GraphDelta`, `GraphStats`).
  *   - Pipeline status + events (`PipelineStatus`, `StageStatus`,
- *     `CaptureErrorPayload`, `CaptureBackpressurePayload`,
- *     `CaptureStorageFullPayload`, `AwsErrorPayload`).
+ *     `CaptureErrorPayload`, `CaptureStorageFullPayload`,
+ *     `AwsErrorPayload`).
  *   - Settings (`AppSettings` and the provider sub-types).
  *   - Gemini Live events (`GeminiTranscriptionEvent`,
  *     `GeminiResponseEvent`, `GeminiStatusEvent`,
@@ -684,7 +684,46 @@ interface PipelineStages {
   graph: StageStatus;
 }
 
+/**
+ * The one backend snapshot of everything the window shows about capture,
+ * transcription, the realtime modes and the session (#141). It is the
+ * payload of `pipeline-status`, of `get_pipeline_status`, and the `snapshot`
+ * of every capture-control reply and refusal. The renderer applies a
+ * snapshot only when its `revision` is above the last one it applied, and
+ * derives every capture flag from the applied one alone. The stage fields
+ * are display only.
+ */
 export interface PipelineStatus extends PipelineStages {
+  /** Strictly increasing within one backend process; every change bumps it. */
+  revision: number;
+  /**
+   * The capture the backend holds, or last held. `committed` says it is
+   * recording: while it runs, and while a committed capture stops; a start
+   * cancelled before it committed stops uncommitted.
+   */
+  capture_state: { id: CaptureId; phase: CapturePhase; committed: boolean };
+  /**
+   * Every start id at or below this can no longer begin, and none is pending
+   * or running: no id at or below it is pending or running in this or any
+   * later snapshot.
+   */
+  retired_through: CaptureId;
+  /**
+   * The capture that most recently ended, whether it had committed, and the
+   * session it was captured in: the window lands on that session once when
+   * it sees a committed capture end.
+   */
+  last_ended: EndedCapture | null;
+  /**
+   * The running transcription: the capture it belongs to and its generation
+   * (one per transcription start). Independent of the asr stage's health.
+   */
+  transcription: TranscriptionSnapshot | null;
+  realtime: RealtimeModes;
+  /** `epoch` increments on every successful session rotation. */
+  session: { id: string; epoch: number };
+  /** Backpressured capture sources, by capture and request position. */
+  backpressure: SourceBackpressure[];
   transcript_not_saving?:
     | "writer_absent"
     | "storage_full"
@@ -692,6 +731,47 @@ export interface PipelineStatus extends PipelineStages {
     | "confirmation_delayed";
   transcript_crash_safety_unverified?: boolean;
   transcript_captions_lost?: boolean;
+}
+
+/** A capture that ended: see {@link PipelineStatus.last_ended}. */
+export interface EndedCapture {
+  id: CaptureId;
+  committed: boolean;
+  session_id: string;
+}
+
+/**
+ * One Stop press in flight: the realm's press number, and its command id
+ * once it is numbered.
+ */
+export interface PendingStop {
+  press: number;
+  command: CommandId | null;
+}
+
+/** A running transcription, addressed by its capture and generation. */
+export interface TranscriptionSnapshot {
+  capture: CaptureId;
+  generation: number;
+}
+
+/** Which realtime modes the backend runs. */
+export interface RealtimeModes {
+  gemini: boolean;
+  converse: boolean;
+  openai_realtime: boolean;
+}
+
+/** The command that starts each realtime mode. */
+export type RealtimeStartCommand =
+  | "start_gemini"
+  | "start_converse"
+  | "start_openai_realtime";
+
+/** One backpressured source: its capture and its position in that start. */
+export interface SourceBackpressure {
+  capture: CaptureId;
+  source_index: number;
 }
 
 /**
@@ -758,15 +838,20 @@ export interface CaptureSessionConfig {
 }
 
 // Event payloads
+/** A capture source's kind, the only way a capture-error event names it. */
+export type CaptureSourceKind =
+  | "system_default"
+  | "device"
+  | "application"
+  | "process_tree"
+  | "other";
+
 export interface CaptureErrorPayload {
-  source_id: string;
+  /** The capture the failing source belongs to. */
+  capture_id: CaptureId;
+  source_kind: CaptureSourceKind;
   error: string;
   recoverable: boolean;
-}
-
-export interface CaptureBackpressurePayload {
-  source_id: string;
-  is_backpressured: boolean;
 }
 
 export interface PersistenceQueueBackpressurePayload {
@@ -3038,7 +3123,120 @@ export type AppErrorPayload =
         ceiling_bytes: number;
       };
     }
+  | {
+      code: "capture_start_failed";
+      message: {
+        reason: CaptureFailureReason;
+        source_index: number | null;
+        sources: CaptureSourceOutcome[];
+        /** The backend's state after refusing the start. */
+        snapshot: PipelineStatus;
+      };
+    }
+  | {
+      code: "capture_stop_failed";
+      /** Cleanup did not finish; whether capture still runs is the snapshot's. */
+      message: { snapshot: PipelineStatus };
+    }
+  | {
+      code: "transcription_refused";
+      message: {
+        reason: TranscriptionRefusalReason;
+        snapshot: PipelineStatus;
+      };
+    }
+  | {
+      /**
+       * An ordered command the backend did not execute (#141): its epoch is
+       * not the current attachment (`stale_attachment`: another window
+       * attached since), or a newer command of the same attachment already
+       * ran (`out_of_order`).
+       */
+      code: "stale_command";
+      message: { reason: StaleCommandReason; snapshot: PipelineStatus };
+    }
+  | { code: "capture_attach_superseded"; message?: null }
   | { code: "unknown"; message: string };
+
+/** Closed reason `start_transcribe` refused a capture. */
+export type TranscriptionRefusalReason =
+  | "capture_not_running"
+  | "capture_lost"
+  | "start_failed";
+
+/** Closed reason an ordered command was not executed. */
+export type StaleCommandReason = "stale_attachment" | "out_of_order";
+
+/** Closed reason a capture start failed (`audio::capture::CaptureFailureReason`). */
+export const CAPTURE_FAILURE_REASONS = [
+  "invalid_source",
+  "permission_denied",
+  "device_unavailable",
+  "unsupported",
+  "backend_unavailable",
+  "startup_timeout",
+  "worker_exited",
+  "cancelled",
+  "still_preparing",
+  "already_running",
+  "previous_capture_stopping",
+  "previous_capture_reconciling",
+] as const;
+export type CaptureFailureReason = (typeof CAPTURE_FAILURE_REASONS)[number];
+
+/** What became of one requested source when a capture start failed. */
+export type CaptureSourceOutcome =
+  | { status: "rolled_back" }
+  | { status: "failed"; reason: CaptureFailureReason }
+  | { status: "not_attempted" };
+
+/**
+ * Identity of one capture start: the epoch `capture_attach` issued this
+ * renderer, and the renderer's sequence number for the start within it.
+ * Ordered epoch first, then sequence.
+ */
+export interface CaptureId {
+  epoch: number;
+  seq: number;
+}
+
+/**
+ * Identity of one ordered command (#141): the epoch of this realm's
+ * attachment, and the next number of the one counter every ordered command
+ * of that attachment shares, from 1 after each attach. The backend executes
+ * a command only if it is newer than every command it has executed from
+ * that attachment, and recognizes a repeated delivery of the latest one. A
+ * Stop is the one exception to that order: delivered after a later command
+ * ran (Stop 1 after Start 2), it is still executed, and ends what commands
+ * before it started (captures at or below its id), never what a later one
+ * started. A start's command id is its capture id.
+ */
+export type CommandId = CaptureId;
+
+/**
+ * Where the backend's capture is: `pending` from registration until its
+ * sources commit, `running` while it owns them, `stopping` while it (or the
+ * pending start) is torn down, `idle` when nothing is registered or owned.
+ */
+export type CapturePhase = "pending" | "running" | "stopping" | "idle";
+
+/** What a start (of capture or of transcription) did. */
+export type StartOutcome = "started" | "repeated";
+
+/** What a stop (of capture or of transcription) did. */
+export type StopOutcome = "stopped" | "not_running";
+
+/** A capture command's reply: its outcome and the snapshot after its effect. */
+export interface CaptureCommandReply<O extends StartOutcome | StopOutcome> {
+  outcome: O;
+  snapshot: PipelineStatus;
+}
+
+/** `capture_attach`'s reply: this renderer's epoch and the current snapshot. */
+export interface CaptureAttachment {
+  epoch: number;
+  snapshot: PipelineStatus;
+}
 
 /**
  * Canonical list of credential keys accepted by the `save_credential` and
@@ -3513,8 +3711,24 @@ export interface AudioGraphStore {
   getSessionId: () => Promise<string>;
 
   // Pipeline status
+  /**
+   * The applied backend snapshot (#141): the one source of every capture,
+   * transcription, backpressure, realtime and stage flag below. Its
+   * `revision` is the last one applied; `-1` until the first arrives.
+   */
   pipelineStatus: PipelineStatus;
+  /**
+   * The one way a snapshot enters the store, from an event, a status read,
+   * or a command's reply or refusal: applied iff its `revision` is above the
+   * last applied one, otherwise dropped whole.
+   */
   setPipelineStatus: (status: PipelineStatus) => void;
+  /**
+   * Read `get_pipeline_status` into the store. Run after every capture
+   * command's reply, on focus and visibility changes, and every few seconds
+   * while capture is not idle or its state is unknown.
+   */
+  reconcileCapture: () => Promise<void>;
   pipelineLatencies: Partial<
     Record<PipelineLatencyEvent["stage"], PipelineLatencyEvent>
   >;
@@ -3536,11 +3750,82 @@ export interface AudioGraphStore {
   addOrUpdateSpeaker: (speaker: SpeakerInfo) => void;
   clearSpeakers: () => void;
 
-  // Capture state
+  // Capture state, derived from the applied snapshots alone
+  /** The applied snapshot's capture phase. */
+  captureStatus: CapturePhase;
+  /**
+   * Recording, as the window tells the user (the assertive announcement,
+   * the tray indicator, the timer): the applied snapshot shows the capture
+   * running, or a committed capture stopping, whatever this window saw of
+   * it before. Off at idle, and never for a start cancelled before it
+   * committed.
+   */
   isCapturing: boolean;
+  /** When this renderer first saw the shown capture recording (display clock). */
   captureStartTime: number | null;
-  setIsCapturing: (capturing: boolean) => void;
-  startCapture: () => Promise<void>;
+  /**
+   * Keys `${epoch}.${seq}/${source_index}` of the shown capture's
+   * backpressured sources. Non-empty means at least one source's ring buffer
+   * is dropping chunks.
+   */
+  backpressuredSources: string[];
+  /**
+   * The renderer cannot vouch for the shown state: no snapshot was applied
+   * since load, `unknownStart` is set, or `unknownStops` is not empty. Stop
+   * stays available and the state reconciles.
+   */
+  captureUnknown: boolean;
+  /**
+   * A Start whose outcome its reply did not tell (lost, unreadable, or an
+   * outcome outside the closed set). Cleared once a snapshot shows that id
+   * pending, running or stopping, or shows it can no longer run
+   * (`retired_through` at or above it).
+   */
+  unknownStart: CaptureId | null;
+  /**
+   * The commands of this window's Stops whose reply was lost or unreadable.
+   * A status read settles those recorded before it began; a later Stop that
+   * ran settles the earlier ones (a late delivery of one ends only what it
+   * ended), never a later one.
+   */
+  unknownStops: readonly CommandId[];
+  /**
+   * Spinner: the id of the Start in flight. Settled by its own readable
+   * outcome, or by a snapshot that settles that id as `unknownStart` is.
+   */
+  startPending: CaptureId | null;
+  /**
+   * Spinner: this window's Stops in flight, each with its command id once
+   * numbered. Each is settled by its own outcome, or by a snapshot that
+   * shows the backend idle with `retired_through` at or above its id (see
+   * `stopSettledBy`), whether or not its reply ever arrives.
+   */
+  stopsPending: readonly PendingStop[];
+  /**
+   * This realm's attachment to capture control. Start is unavailable until
+   * it is `ready`; a `failed` one is retried by the next Start.
+   */
+  captureAttach: "detached" | "attaching" | "ready" | "failed";
+  /** The epoch the attachment issued; this realm's commands carry it. */
+  captureEpoch: number | null;
+  /** This realm's token, sent with every attach, so a repeated one is known. */
+  captureRealm: string | null;
+  /**
+   * The number of this realm's latest ordered command within its
+   * attachment epoch (0 after each attach): every ordered command takes the
+   * next one.
+   */
+  commandSeq: number;
+  /** Attach this realm to capture control; idempotent once ready. */
+  attachCapture: () => void;
+  /** Start a capture; resolves to its id, or null if none was sent. */
+  startCapture: () => Promise<CaptureId | null>;
+  /**
+   * Stop every capture this window started before the press, and every
+   * capture of an earlier attachment: `stop_capture` with the next command
+   * id, attaching first when there is no attachment. A capture started
+   * later has a bigger id and never ends by it.
+   */
   stopCapture: () => Promise<void>;
   /**
    * ONE START (SHELL-R3, ADR-0046): composes `startCapture` then
@@ -3552,18 +3837,22 @@ export interface AudioGraphStore {
    */
   startCaptureAndTranscribe: () => Promise<void>;
 
-  /// IDs of sources currently reporting backpressure. Updated by the
-  /// `capture-backpressure` event listener. Non-empty means at least one
-  /// active source's ring buffer is dropping chunks — surface a warning in
-  /// the UI so the user can slow the pipeline (e.g. disable Gemini) before
-  /// transcript quality degrades.
-  backpressuredSources: string[];
-  setSourceBackpressure: (sourceId: string, isBackpressured: boolean) => void;
-
   // Transcribe state (manual transcription)
+  /** The applied snapshot names a running transcription. */
   isTranscribing: boolean;
-  startTranscribe: () => Promise<void>;
+  /**
+   * Start transcription for capture `captureId`. Skipped unless the applied
+   * snapshot shows that capture running; the backend refuses it otherwise.
+   */
+  startTranscribe: (captureId: CaptureId) => Promise<void>;
+  /** Stop the applied snapshot's transcription, by capture and generation. */
   stopTranscribe: () => Promise<void>;
+  /**
+   * Finalize the current session and begin a new one (`new_session_cmd`,
+   * an ordered command). The session view resets when a snapshot shows the
+   * rotation, not when this replies.
+   */
+  newSession: () => Promise<void>;
 
   // Error state
   error: string | null;
@@ -3681,15 +3970,14 @@ export interface AudioGraphStore {
   clearApiEndpoint: () => void;
 
   // ── Gemini Live dual pipeline ───────────────────────────────────────────
+  /** The applied snapshot runs a realtime mode (Gemini, converse or OpenAI). */
   isGeminiActive: boolean;
   geminiTranscripts: GeminiTranscriptEntry[];
-  // Which backend command the active Gemini/converse session was started with,
-  // so `stopGemini` calls the matching stop command. `null` when idle.
-  activeGeminiCommand:
-    | "start_gemini"
-    | "start_converse"
-    | "start_openai_realtime"
-    | null;
+  /**
+   * The start command of the one realtime mode the applied snapshot runs, so
+   * `stopGemini` calls the matching stop; `null` when none or several run.
+   */
+  activeGeminiCommand: RealtimeStartCommand | null;
   addGeminiTranscript: (entry: GeminiTranscriptEntry) => void;
   clearGeminiTranscripts: () => void;
   startGemini: () => Promise<void>;

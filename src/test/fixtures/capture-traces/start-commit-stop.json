@@ -1,0 +1,625 @@
+{
+  "name": "start-commit-stop",
+  "deliveries": [
+    {
+      "revision": 2,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 0
+        },
+        "phase": "idle",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 2,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 0
+        },
+        "phase": "idle",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 3,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "pending",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 3,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "pending",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 4,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "running",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 4,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "running",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 0
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 5,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "stopping",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 6,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "stopping",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 7,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "phase": "stopping",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": null,
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 8,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 2
+        },
+        "phase": "idle",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001"
+      },
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 8,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 2
+        },
+        "phase": "idle",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001"
+      },
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 8,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 2
+        },
+        "phase": "idle",
+        "committed": false
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001"
+      },
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Idle"
+      },
+      "pipeline": {
+        "type": "Idle"
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    }
+  ],
+  "final": {
+    "revision": 8,
+    "capture_state": {
+      "id": {
+        "epoch": 1,
+        "seq": 2
+      },
+      "phase": "idle",
+      "committed": false
+    },
+    "retired_through": {
+      "epoch": 1,
+      "seq": 2
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 1,
+        "seq": 1
+      },
+      "committed": true,
+      "session_id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001"
+    },
+    "transcription": null,
+    "realtime": {
+      "gemini": false,
+      "converse": false,
+      "openai_realtime": false
+    },
+    "session": {
+      "id": "a5cedced-c5bb-4562-be04-b9ce6b7f4001",
+      "epoch": 0
+    },
+    "backpressure": [],
+    "capture": {
+      "type": "Idle"
+    },
+    "pipeline": {
+      "type": "Idle"
+    },
+    "asr": {
+      "type": "Idle"
+    },
+    "diarization": {
+      "type": "Idle"
+    },
+    "entity_extraction": {
+      "type": "Idle"
+    },
+    "graph": {
+      "type": "Idle"
+    }
+  }
+}

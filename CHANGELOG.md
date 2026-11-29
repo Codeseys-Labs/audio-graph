@@ -106,6 +106,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Capture starts as one all-or-nothing aggregate (#141). Every selected source
+  must acknowledge before capture reports Running. One failing source stops
+  and joins the others, and leaves no movement-ledger row and no capture or
+  transcription state behind. Each start has a capture id; a reload adopts a
+  capture that is still running, and a repeated delivery of a command changes
+  nothing. Transcription attaches only to the capture it follows, and stopping
+  it names the transcription it stops. The tray's Stop ends capture in the
+  backend, so it works while the window is hidden or loading. A failure names
+  the source and a closed reason, without device or driver text, and capture
+  errors name only the kind of source. Start waits until the window is
+  connected to capture, and sessions can't be loaded into the store while a
+  start is pending.
+- The window now shows the backend's own state (#141). The backend publishes
+  one revisioned snapshot of everything the window displays (capture pending,
+  running, stopping or idle; transcription; realtime modes; the session;
+  backpressured sources; stage health) on every change, and every
+  capture-control reply carries the snapshot after its effect. The window
+  applies only a newer revision, shows "Recording status unknown" with Stop
+  available when a reply is lost, and reconciles by reading the status after
+  every command, on focus, and every few seconds while a capture is in flight.
+  Until it has applied a snapshot it treats the state as unknown, offers Stop
+  and keeps reading. Stop shows "stopping" as soon as it is accepted, while
+  the recording indicator, the tray icon and the "Recording stopped"
+  announcement wait until capture is idle; the snapshot says whether a
+  stopping capture was recording, so a page reloaded during the teardown shows
+  it too. Audio captured before the Stop, or before the last source was lost,
+  is still transcribed. Every capture command carries the
+  window's next command number: a late or repeated delivery of any of them,
+  including a reloaded page's, never starts or ends anything a newer command
+  of that window did not, and a Stop delivered late still ends what it was
+  sent to end. A Stop whose reply is lost is settled once the status shows
+  idle past it, so Start comes back. A tray Stop ends what was running, or
+  asked to start, when it was clicked, and nothing started after the click.
+  A tray Stop or a lost device lands the window on the
+  ended session once, as its own Stop does, and a start cancelled before it
+  ran lands nothing. A transcription start that cannot run its
+  speech thread, or whose capture began stopping, is undone and reported with
+  a closed reason. A Start is reserved the moment it is pressed, so a second
+  press or shortcut in the same moment starts nothing, and a Start's failure
+  is not shown once a later Start was pressed. A Stop whose reply is lost
+  stays unknown until a status read that began after it, and an earlier
+  Stop's reply never clears a later one's. The status is read every few
+  seconds while a Stop is in flight. When the window shows another session,
+  the snapshot also starts a new one, or the page was loaded after that
+  capture started (a reload during Stop), an ended capture lands without a
+  "Finalizing…" row claiming its data is loaded. A partial transcript
+  buffered before a new session is dropped, and the sample session opened
+  before the first status read stays when nothing is recording. Stop ends
+  every source of a multi-source capture together, within one bound.
 - Clearing the chat now cancels chat requests still in flight. A cleared
   question's reply is never shown, and its request is not sent when the
   cancellation reaches it before dispatch; a request already being sent can
