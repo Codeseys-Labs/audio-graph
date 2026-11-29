@@ -118,9 +118,9 @@ The F write is a read-modify-write that keeps every other entry. With the file u
 - **At the commit point** (A, C, D, SUP, and the file-unreadable SUP and migrated rows), the backend reads the key back after an error, because a keychain can report an error for a write that landed:
   - the key holds v: the write landed, and the operation continues as if it had succeeded;
   - the key does not hold v: the write did not land, and it is handled as a refusal before the commit point;
-  - the read back fails: the save reports `commit_unknown`, which already has copy in both languages and recovery action `reconcile`. Reads then return the old value or v, never a third. The next save or delete settles it.
+  - the read back fails: the save returns `commit_unknown` as an error, not as a warning, because the write may not have landed. The code already has copy in both languages and recovery action `reconcile`. Reads then return the old value or v, never a third. The next save or delete settles it.
 
-The model shows why the read back is needed: without it, a keychain write that lands and reports an error is a safety finding from one fault in six states (see Model results).
+The model shows why the read back is needed: without it, a keychain write that lands and reports an error is a safety finding from one fault in six states (see Model results). The read back is new behaviour on a live save path. Master reports the keychain's error whether or not the write landed. It is proposed here for acceptance on review.
 
 ### Marks a refused keychain write leaves behind
 
@@ -162,7 +162,11 @@ A load never promotes a file value into the keychain over an existing keychain v
 - in fallback mode, the load reads every key as if the keychain were unavailable and sets `keychain_unavailable`;
 - in `os_keychain` mode, it returns the keychain's error.
 
-So `get` can return a value that the same moment's load reports unavailable. The model checks every reachable state: `get` and such a load never return two different values.
+So `get` can return a value that the same moment's load does not:
+- in fallback mode, the load reports unavailable for a migrated or superseded key, and absent for an untracked keychain-only key (C), where `get` returns the keychain's value;
+- in `os_keychain` mode, the load fails for every key.
+
+Two different values cannot occur: with the keychain unavailable, a read serves only the file entry that an untracked key's `get` serves too. The model asserts this over every reachable state and counts the differences above.
 
 ### The file unreadable and the keychain unavailable
 
@@ -196,7 +200,10 @@ Refusing these saves, and reading these keys as unavailable, removes the residua
 
 Saving an untracked key whose keychain entry is empty, while the file is unreadable, is refused. Both orders proposed for it fail the bar of "no safety finding at one or two faults":
 - **K := v, then S +migrated +superseded (commit), deleting the keychain entry on failure.** One safety finding at two faults: a read between the two writes, with the file readable again, returns the uncommitted value.
-- **S +migrated +superseded, then K := v (commit), removing both marks on failure.** No safety finding, but it hides the user's key. In state B, where the unreadable file holds the committed value, a read after the first write returns absent: one fault. After a crash between the two writes, or a refused keychain write whose undo also fails, the key reads absent once the file is readable again, until the next save.
+- **S +migrated +superseded, then K := v (commit), removing both marks on failure.** No safety finding at one or two faults, and two rules at three or more in pairs. It also hides the user's key.
+  - In state B, where the unreadable file holds the committed value, a read after the first write returns absent: one fault.
+  - After a crash between the two writes, or a refused keychain write whose undo also fails, the key reads absent once the file is readable again, until the next save. No load clears `superseded` while the keychain is empty.
+  - In pairs, the hiding also occurs from A, D empty, DEL and SUP, where the first operation left the committed value in the file.
 
 A user with a corrupt leftover `credentials.yaml` cannot add a new provider key until the file is repaired or removed. The save error is the file's code. Its copy is generic (listed below).
 
@@ -250,7 +257,7 @@ The remaining downgrade findings are the old writer's own defects: R1, and failu
 
 `python -I -B candidate_v1.py` in the model folder runs every policy below in about 30 minutes. `--reproduce` reruns V1 as decided on #598 with every new flag off; its counts match `run_v1_pairs.py`.
 
-Each policy is run from 40 starting states: the table's states, with every SUP and DEL combination of keychain value, file entry and other marks. It covers every operation, both modes and every view. Each run is repeated:
+Each policy is run from 46 starting states: the table's ten named states, plus every SUP combination of keychain value, file entry and `migrated` (12), and every DEL combination with `migrated` and `superseded` (24). It covers every operation, both modes and every view. Each run is repeated:
 - with a refusal at each write;
 - with a crash after each write;
 - with a keychain write that lands and reports an error;
@@ -293,7 +300,7 @@ Named reproductions under the final policy:
 | Keychain error at the commit point in A and D | Read back confirms: acknowledged, reads `v3`. Read back fails: `commit_unknown`; reads the old value or `v3` |
 
 Outside the enumeration:
-- **Partly locked keychain:** 87 reachable states × file readable or not × both modes. That is 348 checks of `get` against a whole-store load, with 0 cases of two different values.
+- **Partly locked keychain:** 87 reachable states × file readable or not × both modes. That is 348 checks of `get` against a whole-store load, with no case of two different values. Where they differ, `get` returns the keychain's value and the load returns unavailable, or absent for C in fallback mode.
 - **Leftover marks:** D plus `superseded`, with keychain-only, equal and empty variants, and A plus `migrated` read the same as before the mark wherever either read is a value.
 
 ## Test plan

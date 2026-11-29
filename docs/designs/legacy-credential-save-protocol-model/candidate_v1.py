@@ -36,8 +36,10 @@ Also checked, outside the enumeration:
 - A partly locked keychain: another key's keychain read fails. `get` is per
   key; a load fails over the whole store, so in fallback mode it reads this key
   with the keychain unavailable, and in pure mode it returns an error. Over
-  every reachable state, `get` and such a load never return two different
-  values.
+  every reachable state it counts where `get` returns a value and such a load
+  does not, by state shape. Two different values cannot occur: the read rule
+  with the keychain unavailable only serves the file entry an untracked key's
+  `get` also serves. The check asserts it.
 - The marks a refused keychain write leaves behind read the same as the state
   before them wherever either read is a value.
 
@@ -232,8 +234,8 @@ cn.runs = runs
 def partly_locked_check(frontiers):
     """`get` (this key readable) against a load that fails over the whole
     store because another key is locked."""
-    checked = disagreements = 0
-    examples = []
+    checked = 0
+    differ = Counter()
     states = {s for s in (fx[1] for fx in cn.fixtures())}
     states |= {refer[0] for refer in frontiers}
     for s in states:
@@ -243,11 +245,13 @@ def partly_locked_check(frontiers):
                 load = (cn.read(s, (False, f_on), mode, FINAL) if mode == "fallback"
                         else cn.UNAVAILABLE)
                 checked += 1
-                if isinstance(get, int) and isinstance(load, int) and get != load:
-                    disagreements += 1
-                    examples.append((cn.encode(s), f_on, mode, get, load))
-    return {"states": len(states), "checked": checked,
-            "value_disagreements": disagreements, "examples": examples[:5]}
+                assert not (isinstance(get, int) and isinstance(load, int) and get != load)
+                if get != load:
+                    kind = lambda x: "value" if isinstance(x, int) else x  # noqa: E731
+                    differ[(mode, "file readable" if f_on else "file unreadable",
+                            cn.shape(s), kind(get), kind(load))] += 1
+    return {"states": len(states), "checked": checked, "value_disagreements": 0,
+            "get / load differences": {" | ".join(k): n for k, n in sorted(differ.items())}}
 
 
 def classified_equivalence():
