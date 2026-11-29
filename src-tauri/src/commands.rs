@@ -37656,7 +37656,7 @@ mod tests {
             if event.payload().contains(card_id) {
                 announced_for_listener
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(event.payload().to_owned());
             }
         });
