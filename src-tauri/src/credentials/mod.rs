@@ -216,16 +216,25 @@ fn secret_service_code(error: &secret_service::Error) -> Code {
     }
 }
 
-/// Security.framework keychain OSStatus values.
+/// Security.framework keychain OSStatus values, classified as credential v2's
+/// macOS adapter classifies them for every operation, so a status reads the
+/// same before and after the v2 cutover. v2's per-operation codes (decode,
+/// data too large, duplicate item) need the operation, which keyring hides.
 #[cfg(any(target_os = "macos", test))]
 fn keychain_status_code(status: i32) -> Code {
     match status {
-        -25308 => Code::Locked,                      // errSecInteractionNotAllowed
-        -128 => Code::Cancelled,                     // errSecUserCanceled
-        -25293 | -61 | -25292 => Code::AccessDenied, // errSecAuthFailed, wrPermErr, errSecReadOnly
+        // errSecInteractionNotAllowed, errSecInteractionRequired
+        -25308 | -25315 => Code::Locked,
+        -128 => Code::Cancelled, // errSecUserCanceled
+        // wrPermErr, errSecReadOnly, errSecAuthFailed, errSecReadOnlyAttr,
+        // errSecDataNotModifiable, errSecMissingEntitlement, errSecRestrictedAPI
+        -61 | -25292 | -25293 | -25309 | -25317 | -34018 | -34020 => Code::AccessDenied,
         // errSecNotAvailable, errSecNoSuchKeychain, errSecInvalidKeychain,
-        // errSecNoDefaultKeychain: the keychain itself, never the credential file.
-        -25291 | -25294 | -25295 | -25307 => Code::StoreUnavailable,
+        // errSecNoDefaultKeychain, errSecNoStorageModule, errSecInDarkWake,
+        // errSecServiceNotAvailable: the keychain itself, never the credential file.
+        -25291 | -25294 | -25295 | -25307 | -25312 | -25320 | -67585 => Code::StoreUnavailable,
+        // errSecUnimplemented, errSecWrongSecVersion
+        -4 | -25310 => Code::StoreUnsupported,
         _ => Code::Internal,
     }
 }
@@ -2031,18 +2040,29 @@ mod tests {
         }
     }
 
-    /// Every OSStatus the keychain mapping names, plus one it leaves unmapped.
+    /// Every OSStatus the keychain mapping names, plus ones it leaves unmapped.
     const KEYCHAIN_STATUSES: &[(i32, Code)] = &[
         (-25308, Code::Locked),
+        (-25315, Code::Locked),
         (-128, Code::Cancelled),
-        (-25293, Code::AccessDenied),
         (-61, Code::AccessDenied),
         (-25292, Code::AccessDenied),
+        (-25293, Code::AccessDenied),
+        (-25309, Code::AccessDenied),
+        (-25317, Code::AccessDenied),
+        (-34018, Code::AccessDenied),
+        (-34020, Code::AccessDenied),
         (-25291, Code::StoreUnavailable),
         (-25294, Code::StoreUnavailable),
         (-25295, Code::StoreUnavailable),
         (-25307, Code::StoreUnavailable),
+        (-25312, Code::StoreUnavailable),
+        (-25320, Code::StoreUnavailable),
+        (-67585, Code::StoreUnavailable),
+        (-4, Code::StoreUnsupported),
+        (-25310, Code::StoreUnsupported),
         (-25299, Code::Internal),
+        (-26275, Code::Internal),
     ];
 
     #[test]
