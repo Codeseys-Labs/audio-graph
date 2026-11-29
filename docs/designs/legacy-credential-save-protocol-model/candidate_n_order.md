@@ -38,4 +38,3 @@ DEL's superseded marker suppresses a leftover file entry if F is repaired. SUP a
 - Get only performs the SUP cleanup. Read housekeeping runs with K available and F readable. Cleanup can cause loss of availability under a subsequent lock or read fault. No write commit is assigned to a read.
 
 The model checks no wrong token, no failed-save token, and retention of the committed token until replacement or delete. The existing #590 writer can acknowledge a bulk K save with stale F still present, or fail a write after changing the only committed copy. This order makes no compatibility guarantee for that writer.
-
