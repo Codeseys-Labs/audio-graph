@@ -2152,13 +2152,33 @@ fn append_capture_lifecycle_movement(
     state: &AppState,
     event_type: crate::persistence::DataMovementEventType,
 ) -> AppResult<()> {
+    use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+    use crate::sessions::{SessionBoundary, update_session_boundary};
+
     let session_id = state.current_session_id();
     let privacy_mode = state
         .app_settings
         .read()
         .map(|settings| settings.privacy_mode)
         .unwrap_or_default();
-    append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type)
+    let audit = append_capture_lifecycle_movement_for(&session_id, privacy_mode, event_type);
+    match event_type {
+        CaptureStarted if audit.is_ok() => {
+            // The inventory is rebuildable. Its availability must not add an
+            // admission requirement to the canonical writers or capture.
+            if update_session_boundary(&session_id, SessionBoundary::CaptureStarted).is_err() {
+                log::warn!("session_index_resume_failed");
+            }
+            Ok(())
+        }
+        CaptureStopped => {
+            // The source is stopped even if its audit append failed.
+            let finalized = update_session_boundary(&session_id, SessionBoundary::CaptureStopped)
+                .map_err(|_| AppError::Io("session_index_finalize_failed".into()));
+            audit.and(finalized)
+        }
+        _ => audit,
+    }
 }
 
 pub(crate) fn append_capture_lifecycle_movement_for(
@@ -2539,7 +2559,7 @@ pub(crate) fn schedule_capture_exit_reconciliation(
 
 /// Implementation of [`stop_capture`] that operates on borrowed state/app so it
 /// can be exercised from tests without constructing a per-test Tauri/tao app.
-async fn stop_capture_impl(
+pub(crate) async fn stop_capture_impl(
     source_id: String,
     state: &AppState,
     app: &tauri::AppHandle,
@@ -2587,8 +2607,9 @@ async fn stop_capture_impl(
             cleanup_error_count += 1;
             log::error!("Audio pipeline session reset failed during capture stop: {error}");
         }
-        // Also stop transcription since there's no more audio flowing
-        state.is_transcribing.store(false, Ordering::SeqCst);
+        // Capture the admission before closing it. Only a user Stop settles projections.
+        let settle_projections =
+            state.is_transcribing.swap(false, Ordering::SeqCst) && expected_finished.is_none();
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -2638,7 +2659,11 @@ async fn stop_capture_impl(
             }
             drain_projection_job_workers(
                 &projection_job_workers,
-                PROJECTION_JOB_FLUSH_TIMEOUT,
+                if settle_projections {
+                    std::time::Duration::from_millis(200)
+                } else {
+                    PROJECTION_JOB_FLUSH_TIMEOUT
+                },
                 &retired_speech_workers,
             );
             // audio-graph-fa56: MUST run strictly after the drain above —
@@ -2751,6 +2776,9 @@ async fn stop_capture_impl(
             status.graph = StageStatus::Idle;
         }
 
+        if settle_projections {
+            speech::finish_capture_projections(state, app);
+        }
         // Emit updated pipeline status
         if let Ok(status) = state.pipeline_status.read() {
             let _ = app.emit(events::PIPELINE_STATUS_EVENT, &*status);
@@ -14698,6 +14726,54 @@ mod tests {
     use super::*;
     use tauri::Listener;
 
+    #[test]
+    fn stopped_session_index_reopens_in_place_and_survives_relaunch() {
+        use crate::persistence::DataMovementEventType::{CaptureStarted, CaptureStopped};
+        use crate::sessions;
+
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let session_id = state.current_session_id();
+            sessions::register_session(&session_id).unwrap();
+            let row = || sessions::find_session(&session_id).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            assert_eq!(row().status, "complete");
+            // Model a subsequent idle exit/rotation, with a stop time guaranteed
+            // to precede the clock read in finalize_session.
+            let mut index = sessions::load_index();
+            let created_at = index[0].created_at - 20_000;
+            let previous_end = created_at + 10_000;
+            index[0].created_at = created_at;
+            index[0].ended_at = Some(previous_end);
+            index[0].duration_seconds = Some(10);
+            sessions::save_index(&index).unwrap();
+            sessions::finalize_session(&session_id).unwrap();
+            assert_eq!(row().ended_at, Some(previous_end));
+            append_capture_lifecycle_movement(&state, CaptureStarted).unwrap();
+            let resumed = row();
+            assert_eq!(resumed.status, "active");
+            assert_eq!(resumed.created_at, created_at);
+            assert_eq!((resumed.ended_at, resumed.duration_seconds), (None, None));
+            assert_eq!(sessions::load_index().len(), 1);
+
+            // If the best-effort resume inventory update didn't persist, Stop
+            // must still finalize the newly completed period of capture.
+            sessions::save_index(&index).unwrap();
+            append_capture_lifecycle_movement(&state, CaptureStopped).unwrap();
+            let stopped = row();
+            assert_eq!(stopped.status, "complete");
+            let end = stopped.ended_at.unwrap();
+            assert!(end > previous_end);
+            assert_eq!(
+                stopped.duration_seconds,
+                Some(end.saturating_sub(created_at) / 1000)
+            );
+            sessions::register_session("next-launch").unwrap();
+            assert_eq!(row().status, "complete");
+            assert_eq!(row().ended_at, Some(end));
+        });
+    }
+
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::await_holding_lock)]
     async fn playback_commands_serialize_closed_diagnostics() {
@@ -25371,6 +25447,8 @@ mod tests {
         let _guard = HomeGuard::set(&dir);
 
         let state = AppState::new();
+        let session_id = state.current_session_id();
+        crate::sessions::register_session(&session_id).unwrap();
         let app_handle = crate::speech::shared_test_app_handle();
         ensure_audio_pipeline_workers(&state, &app_handle).expect("start audio spine");
         reset_audio_pipeline_session(&state)
@@ -25466,6 +25544,9 @@ mod tests {
             .await
             .expect("final source stop should succeed");
 
+        let stopped = crate::sessions::find_session(&session_id).expect("stopped session row");
+        assert_eq!(stopped.status, "complete");
+        assert!(stopped.ended_at.is_some() && stopped.duration_seconds.is_some());
         assert!(
             state.projection_lane_stopping.load(Ordering::SeqCst),
             "Stop must set projection_lane_stopping before/while draining the registry"

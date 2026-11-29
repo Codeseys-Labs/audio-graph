@@ -126,8 +126,8 @@ fn load_index_checked() -> Result<Vec<SessionMetadata>, String> {
     match fs::read_to_string(&path) {
         Ok(contents) => match serde_json::from_str(&contents) {
             Ok(index) => Ok(index),
-            Err(e) => {
-                log::warn!("sessions: malformed {}: {}", path.display(), e);
+            Err(_) => {
+                log::warn!("session_index_malformed");
                 backup_corrupt_index(&path);
                 Err(format!(
                     "sessions: malformed index {}; recovery is required before mutation",
@@ -141,11 +141,7 @@ fn load_index_checked() -> Result<Vec<SessionMetadata>, String> {
         // unexpected. Returning Err makes RMW callers ABORT instead of
         // overwriting sessions.json with a truncated set (DATA LOSS).
         Err(e) => {
-            log::error!(
-                "sessions: failed to read index {} ({}); aborting to avoid clobbering it",
-                path.display(),
-                e
-            );
+            log::error!("session_index_read_failed");
             Err(format!("sessions: read index {}: {}", path.display(), e))
         }
     }
@@ -192,14 +188,10 @@ fn load_index_resolve_only() -> Vec<SessionMetadata> {
 
 fn backup_corrupt_index(path: &Path) {
     let backup = path.with_extension(format!("json.corrupt-{}", now_millis()));
-    if let Err(e) = fs::copy(path, &backup) {
-        log::warn!(
-            "sessions: failed to back up corrupt index {}: {}",
-            path.display(),
-            e
-        );
+    if fs::copy(path, &backup).is_err() {
+        log::warn!("session_index_backup_failed");
     } else {
-        log::warn!("sessions: backed up corrupt index to {}", backup.display());
+        log::warn!("session_index_backup_created");
     }
 }
 
@@ -1287,22 +1279,53 @@ pub fn rebuild_index_from_files() -> Result<SessionRecoveryReport, String> {
     Ok(report)
 }
 
-/// Mark session as complete on app shutdown.
-pub fn finalize_session(session_id: &str) -> Result<(), String> {
-    let _guard = INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("index lock poisoned: {}", e))?;
+pub(crate) enum SessionBoundary {
+    CaptureStarted,
+    CaptureStopped,
+    RotationOrExit,
+}
+
+pub(crate) fn update_session_boundary(
+    session_id: &str,
+    boundary: SessionBoundary,
+) -> Result<(), String> {
+    let _guard = INDEX_LOCK.lock().map_err(|_| "session_index_unavailable")?;
     let mut index = load_index_checked()?;
-    if let Some(entry) = index.iter_mut().find(|e| e.id == session_id) {
-        entry.status = "complete".into();
-        let end = now_millis();
-        entry.ended_at = Some(end);
-        // Saturating: a backwards wall clock (NTP step) can make `end` <
-        // `created_at`. Raw u64 subtraction would debug-panic / release-wrap to
-        // a garbage duration. The autosave + recovery paths already saturate.
-        entry.duration_seconds = Some(end.saturating_sub(entry.created_at) / 1000);
+    let Some(entry) = index.iter_mut().find(|entry| entry.id == session_id) else {
+        return Ok(());
+    };
+    match boundary {
+        SessionBoundary::CaptureStarted => {
+            if entry.status != "complete" {
+                return Ok(());
+            }
+            entry.status = "active".into();
+            entry.ended_at = None;
+            entry.duration_seconds = None;
+        }
+        // An idle exit or rotation preserves the preceding Stop's timestamp.
+        SessionBoundary::RotationOrExit
+            if entry.status == "complete"
+                && entry.ended_at.is_some()
+                && entry.duration_seconds.is_some() =>
+        {
+            return Ok(());
+        }
+        SessionBoundary::CaptureStopped | SessionBoundary::RotationOrExit => {
+            // Stop records this capture even if its best-effort resume index
+            // update failed, leaving the preceding capture's end on disk.
+            entry.status = "complete".into();
+            let end = now_millis();
+            entry.ended_at = Some(end);
+            entry.duration_seconds = Some(end.saturating_sub(entry.created_at) / 1000);
+        }
     }
     save_index(&index)
+}
+
+/// Finalize on rotation or shutdown, retaining the last Stop time if idle.
+pub fn finalize_session(session_id: &str) -> Result<(), String> {
+    update_session_boundary(session_id, SessionBoundary::RotationOrExit)
 }
 
 // ---------------------------------------------------------------------------

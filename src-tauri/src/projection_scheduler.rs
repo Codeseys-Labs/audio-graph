@@ -1114,6 +1114,8 @@ pub struct SchedulerQueueState {
     pub notes_in_flight: Option<crate::projections::ProjectionJob>,
     pub graph_pending_basis: Option<crate::projections::ProjectionBasis>,
     pub graph_in_flight: Option<crate::projections::ProjectionJob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_coverage: Option<[StopCoverage; 2]>,
     /// Active deadline, or the deadline discarded during the stop drain.
     /// Missing in older snapshots. Both lanes use these values only for diagnostics.
     #[serde(default)]
@@ -1122,8 +1124,13 @@ pub struct SchedulerQueueState {
     pub graph_deferred_retry_at_ms: Option<u64>,
 }
 
+mod stop_coverage;
+pub use stop_coverage::StopCoverage;
+use stop_coverage::StopPass;
+
 #[derive(Debug, Clone)]
 pub struct ProjectionSchedulers {
+    stop_pass: Option<StopPass>,
     notes: ProjectionScheduler,
     graph: ProjectionScheduler,
     coverage_check: Option<std::sync::Arc<()>>,
@@ -1134,6 +1141,7 @@ impl ProjectionSchedulers {
     pub fn new(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         Self {
+            stop_pass: None,
             notes: ProjectionScheduler::new(session_id.clone(), ProjectionKind::Notes),
             graph: ProjectionScheduler::new(session_id, ProjectionKind::Graph),
             coverage_check: None,
@@ -1382,6 +1390,7 @@ impl ProjectionSchedulers {
     /// scheduler).
     pub fn snapshot_queue(&self) -> SchedulerQueueState {
         SchedulerQueueState {
+            stop_coverage: self.stop_pass.as_ref().map(|pass| pass.status),
             notes_pending_basis: self.notes.pending_basis.clone(),
             notes_in_flight: self.notes.in_flight.clone(),
             graph_pending_basis: self.graph.pending_basis.clone(),
@@ -1398,6 +1407,8 @@ impl ProjectionSchedulers {
     }
 
     pub(crate) fn begin_coverage_check(&mut self) -> std::sync::Arc<()> {
+        self.supersede_stop_pass();
+        self.stop_pass = None;
         self.clear_orphaned_deferred_retries();
         self.notes.resume_gaps.clear();
         self.graph.resume_gaps.clear();
@@ -1615,6 +1626,56 @@ mod tests {
             asr_latency_ms: None,
             received_at_ms: 1_700_000_000_000 + revision_number,
         }
+    }
+
+    #[test]
+    fn stopped_lane_records_failure_or_deadline_and_releases_the_job() {
+        let mut ledger = TranscriptLedger::new("orchard");
+        ledger.apply_event(event("oak", 1, "leaf")).unwrap();
+        let mut lanes = ProjectionSchedulers::new("orchard");
+        let now = std::time::Instant::now();
+        let (token, jobs) =
+            lanes.begin_stop_pass(&ledger, 1, now + std::time::Duration::from_secs(60));
+        let (
+            ProjectionSchedulerDecision::StartJob { job: notes },
+            ProjectionSchedulerDecision::StartJob { job: graph },
+        ) = (jobs.notes, jobs.graph)
+        else {
+            panic!("both lanes owe work")
+        };
+        assert!(lanes.admit_stop_job(&notes));
+        assert!(lanes.admit_stop_job(&graph));
+        lanes.fail_notes_in_flight(&notes.id, "orchard", &ledger, 2);
+        assert_eq!(
+            lanes.stop_progress(&token, now),
+            Some([StopCoverage::JobFailed, StopCoverage::Pending])
+        );
+        let terminal = [StopCoverage::JobFailed, StopCoverage::DeadlineExceeded];
+        assert_eq!(
+            lanes.stop_progress(&token, now + std::time::Duration::from_secs(61)),
+            Some(terminal)
+        );
+        assert_eq!(lanes.snapshot_queue().stop_coverage, Some(terminal));
+        assert!(!lanes.owns_in_flight(&graph.kind, &graph.id, "orchard"));
+    }
+
+    #[test]
+    fn same_session_restart_fences_the_stopped_visit_and_its_workers() {
+        let mut ledger = TranscriptLedger::new("orchard");
+        ledger.apply_event(event("oak", 1, "leaf")).unwrap();
+        let mut lanes = ProjectionSchedulers::new("orchard");
+        let (old, jobs) = lanes.begin_stop_pass(
+            &ledger,
+            1,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let ProjectionSchedulerDecision::StartJob { job } = jobs.graph else {
+            panic!("graph owes work")
+        };
+        lanes.begin_coverage_check();
+        assert!(!lanes.admit_stop_job(&job));
+        assert!(!lanes.owns_in_flight(&job.kind, &job.id, "orchard"));
+        assert_eq!(lanes.stop_progress(&old, std::time::Instant::now()), None);
     }
 
     #[test]

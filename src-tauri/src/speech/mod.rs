@@ -2578,8 +2578,11 @@ fn apply_extraction_result_if_current(
         );
     }
 
-    // Update entity_extraction and graph status, then emit pipeline status
-    if let Ok(mut status) = deps.pipeline_status.write() {
+    // A result for the current session can still update its graph after Stop.
+    // Once capture is idle, only the final projection drain owns stage status.
+    if let Ok(mut status) = deps.pipeline_status.write()
+        && matches!(status.capture, StageStatus::Running { .. })
+    {
         status.entity_extraction = StageStatus::Running {
             processed_count: *extraction_count,
         };
@@ -2711,7 +2714,7 @@ pub(crate) struct TranscriptProcessingContext {
 }
 
 #[derive(Clone)]
-struct ProjectionDispatchContext {
+pub(crate) struct ProjectionDispatchContext {
     speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
     transcript_ledger: Arc<Mutex<crate::projections::TranscriptLedger>>,
     projection_schedulers: Arc<Mutex<crate::projection_scheduler::ProjectionSchedulers>>,
@@ -3440,9 +3443,11 @@ fn log_attempt_budget_exhausted(decision: &ProjectionSchedulerDecision, attempts
 }
 
 mod capture_coverage;
+mod stop_projection;
 pub(crate) use capture_coverage::spawn_capture_verification;
 #[cfg(test)]
 pub(crate) use capture_coverage::test_probe;
+pub(crate) use stop_projection::finish_capture_projections;
 
 #[cfg(test)]
 fn start_capture_projection_repairs(dispatch: ProjectionDispatchContext) {
@@ -3478,43 +3483,10 @@ fn dispatch_projection_decision(
         | ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { job, .. }
         | ProjectionSchedulerDecision::FailedAndStartedFollowUp { job, .. }
         | ProjectionSchedulerDecision::FailedStaleAndStartedRepair { job, .. } => {
-            // ADR-0045 decision 4 (audio-graph-9cc1, adversarial-review fix):
-            // this is the ONLY call site of `spawn_projection_job`, reached
-            // both from a fresh ASR-triggered dispatch AND from a completing
-            // job's own tail (`finish_projection_scheduler_job` ->
-            // `dispatch_projection_decision`, running ON the completing
-            // job's thread). `stop_capture_impl` sets
-            // `projection_lane_stopping` BEFORE it joins sp/asr and drains
-            // this registry, so checking it here — synchronously, before the
-            // thread that would carry the job is ever spawned — closes the
-            // race where a job completing mid-drain chains a mandatory
-            // follow-up (`CompletedAndStartedFollowUp` on an
-            // `AppendOnlyStale` completion is unconditional) AFTER the
-            // drain's registry snapshot has already been taken.
-            //
-            // audio-graph-1609 fix: the scheduler already recorded `job` as
-            // its new in-flight job by this point (`start_job` runs before
-            // the decision is returned) — leaving it un-abandoned here used
-            // to be treated as intentional on the theory that
-            // `rotate_session` resets scheduler in-flight state on the next
-            // session regardless. That theory was false for the common
-            // case: `rotate_session` only runs on an explicit New Session;
-            // restarting capture+transcribe on the SAME session
-            // (`start_capture_impl`/`start_transcribe`) never touches the
-            // schedulers, so the un-abandoned entry became a PHANTOM
-            // in-flight job — no thread will ever complete or fail it, so
-            // every subsequent `observe_ledger` on this lane returned
-            // `Coalesced` behind it forever, and the lane never projected
-            // again for the rest of the session. `abandon_discarded_projection_job`
-            // releases exactly that entry so the lane can start fresh work
-            // on its very next observation.
-            if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
-                log::debug!(
-                    "projection_lane_stopping set; discarding dispatch instead of spawning job_id={} kind={:?}",
-                    job.id,
-                    job.kind
-                );
-                abandon_discarded_projection_job(&dispatch, &job);
+            // Stop admits only its final verified target. Losing admission also
+            // releases the scheduler slot under the same lock.
+            if !stop_projection::may_dispatch(&dispatch, &job) {
+                log::debug!("projection_dispatch.stopped");
                 return;
             }
             spawn_projection_job(dispatch, job);
@@ -3551,32 +3523,7 @@ fn dispatch_projection_decision(
     }
 }
 
-/// audio-graph-1609: companion to `dispatch_projection_decision`'s
-/// STOPPING discard branch for the job-spawn arm. Re-acquires the scheduler
-/// lock — safe here because both of `dispatch_projection_decision`'s
-/// callers (`observe_projection_schedulers_for_asr_revision` and
-/// `finish_projection_scheduler_job`) release it before ever calling
-/// `dispatch_projection_decision` — and releases exactly the `in_flight`
-/// entry `start_job` recorded for `job`, so this lane is not wedged behind
-/// `Coalesced` for a job that will never actually run. See
-/// `ProjectionScheduler::abandon_in_flight` for the full contract (does not
-/// touch `failed_attempts` or `pending_since_ms`).
-fn abandon_discarded_projection_job(dispatch: &ProjectionDispatchContext, job: &ProjectionJob) {
-    let mut schedulers = dispatch
-        .projection_schedulers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    schedulers.abandon_in_flight(&job.kind, &job.id, &job.session_id);
-}
-
-/// audio-graph-1609 fold-in: companion to `dispatch_projection_decision`'s
-/// STOPPING discard branch for the deferred-retry clock-spawn arm (ADR-0045
-/// decision 3, audio-graph-bf5d). Same re-acquire-the-lock safety as
-/// `abandon_discarded_projection_job` above. Clears `deferred_retry_at_ms`
-/// so this lane's armed retry does not sit orphaned with no clock source —
-/// see `ProjectionScheduler::abandon_deferred_retry` for the full contract
-/// (matches by the exact deadline value; does not touch `last_failed_basis`
-/// or `failed_attempts`).
+/// Disarm a retry clock whose capture has already stopped.
 fn abandon_discarded_deferred_retry(
     dispatch: &ProjectionDispatchContext,
     kind: &ProjectionKind,
@@ -3663,9 +3610,7 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
     // Serialize admission with the drain's registry take, even when the
     // dispatching worker times out between the first fence check and spawn.
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
-        drop(guard);
-        abandon_discarded_projection_job(&dispatch, &job);
+    if !stop_projection::may_dispatch(&dispatch, &job) {
         return;
     }
     match std::thread::Builder::new()
@@ -11328,6 +11273,81 @@ mod tests_status {
         target_os = "macos",
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
+    fn extraction_result_after_capture_stop_leaves_stages_idle() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("stopped-extraction");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let app_handle = super::shared_test_app_handle();
+        let session = app.current_session_id();
+        let provider = LlmProvider::default();
+        let deps = ExtractionDeps {
+            active_session_id: &app.session_id,
+            transcript_ledger: &app.transcript_ledger,
+            turn_speaker_timeline: Some(&app.speaker_timeline),
+            expected_session_id: &session,
+            llm_engine: &app.llm_engine,
+            api_client: &app.api_client,
+            mistralrs_engine: &app.mistralrs_engine,
+            llm_executor: &app.llm_executor,
+            llm_provider: &provider,
+            llm_allow_cloud_fallbacks: false,
+            graph_extractor: &app.graph_extractor,
+            knowledge_graph: &app.knowledge_graph,
+            graph_snapshot: &app.graph_snapshot,
+            pipeline_status: &app.pipeline_status,
+            app_handle: &app_handle,
+        };
+        let result = app
+            .graph_extractor
+            .extract("Speaker", "Alice Smith works at Example Labs.");
+        assert!(!result.entities.is_empty());
+        let (mut extracted, mut graphed) = (0, 0);
+        let mut complete = |segment| {
+            assert!(apply_extraction_result_if_current(
+                result.clone(),
+                "Speaker",
+                segment,
+                1.0,
+                Duration::ZERO,
+                &deps,
+                &mut extracted,
+                &mut graphed,
+            ));
+        };
+
+        app.pipeline_status.write().unwrap().capture = StageStatus::Running { processed_count: 0 };
+        complete("early");
+        {
+            let mut status = app.pipeline_status.write().unwrap();
+            assert!(matches!(
+                status.entity_extraction,
+                StageStatus::Running { processed_count: 1 }
+            ));
+            assert!(matches!(
+                status.graph,
+                StageStatus::Running { processed_count: 1 }
+            ));
+            // Last-source Stop keeps this session current while resetting its stages.
+            *status = PipelineStatus::default();
+        }
+        complete("late");
+        assert_eq!((extracted, graphed), (2, 2));
+        let status = app.pipeline_status.read().unwrap();
+        assert!(matches!(status.entity_extraction, StageStatus::Idle));
+        assert!(matches!(status.graph, StageStatus::Idle));
+        drop(status);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
     fn extraction_result_released_after_rotation_cannot_mutate_or_emit() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
@@ -15663,6 +15683,132 @@ mod tests_status {
         assert!(gaps.for_kind(&ProjectionKind::Notes).is_empty());
         drain_app_writers(&app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction requires the macOS main thread"
+    )]
+    fn last_source_stop_projects_the_tail_of_both_in_flight_lanes() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let app = super::shared_test_app_handle();
+            let session = state.current_session_id();
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(released);
+            let (generator, _) =
+                FnProjectionPatchGenerator::new(move |job, _, _, sequence, now| {
+                    entered.send(()).unwrap();
+                    released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(60))
+                        .expect("release job");
+                    Ok(ProjectionPatchOutcome {
+                        patch: test_projection_patch(&job, sequence, now),
+                        tokens_used: 1,
+                        no_op_filtered_count: 0,
+                    })
+                });
+            let (dispatch, _) = projection_dispatch_for_app(&state, generator);
+            let check = crate::persistence::begin_projection_capture(&state);
+            super::capture_coverage::launch(&state, check.clone(), dispatch.clone());
+            wait_until("initial coverage", || {
+                !state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .owns_coverage_check(&session, &check)
+            });
+            let observe = |span, text| {
+                assert!(record_asr_span_revision_event_and_observe_projection(
+                    None,
+                    &state.transcript_ledger,
+                    &state.transcript_event_writer,
+                    &state.projection_schedulers,
+                    Some(&dispatch),
+                    &projection_asr_payload(span, 1, text, true),
+                ));
+            };
+            observe("oak", "cedar");
+            for _ in 0..2 {
+                started.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            observe("birch", "reed");
+            let target = state
+                .transcript_ledger
+                .lock()
+                .unwrap()
+                .current_projection_basis();
+            let rx = state.pipeline_rx.clone();
+            let reset = std::thread::spawn(move || {
+                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("expected reset")
+                };
+                completion.send(Ok(())).unwrap();
+            });
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .insert_synthetic_handle("system", false);
+            state.is_transcribing.store(true, Ordering::SeqCst);
+            // Let the two older generators finish only after Stop has raised
+            // its fence. Both completions owe a follow-up for the second span.
+            let stopping = state.projection_lane_stopping.clone();
+            let resume = release.clone();
+            let old_jobs = std::thread::spawn(move || {
+                wait_until("Stop fence", || stopping.load(Ordering::SeqCst));
+                for _ in 0..2 {
+                    resume.send(()).unwrap();
+                }
+            });
+            tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+                "system".into(),
+                &state,
+                &app,
+                None,
+            ))
+            .unwrap();
+            reset.join().unwrap();
+            old_jobs.join().unwrap();
+            {
+                let status = state.pipeline_status.read().unwrap();
+                assert!(
+                    matches!(status.entity_extraction, StageStatus::Running { .. }),
+                    "Notes owes the stopped transcript tail"
+                );
+                assert!(
+                    matches!(status.graph, StageStatus::Running { .. }),
+                    "Graph owes the stopped transcript tail"
+                );
+            }
+            for _ in 0..2 {
+                started.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            for _ in 0..2 {
+                release.send(()).unwrap();
+            }
+            wait_until("stopped stages settled", || {
+                let status = state.pipeline_status.read().unwrap();
+                matches!(status.entity_extraction, StageStatus::Idle)
+                    && matches!(status.graph, StageStatus::Idle)
+            });
+            let applied = load_projection_events(&session).unwrap();
+            for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+                let last = applied
+                    .iter()
+                    .rev()
+                    .find(|patch| patch.kind == kind)
+                    .unwrap();
+                assert_eq!(last.basis, target, "last durable patch covers both spans");
+            }
+            drain_app_writers(&state);
+        });
     }
 
     #[test]

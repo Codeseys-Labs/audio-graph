@@ -235,6 +235,8 @@ pub struct AppState {
     /// Only handles that exceed the flush timeout spill into
     /// `retired_session_workers`.
     pub projection_job_workers: ProjectionJobRegistry,
+    // The Stop pass uses the same admitted provider and policy as this capture.
+    pub(crate) capture_projection_dispatch: Mutex<Option<crate::speech::ProjectionDispatchContext>>,
 
     /// Set at Stop, before the projection job registry above is drained
     /// (ADR-0045 decision 4). This seed only sets the flag; the deferred-retry
@@ -954,6 +956,7 @@ impl AppState {
             projection_schedulers: Arc::new(Mutex::new(projection_schedulers)),
             projection_event_writer: Arc::new(Mutex::new(projection_event_writer)),
             projection_job_workers: Arc::new(Mutex::new(Vec::new())),
+            capture_projection_dispatch: Mutex::new(None),
             projection_lane_stopping: Arc::new(AtomicBool::new(false)),
             graph_snapshot: Arc::new(RwLock::new(GraphSnapshot::default())),
             graph_autosave_thread: Arc::new(Mutex::new(None)),
@@ -1174,6 +1177,7 @@ impl AppState {
             // channel left is `reseed_coverage_heads`, fed by
             // `derive_coverage_heads` over the accepted `projection_patches`
             // log, not this snapshot.
+            schedulers.supersede_stop_pass();
             crate::persistence::save_scheduler_queue_state(&prev, &schedulers.snapshot_queue());
             schedulers.reset(new_session_id);
         }
@@ -1183,6 +1187,10 @@ impl AppState {
         // a Stop would carry the latched `true` forward into the new
         // session, permanently disabling the deferred-retry lane (ADR-0045
         // decision 3) that is documented to poll this flag.
+        self.capture_projection_dispatch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         self.projection_lane_stopping.store(false, Ordering::SeqCst);
         {
             let mut transcript = match self.transcript_buffer.write() {
