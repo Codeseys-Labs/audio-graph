@@ -11,8 +11,19 @@ use std::path::{Path, PathBuf};
 
 pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
 
+#[cfg(not(test))]
 fn home_data_root() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".audiograph"))
+}
+
+// This is also the root used by legacy discovery. A forgotten test guard must
+// not enumerate real sessions, even on hosts that ignore HOME and USERPROFILE.
+#[cfg(test)]
+fn home_data_root() -> Option<PathBuf> {
+    static FALLBACK: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
+    });
+    Some(env_data_root().unwrap_or_else(|| FALLBACK.clone()))
 }
 
 fn env_data_root() -> Option<PathBuf> {
@@ -269,9 +280,52 @@ pub(crate) fn in_private_test_process(check: impl FnOnce()) {
 }
 
 #[cfg(test)]
+pub(crate) fn check_home_guard<G>(set: impl FnOnce(&Path) -> G) {
+    in_private_test_process(|| {
+        let root = env_data_root().unwrap().join("guard");
+        let _guard = set(&root);
+        assert_eq!(resolve_data_root().unwrap(), root);
+        assert_eq!(legacy_data_root().as_deref(), Some(root.as_path()));
+        assert_eq!(recovery_roots(), [root]);
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn unguarded_writes_and_legacy_reads_share_a_private_process_root() {
+        in_private_test_process(|| {
+            // This child runs this one test and has a disposable home.
+            let fixture = env_data_root().unwrap();
+            let home = dirs::home_dir().unwrap().join(".audiograph");
+            for value in [None, Some("")] {
+                unsafe {
+                    match value {
+                        None => std::env::remove_var(DATA_DIR_ENV),
+                        Some(empty) => std::env::set_var(DATA_DIR_ENV, empty),
+                    }
+                }
+                let root = resolve_data_root().unwrap();
+                assert!(root.starts_with(std::env::temp_dir()));
+                assert_ne!(root, home);
+                assert_ne!(root, fixture);
+                assert_eq!(legacy_data_root().as_deref(), Some(root.as_path()));
+                assert_eq!(
+                    std::thread::spawn(resolve_data_root)
+                        .join()
+                        .unwrap()
+                        .unwrap(),
+                    root
+                );
+                assert_eq!(sessions_index_path().unwrap(), root.join("sessions.json"));
+                assert_eq!(recovery_roots(), [root]);
+            }
+        });
+    }
 
     fn unique_tempdir(label: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -16,7 +16,7 @@
 //!   lives on a **dedicated `std::thread`** — never in `tauri::State`,
 //!   never inside a `tokio::spawn` task.
 //! - **Communication** with the audio thread is via `crossbeam_channel`
-//!   commands (`OpenStream`, `StopStream`, `Shutdown`).
+//!   commands (`OpenStream`, `StopStream`).
 //! - **Sample plumbing** producer→callback uses a per-stream
 //!   [`ringbuf::HeapRb<i16>`] (SPSC, lock-free). The producer side lives
 //!   on `AudioPlayer` behind an `Arc<Mutex<...>>`; the consumer side moves
@@ -27,9 +27,22 @@
 //! - **Cancel/barge-in** is an `Arc<AtomicBool>`. When set, the callback
 //!   drains the ring buffer and emits silence. Audible cut-off is bounded
 //!   by one callback period (~10–20 ms typical).
+//!
+//! Opens queue on the single worker in submission order. Each caller's
+//! two-second deadline includes its queue wait. Stop and barge-in revoke
+//! all unsettled opens. Resume only unmutes an already published stream.
+//!
+//! The worker checks permission immediately before calling play. Revocation
+//! can race that call. The ring stays private and empty until publication,
+//! so a revoked stream gets no application samples and is dropped on the worker.
+//! CPAL can also start callbacks during construction. A late stream can run
+//! silently until its handle is returned and dropped. If the driver never
+//! returns, playback stays unavailable for the rest of the process. New opens
+//! receive retryable Busy while that revoked request occupies the worker.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnostic, RuntimeDiagnosticContext, RuntimeErrorCode, RuntimeErrorDiagnostic,
@@ -41,7 +54,7 @@ use cpal::{
     BufferSize, BuildStreamError, DefaultStreamConfigError, DeviceNameError, PlayStreamError,
     SampleFormat, StreamConfig, StreamError,
 };
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use rubato::{
@@ -105,6 +118,14 @@ pub enum PlaybackError {
     Stream,
     #[error("playback resampling failed")]
     Resampler,
+    #[error("playback open timed out")]
+    Timeout,
+    #[error("another playback open is in progress")]
+    Busy,
+    #[error("playback open was cancelled")]
+    Cancelled,
+    #[error("playback open panicked")]
+    OpenPanicked,
     #[error("audio thread is not running")]
     ThreadDead,
 }
@@ -114,6 +135,24 @@ impl PlaybackError {
         let context =
             RuntimeDiagnosticContext::new(operation).with_transport(RuntimeTransport::Native);
         match self {
+            Self::Timeout | Self::Busy => RuntimeErrorDiagnostic::new(
+                if self == Self::Timeout {
+                    RuntimeErrorCode::Timeout
+                } else {
+                    RuntimeErrorCode::CapacityExhausted
+                },
+                true,
+                RuntimeSafeRecoveryAction::RetryAfterDelay,
+                context,
+            )
+            .into(),
+            Self::Cancelled => RuntimeErrorDiagnostic::new(
+                RuntimeErrorCode::Cancelled,
+                false,
+                RuntimeSafeRecoveryAction::None,
+                context,
+            )
+            .into(),
             Self::NoDefaultDevice | Self::DeviceUnavailable => RuntimeErrorDiagnostic::new(
                 RuntimeErrorCode::ProviderUnavailable,
                 true,
@@ -128,6 +167,7 @@ impl PlaybackError {
             | Self::PlayStream
             | Self::Stream
             | Self::Resampler
+            | Self::OpenPanicked
             | Self::ThreadDead => RuntimeDiagnostic::internal(context),
         }
     }
@@ -180,6 +220,39 @@ fn log_stream_error(error: StreamError, operation: RuntimeOperation) {
 /// callback period).
 const DEFAULT_CAPACITY: usize = 192_000;
 
+/// Dropping the caller's wait revokes that request, including on unwind.
+struct OpenWaiter {
+    attempt: Weak<OpenAttempt>,
+    rx: Receiver<Result<(), PlaybackError>>,
+    deadline: Instant,
+}
+
+impl OpenWaiter {
+    fn wait(self) -> Result<(), PlaybackError> {
+        // Only the queued command or worker owns the reply sender. A worker
+        // that disappears before replying is distinguishable from a slow driver.
+        match self.rx.recv_deadline(self.deadline) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => Err(PlaybackError::ThreadDead),
+            Err(RecvTimeoutError::Timeout) => {
+                // If publication won the race, its reply is already in the channel.
+                if let Some(attempt) = self.attempt.upgrade() {
+                    attempt.revoke();
+                }
+                self.rx.try_recv().unwrap_or(Err(PlaybackError::ThreadDead))
+            }
+        }
+    }
+}
+
+impl Drop for OpenWaiter {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt.upgrade() {
+            attempt.revoke();
+        }
+    }
+}
+
 /// Commands sent from any thread to the dedicated audio thread.
 enum AudioCommand {
     /// Open / re-open the output stream against this device.
@@ -188,23 +261,73 @@ enum AudioCommand {
         device_name: Option<String>,
         config: PlaybackConfig,
         operation: RuntimeOperation,
-        /// New consumer for the per-stream ring buffer. The corresponding
-        /// producer was sent to `AudioPlayer` over the reply channel
-        /// before this command was issued.
-        consumer: HeapCons<i16>,
-        /// One-shot reply so the caller knows whether the open succeeded and
-        /// which device sample rate the stream actually requested.
-        reply: crossbeam_channel::Sender<Result<PlaybackOpenInfo, PlaybackError>>,
+        capacity: usize,
+        attempt: Arc<OpenAttempt>,
     },
-    /// Stop the stream and discard the consumer side. Safe to call when no
-    /// stream is open (no-op).
     StopStream,
-    /// Terminate the audio thread.
-    Shutdown,
+    #[cfg(test)]
+    Idle(Sender<()>),
 }
 
-struct PlaybackOpenInfo {
-    device_sample_rate: u32,
+const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct OpenAttempt {
+    deadline: Instant,
+    phase: Mutex<OpenPhase>,
+    on_worker: AtomicBool,
+}
+
+enum OpenPhase {
+    Preparing(Sender<Result<(), PlaybackError>>),
+    // The caller has its error. The device worker still owns cleanup.
+    Revoked,
+    Finished,
+}
+
+impl OpenAttempt {
+    fn revoke(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if let OpenPhase::Preparing(reply) = &*phase {
+            let reason = if Instant::now() >= self.deadline {
+                PlaybackError::Timeout
+            } else {
+                PlaybackError::Cancelled
+            };
+            let _ = reply.send(Err(reason));
+            *phase = OpenPhase::Revoked;
+        }
+    }
+
+    fn may_start(&self) -> bool {
+        let phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(*phase, OpenPhase::Preparing(_)) && Instant::now() < self.deadline
+    }
+
+    // Only the worker finishes an admitted request. Publishing the producer
+    // and answering success share the same critical section as revocation.
+    // No driver call or driver destructor may run under this lock.
+    fn finish(&self, publish: impl FnOnce() -> Result<(), PlaybackError>) {
+        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        if let OpenPhase::Preparing(reply) = &*phase {
+            if Instant::now() >= self.deadline {
+                let _ = reply.send(Err(PlaybackError::Timeout));
+                *phase = OpenPhase::Revoked;
+            } else {
+                let _ = reply.send(publish());
+                *phase = OpenPhase::Finished;
+            }
+        }
+        // For an attempt already on the worker, revocation keeps admission
+        // busy through stream destruction. A revoked queued attempt is skipped.
+    }
+
+    fn blocks_new_opens(&self) -> bool {
+        self.on_worker.load(Ordering::Acquire)
+            && matches!(
+                *self.phase.lock().unwrap_or_else(|p| p.into_inner()),
+                OpenPhase::Revoked
+            )
+    }
 }
 
 /// Output-device list helper. Read-only; safe to call from any thread.
@@ -238,6 +361,7 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
 #[derive(Clone)]
 pub struct AudioPlayer {
     cmd_tx: Sender<AudioCommand>,
+    openings: Arc<Mutex<Vec<Weak<OpenAttempt>>>>,
     /// Producer side of the active ring buffer. Replaced on each
     /// `open_*` so each stream gets its own SPSC pair (mirrors what the
     /// audio thread is reading from).
@@ -257,23 +381,32 @@ impl AudioPlayer {
     }
 
     fn with_capacity(capacity: usize) -> Self {
-        let (cmd_tx, cmd_rx) = unbounded::<AudioCommand>();
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        let cancel_for_thread = cancel.clone();
+        let (player, cmd_rx) = Self::channel(capacity);
+        let producer = player.producer.clone();
+        let cancel = player.cancel.clone();
         std::thread::Builder::new()
             .name("audio-player".into())
             .spawn(move || {
-                audio_thread_main(cmd_rx, cancel_for_thread);
+                audio_thread_main(cmd_rx, producer, cancel, build_stream, |stream| {
+                    stream.play().map_err(Into::into)
+                })
             })
             .expect("audio thread spawn");
+        player
+    }
 
-        Self {
-            cmd_tx,
-            producer: Arc::new(std::sync::Mutex::new(None)),
-            cancel,
-            capacity,
-        }
+    fn channel(capacity: usize) -> (Self, Receiver<AudioCommand>) {
+        let (cmd_tx, rx) = unbounded();
+        (
+            Self {
+                cmd_tx,
+                openings: Arc::default(),
+                producer: Arc::default(),
+                cancel: Arc::default(),
+                capacity,
+            },
+            rx,
+        )
     }
 
     /// Open the host's default output device with the given source config.
@@ -301,51 +434,62 @@ impl AudioPlayer {
         config: PlaybackConfig,
         operation: RuntimeOperation,
     ) -> Result<(), PlaybackError> {
-        validate_playback_config(config)?;
-
-        // Build a fresh per-stream ringbuf. Producer side replaces what
-        // AudioPlayer has stored; consumer side ships to the audio thread.
-        let rb = HeapRb::<i16>::new(self.capacity);
-        let (prod, cons) = rb.split();
-        // Reset cancel so a previous barge-in doesn't immediately mute the
-        // new stream.
-        self.cancel.store(false, Ordering::SeqCst);
-        // Do not expose the producer until the audio thread has opened the
-        // stream and returned the actual device sample rate.
-        *self.producer.lock().unwrap_or_else(|p| p.into_inner()) = None;
-
-        // Send the consumer to the audio thread. Reply channel waits for an
-        // explicit success/failure so callers know if the device opened.
-        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.cmd_tx
-            .send(AudioCommand::OpenStream {
-                device_name,
-                config,
-                operation,
-                consumer: cons,
-                reply: reply_tx,
-            })
-            .map_err(|_| PlaybackError::ThreadDead)?;
-        let info = reply_rx
-            .recv_timeout(std::time::Duration::from_millis(2_000))
-            .map_err(|_| PlaybackError::ThreadDead)??;
-        let producer = PlaybackProducer::new(
-            prod,
-            config.source_sample_rate,
-            info.device_sample_rate,
-            operation,
-        )?;
-        *self.producer.lock().unwrap_or_else(|p| p.into_inner()) = Some(producer);
-        Ok(())
+        self.enqueue_open(device_name, config, operation, OPEN_TIMEOUT)?
+            .wait()
     }
 
-    /// Stop the active stream. Stored producer is dropped; subsequent
-    /// `push_samples` calls return 0 until a stream is reopened.
-    pub fn stop(&self) -> Result<(), PlaybackError> {
+    fn enqueue_open(
+        &self,
+        device_name: Option<String>,
+        config: PlaybackConfig,
+        operation: RuntimeOperation,
+        timeout: Duration,
+    ) -> Result<OpenWaiter, PlaybackError> {
+        validate_playback_config(config)?;
+        let (reply, rx) = bounded(1);
+        let deadline = Instant::now() + timeout;
+        let attempt = Arc::new(OpenAttempt {
+            deadline,
+            phase: Mutex::new(OpenPhase::Preparing(reply)),
+            on_worker: AtomicBool::new(false),
+        });
+        let waiter = OpenWaiter {
+            attempt: Arc::downgrade(&attempt),
+            rx,
+            deadline,
+        };
         {
-            let mut slot = self.producer.lock().unwrap_or_else(|p| p.into_inner());
-            *slot = None;
+            let mut openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+            openings.retain(|entry| entry.strong_count() != 0);
+            if openings
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|open| open.blocks_new_opens())
+            {
+                return Err(PlaybackError::Busy);
+            }
+            openings.push(waiter.attempt.clone());
+            self.cmd_tx
+                .send(AudioCommand::OpenStream {
+                    device_name,
+                    config,
+                    operation,
+                    capacity: self.capacity,
+                    attempt,
+                })
+                .map_err(|_| PlaybackError::ThreadDead)?;
         }
+        Ok(waiter)
+    }
+
+    /// Stop the active stream and revoke all unsettled opens.
+    pub fn stop(&self) -> Result<(), PlaybackError> {
+        let mut producer = self.producer.lock().unwrap_or_else(|p| p.into_inner());
+        let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+        for attempt in openings.iter().filter_map(Weak::upgrade) {
+            attempt.revoke();
+        }
+        *producer = None;
         self.cmd_tx
             .send(AudioCommand::StopStream)
             .map_err(|_| PlaybackError::ThreadDead)
@@ -386,12 +530,17 @@ impl AudioPlayer {
     /// silence until [`Self::resume`] is called.
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
-        if let Some(producer) = self
-            .producer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
+        let mut slot = self.producer.lock().unwrap_or_else(|p| p.into_inner());
         {
+            let openings = self.openings.lock().unwrap_or_else(|p| p.into_inner());
+            for attempt in openings.iter().filter_map(Weak::upgrade) {
+                attempt.revoke();
+            }
+            // An open which published while we were acquiring the slot may
+            // have reset the callback flag.
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(producer) = slot.as_mut() {
             producer.reset();
         }
     }
@@ -449,59 +598,91 @@ impl Default for AudioPlayer {
     }
 }
 
-impl Drop for AudioPlayer {
-    fn drop(&mut self) {
-        // Best-effort shutdown; thread observes Shutdown and exits.
-        let _ = self.cmd_tx.send(AudioCommand::Shutdown);
-    }
-}
-
-/// The audio thread's main loop. Owns each cpal::Stream + its consumer.
-fn audio_thread_main(cmd_rx: Receiver<AudioCommand>, cancel: Arc<AtomicBool>) {
-    let mut active_stream: Option<cpal::Stream> = None;
-
+// The final AudioPlayer drops the last command sender. The worker then
+// releases its stream on its own thread. Dropping a clone cannot stop it.
+fn audio_thread_main<S>(
+    cmd_rx: Receiver<AudioCommand>,
+    producer: Arc<Mutex<Option<PlaybackProducer>>>,
+    cancel: Arc<AtomicBool>,
+    mut build: impl FnMut(
+        Option<String>,
+        PlaybackConfig,
+        RuntimeOperation,
+        HeapCons<i16>,
+        Arc<AtomicBool>,
+    ) -> Result<BuiltPlaybackStream<S>, PlaybackError>,
+    mut play: impl FnMut(&S) -> Result<(), PlaybackError>,
+) {
+    let mut active = None;
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             AudioCommand::OpenStream {
                 device_name,
                 config,
                 operation,
-                consumer,
-                reply,
+                capacity,
+                attempt,
             } => {
-                drop(active_stream.take());
-                let result = build_stream(device_name, config, operation, consumer, cancel.clone());
-                match result {
-                    Ok(built) => match built.stream.play() {
-                        Ok(()) => {
-                            let info = PlaybackOpenInfo {
-                                device_sample_rate: built.device_sample_rate,
-                            };
-                            active_stream = Some(built.stream);
-                            let _ = reply.send(Ok(info));
+                // Do all fallible work with a private, empty ring. Even a host
+                // which starts callbacks inside build cannot receive user PCM.
+                let opened = crate::crash_handler::catch_redacted_panic(
+                    crate::crash_handler::RedactedPanicOp::PlaybackOpen,
+                    || {
+                        if !attempt.may_start() {
+                            return Err(PlaybackError::Cancelled);
                         }
-                        Err(e) => {
-                            let _ = reply.send(Err(e.into()));
+                        attempt.on_worker.store(true, Ordering::Release);
+                        *producer.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        drop(active.take());
+                        if !attempt.may_start() {
+                            return Err(PlaybackError::Cancelled);
                         }
+                        let (prod, cons) = HeapRb::<i16>::new(capacity).split();
+                        let built = build(device_name, config, operation, cons, cancel.clone())?;
+                        if !attempt.may_start() {
+                            return Err(PlaybackError::Cancelled);
+                        }
+                        let prepared = PlaybackProducer::new(
+                            prod,
+                            config.source_sample_rate,
+                            built.device_sample_rate,
+                            operation,
+                        )?;
+                        if !attempt.may_start() {
+                            return Err(PlaybackError::Cancelled);
+                        }
+                        // A revocation after the check can race entry into play.
+                        // finish still fences publication of the producer.
+                        play(&built.stream)?;
+                        let mut stream = Some(built.stream);
+                        let mut prepared = Some(prepared);
+                        let mut slot = producer.lock().unwrap_or_else(|p| p.into_inner());
+                        attempt.finish(|| {
+                            active = stream.take();
+                            *slot = prepared.take();
+                            cancel.store(false, Ordering::SeqCst);
+                            Ok(())
+                        });
+                        // A revoked stream drops here, after the locks and on its owner thread.
+                        Ok(())
                     },
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                    }
+                )
+                .unwrap_or(Err(PlaybackError::OpenPanicked));
+                if let Err(error) = opened {
+                    attempt.finish(|| Err(error));
                 }
             }
-            AudioCommand::StopStream => {
-                drop(active_stream.take());
-            }
-            AudioCommand::Shutdown => {
-                drop(active_stream.take());
-                break;
+            AudioCommand::StopStream => drop(active.take()),
+            #[cfg(test)]
+            AudioCommand::Idle(reply) => {
+                let _ = reply.send(());
             }
         }
     }
 }
 
-struct BuiltPlaybackStream {
-    stream: cpal::Stream,
+struct BuiltPlaybackStream<S = cpal::Stream> {
+    stream: S,
     device_sample_rate: u32,
 }
 
