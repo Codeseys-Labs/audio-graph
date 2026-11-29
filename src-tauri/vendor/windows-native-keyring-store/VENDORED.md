@@ -56,10 +56,13 @@ of saved entries are therefore upstream's. To compare, extract the published
 When one of these is true:
 
 - upstream exports the type in a release that `Cargo.lock` adopts;
-- the legacy credential backend is retired;
-- credential v2 is removed.
+- the legacy credential backend is retired.
 
 Then delete this folder, the `[patch.crates-io]` entry and the two guards
 above. In the first case the direct dependency and the mapping stay. In the
-other two they go as well: the published 1.1.0 does not export the type, so the
+second they go as well: the published 1.1.0 does not export the type, so the
 legacy backend's `downcast_ref` does not compile without this copy.
+
+Removing credential v2 is **not** one of these. The legacy backend is what
+uses this copy, so it is still needed while that backend runs. If v2 is
+removed, only the test that pins this table to v2's goes with it.
