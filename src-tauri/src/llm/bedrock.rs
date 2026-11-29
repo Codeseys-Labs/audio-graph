@@ -52,6 +52,10 @@ const INFERENCE: RuntimeDiagnosticContext =
 
 const POLICY_PROVIDER: &str = "llm.aws_bedrock";
 
+// AWS sends metadata next on the same response. Allow a short delivery delay
+// without making optional accounting hold a completed turn past this window.
+const METADATA_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Default `privacy_mode` label baked into a fail-closed
 /// [`crate::asr::ProviderContentEgressPolicy`] when no policy was threaded in.
 const EXPLICIT_POLICY_REQUIRED: &str = "explicit_policy_required";
@@ -71,8 +75,8 @@ pub enum BedrockStreamEvent {
     /// `"max_tokens"`), normalized by [`FinishReason::from_provider`]. A reason
     /// that vocabulary does not know stays `unknown`.
     MessageStop { stop_reason: String },
-    /// `metadata` token-usage block.
-    Usage(StreamUsage),
+    /// The `metadata` event can carry token counts or just metrics.
+    Metadata(Option<StreamUsage>),
 }
 
 /// Build a [`StreamUsage`] from Bedrock metadata token counts.
@@ -97,8 +101,8 @@ pub fn stream_usage_from_counts(input: i32, output: i32, total: i32) -> StreamUs
 /// [`StreamTerminalEvent`] so Done/Error/Cancelled semantics stay shared.
 ///
 /// `events` yields a decoded event or a closed terminal diagnostic.
-/// `None` means the stream closed without a `messageStop`: it was cut off, so
-/// the text accumulated so far is a partial reply and the terminal is a failure.
+/// EOF before `messageStop` leaves a partial reply. At `messageStop` the
+/// answer is complete. Only optional accounting is read after it.
 async fn drive_bedrock_events<S>(
     mut events: S,
     tx: mpsc::Sender<TokenDelta>,
@@ -150,14 +154,20 @@ async fn drive_bedrock_events<S>(
                     return;
                 }
             }
-            Some(Ok(BedrockStreamEvent::Usage(reported))) => {
+            Some(Ok(BedrockStreamEvent::Metadata(Some(reported)))) => {
                 // Keep the last usage block that actually reports a total, so a
                 // trailing empty metadata frame can't clobber a real count.
                 if reported.has_reported_total() || usage.is_none() {
                     usage = Some(reported);
                 }
             }
+            Some(Ok(BedrockStreamEvent::Metadata(None))) => {}
             Some(Ok(BedrockStreamEvent::MessageStop { stop_reason })) => {
+                if let Some(reported) = trailing_usage(&mut events, &cancel).await
+                    && (reported.has_reported_total() || usage.is_none())
+                {
+                    usage = Some(reported);
+                }
                 send_terminal(
                     &tx,
                     StreamTerminalEvent::done(
@@ -196,6 +206,26 @@ async fn drive_bedrock_events<S>(
                 .await;
                 return;
             }
+        }
+    }
+}
+
+async fn trailing_usage(
+    events: &mut impl BedrockEventSource,
+    cancel: &CancellationToken,
+) -> Option<StreamUsage> {
+    let deadline = tokio::time::sleep(METADATA_GRACE);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            _ = &mut deadline => return None,
+            next = events.next() => match next {
+                Some(Ok(BedrockStreamEvent::Metadata(usage))) => return usage,
+                Some(Ok(_)) => continue,
+                None | Some(Err(_)) => return None,
+            },
         }
     }
 }
@@ -473,13 +503,15 @@ fn bedrock_event_from_sdk(
         ConverseStreamOutput::MessageStop(stop_event) => Some(BedrockStreamEvent::MessageStop {
             stop_reason: stop_event.stop_reason.as_str().to_string(),
         }),
-        ConverseStreamOutput::Metadata(metadata_event) => metadata_event.usage.map(|usage| {
-            BedrockStreamEvent::Usage(stream_usage_from_counts(
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.total_tokens,
-            ))
-        }),
+        ConverseStreamOutput::Metadata(metadata_event) => Some(BedrockStreamEvent::Metadata(
+            metadata_event.usage.map(|usage| {
+                stream_usage_from_counts(
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.total_tokens,
+                )
+            }),
+        )),
         // messageStart, contentBlockStart, contentBlockStop, and any future
         // non-exhaustive variant: structural, no payload to forward.
         _ => None,
@@ -773,7 +805,9 @@ mod tests {
             Ok(BedrockStreamEvent::MessageStop {
                 stop_reason: "end_turn".to_string(),
             }),
-            Ok(BedrockStreamEvent::Usage(stream_usage_from_counts(3, 2, 5))),
+            Ok(BedrockStreamEvent::Metadata(Some(
+                stream_usage_from_counts(3, 2, 5),
+            ))),
         ])
         .await;
 
@@ -811,8 +845,11 @@ mod tests {
     async fn end_after_message_stop_completes_without_usage() {
         let frames = drain(vec![
             Ok(BedrockStreamEvent::TextDelta("pond".into())),
-            Ok(BedrockStreamEvent::MessageStop { stop_reason: "end_turn".into() }),
-        ]).await;
+            Ok(BedrockStreamEvent::MessageStop {
+                stop_reason: "end_turn".into(),
+            }),
+        ])
+        .await;
         assert!(matches!(frames.as_slice(), [TokenDelta::Delta { .. },
             TokenDelta::Done { full_text, finish_reason, usage: None }
         ] if full_text == "pond" && finish_reason == "stop"));
@@ -830,14 +867,37 @@ mod tests {
         }
         let (events, rx) = mpsc::channel(2);
         let (tx, mut answers) = mpsc::channel(2);
-        events.send(BedrockStreamEvent::MessageStop { stop_reason: "max_tokens".into() }).await.unwrap();
-        events.send(BedrockStreamEvent::TextDelta("late".into())).await.unwrap();
-        tokio::spawn(drive_bedrock_events(Source(rx), tx, CancellationToken::new(), test_metadata()));
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv()).await.expect("metadata wait must end");
-        assert!(matches!(terminal, Some(TokenDelta::Done { full_text, finish_reason, usage: None })
-            if full_text.is_empty() && finish_reason == "length"));
+        events
+            .send(BedrockStreamEvent::MessageStop {
+                stop_reason: "max_tokens".into(),
+            })
+            .await
+            .unwrap();
+        events
+            .send(BedrockStreamEvent::TextDelta("late".into()))
+            .await
+            .unwrap();
+        let drain = drive_bedrock_events(Source(rx), tx, CancellationToken::new(), test_metadata());
+        tokio::pin!(drain);
+        // Poll the already queued events. The complete answer now waits only for metadata.
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .expect("metadata wait must end");
+        let terminal = answers.recv().await;
+        assert!(
+            matches!(terminal, Some(TokenDelta::Done { full_text, finish_reason, usage: None })
+            if full_text.is_empty() && finish_reason == "length")
+        );
         assert!(answers.recv().await.is_none());
-        assert!(events.send(BedrockStreamEvent::Usage(stream_usage_from_counts(3, 2, 5))).await.is_err());
+        assert!(
+            events
+                .send(BedrockStreamEvent::Metadata(Some(
+                    stream_usage_from_counts(3, 2, 5)
+                )))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1062,13 +1122,13 @@ mod tests {
     #[tokio::test]
     async fn trailing_empty_usage_does_not_clobber_real_usage() {
         let frames = drain(vec![
-            Ok(BedrockStreamEvent::Usage(stream_usage_from_counts(
-                7, 4, 11,
+            Ok(BedrockStreamEvent::Metadata(Some(
+                stream_usage_from_counts(7, 4, 11),
             ))),
-            Ok(BedrockStreamEvent::Usage(StreamUsage::default())),
             Ok(BedrockStreamEvent::MessageStop {
                 stop_reason: "end_turn".to_string(),
             }),
+            Ok(BedrockStreamEvent::Metadata(None)),
         ])
         .await;
 
