@@ -1101,10 +1101,10 @@ async fn session_task_with_backoff(
                     }
 
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
@@ -1155,7 +1155,7 @@ async fn run_io(
     event_tx: &crossbeam_channel::Sender<AssemblyAIEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     on_begin: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
@@ -1180,16 +1180,24 @@ async fn run_io_with_keepalive_interval(
     event_tx: &crossbeam_channel::Sender<AssemblyAIEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_begin: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::new();
     let mut last_outbound = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(peer.deadline) => {
+                if let Err(message) = peer.probe(write_guard, writer).await {
+                    return DisconnectKind::NetworkError(message);
+                }
+            }
+
             // Idle keepalive: a WS Ping control frame during quiet periods keeps
             // the AssemblyAI session socket warm when the audio cadence stalls
             // (M2 / audio-graph-63be). Guarded by `last_outbound` so it never
@@ -1238,15 +1246,15 @@ async fn run_io_with_keepalive_interval(
                     Some(AudioCmd::Stop) => {
                         // Graceful user-initiated close.
                         let terminate_msg = json!({ "type": "Terminate" });
-                        let _ = writer
-                            .send(Message::Text(terminate_msg.to_string().into()))
+                        let _ = write_guard
+                            .send_text(writer, AsrTransportPayloadKind::Terminal, terminate_msg.to_string())
                             .await;
-                        let _ = writer.close().await;
+                        let _ = write_guard.close(writer).await;
                         return DisconnectKind::UserRequested;
                     }
                     None => {
                         // Caller dropped the sender — end without reconnecting.
-                        let _ = writer.close().await;
+                        let _ = write_guard.close(writer).await;
                         return DisconnectKind::WriterEnded;
                     }
                 }
@@ -1257,6 +1265,7 @@ async fn run_io_with_keepalive_interval(
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received();
                 match result {
                     Ok(Message::Text(text)) => {
                         if let Some(message) = handle_server_message_with_begin(&text, event_tx, &mut on_begin, stop_signal) {

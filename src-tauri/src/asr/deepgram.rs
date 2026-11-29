@@ -1384,10 +1384,10 @@ async fn session_task_with_backoff(
                     // v1 accepts its query parameters on upgrade. Flux also
                     // confirms each session with a Connected frame.
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
@@ -1517,7 +1517,7 @@ async fn run_io(
     event_tx: &crossbeam_channel::Sender<DeepgramEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
         writer,
@@ -1541,12 +1541,14 @@ async fn run_io_with_keepalive_interval(
     event_tx: &crossbeam_channel::Sender<DeepgramEvent>,
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_flux_connected: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::new();
     let mut last_outbound = tokio::time::Instant::now();
     let setup_wait = stop_signal.wait_for_stop_or_timeout(super::SESSION_SETUP_TIMEOUT);
     tokio::pin!(setup_wait);
@@ -1557,6 +1559,12 @@ async fn run_io_with_keepalive_interval(
         // Stop sets the shared latch before enqueueing its command.
         let awaiting_flux = on_flux_connected.is_some();
         tokio::select! {
+            _ = tokio::time::sleep_until(peer.deadline), if !awaiting_flux => {
+                if let Err(message) = peer.probe(write_guard, writer).await {
+                    return DisconnectKind::NetworkError(message);
+                }
+            }
+
             _ = &mut setup_wait, if awaiting_flux => break,
             // Provider keepalive: Deepgram expects this as a text frame during
             // idle periods. It should not be sent as binary audio.
@@ -1637,7 +1645,7 @@ async fn run_io_with_keepalive_interval(
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = writer.close().await;
+                        let _ = write_guard.close(writer).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1661,7 +1669,7 @@ async fn run_io_with_keepalive_interval(
                             DEEPGRAM_CLOSE_DRAIN_TIMEOUT,
                         )
                         .await;
-                        let _ = writer.close().await;
+                        let _ = write_guard.close(writer).await;
                         if let Some(message) = terminal
                             && stop_signal.reason() == Some(AsrStopReason::BacklogTimeout)
                         {
@@ -1680,6 +1688,7 @@ async fn run_io_with_keepalive_interval(
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received();
                 match result {
                     Ok(Message::Text(text)) => {
                         if let Some(message) = process_server_message_with_acceptance(&text, event_tx, &mut on_flux_connected) {
@@ -1727,7 +1736,7 @@ async fn run_io_with_keepalive_interval(
             }
         }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), write_guard.close(writer)).await;
     if stop_signal.reason() == Some(AsrStopReason::UserRequested) {
         DisconnectKind::UserRequested
     } else {

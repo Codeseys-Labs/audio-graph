@@ -5,7 +5,7 @@
 //! content-egress check at the write primitive so provider session tasks cannot
 //! accidentally bypass the runtime privacy guard.
 
-use std::fmt;
+use std::{fmt, future::Future, time::Duration};
 
 use futures_util::SinkExt;
 use tokio::net::TcpStream;
@@ -15,12 +15,46 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error, websocket_write_error,
+    AsrSessionStop, ProviderContentEgressPolicy, RuntimeDiagnostic, websocket_error, websocket_write_error,
 };
 
 pub(super) type AsrWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(super) type AsrWsWriter = futures_util::stream::SplitSink<AsrWsStream, Message>;
 pub(super) type AsrWsReader = futures_util::stream::SplitStream<AsrWsStream>;
+
+// 200 steady-state chunks at 32 ms hold 6.4 seconds. Detect a stalled
+// send before that queue fills at the normal capture cadence.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Silence is valid audio. Probe the WebSocket peer, never the transcript.
+// RFC 6455 §5.5.2 requires a Pong unless the endpoint has received Close.
+const INBOUND_IDLE: Duration = Duration::from_secs(15);
+const PROBE_GRACE: Duration = Duration::from_secs(10);
+
+pub(super) struct PeerLiveness {
+    pub deadline: tokio::time::Instant,
+    probe_outstanding: bool,
+}
+
+impl PeerLiveness {
+    pub fn new() -> Self {
+        Self { deadline: tokio::time::Instant::now() + INBOUND_IDLE, probe_outstanding: false }
+    }
+
+    pub fn received(&mut self) {
+        *self = Self::new();
+    }
+
+    pub async fn probe(&mut self, guard: AsrWsWriteGuard<'_>, writer: &mut AsrWsWriter) -> Result<(), RuntimeDiagnostic> {
+        if self.probe_outstanding {
+            return Err(super::websocket_diagnostic(super::RuntimeErrorCode::NetworkUnreachable));
+        }
+        guard.send_ping(writer, Vec::new()).await.map_err(|error| websocket_write_error(&error))?;
+        self.probe_outstanding = true;
+        self.deadline = tokio::time::Instant::now() + PROBE_GRACE;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AsrTransportPayloadKind {
@@ -42,6 +76,8 @@ impl AsrTransportPayloadKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AsrTransportWriteError {
     Policy,
+    /// The sink may already have accepted part or all of this frame.
+    Abandoned,
     Write {
         provider: &'static str,
         payload_kind: AsrTransportPayloadKind,
@@ -58,7 +94,7 @@ impl AsrTransportWriteError {
 impl fmt::Display for AsrTransportWriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Policy => fmt::Display::fmt(&websocket_write_error(self), f),
+            Self::Policy | Self::Abandoned => fmt::Display::fmt(&websocket_write_error(self), f),
             Self::Write {
                 provider,
                 payload_kind,
@@ -75,14 +111,45 @@ impl fmt::Display for AsrTransportWriteError {
 impl std::error::Error for AsrTransportWriteError {}
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct AsrWsWriteGuard {
+pub(super) struct AsrWsWriteGuard<'a> {
     provider: &'static str,
     policy: ProviderContentEgressPolicy,
+    stop: Option<&'a AsrSessionStop>,
 }
 
-impl AsrWsWriteGuard {
+impl<'a> AsrWsWriteGuard<'a> {
     pub(super) const fn new(provider: &'static str, policy: ProviderContentEgressPolicy) -> Self {
-        Self { provider, policy }
+        Self { provider, policy, stop: None }
+    }
+
+    pub(super) fn interruptible(self, stop: &'a AsrSessionStop) -> Self {
+        Self { stop: Some(stop), ..self }
+    }
+
+    async fn write(
+        self,
+        kind: AsrTransportPayloadKind,
+        operation: impl Future<Output = Result<(), tungstenite::Error>>,
+    ) -> Result<(), AsrTransportWriteError> {
+        let stopped = async {
+            match self.stop {
+                Some(stop) => stop.stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            // A writable socket can still send its graceful terminator on Stop.
+            result = tokio::time::timeout(WRITE_TIMEOUT, operation) => match result {
+                Ok(result) => result.map_err(|error| self.write_error(kind, error)),
+                Err(_) => Err(AsrTransportWriteError::Abandoned),
+            },
+            _ = stopped => Err(AsrTransportWriteError::Abandoned),
+        }
+    }
+
+    pub(super) async fn close(self, writer: &mut AsrWsWriter) -> Result<(), AsrTransportWriteError> {
+        self.write(AsrTransportPayloadKind::Terminal, writer.close()).await
     }
 
     pub(super) async fn send_text(
@@ -92,10 +159,7 @@ impl AsrWsWriteGuard {
         text: String,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        writer
-            .send(Message::Text(text.into()))
-            .await
-            .map_err(|error| self.write_error(payload_kind, error))
+        self.write(payload_kind, writer.send(Message::Text(text.into()))).await
     }
 
     pub(super) async fn send_binary(
@@ -105,10 +169,7 @@ impl AsrWsWriteGuard {
         bytes: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
         self.check(payload_kind)?;
-        writer
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(|error| self.write_error(payload_kind, error))
+        self.write(payload_kind, writer.send(Message::Binary(bytes.into()))).await
     }
 
     /// Send a WebSocket `Ping` control frame as an idle keepalive.
@@ -123,10 +184,7 @@ impl AsrWsWriteGuard {
         writer: &mut AsrWsWriter,
         payload: Vec<u8>,
     ) -> Result<(), AsrTransportWriteError> {
-        writer
-            .send(Message::Ping(payload.into()))
-            .await
-            .map_err(|error| self.write_error(AsrTransportPayloadKind::Terminal, error))
+        self.write(AsrTransportPayloadKind::Terminal, writer.send(Message::Ping(payload.into()))).await
     }
 
     fn check(self, payload_kind: AsrTransportPayloadKind) -> Result<(), AsrTransportWriteError> {

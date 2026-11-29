@@ -932,10 +932,10 @@ async fn session_task_with_backoff(
                     }
 
                     #[cfg(test)]
-                    let reconnect_result =
-                        open_reconnect_ws(&config, reconnect_opener.as_ref()).await;
+                    let reopen = open_reconnect_ws(&config, reconnect_opener.as_ref());
                     #[cfg(not(test))]
-                    let reconnect_result = open_ws(&config).await;
+                    let reopen = open_ws(&config);
+                    let Some(reconnect_result) = stop_signal.while_running(reopen).await else { continue };
 
                     match reconnect_result {
                         Ok(_) if stop_signal.reason().is_some() => continue,
@@ -992,7 +992,7 @@ async fn run_io(
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
     parser: &mut SonioxRealtimeParser,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     on_accepted: Option<impl FnOnce()>,
 ) -> DisconnectKind {
     run_io_with_keepalive_interval(
@@ -1019,23 +1019,34 @@ async fn run_io_with_keepalive_interval(
     stop_signal: &AsrSessionStop,
     pending_chunks: &Arc<std::sync::atomic::AtomicUsize>,
     parser: &mut SonioxRealtimeParser,
-    write_guard: &AsrWsWriteGuard,
+    write_guard: &AsrWsWriteGuard<'_>,
     keepalive_interval: Duration,
     mut on_accepted: Option<impl FnOnce()>,
 ) -> DisconnectKind {
-    let mut finishing = false;
+    let mut finish_deadline = None;
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let write_guard = write_guard.interruptible(stop_signal);
+    let mut peer = super::transport::PeerLiveness::new();
     let mut last_outbound = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
+            _ = tokio::time::sleep_until(peer.deadline), if finish_deadline.is_none() => {
+                if let Err(message) = peer.probe(write_guard, writer).await {
+                    return DisconnectKind::NetworkError(message);
+                }
+            }
+
+            _ = tokio::time::sleep_until(finish_deadline.unwrap_or(last_outbound)), if finish_deadline.is_some() => {
+                return DisconnectKind::UserRequested;
+            }
             // Idle keepalive: a WS Ping control frame during quiet periods keeps
             // the Soniox socket warm when the audio cadence stalls (M2 /
             // audio-graph-63be). Suppressed once `finishing` so it never races
             // the finalize/close handshake, and guarded by `last_outbound` so it
             // never fires while audio is actively flowing.
-            _ = keep_alive.tick(), if !finishing => {
+            _ = keep_alive.tick(), if finish_deadline.is_none() => {
                 if last_outbound.elapsed() >= keepalive_interval {
                     if let Err(e) = write_guard.send_ping(writer, Vec::new()).await {
                         let message = websocket_write_error(&e);
@@ -1046,7 +1057,7 @@ async fn run_io_with_keepalive_interval(
                 }
             }
 
-            cmd = audio_rx.recv(), if !finishing => {
+            cmd = audio_rx.recv(), if finish_deadline.is_none() => {
                 match cmd {
                     Some(AudioCmd::Chunk(bytes)) => {
                         // INVARIANT (decrement-before-send; review m3): this
@@ -1074,10 +1085,10 @@ async fn run_io_with_keepalive_interval(
                         last_outbound = tokio::time::Instant::now();
                     }
                     Some(AudioCmd::Stop) => {
-                        finishing = true;
-                        let _ = write_guard
+                        finish_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                        if write_guard
                             .send_binary(writer, AsrTransportPayloadKind::Terminal, Vec::new())
-                            .await;
+                            .await.is_err() { return DisconnectKind::UserRequested; }
                     }
                     None => {
                         let _ = write_guard
@@ -1093,14 +1104,15 @@ async fn run_io_with_keepalive_interval(
                     return DisconnectKind::NetworkError(websocket_diagnostic(Code::NetworkUnreachable));
                 };
 
+                peer.received();
                 match result {
                     Ok(Message::Text(text)) => {
                         match handle_server_message_with_acceptance(
                             &text, event_tx, parser, &mut on_accepted,
                         ) {
                             Ok(message @ (ServerMessage::DurationRollover | ServerMessage::RetryLater)) => {
-                                let _ = tokio::time::timeout(Duration::from_secs(1), writer.close()).await;
-                                return if finishing || stop_signal.reason() == Some(AsrStopReason::UserRequested) {
+                                let _ = tokio::time::timeout(Duration::from_secs(1), write_guard.close(writer)).await;
+                                return if finish_deadline.is_some() || stop_signal.reason() == Some(AsrStopReason::UserRequested) {
                                     DisconnectKind::UserRequested
                                 } else if matches!(message, ServerMessage::DurationRollover) {
                                     DisconnectKind::DurationRollover
@@ -1108,13 +1120,13 @@ async fn run_io_with_keepalive_interval(
                                     DisconnectKind::ProviderRetryLater
                                 };
                             }
-                            Ok(ServerMessage::Finished) if finishing => {
-                                let _ = writer.close().await;
+                            Ok(ServerMessage::Finished) if finish_deadline.is_some() => {
+                                let _ = write_guard.close(writer).await;
                                 return DisconnectKind::UserRequested;
                             }
                             Ok(_) => {}
                             Err(_) if stop_signal.reason() == Some(AsrStopReason::UserRequested)
-                                || (finishing && stop_signal.reason().is_none()) =>
+                                || (finish_deadline.is_some() && stop_signal.reason().is_none()) =>
                             {
                                 return DisconnectKind::UserRequested;
                             }
@@ -1122,7 +1134,7 @@ async fn run_io_with_keepalive_interval(
                         }
                     }
                     Ok(Message::Close(frame)) => {
-                        let locally_closed = stop_signal.reason() == Some(AsrStopReason::UserRequested) || finishing;
+                        let locally_closed = stop_signal.reason() == Some(AsrStopReason::UserRequested) || finish_deadline.is_some();
                         let diagnostic = if locally_closed {
                             websocket_diagnostic(Code::Cancelled)
                         } else {
