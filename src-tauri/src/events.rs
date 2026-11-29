@@ -346,6 +346,23 @@ pub enum CapturePhase {
 pub struct CaptureState {
     pub id: CaptureId,
     pub phase: CapturePhase,
+    /// Whether it committed, so it is recording: while running, and while a
+    /// committed capture stops. A start cancelled before it committed stops
+    /// uncommitted. Never set while pending or idle.
+    pub committed: bool,
+}
+
+/// The capture that most recently ended (#141): a window lands on its
+/// session once when it sees a committed capture end, from the snapshot
+/// alone, whatever it saw of that capture before.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EndedCapture {
+    pub id: CaptureId,
+    /// Whether it had committed: a start that ended before it committed
+    /// recorded nothing, so nothing lands.
+    pub committed: bool,
+    /// The session it was captured in.
+    pub session_id: String,
 }
 
 /// A running transcription: the capture it belongs to, and its generation
@@ -433,6 +450,8 @@ pub struct PipelineStatus {
     /// Every start id at or below this can no longer begin, and none is
     /// pending or running.
     retired_through: CaptureId,
+    /// The capture that most recently ended, if any has.
+    last_ended: Option<EndedCapture>,
     transcription: Option<Transcription>,
     /// The last transcription generation issued (0 before any): the next
     /// one numbers the next transcription.
@@ -471,6 +490,10 @@ impl PipelineStatus {
 
     pub fn retired_through(&self) -> CaptureId {
         self.retired_through
+    }
+
+    pub fn last_ended(&self) -> Option<&EndedCapture> {
+        self.last_ended.as_ref()
     }
 
     pub fn transcription(&self) -> Option<Transcription> {
@@ -515,6 +538,29 @@ impl PipelineStatus {
                 StageStatus::Idle
             }
         };
+    }
+
+    /// Record `ended`, the capture that most recently ended and whether it
+    /// had committed, as of the current session: its end is published
+    /// before any rotation can follow it. Returns whether that changed
+    /// anything.
+    pub(crate) fn record_ended(&mut self, ended: Option<(CaptureId, bool)>) -> bool {
+        let Some((id, committed)) = ended else {
+            return false;
+        };
+        if self
+            .last_ended
+            .as_ref()
+            .is_some_and(|last| last.id == id && last.committed == committed)
+        {
+            return false;
+        }
+        self.last_ended = Some(EndedCapture {
+            id,
+            committed,
+            session_id: self.session.id.clone(),
+        });
+        true
     }
 
     /// Begin a transcription of `capture`: a new generation.
@@ -1357,6 +1403,7 @@ mod tests {
             CaptureState {
                 id: newer,
                 phase: CapturePhase::Running,
+                committed: true,
             },
             newer,
         );
@@ -1369,8 +1416,9 @@ mod tests {
             wire,
             serde_json::json!({
                 "revision": 1,
-                "capture_state": {"id": {"epoch": 3, "seq": 0}, "phase": "running"},
+                "capture_state": {"id": {"epoch": 3, "seq": 0}, "phase": "running", "committed": true},
                 "retired_through": {"epoch": 3, "seq": 0},
+                "last_ended": null,
                 "transcription": {"capture": {"epoch": 3, "seq": 0}, "generation": transcription.generation},
                 "realtime": {"gemini": true, "converse": false, "openai_realtime": false},
                 "session": {"id": "session-1", "epoch": 0},
@@ -1390,12 +1438,28 @@ mod tests {
             CaptureState {
                 id: newer,
                 phase: CapturePhase::Idle,
+                committed: false,
             },
             older,
         );
         assert_eq!(status.retired_through(), newer);
         assert!(matches!(status.capture(), StageStatus::Idle));
+        // The capture that ended keeps the session it was captured in.
+        assert!(status.record_ended(Some((newer, true))));
+        assert!(
+            !status.record_ended(Some((newer, true))),
+            "already recorded"
+        );
+        assert!(!status.record_ended(None));
         status.begin_session("session-2".to_string(), false);
+        assert_eq!(
+            status.last_ended(),
+            Some(&EndedCapture {
+                id: newer,
+                committed: true,
+                session_id: "session-1".to_string(),
+            })
+        );
         assert_eq!(
             status.session(),
             &SessionState {

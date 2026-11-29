@@ -20,7 +20,7 @@ import { captureToggle } from "../store/captureFacts";
  *      surfaces the existing "No audio source selected" error.
  *   2. **Tray indicator sync** — the tray icon follows the store's
  *      `isCapturing` (it spans multiple sources, and stays on while a
- *      capture this window saw running stops, until idle), pushed via the
+ *      committed capture stops, until idle), pushed via the
  *      `update_tray_capturing` command: the backend swaps the icon (red dot)
  *      and refreshes the CONTENT-FREE duration tooltip. We send only a
  *      boolean + an elapsed-seconds count — never any captured content

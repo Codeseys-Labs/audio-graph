@@ -2,6 +2,7 @@ import { compareCaptureIds, NO_PIPELINE_STATUS } from "../store/captureFacts";
 import type {
   CaptureId,
   CapturePhase,
+  EndedCapture,
   PipelineStatus,
   TranscriptionSnapshot,
 } from "../types";
@@ -52,7 +53,12 @@ export function statusFor(
   overrides: Partial<PipelineStatus> = {},
 ): PipelineStatus {
   return snapshot({
-    capture_state: { id, phase },
+    // A capture shown running or stopping committed, unless overridden.
+    capture_state: {
+      id,
+      phase,
+      committed: phase === "running" || phase === "stopping",
+    },
     retired_through: retiredWith(id, phase),
     capture:
       phase === "running"
@@ -70,6 +76,10 @@ interface BackendState {
   generation: number;
   /** The command id of the last transcription start executed. */
   transcribeCommand: CaptureId | null;
+  /** The capture the last Stop ended. */
+  lastEnded: EndedCapture | null;
+  /** The session every snapshot names. */
+  sessionId: string;
   last: PipelineStatus | null;
 }
 
@@ -81,15 +91,20 @@ function freshBackend(): BackendState {
     transcription: null,
     generation: 0,
     transcribeCommand: null,
+    lastEnded: null,
+    sessionId: "session-0",
     last: null,
   };
 }
 
 let backend: BackendState = freshBackend();
 
-/** A fresh backend: idle, nothing attached. Revisions keep increasing. */
-export function resetCaptureBackend(): void {
-  backend = freshBackend();
+/**
+ * A fresh backend: idle, nothing attached, in session `sessionId`.
+ * Revisions keep increasing.
+ */
+export function resetCaptureBackend(sessionId = "session-0"): void {
+  backend = { ...freshBackend(), sessionId };
 }
 
 function older(a: CaptureId, b: CaptureId): CaptureId {
@@ -101,6 +116,8 @@ function publish(): PipelineStatus {
   const { id, phase } = backend.capture;
   backend.last = statusFor(id, phase, {
     retired_through: older(backend.retired, retiredWith(id, phase)),
+    last_ended: backend.lastEnded,
+    session: { id: backend.sessionId, epoch: 0 },
     transcription: backend.transcription,
   });
   return backend.last;
@@ -161,6 +178,11 @@ export function captureBackendReply(cmd: string, args?: unknown): unknown {
       ) {
         return { outcome: "not_running", snapshot: publish() };
       }
+      backend.lastEnded = {
+        id: backend.capture.id,
+        committed: true,
+        session_id: backend.sessionId,
+      };
       backend.capture = { id: backend.retired, phase: "idle" };
       backend.transcription = null;
       return { outcome: "stopped", snapshot: publish() };

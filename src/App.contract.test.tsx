@@ -229,7 +229,7 @@ function seedChromeStoreDefaults() {
     unknownStart: null,
     unknownStop: false,
     startPending: null,
-    stopPending: null,
+    stopsPending: [],
     pipelineStatus: NO_PIPELINE_STATUS,
     isTranscribing: false,
     isGeminiActive: false,

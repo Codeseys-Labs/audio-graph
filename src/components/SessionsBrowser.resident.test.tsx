@@ -21,7 +21,10 @@ import { useReviewStore } from "../session/reviewStore";
 import { loadedSession, segment } from "../session/reviewTestUtils";
 import { useAudioGraphStore } from "../store";
 import { NO_PIPELINE_STATUS } from "../store/captureFacts";
-import { captureBackendReply } from "../test/captureBackend";
+import {
+  captureBackendReply,
+  resetCaptureBackend,
+} from "../test/captureBackend";
 import { preloadGraphLens } from "../test/lazyChunks";
 import type { PendingFinalizingSession, SessionMetadata } from "../types";
 import NowStrip from "./NowStrip";
@@ -194,6 +197,12 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
   });
 
   it("keeps showing B's resident Notes, Timeline and Graph, and the summary action, when Stop resolves B and the row is later indexed, issuing no load", async () => {
+    // B runs in the backend, in session `session-b`.
+    resetCaptureBackend("session-b");
+    captureBackendReply("start_capture", {
+      id: { epoch: 1, seq: 1 },
+      sources: [],
+    });
     useAudioGraphStore.setState({
       sessions: [],
       sessionsLoading: false,
@@ -203,7 +212,11 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
       pipelineStatus: {
         ...NO_PIPELINE_STATUS,
         revision: 0,
-        capture_state: { id: { epoch: 1, seq: 1 }, phase: "running" },
+        capture_state: {
+          id: { epoch: 1, seq: 1 },
+          phase: "running",
+          committed: true,
+        },
         session: { id: "session-b", epoch: 0 },
       },
       isTranscribing: true,

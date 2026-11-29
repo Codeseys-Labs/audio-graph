@@ -129,12 +129,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Until it has applied a snapshot it treats the state as unknown, offers Stop
   and keeps reading. Stop shows "stopping" as soon as it is accepted, while
   the recording indicator, the tray icon and the "Recording stopped"
-  announcement wait until capture is idle. Every capture command carries the
+  announcement wait until capture is idle; the snapshot says whether a
+  stopping capture was recording, so a page reloaded during the teardown shows
+  it too. Every capture command carries the
   window's next command number: a late or repeated delivery of any of them,
   including a reloaded page's, never starts or ends anything a newer command
   of that window did not, and a Stop delivered late still ends what it was
-  sent to end. A tray Stop or a lost device lands the window on the ended
-  session, as its own Stop does. A transcription start that cannot run its
+  sent to end. A Stop whose reply is lost is settled once the status shows
+  idle past it, so Start comes back. A tray Stop ends only what was running
+  when it was clicked. A tray Stop or a lost device lands the window on the
+  ended session once, as its own Stop does, and a start cancelled before it
+  ran lands nothing. A transcription start that cannot run its
   speech thread, or whose capture began stopping, is undone and reported with
   a closed reason.
 - Notes and Graph now publish changes after their projection log confirms the

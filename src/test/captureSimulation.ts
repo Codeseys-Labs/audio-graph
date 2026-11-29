@@ -2,6 +2,7 @@ import { isPipelineStatus } from "../store/captureFacts";
 import type {
   CaptureId,
   CapturePhase,
+  EndedCapture,
   PipelineStatus,
   SourceBackpressure,
   TranscriptionSnapshot,
@@ -18,14 +19,21 @@ import type {
  * only through {@link RendererRealm}.
  *
  * The oracle: after every step the renderer displays the state of the
- * highest-revision snapshot delivered to it, offers Stop unless it can vouch
- * for an idle backend, and schedules a read while it cannot; after a status
- * read it displays the model backend's state. The model checks itself: no
- * snapshot it hands out shows pending or running an id that an earlier one
- * retired, a repeated delivery of any earlier capture command changes
- * nothing, and a command delivered for the first time after a later one
- * changes nothing either, except that a stop still ends what was started
- * before it.
+ * highest-revision snapshot delivered to it, offers Stop exactly while it
+ * cannot vouch for an idle backend, schedules a read while it cannot, and
+ * has landed once on the session of each committed capture whose end the
+ * snapshots it applied show; after a status read it displays the model
+ * backend's state. The model checks itself: no snapshot it hands out shows
+ * pending or running an id that an earlier one retired, a repeated delivery
+ * of any earlier capture command changes nothing, and a command delivered
+ * for the first time after a later one changes nothing either, except that
+ * a stop (a tray Stop included) still ends what was started before it.
+ *
+ * One live renderer realm, as the product has one window: an attachment
+ * supersedes only a realm that is gone (a reload), which still delivers what
+ * it already sent and takes no further action. Another window attaching
+ * while this one lives (`foreignStarts`) is outside the supported
+ * configuration.
  */
 
 // ── Ids ──────────────────────────────────────────────────────────────────
@@ -62,6 +70,18 @@ function settles(status: PipelineStatus | null, id: CaptureId): boolean {
   const shown = status.capture_state;
   return (
     (shown.phase !== "idle" && sameId(shown.id, id)) ||
+    compareIds(status.retired_through, id) >= 0
+  );
+}
+
+/**
+ * Whether `status` settles stop `id`: idle, with nothing at or below `id`
+ * able to begin.
+ */
+function stopSettles(status: PipelineStatus | null, id: CaptureId): boolean {
+  return (
+    status !== null &&
+    status.capture_state.phase === "idle" &&
     compareIds(status.retired_through, id) >= 0
   );
 }
@@ -117,6 +137,11 @@ export interface BackendDefects {
    * started transcription.
    */
   credentialRefusalKeepsCommand?: boolean;
+  /**
+   * Re-check 7, finding 3: the tray's Stop chose its target when it ran,
+   * not when it was clicked, so one delayed past a later start ended it.
+   */
+  trayStopTargetsAtDelivery?: boolean;
 }
 
 type CommandOutcome =
@@ -143,8 +168,15 @@ interface PendingStart {
   waiters: Waiter[];
 }
 
-/** What a Stop ends through. */
+/** What a Stop ends through: a command's id, or the newest id when it runs. */
 type StopTarget = { through: CaptureId } | { tray: true };
+
+/** A Stop waiting for the teardown it began, or found under way. */
+interface TeardownWaiter {
+  answer: (outcome: CommandOutcome) => void;
+  outcome: "stopped" | "not_running";
+  cleanupFails: boolean;
+}
 
 /** Whether an ordered command is executed, and as which delivery. */
 type Admission =
@@ -161,10 +193,18 @@ export class ModelBackend {
   attachedRealm: string | null = null;
   /** Realms a later attach superseded: their late attaches are refused. */
   private superseded: Record<string, true> = {};
-  capture: { id: CaptureId; phase: CapturePhase } = {
+  capture: { id: CaptureId; phase: CapturePhase; committed: boolean } = {
     id: ORIGIN,
     phase: "idle",
+    committed: false,
   };
+  /** The capture that most recently ended. */
+  lastEnded: EndedCapture | null = null;
+  /**
+   * The committed capture being torn down, and the Stops answered when its
+   * teardown finishes, as Rust's `end_capture` holds every Stop behind it.
+   */
+  teardown: { id: CaptureId; waiters: TeardownWaiter[] } | null = null;
   /**
    * The newest id registered or cancelled: no start at or below it begins.
    * `retired_through` is this, capped below a capture that is live.
@@ -219,7 +259,7 @@ export class ModelBackend {
   snapshot(): PipelineStatus {
     const idle = { type: "Idle" } as const;
     const running = { type: "Running", processed_count: 0 } as const;
-    const { id, phase } = this.capture;
+    const { id, phase, committed } = this.capture;
     const live = phase === "pending" || phase === "running";
     const retired =
       live && !this.defects.retiredCoversLive
@@ -234,8 +274,9 @@ export class ModelBackend {
     const capturing = phase === "running";
     return {
       revision: this.revision,
-      capture_state: { id, phase },
+      capture_state: { id, phase, committed },
       retired_through: retired,
+      last_ended: this.lastEnded && { ...this.lastEnded },
       transcription: this.transcription,
       realtime: { gemini: false, converse: false, openai_realtime: false },
       session: { ...this.session },
@@ -281,6 +322,8 @@ export class ModelBackend {
       attachedRealm: this.attachedRealm,
       superseded: this.superseded,
       capture: this.capture,
+      lastEnded: this.lastEnded,
+      teardown: this.teardown?.id ?? null,
       watermark: this.watermark,
       transcription: this.transcription,
       generations: this.generations,
@@ -415,7 +458,7 @@ export class ModelBackend {
         if (failure === "transport") {
           return { ok: false, error: transportFailure() };
         }
-        return this.stopCommand(args, failure === "cleanup");
+        return this.stopCommand(args, failure === "cleanup", answer);
       }
       case "start_transcribe": {
         const fails = this.nextTranscriptionFails;
@@ -442,7 +485,7 @@ export class ModelBackend {
         return this.start(id, answer);
       }
       case "stop_capture":
-        return this.stopCommand(args, false);
+        return this.stopCommand(args, false, answer);
       case "start_transcribe":
         return this.startTranscribe(args, false);
       case "stop_transcribe":
@@ -495,7 +538,11 @@ export class ModelBackend {
     this.watermark = maxId(this.watermark, { epoch: this.epoch, seq: 0 });
     if (this.pending !== null && !this.pending.cancelled) {
       this.pending.cancelled = true;
-      this.capture = { id: this.pending.id, phase: "stopping" };
+      this.capture = {
+        id: this.pending.id,
+        phase: "stopping",
+        committed: false,
+      };
     }
     this.publishIfChanged();
   }
@@ -520,7 +567,7 @@ export class ModelBackend {
               sources: [],
               snapshot: {
                 ...this.snapshot(),
-                capture_state: { id, phase: "idle" },
+                capture_state: { id, phase: "idle", committed: false },
               },
             },
           },
@@ -549,7 +596,7 @@ export class ModelBackend {
           : "already_running",
       );
     }
-    this.capture = { id, phase: "pending" };
+    this.capture = { id, phase: "pending", committed: false };
     this.transcription = null;
     this.backpressure = [];
     this.pending = {
@@ -568,17 +615,26 @@ export class ModelBackend {
     this.pending = null;
     if (pending.cancelled) {
       // Its cleanup: what was torn down is idle now, showing the newest
-      // retired id.
+      // retired id, and it ended without committing.
       if (sameId(this.capture.id, pending.id)) {
-        this.capture = { id: this.retiredMark(), phase: "idle" };
+        this.capture = {
+          id: this.retiredMark(),
+          phase: "idle",
+          committed: false,
+        };
       }
+      this.lastEnded = {
+        id: pending.id,
+        committed: false,
+        session_id: this.session.id,
+      };
       this.publishIfChanged();
       for (const waiter of pending.waiters) {
         waiter.answer(this.startRefusal("cancelled"));
       }
       return;
     }
-    this.capture = { id: pending.id, phase: "running" };
+    this.capture = { id: pending.id, phase: "running", committed: true };
     this.publish();
     for (const waiter of pending.waiters) {
       waiter.answer(this.reply(waiter.repeat ? "repeated" : "started"));
@@ -597,7 +653,11 @@ export class ModelBackend {
     waiter.answer(this.startRefusal("still_preparing"));
   }
 
-  private stopCommand(args: unknown, cleanupFails: boolean): CommandOutcome {
+  private stopCommand(
+    args: unknown,
+    cleanupFails: boolean,
+    answer: (outcome: CommandOutcome) => void,
+  ): CommandOutcome {
     const admitted = this.admitStop("stop_capture", arg(args, "command"));
     if ("refusal" in admitted) return admitted.refusal;
     // However late, it ends only what was started before it; a repeated
@@ -607,7 +667,17 @@ export class ModelBackend {
         through: this.defects.stopEndsNewest ? this.newest() : admitted.command,
       },
       cleanupFails,
+      answer,
     );
+  }
+
+  /**
+   * The tray's target, as its click reads it: the newest id the snapshot
+   * names.
+   */
+  trayTarget(): CaptureId {
+    const { capture_state, retired_through } = this.snapshot();
+    return maxId(capture_state.id, retired_through);
   }
 
   /** The newest id the backend knows: what the tray ends through. */
@@ -630,17 +700,30 @@ export class ModelBackend {
    */
   private announceAdmission(): void {
     if (this.capture.phase === "idle") {
-      this.capture = { id: this.retiredMark(), phase: "idle" };
+      this.capture = {
+        id: this.retiredMark(),
+        phase: "idle",
+        committed: false,
+      };
     }
     this.publishIfChanged();
   }
 
-  /** End every capture up to what `target` names. */
-  stop(target: StopTarget, cleanupFails = false): CommandOutcome {
+  /**
+   * End every capture up to what `target` names. A committed one covered
+   * is torn down: the Stop is answered when its teardown finishes
+   * ({@link finishTeardown}), as is one that finds it under way.
+   */
+  stop(
+    target: StopTarget,
+    cleanupFails = false,
+    answer: (outcome: CommandOutcome) => void = noAnswer,
+  ): CommandOutcome {
     const through = "through" in target ? target.through : this.newest();
     // Accepted: no start at or below it registers from now on, a pending
-    // one is cancelled, and the committed capture it covers reads as
-    // stopping, without transcription, before anything is torn down.
+    // one is cancelled (stopping, uncommitted), and the committed capture
+    // it covers reads as stopping, without transcription, before anything
+    // is torn down.
     this.watermark = maxId(this.watermark, through);
     const pending = this.pending;
     const cancels =
@@ -649,37 +732,61 @@ export class ModelBackend {
       compareIds(pending.id, through) <= 0;
     if (cancels) {
       pending.cancelled = true;
-      this.capture = { id: pending.id, phase: "stopping" };
+      this.capture = { id: pending.id, phase: "stopping", committed: false };
     }
     const { id: shown, phase } = this.capture;
-    const covered = compareIds(shown, through) <= 0;
-    const accepts = phase === "running" && covered;
+    const accepts = phase === "running" && compareIds(shown, through) <= 0;
     if (accepts) {
-      this.capture = { id: shown, phase: "stopping" };
+      this.capture = { id: shown, phase: "stopping", committed: true };
       this.transcription = null;
+      this.teardown = { id: shown, waiters: [] };
     }
     this.publishIfChanged();
-    const committed =
-      this.capture.phase === "stopping" &&
-      covered &&
-      !(pending !== null && sameId(pending.id, shown));
-    if (!committed) return this.reply(cancels ? "stopped" : "not_running");
-    if (cleanupFails) {
-      return {
-        ok: false,
-        error: {
-          code: "capture_stop_failed",
-          message: { snapshot: this.snapshot() },
-        },
-      };
+    const teardown = this.teardown;
+    if (teardown !== null && compareIds(teardown.id, through) <= 0) {
+      teardown.waiters.push({
+        answer,
+        outcome: accepts ? "stopped" : "not_running",
+        cleanupFails: accepts && cleanupFails,
+      });
+      return { deferred: true, repeat: null };
     }
-    this.end();
-    return this.reply("stopped");
+    return this.reply(cancels ? "stopped" : "not_running");
   }
 
+  /**
+   * The teardown finished: the capture is idle and ended, whether or not
+   * its cleanup failed (that Stop then fails with the snapshot after).
+   */
+  finishTeardown(): void {
+    const teardown = this.teardown;
+    if (teardown === null) return;
+    this.teardown = null;
+    this.end();
+    for (const waiter of teardown.waiters) {
+      waiter.answer(
+        waiter.cleanupFails
+          ? {
+              ok: false,
+              error: {
+                code: "capture_stop_failed",
+                message: { snapshot: this.snapshot() },
+              },
+            }
+          : this.reply(waiter.outcome),
+      );
+    }
+  }
+
+  /** The committed capture shown ends. */
   private end(): void {
+    this.lastEnded = {
+      id: this.capture.id,
+      committed: true,
+      session_id: this.session.id,
+    };
     // Idle shows the newest retired id: after a Stop, its command id.
-    this.capture = { id: this.retiredMark(), phase: "idle" };
+    this.capture = { id: this.retiredMark(), phase: "idle", committed: false };
     this.transcription = null;
     this.backpressure = [];
     this.publish();
@@ -688,7 +795,7 @@ export class ModelBackend {
   /** The live capture's last source died; reconciliation ends it. */
   sourceDies(): void {
     if (this.capture.phase !== "running") return;
-    this.capture = { id: this.capture.id, phase: "stopping" };
+    this.capture = { id: this.capture.id, phase: "stopping", committed: true };
     this.publish();
     this.end();
   }
@@ -816,7 +923,8 @@ export class ModelBackend {
 
   /**
    * Another window attaches, superseding this one's attachment, and starts
-   * a capture when none is held.
+   * a capture when none is held: two live realms, outside the supported
+   * configuration (the product has one window).
    */
   foreignStart(): void {
     this.foreignWindows += 1;
@@ -824,11 +932,11 @@ export class ModelBackend {
     if (this.capture.phase !== "idle") return;
     const id = { epoch: this.epoch, seq: 1 };
     this.watermark = id;
-    this.capture = { id, phase: "pending" };
+    this.capture = { id, phase: "pending", committed: false };
     this.transcription = null;
     this.backpressure = [];
     this.publish();
-    this.capture = { id, phase: "running" };
+    this.capture = { id, phase: "running", committed: true };
     this.publish();
   }
 
@@ -882,7 +990,10 @@ type Message =
   | { kind: "subscribe"; seq: number; realm: number }
   | { kind: "commit"; seq: number }
   | { kind: "expire"; seq: number; waiter: Waiter }
-  | { kind: "tray"; seq: number };
+  /** The tray's Stop task, its target taken when it was clicked. */
+  | { kind: "tray"; seq: number; through: CaptureId }
+  /** The teardown of the committed capture a Stop accepted finishes. */
+  | { kind: "teardown"; seq: number };
 
 /** The commands the model backend answers; every other one resolves now. */
 const CAPTURE_COMMANDS: Record<string, true> = {
@@ -978,6 +1089,13 @@ export interface RendererView {
   transcriptIds: string[];
   /** The session whose materialized notes are shown, if any. */
   notesSession: string | null;
+  /**
+   * The sessions the window landed on after a capture ended (each with an
+   * optimistic "Finalizing…" row), in order, since this realm loaded.
+   */
+  landings: string[];
+  /** A Stop was pressed and is not numbered yet (it waits for an attach). */
+  stopUnsent: boolean;
 }
 
 export interface RendererRealm {
@@ -1173,37 +1291,40 @@ function tells(
 }
 
 /**
- * Whether the window shows `status` as recording once it applies it after
- * `previous` (shown recording or not): a running capture, or one stopping
- * that it showed recording. A start cancelled before it ran, or a capture
- * first seen stopping (after a reload), is not.
+ * Whether the window shows `status` as recording: a running capture, or a
+ * committed one stopping, whatever the window saw of it before (a reload
+ * during the teardown shows it recording too). A start cancelled before it
+ * committed never records.
  */
-function recordsAfter(
-  previous: PipelineStatus | null,
-  wasRecording: boolean,
-  status: PipelineStatus,
-): boolean {
-  const { id, phase } = status.capture_state;
-  return (
-    phase === "running" ||
-    (phase === "stopping" &&
-      wasRecording &&
-      previous !== null &&
-      sameId(previous.capture_state.id, id))
-  );
+function records(status: PipelineStatus): boolean {
+  const { phase, committed } = status.capture_state;
+  return phase === "running" || (phase === "stopping" && committed);
 }
 
 /**
- * What the window must display for a snapshot, derived independently;
- * `recording` from {@link recordsAfter}.
+ * The committed capture whose end `status` shows and `previous`, the
+ * snapshot applied before it, did not: the window lands on its session.
+ * Nothing lands on a realm's first snapshot (what ended before it was not
+ * seen to end).
  */
-function displayOf(status: PipelineStatus, recording: boolean): string {
+function endedBetween(
+  previous: PipelineStatus | null,
+  status: PipelineStatus,
+): EndedCapture | null {
+  const ended = status.last_ended;
+  if (previous === null || ended === null || !ended.committed) return null;
+  const before = previous.last_ended;
+  return before === null || compareIds(ended.id, before.id) > 0 ? ended : null;
+}
+
+/** What the window must display for a snapshot, derived independently. */
+function displayOf(status: PipelineStatus): string {
   const { id, phase } = status.capture_state;
   return JSON.stringify({
     revision: status.revision,
     captureStatus: phase,
     captureId: idText(id),
-    isCapturing: recording,
+    isCapturing: records(status),
     isTranscribing: status.transcription !== null,
     backpressured: status.backpressure
       .filter((entry) => sameId(entry.capture, id))
@@ -1225,6 +1346,12 @@ function displayed(view: RendererView): string {
   });
 }
 
+/** What a stop may end: the capture shown and the start preparing, before it runs. */
+interface StopBefore {
+  capture: { id: CaptureId; phase: CapturePhase; committed: boolean };
+  pending: { id: CaptureId; cancelled: boolean } | null;
+}
+
 export class CaptureSimulation {
   readonly backend: ModelBackend;
   private messages: Message[] = [];
@@ -1237,8 +1364,12 @@ export class CaptureSimulation {
   private budgets: Budgets;
   /** The highest-revision snapshot delivered to the loaded realm. */
   private highest: PipelineStatus | null = null;
-  /** Whether the loaded realm must show `highest` as recording. */
-  private recording = false;
+  /**
+   * The sessions the loaded realm must have landed on: the session of each
+   * committed capture whose end a snapshot it applied shows, and the one
+   * before it did not.
+   */
+  private landings: string[] = [];
   /** Segments the loaded realm must show: spoken to it since its last Start. */
   private owedSegments: Array<{ id: string; session: number }> = [];
   /**
@@ -1246,8 +1377,14 @@ export class CaptureSimulation {
    * unsettled until a delivered snapshot settles it.
    */
   private untoldStarts: Array<{ invocation: Invocation; id: CaptureId }> = [];
-  /** The loaded realm's Stops whose reply has not arrived. */
-  private stopsInFlight: Invocation[] = [];
+  /**
+   * The loaded realm's Stops whose reply has not arrived: each unsettled
+   * until then, or until a delivered snapshot settles it.
+   */
+  private stopsInFlight: Array<{
+    invocation: Invocation;
+    id: CaptureId | null;
+  }> = [];
   /** The loaded realm's last Stop reply told nothing, and no read since. */
   private stopUntold = false;
   /**
@@ -1340,7 +1477,7 @@ export class CaptureSimulation {
                 );
               }
             } else if (cmd === "stop_capture") {
-              this.stopsInFlight.push(invocation);
+              this.stopsInFlight.push({ invocation, id });
               if (id !== null) {
                 this.lastStopId =
                   this.lastStopId === null ? id : maxId(this.lastStopId, id);
@@ -1377,7 +1514,7 @@ export class CaptureSimulation {
     this.subscribed = false;
     this.pendingListens = [];
     this.highest = null;
-    this.recording = false;
+    this.landings = [];
     this.startPress = null;
     this.owedSegments = [];
     this.untoldStarts = [];
@@ -1403,35 +1540,52 @@ export class CaptureSimulation {
     return this.realm.view();
   }
 
-  /** The ids of the loaded realm's starts that nothing has settled. */
+  /**
+   * The ids of the loaded realm's starts that nothing has settled. As in
+   * the store, a snapshot settles a start when it is applied (or, for a
+   * start whose reply told nothing, when that reply arrives): one applied
+   * before the start was sent settles nothing in flight.
+   */
   get unsettledStarts(): CaptureId[] {
-    return this.untoldStarts
-      .filter((start) => !settles(this.highest, start.id))
-      .map((start) => start.id);
+    return this.untoldStarts.map((start) => start.id);
   }
 
   private observe(status: PipelineStatus | null): void {
     if (status === null) return;
     if (this.highest === null || status.revision > this.highest.revision) {
-      this.recording = recordsAfter(this.highest, this.recording, status);
+      const ended = endedBetween(this.highest, status);
+      if (ended !== null) this.landings.push(ended.session_id);
       this.highest = status;
+      this.untoldStarts = this.untoldStarts.filter(
+        (start) => !settles(status, start.id),
+      );
+      // A Stop is settled once the window applies a snapshot that leaves
+      // nothing it could end, whether or not its reply ever arrives.
+      this.stopsInFlight = this.stopsInFlight.filter(
+        (stop) => stop.id === null || !stopSettles(status, stop.id),
+      );
     }
   }
 
-  /** What an answer to the loaded realm settles of its own commands. */
+  /**
+   * What an answer to the loaded realm settles of its own commands, after
+   * the snapshot it carries was applied.
+   */
   private settleOwn(
     cmd: string,
     invocation: Invocation,
     outcome: { ok: true; value: unknown } | { ok: false; error: unknown },
   ): void {
     const told = tells(cmd, outcome);
-    if (cmd === "start_capture" && told) {
+    if (cmd === "start_capture") {
       this.untoldStarts = this.untoldStarts.filter(
-        (start) => start.invocation !== invocation,
+        (start) =>
+          start.invocation !== invocation ||
+          (!told && !settles(this.highest, start.id)),
       );
     } else if (cmd === "stop_capture") {
       this.stopsInFlight = this.stopsInFlight.filter(
-        (inFlight) => inFlight !== invocation,
+        (inFlight) => inFlight.invocation !== invocation,
       );
       this.stopUntold = !told;
     } else if (
@@ -1453,8 +1607,8 @@ export class CaptureSimulation {
     error: unknown,
   ): void {
     message.orphaned = true;
-    this.settleOwn(message.cmd, message.invocation, { ok: false, error });
     this.observe(deliveredSnapshot(error));
+    this.settleOwn(message.cmd, message.invocation, { ok: false, error });
     const id = commandIdOf(message.cmd, message.args);
     if (
       message.cmd === "stop_capture" &&
@@ -1465,6 +1619,47 @@ export class CaptureSimulation {
       this.lastStopUnreliable = true;
     }
     message.invocation.reject(error);
+  }
+
+  /** What a stop may end, before it runs: see {@link checkEndsNothingNewer}. */
+  private stopBefore(): StopBefore {
+    return {
+      capture: { ...this.backend.capture },
+      pending: this.backend.pending && {
+        id: this.backend.pending.id,
+        cancelled: this.backend.pending.cancelled,
+      },
+    };
+  }
+
+  /**
+   * A stop through `through` ends only what was started before it: never a
+   * capture with a bigger id, nor a start with one still preparing.
+   */
+  private checkEndsNothingNewer(
+    label: string,
+    through: CaptureId,
+    before: StopBefore,
+  ): void {
+    const backend = this.backend;
+    const { capture, pending } = before;
+    if (
+      (capture.phase === "pending" || capture.phase === "running") &&
+      compareIds(capture.id, through) > 0 &&
+      JSON.stringify(backend.capture) !== JSON.stringify(capture)
+    ) {
+      backend.breach(`${label} ended ${idText(capture.id)}, started after it`);
+    }
+    if (
+      pending !== null &&
+      !pending.cancelled &&
+      compareIds(pending.id, through) > 0 &&
+      backend.pending?.cancelled === true
+    ) {
+      backend.breach(
+        `${label} cancelled ${idText(pending.id)}, started after it`,
+      );
+    }
   }
 
   /**
@@ -1479,32 +1674,14 @@ export class CaptureSimulation {
     command: CaptureId,
     before: {
       key: string;
-      capture: { id: CaptureId; phase: CapturePhase };
-      pending: { id: CaptureId; cancelled: boolean } | null;
+      stop: StopBefore;
       transcription: TranscriptionSnapshot | null;
     },
   ): void {
     const late = `9: a late first delivery of ${cmd} ${JSON.stringify(args)}`;
     const backend = this.backend;
     if (cmd === "stop_capture") {
-      const { capture, pending } = before;
-      if (
-        (capture.phase === "pending" || capture.phase === "running") &&
-        compareIds(capture.id, command) > 0 &&
-        JSON.stringify(backend.capture) !== JSON.stringify(capture)
-      ) {
-        backend.breach(`${late} ended ${idText(capture.id)}, started after it`);
-      }
-      if (
-        pending !== null &&
-        !pending.cancelled &&
-        compareIds(pending.id, command) > 0 &&
-        backend.pending?.cancelled === true
-      ) {
-        backend.breach(
-          `${late} cancelled ${idText(pending.id)}, started after it`,
-        );
-      }
+      this.checkEndsNothingNewer(late, command, before.stop);
       return;
     }
     if (cmd === "stop_transcribe") {
@@ -1573,12 +1750,13 @@ export class CaptureSimulation {
       case "reply":
         // A reloaded realm's replies never arrive.
         if (message.invocation.realm !== this.realmNumber) return;
-        this.settleOwn(message.cmd, message.invocation, message.outcome);
         if (message.outcome.ok) {
           this.observe(deliveredSnapshot(message.outcome.value));
+          this.settleOwn(message.cmd, message.invocation, message.outcome);
           message.invocation.resolve(message.outcome.value);
         } else {
           this.observe(deliveredSnapshot(message.outcome.error));
+          this.settleOwn(message.cmd, message.invocation, message.outcome);
           message.invocation.reject(message.outcome.error);
         }
         return;
@@ -1588,15 +1766,43 @@ export class CaptureSimulation {
       case "expire":
         this.backend.expire(message.waiter);
         return;
-      case "tray":
-        this.backend.stop({ tray: true });
+      case "tray": {
+        // Its target was taken at the click: whenever it runs, it ends
+        // nothing started after that.
+        const before = this.stopBefore();
+        const hadTeardown = this.backend.teardown !== null;
+        this.backend.stop(
+          this.defects.trayStopTargetsAtDelivery
+            ? { tray: true }
+            : { through: message.through },
+        );
+        this.teardownStarted(hadTeardown);
+        this.checkEndsNothingNewer(
+          `9: a tray Stop clicked through ${idText(message.through)}`,
+          message.through,
+          before,
+        );
+        return;
+      }
+      case "teardown":
+        this.backend.finishTeardown();
         return;
       case "command": {
         const first = message.deliveries === 0;
         message.deliveries += 1;
         const before = this.backend.snapshot();
+        const command = commandIdOf(message.cmd, message.args);
         const answer = (outcome: CommandOutcome) => {
           if ("deferred" in outcome) return;
+          // The last Stop pressed completed only if its latest delivery did.
+          if (
+            message.cmd === "stop_capture" &&
+            command !== null &&
+            this.lastStopId !== null &&
+            sameId(command, this.lastStopId)
+          ) {
+            this.lastStopUnreliable = !outcome.ok;
+          }
           // Only the last delivery's reply is read, and none once the
           // invocation was answered.
           if (again || message.orphaned) return;
@@ -1611,13 +1817,13 @@ export class CaptureSimulation {
           });
         };
         const hadPending = this.backend.pending !== null;
+        const hadTeardown = this.backend.teardown !== null;
         // A delivery lost in the transport, or whose cleanup does not
         // finish, did not run as delivered: it is not repeated below.
         const faulted =
           (message.cmd === "capture_attach" && this.backend.nextAttachFails) ||
           (message.cmd === "stop_capture" &&
             this.backend.nextStopFails !== null);
-        const command = commandIdOf(message.cmd, message.args);
         const late =
           first &&
           command !== null &&
@@ -1626,11 +1832,7 @@ export class CaptureSimulation {
         const lateBefore = late
           ? {
               key: this.backend.stateKey(),
-              capture: { ...this.backend.capture },
-              pending: this.backend.pending && {
-                id: this.backend.pending.id,
-                cancelled: this.backend.pending.cancelled,
-              },
+              stop: this.stopBefore(),
               transcription: this.backend.transcription,
             }
           : null;
@@ -1638,6 +1840,7 @@ export class CaptureSimulation {
         if (!hadPending && this.backend.pending !== null) {
           this.push({ kind: "commit", seq: this.nextSeq() });
         }
+        this.teardownStarted(hadTeardown);
         // A repeated delivery of a start still preparing waits, boundedly.
         if ("deferred" in outcome && outcome.repeat !== null && !again) {
           this.push({
@@ -1645,16 +1848,6 @@ export class CaptureSimulation {
             seq: this.nextSeq(),
             waiter: outcome.repeat,
           });
-        }
-        // The last Stop pressed completed only if its latest delivery did.
-        if (
-          message.cmd === "stop_capture" &&
-          "ok" in outcome &&
-          command !== null &&
-          this.lastStopId !== null &&
-          sameId(command, this.lastStopId)
-        ) {
-          this.lastStopUnreliable = !outcome.ok;
         }
         answer(outcome);
         if (lateBefore !== null && command !== null) {
@@ -1675,6 +1868,13 @@ export class CaptureSimulation {
     }
   }
 
+  /** Schedule the end of a teardown that began in the step just taken. */
+  private teardownStarted(hadTeardown: boolean): void {
+    if (!hadTeardown && this.backend.teardown !== null) {
+      this.push({ kind: "teardown", seq: this.nextSeq() });
+    }
+  }
+
   private messageLabel(message: Message): string {
     switch (message.kind) {
       case "command":
@@ -1691,6 +1891,8 @@ export class CaptureSimulation {
         return `wait expires#${message.seq}`;
       case "tray":
         return `tray task#${message.seq}`;
+      case "teardown":
+        return `teardown#${message.seq}`;
     }
   }
 
@@ -1854,7 +2056,11 @@ export class CaptureSimulation {
           if (this.defects.trayStopIsRendererEvent) {
             this.emit("tray-stop-capture", null);
           } else {
-            this.push({ kind: "tray", seq: this.nextSeq() });
+            this.push({
+              kind: "tray",
+              seq: this.nextSeq(),
+              through: this.backend.trayTarget(),
+            });
           }
         },
       });
@@ -2015,31 +2221,22 @@ export class CaptureSimulation {
   }
 
   /**
-   * Oracle 7: the window offers no Stop only if the latest applied snapshot
-   * is idle, no command of its own is unsettled, and a snapshot was applied
-   * since load; and while the state is unknown, pending, running or
-   * stopping (or a Start is in flight), a read is scheduled. A start is
-   * settled only by a reply in its closed set, a refusal the contract
-   * names, or a snapshot that settles its id; and a Start press only once
-   * it sends no further start (see {@link netFor}).
+   * Oracle 7: the window offers Stop exactly while it cannot vouch for an
+   * idle backend: no snapshot applied since load, the latest applied one
+   * not idle, or a command of its own unsettled; and while the state is
+   * unknown, pending, running or stopping (or a Start is in flight), a read
+   * is scheduled. A start is settled only by a reply in its closed set, a
+   * refusal the contract names, or a snapshot that settles its id; a stop
+   * by its reply, or by a snapshot that settles it; and a Start press only
+   * once it sends no further start (see {@link netFor}).
    */
   private vouchFailure(view: RendererView): string | null {
-    if (!view.stopOffered) {
-      const highest = this.highest;
-      if (highest === null) return "no Stop is offered before any snapshot";
-      if (highest.capture_state.phase !== "idle") {
-        return `no Stop is offered while ${highest.capture_state.phase} is applied`;
-      }
-      const [start] = this.unsettledStarts;
-      if (start !== undefined) {
-        return `no Stop is offered while start ${idText(start)} is unsettled`;
-      }
-      if (this.stopsInFlight.length > 0) {
-        return "no Stop is offered while a Stop is in flight";
-      }
-      if (this.stopUntold) {
-        return "no Stop is offered while a Stop's outcome is unknown";
-      }
+    const unvouched = this.unvouched();
+    if (!view.stopOffered && unvouched !== null) {
+      return `no Stop is offered ${unvouched}`;
+    }
+    if (view.stopOffered && unvouched === null && !view.stopUnsent) {
+      return "Stop is offered, not Start, though the applied snapshot is idle and nothing of this window's is unsettled";
     }
     if (
       (view.unknown || view.captureStatus !== "idle" || view.startInFlight) &&
@@ -2047,6 +2244,20 @@ export class CaptureSimulation {
     ) {
       return `the window shows ${view.unknown ? "unknown" : view.captureStatus}${view.startInFlight ? " with a Start in flight" : ""} and no read is scheduled`;
     }
+    return null;
+  }
+
+  /** Why the window cannot vouch for an idle backend, if it can't. */
+  private unvouched(): string | null {
+    const highest = this.highest;
+    if (highest === null) return "before any snapshot";
+    if (highest.capture_state.phase !== "idle") {
+      return `while ${highest.capture_state.phase} is applied`;
+    }
+    const [start] = this.unsettledStarts;
+    if (start !== undefined) return `while start ${idText(start)} is unsettled`;
+    if (this.stopsInFlight.length > 0) return "while a Stop is unsettled";
+    if (this.stopUntold) return "while a Stop's outcome is unknown";
     return null;
   }
 
@@ -2072,13 +2283,20 @@ export class CaptureSimulation {
     // The oracle, after every step: the highest revision delivered is what
     // the window shows.
     if (this.highest !== null) {
-      const expected = displayOf(this.highest, this.recording);
+      const expected = displayOf(this.highest);
       const shown = displayed(view);
       if (shown !== expected) {
         this.stepFailure(
           `1: after "${choice.label}" the window shows ${shown}, the highest revision delivered is ${expected}`,
         );
       }
+    }
+    // It lands once on the session of each committed capture whose end the
+    // snapshots it applied show, and on nothing else.
+    if (JSON.stringify(view.landings) !== JSON.stringify(this.landings)) {
+      this.stepFailure(
+        `11: after "${choice.label}" the window landed on ${JSON.stringify(view.landings)}, the snapshots it applied end captures of ${JSON.stringify(this.landings)}`,
+      );
     }
     const vouch = this.vouchFailure(view);
     if (vouch !== null) this.stepFailure(`7: after "${choice.label}" ${vouch}`);
@@ -2145,10 +2363,7 @@ export class CaptureSimulation {
     const failures = [...this.stepFailures];
     const view = this.view();
     const backend = this.backend.snapshot();
-    const expected = displayOf(
-      backend,
-      recordsAfter(this.highest, this.recording, backend),
-    );
+    const expected = displayOf(backend);
     if (displayed(view) !== expected) {
       failures.push(
         `2: after a status read the window shows ${displayed(view)}, the backend holds ${expected}`,
@@ -2193,7 +2408,11 @@ export class CaptureSimulation {
     } else if (this.defects.trayStopIsRendererEvent) {
       this.emit("tray-stop-capture", null);
     } else {
-      this.push({ kind: "tray", seq: this.nextSeq() });
+      this.push({
+        kind: "tray",
+        seq: this.nextSeq(),
+        through: this.backend.trayTarget(),
+      });
     }
     await settle();
     await this.drain();
@@ -2356,7 +2575,7 @@ function oldestDelivery(choices: ChoiceInfo[]): number {
   const oldest = choices.findIndex(
     ({ label, delay }) =>
       delay === 0 &&
-      /^(deliver|reply|event|subscribe|commit|wait|tray)/.test(label),
+      /^(deliver|reply|event|subscribe|commit|wait|tray|teardown)/.test(label),
   );
   if (oldest < 0) throw new Error("nothing to drain");
   return oldest;

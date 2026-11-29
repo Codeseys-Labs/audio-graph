@@ -8,12 +8,14 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -21,7 +23,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
         "epoch": 0
       },
       "backpressure": [],
@@ -51,56 +53,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
       },
-      "transcription": null,
-      "realtime": {
-        "gemini": false,
-        "converse": false,
-        "openai_realtime": false
-      },
-      "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
-        "epoch": 0
-      },
-      "backpressure": [],
-      "capture": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "pipeline": {
-        "type": "Running",
-        "processed_count": 0
-      },
-      "asr": {
-        "type": "Idle"
-      },
-      "diarization": {
-        "type": "Idle"
-      },
-      "entity_extraction": {
-        "type": "Idle"
-      },
-      "graph": {
-        "type": "Idle"
-      }
-    },
-    {
-      "revision": 4,
-      "capture_state": {
+      "last_ended": {
         "id": {
           "epoch": 1,
           "seq": 10
         },
-        "phase": "running"
-      },
-      "retired_through": {
-        "epoch": 1,
-        "seq": 9
+        "committed": false,
+        "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
       },
       "transcription": null,
       "realtime": {
@@ -109,7 +75,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
         "epoch": 0
       },
       "backpressure": [],
@@ -141,11 +107,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
       },
       "transcription": null,
       "realtime": {
@@ -154,7 +129,61 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
+        "epoch": 0
+      },
+      "backpressure": [],
+      "capture": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "pipeline": {
+        "type": "Running",
+        "processed_count": 0
+      },
+      "asr": {
+        "type": "Idle"
+      },
+      "diarization": {
+        "type": "Idle"
+      },
+      "entity_extraction": {
+        "type": "Idle"
+      },
+      "graph": {
+        "type": "Idle"
+      }
+    },
+    {
+      "revision": 4,
+      "capture_state": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "phase": "running",
+        "committed": true
+      },
+      "retired_through": {
+        "epoch": 1,
+        "seq": 9
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
+      },
+      "transcription": null,
+      "realtime": {
+        "gemini": false,
+        "converse": false,
+        "openai_realtime": false
+      },
+      "session": {
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
         "epoch": 0
       },
       "backpressure": [],
@@ -186,11 +215,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 10
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
       },
       "transcription": null,
       "realtime": {
@@ -199,7 +237,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
         "epoch": 0
       },
       "backpressure": [],
@@ -230,11 +268,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 10
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": true,
+        "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
       },
       "transcription": null,
       "realtime": {
@@ -243,7 +290,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+        "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
         "epoch": 0
       },
       "backpressure": [],
@@ -274,11 +321,20 @@
         "epoch": 1,
         "seq": 10
       },
-      "phase": "idle"
+      "phase": "idle",
+      "committed": false
     },
     "retired_through": {
       "epoch": 1,
       "seq": 10
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 1,
+        "seq": 10
+      },
+      "committed": true,
+      "session_id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c"
     },
     "transcription": null,
     "realtime": {
@@ -287,7 +343,7 @@
       "openai_realtime": false
     },
     "session": {
-      "id": "9ad3468e-b22c-48ad-b8b3-c046c7374c34",
+      "id": "ae4da9b8-f38e-44b9-99be-f75ea1c0f44c",
       "epoch": 0
     },
     "backpressure": [],

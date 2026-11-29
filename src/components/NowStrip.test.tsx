@@ -91,7 +91,7 @@ function resetStore(overrides: Partial<StoreState> = {}) {
     captureStatus: "idle",
     captureUnknown: false,
     startPending: null,
-    stopPending: null,
+    stopsPending: [],
     // This realm is attached, as the hook leaves it on mount.
     captureAttach: "ready",
     isTranscribing: false,

@@ -1853,6 +1853,10 @@ pub struct AudioCaptureManager {
     /// reads as stopping, and no transcription or realtime start attaches
     /// to it.
     ending: Option<CaptureId>,
+    /// The capture that most recently ended, and whether it had committed:
+    /// set when a committed aggregate's end is published, or a start that
+    /// never committed lets go of its registration.
+    last_ended: Option<(CaptureId, bool)>,
 }
 
 /// How [`AudioCaptureManager::admit_command`] admitted an ordered command.
@@ -2014,6 +2018,7 @@ impl AudioCaptureManager {
             shutting_down: false,
             uncertain_capture_start: None,
             ending: None,
+            last_ended: None,
         }
     }
 
@@ -2256,7 +2261,8 @@ impl AudioCaptureManager {
         }))
     }
 
-    /// Clear `id`'s registration. Idempotent; called on every exit.
+    /// Clear `id`'s registration. Idempotent; called on every exit. A start
+    /// that never committed ends here.
     pub(crate) fn release_capture_start(&mut self, id: CaptureId) {
         if self
             .pending_start
@@ -2264,6 +2270,9 @@ impl AudioCaptureManager {
             .is_some_and(|pending| pending.id == id)
         {
             self.pending_start = None;
+            if self.capture_id != id {
+                self.last_ended = Some((id, false));
+            }
         }
     }
 
@@ -2281,8 +2290,8 @@ impl AudioCaptureManager {
         }
     }
 
-    /// The newest capture id the manager knows: what a Stop that names no
-    /// command (shutdown, or the tray) ends through.
+    /// The newest capture id the manager knows: what shutdown's Stop, which
+    /// names no command, ends through, and the id an idle snapshot names.
     pub(crate) fn newest_capture_id(&self) -> CaptureId {
         self.last_command
             .max(self.capture_id)
@@ -2311,7 +2320,7 @@ impl AudioCaptureManager {
 
     /// What the manager holds, as the snapshot states it: the aggregate being
     /// torn down, else the committed one while it owns sources, else a start
-    /// that is preparing (stopping once cancelled).
+    /// that is preparing (stopping, uncommitted, once cancelled).
     pub(crate) fn capture_state(&self) -> crate::events::CaptureState {
         use crate::events::{CapturePhase, CaptureState};
         let owned = self.owned_capture_id();
@@ -2322,12 +2331,14 @@ impl AudioCaptureManager {
             return CaptureState {
                 id,
                 phase: CapturePhase::Stopping,
+                committed: true,
             };
         }
         if let Some(id) = owned {
             return CaptureState {
                 id,
                 phase: CapturePhase::Running,
+                committed: true,
             };
         }
         if let Some(pending) = self.pending_start.as_ref() {
@@ -2339,12 +2350,19 @@ impl AudioCaptureManager {
                 } else {
                     CapturePhase::Pending
                 },
+                committed: false,
             };
         }
         CaptureState {
             id: self.newest_capture_id(),
             phase: CapturePhase::Idle,
+            committed: false,
         }
+    }
+
+    /// The capture that most recently ended, and whether it had committed.
+    pub(crate) fn last_ended(&self) -> Option<(CaptureId, bool)> {
+        self.last_ended
     }
 
     /// The committed aggregate's id, while it owns sources.
@@ -2386,10 +2404,11 @@ impl AudioCaptureManager {
         self.ending = Some(id);
     }
 
-    /// The teardown of aggregate `id` finished.
+    /// The teardown of aggregate `id` finished: it has ended.
     pub(crate) fn finish_ending(&mut self, id: CaptureId) {
         if self.ending == Some(id) {
             self.ending = None;
+            self.last_ended = Some((id, true));
         }
     }
 

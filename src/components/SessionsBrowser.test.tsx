@@ -749,7 +749,11 @@ describe("SessionsBrowser component", () => {
         pipelineStatus: {
           ...NO_PIPELINE_STATUS,
           revision: 0,
-          capture_state: { id: LIVE_CAPTURE, phase: "running" },
+          capture_state: {
+            id: LIVE_CAPTURE,
+            phase: "running",
+            committed: true,
+          },
         },
         isTranscribing: true,
         selectedSourceIds: ["system-default"],
@@ -779,7 +783,7 @@ describe("SessionsBrowser component", () => {
         unknownStart: null,
         unknownStop: false,
         startPending: null,
-        stopPending: null,
+        stopsPending: [],
         selectedSourceIds: [],
         captureStartTime: null,
         transcriptSegments: [],

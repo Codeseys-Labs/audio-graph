@@ -46,11 +46,26 @@ describe("snapshotView", () => {
     );
     expect(view).toEqual({
       captureStatus: "running",
+      isCapturing: true,
       isTranscribing: true,
       backpressuredSources: ["1.2/2"],
       isGeminiActive: true,
       activeGeminiCommand: "start_openai_realtime",
     });
+  });
+
+  it("shows recording while a committed capture stops, whatever was seen before, and never for a start cancelled before it committed", () => {
+    const stopping = (committed: boolean) =>
+      snapshotView(
+        statusFor(id(1, 2), "stopping", {
+          capture_state: { id: id(1, 2), phase: "stopping", committed },
+        }),
+      ).isCapturing;
+    expect(stopping(true)).toBe(true);
+    expect(stopping(false)).toBe(false);
+    expect(snapshotView(statusFor(id(1, 2), "pending")).isCapturing).toBe(
+      false,
+    );
   });
 
   it("is idle for the placeholder before any snapshot", () => {
@@ -103,7 +118,7 @@ describe("captureToggle", () => {
     captureStatus: "idle" as const,
     captureUnknown: false,
     startPending: null,
-    stopPending: null,
+    stopsPending: [],
     captureAttach: "ready" as const,
     selectedSourceIds: ["system-default"],
   };
@@ -118,8 +133,11 @@ describe("captureToggle", () => {
     expect(captureToggle({ ...idle, startPending: id(1, 1) }).offersStop).toBe(
       true,
     );
-    // A Stop of this window in flight: its own outcome is not in yet.
-    expect(captureToggle({ ...idle, stopPending: 1 }).offersStop).toBe(true);
+    // A Stop of this window unsettled: no outcome or snapshot has settled it.
+    expect(
+      captureToggle({ ...idle, stopsPending: [{ press: 1, command: null }] })
+        .offersStop,
+    ).toBe(true);
     expect(captureToggle(idle)).toEqual({
       offersStop: false,
       startEnabled: true,

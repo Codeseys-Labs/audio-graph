@@ -2376,13 +2376,18 @@ pub(crate) fn publish_capture_state(
     manager: &crate::audio::AudioCaptureManager,
     extra: impl FnOnce(&mut PipelineStatus) -> bool,
 ) -> PipelineStatus {
-    let (capture, retired_through) = (manager.capture_state(), manager.retired_through());
+    let (capture, retired_through, ended) = (
+        manager.capture_state(),
+        manager.retired_through(),
+        manager.last_ended(),
+    );
     status
         .publish_if(|snapshot| {
             let changed =
                 snapshot.capture_state() != capture || snapshot.retired_through() < retired_through;
             snapshot.set_capture(capture, retired_through);
-            extra(snapshot) | changed
+            let ended = snapshot.record_ended(ended);
+            extra(snapshot) | changed | ended
         })
         .unwrap_or_else(|| status.snapshot())
 }
@@ -2393,6 +2398,13 @@ pub(crate) fn publish_capture_state(
 /// realm, so a reload cancels the starts the previous page left pending; a
 /// repeated delivery from the same realm changes nothing, and a late one
 /// from a superseded realm is refused (`capture_attach_superseded`).
+///
+/// This assumes one live realm: the app has one window (`main`, behind the
+/// single-instance plugin), so an attachment supersedes only a realm a
+/// reload ended, whose late commands still arrive but which can neither
+/// re-attach nor retry. A second window would need this changed first: a
+/// re-attachment must not supersede, nor cancel the start of, another live
+/// window, and a Stop it retries must not end that window's later capture.
 #[tauri::command]
 pub async fn capture_attach(
     realm: String,
@@ -2877,12 +2889,12 @@ pub(crate) fn close_unmatched_capture_start(
 
 /// What a Stop ends: for a renderer's Stop, every capture up to and
 /// including its command id (everything its attachment started before it,
-/// and every capture of an earlier attachment); for the tray, everything up
-/// to the newest id now.
+/// and every capture of an earlier attachment); for the tray, every capture
+/// up to the newest id when it was clicked.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum StopTarget {
     Command(events::CaptureId),
-    Tray,
+    Tray(events::CaptureId),
 }
 
 /// Stop every capture up to and including ordered command `command`: a
@@ -2909,14 +2921,29 @@ pub async fn stop_capture(
 
 /// The tray's Stop: a backend action, so it works with no window, a hidden
 /// window and one still loading, and leaves the backend as a window Stop
-/// does. The renderer learns of it from the snapshot.
+/// does. The renderer learns of it from the snapshot. Its target is taken
+/// at the click ([`tray_stop_target`]), so a capture started while this
+/// Stop waited to run has a bigger id and keeps running.
 pub(crate) fn stop_capture_from_tray(app: tauri::AppHandle) {
+    let target = tray_stop_target(app.state::<AppState>().inner());
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        if let Err(error) = stop_capture_impl(StopTarget::Tray, state.inner()).await {
+        if let Err(error) = stop_capture_impl(target, state.inner()).await {
             log::warn!("The tray Stop: {error}");
         }
     });
+}
+
+/// What a tray Stop clicked now ends: every capture up to the newest id the
+/// snapshot names. Read from the status, not the capture manager: the click
+/// runs on the event loop, and a Stop's bounded joins hold the manager's
+/// lock.
+fn tray_stop_target(state: &AppState) -> StopTarget {
+    StopTarget::Tray(
+        state
+            .status
+            .read(|status| status.capture_state().id.max(status.retired_through())),
+    )
 }
 
 /// Reconcile an acknowledged capture worker that exited without a Stop request.
@@ -2961,7 +2988,7 @@ async fn stop_capture_impl(
                     return Err(stale_command(state, reason));
                 }
             },
-            StopTarget::Tray => manager.newest_capture_id(),
+            StopTarget::Tray(through) => *through,
         };
         let cancelled = manager.cancel_through(through);
         if cancelled {
@@ -3790,6 +3817,7 @@ pub async fn start_transcribe(
             let running = events::CaptureState {
                 id: capture.id,
                 phase: events::CapturePhase::Running,
+                committed: true,
             };
             if status.capture_state() != running {
                 return false;
@@ -15973,6 +16001,12 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn add_question_to_graph_impl_normalizes_manual_write_timestamp_to_session_relative_seconds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("add-question-timestamp");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let app_handle = crate::speech::shared_test_app_handle();
 
@@ -16017,6 +16051,9 @@ mod tests {
              (looks like raw epoch seconds leaked through — master's bug)",
             question_node.first_seen
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16099,6 +16136,12 @@ mod tests {
         ignore = "Tauri/Tao App construction must run on the macOS main thread"
     )]
     fn merge_graph_entities_impl_normalizes_retcon_timestamp_to_session_relative_seconds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("merge-entities-timestamp");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let app_handle = crate::speech::shared_test_app_handle();
 
@@ -16172,6 +16215,9 @@ mod tests {
             "expected session-relative seconds near 5.0, got {live_from} \
              (looks like raw epoch seconds leaked through)"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -16231,6 +16277,12 @@ mod tests {
 
     #[test]
     fn read_settings_for_session_content_fails_closed_on_poisoned_lock() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("poisoned-content-settings");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings_lock = state.app_settings.clone();
         let _ = std::panic::catch_unwind(move || {
@@ -16254,6 +16306,9 @@ mod tests {
             !message.contains("patient said private diagnosis"),
             "settings-read error must not contain session content: {message}"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -19698,6 +19753,12 @@ mod tests {
 
     #[test]
     fn new_session_rotation_requires_idle_capture_and_transcription() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotation-requires-idle");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
 
         publish_test_capture(&state, events::CapturePhase::Running);
@@ -19731,10 +19792,17 @@ mod tests {
             .expect("remove synthetic active capture");
         assert!(ensure_session_idle_for_rotation(&state).is_ok());
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn timed_out_session_worker_fences_rotation_until_it_finishes() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("retired-worker-rotation-fence");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
@@ -19774,6 +19842,7 @@ mod tests {
             "reaped handles must not accumulate"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-9cc1 / ADR-0045 decision 4 (drain half) acceptance: no
@@ -19792,6 +19861,12 @@ mod tests {
     /// flag would still be `false` right after the call).
     #[test]
     fn drain_projection_job_workers_joins_finished_threads_of_both_kinds() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("drain-projection-workers");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let notes_finished = Arc::new(AtomicBool::new(false));
         let graph_finished = Arc::new(AtomicBool::new(false));
@@ -19855,6 +19930,7 @@ mod tests {
             "both kinds finished promptly and must not be spilled into the rotation fence"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-9cc1 acceptance: a projection job that outlives the flush
@@ -19863,6 +19939,12 @@ mod tests {
     /// rotation stays blocked until that handle is actually joined.
     #[test]
     fn wedged_projection_job_spills_into_retired_workers_and_fences_rotation_until_joined() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("wedged-projection-worker");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let wedged = std::thread::spawn(move || {
@@ -19927,6 +20009,7 @@ mod tests {
             "reaped handles must not accumulate"
         );
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// audio-graph-fa56 field bug (session c95d21e6, build c9f167e): a
@@ -20359,6 +20442,12 @@ mod tests {
 
     #[test]
     fn missing_canonical_writer_blocks_capture_preflight() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("missing-canonical-writer");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let missing = state
             .transcript_event_writer
@@ -20381,10 +20470,17 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn active_session_is_never_a_destructive_delete_target() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("delete-active-session");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let active_session = state.current_session_id();
 
@@ -20395,10 +20491,17 @@ mod tests {
         assert!(ensure_not_active_session("historical-session", &state).is_ok());
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn projection_runtime_status_reports_scheduler_and_materializer_counts() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-runtime-status");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
 
         let initial = projection_runtime_status_for_state(&state).expect("initial status");
@@ -20447,6 +20550,7 @@ mod tests {
         assert_eq!(status.schedulers.graph.in_flight_span_count, 1);
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -21958,6 +22062,16 @@ mod tests {
 
     #[test]
     fn settings_save_applies_local_provider_even_when_hydration_is_locked() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("settings-save-locked-hydration");
+        let _guard = HomeGuard::set(&dir);
+
+        // Windows' roaming AppData lookup requires the folder to exist.
+        #[cfg(target_os = "windows")]
+        std::fs::create_dir_all(dir.join("AppData").join("Roaming")).unwrap();
+
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.canary-lark-{}", uuid::Uuid::new_v4());
@@ -22004,10 +22118,19 @@ mod tests {
             crate::settings::AsrProvider::LocalWhisper
         ));
         assert!(state.api_client.lock().unwrap().is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn delete_evicts_each_cached_copy_when_reload_fails() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("delete-credential-reload-fails");
+        let _guard = HomeGuard::set(&dir);
+
         let _epoch = CREDENTIAL_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -22078,10 +22201,19 @@ mod tests {
         assert!(
             matches!(&cached.gemini.auth, crate::settings::GeminiAuthMode::ApiKey { api_key } if api_key == "canary-ash-unrelated")
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn credential_command_save_rebuilds_client_when_another_entry_is_locked() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("save-credential-rebuilds-client");
+        let _guard = HomeGuard::set(&dir);
+
         let _epoch = CREDENTIAL_EPOCH_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -22139,10 +22271,19 @@ mod tests {
             matches!(&cached.llm_provider, crate::settings::LlmProvider::Api { api_key, .. } if api_key == "canary-cedar-new")
         );
         crate::test_log_capture::assert_process_logs_exclude(&["canary-cedar-new"]);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rejected_credential_save_emits_no_key_value_length_or_fingerprint() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("reject-credential-save");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let capture = crate::test_log_capture::ThreadLogCapture::start();
         let key = "canary-poppy-field";
@@ -22160,10 +22301,19 @@ mod tests {
         // Even a derived hash or length emitted without the canary itself fails this check.
         assert!(capture.finish().is_empty());
         crate::test_log_capture::assert_process_logs_exclude(&[key, value]);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn save_credential_empty_value_skips_without_epoch_bump_or_rehydrate() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("save-empty-credential");
+        let _guard = HomeGuard::set(&dir);
+
         // Hold the shared epoch lock for the whole test: the before/after epoch
         // comparison below is only meaningful if no concurrent test bumps the
         // process-global counter in between.
@@ -22236,6 +22386,9 @@ mod tests {
             matches!(unknown, Err(crate::error::AppError::RuntimeDiagnostic(_))),
             "unknown key must be rejected even for an empty value"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -25324,6 +25477,12 @@ mod tests {
 
     #[test]
     fn sync_llm_api_client_replaces_stale_runtime_config() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("replace-stale-api-client");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let mut settings = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25376,10 +25535,19 @@ mod tests {
         assert_eq!(config.model, "gpt-4o-mini");
         assert_eq!(config.max_tokens, 1024);
         assert!((config.temperature - 0.2).abs() < f32::EPSILON);
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn sync_llm_api_client_clears_when_provider_is_not_api() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("clear-api-client");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().expect("lock poisoned") = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25409,10 +25577,19 @@ mod tests {
         .expect("clear sync must succeed");
 
         assert!(state.api_client.lock().expect("lock poisoned").is_none());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn stale_llm_client_sync_cannot_undo_a_newer_privacy_mode() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stale-llm-client-privacy");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let cloud = crate::settings::AppSettings {
             llm_provider: crate::settings::LlmProvider::Api {
@@ -25460,10 +25637,19 @@ mod tests {
             Some(client.content_egress_policy()),
             stale.api.map(|(_, policy)| policy)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_recovers_a_poisoned_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("recover-poisoned-llm-cache");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let cache = state.api_client.clone();
         let _ = std::thread::spawn(move || {
@@ -25493,10 +25679,19 @@ mod tests {
         assert!(!state.api_client.is_poisoned());
         assert!(state.api_client.lock().unwrap().is_none());
         assert!(state.openrouter_client.lock().unwrap().take().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_does_not_cache_a_client_that_failed_to_build() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-client-build-failure");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().unwrap() = openrouter_llm_settings();
         let sync = || {
@@ -25514,6 +25709,9 @@ mod tests {
         // The same settings build again instead of counting as current.
         assert_eq!(sync(), Ok(()));
         assert!(state.openrouter_client.lock().unwrap().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn cerebras_llm_settings(
@@ -25566,6 +25764,12 @@ mod tests {
 
     #[test]
     fn llm_client_sync_rejects_non_finite_configs_promptly() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("non-finite-llm-configs");
+        let _guard = HomeGuard::set(&dir);
+
         let endpoint = crate::settings::CEREBRAS_BASE_URL;
         let model = audio_graph_provider_registry::CEREBRAS_DEFAULT_MODEL;
         let openrouter =
@@ -25615,6 +25819,7 @@ mod tests {
                 "{template}"
             );
             assert!(!populated(), "{template}: the rejected slot kept a client");
+            drain_test_writers(&state);
         }
         let wire = serde_json::to_value(AppError::from(LlmClientSyncError::NonFiniteConfig))
             .expect("serialize the rejection");
@@ -25628,10 +25833,18 @@ mod tests {
                 &serde_json::json!("review_configuration")
             )
         );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_sync_terminates_under_sustained_settings_churn() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-settings-churn");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         *state.app_settings.write().unwrap() =
             cerebras_llm_settings(crate::settings::PrivacyMode::ByokCloud);
@@ -25668,11 +25881,21 @@ mod tests {
             client.is_current(&config, policy),
             "the final attempt must publish the settings current at publication"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn llm_client_publication_holds_the_settings_guard_across_both_swaps() {
         use std::sync::TryLockError::WouldBlock;
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("llm-client-publication");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         // Seed the OpenRouter slot, then select an API provider: the next
         // publication installs the API slot first and clears the other second.
@@ -25731,6 +25954,9 @@ mod tests {
             "a settings writer landed before the second swap"
         );
         assert!(state.api_client.lock().unwrap().take().is_some());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -25984,6 +26210,12 @@ mod tests {
 
     #[test]
     fn set_log_level_does_not_persist_to_disk_on_repeated_calls() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("set-log-level");
+        let _guard = HomeGuard::set(&dir);
+
         // Simulate what `set_log_level` does to the in-memory cache: apply
         // the runtime level, then mutate `app_settings.log_level`. Repeating
         // this twice must leave the cache reflecting the final value and
@@ -26020,6 +26252,9 @@ mod tests {
         // Restore a sensible default so later tests in the same binary
         // aren't silently swallowing logs at warn.
         crate::logging::apply_log_level("info");
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn register_test_gemini_notes_consumer(state: &AppState) {
@@ -26045,6 +26280,7 @@ mod tests {
             status.set_capture(
                 crate::events::CaptureState {
                     phase: crate::events::CapturePhase::Running,
+                    committed: true,
                     ..capture
                 },
                 retired,
@@ -26069,9 +26305,16 @@ mod tests {
         assert!(matches!(stages.graph, StageStatus::Idle));
     }
 
-    /// A stop of everything the backend holds, as the tray sends.
-    fn test_stop_everything() -> StopTarget {
-        StopTarget::Tray
+    /// A stop of everything the backend holds, as the tray sends when
+    /// clicked now.
+    fn test_stop_everything(state: &AppState) -> StopTarget {
+        StopTarget::Tray(
+            state
+                .capture_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .newest_capture_id(),
+        )
     }
 
     /// The command id the renderer's next press sends.
@@ -26098,12 +26341,21 @@ mod tests {
     }
 
     /// Test setup: publish the capture the manager last committed in `phase`,
-    /// whatever the manager holds — a fake of the state a command publishes.
+    /// whatever the manager holds — a fake of the state a command publishes,
+    /// committed while running or stopping.
     fn publish_test_capture(state: &AppState, phase: CapturePhase) {
         state.status.publish(|status| {
             let capture = status.capture_state();
             let retired = status.retired_through();
-            status.set_capture(CaptureState { phase, ..capture }, retired);
+            let committed = matches!(phase, CapturePhase::Running | CapturePhase::Stopping);
+            status.set_capture(
+                CaptureState {
+                    phase,
+                    committed,
+                    ..capture
+                },
+                retired,
+            );
         });
     }
 
@@ -26144,9 +26396,14 @@ mod tests {
     };
     use crate::audio::capture::{CaptureFailureReason, CaptureSourceOutcome, CaptureStartFailure};
     use crate::events::{CaptureId, CapturePhase, CaptureState};
-
+    /// Capture `id` in `phase`, as a committed capture shows it: running or
+    /// stopping, it committed.
     fn capture_in(id: CaptureId, phase: CapturePhase) -> CaptureState {
-        CaptureState { id, phase }
+        CaptureState {
+            id,
+            phase,
+            committed: matches!(phase, CapturePhase::Running | CapturePhase::Stopping),
+        }
     }
 
     /// What the snapshot says about capture.
@@ -27272,6 +27529,8 @@ mod tests {
         let capture = CaptureId { epoch: 2, seq: 3 };
         let mut snapshot = PipelineStatus::new("fixture-session".to_string());
         snapshot.bump_revision();
+        // The capture before it ended, committed, in this session.
+        snapshot.record_ended(Some((CaptureId { epoch: 2, seq: 2 }, true)));
         snapshot.set_capture(
             capture_in(capture, CapturePhase::Running),
             CaptureId { epoch: 2, seq: 2 },
@@ -27896,7 +28155,7 @@ mod tests {
             let workers = controls.workers.clone();
 
             // No renderer has ever attached: nothing to stop, and no error.
-            let idle = stop_capture_impl(test_stop_everything(), &state)
+            let idle = stop_capture_impl(test_stop_everything(&state), &state)
                 .await
                 .expect("an idle tray Stop");
             assert_eq!(idle.outcome, StopOutcome::NotRunning);
@@ -27907,7 +28166,7 @@ mod tests {
             start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
                 .await
                 .unwrap();
-            let stopped = stop_capture_impl(test_stop_everything(), &state)
+            let stopped = stop_capture_impl(test_stop_everything(&state), &state)
                 .await
                 .expect("the tray Stop ends the capture");
             assert_eq!(stopped.outcome, StopOutcome::Stopped);
@@ -27915,8 +28174,19 @@ mod tests {
                 stopped.snapshot.capture_state(),
                 capture_in(id(1), CapturePhase::Idle)
             );
+            // The snapshot names it as the capture that ended, committed, in
+            // its session: the window lands on that session from this alone.
+            assert_eq!(
+                stopped.snapshot.last_ended(),
+                Some(&events::EndedCapture {
+                    id: id(1),
+                    committed: true,
+                    session_id: state.current_session_id(),
+                })
+            );
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (1, 1));
+            state.status.record();
 
             // A start still preparing is cancelled.
             let (started, stopped) = tokio::join!(
@@ -27929,7 +28199,7 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                    let stopped = stop_capture_impl(test_stop_everything(), &state).await;
+                    let stopped = stop_capture_impl(test_stop_everything(&state), &state).await;
                     worker.release();
                     stopped
                 }
@@ -27940,6 +28210,27 @@ mod tests {
                 stopped.expect("the tray Stop").outcome,
                 StopOutcome::Stopped
             );
+            // It stopped uncommitted, so it never read as recording, and it
+            // ended uncommitted: nothing lands for it.
+            let recorded = state.status.recorded();
+            assert!(recorded.iter().any(|snapshot| snapshot.capture_state()
+                == CaptureState {
+                    id: id(2),
+                    phase: CapturePhase::Stopping,
+                    committed: false,
+                }));
+            assert!(
+                recorded
+                    .iter()
+                    .all(|snapshot| !snapshot.capture_state().committed),
+                "a start cancelled before it committed never records"
+            );
+            assert_eq!(
+                state
+                    .status
+                    .read(|status| status.last_ended().map(|ended| (ended.id, ended.committed))),
+                Some((id(2), false))
+            );
             assert_capture_idle(&state);
             assert_eq!(capture_lifecycle_rows(&state), (1, 1));
             state
@@ -27947,6 +28238,50 @@ mod tests {
                 .lock()
                 .unwrap()
                 .join_retired_workers(SCRIPTED_BOUND);
+        });
+    }
+
+    /// A tray Stop takes its target when it is clicked: one clicked during A
+    /// that runs only once A ended and B started on the same source ends
+    /// nothing of B (#141 re-check 7, finding 3).
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn a_delayed_tray_stop_ends_nothing_started_after_its_click() {
+        capture_scenario("tray-stop-click-target", |state, app| async move {
+            let _controls = script_capture(
+                &state,
+                vec![ScriptedStart::Ready, ScriptedStart::Ready],
+                SCRIPTED_BOUND,
+                SCRIPTED_BOUND,
+            );
+            let id = attach(&state);
+            start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("A starts");
+            // The tray's Stop clicked twice during A: the first runs at once,
+            // the second only later.
+            let first = tray_stop_target(&state);
+            let second = tray_stop_target(&state);
+            let stopped = stop_capture_impl(first, &state)
+                .await
+                .expect("the first tray Stop");
+            assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            start_capture_impl(id(2), capture_requests(&["system"]), &state, &app)
+                .await
+                .expect("B starts on the same source");
+
+            let late = stop_capture_impl(second, &state)
+                .await
+                .expect("the delayed tray Stop");
+            assert_eq!(late.outcome, StopOutcome::NotRunning);
+            assert_capture_running(&state, id(2));
+            assert_eq!(capture_lifecycle_rows(&state), (2, 1));
+
+            stop(&state, id(3)).await;
+            assert_capture_idle(&state);
         });
     }
 
@@ -28193,7 +28528,7 @@ mod tests {
                 manager.insert_synthetic_handle("system", false);
                 publish_capture_state(&state.status, &manager, |_| false);
             }
-            let error = stop_capture_impl(test_stop_everything(), &state)
+            let error = stop_capture_impl(test_stop_everything(&state), &state)
                 .await
                 .unwrap_err();
             let AppError::CaptureStopFailed(failure) = &error else {
@@ -29193,7 +29528,7 @@ mod tests {
 
         state.status.record();
 
-        stop_capture_impl(test_stop_everything(), &state)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed");
 
@@ -29360,7 +29695,7 @@ mod tests {
             "precondition: the graph lane's deferral must be armed before Stop"
         );
 
-        stop_capture_impl(test_stop_everything(), &state)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed even with an abandoned deferral");
 
@@ -29444,7 +29779,7 @@ mod tests {
             .display_transcript_write_misses
             .store(2, Ordering::SeqCst);
 
-        stop_capture_impl(test_stop_everything(), &state)
+        stop_capture_impl(test_stop_everything(&state), &state)
             .await
             .expect("final source stop should succeed even with pending display-row misses");
 
@@ -30686,7 +31021,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn stop_converse_runtime_clears_consumer_gate_and_worker_slots() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-converse-runtime");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         publish_test_realtime(&state, |realtime| realtime.converse = true);
         state.converse_capture_gate.store(true, Ordering::SeqCst);
@@ -30748,10 +31090,18 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn stop_openai_realtime_runtime_clears_consumer_gate_and_worker_slots() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("stop-openai-realtime-runtime");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         publish_test_realtime(&state, |realtime| realtime.openai_realtime = true);
         state
@@ -30807,6 +31157,7 @@ mod tests {
         );
 
         drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -31064,6 +31415,12 @@ mod tests {
 
     #[test]
     fn rehydrate_clears_deleted_key_from_settings_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rehydrate-deleted-key");
+        let _guard = HomeGuard::set(&dir);
+
         // Regression: audio-graph-c4d0. The user revokes/deletes a key; the
         // reloaded store no longer holds it. The capture read-path clones this
         // cache, so it MUST no longer serve the stale (deleted) key — otherwise
@@ -31093,10 +31450,19 @@ mod tests {
             "",
             "after delete re-hydrate the cache must NOT serve the deleted key"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rehydrate_fills_new_key_into_settings_cache() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rehydrate-new-key");
+        let _guard = HomeGuard::set(&dir);
+
         // Symmetric SAVE-path coverage (the #39 fix originally shipped without a
         // test). A running session holds a stale key in cache; the user saves a
         // NEW key; the reloaded store carries it. The cache must now serve the
@@ -31121,6 +31487,9 @@ mod tests {
             "fresh-deepgram-secret",
             "after save re-hydrate the cache must serve the freshly-saved key"
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // =======================================================================
@@ -31206,6 +31575,12 @@ mod tests {
 
     #[test]
     fn spend_gate_disabled_refuses_first_for_both_auto_and_manual() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-disabled");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let disabled = crate::settings::AgentAutoAnswerSettings {
             enabled: false,
@@ -31226,10 +31601,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &disabled, "sess-gate", &card, false),
             Some(events::AnswerRefusalReason::Disabled)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_refuses_non_question_kinds_even_though_grade_defaults_strong() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-non-question");
+        let _guard = HomeGuard::set(&dir);
+
         // The renderer-untrusted case: `agent_signal_grade` (speech/mod.rs)
         // grades every non-question kind `Strong` by construction, so this
         // pins that the Rust gate does NOT trust `signal == Strong` alone —
@@ -31259,10 +31643,19 @@ mod tests {
                 "{kind:?} (manual)"
             );
         }
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_weak_or_fragment_signal_but_manual_does_not() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-weak-signal");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         for signal in [
@@ -31291,10 +31684,19 @@ mod tests {
                 "{signal:?} (manual)"
             );
         }
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_while_native_converse_is_active() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-converse");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         publish_test_realtime(&state, |realtime| realtime.converse = true);
         let settings = crate::settings::AgentAutoAnswerSettings::default();
@@ -31314,10 +31716,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, false),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_busy_refuses_both_paths_without_cancelling_the_registered_stream() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-busy");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         let card = answer_engine_test_card(
@@ -31344,10 +31755,19 @@ mod tests {
         // gate REFUSES, it never reaches for `cancel`/`cancel_all`.
         assert!(!state.stream_registry.is_empty());
         assert!(!token.is_cancelled());
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_within_the_minimum_interval_and_permits_after_a_reset() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-min-interval");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings {
             min_interval_secs: 45,
@@ -31378,10 +31798,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_at_the_per_session_cap() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-session-cap");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings {
             max_per_session: 12,
@@ -31411,10 +31840,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             Some(events::AnswerRefusalReason::Capped)
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_permits_dispatch_when_every_auto_check_clears() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-permits");
+        let _guard = HomeGuard::set(&dir);
+
         let state = AppState::new();
         let settings = crate::settings::AgentAutoAnswerSettings::default();
         let card = answer_engine_test_card(
@@ -31428,10 +31866,19 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-gate", &card, true),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn spend_gate_auto_refuses_when_the_card_itself_already_has_an_answer() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("spend-gate-answered-card");
+        let _guard = HomeGuard::set(&dir);
+
         // Fix-round finding (scope-honesty review, major): re-dispatching
         // the SAME already-answered card must refuse as `Duplicate` on the
         // auto path. `is_duplicate_answered_question` alone cannot catch
@@ -31460,6 +31907,9 @@ mod tests {
             evaluate_answer_spend_gate(&state, &settings, "sess-self-answered", &answered, false),
             None
         );
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // -----------------------------------------------------------------
@@ -33102,6 +33552,12 @@ mod tests {
 
     #[test]
     fn notes_synthesis_gated_on_one_endpoint_is_not_sent_to_one_saved_afterwards() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("notes-synthesis-endpoint-gate");
+        let _guard = HomeGuard::set(&dir);
+
         let reply = {
             let body = r#"{"choices":[{"message":{"content":"notes"},"finish_reason":"stop"}]}"#;
             format!(
@@ -33141,6 +33597,9 @@ mod tests {
             "notes"
         );
         assert!(contacted(&saved_contacted) && !contacted(&gated_contacted));
+
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The provider fails before sending a single token.

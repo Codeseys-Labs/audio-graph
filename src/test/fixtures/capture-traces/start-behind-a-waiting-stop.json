@@ -8,12 +8,14 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -21,7 +23,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -51,11 +53,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -64,7 +75,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -96,11 +107,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 9
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -109,7 +129,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -141,12 +161,21 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 11
       },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
+      },
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -154,7 +183,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -185,11 +214,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -198,7 +236,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -229,11 +267,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -242,7 +289,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -273,11 +320,20 @@
           "epoch": 1,
           "seq": 10
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -286,7 +342,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -317,11 +373,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": true,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -330,7 +395,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -360,11 +425,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 10
+        },
+        "committed": true,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -373,7 +447,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -403,11 +477,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -416,7 +499,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -448,11 +531,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 19
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -461,7 +553,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -493,11 +585,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 21
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -506,7 +607,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -537,11 +638,20 @@
           "epoch": 1,
           "seq": 20
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 21
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": false,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -550,7 +660,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -581,11 +691,20 @@
           "epoch": 1,
           "seq": 21
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 21
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": true,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -594,7 +713,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -624,11 +743,20 @@
           "epoch": 1,
           "seq": 21
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 21
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 20
+        },
+        "committed": true,
+        "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
       },
       "transcription": null,
       "realtime": {
@@ -637,7 +765,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+        "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
         "epoch": 0
       },
       "backpressure": [],
@@ -668,11 +796,20 @@
         "epoch": 1,
         "seq": 21
       },
-      "phase": "idle"
+      "phase": "idle",
+      "committed": false
     },
     "retired_through": {
       "epoch": 1,
       "seq": 21
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 1,
+        "seq": 20
+      },
+      "committed": true,
+      "session_id": "33cace76-c2ef-44ad-9a36-9534f201cc3c"
     },
     "transcription": null,
     "realtime": {
@@ -681,7 +818,7 @@
       "openai_realtime": false
     },
     "session": {
-      "id": "2bca923b-1b96-4aeb-a534-e3c487aa3fcb",
+      "id": "33cace76-c2ef-44ad-9a36-9534f201cc3c",
       "epoch": 0
     },
     "backpressure": [],

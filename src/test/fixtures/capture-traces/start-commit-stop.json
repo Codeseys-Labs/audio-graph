@@ -8,12 +8,14 @@
           "epoch": 1,
           "seq": 0
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -21,7 +23,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -51,12 +53,14 @@
           "epoch": 1,
           "seq": 0
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -64,7 +68,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -94,12 +98,14 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -107,7 +113,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -137,12 +143,14 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "pending"
+        "phase": "pending",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
       },
+      "last_ended": null,
       "transcription": null,
       "realtime": {
         "gemini": false,
@@ -150,7 +158,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -180,11 +188,20 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": false,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -193,7 +210,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -225,11 +242,20 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 0
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": false,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -238,7 +264,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -270,11 +296,20 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": false,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -283,7 +318,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -314,11 +349,20 @@
           "epoch": 1,
           "seq": 1
         },
-        "phase": "stopping"
+        "phase": "stopping",
+        "committed": true
       },
       "retired_through": {
         "epoch": 1,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": false,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -327,7 +371,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -358,11 +402,20 @@
           "epoch": 1,
           "seq": 2
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -371,7 +424,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -401,11 +454,20 @@
           "epoch": 1,
           "seq": 2
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -414,7 +476,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -444,11 +506,20 @@
           "epoch": 1,
           "seq": 2
         },
-        "phase": "idle"
+        "phase": "idle",
+        "committed": false
       },
       "retired_through": {
         "epoch": 1,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 1,
+          "seq": 1
+        },
+        "committed": true,
+        "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
       },
       "transcription": null,
       "realtime": {
@@ -457,7 +528,7 @@
         "openai_realtime": false
       },
       "session": {
-        "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+        "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
         "epoch": 0
       },
       "backpressure": [],
@@ -488,11 +559,20 @@
         "epoch": 1,
         "seq": 2
       },
-      "phase": "idle"
+      "phase": "idle",
+      "committed": false
     },
     "retired_through": {
       "epoch": 1,
       "seq": 2
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 1,
+        "seq": 1
+      },
+      "committed": true,
+      "session_id": "8bd5df5f-80ba-441d-b35f-190305aa41ad"
     },
     "transcription": null,
     "realtime": {
@@ -501,7 +581,7 @@
       "openai_realtime": false
     },
     "session": {
-      "id": "2c165ee6-03ea-406d-b2db-0d12e36b6bec",
+      "id": "8bd5df5f-80ba-441d-b35f-190305aa41ad",
       "epoch": 0
     },
     "backpressure": [],

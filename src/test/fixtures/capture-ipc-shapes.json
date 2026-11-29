@@ -6,11 +6,20 @@
         "epoch": 2,
         "seq": 3
       },
-      "phase": "running"
+      "phase": "running",
+      "committed": true
     },
     "retired_through": {
       "epoch": 2,
       "seq": 2
+    },
+    "last_ended": {
+      "id": {
+        "epoch": 2,
+        "seq": 2
+      },
+      "committed": true,
+      "session_id": "fixture-session"
     },
     "transcription": {
       "capture": {
@@ -70,11 +79,20 @@
             "epoch": 2,
             "seq": 3
           },
-          "phase": "running"
+          "phase": "running",
+          "committed": true
         },
         "retired_through": {
           "epoch": 2,
           "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
         },
         "transcription": {
           "capture": {
@@ -134,11 +152,20 @@
             "epoch": 2,
             "seq": 3
           },
-          "phase": "running"
+          "phase": "running",
+          "committed": true
         },
         "retired_through": {
           "epoch": 2,
           "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
         },
         "transcription": {
           "capture": {
@@ -200,11 +227,20 @@
             "epoch": 2,
             "seq": 3
           },
-          "phase": "running"
+          "phase": "running",
+          "committed": true
         },
         "retired_through": {
           "epoch": 2,
           "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
         },
         "transcription": {
           "capture": {
@@ -264,11 +300,20 @@
             "epoch": 2,
             "seq": 3
           },
-          "phase": "running"
+          "phase": "running",
+          "committed": true
         },
         "retired_through": {
           "epoch": 2,
           "seq": 2
+        },
+        "last_ended": {
+          "id": {
+            "epoch": 2,
+            "seq": 2
+          },
+          "committed": true,
+          "session_id": "fixture-session"
         },
         "transcription": {
           "capture": {
@@ -329,11 +374,20 @@
           "epoch": 2,
           "seq": 3
         },
-        "phase": "running"
+        "phase": "running",
+        "committed": true
       },
       "retired_through": {
         "epoch": 2,
         "seq": 2
+      },
+      "last_ended": {
+        "id": {
+          "epoch": 2,
+          "seq": 2
+        },
+        "committed": true,
+        "session_id": "fixture-session"
       },
       "transcription": {
         "capture": {
@@ -403,11 +457,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -480,11 +543,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -547,11 +619,20 @@
               "epoch": 2,
               "seq": 3
             },
-            "phase": "running"
+            "phase": "running",
+            "committed": true
           },
           "retired_through": {
             "epoch": 2,
             "seq": 2
+          },
+          "last_ended": {
+            "id": {
+              "epoch": 2,
+              "seq": 2
+            },
+            "committed": true,
+            "session_id": "fixture-session"
           },
           "transcription": {
             "capture": {
@@ -615,11 +696,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -682,11 +772,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -749,11 +848,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -821,11 +929,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {
@@ -888,11 +1005,20 @@
                 "epoch": 2,
                 "seq": 3
               },
-              "phase": "running"
+              "phase": "running",
+              "committed": true
             },
             "retired_through": {
               "epoch": 2,
               "seq": 2
+            },
+            "last_ended": {
+              "id": {
+                "epoch": 2,
+                "seq": 2
+              },
+              "committed": true,
+              "session_id": "fixture-session"
             },
             "transcription": {
               "capture": {

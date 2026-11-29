@@ -696,14 +696,24 @@ interface PipelineStages {
 export interface PipelineStatus extends PipelineStages {
   /** Strictly increasing within one backend process; every change bumps it. */
   revision: number;
-  /** The capture the backend holds, or last held. */
-  capture_state: { id: CaptureId; phase: CapturePhase };
+  /**
+   * The capture the backend holds, or last held. `committed` says it is
+   * recording: while it runs, and while a committed capture stops; a start
+   * cancelled before it committed stops uncommitted.
+   */
+  capture_state: { id: CaptureId; phase: CapturePhase; committed: boolean };
   /**
    * Every start id at or below this can no longer begin, and none is pending
    * or running: no id at or below it is pending or running in this or any
    * later snapshot.
    */
   retired_through: CaptureId;
+  /**
+   * The capture that most recently ended, whether it had committed, and the
+   * session it was captured in: the window lands on that session once when
+   * it sees a committed capture end.
+   */
+  last_ended: EndedCapture | null;
   /**
    * The running transcription: the capture it belongs to and its generation
    * (one per transcription start). Independent of the asr stage's health.
@@ -721,6 +731,22 @@ export interface PipelineStatus extends PipelineStages {
     | "confirmation_delayed";
   transcript_crash_safety_unverified?: boolean;
   transcript_captions_lost?: boolean;
+}
+
+/** A capture that ended: see {@link PipelineStatus.last_ended}. */
+export interface EndedCapture {
+  id: CaptureId;
+  committed: boolean;
+  session_id: string;
+}
+
+/**
+ * One Stop press in flight: the realm's press number, and its command id
+ * once it is numbered.
+ */
+export interface PendingStop {
+  press: number;
+  command: CommandId | null;
 }
 
 /** A running transcription, addressed by its capture and generation. */
@@ -3720,13 +3746,13 @@ export interface AudioGraphStore {
   captureStatus: CapturePhase;
   /**
    * Recording, as the window tells the user (the assertive announcement,
-   * the tray indicator, the timer): the shown capture runs, or stops after
-   * this window saw it running (`captureStatus` is `stopping` and
-   * `captureStartTime` is kept). Off only at idle, and never for a start
-   * cancelled before it ran.
+   * the tray indicator, the timer): the applied snapshot shows the capture
+   * running, or a committed capture stopping, whatever this window saw of
+   * it before. Off at idle, and never for a start cancelled before it
+   * committed.
    */
   isCapturing: boolean;
-  /** When this renderer first saw the shown capture running (display clock). */
+  /** When this renderer first saw the shown capture recording (display clock). */
   captureStartTime: number | null;
   /**
    * Keys `${epoch}.${seq}/${source_index}` of the shown capture's
@@ -3755,10 +3781,12 @@ export interface AudioGraphStore {
    */
   startPending: CaptureId | null;
   /**
-   * Spinner: how many of this window's Stops are in flight (null when
-   * none); each is settled by its own outcome alone.
+   * Spinner: this window's Stops in flight, each with its command id once
+   * numbered. Each is settled by its own outcome, or by a snapshot that
+   * shows the backend idle with `retired_through` at or above its id (see
+   * `stopSettledBy`), whether or not its reply ever arrives.
    */
-  stopPending: number | null;
+  stopsPending: readonly PendingStop[];
   /**
    * This realm's attachment to capture control. Start is unavailable until
    * it is `ready`; a `failed` one is retried by the next Start.

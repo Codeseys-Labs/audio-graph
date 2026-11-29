@@ -46,7 +46,7 @@ function resetStore() {
     unknownStart: null,
     unknownStop: false,
     startPending: null,
-    stopPending: null,
+    stopsPending: [],
     // Attached already: the hook's attach is then a no-op, and these tests
     // cover event routing, not the attachment.
     captureAttach: "ready",

@@ -5,6 +5,7 @@ import {
   type CaptureCommandReply,
   type CaptureId,
   type CapturePhase,
+  type EndedCapture,
   type PipelineStatus,
   type RealtimeModes,
   type RealtimeStartCommand,
@@ -34,8 +35,9 @@ const idle: StageStatus = { type: "Idle" };
 /** The store's snapshot until the first one arrives: revision -1, all idle. */
 export const NO_PIPELINE_STATUS: PipelineStatus = {
   revision: -1,
-  capture_state: { id: { epoch: 0, seq: 0 }, phase: "idle" },
+  capture_state: { id: { epoch: 0, seq: 0 }, phase: "idle", committed: false },
   retired_through: { epoch: 0, seq: 0 },
+  last_ended: null,
   transcription: null,
   realtime: { gemini: false, converse: false, openai_realtime: false },
   session: { id: "", epoch: 0 },
@@ -62,6 +64,7 @@ const REALTIME_MODES = ["gemini", "converse", "openai_realtime"] as const;
 /** Every store flag one snapshot determines. */
 export interface SnapshotView {
   captureStatus: CapturePhase;
+  isCapturing: boolean;
   isTranscribing: boolean;
   backpressuredSources: string[];
   isGeminiActive: boolean;
@@ -69,10 +72,15 @@ export interface SnapshotView {
 }
 
 export function snapshotView(status: PipelineStatus): SnapshotView {
-  const { id, phase } = status.capture_state;
+  const { id, phase, committed } = status.capture_state;
   const modes = REALTIME_MODES.filter((mode) => status.realtime[mode]);
   return {
     captureStatus: phase,
+    // Recording, to the user, while the capture runs and while a committed
+    // one stops (its workers may not have received Stop yet), whatever this
+    // window saw of it before. A start cancelled before it committed never
+    // records.
+    isCapturing: phase === "running" || (phase === "stopping" && committed),
     isTranscribing: status.transcription !== null,
     // Only the shown capture's sources: an entry for another capture
     // describes a capture the window does not show.
@@ -84,6 +92,25 @@ export function snapshotView(status: PipelineStatus): SnapshotView {
     activeGeminiCommand:
       modes.length === 1 ? REALTIME_START_COMMANDS[modes[0]] : null,
   };
+}
+
+/**
+ * The committed capture whose end `status` shows and `previous` did not, if
+ * any: the window lands on its session once, from the snapshots alone. A
+ * capture that ended before this realm's first snapshot is not one it saw
+ * end (a reload after a Stop does not land again), nor is a start that
+ * ended before it committed.
+ */
+export function captureEndedSince(
+  previous: PipelineStatus,
+  status: PipelineStatus,
+): EndedCapture | null {
+  const ended = status.last_ended;
+  if (previous.revision < 0 || ended === null || !ended.committed) return null;
+  const before = previous.last_ended;
+  return before === null || compareCaptureIds(ended.id, before.id) > 0
+    ? ended
+    : null;
 }
 
 /**
@@ -99,13 +126,28 @@ export function startSettledBy(status: PipelineStatus, id: CaptureId): boolean {
   );
 }
 
+/**
+ * Whether `status` settles Stop `command`, whether or not its reply ever
+ * arrives: the backend is idle and no id at or below the command can begin,
+ * so nothing that Stop could end is held or can still start.
+ */
+export function stopSettledBy(
+  status: PipelineStatus,
+  command: CaptureId,
+): boolean {
+  return (
+    status.capture_state.phase === "idle" &&
+    compareCaptureIds(status.retired_through, command) >= 0
+  );
+}
+
 /** What the capture toggle offers. */
 export interface CaptureToggle {
   /**
    * Stop, unless the window can vouch for an idle backend: the applied
    * snapshot shows a capture pending, running or stopping, its state is
    * unknown (no snapshot applied since load, or a command's outcome was
-   * lost), or a Start or Stop of this window is in flight. Stop stays
+   * lost), or a Start or Stop of this window is unsettled. Stop stays
    * enabled throughout.
    */
   offersStop: boolean;
@@ -122,7 +164,7 @@ export function captureToggle(
     | "captureStatus"
     | "captureUnknown"
     | "startPending"
-    | "stopPending"
+    | "stopsPending"
     | "captureAttach"
     | "selectedSourceIds"
   >,
@@ -131,7 +173,7 @@ export function captureToggle(
     state.captureStatus !== "idle" ||
     state.captureUnknown ||
     state.startPending !== null ||
-    state.stopPending !== null;
+    state.stopsPending.length > 0;
   return {
     offersStop,
     startEnabled:
@@ -245,6 +287,7 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
     !("revision" in value) ||
     !("capture_state" in value) ||
     !("retired_through" in value) ||
+    !("last_ended" in value) ||
     !("transcription" in value) ||
     !("realtime" in value) ||
     !("session" in value) ||
@@ -256,6 +299,7 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
     revision,
     capture_state,
     retired_through,
+    last_ended,
     transcription,
     realtime,
     session,
@@ -267,10 +311,20 @@ export function isPipelineStatus(value: unknown): value is PipelineStatus {
     capture_state !== null &&
     "id" in capture_state &&
     "phase" in capture_state &&
+    "committed" in capture_state &&
     isCaptureId(capture_state.id) &&
     typeof capture_state.phase === "string" &&
     Object.hasOwn(CAPTURE_PHASES, capture_state.phase) &&
+    typeof capture_state.committed === "boolean" &&
     isCaptureId(retired_through) &&
+    (last_ended === null ||
+      (typeof last_ended === "object" &&
+        "id" in last_ended &&
+        "committed" in last_ended &&
+        "session_id" in last_ended &&
+        isCaptureId(last_ended.id) &&
+        typeof last_ended.committed === "boolean" &&
+        typeof last_ended.session_id === "string")) &&
     (transcription === null ||
       (typeof transcription === "object" &&
         "capture" in transcription &&

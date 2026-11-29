@@ -1364,7 +1364,7 @@ describe("App — a11y batch (seed 4f2e)", () => {
     );
   });
 
-  it("says recording until the capture this window saw running is idle, and never for a start cancelled before it ran (#141)", async () => {
+  it("says recording until a committed capture is idle, and never for a start cancelled before it committed (#141)", async () => {
     // The rail's refresh when a capture ends answers like an empty index.
     const probe = mockedInvoke.getMockImplementation();
     mockedInvoke.mockImplementation(async (cmd, args) =>
@@ -1383,17 +1383,24 @@ describe("App — a11y batch (seed 4f2e)", () => {
       mockedInvoke.mock.calls
         .filter(([cmd]) => cmd === "update_tray_capturing")
         .map(([, args]) => args as { capturing: boolean });
-    const apply = async (seq: number, phase: CapturePhase) => {
+    const apply = async (
+      seq: number,
+      phase: CapturePhase,
+      committed = phase === "running" || phase === "stopping",
+    ) => {
+      const id = { epoch: 1, seq };
       await act(async () => {
-        useAudioGraphStore
-          .getState()
-          .setPipelineStatus(statusFor({ epoch: 1, seq }, phase));
+        useAudioGraphStore.getState().setPipelineStatus(
+          statusFor(id, phase, {
+            capture_state: { id, phase, committed },
+          }),
+        );
       });
     };
 
-    // Pending, then cancelled before it ran: never recording.
+    // Pending, then cancelled before it committed: never recording.
     for (const phase of ["pending", "stopping", "idle"] as const) {
-      await apply(1, phase);
+      await apply(1, phase, false);
     }
     expect(assertive?.textContent).toBe("");
     expect(tray().some(({ capturing }) => capturing)).toBe(false);

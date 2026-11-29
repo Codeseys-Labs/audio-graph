@@ -111,8 +111,8 @@ function NowStrip() {
   // idempotent).
   const captureUnknown = useAudioGraphStore((s) => s.captureUnknown);
   const startPending = useAudioGraphStore((s) => s.startPending);
-  const stopPending = useAudioGraphStore((s) => s.stopPending);
-  const stopping = captureStatus === "stopping" || stopPending !== null;
+  const stopsPending = useAudioGraphStore((s) => s.stopsPending);
+  const stopping = captureStatus === "stopping" || stopsPending.length > 0;
   const starting = captureStarting({ startPending, captureStatus });
   // SHELL-R4 (plan §R4, ADR-0046): read alongside `isCapturing` so the
   // relocated `.workspace-switcher__state` region below can reproduce the
@@ -184,7 +184,7 @@ function NowStrip() {
     captureStatus,
     captureUnknown,
     startPending,
-    stopPending,
+    stopsPending,
     captureAttach,
     selectedSourceIds,
   });

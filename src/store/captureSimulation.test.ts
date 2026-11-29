@@ -36,9 +36,12 @@ import { captureToggle } from "./captureFacts";
 /**
  * The capture snapshot contract (#141) as a simulation: the production store
  * and hooks against a model backend, over every delivery order within small
- * bounds and seeded random orders beyond them. The oracle:
+ * bounds and seeded random orders beyond them, with one live window (a
+ * superseded realm is one a reload ended; two live windows are outside the
+ * supported configuration). The oracle:
  * 1. after every step the window shows the state of the highest-revision
- *    snapshot delivered to it;
+ *    snapshot delivered to it, recording exactly while it shows a capture
+ *    running or a committed one stopping;
  * 2. after a status read it shows the backend's state, and nothing unknown;
  * 3. while the backend holds a capture a Stop is offered, and a window Stop
  *    and a tray Stop each lead to an idle backend shown idle;
@@ -48,22 +51,28 @@ import { captureToggle } from "./captureFacts";
  *    nothing runs;
  * 6. the live transcript keeps every segment of its session spoken since
  *    its Start (one delivered before any snapshot is fenced by the first);
- * 7. after every step the window offers no Stop unless the latest applied
- *    snapshot is idle, no Start or Stop of its own is unsettled and a
- *    snapshot was applied since load; and while its state is unknown,
+ * 7. after every step the window offers Stop exactly while the latest
+ *    applied snapshot is not idle, a Start or Stop of its own is unsettled,
+ *    or no snapshot was applied since load; and while its state is unknown,
  *    pending, running or stopping, or a Start is in flight, a read is
  *    scheduled. Only a reply in the command's closed set, a refusal the
- *    contract names or a snapshot settles a command, and every start is
- *    sent by a press: one sent later shows its press was never settled;
+ *    contract names or a snapshot settles a command (a Stop, an idle one
+ *    at or past its command), and every start is sent by a press: one sent
+ *    later shows its press was never settled;
  * 8. (the model) no snapshot shows an id pending or running at or below a
  *    `retired_through` handed out before it;
  * 9. (the model) after every command, delivering any earlier capture
  *    command again changes nothing the backend holds, and an ordered
  *    command delivered for the first time after a later one changes
  *    nothing either, except that a stop still ends what was started
- *    before it;
+ *    before it; a tray Stop, whenever it runs, ends nothing started after
+ *    its click;
  * 10. after every step the window shows no session-tagged content of a
- *    session other than the applied snapshot's.
+ *    session other than the applied snapshot's;
+ * 11. after every step the window has landed once on the session of each
+ *    committed capture whose end the snapshots it applied show (a capture
+ *    that ended before its first snapshot is not one it saw end), and on
+ *    nothing else.
  */
 
 function selectableSettings(): AppSettings {
@@ -137,6 +146,14 @@ const productionRealm: RealmFactory = async (realm) => {
     useNativeCapture();
   });
   const store = () => useAudioGraphStore.getState();
+  // Each landing writes a new optimistic "Finalizing…" row.
+  const landings: string[] = [];
+  const unsubscribe = useAudioGraphStore.subscribe((state, previous) => {
+    const row = state.pendingFinalizingSession;
+    if (row !== null && row !== previous.pendingFinalizingSession) {
+      landings.push(row.id);
+    }
+  });
   return {
     view: () => {
       const state = store();
@@ -156,6 +173,8 @@ const productionRealm: RealmFactory = async (realm) => {
         readScheduled: readScheduled(),
         transcriptIds: state.transcriptSegments.map((segment) => segment.id),
         notesSession: state.materializedNotes?.session_id ?? null,
+        landings: [...landings],
+        stopUnsent: state.stopsPending.some((stop) => stop.command === null),
       };
     },
     pressStart: () => {
@@ -173,7 +192,10 @@ const productionRealm: RealmFactory = async (realm) => {
     reconcile: () => {
       void store().reconcileCapture();
     },
-    unload: () => hooks.unmount(),
+    unload: () => {
+      unsubscribe();
+      hooks.unmount();
+    },
   };
 };
 
@@ -425,12 +447,20 @@ describe("capture snapshot simulation: the round-4 findings", () => {
     ).toContain("5: the last action was a Stop and a capture is running");
   });
 
-  it("4: a Stop's own reply settles it before another Start is offered, so its continuation never touches B", async () => {
-    const { sim, take } = await manual({ starts: 2, stops: 1 });
-    await take("subscribe");
-    await sim.drain();
+  it("4: a Stop's late reply never touches B: an idle snapshot settles the Stop first, so Start is offered", async () => {
+    const { sim, take, started } = await manual({ starts: 2, stops: 1 });
+    await started();
+    await take("press Stop");
+    await take("deliver stop_capture");
+    await take("teardown");
+    // Stopping(A), then Idle(A) at or past the Stop's command: the Stop is
+    // settled though its own reply is not in, and Start is offered.
+    await take("event pipeline-status");
+    await take("event pipeline-status");
+    expect(sim.view().captureStatus).toBe("idle");
+    expect(sim.view().stopOffered).toBe(false);
+    await take("press Start");
     for (const label of [
-      "press Start",
       "deliver start_capture",
       "commit",
       "reply start_capture",
@@ -439,51 +469,11 @@ describe("capture snapshot simulation: the round-4 findings", () => {
     ]) {
       await take(label);
     }
-    await sim.drain();
-    await take("press Stop");
-    await take("deliver stop_capture");
-    // Stopping(A), then Idle(A): the Stop is still in flight, so the window
-    // still offers Stop (its own outcome is not in), not Start.
-    await take("event pipeline-status");
-    await take("event pipeline-status");
-    expect(sim.view().captureStatus).toBe("idle");
-    expect(sim.view().stopOffered).toBe(true);
-    expect(sim.choices().map((c) => c.label)).not.toContain("press Start");
+    // The Stop's reply arrives now: B runs on, transcribed.
     await take("reply stop_capture");
-    await take("press Start");
     await sim.drain();
+    expect(sim.view().isCapturing).toBe(true);
     expect(sim.view().isTranscribing).toBe(true);
-    expect(await sim.invariantFailures()).toEqual([]);
-    sim.close();
-  });
-
-  it("4: A's late start reply never starts transcription for B", async () => {
-    // A commits; its reply waits while A ends and another window's B starts
-    // and commits. (This window offers no second Start while A's is in
-    // flight: B can only come from elsewhere.)
-    const { sim, take, attach } = await manual({
-      starts: 1,
-      sourceDeaths: 1,
-      foreignStarts: 1,
-    });
-    await attach();
-    await take("press Start");
-    await take("deliver start_capture");
-    await take("commit");
-    await take("source dies");
-    await take("another window starts");
-    // A pending, running, stopping and idle; the new attachment; B pending
-    // and running.
-    for (let i = 0; i < 7; i += 1) await take("event pipeline-status");
-    expect(sim.view().captureId).toEqual({ epoch: 2, seq: 1 });
-    // A's reply: its continuation may not transcribe B.
-    await take("reply start_capture");
-    const transcribesAfterA = sim
-      .choices()
-      .filter((c) => c.label.startsWith("deliver start_transcribe"));
-    expect(transcribesAfterA).toEqual([]);
-    await sim.drain();
-    expect(sim.view().isTranscribing).toBe(false);
     expect(await sim.invariantFailures()).toEqual([]);
     sim.close();
   });
@@ -509,40 +499,6 @@ describe("capture snapshot simulation: the round-5 and re-check 4 findings", () 
     }
     await sim.drain();
     expect(await sim.invariantFailures()).toEqual([]);
-    sim.close();
-  });
-
-  it("a refused Start never hides a live capture", async () => {
-    // Another window starts C, and this one misses every emission: its Start
-    // is refused as stale and is not sent again. The refusal's snapshot
-    // shows C.
-    const { sim, take, attach } = await manual({
-      starts: 1,
-      foreignStarts: 1,
-      drops: 3,
-    });
-    await attach();
-    await take("another window starts");
-    for (let i = 0; i < 3; i += 1) await take("drop event pipeline-status");
-    expect(sim.view().startOffered).toBe(true);
-    await take("press Start");
-    await take("deliver start_capture");
-    await take("reply start_capture");
-    expect(
-      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "start_capture"),
-    ).toHaveLength(1);
-    expect(sim.view().isCapturing).toBe(true);
-    expect(sim.view().captureId).toEqual({ epoch: 2, seq: 1 });
-    await sim.drain();
-    const view = sim.view();
-    expect(view.isCapturing).toBe(true);
-    expect(view.captureId).toEqual({ epoch: 2, seq: 1 });
-    expect(view.stopOffered).toBe(true);
-    expect(useAudioGraphStore.getState().error).toBe(
-      i18n.t("errors.captureControl.takenOver"),
-    );
-    expect(await sim.invariantFailures()).toEqual([]);
-    expect(await sim.finalStop("window")).toEqual([]);
     sim.close();
   });
 
@@ -843,6 +799,7 @@ describe("capture snapshot simulation: the round-7 re-check", () => {
     ...STARTED,
     "press Stop",
     "deliver stop_capture",
+    "teardown",
     "event pipeline-status",
     "event pipeline-status",
     "lose reply stop_capture",
@@ -1015,7 +972,11 @@ describe("capture snapshot simulation: the round-8 findings", () => {
   it("finding 1: a Stop delivered for the first time after a later Start ends nothing started after it", async () => {
     const { sim, b, failures } = await stopDeliveredAfterLaterStart();
     expect(failures).toEqual([]);
-    expect(sim.backend.capture).toEqual({ id: b, phase: "running" });
+    expect(sim.backend.capture).toEqual({
+      id: b,
+      phase: "running",
+      committed: true,
+    });
     expect(sim.view().isCapturing).toBe(true);
     expect(sim.view().isTranscribing).toBe(true);
     sim.close();
@@ -1033,9 +994,13 @@ describe("capture snapshot simulation: the round-8 findings", () => {
     sim.close();
   });
 
-  it("finding 2: a Start refused because another window took control is settled, never sent again, and the next press works", async () => {
-    // Another window attaches and starts C, whose source dies: the backend
-    // is idle in its epoch. This window's Start is refused as stale.
+  it("outside the supported configuration (two live windows): a Start refused because another window took control is settled, never sent again, and the next press works", async () => {
+    // The product has one window: an attachment supersedes only a realm a
+    // reload ended. Here another window attaches while this one lives and
+    // starts C, whose source dies: the backend is idle in its epoch. This
+    // window's Start is refused as stale, and its re-attachment supersedes
+    // the other window in turn (it would cancel a start of that window
+    // still preparing, and a retried Stop would end its later capture).
     const { sim, take, takeAll, labels, attach } = await manual({
       starts: 2,
       foreignStarts: 1,
@@ -1193,6 +1158,207 @@ describe("capture snapshot simulation: the round-8 findings", () => {
   });
 });
 
+describe("capture snapshot simulation: the re-check 7 findings", () => {
+  it("finding 4: a window whose first snapshot shows a committed capture stopping shows it recording, with its clock and the tray indicator, and lands once it ends", async () => {
+    const { sim, take, started } = await manual({
+      starts: 1,
+      stops: 1,
+      reloads: 1,
+    });
+    await started();
+    await take("press Stop");
+    await take("deliver stop_capture");
+    // The teardown is held while the page reloads: the new page's first
+    // snapshot shows A stopping.
+    await take("reload");
+    const sentBefore = vi.mocked(invoke).mock.calls.length;
+    await take("subscribe");
+    await take("deliver capture_attach");
+    await take("reply capture_attach");
+    let view = sim.view();
+    expect(view.captureStatus).toBe("stopping");
+    expect(view.isCapturing).toBe(true);
+    expect(useAudioGraphStore.getState().captureStartTime).not.toBeNull();
+    await vi.waitFor(() =>
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.slice(sentBefore)
+          .some(
+            ([cmd, args]) =>
+              cmd === "update_tray_capturing" &&
+              Reflect.get(Object(args), "capturing") === true,
+          ),
+      ).toBe(true),
+    );
+    await take("teardown");
+    await sim.drain();
+    view = sim.view();
+    expect(view.isCapturing).toBe(false);
+    expect(view.landings).toEqual(["session-0"]);
+    expect(await sim.invariantFailures()).toEqual([]);
+    sim.close();
+  });
+
+  it("a reload after a Stop does not land again", async () => {
+    const { sim, take, started } = await manual({
+      starts: 1,
+      stops: 1,
+      reloads: 1,
+    });
+    await started();
+    await take("press Stop");
+    await sim.drain();
+    expect(sim.view().landings).toEqual(["session-0"]);
+    await take("reload");
+    await take("subscribe");
+    await sim.drain();
+    expect(sim.view().captureStatus).toBe("idle");
+    expect(sim.view().landings).toEqual([]);
+    expect(await sim.invariantFailures()).toEqual([]);
+    sim.close();
+  });
+
+  it("a start cancelled before it committed lands nothing and adds no Finalizing row", async () => {
+    const { sim, take, attach } = await manual({ starts: 1, stops: 1 });
+    await attach();
+    await take("press Start");
+    await take("deliver start_capture");
+    await take("press Stop");
+    await take("deliver stop_capture");
+    await take("commit");
+    await sim.drain();
+    expect(sim.backend.lastEnded?.committed).toBe(false);
+    expect(sim.view().isCapturing).toBe(false);
+    expect(sim.view().landings).toEqual([]);
+    expect(useAudioGraphStore.getState().pendingFinalizingSession).toBeNull();
+    expect(await sim.invariantFailures()).toEqual([]);
+    sim.close();
+  });
+
+  it("finding 5: an idle snapshot at or past a Stop's command settles it, so a missing reply never holds the next Start", async () => {
+    const { sim, take, takeAll, started } = await manual({
+      starts: 2,
+      stops: 1,
+      reconciles: 1,
+    });
+    await started();
+    await take("press Stop");
+    await take("deliver stop_capture");
+    await take("teardown");
+    // Idle is delivered, then a successful read; the Stop's reply is held.
+    await takeAll(/^event pipeline-status/);
+    await take("reconcile");
+    await takeAll(/^(deliver get_pipeline_status|reply get_pipeline_status)/);
+    expect(sim.choices().map((c) => c.label)).toContainEqual(
+      expect.stringMatching(/^reply stop_capture/),
+    );
+    const view = sim.view();
+    expect(view.captureStatus).toBe("idle");
+    expect(view.unknown).toBe(false);
+    expect(view.stopOffered).toBe(false);
+    expect(view.startOffered).toBe(true);
+    // The global shortcut takes the same toggle: it starts.
+    expect(captureToggle(useAudioGraphStore.getState()).offersStop).toBe(false);
+    await take("press Start");
+    await sim.drain();
+    expect(sim.view().isCapturing).toBe(true);
+    expect(await sim.invariantFailures()).toEqual([]);
+    sim.close();
+  });
+
+  it("finding 6: a tray Stop lands the window when its idle read overtakes the running and stopping emissions", async () => {
+    const { sim, take, attach } = await manual({
+      starts: 1,
+      trayStops: 1,
+      reconciles: 1,
+    });
+    await attach();
+    await take("press Start");
+    await take("deliver start_capture");
+    await take("commit");
+    await take("tray Stop");
+    await take("tray task");
+    await take("teardown");
+    // The window has seen nothing of A running or stopping when its read
+    // returns A ended.
+    await take("reconcile");
+    const reads = () =>
+      sim.choices().filter((c) => /^deliver get_pipeline_status/.test(c.label));
+    const read = reads().at(-1);
+    if (read === undefined) throw new Error("no read in flight");
+    await sim.step(read);
+    const reply = sim
+      .choices()
+      .filter((c) => /^reply get_pipeline_status/.test(c.label))
+      .at(-1);
+    if (reply === undefined) throw new Error("no read reply in flight");
+    await sim.step(reply);
+    expect(sim.view().captureStatus).toBe("idle");
+    expect(sim.view().landings).toEqual(["session-0"]);
+    // The emissions it overtook change nothing, and it lands only once.
+    await sim.drain();
+    expect(sim.view().landings).toEqual(["session-0"]);
+    expect(await sim.invariantFailures()).toEqual([]);
+    sim.close();
+  });
+
+  /**
+   * Finding 3: the tray's Stop is clicked during A; its task runs only once
+   * the window's own Stop ended A and B started.
+   */
+  async function trayStopDeliveredAfterLaterStart(
+    defects: BackendDefects = {},
+  ) {
+    const { sim, take, started } = await manual(
+      { starts: 2, stops: 1, trayStops: 1 },
+      defects,
+    );
+    await started();
+    await take("tray Stop");
+    await take("press Stop");
+    for (const label of [
+      "deliver stop_capture",
+      "teardown",
+      "reply stop_capture",
+      "press Start",
+      "deliver start_capture",
+      "commit",
+      "reply start_capture",
+    ]) {
+      await take(label);
+    }
+    const b = sim.backend.capture.id;
+    await take("tray task");
+    await sim.drain();
+    return { sim, b, failures: await sim.invariantFailures() };
+  }
+
+  it("finding 3: a tray Stop delivered after a later Start ends nothing started after its click", async () => {
+    const { sim, b, failures } = await trayStopDeliveredAfterLaterStart();
+    expect(failures).toEqual([]);
+    expect(sim.backend.capture).toEqual({
+      id: b,
+      phase: "running",
+      committed: true,
+    });
+    expect(sim.view().isCapturing).toBe(true);
+    sim.close();
+  });
+
+  it("finding 3: catches a backend whose tray Stop takes its target when it runs", async () => {
+    const { sim, failures } = await trayStopDeliveredAfterLaterStart({
+      trayStopTargetsAtDelivery: true,
+    });
+    expect(failures).toContainEqual(
+      expect.stringMatching(
+        /^9: a tray Stop clicked through \(1,1\) ended \(1,\d+\), started after it/,
+      ),
+    );
+    sim.close();
+  });
+});
+
 describe("capture snapshot simulation: exhaustive within small bounds", () => {
   // Each run starts attached; a reload's own startup is explored. The delay
   // bound caps how many older messages deliveries overtake in total. Each
@@ -1270,9 +1436,14 @@ describe("capture snapshot simulation: exhaustive within small bounds", () => {
       maxDelay: 0,
     },
     {
-      name: "another window's start",
-      limits: { starts: 1, foreignStarts: 1, drops: 1 },
+      name: "a reload while a Stop tears the capture down",
+      limits: { starts: 1, stops: 1, reloads: 1 },
       maxDelay: 0,
+    },
+    {
+      name: "a tray Stop whose status read overtakes its emissions",
+      limits: { starts: 1, trayStops: 1 },
+      maxDelay: 2,
     },
     {
       name: "Stop Transcription and backpressure",
@@ -1362,7 +1533,8 @@ describe("capture snapshot simulation: seeded random beyond the bounds", () => {
     speech: 2,
     notes: 2,
     backpressures: 2,
-    foreignStarts: 1,
+    // Two live windows are outside the supported configuration: no
+    // `foreignStarts`.
     stopTranscriptions: 1,
   });
   const SEEDS = 20;

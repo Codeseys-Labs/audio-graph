@@ -1600,6 +1600,12 @@ mod rotation_tests {
 
     #[test]
     fn downloads_in_flight_rejects_duplicate_filename() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("duplicate-download-filename");
+        let _guard = HomeGuard::set(&dir);
+
         // AUD-MDL1 / #58 P2: the concurrent-download guard is a HashSet keyed by
         // filename. The first claim inserts (returns true); a second claim of the
         // same filename must observe it already present (returns false) so
@@ -1630,6 +1636,7 @@ mod rotation_tests {
 
         // Drain any spawned writers so their threads don't linger past the test.
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2464,6 +2471,12 @@ mod rotation_tests {
 
     #[test]
     fn rotate_session_clears_transcript_and_graph_aggregates_before_publish() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotate-clear-aggregates");
+        let _guard = HomeGuard::set(&dir);
+
         let app = AppState::new();
         app.transcript_buffer
             .write()
@@ -2527,6 +2540,7 @@ mod rotation_tests {
         );
 
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2694,7 +2708,12 @@ mod rotation_tests {
 
     #[test]
     fn current_session_id_readable_while_rotation_in_progress() {
-        // Pure in-memory smoke test — no HOME mutation needed.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotation-session-id-readable");
+        let _guard = HomeGuard::set(&dir);
+
         let app = Arc::new(AppState::new());
         let reader_app = app.clone();
 
@@ -2724,10 +2743,17 @@ mod rotation_tests {
         );
 
         drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rotate_session_rejects_concurrent_entry() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("rotate-reject-concurrent");
+        let _guard = HomeGuard::set(&dir);
+
         // Directly exercise the compare_exchange guard by flipping the flag
         // manually. The second rotate MUST observe the flag-set state and
         // return AlreadyRotating without touching session_id or the writer.
@@ -2766,15 +2792,8 @@ mod rotation_tests {
         assert!(matches!(outcome, RotateOutcome::Rotated(_)));
         assert_eq!(app.current_session_id(), "now-it-lands");
 
-        {
-            let mut guard = app
-                .transcript_writer
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(w) = guard.take() {
-                w.shutdown();
-            }
-        }
+        drain_writers(&app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Torture test: 1000 threads alternating rotate_session / current_session_id

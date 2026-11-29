@@ -137,6 +137,7 @@ import {
 } from "../utils/runtimeDiagnostic";
 import { createAnswerDraftsSlice } from "./answerDrafts";
 import {
+  captureEndedSince,
   captureStarting,
   captureToggle,
   captureUnknownOf,
@@ -155,6 +156,7 @@ import {
   snapshotView,
   staleCommandReason,
   startSettledBy,
+  stopSettledBy,
 } from "./captureFacts";
 import {
   CHAT_STREAM_DELTA_THROTTLE_MS,
@@ -178,6 +180,10 @@ function showsCaptureRunning(status: PipelineStatus, id: CaptureId): boolean {
 // Whether the last status read failed: a failure streak relays one
 // diagnostic, however many reads it spans.
 let reconcileFailing = false;
+
+// The number of this realm's latest Stop press: it names the press in
+// `stopsPending` until a snapshot or its own outcome settles it.
+let stopPresses = 0;
 
 /** A random token: this realm's name to capture control. */
 function newCaptureToken(): string {
@@ -257,11 +263,14 @@ let reattaching: { realm: string; epoch: Promise<number | null> } | null = null;
 
 /**
  * Re-attach after a `stale_attachment` refusal of a command numbered in
- * `epoch` (another window attached since), under a new realm token: the
- * backend refuses a superseded realm's token. Joins the re-attachment still
- * in flight for this realm's token (a store reset leaves it behind), and is
- * skipped once this realm attached after `epoch`. Resolves to the epoch to
- * number in, or null when the attach fails (`attachRealm` shows it).
+ * `epoch`, under a new realm token: the backend refuses a superseded realm's
+ * token. With one window, what superseded this realm is the attach of the
+ * page a reload ended, delivered late (a second live window is outside the
+ * supported configuration: see `capture_attach` in `commands.rs`). Joins the
+ * re-attachment still in flight for this realm's token (a store reset leaves
+ * it behind), and is skipped once this realm attached after `epoch`.
+ * Resolves to the epoch to number in, or null when the attach fails
+ * (`attachRealm` shows it).
  */
 function reattach(epoch: number): Promise<number | null> {
   const { captureAttach, captureEpoch, captureRealm } =
@@ -305,13 +314,14 @@ type OrderedOutcome =
  * refusal's snapshot applied, unless `admits` refuses it once it is
  * numbered (after any attach it waited for). A `stale_command` refusal did
  * nothing. On `stale_attachment` this realm re-attaches so the next press
- * works, and only a stop (`retry`) is sent once more, as the next number of
- * the new epoch: a start is settled, for the user to press again.
+ * works, and only a stop (`retry`, which may also note that it is unsent
+ * again) is sent once more, as the next number of the new epoch: a start is
+ * settled, for the user to press again.
  */
 async function orderedCommand(
   cmd: string,
   args: (command: CommandId) => Record<string, unknown>,
-  retry: boolean,
+  retry: () => boolean,
   admits: () => boolean = () => true,
 ): Promise<OrderedOutcome> {
   for (let retried = false; ; retried = true) {
@@ -332,7 +342,7 @@ async function orderedCommand(
       const stale = staleCommandReason(error);
       if (stale === null) return { kind: "refused", error };
       if (stale === "out_of_order") return { kind: "stale", takenOver: false };
-      if (!retry || retried) {
+      if (retried || !retry()) {
         void reattach(command.epoch);
         return { kind: "stale", takenOver: true };
       }
@@ -340,6 +350,12 @@ async function orderedCommand(
     }
   }
 }
+
+/** For {@link orderedCommand}: a command not sent again after a re-attach. */
+const neverRetry = () => false;
+
+/** For {@link orderedCommand}: a stop sent again after a re-attach. */
+const alwaysRetry = () => true;
 
 /** The error an ordered command's outcome shows, if any. */
 function shownError(
@@ -3173,19 +3189,15 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     const rotated =
       previous.revision < 0 || status.session.epoch > previous.session.epoch;
     if (rotated) historicalLoadGeneration += 1;
-    const { id, phase } = status.capture_state;
+    const { id } = status.capture_state;
     const sameCapture = compareCaptureIds(previous.capture_state.id, id) === 0;
-    // The shown capture ended, however it ended: this window's Stop, the
-    // tray's, or its last source lost. The window lands on its session.
-    const ended =
-      previous.revision >= 0 &&
-      (previous.capture_state.phase === "running" ||
-        previous.capture_state.phase === "stopping") &&
-      phase === "idle";
+    // A committed capture ended since the applied snapshot, however it
+    // ended: this window's Stop, the tray's, or its last source lost. The
+    // window lands on its session once, from the snapshots alone, whatever
+    // it saw of that capture before.
+    const ended = captureEndedSince(previous, status);
     const landing =
-      ended && previous.session.id
-        ? captureEndLanding(state, previous.session.id)
-        : {};
+      ended !== null ? captureEndLanding(state, ended.session_id) : {};
     // One rule for a Start in flight and one whose outcome is unknown: a
     // snapshot showing that id registered, or retired, settles it, whether
     // or not its own reply ever arrives.
@@ -3193,42 +3205,35 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       state.unknownStart !== null && !startSettledBy(status, state.unknownStart)
         ? state.unknownStart
         : null;
-    // A display clock only: when this renderer first saw the shown capture
-    // running, kept while that capture stops.
-    const captureStartTime =
-      phase === "running" || phase === "stopping"
-        ? sameCapture && state.captureStartTime !== null
-          ? state.captureStartTime
-          : phase === "running"
-            ? Date.now()
-            : null
-        : null;
+    const view = snapshotView(status);
     set({
       ...(rotated ? sessionViewReset(state) : {}),
       ...landing,
       pipelineStatus: status,
-      ...snapshotView(status),
-      // Recording, to the user, until idle: a capture this window saw
-      // running stays recording while it stops (its workers may not have
-      // received Stop yet), and keeps its display clock. A start cancelled
-      // before it ran (pending, then stopping) never records; nor, after a
-      // reload during `stopping`, does the capture this window never saw
-      // running.
-      isCapturing:
-        phase === "running" ||
-        (phase === "stopping" && captureStartTime !== null),
-      captureStartTime,
+      ...view,
+      // A display clock only: when this renderer first saw the shown
+      // capture recording, kept while that capture stops.
+      captureStartTime: view.isCapturing
+        ? sameCapture && state.captureStartTime !== null
+          ? state.captureStartTime
+          : Date.now()
+        : null,
       startPending:
         state.startPending !== null &&
         !startSettledBy(status, state.startPending)
           ? state.startPending
           : null,
+      // A Stop is settled as a Start is: by a snapshot that leaves nothing
+      // it could end, whether or not its own reply ever arrives.
+      stopsPending: state.stopsPending.filter(
+        (stop) => stop.command === null || !stopSettledBy(status, stop.command),
+      ),
       unknownStart,
       captureUnknown: unknownStart !== null || state.unknownStop,
     });
     // Best-effort refresh so the rail picks up the ended session's real entry
     // (and the optimistic row clears itself) as soon as the index catches up.
-    if (ended && previous.session.id) void get().listSessions(200);
+    if (ended !== null) void get().listSessions(200);
   },
   reconcileCapture: async () => {
     let status: unknown;
@@ -3320,7 +3325,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   unknownStart: null,
   unknownStop: false,
   startPending: null,
-  stopPending: null,
+  stopsPending: [],
   commandSeq: 0,
   captureAttach: "detached",
   captureEpoch: null,
@@ -3522,25 +3527,50 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   },
   // SHELL-R2 (plan §R2, ADR-0046): "stop lands you on your own session". The
   // landing (Sessions, the ended session's notes, an optimistic
-  // "Finalizing…" row) happens when the applied snapshot shows the capture
-  // end, so a tray Stop or a lost device lands the window the same way.
-  // Nothing is read before the Stop is sent: a Stop waits for no other
+  // "Finalizing…" row) happens when the applied snapshot shows a committed
+  // capture ended, so a tray Stop or a lost device lands the window the same
+  // way. Nothing is read before the Stop is sent: a Stop waits for no other
   // command, except the one attach it needs when this realm has no
   // attachment (or, refused because another window attached since, the
   // re-attachment its one retry needs).
   stopCapture: async () => {
     // Stop is offered while the backend holds, or may hold, a capture.
     if (!captureToggle(get()).offersStop) return;
-    set((current) => ({ stopPending: (current.stopPending ?? 0) + 1 }));
+    stopPresses += 1;
+    const press = stopPresses;
+    set((current) => ({
+      stopsPending: [...current.stopsPending, { press, command: null }],
+    }));
+    let sent: CommandId | null = null;
     try {
       // Each press takes the next command id. However late it is delivered,
       // it ends every capture this window started before it and every
       // capture of an earlier attachment; one started after it has a bigger
-      // id and never ends by it.
+      // id and never ends by it. Once numbered, a snapshot can settle it; a
+      // retry after a re-attachment is the press's new command, unsettled
+      // again even if a snapshot settled the one it replaces.
       const outcome = await orderedCommand(
         "stop_capture",
-        (command) => ({ command }),
-        true,
+        (command) => {
+          sent = command;
+          set((current) => ({
+            stopsPending: [
+              ...current.stopsPending.filter((stop) => stop.press !== press),
+              { press, command },
+            ],
+          }));
+          return { command };
+        },
+        () => {
+          // Unnumbered again until the re-attachment numbers its retry: no
+          // snapshot settles it meanwhile, and Stop stays offered.
+          set((current) => ({
+            stopsPending: current.stopsPending.map((stop) =>
+              stop.press === press ? { press, command: null } : stop,
+            ),
+          }));
+          return true;
+        },
       );
       if (outcome.kind === "unsent") return;
       // Only a reply in the closed set, a refusal the contract names, or a
@@ -3550,19 +3580,27 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         outcome.kind === "replied"
           ? isCaptureCommandReply(outcome.reply, STOP_OUTCOMES)
           : outcome.kind === "stale" || isStopFailure(outcome.error);
-      set((current) => ({
-        unknownStop: !told,
-        captureUnknown: captureUnknownOf({ ...current, unknownStop: !told }),
-        error: shownError(outcome),
-      }));
+      const message = shownError(outcome);
+      set((current) => {
+        // A later command of this window owns the error line: this Stop's
+        // reply only adds its own failure to it.
+        const overtaken =
+          sent !== null &&
+          (current.captureEpoch !== sent.epoch ||
+            current.commandSeq > sent.seq);
+        return {
+          unknownStop: !told,
+          captureUnknown: captureUnknownOf({ ...current, unknownStop: !told }),
+          ...(message !== null || !overtaken ? { error: message } : {}),
+        };
+      });
     } finally {
-      // The spinner stays while any Stop of this window is in flight, each
-      // settled by its own outcome alone.
+      // The spinner stays while any Stop of this window is unsettled: by its
+      // own outcome here, or earlier by a snapshot (`setPipelineStatus`).
       set((current) => ({
-        stopPending:
-          current.stopPending !== null && current.stopPending > 1
-            ? current.stopPending - 1
-            : null,
+        stopsPending: current.stopsPending.filter(
+          (stop) => stop.press !== press,
+        ),
       }));
       void get().reconcileCapture();
     }
@@ -3589,7 +3627,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       // The backend refuses it too unless that capture is the live one; a
       // repeated or late delivery of this command starts nothing.
       (command) => ({ captureId, command }),
-      false,
+      neverRetry,
     );
     if (outcome.kind === "unsent") return;
     // An outcome about a capture another one has replaced is not shown,
@@ -3614,7 +3652,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         generation: transcription.generation,
         command,
       }),
-      true,
+      alwaysRetry,
     );
     if (outcome.kind !== "unsent") set({ error: shownError(outcome) });
     void get().reconcileCapture();
@@ -3631,7 +3669,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     const outcome = await orderedCommand(
       "new_session_cmd",
       (command) => ({ command }),
-      false,
+      neverRetry,
       () => !liveCaptureHoldsStore(get()),
     );
     if (outcome.kind === "unsent") return;
@@ -3696,7 +3734,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     const outcome = await orderedCommand(
       startCommand,
       (command) => ({ command }),
-      false,
+      neverRetry,
     );
     if (outcome.kind !== "unsent") set({ error: shownError(outcome) });
     void get().reconcileCapture();
@@ -3721,7 +3759,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // One rejecting (e.g. "not running") does not abort the others; the
     // first error is shown.
     const outcomes = await Promise.all(
-      stops.map((cmd) => orderedCommand(cmd, (command) => ({ command }), true)),
+      stops.map((cmd) =>
+        orderedCommand(cmd, (command) => ({ command }), alwaysRetry),
+      ),
     );
     const shown = outcomes.flatMap((outcome) =>
       outcome.kind === "unsent" ? [] : [shownError(outcome)],

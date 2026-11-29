@@ -31,6 +31,7 @@ const SNAPSHOT_KEYS: Record<keyof PipelineStatus, true> = {
   revision: true,
   capture_state: true,
   retired_through: true,
+  last_ended: true,
   transcription: true,
   realtime: true,
   session: true,
