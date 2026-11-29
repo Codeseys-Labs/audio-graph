@@ -30110,7 +30110,10 @@ mod tests {
             *state.app_settings.write().unwrap() = loopback_llm_settings(&endpoint);
             let gated = read_settings_for_session_content(state, "notes_synthesis")
                 .expect("gated settings");
-            let _ = rt.block_on(synthesize_notes_admitted(state, &gated));
+            let _ = rt.block_on(async {
+                let lifecycle = state.session_lifecycle.lock().await;
+                synthesize_notes_admitted(state, &gated, lifecycle).await
+            });
         });
         let sent = rt
             .block_on(request)
