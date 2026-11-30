@@ -737,17 +737,26 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn links_to_the_temporary_boundary_or_dangling_paths_are_refused() {
+    fn links_to_the_temporary_boundary_beyond_it_or_to_missing_paths_are_refused() {
         let dir = std::env::temp_dir().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
         let _cleanup = test_root::RemoveOnDrop(dir.clone());
         std::fs::create_dir(&dir).unwrap();
+        let temporary = std::env::temp_dir().canonicalize().unwrap();
         for (name, target) in [
-            ("boundary", std::env::temp_dir().canonicalize().unwrap()),
+            ("boundary", temporary.clone()),
             ("dangling", dir.join("missing")),
         ] {
             let link = dir.join(name);
             std::os::unix::fs::symlink(target, &link).unwrap();
             assert!(std::panic::catch_unwind(|| test_root::assert_temporary(&link)).is_err());
+        }
+        if let Some(outside) = temporary.parent() {
+            let link = dir.join("outside");
+            std::os::unix::fs::symlink(outside, &link).unwrap();
+            let missing = link.join(format!("missing-{}", uuid::Uuid::new_v4()));
+            for path in [&link, &missing] {
+                assert!(std::panic::catch_unwind(|| test_root::assert_temporary(path)).is_err());
+            }
         }
     }
 
