@@ -186,7 +186,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 |---|---|
 | a. Live transcript, saved | A transcript row appears within 180 s of Start. At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
-| c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, both graph views, and the relaunched Transcript lens show both names. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below. Exercised through **Rename**. |
+| c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, both graph views, and the relaunched Transcript lens show both names. Sample the saved lens after revealing earlier rows. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below. Exercised through **Rename**. |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
@@ -1262,8 +1262,9 @@ async function reviewLenses(sessionId: string): Promise<void> {
       s = await lensState(lens);
     }
     const loadMs = Date.now() - began;
+    const extra = lens === "transcript" && s.state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
+    if (extra.access) s = await lensState(lens);
     const state = s.state === "loading" ? "timeout" : s.state;
-    const extra = lens === "transcript" && state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
     record("lens", { lens, ...s, state, loadMs, ...extra });
   }
 }

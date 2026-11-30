@@ -36,6 +36,28 @@ function json(dir, name, value) {
     writeFileSync(join(dir, name), JSON.stringify(value));
 }
 
+test("records the speaker chips after revealing the earlier transcript rows", (t) => {
+    const { kit } = extractedKit(t);
+    const driver = readFileSync(join(kit, "session.e2e.ts"), "utf8");
+    const lensReview = driver.match(/async function reviewLenses\([\s\S]*?\n}\n/)[0];
+    const probe = join(kit, "lens-probe.ts");
+    writeFileSync(probe, [
+        "let expanded = false;",
+        "const rows = [];",
+        "const $ = async () => ({click: async () => {}, waitForDisplayed: async () => {}, isExisting: async () => true});",
+        "const lensState = async () => ({state: 'loaded', chips: expanded ? {'E1 Host': 1, 'E1 Guest': 1} : {'Speaker 2': 2}});",
+        "const firstSegmentAccess = async () => { expanded = true; return {firstSavedMounted: true, presses: 1}; };",
+        "const record = (_, row) => rows.push(row);",
+        lensReview,
+        "await reviewLenses('fixture');",
+        "console.log(JSON.stringify(rows[0]));",
+    ].join("\n"));
+    const observed = JSON.parse(execFileSync("bun", [probe], { encoding: "utf8" }));
+    assert.equal(observed.lens, "transcript");
+    assert.equal(observed.access.firstSavedMounted, true);
+    assert.deepEqual(observed.chips, { "E1 Host": 1, "E1 Guest": 1 });
+});
+
 function scan(kit, ev, lines, suffix = "live") {
     const path = join(ev, "fixture.log");
     writeFileSync(path, lines.join("\n"));

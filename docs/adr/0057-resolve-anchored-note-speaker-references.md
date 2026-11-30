@@ -53,9 +53,10 @@ neutralizes those ranges. An unmarked outline keeps its legacy bytes.
 - Stored words remain readable by older clients. Unmarked prose remains literal.
 - A correction that moves a cited turn can remove its displayed name. The
   work to re-project that note remains on [#257](https://github.com/Codeseys-Labs/audio-graph/issues/257).
-- The model must copy an offered code. Trusted compilation repairs or clamps
-  faults with at most two calls per job, and the session can suspend speaker
-  repairs after repeated poor results.
+- The model must copy an offered code. The executor makes one draft attempt
+  and at most one repair attempt per job. Existing same-route wire retries
+  can send additional HTTP requests within an attempt. The session can
+  suspend speaker repairs after repeated poor results.
 
 ## Pros and Cons of the Options
 
