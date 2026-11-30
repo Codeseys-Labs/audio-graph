@@ -3025,12 +3025,14 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         { sessionId },
       );
       if (isStale()) return;
+      const { noteSpeakerLabels: held, pipelineStatus } = get();
       set({
         materializedNotes: artifacts.notes ?? null,
         noteSpeakerLabels:
-          get().noteSpeakerLabels?.sessionId === sessionId &&
-          sessionAdmits(get().pipelineStatus, sessionId)
-            ? get().noteSpeakerLabels
+          held?.sessionId === sessionId &&
+          held.speakerRevision >= 0 &&
+          sessionAdmits(pipelineStatus, sessionId)
+            ? held
             : {
                 sessionId,
                 speakerRevision: -1,

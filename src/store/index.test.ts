@@ -1314,6 +1314,62 @@ describe("AudioGraphStore", () => {
     // that hook's own tests; here we only confirm the store field landed.
   });
 
+  it("refreshes artifact speaker labels when the session has no live label event", async () => {
+    const sessionId = "notes-label-session";
+    useAudioGraphStore.setState({
+      loadedSessionId: sessionId,
+      pipelineStatus: snapshot({ session: { id: sessionId, epoch: 0 } }),
+      noteSpeakerLabels: null,
+    });
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ speaker_labels: { anchor: "Ada" } })
+      .mockResolvedValueOnce({ speaker_labels: { anchor: "Grace" } });
+
+    await useAudioGraphStore.getState().loadSessionNotesArtifacts(sessionId);
+    expect(useAudioGraphStore.getState().noteSpeakerLabels?.labels).toEqual({
+      anchor: "Ada",
+    });
+
+    await useAudioGraphStore.getState().loadSessionNotesArtifacts(sessionId);
+    expect(useAudioGraphStore.getState().noteSpeakerLabels).toEqual({
+      sessionId,
+      speakerRevision: -1,
+      labels: { anchor: "Grace" },
+    });
+  });
+
+  it("keeps a live speaker label event that arrives during an artifact read", async () => {
+    const sessionId = "notes-label-session";
+    useAudioGraphStore.setState({
+      loadedSessionId: sessionId,
+      pipelineStatus: snapshot({ session: { id: sessionId, epoch: 0 } }),
+      noteSpeakerLabels: null,
+    });
+    let resolveArtifacts: (value: unknown) => void = () => {};
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveArtifacts = resolve;
+      }),
+    );
+
+    const pending = useAudioGraphStore
+      .getState()
+      .loadSessionNotesArtifacts(sessionId);
+    useAudioGraphStore.getState().setNoteSpeakerLabels({
+      session_id: sessionId,
+      speaker_revision: 0,
+      labels: { anchor: "Grace" },
+    });
+    resolveArtifacts({ speaker_labels: { anchor: "Ada" } });
+    await pending;
+
+    expect(useAudioGraphStore.getState().noteSpeakerLabels).toEqual({
+      sessionId,
+      speakerRevision: 0,
+      labels: { anchor: "Grace" },
+    });
+  });
+
   // seed audio-graph-4fa5 deliverable b: a byte-ceiling refusal from
   // `load_session_notes_artifacts_cmd` must set `notesLensStatus` to the
   // typed `refused` shape (never throw to the caller, never fall back to
