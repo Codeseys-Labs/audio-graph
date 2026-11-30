@@ -55,6 +55,7 @@ pub mod identity;
 pub mod llm;
 pub mod logging;
 pub mod models;
+pub mod note_speakers;
 pub mod ontology;
 pub mod openai_realtime;
 pub mod persistence;

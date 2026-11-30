@@ -174,6 +174,13 @@ function parseNotes(raw: unknown): ReviewNotesArtifacts {
           raw.notes,
         ) as unknown as ReviewNotesArtifacts["notes"])
       : null,
+    speaker_labels: isRecord(raw.speaker_labels)
+      ? Object.fromEntries(
+          Object.entries(raw.speaker_labels).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        )
+      : undefined,
     projection_events:
       raw.projection_events as SessionNotesArtifacts["projection_events"],
   };

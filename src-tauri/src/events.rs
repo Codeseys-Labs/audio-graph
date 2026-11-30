@@ -64,6 +64,15 @@ pub const PROJECTION_PATCH: &str = "projection-patch";
 /// artifact for the active session.
 pub const MATERIALIZED_NOTES_UPDATE: &str = "materialized-notes-update";
 
+pub const NOTE_SPEAKER_LABELS: &str = "note-speaker-labels";
+
+#[derive(Clone, serde::Serialize, Debug)]
+pub struct NoteSpeakerLabelsEvent {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub map: crate::note_speakers::NoteSpeakerLabels,
+}
+
 /// Event emitted after a graph projection patch updates the materialized graph
 /// artifact for the active session.
 pub const MATERIALIZED_GRAPH_UPDATE: &str = "materialized-graph-update";

@@ -863,6 +863,7 @@ mod tests {
     fn patch_for_job(job: &ProjectionJob, sequence: u64, created_at_ms: u64) -> ProjectionPatch {
         let operations = match job.kind {
             ProjectionKind::Notes => vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:summary".to_string(),
                 title: "Summary".to_string(),
                 body: format!("{} span(s)", job.basis.span_revisions.len()),
@@ -1531,6 +1532,7 @@ mod tests {
             llm_request_id: "diar-basis-1".to_string(),
             basis,
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:diar".to_string(),
                 title: "Speaker note".to_string(),
                 body: "cites the provisional speaker span".to_string(),

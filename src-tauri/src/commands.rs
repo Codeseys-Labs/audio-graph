@@ -6,7 +6,10 @@
 //! Heavy processing logic (speech, extraction) lives in the [`crate::speech`]
 //! module — this file only contains thin `#[tauri::command]` wrappers.
 
-use std::collections::{HashMap, HashSet};
+use crate::note_speakers::{
+    NoteDisplay, display_note, note_anchors, render_note_text, resolve_note_speaker_labels,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -96,8 +99,10 @@ pub struct SessionTimelineFold {
 /// a): the materialized notes `NotesPanel` renders plus the raw
 /// projection-patch log it derives `noteRevisionCounts` from. Fetched only
 /// when the Notes lens activates — `load_session` no longer carries either.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 pub struct SessionNotesArtifacts {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub speaker_labels: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis_unavailable: Option<crate::projections::ProjectionBasisUnavailable>,
     #[serde(
@@ -107,6 +112,16 @@ pub struct SessionNotesArtifacts {
     pub projection_receipt_evidence: crate::persistence::canonical_log::StreamReceiptEvidence,
     pub notes: Option<crate::projections::MaterializedNotes>,
     pub projection_events: Vec<crate::projections::ProjectionPatch>,
+}
+
+impl std::fmt::Debug for SessionNotesArtifacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionNotesArtifacts")
+            .field("speaker_label_count", &self.speaker_labels.len())
+            .field("note_count", &self.notes.as_ref().map(|n| n.notes.len()))
+            .field("patch_count", &self.projection_events.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Byte-size ceilings for the historical-session read path (seed
@@ -267,6 +282,8 @@ pub const SESSION_EXPORT_SCHEMA_VERSION: u32 = 1;
 /// `None`, so old sessions (transcript-only) still export cleanly.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SessionExportBundle {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes_display: Vec<NoteDisplay>,
     /// Bundle schema version (see [`SESSION_EXPORT_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// The session this bundle was exported from.
@@ -5892,6 +5909,7 @@ fn approved_agent_projection_patch(
         events::AgentProposalKind::Note => (
             crate::projections::ProjectionKind::Notes,
             vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: format!("live-assist-note-{}", proposal.id),
                 title: proposal.title.clone(),
                 body: proposal.body.clone(),
@@ -6961,6 +6979,13 @@ const CARD_ANSWER_NOTES_OUTLINE_MAX_CHARS: usize = 1_500;
 fn notes_outline_block(
     notes: Option<&crate::projections::MaterializedNotes>,
 ) -> (String, Option<u64>) {
+    notes_outline_with_labels(notes, &BTreeMap::new())
+}
+
+fn notes_outline_with_labels(
+    notes: Option<&crate::projections::MaterializedNotes>,
+    labels: &BTreeMap<String, String>,
+) -> (String, Option<u64>) {
     let Some(notes) = notes else {
         return (String::new(), None);
     };
@@ -6970,7 +6995,8 @@ fn notes_outline_block(
     let mut block = String::from("\nNotes Outline:\n");
     for note in &notes.notes {
         let indent = "  ".repeat(usize::from(note.heading_level.unwrap_or(0)));
-        let line = format!("{indent}- {}\n", note.title);
+        let title = render_note_text(&note.title, &note.title_speaker_refs, labels);
+        let line = format!("{indent}- {title}\n");
         if block.len() + line.len() > CARD_ANSWER_NOTES_OUTLINE_MAX_CHARS {
             break;
         }
@@ -7103,7 +7129,31 @@ fn prepare_card_answer_request(
 
     let notes_session_id = runtime.current_session_id();
     let notes_snapshot = runtime.materialized_notes_snapshot_for_session(&notes_session_id);
-    let (notes_block, notes_last_sequence) = notes_outline_block(notes_snapshot.as_ref());
+    let (notes_block, notes_last_sequence) = if let Some(notes) = notes_snapshot.as_ref()
+        && notes.session_id == ledger.session_id
+        && notes.notes.iter().any(|n| !n.title_speaker_refs.is_empty())
+    {
+        let speakers = state
+            .speaker_timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let map = if notes.session_id == speakers.session_id {
+            resolve_note_speaker_labels(
+                notes
+                    .notes
+                    .iter()
+                    .flat_map(|n| n.title_speaker_refs.iter().map(|r| &r.anchor)),
+                &speakers,
+            )
+            .0
+            .labels
+        } else {
+            BTreeMap::new()
+        };
+        notes_outline_with_labels(Some(notes), &map)
+    } else {
+        notes_outline_block(notes_snapshot.as_ref())
+    };
     if !notes_block.is_empty() {
         graph_context.push_str(&notes_block);
     }
@@ -12459,9 +12509,11 @@ fn replay_projection_state_or_invalid(
 /// deliverable b).
 fn gather_projection_lens_state(
     session_id: &str,
+    lens: crate::projections::ProjectionKind,
 ) -> AppResult<(
     crate::persistence::ProjectionHistory,
     crate::projections::MaterializedProjectionState,
+    Option<crate::projections::SpeakerTimeline>,
 )> {
     let repository = FileMemoryRepository::user_data();
     enforce_artifact_ceiling(
@@ -12512,8 +12564,16 @@ fn gather_projection_lens_state(
     } else {
         None
     };
+    // Replay may truncate its speaker basis at a verified projection prefix.
+    // Display uses the complete speaker stream captured in this same read.
+    let has_refs = lens == crate::projections::ProjectionKind::Notes
+        && history.patches.iter().flat_map(|p| &p.operations).any(|op| matches!(op,
+            crate::projections::ProjectionOperation::UpsertNote { speaker_refs, .. } if !speaker_refs.is_empty()));
+    let display_speakers = speakers.as_ref().filter(|_| has_refs).and_then(|rows| {
+        crate::projections::SpeakerTimeline::replay(session_id, rows.iter().cloned()).ok()
+    });
     let view = rebuild_projection_view(session_id, &history, &transcript, speakers)?;
-    Ok((history, view))
+    Ok((history, view, display_speakers))
 }
 
 /// Rebuild in memory from bounded inputs. Historical views and export never
@@ -12599,6 +12659,25 @@ fn open_session_notes_artifacts(session_id: &str) -> AppResult<SessionNotesArtif
     .map_err(unadmitted_session_error)
 }
 
+fn historical_note_labels(
+    session_id: &str,
+    notes: Option<&crate::projections::MaterializedNotes>,
+    read: impl FnOnce() -> Option<crate::projections::SpeakerTimeline>,
+) -> BTreeMap<String, String> {
+    let Some(notes) = notes.filter(|n| n.session_id == session_id) else {
+        return BTreeMap::new();
+    };
+    let mut anchors = notes.notes.iter().flat_map(note_anchors).peekable();
+    if anchors.peek().is_none() {
+        return BTreeMap::new();
+    }
+    if let Some(speakers) = read() {
+        return resolve_note_speaker_labels(anchors, &speakers).0.labels;
+    }
+    log::warn!("note_speaker_labels_unavailable");
+    BTreeMap::new()
+}
+
 fn load_session_notes_artifacts_for_admitted_session(
     session_id: &str,
 ) -> AppResult<SessionNotesArtifacts> {
@@ -12615,9 +12694,24 @@ fn load_session_notes_artifacts_for_admitted_session(
     let loaded_notes = repository
         .read_materialized_notes_classified(session_id)
         .map_err(|error| lens_read_failed("materialized_notes", error.fault))?;
-    let (history, view) = gather_projection_lens_state(session_id)?;
+    let (history, view, display_speakers) =
+        gather_projection_lens_state(session_id, crate::projections::ProjectionKind::Notes)?;
     let notes = choose_materialized_notes(loaded_notes, Some(&view), history.present);
+    let speaker_labels = historical_note_labels(session_id, notes.as_ref(), || {
+        if history.present {
+            return display_speakers;
+        }
+        let path = crate::user_data::resolve_diarization_events_path(session_id).ok()?;
+        enforce_artifact_ceiling(&path, MAX_DIARIZATION_EVENTS_BYTES, "diarization_events").ok()?;
+        let rows = repository
+            .load_speaker_revision_stream(session_id)
+            .ok()?
+            .speaker_history(session_id)
+            .ok()??;
+        crate::projections::SpeakerTimeline::replay(session_id, rows).ok()
+    });
     let artifacts = SessionNotesArtifacts {
+        speaker_labels,
         basis_unavailable: history.basis_unavailable,
         notes,
         projection_events: history.patches,
@@ -12710,7 +12804,8 @@ fn load_session_graph_artifact_for_admitted_session(
     let loaded_graph = repository
         .read_materialized_graph_classified(session_id)
         .map_err(|error| lens_read_failed("materialized_graph", error.fault))?;
-    let (history, view) = gather_projection_lens_state(session_id)?;
+    let (history, view, _) =
+        gather_projection_lens_state(session_id, crate::projections::ProjectionKind::Graph)?;
     let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present);
     if history.basis_unavailable.is_some() {
         return Ok(materialized_graph);
@@ -12896,9 +12991,20 @@ fn session_export_for_admitted_session(
         history.present,
     );
 
+    let labels = historical_note_labels(session_id, notes.as_ref(), || {
+        crate::projections::SpeakerTimeline::replay(session_id, diarization_events.iter().cloned())
+            .ok()
+    });
+    let notes_display = notes
+        .iter()
+        .flat_map(|n| &n.notes)
+        .filter(|n| n.valid_until_ms.is_none() && note_anchors(n).next().is_some())
+        .map(|n| display_note(n, &labels))
+        .collect();
     let projection_loss = history.take_export_loss();
     let bundle = SessionExportWithControlPlane {
         core: SessionExportBundle {
+            notes_display,
             schema_version: if projection_loss.is_some() {
                 PROJECTION_BASIS_LOSS_EXPORT_SCHEMA_VERSION
             } else if projection_recovery.is_some()
@@ -18094,6 +18200,7 @@ mod tests {
             route: None,
             basis,
             operations: vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-report".to_string(),
                 title: "Private title".to_string(),
                 body: note_body.to_string(),
@@ -18651,6 +18758,7 @@ mod tests {
     ) -> crate::projections::MaterializedNotes {
         let mut notes = crate::projections::MaterializedNotes::new(session_id);
         notes.notes.push(crate::projections::MaterializedNote {
+            title_speaker_refs: Vec::new(),
             id: "stale-note".to_string(),
             title: "Stale title".to_string(),
             body: "Stale materialized note should not survive replay repair.".to_string(),
@@ -18729,6 +18837,7 @@ mod tests {
             .notes
             .notes
             .push(crate::projections::MaterializedNote {
+                title_speaker_refs: Vec::new(),
                 id: "leaked-note".to_string(),
                 title: "Leaked title".to_string(),
                 body: "Active-session note must remain isolated from Review load.".to_string(),
@@ -33928,6 +34037,7 @@ mod tests {
         notes.last_sequence = 7;
         for (i, (title, heading_level)) in titles_and_levels.iter().enumerate() {
             notes.notes.push(crate::projections::MaterializedNote {
+                title_speaker_refs: Vec::new(),
                 id: format!("note-{i}"),
                 title: title.to_string(),
                 body: "irrelevant body text".to_string(),

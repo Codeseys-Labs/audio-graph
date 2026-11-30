@@ -1863,18 +1863,12 @@ pub struct ProjectionPatch {
 
 impl fmt::Debug for ProjectionPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let operations: Vec<DebugProjectionOperation<'_>> = self
-            .operations
-            .iter()
-            .map(DebugProjectionOperation)
-            .collect();
-
         f.debug_struct("ProjectionPatch")
             .field("sequence", &self.sequence)
             .field("kind", &self.kind)
             .field("llm_request_id", &self.llm_request_id)
             .field("basis", &self.basis)
-            .field("operations", &operations)
+            .field("operations", &self.operations)
             .field("confidence", &self.confidence)
             .field("provenance", &self.provenance)
             .field("route", &self.route)
@@ -1887,12 +1881,11 @@ impl fmt::Debug for ProjectionPatch {
     }
 }
 
-struct DebugProjectionOperation<'a>(&'a ProjectionOperation);
-
-impl fmt::Debug for DebugProjectionOperation<'_> {
+impl fmt::Debug for ProjectionOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match self {
             ProjectionOperation::UpsertNote {
+                speaker_refs,
                 id,
                 title: _,
                 body: _,
@@ -1901,6 +1894,10 @@ impl fmt::Debug for DebugProjectionOperation<'_> {
                 heading_level,
             } => f
                 .debug_struct("UpsertNote")
+                .field(
+                    "speaker_ref_count",
+                    &(speaker_refs.title.len() + speaker_refs.body.len()),
+                )
                 .field("id", id)
                 .field("title", &REDACTED_DEBUG_VALUE)
                 .field("body", &REDACTED_DEBUG_VALUE)
@@ -2165,10 +2162,16 @@ pub struct GraphNodeDraft {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema, PartialEq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProjectionOperation {
     UpsertNote {
+        #[serde(
+            default,
+            skip_serializing_if = "crate::note_speakers::NoteSpeakerRefs::is_empty"
+        )]
+        #[schemars(skip)]
+        speaker_refs: crate::note_speakers::NoteSpeakerRefs,
         id: String,
         title: String,
         body: String,
@@ -2361,6 +2364,8 @@ pub enum ProjectionOperation {
 /// deserialize byte-identically to their original shape.
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct NoteBlock {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speaker_refs: Vec<crate::note_speakers::NoteSpeakerRef>,
     pub block_id: String,
     /// Claim prose. Transcript-derived content — redacted by the manual
     /// `Debug` impl below, never logged.
@@ -2374,6 +2379,7 @@ pub struct NoteBlock {
 impl fmt::Debug for NoteBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NoteBlock")
+            .field("speaker_ref_count", &self.speaker_refs.len())
             .field("block_id", &self.block_id)
             .field("text", &REDACTED_DEBUG_VALUE)
             .field("valid_from_ms", &self.valid_from_ms)
@@ -2384,6 +2390,8 @@ impl fmt::Debug for NoteBlock {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct MaterializedNote {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub title_speaker_refs: Vec<crate::note_speakers::NoteSpeakerRef>,
     pub id: String,
     pub title: String,
     pub body: String,
@@ -2462,8 +2470,13 @@ impl MaterializedNote {
 
     /// The seed block [`upsert_note`](MaterializedNotes::upsert_note) lands
     /// for the asserted `body`.
-    fn body_block(text: &str, created_at_ms: u64) -> NoteBlock {
+    fn body_block(
+        text: &str,
+        created_at_ms: u64,
+        speaker_refs: Vec<crate::note_speakers::NoteSpeakerRef>,
+    ) -> NoteBlock {
         NoteBlock {
+            speaker_refs,
             block_id: Self::BODY_BLOCK_ID.to_string(),
             text: text.to_string(),
             valid_from_ms: created_at_ms,
@@ -2475,6 +2488,7 @@ impl MaterializedNote {
 impl fmt::Debug for MaterializedNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MaterializedNote")
+            .field("title_speaker_ref_count", &self.title_speaker_refs.len())
             .field("id", &self.id)
             .field("title", &REDACTED_DEBUG_VALUE)
             .field("body", &REDACTED_DEBUG_VALUE)
@@ -2669,6 +2683,7 @@ impl MaterializedNotes {
         for operation in &patch.operations {
             match operation {
                 ProjectionOperation::UpsertNote {
+                    speaker_refs,
                     id,
                     title,
                     body,
@@ -2676,6 +2691,7 @@ impl MaterializedNotes {
                     evidence,
                     heading_level,
                 } => next.upsert_note(
+                    speaker_refs,
                     id,
                     title,
                     body,
@@ -2755,6 +2771,7 @@ impl MaterializedNotes {
     #[allow(clippy::too_many_arguments)]
     fn upsert_note(
         &mut self,
+        speaker_refs: &crate::note_speakers::NoteSpeakerRefs,
         id: &str,
         title: &str,
         body: &str,
@@ -2766,11 +2783,16 @@ impl MaterializedNotes {
         patch: &ProjectionPatch,
     ) {
         let next = MaterializedNote {
+            title_speaker_refs: speaker_refs.title.clone(),
             id: id.to_string(),
             title: title.to_string(),
             body: body.to_string(),
             tags: tags.to_vec(),
-            blocks: vec![MaterializedNote::body_block(body, patch.created_at_ms)],
+            blocks: vec![MaterializedNote::body_block(
+                body,
+                patch.created_at_ms,
+                speaker_refs.body.clone(),
+            )],
             valid_from_ms: patch.created_at_ms,
             valid_until_ms: None,
             heading_level,
@@ -2875,6 +2897,7 @@ impl MaterializedNotes {
     ) -> Result<(), ProjectionApplyError> {
         let note = self.active_note_mut_or_err(note_id, "upsert_note_block")?;
         let next_block = NoteBlock {
+            speaker_refs: Vec::new(),
             block_id: block_id.to_string(),
             text: text.to_string(),
             valid_from_ms: patch.created_at_ms,
@@ -2968,6 +2991,7 @@ impl MaterializedNotes {
                 occurrences,
             });
         }
+        block.speaker_refs.clear();
         block.text = block.text.replacen(search, replace, 1);
         Self::stamp_note(note, basis, patch);
         Self::sync_body_from_active_blocks(note);
@@ -5080,7 +5104,7 @@ pub enum ProjectionApplyError {
     /// ambiguous anchor. The whole patch is rejected; nothing is applied.
     /// Deliberately carries NO anchor text (`search`) — the error is logged,
     /// and transcript-derived prose never enters the log (see
-    /// `DebugProjectionOperation`'s redaction posture).
+    /// `ProjectionOperation`'s redacted Debug).
     InvalidNoteTextAnchor {
         note_id: String,
         block_id: String,
@@ -6280,6 +6304,7 @@ mod tests {
             llm_request_id: "llm-req-1".to_string(),
             basis,
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-1".to_string(),
                 title: "Decision".to_string(),
                 body: "Ship the event-sourced projection model.".to_string(),
@@ -6340,6 +6365,7 @@ mod tests {
             },
             operations: vec![
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-1".to_string(),
                     title: "Decision".to_string(),
                     body: "SENSITIVE NOTE BODY".to_string(),
@@ -7375,6 +7401,7 @@ mod tests {
             llm_request_id: format!("llm-req-{sequence}"),
             basis: ProjectionBasis::from_transcript_events(basis_events),
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: id.to_string(),
                 title: title.to_string(),
                 body: body.to_string(),
@@ -8506,6 +8533,7 @@ mod tests {
         let note_op = graph_patch(
             3,
             vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-1".to_string(),
                 title: "Decision".to_string(),
                 body: "Wrong operation.".to_string(),
@@ -8746,6 +8774,7 @@ mod tests {
             "Alice chose Soniox.",
         );
         patch.operations = vec![ProjectionOperation::UpsertNote {
+            speaker_refs: Default::default(),
             id: "note-1".to_string(),
             title: "Provider choice".to_string(),
             body: "Alice chose Soniox.".to_string(),
@@ -8851,6 +8880,7 @@ mod tests {
             "Shared span.",
         );
         patch.operations = vec![ProjectionOperation::UpsertNote {
+            speaker_refs: Default::default(),
             id: "note-1".to_string(),
             title: "Tie-break".to_string(),
             body: "Shared span.".to_string(),
@@ -8954,6 +8984,7 @@ mod tests {
             "Ana owns the migration.",
         );
         patch.operations = vec![ProjectionOperation::UpsertNote {
+            speaker_refs: Default::default(),
             id: "note-1".to_string(),
             title: "Ownership".to_string(),
             body: "Ana owns the migration.".to_string(),
@@ -9347,6 +9378,7 @@ mod tests {
         patch_b.created_at_ms = 2_000;
         patch_b.generation_latency_ms = Some(0);
         patch_b.operations = vec![ProjectionOperation::UpsertNote {
+            speaker_refs: Default::default(),
             id: "note-b".to_string(),
             title: "Before retcon".to_string(),
             body: "Original text.".to_string(),
@@ -9559,6 +9591,7 @@ mod tests {
                 llm_request_id: format!("complexity-req-{patch_index}"),
                 basis: ledger.current_projection_basis(),
                 operations: vec![ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: format!("complexity-note-{patch_index}"),
                     title: "Complexity fixture".to_string(),
                     body: format!("Complexity fixture line {i}."),
@@ -12025,6 +12058,7 @@ mod tests {
             basis: basis.clone(),
             operations: vec![
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-1".to_string(),
                     title: "First".to_string(),
                     body: "First body".to_string(),
@@ -12033,6 +12067,7 @@ mod tests {
                     heading_level: None,
                 },
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-2".to_string(),
                     title: "Second".to_string(),
                     body: "Second body".to_string(),

@@ -28,6 +28,7 @@ import type {
   MaterializedNote,
   ProjectionPatch,
 } from "../types";
+import { displayNote } from "../utils/noteSpeakers";
 import { joinSpeakerTimelineToTranscript } from "../utils/speakerTimeline";
 import Button from "./Button";
 import Icon from "./Icon";
@@ -118,6 +119,7 @@ function NotesPanelView({
   const {
     transcriptSegments: segments,
     materializedNotes,
+    noteSpeakerLabels,
     sessionProjectionEvents: projectionEvents,
   } = useSessionView();
   // The speaker timeline the transcript lens joins; see `LiveTranscript`.
@@ -366,6 +368,7 @@ function NotesPanelView({
                     <MaterializedNoteItem
                       key={note.id}
                       note={note}
+                      labels={noteSpeakerLabels}
                       revisionCount={noteRevisionCounts.get(note.id) ?? 0}
                     />
                   ))}
@@ -438,18 +441,21 @@ function notePatchRevisionCounts(
 
 function MaterializedNoteItem({
   note,
+  labels,
   revisionCount,
 }: {
   note: MaterializedNote;
+  labels: Readonly<Record<string, string>>;
   revisionCount: number;
 }) {
   const { t } = useTranslation();
+  const display = displayNote(note, labels);
   const showRevision = revisionCount > 1;
   return (
     <li data-note-id={note.id} className="ag-card" data-elevation="flat">
       <div className="flex items-start justify-between gap-(--space-3)">
         <h5 className="m-0 text-sm font-semibold text-text-primary [overflow-wrap:anywhere]">
-          {note.title}
+          {display.title}
         </h5>
         <span className="text-[11px] text-text-muted shrink-0">
           {t("notes.noteSequence", { sequence: note.updated_by_sequence })}
@@ -461,7 +467,7 @@ function MaterializedNoteItem({
         </p>
       )}
       <p className="m-0 mt-(--space-2) text-base text-text-secondary whitespace-pre-wrap [overflow-wrap:anywhere]">
-        {note.body}
+        {display.body}
       </p>
       {note.tags.length > 0 && (
         <div className="flex flex-wrap gap-(--space-2) mt-(--space-3)">

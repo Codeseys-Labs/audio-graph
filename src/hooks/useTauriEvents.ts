@@ -85,6 +85,7 @@ import type {
   LiveAssistCardRecord,
   MaterializedGraph,
   MaterializedNotes,
+  NoteSpeakerLabelsEvent,
   NotificationSeverity,
   OpenAiRealtimeResponseEvent,
   OpenAiRealtimeStatusEvent,
@@ -455,6 +456,9 @@ export function useTauriEvents(): void {
         }),
         safeListen<ProjectionPatch>(PROJECTION_PATCH, (event) => {
           addProjectionPatch(event.payload);
+        }),
+        safeListen<NoteSpeakerLabelsEvent>("note-speaker-labels", (event) => {
+          useAudioGraphStore.getState().setNoteSpeakerLabels(event.payload);
         }),
         safeListen<MaterializedNotes>(MATERIALIZED_NOTES_UPDATE, (event) => {
           const { pipelineStatus } = useAudioGraphStore.getState();

@@ -50,6 +50,7 @@ pub(super) fn projection_patch(sequence: u64, note_id: &str) -> ProjectionPatch 
             summarized_through_revision: None,
         },
         operations: vec![crate::projections::ProjectionOperation::UpsertNote {
+            speaker_refs: Default::default(),
             id: note_id.into(),
             title: "Decision".into(),
             body: "Persist projection patches.".into(),

@@ -359,10 +359,71 @@ fn split_summary_window(
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectionPatchDraft {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_model_operations")]
+    #[schemars(with = "Vec<ProjectionOperation>")]
     pub operations: Vec<ProjectionOperation>,
     #[serde(default)]
     pub confidence: Option<f32>,
+}
+
+/// The model has no authority to submit speaker references. Ignore the complete
+/// value (even null or ill-typed data) while forwarding the other JSON fields
+/// to the existing typed deserializer, including its duplicate-field checks.
+/// This adapter is specific to model drafts. Canonical replay reads the actual
+/// operation and validates and retains its typed references.
+fn deserialize_model_operations<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ProjectionOperation>, D::Error> {
+    use serde::Deserialize;
+    use serde::de::{
+        DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, Visitor,
+        value::MapAccessDeserializer,
+    };
+
+    struct ModelFields<M>(M);
+    impl<'de, M: MapAccess<'de>> MapAccess<'de> for ModelFields<M> {
+        type Error = M::Error;
+        fn next_key_seed<K: DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            while let Some(key) = self.0.next_key::<String>()? {
+                if key == "speaker_refs" {
+                    self.0.next_value::<IgnoredAny>()?;
+                } else {
+                    return seed.deserialize(key.into_deserializer()).map(Some);
+                }
+            }
+            Ok(None)
+        }
+        fn next_value_seed<V: DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0.next_value_seed(seed)
+        }
+    }
+    struct ModelOperation(ProjectionOperation);
+    struct OperationVisitor;
+    impl<'de> Visitor<'de> for OperationVisitor {
+        type Value = ModelOperation;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a projection operation")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            ProjectionOperation::deserialize(MapAccessDeserializer::new(ModelFields(map)))
+                .map(ModelOperation)
+        }
+    }
+    impl<'de> Deserialize<'de> for ModelOperation {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_map(OperationVisitor)
+        }
+    }
+    Ok(Vec::<ModelOperation>::deserialize(d)?
+        .into_iter()
+        .map(|op| op.0)
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2726,6 +2787,31 @@ mod tests {
         assert_eq!(patch.created_at_ms, 20);
     }
 
+    #[test]
+    fn note_speaker_refs_preserve_prechange_model_schema_bytes() {
+        use sha2::{Digest, Sha256};
+        // Compact serde_json bytes captured by running the three schema builders
+        // from archived master 34ff57a1, before the reference fields existed.
+        let cases = [
+            (
+                projection_patch_draft_json_schema().unwrap(),
+                "147336e49d041d38efd580eecaf509633b2df121fb59d18f0366a4291597dcc9",
+            ),
+            (
+                projection_patch_strict_json_schema(&ProjectionKind::Notes),
+                "c9efa832ac74b5617fc7f64d586e759bc1ef2e69c6f1d12509b0e636b8e3ea98",
+            ),
+            (
+                projection_patch_strict_json_schema(&ProjectionKind::Graph),
+                "6935c83c178b488df0bef42622001c7a5ddf4e945e1ac44d5d484e830bf44805",
+            ),
+        ];
+        for (schema, expected) in cases {
+            let bytes = serde_json::to_vec(&schema).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(bytes)), expected);
+        }
+    }
+
     /// Measure the serialized size of the strict output schema per projection kind.
     ///
     /// This exists to put a NUMBER in the repository rather than reason about one.
@@ -3971,6 +4057,7 @@ mod tests {
                 summarized_through_revision: None,
             },
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: id.to_string(),
                 title: title.to_string(),
                 body: body.to_string(),
@@ -5759,6 +5846,7 @@ mod tests {
     fn normalize_projection_patch_draft_doc_structure_clamps_heading_level_into_2_to_4() {
         fn upsert_note_with_heading(heading_level: Option<u8>) -> ProjectionOperation {
             ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:clamp".to_string(),
                 title: "Clamp fixture".to_string(),
                 body: "plain body".to_string(),
@@ -5829,6 +5917,7 @@ mod tests {
         ];
         let mut draft = ProjectionPatchDraft {
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:grammar".to_string(),
                 title: "Grammar fixture".to_string(),
                 body: raw_body_lines.join("\n"),
@@ -5885,6 +5974,7 @@ mod tests {
         );
         let mut draft = ProjectionPatchDraft {
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:hostile".to_string(),
                 title: "Hostile fixture".to_string(),
                 body: hostile_body.clone(),
@@ -5938,6 +6028,7 @@ mod tests {
         ];
         let mut draft = ProjectionPatchDraft {
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:incidental-markers".to_string(),
                 title: "Incidental markers fixture".to_string(),
                 body: raw_body_lines.join("\n"),
@@ -5985,6 +6076,7 @@ mod tests {
         let raw_body = "[see notes](incomplete url then MORE TEXT";
         let mut draft = ProjectionPatchDraft {
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:unterminated-link".to_string(),
                 title: "Unterminated link fixture".to_string(),
                 body: raw_body.to_string(),
@@ -6019,6 +6111,7 @@ mod tests {
         let raw_body = "\t* tab-indented bullet";
         let mut draft = ProjectionPatchDraft {
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note:tab-bullet".to_string(),
                 title: "Tab bullet fixture".to_string(),
                 body: raw_body.to_string(),
