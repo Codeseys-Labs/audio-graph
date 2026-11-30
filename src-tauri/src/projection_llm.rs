@@ -1465,6 +1465,7 @@ pub struct TrustedProjectionPatch {
     // Capture before no-op filtering so a repair must reproduce even the
     // operations the first draft tried to re-emit unchanged.
     operation_pairs: BTreeSet<(&'static str, String)>,
+    omitted_blank_upserts: bool,
 }
 
 impl fmt::Debug for TrustedProjectionPatch {
@@ -1478,8 +1479,13 @@ impl fmt::Debug for TrustedProjectionPatch {
 }
 
 impl TrustedProjectionPatch {
-    pub(crate) fn contains_operations_of(&self, first: &Self) -> bool {
-        self.operation_pairs.is_superset(&first.operation_pairs)
+    pub(crate) fn preserves_operations_of(&self, first: &Self) -> bool {
+        !self.omitted_blank_upserts
+            && self.operation_pairs.is_superset(&first.operation_pairs)
+            && !self
+                .operation_pairs
+                .difference(&first.operation_pairs)
+                .any(|(name, _)| *name == "delete_note")
     }
 }
 
@@ -1553,6 +1559,12 @@ pub fn trusted_projection_patch_from_model_json<'a>(
     } else {
         BTreeSet::new()
     };
+    let operation_count = draft.operations.len();
+    draft.operations.retain(|op| {
+        !matches!(op, ProjectionOperation::UpsertNote { title, body, .. }
+            if title.trim().is_empty() || body.trim().is_empty())
+    });
+    let omitted_blank_upserts = draft.operations.len() != operation_count;
     let (operations, no_op_filtered_count) =
         filter_no_op_upsert_notes(draft.operations, snapshot.notes);
     let references_stored = operations
@@ -1600,6 +1612,7 @@ pub fn trusted_projection_patch_from_model_json<'a>(
         },
         speaker_fault_count: faults.total(),
         operation_pairs,
+        omitted_blank_upserts,
     })
 }
 
@@ -1666,12 +1679,13 @@ fn filter_no_op_upsert_notes(
                 && existing.heading_level == *heading_level
                 && existing.title_speaker_refs == speaker_refs.title
                 && match existing.blocks.as_slice() {
-                    [] => speaker_refs.body.is_empty(),
-                    [block] => {
-                        block.block_id == MaterializedNote::BODY_BLOCK_ID
-                            && block.speaker_refs == speaker_refs.body
+                    [block] if block.block_id == MaterializedNote::BODY_BLOCK_ID => {
+                        block.speaker_refs == speaker_refs.body
                     }
-                    _ => false,
+                    blocks => {
+                        speaker_refs.body.is_empty()
+                            && blocks.iter().all(|block| block.speaker_refs.is_empty())
+                    }
                 };
             if unchanged {
                 filtered_count += 1;

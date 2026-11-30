@@ -44,7 +44,7 @@ const TRANSCRIPT_CANARY: &str = "transcript-canary-418663";
 
 const SPEAKER_INSTRUCTION: &str = "Speaker references: a turn's speaker_label may be a code such as {{s:71f5-eb1771af}}. The four characters before the dash identify the speaker; the rest identify the turn. In `title` and `body`, to say who said, asked, decided or will do something, write the code of a turn in which that speaker says it, copied exactly with its braces, where a name would go: \"- {{s:71f5-eb1771af}} agreed to send the draft\". Never write \"Speaker 1\" or any other speaker label in its place, never alter, shorten or invent a code, and never put a code inside a quotation or in `tags`. A name spoken aloud in the transcript is ordinary text. To mention a numbered label literally, such as a device or a quoted phrase, write {{l:Speaker 1}}. If no turn has a code for the speaker, state the fact without saying who. The Document outline shows earlier speaker references as \"the speaker\"; when you send a section again, keep its title as shown.";
 
-const MALFORMED_DISPLAY: &str = "speaker_ref_malformed: a speaker code or literal in title, body or tags is not written exactly. Copy the whole code, braces included, from a turn's speaker_label, or write a literal label as {{l:Speaker 1}}. Return every operation of your previous draft, changing only that.";
+const MALFORMED_DISPLAY: &str = "speaker_ref_malformed: a speaker code or literal in title, body or tags is malformed or misplaced. In a title or body, copy the whole code, braces included, from a turn's speaker_label, or write a literal label as {{l:Speaker 1}}. In tags, use plain text or remove the tag. Return every operation of your previous draft, changing only that.";
 const UNKNOWN_DISPLAY: &str = "speaker_ref_unknown: a speaker code in title or body is not the speaker_label of any turn in this prompt. Copy the code from a turn in which that speaker says it, or state the fact without saying who. Return every operation of your previous draft, changing only that.";
 const TOO_MANY_DISPLAY: &str = "speaker_ref_too_many: one section carries more than 32 speaker codes. Split it into subsections or attribute fewer statements. Return every operation of your previous draft, changing only that.";
 const BARE_LABEL_DISPLAY: &str = "speaker_ref_bare_label: title or body names a speaker by a numbered label instead of a code. Replace it with the code copied from a turn in which that speaker says it, or, if the numbered label is a literal mention, write it as {{l:Speaker 1}}. Return every operation of your previous draft, changing only that.";
@@ -976,6 +976,41 @@ fn outline_replaces_before_truncation_and_counts_stored_body() {
 }
 
 #[test]
+fn identical_upsert_preserves_unreferenced_block_ids() {
+    let fixture = single();
+    let mut notes = stored_notes(
+        "split",
+        "Existing section",
+        "Alpha\n\nBeta",
+        NoteSpeakerRefs::default(),
+    );
+    let original = notes.notes[0].blocks[0].clone();
+    notes.notes[0].blocks = vec![
+        crate::projections::NoteBlock {
+            block_id: "alpha".into(),
+            text: "Alpha".into(),
+            ..original.clone()
+        },
+        crate::projections::NoteBlock {
+            block_id: "beta".into(),
+            text: "Beta".into(),
+            ..original
+        },
+    ];
+    let op = model_note("split", "Existing section", "Alpha\n\nBeta");
+    let draft = compile_under_repair(&model_draft(vec![op.clone()]), &fixture, Some(&notes))
+        .expect("unchanged patch");
+    assert_eq!(draft.no_op_filtered_count, 1);
+    assert!(draft.patch.operations.is_empty());
+
+    let mut updated = op;
+    updated["tags"] = serde_json::json!(["updated"]);
+    let draft = compile_under_repair(&model_draft(vec![updated]), &fixture, Some(&notes))
+        .expect("changed patch");
+    assert_eq!(upsert_ids(&draft.patch), ["split"]);
+}
+
+#[test]
 fn anonymous_fallback_precedes_names_and_missing_labels_use_unknown() {
     let (event, span) = standard_turn();
     let mut named = make_fixture(vec![(event, span.clone())]);
@@ -1410,6 +1445,8 @@ enum FlowCase {
     BetterRepair,
     NotBetter,
     DroppedOperation,
+    AddedDelete,
+    BlankRepair,
     StructuralFailure,
     CallFailure,
 }
@@ -1421,6 +1458,8 @@ impl FlowCase {
             Self::BetterRepair => "better",
             Self::NotBetter => "not-better",
             Self::DroppedOperation => "dropped",
+            Self::AddedDelete => "added-delete",
+            Self::BlankRepair => "blank-repair",
             Self::StructuralFailure => "structural",
             Self::CallFailure => "call-failure",
         }
@@ -1440,6 +1479,21 @@ impl FlowCase {
                     "- {{s:71f5-eb1771af}} owns draft\n- {{s:71f5-eb1771af}} sent it",
                 )]);
                 (completed(first, 11), Some(completed(dropped, 13)))
+            }
+            Self::AddedDelete | Self::BlankRepair => {
+                let mut candidate: serde_json::Value = serde_json::from_str(&repair).unwrap();
+                if matches!(self, Self::AddedDelete) {
+                    candidate["operations"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({"type": "delete_note", "id": "unrelated"}));
+                } else {
+                    candidate["operations"][0]["body"] = serde_json::json!("{{l: }}");
+                }
+                (
+                    completed(first, 11),
+                    Some(completed(candidate.to_string(), 13)),
+                )
             }
             Self::StructuralFailure => (
                 completed(first, 11),
@@ -1469,6 +1523,8 @@ fn repair_decisions_and_v2_provenance_match_on_every_route_form() {
             FlowCase::BetterRepair,
             FlowCase::NotBetter,
             FlowCase::DroppedOperation,
+            FlowCase::AddedDelete,
+            FlowCase::BlankRepair,
             FlowCase::StructuralFailure,
             FlowCase::CallFailure,
         ] {
@@ -1536,6 +1592,84 @@ fn repair_decisions_and_v2_provenance_match_on_every_route_form() {
     let outcome = observation.outcome.expect("graph patch");
     assert_eq!(outcome.patch.provenance.prompt_id, "projection_patch_v1");
     assert_eq!(observation.requests.len(), 1);
+}
+
+#[test]
+fn blank_speaker_fields_preserve_existing_sections_when_repair_fails() {
+    for (field, atom) in [("title", "{{l: }}"), ("body", "{{l:")] {
+        let fixture = single();
+        let mut blank = model_note("note-existing", "Original title", "Original body");
+        blank[field] = serde_json::json!(atom);
+        let raw = model_draft(vec![blank, model_note("sibling", "Other", "Preserve this")]);
+        assert!(matches!(
+            compile_under_repair(&raw, &fixture, None),
+            Err(ProjectionPatchDraftError::SpeakerReference { faults: 1, .. })
+        ));
+        let kept = run_route(
+            RouteMode::JsonObject,
+            field,
+            &fixture,
+            completed(raw, 11),
+            Some(unusable_completion("{\"operations\":[".into(), 13)),
+        )
+        .outcome
+        .expect("keep valid sibling");
+        assert_eq!(upsert_ids(&kept.patch), ["sibling"]);
+        let mut notes = stored_notes(
+            "note-existing",
+            "Original title",
+            "Original body",
+            NoteSpeakerRefs::default(),
+        );
+        notes
+            .apply_patch(&kept.patch, None)
+            .expect("apply selected patch");
+        assert!(notes.notes.iter().any(|note| {
+            note.id == "note-existing"
+                && note.title == "Original title"
+                && note.body == "Original body"
+        }));
+    }
+}
+
+#[test]
+fn speaker_repair_can_split_a_section_and_preserve_an_existing_delete() {
+    let fixture = single();
+    let delete = serde_json::json!({"type": "delete_note", "id": "requested"});
+    let mut first: serde_json::Value = serde_json::from_str(&native_hard_c_first()).unwrap();
+    first["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(delete.clone());
+    let mut repair: serde_json::Value = serde_json::from_str(&native_hard_c_repair()).unwrap();
+    let operations = repair["operations"].as_array_mut().unwrap();
+    operations.push(delete);
+    operations.push(model_note(
+        "another-section",
+        "Split section",
+        "More detail",
+    ));
+    let outcome = run_route(
+        RouteMode::JsonObject,
+        "split",
+        &fixture,
+        completed(first.to_string(), 11),
+        Some(completed(repair.to_string(), 13)),
+    )
+    .outcome
+    .expect("additive repair");
+    assert_eq!(
+        outcome.patch.provenance.prompt_id,
+        "projection_patch_repair_v2"
+    );
+    assert!(
+        outcome.patch.operations.iter().any(|op| {
+            matches!(op, ProjectionOperation::DeleteNote { id } if id == "requested")
+        })
+    );
+    assert!(outcome.patch.operations.iter().any(|op| {
+        matches!(op, ProjectionOperation::UpsertNote { id, .. } if id == "another-section")
+    }));
 }
 
 #[test]

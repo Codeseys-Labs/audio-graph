@@ -1333,7 +1333,7 @@ pub(crate) fn run_projection_patch_on_route(
     let mut selected = match repair {
         Ok(repair)
             if repair.speaker_fault_count < first.speaker_fault_count
-                && repair.contains_operations_of(&first) =>
+                && repair.preserves_operations_of(&first) =>
         {
             repair
         }

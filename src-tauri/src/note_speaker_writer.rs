@@ -217,7 +217,7 @@ impl SpeakerFaultCode {
     pub(super) const fn repair_instruction(self) -> &'static str {
         match self {
             Self::Malformed => {
-                "a speaker code or literal in title, body or tags is not written exactly. Copy the whole code, braces included, from a turn's speaker_label, or write a literal label as {{l:Speaker 1}}. Return every operation of your previous draft, changing only that."
+                "a speaker code or literal in title, body or tags is malformed or misplaced. In a title or body, copy the whole code, braces included, from a turn's speaker_label, or write a literal label as {{l:Speaker 1}}. In tags, use plain text or remove the tag. Return every operation of your previous draft, changing only that."
             }
             Self::Unknown => {
                 "a speaker code in title or body is not the speaker_label of any turn in this prompt. Copy the code from a turn in which that speaker says it, or state the fact without saying who. Return every operation of your previous draft, changing only that."
@@ -337,6 +337,7 @@ fn compile_field(
         };
     }
     let mut out = CompiledField::default();
+    let malformed_before = faults.malformed;
     let mut input = input;
     let mut scalar = 0;
     while !input.is_empty() {
@@ -404,6 +405,9 @@ fn compile_field(
         }
         scalar = end;
         input = &input[len..];
+    }
+    if !tag && out.text.trim().is_empty() && faults.malformed == malformed_before {
+        faults.malformed += 1;
     }
     out
 }
