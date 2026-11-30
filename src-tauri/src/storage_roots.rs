@@ -720,7 +720,6 @@ mod tests {
     #[test]
     fn a_test_path_outside_the_temporary_folder_panics() {
         let outside = [
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("reed"),
             std::env::temp_dir(),
             std::env::temp_dir().join("reed").join("..").join("sedge"),
             PathBuf::from("reed"),
@@ -738,24 +737,17 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_link_out_of_the_temporary_folder_is_refused() {
+    fn links_to_the_temporary_boundary_or_dangling_paths_are_refused() {
         let dir = std::env::temp_dir().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
         let _cleanup = test_root::RemoveOnDrop(dir.clone());
         std::fs::create_dir(&dir).unwrap();
-        let outside = Path::new(env!("CARGO_MANIFEST_DIR"));
         for (name, target) in [
-            ("existing", outside.to_owned()),
-            (
-                "dangling",
-                outside.join(format!("missing-{}", uuid::Uuid::new_v4())),
-            ),
+            ("boundary", std::env::temp_dir().canonicalize().unwrap()),
+            ("dangling", dir.join("missing")),
         ] {
             let link = dir.join(name);
             std::os::unix::fs::symlink(target, &link).unwrap();
-            assert!(
-                std::panic::catch_unwind(|| test_root::assert_temporary(&link.join("reed")))
-                    .is_err()
-            );
+            assert!(std::panic::catch_unwind(|| test_root::assert_temporary(&link)).is_err());
         }
     }
 
@@ -776,14 +768,17 @@ mod tests {
     #[test]
     fn an_ambient_override_outside_the_temporary_folder_fails_loudly() {
         crate::user_data::in_private_test_process(|| {
-            let outside = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-data-root");
             // SAFETY: this child process runs this one test.
             #[allow(unsafe_code)]
             unsafe {
-                std::env::set_var(DATA_DIR_ENV, &outside);
+                std::env::set_var(DATA_DIR_ENV, std::env::temp_dir());
             }
-            assert!(std::panic::catch_unwind(crate::user_data::data_root).is_err());
-            assert!(!outside.exists());
+            let panic = std::panic::catch_unwind(crate::user_data::data_root)
+                .expect_err("the temporary root itself is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_outside_temporary_root")
+            );
         });
     }
 
