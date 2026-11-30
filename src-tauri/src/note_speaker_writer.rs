@@ -420,10 +420,10 @@ fn numbered_labels(field: &CompiledField) -> u32 {
         .filter(|m| {
             let range = m.range();
             let first = field.excluded.partition_point(|r| r.end <= range.start);
-            !field
+            field
                 .excluded
                 .get(first)
-                .is_some_and(|r| r.start < range.end)
+                .is_none_or(|r| r.start >= range.end)
                 && !range
                     .start
                     .checked_sub(1)
@@ -490,7 +490,7 @@ pub(super) fn compile_note_speakers(
             compiled_title.refs.clone_from(&existing.title_speaker_refs);
         }
         if !offers.is_empty() {
-            if !existing.is_some_and(|note| note.title == compiled_title.text) {
+            if existing.is_none_or(|note| note.title != compiled_title.text) {
                 faults.numbered_labels += numbered_labels(&compiled_title);
             }
             faults.numbered_labels += numbered_labels(&compiled_body);
