@@ -10327,6 +10327,9 @@ pub(crate) fn shared_test_app_handle() -> tauri::AppHandle {
 #[cfg(test)]
 mod tests_integration;
 
+#[cfg(test)]
+mod note_speaker_emission_contract_tests;
+
 // Unit tests for AudioAccumulator (loop-15 A3 — closes loop-12 HIGH #2's
 // open test gap on the segment-batching helper).
 #[cfg(test)]
