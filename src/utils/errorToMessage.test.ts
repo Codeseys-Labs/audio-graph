@@ -174,6 +174,25 @@ describe("errorToMessage", () => {
     expect(msg).toContain("24.0");
   });
 
+  it.each([
+    [
+      {
+        code: "session_artifact_busy",
+        message: { artifact_class: "diarization_events" },
+      },
+      "This session is still being written. Try again.",
+    ],
+    [
+      {
+        code: "session_artifact_unreadable",
+        message: { artifact_class: "materialized_graph", reason: "io" },
+      },
+      "Part of this session couldn't be read.",
+    ],
+  ])("localizes the closed session read failure %o", (error, copy) => {
+    expect(errorToMessage(error)).toBe(copy);
+  });
+
   it("localizes a capture start failure by its closed reason and fails closed on an unknown one", () => {
     const failure = (reason: unknown) =>
       errorToMessage({

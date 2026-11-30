@@ -1839,6 +1839,15 @@ fn capture_with_hidden_prefix(
     use super::super::canonical_durability::{
         transcript_coordination_path, try_shared_transcript_lock, wait_for_transcript_lock,
     };
+    let coordination_error = |error| match error {
+        CanonicalCoordinationError::Contended => CanonicalReaderError::TranscriptLockContended,
+        CanonicalCoordinationError::Io { kind, .. } => CanonicalLogError::Io {
+            operation: CanonicalIoOperation::Read,
+            kind,
+        }
+        .into(),
+        _ => CanonicalReaderError::TranscriptAttemptUnreadable,
+    };
     let lock_path = transcript_coordination_path(path);
     let copy_source = || {
         let bytes = match ceiling {
@@ -1866,12 +1875,7 @@ fn capture_with_hidden_prefix(
     };
     let wait_and_copy = || {
         let guard =
-            wait_for_transcript_lock(&lock_path, true, false).map_err(|error| match error {
-                CanonicalCoordinationError::Contended => {
-                    CanonicalReaderError::TranscriptLockContended
-                }
-                _ => CanonicalReaderError::TranscriptAttemptUnreadable,
-            })?;
+            wait_for_transcript_lock(&lock_path, true, false).map_err(coordination_error)?;
         coordinated(guard)
     };
     let (bytes, intent) = match try_shared_transcript_lock(&lock_path) {
@@ -1900,10 +1904,10 @@ fn capture_with_hidden_prefix(
                 Err(CanonicalCoordinationError::Missing) => (bytes, intent?),
                 Ok(guard) => coordinated(guard)?,
                 Err(CanonicalCoordinationError::Contended) => wait_and_copy()?,
-                Err(_) => return Err(CanonicalReaderError::TranscriptAttemptUnreadable),
+                Err(error) => return Err(coordination_error(error)),
             }
         }
-        Err(_) => return Err(CanonicalReaderError::TranscriptAttemptUnreadable),
+        Err(error) => return Err(coordination_error(error)),
     };
     if let Some(descriptor) = &intent
         && descriptor.source_was_absent

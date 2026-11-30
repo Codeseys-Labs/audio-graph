@@ -13,6 +13,7 @@ use super::transcript_commit::{
 use crate::persistence::canonical_durability::{
     CanonicalCoordinationError, transcript_coordination_path, wait_for_transcript_lock,
 };
+use crate::persistence::{ArtifactReadError, ArtifactReadFault};
 
 #[derive(Serialize)]
 pub(crate) struct TranscriptRecoveryExport {
@@ -145,12 +146,12 @@ pub(crate) fn read_for_export<T>(
 /// Holding a shared lock binds the evidence inventory to the captured projection
 /// bytes. A history view needs only gap records. Portable exports retain raw
 /// quarantine bytes as well. Parsing and encoding happen after releasing it.
-pub(crate) fn capture_projection<T>(
+pub(crate) fn capture_projection<T, E: From<ArtifactReadError>>(
     path: &Path,
     ceiling: u64,
-    capture_source: impl FnOnce() -> Result<T, String>,
+    capture_source: impl FnOnce() -> Result<T, E>,
     portable: bool,
-) -> Result<(T, Option<TranscriptRecoveryExport>), String> {
+) -> Result<(T, Option<TranscriptRecoveryExport>), E> {
     capture(
         path,
         ceiling,
@@ -160,28 +161,42 @@ pub(crate) fn capture_projection<T>(
     )
 }
 
-fn capture<T>(
+fn capture<T, E: From<ArtifactReadError>>(
     path: &Path,
     ceiling: u64,
-    read_transcript: impl FnOnce() -> Result<T, String>,
+    read_transcript: impl FnOnce() -> Result<T, E>,
     portable: bool,
     stream: GapStream,
-) -> Result<(T, Option<TranscriptRecoveryExport>), String> {
-    let lock = transcript_coordination_path(path);
-    let acquire = || wait_for_transcript_lock(&lock, true, false);
-    let guard = match acquire() {
-        Ok(file) => Some(file),
-        Err(CanonicalCoordinationError::Missing) => None,
-        Err(error) => return Err(format!("Transcript recovery coordination: {error:?}")),
+) -> Result<(T, Option<TranscriptRecoveryExport>), E> {
+    let io_fault = |detail: String| ArtifactReadError::new(ArtifactReadFault::Io, detail);
+    let invalid = |detail: &str| ArtifactReadError::new(ArtifactReadFault::InvalidContent, detail);
+    let changed = || {
+        ArtifactReadError::new(
+            ArtifactReadFault::Busy,
+            "Transcript recovery evidence changed during export",
+        )
     };
-    let paths = inventory(path)?;
+    let lock = transcript_coordination_path(path);
+    let acquire = || match wait_for_transcript_lock(&lock, true, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(CanonicalCoordinationError::Missing) => Ok(None),
+        Err(error) => {
+            let fault = match error {
+                CanonicalCoordinationError::Contended => ArtifactReadFault::Busy,
+                _ => ArtifactReadFault::Io,
+            };
+            let detail = format!("Transcript recovery coordination: {error:?}");
+            Err(ArtifactReadError::new(fault, detail))
+        }
+    };
+    let guard = acquire()?;
+    let paths = inventory(path).map_err(io_fault)?;
     let transcript = read_transcript()?;
     if paths.is_empty() {
         if guard.is_none()
-            && (!inventory(path)?.is_empty()
-                || !matches!(acquire(), Err(CanonicalCoordinationError::Missing)))
+            && (!inventory(path).map_err(io_fault)?.is_empty() || acquire()?.is_some())
         {
-            return Err("Transcript recovery evidence changed during export".into());
+            return Err(changed().into());
         }
         return Ok((transcript, None));
     }
@@ -189,11 +204,11 @@ fn capture<T>(
     let source_bytes = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(evidence_io(error)),
+        Err(error) => return Err(io_fault(evidence_io(error)).into()),
     };
     let mut remaining = ceiling
         .checked_sub(source_bytes)
-        .ok_or_else(|| evidence_io(io::ErrorKind::FileTooLarge.into()))?;
+        .ok_or_else(|| io_fault(evidence_io(io::ErrorKind::FileTooLarge.into())))?;
     for artifact in &paths {
         let Some(kind) = EvidenceKind::from_path(artifact) else {
             continue;
@@ -201,14 +216,12 @@ fn capture<T>(
         if !portable && !matches!(kind, EvidenceKind::Gap { .. }) {
             continue;
         }
-        let bytes = read_evidence(artifact, &mut remaining).map_err(evidence_io)?;
+        let bytes = read_evidence(artifact, &mut remaining)
+            .map_err(|error| io_fault(evidence_io(error)))?;
         captured_evidence.push((kind, bytes));
     }
-    if guard.is_none()
-        && (inventory(path)? != paths
-            || !matches!(acquire(), Err(CanonicalCoordinationError::Missing)))
-    {
-        return Err("Transcript recovery evidence changed during export".into());
+    if guard.is_none() && (inventory(path).map_err(io_fault)? != paths || acquire()?.is_some()) {
+        return Err(changed().into());
     }
     drop(guard);
     let mut evidence = Vec::new();
@@ -240,10 +253,14 @@ fn capture<T>(
             continue;
         }
         if let EvidenceKind::Gap { attempt_id } = &kind {
-            let gap = decode_gap(&bytes)
-                .map_err(|error| format!("Recovery gap unavailable: {error:?}"))?;
+            let gap = decode_gap(&bytes).map_err(|error| {
+                ArtifactReadError::new(
+                    ArtifactReadFault::InvalidContent,
+                    format!("Recovery gap unavailable: {error:?}"),
+                )
+            })?;
             if gap.stream != stream {
-                return Err("Recovery gap stream mismatch".into());
+                return Err(invalid("Recovery gap stream mismatch").into());
             }
             gap_positions.push((attempt_id.clone(), gap.clone()));
             gaps.push(gap);

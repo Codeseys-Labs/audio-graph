@@ -31,6 +31,7 @@ use crate::promotion::{
 use crate::sessions::SessionMetadata;
 use crate::state::TranscriptSegment;
 
+mod artifact_read;
 #[cfg(test)]
 mod canonical_crash_harness;
 pub mod canonical_durability;
@@ -38,6 +39,7 @@ pub mod canonical_log;
 mod projection_history;
 #[cfg(all(test, not(debug_assertions)))]
 pub(crate) mod projection_profile;
+pub(crate) use artifact_read::{ArtifactReadError, ArtifactReadFault};
 pub(crate) use projection_history::{
     ExportProjectionBasisLoss, MAX_PROJECTION_EVENTS_BYTES, ProjectionHistory,
 };
@@ -1131,11 +1133,8 @@ impl FileMemoryRepository {
         &self,
         session_id: &str,
     ) -> Result<canonical_reader::StrictCanonicalRead<TranscriptEvent>, String> {
-        canonical_reader::load_transcript_revisions(
-            &self.resolve_transcript_events_path(session_id)?,
-            session_id,
-        )
-        .map_err(|error| error.to_string())
+        self.read_transcript_stream_classified(session_id)
+            .map_err(String::from)
     }
 
     pub(crate) fn append_speaker_relabel_batch(
@@ -1156,11 +1155,8 @@ impl FileMemoryRepository {
         canonical_reader::StrictCanonicalRead<speaker_log::CompatibleSpeakerRevisionRecord>,
         String,
     > {
-        canonical_reader::load_speaker_revisions(
-            &self.resolve_diarization_events_path(session_id)?,
-            session_id,
-        )
-        .map_err(|error| error.to_string())
+        self.read_speaker_stream_classified(session_id)
+            .map_err(String::from)
     }
 
     pub(crate) fn read_projection_history(
@@ -1173,6 +1169,21 @@ impl FileMemoryRepository {
             Option<canonical_log::transcript_export::TranscriptRecoveryExport>,
         ),
         String,
+    > {
+        self.read_projection_history_classified(session_id, portable)
+            .map_err(String::from)
+    }
+
+    pub(crate) fn read_projection_history_classified(
+        &self,
+        session_id: &str,
+        portable: bool,
+    ) -> Result<
+        (
+            ProjectionHistory,
+            Option<canonical_log::transcript_export::TranscriptRecoveryExport>,
+        ),
+        ArtifactReadError,
     > {
         self.read_projection_history_with_limit(
             session_id,
@@ -1193,29 +1204,35 @@ impl FileMemoryRepository {
             ProjectionHistory,
             Option<canonical_log::transcript_export::TranscriptRecoveryExport>,
         ),
-        String,
+        ArtifactReadError,
     > {
-        let path = self.resolve_projection_events_path(session_id)?;
+        // Only a cancellable caller fails here, and it may run again.
+        let check_active = || {
+            check_active().map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Busy, detail))
+        };
+        let path = self
+            .resolve_projection_events_path(session_id)
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Io, detail))?;
         let (captured, recovery) = canonical_log::transcript_export::capture_projection(
             &path,
             byte_limit,
             || {
                 canonical_log::capture_committed_projection_bounded(&path, session_id, byte_limit)
-                    .map_err(|error| error.to_string())
+                    .map_err(ArtifactReadError::from)
             },
             portable,
         )?;
         check_active()?;
         let snapshot = captured
             .map(|source| source.verify(session_id))
-            .transpose()
-            .map_err(|error| error.to_string())?;
+            .transpose()?;
         check_active()?;
         let evidence = snapshot
             .as_ref()
             .map(|s| canonical_log::receipt_evidence(&path, &s.records))
             .unwrap_or_default();
-        let mut history = ProjectionHistory::from_snapshot(snapshot, recovery.as_ref())?;
+        let mut history = ProjectionHistory::from_snapshot(snapshot, recovery.as_ref())
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::InvalidContent, detail))?;
         history.receipt_evidence = evidence;
         Ok((history, recovery))
     }
@@ -1285,6 +1302,55 @@ impl FileMemoryRepository {
             resume_basis,
             behind,
         })
+    }
+
+    /// The transcript stream, with a failure classed for a typed command error.
+    pub(crate) fn read_transcript_stream_classified(
+        &self,
+        session_id: &str,
+    ) -> Result<canonical_reader::StrictCanonicalRead<TranscriptEvent>, ArtifactReadError> {
+        let path = self
+            .resolve_transcript_events_path(session_id)
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Io, detail))?;
+        Ok(canonical_reader::load_transcript_revisions(
+            &path, session_id,
+        )?)
+    }
+
+    /// The speaker stream, with a failure classed for a typed command error.
+    pub(crate) fn read_speaker_stream_classified(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        canonical_reader::StrictCanonicalRead<speaker_log::CompatibleSpeakerRevisionRecord>,
+        ArtifactReadError,
+    > {
+        let path = self
+            .resolve_diarization_events_path(session_id)
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Io, detail))?;
+        Ok(canonical_reader::load_speaker_revisions(&path, session_id)?)
+    }
+
+    /// The materialized notes cache, with a failure classed.
+    pub(crate) fn read_materialized_notes_classified(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<MaterializedNotes>, ArtifactReadError> {
+        let path = self
+            .resolve_notes_path(session_id)
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Io, detail))?;
+        artifact_read::read_snapshot(&path)
+    }
+
+    /// The materialized graph cache, with a failure classed.
+    pub(crate) fn read_materialized_graph_classified(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<MaterializedGraph>, ArtifactReadError> {
+        let path = self
+            .resolve_materialized_graph_path(session_id)
+            .map_err(|detail| ArtifactReadError::new(ArtifactReadFault::Io, detail))?;
+        artifact_read::read_snapshot(&path)
     }
 
     pub(crate) fn load_projection_patch_stream(

@@ -191,10 +191,21 @@ fn check_historical_projection_suffix() {
         assert_eq!(snapshot_tree(&dir), before);
         let logs = crate::test_log_capture::render(&capture.finish());
         if matches!(loss, "torn" | "foreign" | "tampered") {
+            // The lenses answer with a closed code; the others keep their text.
+            for error in [notes.unwrap_err(), graph.unwrap_err()] {
+                assert_eq!(
+                    serde_json::to_value(&error).unwrap(),
+                    serde_json::json!({
+                        "code": "session_artifact_unreadable",
+                        "message": {
+                            "artifact_class": "transcript_events",
+                            "reason": "invalid_content",
+                        },
+                    })
+                );
+            }
             let errors = [
                 transcript.err().unwrap(),
-                notes.unwrap_err().to_string(),
-                graph.unwrap_err().to_string(),
                 export.unwrap_err().to_string(),
                 report.unwrap_err().to_string(),
             ];

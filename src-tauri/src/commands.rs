@@ -26,7 +26,7 @@ use crate::audio::consumer::{
 use crate::audio::pipeline::{
     AudioPipeline, AudioPipelineInput, ProcessedAudioChunk, ProcessedPipelineMessage,
 };
-use crate::error::{AppError, Result as AppResult};
+use crate::error::{AppError, Result as AppResult, SessionArtifactUnreadableReason};
 use crate::events::{self, PipelineStatus, StageStatus};
 use crate::gemini::{GeminiConfig, GeminiEvent, GeminiLiveClient};
 use crate::graph::entities::GraphSnapshot;
@@ -37,7 +37,7 @@ use crate::llm::openrouter::{
 };
 use crate::llm::{ApiClient, ApiConfig};
 use crate::openai_realtime::{OpenAiRealtimeClient, OpenAiRealtimeConfig, OpenAiRealtimeEvent};
-use crate::persistence::{FileMemoryRepository, LocalMemoryRepository};
+use crate::persistence::{ArtifactReadFault, FileMemoryRepository, LocalMemoryRepository};
 use crate::speech;
 use crate::state::{AppState, AudioSourceInfo, TranscriptSegment};
 
@@ -11879,6 +11879,87 @@ impl AdmittedTranscriptBytes {
     }
 }
 
+/// A failed read of one artifact behind a lens, as its closed code.
+fn lens_read_failed(artifact_class: &'static str, fault: ArtifactReadFault) -> AppError {
+    let reason = match fault {
+        ArtifactReadFault::Busy => return AppError::SessionArtifactBusy { artifact_class },
+        ArtifactReadFault::Io => SessionArtifactUnreadableReason::Io,
+        ArtifactReadFault::InvalidContent => SessionArtifactUnreadableReason::InvalidContent,
+    };
+    AppError::SessionArtifactUnreadable {
+        artifact_class,
+        reason,
+    }
+}
+
+/// An artifact path that cannot be resolved cannot be read.
+fn lens_artifact_path(
+    artifact_class: &'static str,
+    path: Result<std::path::PathBuf, String>,
+) -> AppResult<std::path::PathBuf> {
+    path.map_err(|_| lens_read_failed(artifact_class, ArtifactReadFault::Io))
+}
+
+/// [`session_has_any_artifact`] for the Notes and Graph lenses, whose callers
+/// act on the code.
+fn lens_require_session_artifacts(session_id: &str) -> AppResult<()> {
+    let present = session_has_any_artifact(session_id).map_err(|detail| {
+        if detail == crate::sessions::INVALID_INDEXED_ARTIFACT_PATH {
+            AppError::SessionInvalid { reason: detail }
+        } else {
+            lens_read_failed("session_inventory", ArtifactReadFault::Io)
+        }
+    })?;
+    if present {
+        Ok(())
+    } else {
+        Err(AppError::SessionInvalid {
+            reason: format!("Session files not found: {session_id}"),
+        })
+    }
+}
+
+/// The one log line of a failed Notes or Graph lens read: the closed code and
+/// nothing from the file, its path or the OS.
+fn log_lens_read_failure(command: &str, session_id: &str, error: &AppError) {
+    match error {
+        AppError::SessionArtifactBusy { artifact_class } => log::warn!(
+            "{command} session_id={session_id} error_code=session_artifact_busy artifact_class={artifact_class}"
+        ),
+        AppError::SessionArtifactUnreadable {
+            artifact_class,
+            reason,
+        } => log::error!(
+            "{command} session_id={session_id} error_code=session_artifact_unreadable artifact_class={artifact_class} reason={}",
+            reason.as_str()
+        ),
+        AppError::ArtifactTooLarge { artifact_class, .. } => log::warn!(
+            "{command} session_id={session_id} error_code=artifact_too_large artifact_class={artifact_class}"
+        ),
+        AppError::SessionInvalid { .. } => {
+            log::warn!("{command} session_id={session_id} error_code=session_invalid")
+        }
+        AppError::Io(_) => log::error!("{command} session_id={session_id} error_code=io"),
+        _ => log::error!("{command} session_id={session_id} error_code=unexpected"),
+    }
+}
+
+/// Run one Notes or Graph lens read: validate the id, then log a failure once.
+fn read_session_lens<T>(
+    command: &str,
+    session_id: &str,
+    read: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    if validate_session_id(session_id).is_err() {
+        // A refused id is arbitrary text, so the line does not carry it.
+        log::warn!("{command} error_code=session_invalid");
+        return Err(AppError::SessionInvalid {
+            reason: "Invalid session id".into(),
+        });
+    }
+    read().inspect_err(|error| log_lens_read_failure(command, session_id, error))
+}
+
 fn session_has_any_artifact(session_id: &str) -> Result<bool, String> {
     Ok(
         crate::sessions::session_artifact_paths_for_id_resolve_only(session_id)?
@@ -12384,29 +12465,49 @@ fn gather_projection_lens_state(
 )> {
     let repository = FileMemoryRepository::user_data();
     enforce_artifact_ceiling(
-        &crate::user_data::resolve_projection_events_path(session_id)?,
+        &lens_artifact_path(
+            "projection_events",
+            crate::user_data::resolve_projection_events_path(session_id),
+        )?,
         MAX_PROJECTION_EVENTS_BYTES,
         "projection_events",
     )?;
-    let (mut history, _) = repository.read_projection_history(session_id, false)?;
+    // The derived log first: its patches cite source rows that are already
+    // committed, so the two source reads below hold every row they cite even
+    // while the writers run.
+    let (mut history, _) = repository
+        .read_projection_history_classified(session_id, false)
+        .map_err(|error| lens_read_failed("projection_events", error.fault))?;
     enforce_artifact_ceiling(
-        &crate::user_data::resolve_transcript_events_path(session_id)?,
+        &lens_artifact_path(
+            "transcript_events",
+            crate::user_data::resolve_transcript_events_path(session_id),
+        )?,
         MAX_TRANSCRIPT_EVENTS_BYTES,
         "transcript_events",
     )?;
-    let transcript = repository.load_transcript_event_stream(session_id)?;
+    let transcript = repository
+        .read_transcript_stream_classified(session_id)
+        .map_err(|error| lens_read_failed("transcript_events", error.fault))?;
     history.observe_source("transcript_revisions", transcript.records());
     let transcript = transcript.into_payloads();
     let speakers = if history.present {
         enforce_artifact_ceiling(
-            &crate::user_data::resolve_diarization_events_path(session_id)?,
+            &lens_artifact_path(
+                "diarization_events",
+                crate::user_data::resolve_diarization_events_path(session_id),
+            )?,
             MAX_DIARIZATION_EVENTS_BYTES,
             "diarization_events",
         )?;
         {
-            let source = repository.load_speaker_revision_stream(session_id)?;
+            let source = repository
+                .read_speaker_stream_classified(session_id)
+                .map_err(|error| lens_read_failed("diarization_events", error.fault))?;
             history.select_verified_prefix(source.records());
-            source.speaker_history(session_id)?
+            source.speaker_history(session_id).map_err(|_| {
+                lens_read_failed("diarization_events", ArtifactReadFault::InvalidContent)
+            })?
         }
     } else {
         None
@@ -12474,12 +12575,13 @@ pub async fn load_session_notes_artifacts_cmd(
 }
 
 fn load_session_notes_artifacts_impl(session_id: String) -> AppResult<SessionNotesArtifacts> {
-    validate_session_id(&session_id)?;
-    if !session_has_any_artifact(&session_id)? {
-        return Err(AppError::SessionInvalid {
-            reason: format!("Session files not found: {}", session_id),
-        });
-    }
+    read_session_lens("load_session_notes_artifacts", &session_id, || {
+        open_session_notes_artifacts(&session_id)
+    })
+}
+
+fn open_session_notes_artifacts(session_id: &str) -> AppResult<SessionNotesArtifacts> {
+    lens_require_session_artifacts(session_id)?;
     // Floor-admitted (fix-round finding): both new lens commands used to read
     // canonical content directly, bypassing the same
     // `open_session_for_content` seam `load_session_transcript` and
@@ -12490,9 +12592,9 @@ fn load_session_notes_artifacts_impl(session_id: String) -> AppResult<SessionNot
         .map_err(|error| AppError::Io(format!("resolve data root: {error}")))?;
     crate::persistence::session_semantics::open_session_for_content(
         &data_root,
-        &session_id,
+        session_id,
         crate::persistence::session_semantics::SessionSemanticsVersion::V1,
-        |_admitted| load_session_notes_artifacts_for_admitted_session(&session_id),
+        |_admitted| load_session_notes_artifacts_for_admitted_session(session_id),
     )
     .map_err(unadmitted_session_error)
 }
@@ -12503,11 +12605,16 @@ fn load_session_notes_artifacts_for_admitted_session(
     let read_start = std::time::Instant::now();
     let repository = FileMemoryRepository::user_data();
     let notes_bytes = enforce_artifact_ceiling(
-        &crate::user_data::resolve_notes_path(session_id)?,
+        &lens_artifact_path(
+            "materialized_notes",
+            crate::user_data::resolve_notes_path(session_id),
+        )?,
         MAX_MATERIALIZED_NOTES_BYTES,
         "materialized_notes",
     )?;
-    let loaded_notes = repository.load_materialized_notes(session_id)?;
+    let loaded_notes = repository
+        .read_materialized_notes_classified(session_id)
+        .map_err(|error| lens_read_failed("materialized_notes", error.fault))?;
     let (history, view) = gather_projection_lens_state(session_id)?;
     let notes = choose_materialized_notes(loaded_notes, Some(&view), history.present);
     let artifacts = SessionNotesArtifacts {
@@ -12541,6 +12648,12 @@ fn load_session_notes_artifacts_for_admitted_session(
 ///
 /// `async fn` (seed audio-graph-e8a5); see [`load_session_notes_artifacts_cmd`]
 /// for why the canonical replay itself stays un-restructured (deliverable f).
+///
+/// Safe to call while the session is live (#644). The saved graph is replaced
+/// by rename and the logs are append-only, read derived-first. A read that
+/// overlaps an append waits for it, up to 3 seconds per log; past that it
+/// fails with `session_artifact_busy`, which the caller reads again. No
+/// failure of this command is `unknown`.
 #[tauri::command]
 pub async fn load_session_graph_artifact_cmd(
     session_id: String,
@@ -12559,21 +12672,24 @@ pub async fn load_session_graph_artifact_cmd(
 fn load_session_graph_artifact_impl(
     session_id: String,
 ) -> AppResult<Option<crate::projections::MaterializedGraph>> {
-    validate_session_id(&session_id)?;
-    if !session_has_any_artifact(&session_id)? {
-        return Err(AppError::SessionInvalid {
-            reason: format!("Session files not found: {}", session_id),
-        });
-    }
+    read_session_lens("load_session_graph_artifact", &session_id, || {
+        open_session_graph_artifact(&session_id)
+    })
+}
+
+fn open_session_graph_artifact(
+    session_id: &str,
+) -> AppResult<Option<crate::projections::MaterializedGraph>> {
+    lens_require_session_artifacts(session_id)?;
     // Floor-admitted — see the matching comment in
-    // `load_session_notes_artifacts_impl`.
+    // `open_session_notes_artifacts`.
     let data_root = crate::user_data::resolve_data_root()
         .map_err(|error| AppError::Io(format!("resolve data root: {error}")))?;
     crate::persistence::session_semantics::open_session_for_content(
         &data_root,
-        &session_id,
+        session_id,
         crate::persistence::session_semantics::SessionSemanticsVersion::V1,
-        |_admitted| load_session_graph_artifact_for_admitted_session(&session_id),
+        |_admitted| load_session_graph_artifact_for_admitted_session(session_id),
     )
     .map_err(unadmitted_session_error)
 }
@@ -12584,11 +12700,16 @@ fn load_session_graph_artifact_for_admitted_session(
     let read_start = std::time::Instant::now();
     let repository = FileMemoryRepository::user_data();
     let materialized_graph_bytes = enforce_artifact_ceiling(
-        &crate::user_data::resolve_materialized_graph_path(session_id)?,
+        &lens_artifact_path(
+            "materialized_graph",
+            crate::user_data::resolve_materialized_graph_path(session_id),
+        )?,
         MAX_MATERIALIZED_GRAPH_BYTES,
         "materialized_graph",
     )?;
-    let loaded_graph = repository.load_materialized_graph(session_id)?;
+    let loaded_graph = repository
+        .read_materialized_graph_classified(session_id)
+        .map_err(|error| lens_read_failed("materialized_graph", error.fault))?;
     let (history, view) = gather_projection_lens_state(session_id)?;
     let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present);
     if history.basis_unavailable.is_some() {
@@ -14944,6 +15065,8 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
         | AppError::ModelNotFound { .. }
         | AppError::SessionInvalid { .. }
         | AppError::ArtifactTooLarge { .. }
+        | AppError::SessionArtifactBusy { .. }
+        | AppError::SessionArtifactUnreadable { .. }
         | AppError::CaptureStartFailed(_)
         | AppError::CaptureStopFailed(_)
         | AppError::TranscriptionRefused(_)
@@ -18274,6 +18397,7 @@ mod tests {
     }
 
     include!("commands/historical_projection_tests.rs");
+    include!("commands/graph_read_concurrency_tests.rs");
 
     #[test]
     fn historical_projection_marks_an_equal_height_source_fork_with_identical_payloads() {

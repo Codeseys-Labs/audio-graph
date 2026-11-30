@@ -102,6 +102,17 @@ pub enum AppError {
         size_bytes: u64,
         ceiling_bytes: u64,
     },
+    /// A session artifact was being written for longer than a read waits
+    /// (#644). Nothing is wrong with it: the caller reads again. A caller
+    /// that samples treats this as no sample, never as an empty artifact.
+    /// `artifact_class` is a stable snake_case id, as for `ArtifactTooLarge`.
+    SessionArtifactBusy { artifact_class: &'static str },
+    /// A session artifact could not be read. Reading again is not expected to
+    /// help. Closed and content-free: no path, OS text or file content.
+    SessionArtifactUnreadable {
+        artifact_class: &'static str,
+        reason: SessionArtifactUnreadableReason,
+    },
     /// A capture start was refused or failed and nothing was left running.
     /// Closed and content-free: sources are identified by request position.
     CaptureStartFailed(Box<CaptureStartRefusal>),
@@ -120,6 +131,26 @@ pub enum AppError {
     StaleCommand(Box<StaleCommand>),
     /// Catch-all for errors not yet migrated to a typed variant.
     Unknown(String),
+}
+
+/// Why a session artifact could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionArtifactUnreadableReason {
+    /// The file system refused the read.
+    Io,
+    /// It was read and did not parse or verify.
+    InvalidContent,
+}
+
+impl SessionArtifactUnreadableReason {
+    /// The wire string, for log lines.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Io => "io",
+            Self::InvalidContent => "invalid_content",
+        }
+    }
 }
 
 /// A refused capture start as the renderer receives it: the closed failure
@@ -204,6 +235,13 @@ enum LegacyAppErrorWire<'a> {
         size_bytes: u64,
         ceiling_bytes: u64,
     },
+    SessionArtifactBusy {
+        artifact_class: &'a str,
+    },
+    SessionArtifactUnreadable {
+        artifact_class: &'a str,
+        reason: SessionArtifactUnreadableReason,
+    },
     CaptureStartFailed(&'a CaptureStartRefusal),
     CaptureStopFailed(&'a CaptureStopFailure),
     TranscriptionRefused(&'a TranscriptionRefusal),
@@ -274,6 +312,16 @@ impl serde::Serialize for AppError {
                 artifact_class,
                 size_bytes: *size_bytes,
                 ceiling_bytes: *ceiling_bytes,
+            },
+            Self::SessionArtifactBusy { artifact_class } => {
+                LegacyAppErrorWire::SessionArtifactBusy { artifact_class }
+            }
+            Self::SessionArtifactUnreadable {
+                artifact_class,
+                reason,
+            } => LegacyAppErrorWire::SessionArtifactUnreadable {
+                artifact_class,
+                reason: *reason,
             },
             Self::CaptureStartFailed(refusal) => LegacyAppErrorWire::CaptureStartFailed(refusal),
             Self::CaptureStopFailed(failure) => LegacyAppErrorWire::CaptureStopFailed(failure),
@@ -363,6 +411,18 @@ impl fmt::Display for AppError {
                 f,
                 "{} artifact is {} bytes, exceeding the {}-byte ceiling; this session predates the artifact-size fix",
                 artifact_class, size_bytes, ceiling_bytes
+            ),
+            AppError::SessionArtifactBusy { artifact_class } => write!(
+                f,
+                "{artifact_class} artifact is being written; read it again"
+            ),
+            AppError::SessionArtifactUnreadable {
+                artifact_class,
+                reason,
+            } => write!(
+                f,
+                "{artifact_class} artifact is unreadable ({})",
+                reason.as_str()
             ),
             AppError::CaptureStartFailed(refusal) => match refusal.failure.source_index {
                 Some(index) => write!(
@@ -839,6 +899,35 @@ mod tests {
                         "size_bytes": 156_579_416,
                         "ceiling_bytes": 24 * 1024 * 1024,
                     },
+                }),
+            ),
+            (
+                AppError::SessionArtifactBusy {
+                    artifact_class: "diarization_events",
+                },
+                serde_json::json!({
+                    "code": "session_artifact_busy",
+                    "message": {"artifact_class": "diarization_events"},
+                }),
+            ),
+            (
+                AppError::SessionArtifactUnreadable {
+                    artifact_class: "materialized_graph",
+                    reason: SessionArtifactUnreadableReason::InvalidContent,
+                },
+                serde_json::json!({
+                    "code": "session_artifact_unreadable",
+                    "message": {"artifact_class": "materialized_graph", "reason": "invalid_content"},
+                }),
+            ),
+            (
+                AppError::SessionArtifactUnreadable {
+                    artifact_class: "session_inventory",
+                    reason: SessionArtifactUnreadableReason::Io,
+                },
+                serde_json::json!({
+                    "code": "session_artifact_unreadable",
+                    "message": {"artifact_class": "session_inventory", "reason": "io"},
                 }),
             ),
             (
