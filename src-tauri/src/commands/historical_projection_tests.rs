@@ -81,6 +81,75 @@ fn historical_projection_intact_wire_matches_the_predecessor() {
     crate::user_data::in_private_test_process(check_historical_projection_wire);
 }
 
+#[test]
+fn cached_speaker_references_reload_and_export_without_a_projection_log() {
+    crate::user_data::in_private_test_process(|| {
+        use crate::identity::ClusterRef;
+        use crate::note_speakers::{NoteSpeakerAnchor, NoteSpeakerRef};
+        use crate::projections::{
+            MaterializedNotes, ProjectionBasis, ProjectionOperation, SpeakerTimeline,
+        };
+        use crate::timeline::test_support::{anonymous_turn, rename};
+
+        let session = "cached-speaker-reference";
+        let repo = FileMemoryRepository::user_data();
+        let (turn, _, span) = anonymous_turn("fixture-turn", "fixture-mic", 1.0);
+        repo.append_transcript_event(session, &turn).unwrap();
+        repo.append_diarization_span_revision(session, &span).unwrap();
+        let mut timeline = SpeakerTimeline::replay(session, [span.clone()]).unwrap();
+        let batch = rename(&mut timeline, &span, "Fixture Canary Name");
+        repo.append_speaker_relabel_batch(session, &batch).unwrap();
+
+        let body = "Speaker 1 closed fixture-canary-note.";
+        let anchor = NoteSpeakerAnchor {
+            source_id: turn.source_id.clone(),
+            span_id: turn.span_id.clone(),
+            transcript_segment_id: turn.transcript_segment_id.clone(),
+            origin: ClusterRef::origin(&span).unwrap(),
+        };
+        let key = anchor.key();
+        let mut patch = report_note_patch(
+            1,
+            ProjectionBasis::from_transcript_events(&[turn]),
+            body,
+        );
+        let ProjectionOperation::UpsertNote { speaker_refs, .. } = &mut patch.operations[0] else {
+            unreachable!("fixture upserts a note");
+        };
+        speaker_refs.body.push(NoteSpeakerRef {
+            start: 0,
+            end: 9,
+            fallback: "Speaker 1".into(),
+            k: key.clone(),
+            anchor,
+        });
+        let mut notes = MaterializedNotes::new(session);
+        notes.apply_patch(&patch, None).unwrap();
+        repo.save_materialized_notes(session, &notes).unwrap();
+        assert!(!crate::user_data::resolve_projection_events_path(session).unwrap().exists());
+
+        let review = load_session_notes_artifacts_impl(session.into()).unwrap();
+        assert_eq!(review.speaker_labels.get(&key).map(String::as_str), Some("Fixture Canary Name"));
+        assert_eq!(review.notes.unwrap().notes[0].body, body);
+        assert!(review.projection_events.is_empty());
+        let export = session_export_bundle(session).unwrap().core;
+        assert_eq!(export.notes.unwrap().notes[0].body, body);
+        assert_eq!(export.notes_display[0].body, "Fixture Canary Name closed fixture-canary-note.");
+
+        let speaker_path = crate::user_data::resolve_diarization_events_path(session).unwrap();
+        std::fs::write(speaker_path, b"fixture-canary-unreadable\n").unwrap();
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        let review = load_session_notes_artifacts_impl(session.into()).unwrap();
+        let logs = crate::test_log_capture::render(&capture.finish());
+        assert!(review.speaker_labels.is_empty());
+        assert_eq!(review.notes.unwrap().notes[0].body, body);
+        assert!(logs.contains("note_speaker_labels_unavailable"));
+        for private in ["Fixture Canary Name", "fixture-canary-note", "fixture-canary-unreadable"] {
+            assert!(!logs.contains(private), "fixture content escaped into diagnostics");
+        }
+    });
+}
+
 fn check_historical_projection_wire() {
     use sha2::{Digest, Sha256};
     let session = "orchard";
