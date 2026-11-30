@@ -420,6 +420,10 @@ impl Stages {
     }
 }
 
+fn zero_count(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Whether the live transcript is being saved.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TranscriptSaving {
@@ -428,6 +432,9 @@ pub struct TranscriptSaving {
     /// At least one caption was refused in this session. Rotation resets the flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub transcript_captions_lost: bool,
+    /// Final transcript publications definitively refused during this session.
+    #[serde(default, skip_serializing_if = "zero_count")]
+    pub transcript_finals_refused: u64,
     #[serde(skip)]
     pub(crate) pending_transcript_saves: std::collections::BTreeMap<u64, TranscriptSavingFailure>,
     #[serde(skip)]

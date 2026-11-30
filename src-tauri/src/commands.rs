@@ -28707,6 +28707,7 @@ mod tests {
         let saving = snapshot.transcript_saving_mut();
         saving.transcript_not_saving = Some(events::TranscriptSavingFailure::StorageFull);
         saving.transcript_captions_lost = true;
+        saving.transcript_finals_refused = 1;
         saving.transcript_crash_safety_unverified = true;
         // Every stage variant appears once: capture Running, pipeline and
         // graph Idle, and one each of the others. A new variant fails to

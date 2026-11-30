@@ -40,6 +40,7 @@ const SNAPSHOT_KEYS: Record<keyof PipelineStatus, true> = {
   transcript_not_saving: true,
   transcript_crash_safety_unverified: true,
   transcript_captions_lost: true,
+  transcript_finals_refused: true,
   capture: true,
   pipeline: true,
   asr: true,

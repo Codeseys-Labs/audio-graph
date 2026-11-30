@@ -48,6 +48,7 @@
     ],
     "transcript_not_saving": "storage_full",
     "transcript_captions_lost": true,
+    "transcript_finals_refused": 1,
     "transcript_crash_safety_unverified": true,
     "capture": {
       "type": "Running",
@@ -147,6 +148,7 @@
         ],
         "transcript_not_saving": "storage_full",
         "transcript_captions_lost": true,
+        "transcript_finals_refused": 1,
         "transcript_crash_safety_unverified": true,
         "capture": {
           "type": "Running",
@@ -246,6 +248,7 @@
         ],
         "transcript_not_saving": "storage_full",
         "transcript_captions_lost": true,
+        "transcript_finals_refused": 1,
         "transcript_crash_safety_unverified": true,
         "capture": {
           "type": "Running",
@@ -347,6 +350,7 @@
         ],
         "transcript_not_saving": "storage_full",
         "transcript_captions_lost": true,
+        "transcript_finals_refused": 1,
         "transcript_crash_safety_unverified": true,
         "capture": {
           "type": "Running",
@@ -446,6 +450,7 @@
         ],
         "transcript_not_saving": "storage_full",
         "transcript_captions_lost": true,
+        "transcript_finals_refused": 1,
         "transcript_crash_safety_unverified": true,
         "capture": {
           "type": "Running",
@@ -546,6 +551,7 @@
       ],
       "transcript_not_saving": "storage_full",
       "transcript_captions_lost": true,
+      "transcript_finals_refused": 1,
       "transcript_crash_safety_unverified": true,
       "capture": {
         "type": "Running",
@@ -659,6 +665,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -774,6 +781,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -889,6 +897,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1004,6 +1013,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1119,6 +1129,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1234,6 +1245,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1349,6 +1361,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1460,6 +1473,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1568,6 +1582,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1676,6 +1691,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1784,6 +1800,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1892,6 +1909,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -1994,6 +2012,7 @@
           ],
           "transcript_not_saving": "storage_full",
           "transcript_captions_lost": true,
+          "transcript_finals_refused": 1,
           "transcript_crash_safety_unverified": true,
           "capture": {
             "type": "Running",
@@ -2097,6 +2116,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -2199,6 +2219,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -2301,6 +2322,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -2408,6 +2430,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",
@@ -2510,6 +2533,7 @@
             ],
             "transcript_not_saving": "storage_full",
             "transcript_captions_lost": true,
+            "transcript_finals_refused": 1,
             "transcript_crash_safety_unverified": true,
             "capture": {
               "type": "Running",

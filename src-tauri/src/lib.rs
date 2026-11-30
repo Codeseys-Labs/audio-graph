@@ -685,6 +685,8 @@ pub fn run() {
 pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync
 {
     tauri::generate_handler![
+        #[cfg(feature = "wdio-e2e")]
+        asr::deepgram::reconnect_test_hook::force_deepgram_reconnect,
         commands::list_audio_sources,
         commands::capture_attach,
         commands::start_capture,

@@ -54,6 +54,14 @@ VITE_WDIO_E2E=1 bun run tauri build --no-bundle --ci --config src-tauri/tauri.e2
 
 A cold build took 12 minutes on the E1 machine. Do not set `AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST` for this build: `build.rs` panics when it is set outside the debug profile. It is only for `cargo test` binaries.
 
+To exercise reconnect recovery at a chosen point during Deepgram transcription, call the test-build command once from the WebdriverIO driver:
+
+```ts
+await browser.tauri.execute(({ core }) => core.invoke("force_deepgram_reconnect"));
+```
+
+The command interrupts the current socket. The usual reconnect ladder opens its replacement. A call without an active socket returns `no_active_deepgram_socket`.
+
 ## 3. The kit
 
 The kit is the six files in the appendix plus a Python virtual environment. It lives in its own new directory under `%TEMP%`, outside the checkout, and can serve any number of runs. From the checkout root:
@@ -105,9 +113,10 @@ KIT='/c/Users/<you>/AppData/Local/Temp/audiograph-real-session-kit-<stamp>'
 bash "$KIT/run.sh" preflight      # checks only, creates nothing
 bash "$KIT/run.sh" smoke          # 3-minute capture, about 10 minutes end to end
 bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to end
+bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
 ```
 
-`run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted.
+`run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
 
 A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. A run that cannot get its audio stops before it touches the output device or launches the app, prints `run not started: <reason>`, and records `"started": false` with a closed `failure_reason` in `evidence/run.json`: `audio_source_unavailable` (the feed or the episode could not be fetched, or the feed no longer lists the pinned episode) or `audio_too_short` (a fresh cut is shorter than 34 minutes). Such a run has no `summary.json`; it is not a failed check. A run that started records `"started": true` and `failure_reason: "none"`, and `audio_source` says whether the audio was `downloaded` or `cached`.
 
@@ -168,14 +177,14 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 
 | Check | Passes when |
 |---|---|
-| a. Live transcript, saved | A transcript row appears within 180 s of Start, and 120 s after Stop the saved transcript has as many segments as the live one. Reported: time to first row, segments, minutes covered |
+| a. Live transcript, saved | A transcript row appears within 180 s of Start. At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
 | c. Speaker identification | Two eligible clusters appeared (otherwise not testable); both renames read "Renamed to <name>" and read back with that label and `user_confirmed`; the first sample after the rename shows both names on transcript chips; the live graph and the materialized graph each carry both names; the relaunched Transcript lens shows both names; no question notification uses a renamed cluster's anonymous label after the rename; no note cites a renamed cluster's anonymous label 120 s after Stop. Exercised: **Rename** only. Not exercised: **This is me** (needs a display name in Settings and a microphone source), **Same as…**, **Not this person** |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
 | g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts |
-| h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
+| h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. Reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
 
 **Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
 
@@ -231,15 +240,18 @@ The extractor in section 3 writes each block below to the kit directory under th
 #   bash "$KIT/run.sh" preflight   checks only; creates nothing
 #   bash "$KIT/run.sh" smoke       3-minute capture
 #   bash "$KIT/run.sh" long        25-minute capture
+#   bash "$KIT/run.sh" reconnect   long capture with a forced Deepgram reconnect
 # Optional: RS_MUTE=0 keeps the output unmuted (volume 5 %) during the run.
 set -Eeuo pipefail
 
 MODE=${1:-}
+FORCE_RECONNECT_AT_MIN=0
 case "$MODE" in
   preflight) ;;
   smoke) CAPTURE_MIN=3 NAME_AT_MIN=1.5 SAMPLE_S=15 ;;
   long) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 ;;
-  *) echo "usage: bash run.sh preflight|smoke|long" >&2; exit 64 ;;
+  reconnect) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 FORCE_RECONNECT_AT_MIN=12 ;;
+  *) echo "usage: bash run.sh preflight|smoke|long|reconnect" >&2; exit 64 ;;
 esac
 # The show's public podcast feed, read the way a podcast app reads it: no
 # cookies, no sign-in, no credentials. The episode is pinned by its feed guid
@@ -457,6 +469,7 @@ run_phase() {
   set +e
   env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
     RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
+    RS_FORCE_RECONNECT_AT_MIN="$FORCE_RECONNECT_AT_MIN" \
     bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
   status=$?
   set -e
@@ -767,21 +780,26 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
     else {
       const by: Record<string, { segments: number; seconds: number }> = {};
       let lastEnd = 0;
+      let previousStart = -Infinity;
+      let backwardStarts = 0;
       for (const s of tr.v) {
         const k = cat(s.speaker_label ?? s.speaker_id);
         by[k] ??= { segments: 0, seconds: 0 };
         by[k].segments += 1;
         by[k].seconds += Math.max(0, s.end_time - s.start_time);
         lastEnd = Math.max(lastEnd, s.end_time);
+        if (s.start_time < previousStart) backwardStarts += 1;
+        previousStart = s.start_time;
       }
       for (const v of Object.values(by)) v.seconds = Math.round(v.seconds);
-      out.transcript = { segments: tr.v.length, speakers: Object.keys(by).length, bySpeaker: by, lastEnd };
+      out.transcript = { segments: tr.v.length, speakers: Object.keys(by).length, bySpeaker: by, lastEnd, backwardStarts };
       if (a.checkSaved && a.sessionId) {
         const saved = await call("load_session_transcript", { sessionId: a.sessionId });
         out.saved = saved.error
           ? { error: saved.error }
           : {
               segments: saved.v.length,
+              lastEnd: saved.v.reduce((max: number, s: { end_time: number }) => Math.max(max, s.end_time), 0),
               lastSegmentSaved: tr.v.length > 0 && saved.v.some((s: { id: string }) => s.id === tr.v[tr.v.length - 1].id),
             };
       }
@@ -1142,6 +1160,7 @@ describe(`real session (${PHASE})`, () => {
       const CAPTURE_MIN = Number(required("RS_CAPTURE_MIN"));
       const NAME_AT_MIN = Number(required("RS_NAME_AT_MIN"));
       const SAMPLE_S = Number(required("RS_SAMPLE_S"));
+      const FORCE_RECONNECT_AT_MIN = Number(required("RS_FORCE_RECONNECT_AT_MIN"));
       await shellReady();
       const route = (await browser.execute(() => {
         for (const el of document.querySelectorAll('.ag-chip[data-tone="neutral"]')) {
@@ -1197,11 +1216,24 @@ describe(`real session (${PHASE})`, () => {
 
       let renamedAnon: string[] = [];
       let named = false;
+      let reconnectRequested = false;
       while (Date.now() - startAt < CAPTURE_MIN * 60000) {
         const s = await probe({ sessionId, labels: LABELS, renamedAnon, checkSaved: false });
         record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s });
         if (player && player.exitCode !== null) record("note", { player: "exited_early" });
         const minutes = (Date.now() - startAt) / 60000;
+        if (FORCE_RECONNECT_AT_MIN > 0 && !reconnectRequested && minutes >= FORCE_RECONNECT_AT_MIN) {
+          reconnectRequested = true;
+          const accepted = await browser.tauri.execute(async ({ core }) => {
+            try {
+              await core.invoke("force_deepgram_reconnect");
+              return true;
+            } catch {
+              return false;
+            }
+          });
+          record("forcedReconnect", { accepted, sinceStartS: minutes * 60 });
+        }
         const clusters = (Array.isArray(s.clusters) ? s.clusters : []) as Cluster[];
         const eligible = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).length;
         // Wait for a second speaker until 30 s before Stop; giving up earlier made short runs untestable.
@@ -1273,6 +1305,7 @@ const problems: Record<string, number> = {};
 const codes: Record<string, number> = {};
 let firstMs: number | null = null;
 let reconnectAttempts = 0;
+let forcedReconnects = 0;
 let receiverDisconnects = 0;
 let networkUnreachable = 0;
 for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
@@ -1282,6 +1315,7 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   firstMs ??= new Date(`${day}T${time}`).getTime();
   bump(levels, level);
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
+  if (msg === "Deepgram test hook: forced reconnect") forcedReconnects += 1;
   if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
   if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
   if (level !== "WARN" && level !== "ERROR") continue;
@@ -1289,12 +1323,13 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
   bump(problems, `${level} ${target} ${template}${kind ? ` kind=${kind}` : ""}`);
   for (const c of msg.matchAll(/\b(error_code|reason)=([a-z][a-z0-9_]{1,63})\b/g)) bump(codes, `${c[1]}=${c[2]}`);
+  if (msg === "transcript commit refused code=transcript_final_refused") bump(codes, "code=transcript_final_refused");
 }
 if (firstMs === null || firstMs < Number(since) - 5000) {
   console.error("log starts before this phase; it is not this run's log");
   process.exit(2);
 }
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, receiverDisconnects, networkUnreachable }, null, 2));
+console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -1338,7 +1373,18 @@ const needs = (ok: boolean, ...evidence: unknown[]) => (evidence.every((x) => x 
 const first = one(live, "firstTranscript")?.msFromStart ?? null;
 const segs = last?.transcript?.segments ?? null;
 const saved = last?.saved?.segments ?? null;
-const a = { firstTranscriptMs: first, segments: segs, minutesCovered: last ? +(last.transcript.lastEnd / 60).toFixed(1) : null, savedSegments: saved };
+const captureS = one(live, "stop")?.captureS ?? null;
+const savedLastEnd = last?.saved?.lastEnd ?? null;
+const orderedSamples = samples.filter((r) => Number.isFinite(r.transcript?.backwardStarts));
+const maxBackwardStarts = orderedSamples.length > 0
+  ? Math.max(...orderedSamples.map((r) => r.transcript.backwardStarts))
+  : null;
+const timelineOk = maxBackwardStarts === 0 && Math.abs(savedLastEnd - captureS) <= Math.max(15, captureS * 0.1);
+const a = {
+  firstTranscriptMs: first, segments: segs, savedSegments: saved,
+  minutesCovered: savedLastEnd === null ? null : +(savedLastEnd / 60).toFixed(1),
+  captureS, maxBackwardStarts,
+};
 
 // b. Diarization
 const by: Record<string, { segments: number; seconds: number }> = last?.transcript?.bySpeaker ?? {};
@@ -1455,6 +1501,8 @@ const gOk =
 
 // h. Errors and stuck state
 const logLive = json("log-live.json");
+const runInfo = json("run.json");
+const forcedReconnect = one(live, "forcedReconnect");
 const stages = last?.stages ?? {};
 const errorToasts = Object.entries(toastsAt(last)).filter(([k]) => k.startsWith("error:")).reduce((s, [, v]) => s + (v as number), 0);
 const maxAlerts = Math.max(0, ...samples.map((r) => r.dom?.alerts ?? 0));
@@ -1465,22 +1513,32 @@ const h = {
   maxAlertsInSamples: maxAlerts,
   logLive,
   logRelaunch: json("log-relaunch.json"),
+  forcedReconnect: runInfo?.mode === "reconnect"
+    ? { accepted: forcedReconnect?.accepted ?? false, observed: logLive?.forcedReconnects ?? null }
+    : null,
+  refusedFinals: logLive?.codes?.["code=transcript_final_refused"] ?? 0,
 };
 const hOk =
   stages.entity_extraction?.type !== "Running" &&
   stages.graph?.type !== "Running" &&
   errorToasts === 0 &&
   maxAlerts === 0 &&
+  h.refusedFinals === 0 &&
+  (h.forcedReconnect === null || (h.forcedReconnect.accepted && h.forcedReconnect.observed === 1 && logLive?.reconnectAttempts > 0)) &&
   (logLive?.levels?.ERROR ?? 0) === 0;
 
 console.log(
   JSON.stringify(
     {
       route: one(live, "route")?.route ?? null,
-      run: json("run.json"),
+      run: runInfo,
       redactedStrings: m.filter((r) => JSON.stringify(r).includes("<redacted>")).length,
       checks: {
-        a: { result: verdict(needs(first !== null && (segs ?? 0) > 0 && saved === segs, post(120))), ...a },
+        a: {
+          result: verdict(needs(first !== null && (segs ?? 0) > 0 && saved === segs && timelineOk,
+            post(120), savedLastEnd, captureS, maxBackwardStarts)),
+          ...a,
+        },
         b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
         c: { result: verdict(cOk), ...c },
         d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
