@@ -51,7 +51,7 @@ pub(crate) fn self_candidates(
     use std::collections::{BTreeMap, BTreeSet};
     let mut remote = Vec::new();
     let mut mic: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
-    let mut cluster_times: BTreeMap<super::ClusterRef, Vec<Interval>> = BTreeMap::new();
+    let mut cluster_times: BTreeMap<(&str, super::ClusterRef), Vec<Interval>> = BTreeMap::new();
     for s in &timeline.latest_spans {
         let Some(source) = s.source_id.as_deref() else {
             continue;
@@ -66,11 +66,20 @@ pub(crate) fn self_candidates(
         match sources.get(source) {
             Some(AudioChannelProvenanceKind::Physical) => {
                 mic.entry(source).or_default().push(interval);
+                // Deepgram replacements carry a connection-qualified timeline
+                // while their capture source and dominance denominator stay fixed.
+                let matches_source = s.timeline_id == source
+                    || (s.provider == "deepgram"
+                        && s.timeline_id
+                            .strip_prefix(source)
+                            .and_then(|suffix| suffix.strip_prefix(":connection-"))
+                            .and_then(|generation| generation.parse::<u64>().ok())
+                            .is_some_and(|generation| generation > 0));
                 if s.identity.is_none()
-                    && s.timeline_id == source
+                    && matches_source
                     && let Some(c) = super::ClusterRef::origin(s)
                 {
-                    cluster_times.entry(c).or_default().push(interval);
+                    cluster_times.entry((source, c)).or_default().push(interval);
                 }
             }
             Some(
@@ -89,18 +98,18 @@ pub(crate) fn self_candidates(
             (s, duration(&v))
         })
         .collect();
-    let mut winners: BTreeMap<String, Option<super::ClusterRef>> = BTreeMap::new();
-    for (c, mut v) in cluster_times {
+    let mut winners: BTreeMap<&str, Option<super::ClusterRef>> = BTreeMap::new();
+    for ((source, c), mut v) in cluster_times {
         union(&mut v);
         if suggests_self(
             AudioChannelProvenanceKind::Physical,
             duration(&v),
-            totals[c.timeline_id.as_str()],
+            totals[source],
             overlap(&v, &remote),
         ) {
             // Ambiguous overlapping speakers or two engines observing the same mic: abstain.
             winners
-                .entry(c.timeline_id.clone())
+                .entry(source)
                 .and_modify(|w| *w = None)
                 .or_insert(Some(c));
         }
@@ -152,5 +161,25 @@ mod tests {
         competing.speaker_id = Some("second-engine".into());
         let t = SpeakerTimeline::replay("s", [mic, competing]).unwrap();
         assert!(self_candidates(&t, &sources).is_empty());
+    }
+
+    #[test]
+    fn deepgram_replacement_clusters_keep_physical_mic_eligibility() {
+        use crate::identity::{ClusterRef, tests::span};
+        use crate::projections::SpeakerTimeline;
+
+        let mut earlier = span("earlier", "mic");
+        earlier.provider = "deepgram".into();
+        earlier.speaker_id = Some("Speaker 0".into());
+        earlier.end_time = 0.2;
+        let mut replacement = span("replacement", "mic");
+        replacement.provider = "deepgram".into();
+        replacement.timeline_id = "mic:connection-1".into();
+        replacement.speaker_id = Some("Speaker 1:connection-1".into());
+        replacement.start_time = 0.2;
+        let sources = [("mic".into(), Physical)].into_iter().collect();
+        let expected = ClusterRef::origin(&replacement).unwrap();
+        let timeline = SpeakerTimeline::replay("s", [earlier, replacement]).unwrap();
+        assert_eq!(self_candidates(&timeline, &sources), [expected].into());
     }
 }
