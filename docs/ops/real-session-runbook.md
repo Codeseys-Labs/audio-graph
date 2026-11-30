@@ -116,9 +116,16 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
 ```
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE` and `RS_AUDIO_SOURCE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
 
-A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. A run that cannot get its audio stops before it touches the output device or launches the app, prints `run not started: <reason>`, and records `"started": false` with a closed `failure_reason` in `evidence/run.json`: `audio_source_unavailable` (the feed or the episode could not be fetched, or the feed no longer lists the pinned episode) or `audio_too_short` (a fresh cut is shorter than 34 minutes). Such a run has no `summary.json`; it is not a failed check. A run that started records `"started": true` and `failure_reason: "none"`, and `audio_source` says whether the audio was `downloaded` or `cached`.
+The podcast remains the default. For check c, `RS_AUDIO_SOURCE=notes_fixture`
+selects prepared two-voice rehearsal audio from `<kit>/audio/notes-fixture.mp3`
+in `reconnect` mode. Keep its speaker and commitment timing metadata private.
+The run records the fixture SHA-256 and grades commitment counts against the
+observed capture and rename windows. This mode exercises the same live capture
+and provider route with synthesized speech.
+
+A phase counts as finished when the driver writes its `done` record. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
 The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
@@ -283,10 +290,13 @@ inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
 [[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
-  [[ "$v" == RS_MUTE ]] || die "$v is set; the run derives every path itself, unset it"
+  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE ]] || die "$v is set; the run derives every path itself, unset it"
 done
 RS_MUTE=${RS_MUTE:-1}
 [[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
+RS_AUDIO_SOURCE=${RS_AUDIO_SOURCE:-podcast}
+[[ "$RS_AUDIO_SOURCE" == podcast || ( "$RS_AUDIO_SOURCE" == notes_fixture && "$MODE" == reconnect ) ]] \
+  || die "RS_AUDIO_SOURCE must be podcast or notes_fixture in reconnect mode"
 
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # Native tools (bun, python) get Windows paths; not every bash converts /c/... for them.
@@ -340,7 +350,7 @@ RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
 note "run directory $RUNW"
 
-STARTED=false AUDIO_SOURCE=none SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
+STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -388,8 +398,8 @@ cleanup() {
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
-    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
   if [[ -f "$EV/metrics.jsonl" ]]; then
@@ -428,7 +438,16 @@ NEED_S=$((CAPTURE_MIN * 60 + 120))
 AUDIO="$KIT/audio/podcast-first-34min.mp3"
 audio_seconds() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$(cygpath -w "$1")" 2>/dev/null | cut -d. -f1; }
 long_enough() { local d; d=$(audio_seconds "$1"); [[ -n "$d" ]] && (( d >= NEED_S )); }
-if [[ -f "$AUDIO" ]] && long_enough "$AUDIO"; then
+if [[ "$RS_AUDIO_SOURCE" == notes_fixture ]]; then
+  AUDIO="$KIT/audio/notes-fixture.mp3"
+  [[ ! -L "$KIT/audio" && -f "$AUDIO" && ! -L "$AUDIO" ]] \
+    || not_started audio_source_unavailable "the prepared two-voice fixture is absent or linked"
+  long_enough "$AUDIO" || not_started audio_too_short "the prepared fixture is shorter than $NEED_S s"
+  fixture_hash=$(sha256sum -- "$AUDIO" | cut -d' ' -f1)
+  [[ "$fixture_hash" =~ ^[0-9a-f]{64}$ ]] || not_started audio_source_unavailable "could not hash the prepared fixture"
+  AUDIO_FIXTURE_HASH="\"$fixture_hash\""
+  AUDIO_SOURCE=notes_fixture
+elif [[ -f "$AUDIO" ]] && long_enough "$AUDIO"; then
   AUDIO_SOURCE=cached
 else
   curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 -o "$(cygpath -w "$RUN/download/feed.xml")" "$FEED_URL" 2>> "$EV/download.log" \
