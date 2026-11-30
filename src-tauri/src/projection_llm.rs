@@ -2066,6 +2066,32 @@ fn render_document_outline(notes: &MaterializedNotes) -> String {
 /// count, mirroring the old snapshot's own `NOTES_SNAPSHOT_MAX_ENTRIES` cap
 /// reporting.
 fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (String, u32) {
+    render_document_outline_tracking_titles(notes, None)
+}
+
+fn shown_anchored_outline_titles(notes: &MaterializedNotes) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    render_document_outline_tracking_titles(notes, Some(&mut titles));
+    titles
+}
+
+fn full_outline_title(note: &MaterializedNote) -> String {
+    one_line_bounded(&neutral_title(note), DOC_OUTLINE_TITLE_MAX_CHARS)
+}
+
+fn could_be_bounded_outline_title(neutral: &str, title: &str) -> bool {
+    [
+        DOC_OUTLINE_TITLE_MAX_CHARS,
+        DOC_OUTLINE_TAIL_TITLE_MAX_CHARS,
+    ]
+    .into_iter()
+    .any(|limit| one_line_bounded(neutral, limit) == title)
+}
+
+fn render_document_outline_tracking_titles(
+    notes: &MaterializedNotes,
+    mut shown_titles: Option<&mut BTreeMap<String, String>>,
+) -> (String, u32) {
     if notes.notes.is_empty() {
         return (format!("{DOC_OUTLINE_HEADER}\n(no sections yet)"), 0);
     }
@@ -2129,7 +2155,7 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
             lines.push(format!(
                 "{indent}[{}] h{heading_level}  {} · {bullets} bullet{plural} · {chars} chars",
                 one_line_bounded(&note.id, DOC_OUTLINE_ID_MAX_CHARS),
-                one_line_bounded(&neutral_title(note), DOC_OUTLINE_TITLE_MAX_CHARS),
+                full_outline_title(note),
                 plural = if bullets == 1 { "" } else { "s" },
             ));
             if include_previews && rank < DOC_OUTLINE_PREVIEW_SECTIONS {
@@ -2188,6 +2214,13 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
         }
     };
 
+    if let Some(titles) = shown_titles.as_deref_mut() {
+        for note in by_recency.iter().take(shown as usize) {
+            if !note.title_speaker_refs.is_empty() {
+                titles.insert(note.id.clone(), full_outline_title(note));
+            }
+        }
+    }
     if shown as usize >= total {
         return (entries_text, shown);
     }
@@ -2201,7 +2234,7 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
         .filter(|note| recency_rank[note.id.as_str()] >= shown as usize)
         .copied()
         .collect();
-    let tail = render_ids_only_tail(&dropped);
+    let tail = render_ids_only_tail(&dropped, shown_titles);
     (format!("{entries_text}\n\n{tail}"), shown)
 }
 
@@ -2249,7 +2282,10 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
 /// chars — with the current constants, 77. At the cap, the whole block is
 /// bounded by `DOC_OUTLINE_TAIL_HEADER.len() + DOC_OUTLINE_TAIL_MAX_IDS * 77 +
 /// (one disclosure line)`.
-fn render_ids_only_tail(dropped: &[&MaterializedNote]) -> String {
+fn render_ids_only_tail(
+    dropped: &[&MaterializedNote],
+    mut shown_titles: Option<&mut BTreeMap<String, String>>,
+) -> String {
     debug_assert!(
         !dropped.is_empty(),
         "render_ids_only_tail must not be called with nothing dropped"
@@ -2272,11 +2308,13 @@ fn render_ids_only_tail(dropped: &[&MaterializedNote]) -> String {
 
     let mut lines = vec![DOC_OUTLINE_TAIL_HEADER.to_string()];
     for note in &selected {
-        lines.push(format!(
-            "{} — {}",
-            collapse_whitespace(&note.id),
-            one_line_bounded(&neutral_title(note), DOC_OUTLINE_TAIL_TITLE_MAX_CHARS),
-        ));
+        let title = one_line_bounded(&neutral_title(note), DOC_OUTLINE_TAIL_TITLE_MAX_CHARS);
+        lines.push(format!("{} — {title}", collapse_whitespace(&note.id)));
+        if let Some(titles) = shown_titles.as_deref_mut()
+            && !note.title_speaker_refs.is_empty()
+        {
+            titles.insert(note.id.clone(), title);
+        }
     }
     let listed = selected.len();
     let further = total_dropped - listed;

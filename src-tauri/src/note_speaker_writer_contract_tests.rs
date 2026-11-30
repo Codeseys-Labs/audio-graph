@@ -1914,3 +1914,81 @@ fn recorded_reply_follows_rename_exchange_merge_and_unbind_after_replay() {
         &speakers,
     );
 }
+
+#[test]
+fn title_echo_carries_only_the_anchored_title_actually_shown_for_that_note() {
+    let fixture = single();
+    let stored_title = format!("Speaker 1  {}", "é".repeat(80));
+    let title_refs = vec![reference(0, 9, "Speaker 1")];
+    let mut notes = stored_notes(
+        "tail-note",
+        &stored_title,
+        "Earlier",
+        NoteSpeakerRefs {
+            title: title_refs.clone(),
+            body: vec![],
+        },
+    );
+    // A dropped id longer than 48 scalars is counted without a tail entry.
+    let omitted_id = "z".repeat(49);
+    let seed = notes.notes[0].clone();
+    let mut omitted = seed.clone();
+    omitted.id.clone_from(&omitted_id);
+    notes.notes.push(omitted);
+    for sequence in 2..=91 {
+        let mut note = seed.clone();
+        note.id = format!("section-{sequence}");
+        note.updated_by_sequence = sequence;
+        notes.notes.push(note);
+    }
+    // "the speaker " takes 12 scalars after the outline collapses whitespace.
+    let full = format!("the speaker {}…", "é".repeat(52));
+    let tail = format!("the speaker {}…", "é".repeat(12));
+    let messages = prompt(&fixture, Some(&notes), Some(&fixture.speakers));
+    let outline = &messages[3].content;
+    assert!(outline.contains(&format!("[section-91] h3  {full} ·")));
+    assert!(outline.contains(&format!("\ntail-note — {tail}\n")));
+    assert!(!outline.contains(&omitted_id));
+
+    let changed = full.replace('é', "x");
+    let literal = full.replacen("the speaker", "{{l:the speaker}}", 1);
+    let marked = full.replacen("the speaker", CODE, 1);
+    let draft = model_draft(vec![
+        model_note("section-91", &full, "New body"),
+        model_note("tail-note", &tail, "New body"),
+        model_note("section-90", &tail, "New body"),
+        model_note(&omitted_id, &tail, "New body"),
+        model_note("section-89", &changed, "New body"),
+        model_note("section-88", &literal, "New body"),
+        model_note("section-87", &marked, "New body"),
+    ]);
+    let result =
+        compile_under_repair(&draft, &fixture, Some(&notes)).expect("compile title echoes");
+    let marked_title = full.replacen("the speaker", "Speaker 1", 1);
+    let expected = [
+        ("section-91", &stored_title, &title_refs[..]),
+        ("tail-note", &stored_title, &title_refs[..]),
+        ("section-90", &tail, &[][..]),
+        (omitted_id.as_str(), &tail, &[][..]),
+        ("section-89", &changed, &[][..]),
+        ("section-88", &full, &[][..]),
+        ("section-87", &marked_title, &title_refs[..]),
+    ];
+    assert_eq!(result.patch.operations.len(), expected.len());
+    for (op, (expected_id, expected_title, expected_refs)) in
+        result.patch.operations.iter().zip(expected)
+    {
+        let ProjectionOperation::UpsertNote {
+            id,
+            title,
+            speaker_refs,
+            ..
+        } = op
+        else {
+            panic!("expected upsert_note")
+        };
+        assert_eq!(id, expected_id);
+        assert_eq!(title, expected_title, "{id}");
+        assert_eq!(speaker_refs.title.as_slice(), expected_refs, "{id}");
+    }
+}

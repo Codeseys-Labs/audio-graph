@@ -1,5 +1,6 @@
 //! Speaker offers and fresh Notes draft compilation.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
@@ -464,6 +465,13 @@ pub(super) fn compile_note_speakers(
     notes: Option<&MaterializedNotes>,
 ) -> SpeakerFaults {
     let mut faults = SpeakerFaults::default();
+    // Rebuild the exact bounded outline at most once per draft, and only
+    // when a raw unmarked title could echo a shortened anchored heading.
+    let shown_titles = LazyCell::new(|| {
+        notes
+            .map(super::shown_anchored_outline_titles)
+            .unwrap_or_default()
+    });
     for operation in operations {
         let ProjectionOperation::UpsertNote {
             id,
@@ -486,10 +494,17 @@ pub(super) fn compile_note_speakers(
                 *tag = compile_field(tag, offers, &mut marks, &mut faults, true).text;
             }
         }
-        if let Some(existing) = existing
-            && compiled_title.refs.is_empty()
-            && compiled_title.text == neutral_title(existing)
-        {
+        if let Some(existing) = existing.filter(|existing| {
+            if !compiled_title.refs.is_empty() {
+                return false;
+            }
+            let neutral = neutral_title(existing);
+            compiled_title.text == neutral
+                || (!existing.title_speaker_refs.is_empty()
+                    && compiled_title.text == *title
+                    && super::could_be_bounded_outline_title(&neutral, title)
+                    && shown_titles.get(id) == Some(&*title))
+        }) {
             compiled_title.text.clone_from(&existing.title);
             compiled_title.refs.clone_from(&existing.title_speaker_refs);
         }
