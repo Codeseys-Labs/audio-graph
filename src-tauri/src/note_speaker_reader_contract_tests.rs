@@ -287,26 +287,88 @@ fn unbind_after_merge_restores_each_reference_own_stored_words() {
 #[test]
 fn moving_a_cited_turn_falls_back_and_moving_it_back_restores_the_name() {
     let (event, span) = turn("mic", "moving-turn", "1");
-    let anchor = anchor(&event, &span);
-    let original_origin = ClusterRef::origin(&span).unwrap();
-    let original_identity = span.identity.clone();
-    let mut speakers = timeline([span.clone()]);
+    let (steady_event, steady_span) = turn("mic", "steady-turn", "1");
+    let (_, other_span) = turn("mic", "other-turn", "2");
+    let text = "Speaker 1 / Speaker 1";
+    let refs = [
+        text_ref(text, 0, 9, anchor(&event, &span)),
+        text_ref(text, 12, 21, anchor(&steady_event, &steady_span)),
+    ];
+    let mut speakers = timeline([span.clone(), steady_span, other_span.clone()]);
     rename(&mut speakers, &span, "Ada");
-    let named_identity = speakers.latest_spans[0].identity.clone();
-    assert_eq!(resolved_name(&anchor, &speakers).as_deref(), Some("Ada"));
+    rename(&mut speakers, &other_span, "Bo");
+    let named_span = speakers
+        .latest_spans
+        .iter()
+        .find(|current| current.span_id == span.span_id)
+        .unwrap()
+        .clone();
+    let other_identity = speakers
+        .latest_spans
+        .iter()
+        .find(|current| current.span_id == other_span.span_id)
+        .unwrap()
+        .identity
+        .clone();
+    let display = |speakers: &SpeakerTimeline| {
+        let (labels, _) = resolve_note_speaker_labels(refs.iter().map(|r| &r.anchor), speakers);
+        render_note_text(text, &refs, &labels.labels)
+    };
+    assert_eq!(display(&speakers), "Ada / Ada");
 
     revise(&mut speakers, &span.span_id, |next| {
-        next.speaker_id = Some("2".to_string());
-        next.speaker_label = Some("Speaker 2".to_string());
+        next.speaker_id = other_span.speaker_id.clone();
+        next.speaker_label = Some("Bo".to_string());
+        next.identity = other_identity;
     });
-    assert_eq!(resolved_name(&anchor, &speakers), None);
+    assert_eq!(display(&speakers), "Speaker 1 / Ada");
 
     revise(&mut speakers, &span.span_id, |next| {
-        next.speaker_id = Some(original_origin.speaker_id.clone());
-        next.speaker_label = Some("Ada".to_string());
-        next.identity = named_identity.clone().or(original_identity.clone());
+        next.speaker_id = named_span.speaker_id;
+        next.speaker_label = named_span.speaker_label;
+        next.identity = named_span.identity;
     });
-    assert_eq!(resolved_name(&anchor, &speakers).as_deref(), Some("Ada"));
+    assert_eq!(display(&speakers), "Ada / Ada");
+}
+
+#[test]
+fn moving_every_cited_turn_falls_back_to_all_stored_words() {
+    let (first_event, first_span) = turn("mic", "cited-first", "1");
+    let (last_event, last_span) = turn("mic", "cited-last", "1");
+    let (_, uncited_span) = turn("mic", "uncited-sibling", "1");
+    let (_, other_span) = turn("mic", "named-destination", "2");
+    let text = "Speaker 1 / Speaker 1";
+    let refs = [
+        text_ref(text, 0, 9, anchor(&first_event, &first_span)),
+        text_ref(text, 12, 21, anchor(&last_event, &last_span)),
+    ];
+    let mut speakers = timeline([
+        first_span.clone(),
+        last_span.clone(),
+        uncited_span,
+        other_span.clone(),
+    ]);
+    rename(&mut speakers, &first_span, "Ada");
+    rename(&mut speakers, &other_span, "Bo");
+    let (before, _) = resolve_note_speaker_labels(refs.iter().map(|r| &r.anchor), &speakers);
+    assert_eq!(render_note_text(text, &refs, &before.labels), "Ada / Ada");
+
+    let other_identity = speakers
+        .latest_spans
+        .iter()
+        .find(|current| current.span_id == other_span.span_id)
+        .unwrap()
+        .identity
+        .clone();
+    for span in [&first_span, &last_span] {
+        revise(&mut speakers, &span.span_id, |next| {
+            next.speaker_id = other_span.speaker_id.clone();
+            next.speaker_label = Some("Bo".to_string());
+            next.identity = other_identity.clone();
+        });
+    }
+    let (after, _) = resolve_note_speaker_labels(refs.iter().map(|r| &r.anchor), &speakers);
+    assert_eq!(render_note_text(text, &refs, &after.labels), text);
 }
 
 #[test]
