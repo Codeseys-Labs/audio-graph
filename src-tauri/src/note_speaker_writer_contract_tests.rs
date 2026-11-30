@@ -15,7 +15,7 @@ use crate::note_speakers::{
 };
 use crate::projection_llm::{
     ProjectionContext, ProjectionPatchBuildContext, ProjectionPatchDraftError, ProjectionSnapshots,
-    TrustedProjectionPatch, projection_patch_prompt_messages,
+    SpeakerFaultPolicy, TrustedProjectionPatch, projection_patch_prompt_messages,
     trusted_projection_patch_from_model_json,
 };
 use crate::projections::{
@@ -195,6 +195,7 @@ fn compile_under_repair(
             speakers: Some(&fixture.speakers),
         },
         build_context(),
+        SpeakerFaultPolicy::Repair,
     )
 }
 
@@ -761,7 +762,7 @@ fn native_hard_c_repair() -> String {
     model_draft(vec![
         model_note(
             "note-native",
-            CODE,
+            &format!("{CODE} review"),
             "- {{s:71f5-eb1771af}} owns draft\n- {{s:71f5-eb1771af}} sent it",
         ),
         model_note("note-retain", "Retain", "Keep this operation"),
@@ -1237,6 +1238,29 @@ struct RouteObservation {
     requests: Vec<serde_json::Value>,
 }
 
+fn loopback_api_executor(base: String, model: String) -> (LlmExecutor, LlmProvider) {
+    let client = ApiClient::new(ApiConfig {
+        endpoint: base.clone(),
+        api_key: None,
+        model: model.clone(),
+        max_tokens: 128,
+        temperature: 0.0,
+    })
+    .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+    let executor = LlmExecutor::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(client))),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+    );
+    let provider = LlmProvider::Api {
+        endpoint: base,
+        api_key: String::new(),
+        model,
+    };
+    (executor, provider)
+}
+
 fn run_route(
     mode: RouteMode,
     case: &str,
@@ -1259,29 +1283,7 @@ fn run_route(
     let (base, requests) = runtime.block_on(spawn_route_stub(responses));
     let model = format!("writer-{}-{case}", mode.label());
     let (executor, provider) = match mode {
-        RouteMode::JsonObject => {
-            let config = ApiConfig {
-                endpoint: base.clone(),
-                api_key: None,
-                model: model.clone(),
-                max_tokens: 128,
-                temperature: 0.0,
-            };
-            let client = ApiClient::new(config)
-                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
-            let executor = LlmExecutor::new(
-                Arc::new(Mutex::new(None)),
-                Arc::new(Mutex::new(Some(client))),
-                Arc::new(Mutex::new(None)),
-                Arc::new(Mutex::new(None)),
-            );
-            let provider = LlmProvider::Api {
-                endpoint: base,
-                api_key: String::new(),
-                model,
-            };
-            (executor, provider)
-        }
+        RouteMode::JsonObject => loopback_api_executor(base, model),
         RouteMode::Strict | RouteMode::Downgraded => {
             let routing_policy =
                 matches!(mode, RouteMode::Strict).then(|| OpenRouterRoutingPolicy {
@@ -1536,6 +1538,70 @@ fn repair_decisions_and_v2_provenance_match_on_every_route_form() {
     assert_eq!(observation.requests.len(), 1);
 }
 
+#[test]
+fn speaker_repair_cap_resets_before_suspension_and_stays_suspended_per_session() {
+    let session = single();
+    let mut other_session = single();
+    other_session.job.session_id = "writer-contract-other-session".into();
+    other_session.ledger.session_id = other_session.job.session_id.clone();
+    other_session.speakers.session_id = other_session.job.session_id.clone();
+    let cases = [
+        (&session, FlowCase::NotBetter, true),
+        (&session, FlowCase::NotBetter, true),
+        (&session, FlowCase::Clean, false),
+        (&session, FlowCase::NotBetter, true),
+        (&session, FlowCase::NotBetter, true),
+        (&session, FlowCase::NotBetter, true),
+        (&session, FlowCase::NotBetter, false),
+        (&session, FlowCase::Clean, false),
+        (&session, FlowCase::NotBetter, false),
+        (&other_session, FlowCase::NotBetter, true),
+        (&session, FlowCase::NotBetter, false),
+    ];
+    let mut responses = Vec::new();
+    for (_, case, repair_expected) in cases {
+        let (first, repair) = case.completions();
+        responses.push((200, completion_reply(&first)));
+        if repair_expected {
+            responses.push((200, completion_reply(&repair.expect("faulty draft"))));
+        }
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("route stub runtime");
+    let (base, requests) = runtime.block_on(spawn_route_stub(responses));
+    let (executor, provider) = loopback_api_executor(base, "writer-repair-cap".into());
+    let mut total_requests = 0;
+    for (i, (fixture, case, repair_expected)) in cases.into_iter().enumerate() {
+        let mut job = fixture.job.clone();
+        job.id = format!("projection:{}:notes:{i}", job.session_id);
+        let outcome = executor
+            .generate_projection_patch(
+                job,
+                fixture.ledger.clone(),
+                ProjectionSnapshots {
+                    notes: None,
+                    speakers: Some(Arc::new(fixture.speakers.clone())),
+                },
+                provider.clone(),
+                i as u64 + 1,
+                20,
+            )
+            .outcome
+            .unwrap_or_else(|error| panic!("job {i} failed: {error}"));
+        total_requests += 1 + usize::from(repair_expected);
+        assert_eq!(requests.lock().unwrap().len(), total_requests, "job {i}");
+        assert_eq!(
+            outcome.speaker_diagnostics.speaker_repairs,
+            u32::from(repair_expected),
+            "job {i}"
+        );
+        if matches!(case, FlowCase::Clean) {
+            assert_native_repaired(&outcome.patch);
+        } else {
+            assert_native_clamped(&outcome.patch);
+        }
+    }
+}
+
 fn clamped_single_operation(name: &str, operation: serde_json::Value) -> ProjectionPatchOutcome {
     let fixture = single();
     let observation = run_route(
@@ -1688,8 +1754,11 @@ fn recorded_reply_follows_rename_exchange_merge_and_unbind_after_replay() {
     rename(&mut speakers, &first_span, "Ada");
     rename(&mut speakers, &second_span, "Bo");
     assert_displays("Ada drafts; Bo reviews", &notes, &replayed, &speakers);
-    rename(&mut speakers, &first_span, "Bo");
+    // Each concurrent display name is unique. Free Ada before exchanging it.
+    rename(&mut speakers, &first_span, "Temporary");
+    assert_displays("Temporary drafts; Bo reviews", &notes, &replayed, &speakers);
     rename(&mut speakers, &second_span, "Ada");
+    rename(&mut speakers, &first_span, "Bo");
     assert_displays("Bo drafts; Ada reviews", &notes, &replayed, &speakers);
     apply_speaker_edit(
         &mut speakers,

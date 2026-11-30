@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAudioGraphStore } from "../../store";
+import speakerFixture from "../../test/fixtures/note-speaker-reader-contract.json";
 import type {
   AsrSpanRevisionEvent,
   MaterializedNote,
   MaterializedNotes,
   ProjectionPatch,
 } from "../../types";
+import NotesPanel from "../NotesPanel";
 import {
   DocRecencyChip,
   LiveDocument,
@@ -557,6 +559,88 @@ describe("LiveDocument (ticket W5, synthesis audio-graph-a6b5)", () => {
     const [markdown] = writeText.mock.calls[0] as [string];
     expect(markdown).toContain("**A** alpha");
     expect(markdown).toContain("**B** bravo");
+  });
+
+  it("renders the same referenced text in both Notes views and copied Markdown", async () => {
+    const [op] = speakerFixture.patches[0].patch.operations;
+    if (!("speaker_refs" in op) || !op.speaker_refs) {
+      throw new Error("Expected the marked note fixture");
+    }
+    const storedNotes = materializedNotes(
+      [
+        {
+          ...note({ id: "note-1", title: op.title, body: op.body }),
+          title_speaker_refs: op.speaker_refs.title,
+          blocks: [
+            {
+              block_id: "body",
+              text: op.body,
+              valid_from_ms: 0,
+              speaker_refs: op.speaker_refs.body,
+            },
+          ],
+        },
+      ],
+      1,
+    );
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    useAudioGraphStore.setState({
+      materializedNotes: storedNotes,
+      noteSpeakerLabels: null,
+    });
+    try {
+      render(
+        <>
+          <DocumentTileHarness />
+          <section aria-label="Notes panel test view">
+            <NotesPanel />
+          </section>
+        </>,
+      );
+      const live = screen.getByRole("region", { name: "Notes" });
+      const panel = screen.getByRole("region", {
+        name: "Notes panel test view",
+      });
+      const copy = within(live).getByRole("button", {
+        name: "Copy notes as text",
+      });
+      for (const [i, name] of ["Ada", "Bo", null].entries()) {
+        act(() => {
+          useAudioGraphStore.setState({
+            noteSpeakerLabels: {
+              sessionId: "live",
+              speakerRevision: i + 1,
+              labels: name ? { [speakerFixture.anchorKey]: name } : {},
+            },
+          });
+        });
+        const title = `${name ?? "Speaker 1"} plans`;
+        const body = `😀 é ${name ?? "Speaker 1"} will send it.`;
+        expect(live).toHaveTextContent(title);
+        expect(live).toHaveTextContent(body);
+        expect(panel).toHaveTextContent(title);
+        expect(panel).toHaveTextContent(body);
+        await act(async () => fireEvent.click(copy));
+        expect(writeText).toHaveBeenLastCalledWith(
+          expect.stringContaining(`**${title}** ${body}`),
+        );
+        expect(useAudioGraphStore.getState().materializedNotes).toBe(
+          storedNotes,
+        );
+      }
+    } finally {
+      act(() => useAudioGraphStore.setState({ noteSpeakerLabels: null }));
+      if (clipboard) {
+        Object.defineProperty(navigator, "clipboard", clipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
   });
 });
 
