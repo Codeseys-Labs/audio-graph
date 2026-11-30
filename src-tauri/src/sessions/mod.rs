@@ -490,9 +490,9 @@ fn matches_legacy_index_path(value: &str, folder: &str, filename: &str) -> bool 
     let unprefixed = value.strip_prefix(r"\\?\").unwrap_or(value);
     let drive = matches!(unprefixed.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
     let path = if drive { &unprefixed[2..] } else { unprefixed };
-    // Preserve literal backslashes in absolute POSIX roots. Relative legacy
-    // suffixes and drive/UNC paths may use Windows separators on any host.
-    let windows = !value.starts_with('/');
+    // A single leading slash marks an absolute POSIX path. Preserve literal
+    // backslashes there. Relative, drive, and UNC paths may use either separator.
+    let windows = !value.starts_with('/') || value.starts_with("//");
     let mut parts = path
         .rsplit(|ch| ch == '/' || (windows && ch == '\\'))
         .filter(|part| !part.is_empty());
@@ -558,10 +558,18 @@ fn is_managed_artifact_path(root: &Path, path: &Path) -> bool {
     // well. Missing derived paths are safe to classify lexically because no
     // unlink will occur for them.
     match fs::symlink_metadata(path) {
-        Ok(_) => match (fs::canonicalize(root), fs::canonicalize(path)) {
-            (Ok(canonical_root), Ok(canonical_path)) => canonical_path.starts_with(canonical_root),
-            _ => false,
-        },
+        Ok(_) => {
+            let Ok(canonical_root) = fs::canonicalize(root) else {
+                return false;
+            };
+            // Unlink removes the entry from its parent. Check that directory
+            // as well as the file so a link back inside cannot hide an
+            // outside directory.
+            path.parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .is_some_and(|parent| parent.starts_with(&canonical_root))
+                && fs::canonicalize(path).is_ok_and(|target| target.starts_with(&canonical_root))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     }
@@ -1611,6 +1619,10 @@ mod tests {
                 r"\\server\share\transcripts\fixture.jsonl",
                 r"\\server\share\graphs\fixture.json",
             ),
+            (
+                r"//server/share\transcripts\fixture.jsonl",
+                r"//server/share\graphs\fixture.json",
+            ),
             (r"transcripts\fixture.jsonl", r"graphs\fixture.json"),
         ] {
             row.transcript_path = transcript.into();
@@ -1624,6 +1636,7 @@ mod tests {
             r"C:\old\.\transcripts\fixture.jsonl",
             r"C:\old\..\transcripts\fixture.jsonl",
             r"C:.\transcripts\fixture.jsonl",
+            r"//server/share\..\transcripts\fixture.jsonl",
             r"C:\old\transcripts\other.jsonl",
         ] {
             row.transcript_path = transcript.into();

@@ -6303,6 +6303,19 @@ mod local_memory_repository_tests {
         let note_after = fs::read(&note).ok();
         let transcript_after = fs::read(&transcript).ok();
         #[cfg(unix)]
+        {
+            let inside = root.join("still-owned.json");
+            fs::write(&inside, b"fixture note").unwrap();
+            fs::remove_file(&note).unwrap();
+            std::os::unix::fs::symlink(&inside, &note).unwrap();
+            assert_eq!(
+                repo.delete_session_artifacts(session).unwrap_err(),
+                "Invalid historical session artifact path"
+            );
+            assert!(fs::symlink_metadata(&note).unwrap().is_symlink());
+            assert_eq!(fs::read(&inside).unwrap(), b"fixture note");
+        }
+        #[cfg(unix)]
         fs::remove_file(linked_notes).unwrap();
         #[cfg(windows)]
         fs::remove_dir(linked_notes).unwrap();
