@@ -31,6 +31,9 @@ sections 5.4 and 5.5. The graph fan-out and canonical basis rules still apply.
 
 ## Decision Outcome
 
+The repository owner delegated this design decision to the working agent during
+the continuation of [Goal 3](https://github.com/Codeseys-Labs/audio-graph/issues/646).
+
 Write a reference for each attributed range and resolve it when the note is
 read. A Notes draft can copy a code offered for a specific turn. Trusted
 compilation converts the code into stored fallback words and an anchor tied to

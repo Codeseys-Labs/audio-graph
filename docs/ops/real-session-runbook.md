@@ -1731,7 +1731,7 @@ function notesPhaseOk(phase: ReturnType<typeof notesPhase>) {
   return allObserved([
     phase.complete === true && phase.notesWithNoReference !== null && phase.resolver !== null && eligible ? true : null,
     phase.prohibitedMatches === null || (phase.prohibitedMatches === 0 && phase.complete !== true) ? null : phase.prohibitedMatches === 0,
-    ...phase.namedReferences.map((n) => n === null || (!eligible && n === 0) ? null : n > 0),
+    ...phase.namedReferences.map((n) => n === null || (n === 0 && (!eligible || !corpusQualified)) ? null : n > 0),
   ]);
 }
 const notesOk = allObserved([

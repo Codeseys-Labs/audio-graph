@@ -205,8 +205,10 @@ for (const [name, patch, expectedC, expectedNotes] of [
     ["actual displayed fallback plus unavailable reload", {
         stop: { prohibitedMatches: 1, unresolvedReferenceMatches: 1, resolver: { ...counts, moved: 1 } },
         noReload: true,
+        noCoverage: true,
     }, "fail", "fail"],
-    ["missing one real reference", { stop: { namedReferences: [1, 0] }, noCoverage: true }, "fail", "fail"],
+    ["missing one reference with qualified corpus", { stop: { namedReferences: [1, 0] } }, "fail", "fail"],
+    ["missing one reference without qualified corpus", { stop: { namedReferences: [1, 0] }, noCoverage: true }, "not_testable", "not_testable"],
     ["display changes after reload", { reload: { displayMatchesStop: false } }, "fail", "fail"],
     ["missing reader diagnostics", { reload: { resolver: null } }, "not_testable", "not_testable"],
     ["old evidence remains readable", { legacy: true, log: [movement("Notes", {}, canary)] }, "not_testable", "not_testable"],
