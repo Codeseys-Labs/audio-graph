@@ -1609,7 +1609,10 @@ async fn run_io_with_keepalive_interval(
         let read = async {
             tokio::select! {
                 frame = read => frame,
-                _ = forced_drop.notified() => Some(Err(tungstenite::Error::ConnectionClosed)),
+                _ = forced_drop.notified() => {
+                    log::info!("Deepgram test hook: forced reconnect");
+                    Some(Err(tungstenite::Error::ConnectionClosed))
+                }
             }
         };
         tokio::select! {
@@ -2348,7 +2351,9 @@ mod tests {
             ServerStep::send_text(
                 serde_json::json!({
                     "type":"Results", "is_final":is_final, "start":start, "duration":0.25,
-                    "channel":{"alternatives":[{"transcript":token.to_string(),"words":[]}]}
+                    "channel":{"alternatives":[{"transcript":token.to_string(),"words":[{
+                        "word":token.to_string(), "start":start, "end":start+0.25, "speaker":0
+                    }]}]}
                 })
                 .to_string(),
             )

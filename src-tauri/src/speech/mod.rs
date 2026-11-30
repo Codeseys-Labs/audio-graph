@@ -441,6 +441,7 @@ fn diarization_span_revision_for_transcript(
     provider: &str,
     segment: &TranscriptSegment,
     basis_asr_span_id: &str,
+    provider_timeline_id: Option<&str>,
     channel: Option<String>,
     raw_event_ref: Option<String>,
     received_at_ms: u64,
@@ -452,7 +453,7 @@ fn diarization_span_revision_for_transcript(
     let timeline_id = if local && segment.source_id.is_empty() {
         "session"
     } else {
-        &segment.source_id
+        provider_timeline_id.unwrap_or(&segment.source_id)
     };
     Some(events::DiarizationSpanRevisionPayload {
         identity: None,
@@ -494,6 +495,7 @@ fn emit_diarization_span_revision_for_transcript<E: DiarizationEventSink + ?Size
     provider: &str,
     segment: &TranscriptSegment,
     basis_asr_span_id: &str,
+    provider_timeline_id: Option<&str>,
     channel: Option<String>,
     raw_event_ref: Option<String>,
 ) {
@@ -501,6 +503,7 @@ fn emit_diarization_span_revision_for_transcript<E: DiarizationEventSink + ?Size
         provider,
         segment,
         basis_asr_span_id,
+        provider_timeline_id,
         channel,
         raw_event_ref,
         current_unix_millis(),
@@ -823,6 +826,7 @@ struct AsrRevisionMeta {
     split_turn: Option<Arc<Mutex<SplitTurnPublication>>>,
     /// The segment was finalized locally from retained provider interim data.
     promoted_interim: bool,
+    speaker_timeline_id: Option<String>,
     span_id: Option<String>,
     provider_item_id: Option<String>,
     speaker_id: Option<String>,
@@ -4635,6 +4639,7 @@ fn emit_transcript_and_extract_with_meta(
             &extraction_count,
             &graph_update_count,
             asr_meta.promoted_interim,
+            asr_meta.speaker_timeline_id.as_deref(),
         );
         if let Some(split) = &asr_meta.split_turn {
             let accepted_turn = split
@@ -4667,6 +4672,7 @@ fn publish_accepted_final(
     extraction_count: &Arc<AtomicU64>,
     graph_update_count: &Arc<AtomicU64>,
     promoted_interim: bool,
+    speaker_timeline_id: Option<&str>,
 ) {
     let span_id = asr_payload.span_id.clone();
     let channel = asr_payload.channel.clone();
@@ -4713,6 +4719,7 @@ fn publish_accepted_final(
             ctx.asr_provider,
             &segment,
             &span_id,
+            speaker_timeline_id,
             channel,
             raw_event_ref,
         );
@@ -4897,6 +4904,7 @@ fn moonshine_revision_meta(revision: &MoonshineSpanRevision) -> AsrRevisionMeta 
         initial_speaker: None,
         split_turn: None,
         promoted_interim: false,
+        speaker_timeline_id: None,
         span_id: Some(payload.span_id.clone()),
         provider_item_id: payload.provider_item_id.clone(),
         speaker_id: payload.speaker_id.clone(),
@@ -4997,6 +5005,7 @@ fn asr_payload_revision_meta(payload: &events::AsrSpanRevisionPayload) -> AsrRev
         initial_speaker: None,
         split_turn: None,
         promoted_interim: false,
+        speaker_timeline_id: None,
         span_id: Some(payload.span_id.clone()),
         provider_item_id: payload.provider_item_id.clone(),
         speaker_id: payload.speaker_id.clone(),
@@ -5109,6 +5118,7 @@ impl ProviderReceipts {
                         &extractions,
                         &graph_updates,
                         false,
+                        None,
                     );
                     if recovered {
                         flush_pending_now(ctx, &extractions, &graph_updates);
@@ -7046,6 +7056,7 @@ pub(crate) fn run_speech_processor_diarization_only(
                         &final_span_id,
                         None,
                         None,
+                        None,
                     );
                     let _ = shared
                         .app_handle
@@ -7674,6 +7685,17 @@ fn deepgram_span_id(source: &str, connection: u64, start: f64) -> String {
     format!("{id}:connection-{connection}")
 }
 
+fn deepgram_speaker_timeline_id(source: &str, connection: u64) -> Option<String> {
+    (connection != 0).then(|| format!("{source}:connection-{connection}"))
+}
+
+fn deepgram_speaker_id(base_id: String, connection: u64) -> String {
+    if connection == 0 {
+        return base_id;
+    }
+    format!("{base_id}:connection-{connection}")
+}
+
 /// A retained "highest-revision-seen" interim for a span that has not yet
 /// received a final (audio-graph-e70e). `run_deepgram_event_receiver`'s
 /// interim path never persists anything receiver-side — this struct is the
@@ -7883,7 +7905,9 @@ fn promote_pending_interim(
         let final_segment = TranscriptSegment {
             id: uuid::Uuid::new_v4().to_string(),
             source_id: source_id.clone(),
-            speaker_id: speaker_from_deepgram.clone(),
+            speaker_id: speaker_from_deepgram
+                .clone()
+                .map(|label| deepgram_speaker_id(label, connection)),
             speaker_label: speaker_from_deepgram,
             text,
             start_time: start,
@@ -7907,6 +7931,7 @@ fn promote_pending_interim(
                 supersedes,
                 raw_event_ref: Some("deepgram.results.interim-promoted".to_string()),
                 promoted_interim: true,
+                speaker_timeline_id: deepgram_speaker_timeline_id(&source_id, connection),
                 ..AsrRevisionMeta::default()
             },
         );
@@ -7975,7 +8000,9 @@ fn promote_pending_interim(
         let final_run_segment = TranscriptSegment {
             id: uuid::Uuid::new_v4().to_string(),
             source_id: source_id.clone(),
-            speaker_id: speaker_from_deepgram.clone(),
+            speaker_id: speaker_from_deepgram
+                .clone()
+                .map(|label| deepgram_speaker_id(label, connection)),
             speaker_label: speaker_from_deepgram,
             text: run_text,
             start_time: run_start,
@@ -7999,6 +8026,7 @@ fn promote_pending_interim(
                 supersedes: run_supersedes,
                 raw_event_ref: Some(format!("deepgram.results.interim-promoted:run{run_index}")),
                 promoted_interim: true,
+                speaker_timeline_id: deepgram_speaker_timeline_id(&source_id, connection),
                 ..AsrRevisionMeta::default()
             },
         );
@@ -8346,7 +8374,7 @@ fn run_deepgram_event_receiver(
                     let interim_speaker_id = words
                         .first()
                         .and_then(|w| w.speaker)
-                        .map(|raw| format!("deepgram-{raw}"));
+                        .map(|raw| deepgram_speaker_id(format!("deepgram-{raw}"), connection));
                     log::debug!(
                         "Deepgram: interim transcript metadata provider=deepgram span_id={} revision={} confidence={:.3} speaker_present={}",
                         span_id,
@@ -8478,7 +8506,9 @@ fn run_deepgram_event_receiver(
                     let final_segment = TranscriptSegment {
                         id: uuid::Uuid::new_v4().to_string(),
                         source_id: source_id.clone(),
-                        speaker_id: speaker_from_deepgram.clone(),
+                        speaker_id: speaker_from_deepgram
+                            .clone()
+                            .map(|label| deepgram_speaker_id(label, connection)),
                         speaker_label: speaker_from_deepgram,
                         text: text.clone(),
                         start_time: start,
@@ -8511,6 +8541,9 @@ fn run_deepgram_event_receiver(
                             supersedes,
                             recovery_turn: paired_turn.clone(),
                             raw_event_ref: Some("deepgram.results.final".to_string()),
+                            speaker_timeline_id: deepgram_speaker_timeline_id(
+                                &source_id, connection,
+                            ),
                             ..AsrRevisionMeta::default()
                         },
                     ) {
@@ -8627,7 +8660,9 @@ fn run_deepgram_event_receiver(
                         let final_run_segment = TranscriptSegment {
                             id: uuid::Uuid::new_v4().to_string(),
                             source_id: source_id.clone(),
-                            speaker_id: speaker_from_deepgram.clone(),
+                            speaker_id: speaker_from_deepgram
+                                .clone()
+                                .map(|label| deepgram_speaker_id(label, connection)),
                             speaker_label: speaker_from_deepgram,
                             text: run_text,
                             start_time: run_start,
@@ -8661,6 +8696,9 @@ fn run_deepgram_event_receiver(
                                 revision_number: Some(run_revision_number),
                                 supersedes: run_supersedes,
                                 split_turn: split_turn.clone(),
+                                speaker_timeline_id: deepgram_speaker_timeline_id(
+                                    &source_id, connection,
+                                ),
                                 raw_event_ref: Some(format!(
                                     "deepgram.results.final:run{run_index}"
                                 )),
@@ -8769,6 +8807,10 @@ fn run_deepgram_event_receiver(
             } => reconnect_status.reconnecting(&ctx.pipeline_status, reason, backoff_secs),
             DeepgramEvent::Reconnected { audio_frames } => {
                 connection += 1;
+                // Retained interims from the previous socket were published
+                // above, before its speaker-cap assignments are reset.
+                speaker_map.clear();
+                last_speaker = 0;
                 // Deepgram timestamps refer to the mono 16 kHz PCM stream.
                 // A rounded provider end can overshoot the exact sample clock.
                 offset = previous_end.max(
@@ -13743,6 +13785,8 @@ mod tests_status {
     #[test]
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn deepgram_reconnect_preserves_final_timeline_and_identity() {
+        use crate::identity::{ClusterRef, ManualEdit};
+
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -13784,6 +13828,28 @@ mod tests_status {
             ]
         );
         assert_ne!(finals[0].span_id, finals[3].span_id);
+        assert_eq!(finals[0].speaker_id.as_deref(), Some("Speaker 0"));
+        assert_eq!(finals[0].speaker_id, finals[2].speaker_id);
+        assert_ne!(finals[0].speaker_id, finals[3].speaker_id);
+        assert_eq!(finals[3].speaker_id, finals[4].speaker_id);
+        assert_eq!(finals[3].speaker_label.as_deref(), Some("Speaker 0"));
+        let (original, replacement) = {
+            let timeline = app.speaker_timeline.lock().unwrap();
+            let cluster = |span_id: &str| {
+                let span = timeline
+                    .latest_spans
+                    .iter()
+                    .find(|span| span.basis_asr_span_ids.iter().any(|id| id == span_id))
+                    .expect("diarization span for persisted transcript");
+                ClusterRef::origin(span).expect("provider speaker cluster")
+            };
+            let original = cluster(&finals[0].span_id);
+            let replacement = cluster(&finals[3].span_id);
+            assert_eq!(original, cluster(&finals[2].span_id));
+            assert_eq!(replacement, cluster(&finals[4].span_id));
+            assert_ne!(original.timeline_id, replacement.timeline_id);
+            (original, replacement)
+        };
         for event in [finals[0], finals[3]] {
             assert!(events.iter().any(|e| !e.is_final
                 && e.span_id == event.span_id
@@ -13821,6 +13887,35 @@ mod tests_status {
                 .transcript_finals_refused,
             0
         );
+        let edit_speaker = |cluster, edit| {
+            super::emit_and_dispatch_speaker_relabel_batch(
+                &app,
+                &super::shared_test_app_handle(),
+                &session,
+                cluster,
+                edit,
+            )
+            .unwrap();
+        };
+        let displayed_labels = || {
+            let mut events = load_transcript_events(&session).unwrap();
+            crate::timeline::resolve_event_speakers(
+                &mut events,
+                &app.speaker_timeline.lock().unwrap(),
+            );
+            events
+                .into_iter()
+                .filter(|event| event.is_final)
+                .map(|event| event.speaker_label.unwrap())
+                .collect::<Vec<_>>()
+        };
+        edit_speaker(&original, ManualEdit::Name("Ada".into()));
+        assert_eq!(
+            displayed_labels(),
+            ["Ada", "Ada", "Ada", "Speaker 0", "Speaker 0"]
+        );
+        edit_speaker(&replacement, ManualEdit::Merge(original.clone()));
+        assert_eq!(displayed_labels(), ["Ada"; 5]);
         drain_app_writers(&app);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
@@ -19971,6 +20066,7 @@ mod tests_status {
             "aws_transcribe",
             &segment,
             "aws_transcribe:system-default:item-1",
+            None,
             Some("channel-0".to_string()),
             Some("aws.results[0]".to_string()),
             1_700_000_000_000,
@@ -20019,6 +20115,7 @@ mod tests_status {
                 "deepgram",
                 &segment,
                 "deepgram:system-default:1000-2000",
+                None,
                 None,
                 None,
                 1_700_000_000_000,
