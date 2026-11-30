@@ -3337,6 +3337,10 @@ fn observe_transcript_receipt(
     publication_id: u64,
     receipt: LiveTranscriptResult,
 ) -> bool {
+    let refused_final = payload.is_final
+        && receipt
+            .as_ref()
+            .is_err_and(|error| !save_confirmation_pending(error));
     {
         let ledger = transcript_ledger.lock().unwrap_or_else(|p| p.into_inner());
         if ledger.session_id != expected_session {
@@ -3344,13 +3348,19 @@ fn observe_transcript_receipt(
         }
         if let Some(status) = status {
             status.publish_if(|status| {
-                update_transcript_saving_status(
-                    status.transcript_saving_mut(),
-                    publication_id,
-                    &receipt,
-                )
+                let saving = status.transcript_saving_mut();
+                if refused_final {
+                    saving.transcript_finals_refused =
+                        saving.transcript_finals_refused.saturating_add(1);
+                    saving.transcript_captions_lost = true;
+                }
+                update_transcript_saving_status(saving, publication_id, &receipt) || refused_final
             });
         }
+    }
+    if refused_final {
+        log::warn!("transcript commit refused code=transcript_final_refused");
+        return false;
     }
     if !report_transcript_commit(receipt) {
         return false;
@@ -7654,6 +7664,16 @@ fn remap_deepgram_speaker(
     *last_speaker
 }
 
+/// A provider start is unique only within one socket. Keep the original
+/// first-connection ID format for existing consumers.
+fn deepgram_span_id(source: &str, connection: u64, start: f64) -> String {
+    let id = provider_start_span_id("deepgram", source, start);
+    if connection == 0 {
+        return id;
+    }
+    format!("{id}:connection-{connection}")
+}
+
 /// A retained "highest-revision-seen" interim for a span that has not yet
 /// received a final (audio-graph-e70e). `run_deepgram_event_receiver`'s
 /// interim path never persists anything receiver-side — this struct is the
@@ -7670,6 +7690,7 @@ fn remap_deepgram_speaker(
 /// updates (interim OR final) have genuinely stopped arriving does.
 #[derive(Debug, Clone)]
 struct PendingInterimSpan {
+    connection: u64,
     source_id: String,
     text: String,
     start: f64,
@@ -7834,6 +7855,7 @@ fn promote_pending_interim(
     graph_update_count: &Arc<AtomicU64>,
 ) {
     let PendingInterimSpan {
+        connection,
         source_id,
         text,
         start,
@@ -7922,13 +7944,13 @@ fn promote_pending_interim(
         let run_span_id = if is_first_run {
             span_id.clone()
         } else {
-            let mut candidate = provider_start_span_id("deepgram", &source_id, run_start);
+            let mut candidate = deepgram_span_id(&source_id, connection, run_start);
             let mut ms_bump: i64 = 0;
             while used_span_ids.contains(&candidate) {
                 ms_bump += 1;
-                candidate = provider_start_span_id(
-                    "deepgram",
+                candidate = deepgram_span_id(
                     &source_id,
+                    connection,
                     run_start + (ms_bump as f64) / 1000.0,
                 );
             }
@@ -7986,6 +8008,7 @@ fn promote_pending_interim(
 /// Flux lifecycle messages can be the only source of transcript text. Track
 /// an observed turn for messages without provider identity or audio offsets.
 struct FluxTurnClock {
+    minimum_time: f64,
     origin: Instant,
     connection: uuid::Uuid,
     active: HashMap<String, FluxSpan>,
@@ -7999,6 +8022,7 @@ struct FluxSpan {
 impl Default for FluxTurnClock {
     fn default() -> Self {
         Self {
+            minimum_time: 0.0,
             origin: Instant::now(),
             connection: uuid::Uuid::new_v4(),
             active: HashMap::new(),
@@ -8025,7 +8049,7 @@ impl FluxTurnClock {
         if matches!(turn.kind, events::TurnEventKind::TurnResumed) && turn.text.is_none() {
             return None;
         }
-        let now = self.origin.elapsed().as_secs_f64();
+        let now = self.origin.elapsed().as_secs_f64().max(self.minimum_time);
         // A provider index identifies a turn only within this connection. Late
         // index/offset metadata cannot change the ID of an already published span.
         if matches!(turn.kind, events::TurnEventKind::SpeechStarted)
@@ -8162,6 +8186,9 @@ fn run_deepgram_event_receiver(
 
     let mut saved_speech_final: Option<TurnEventInput> = None;
     let mut flux = FluxTurnClock::default();
+    let mut connection = 0;
+    let mut offset = 0.0_f64;
+    let mut previous_end = 0.0_f64;
 
     let ctx = shared_to_transcript_context(
         shared,
@@ -8192,7 +8219,7 @@ fn run_deepgram_event_receiver(
         // bounded wait, followed by the caller dropping the client), so
         // waiting for `RecvTimeoutError::Disconnected` cannot hang.
         let event = match event_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(ev) => ev,
+            Ok(ev) => Some(ev),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 // audio-graph-e70e review follow-up: promote any pending
                 // interim that has gone `PENDING_INTERIM_MAX_AGE_SECS`
@@ -8231,9 +8258,34 @@ fn run_deepgram_event_receiver(
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 log::info!("Deepgram event receiver: event channel disconnected, exiting");
-                break;
+                None
             }
         };
+        // An accepted replacement or a closed channel guarantees that the
+        // old socket cannot finalize another interim. Publish its retained
+        // tail in audio order before admitting anything from the replacement.
+        if matches!(event, None | Some(DeepgramEvent::Reconnected { .. })) {
+            receipts.publish();
+            let mut remaining_pending: Vec<(String, PendingInterimSpan)> =
+                pending_interims_by_span.drain().collect();
+            remaining_pending.sort_by(|(_, a), (_, b)| a.start.total_cmp(&b.start));
+            for (stale_span_id, stale_pending) in remaining_pending {
+                promote_pending_interim(
+                    stale_span_id,
+                    stale_pending,
+                    &ctx,
+                    &mut revision_numbers_by_span,
+                    &mut speaker_map,
+                    &mut last_speaker,
+                    max_speakers,
+                    &mut asr_count,
+                    &mut diarization_count,
+                    &extraction_count,
+                    &graph_update_count,
+                );
+            }
+        }
+        let Some(event) = event else { break };
 
         if !matches!(
             &event,
@@ -8254,11 +8306,19 @@ fn run_deepgram_event_receiver(
                 speech_final,
                 start,
                 duration,
-                words,
+                mut words,
             } => {
+                // Match the paired SpeechFinal event's addition order exactly.
+                let end_time = offset + (start + duration);
+                let start = offset + start;
+                previous_end = previous_end.max(end_time);
+                for word in &mut words {
+                    word.start += offset;
+                    word.end += offset;
+                    previous_end = previous_end.max(word.end);
+                }
                 let source_id = source_hint_or_fallback(&source_id_hint, "deepgram-stream");
-                let end_time = start + duration;
-                let span_id = provider_start_span_id("deepgram", &source_id, start);
+                let span_id = deepgram_span_id(&source_id, connection, start);
 
                 saved_speech_final = None;
                 let paired_turn = speech_final.then(|| TurnEventInput {
@@ -8304,6 +8364,7 @@ fn run_deepgram_event_receiver(
                     pending_interims_by_span.insert(
                         span_id.clone(),
                         PendingInterimSpan {
+                            connection,
                             source_id: source_id.clone(),
                             text: text.clone(),
                             start,
@@ -8531,14 +8592,13 @@ fn run_deepgram_event_receiver(
                         let run_span_id = if is_first_run {
                             span_id.clone()
                         } else {
-                            let mut candidate =
-                                provider_start_span_id("deepgram", &source_id, run_start);
+                            let mut candidate = deepgram_span_id(&source_id, connection, run_start);
                             let mut ms_bump: i64 = 0;
                             while used_span_ids.contains(&candidate) {
                                 ms_bump += 1;
-                                candidate = provider_start_span_id(
-                                    "deepgram",
+                                candidate = deepgram_span_id(
                                     &source_id,
+                                    connection,
                                     run_start + (ms_bump as f64) / 1000.0,
                                 );
                             }
@@ -8621,6 +8681,9 @@ fn run_deepgram_event_receiver(
                 confidence,
                 turn_index,
             } => {
+                let start = start.map(|t| offset + t);
+                let end = end.map(|t| offset + t);
+                previous_end = previous_end.max(end.or(start).unwrap_or_default());
                 let normalized_kind = match kind {
                     DeepgramTurnKind::SpeechStarted | DeepgramTurnKind::StartOfTurn => {
                         events::TurnEventKind::SpeechStarted
@@ -8658,6 +8721,7 @@ fn run_deepgram_event_receiver(
                     let accepted = flux
                         .revision(&turn, &mut revision_numbers_by_span)
                         .is_some_and(|revision| {
+                            previous_end = previous_end.max(revision.end_time);
                             let final_count = u64::from(revision.is_final);
                             let accepted = emit_provider_span_revision_payload(
                                 revision,
@@ -8682,7 +8746,7 @@ fn run_deepgram_event_receiver(
             DeepgramEvent::Error {
                 message: diagnostic,
             } => {
-                log::warn!("Deepgram event receiver: error diagnostic={diagnostic}");
+                log::error!("Deepgram event receiver: error diagnostic={diagnostic}");
                 emit_terminal_streaming_asr_error(&ctx, diagnostic);
             }
             DeepgramEvent::Disconnected => {
@@ -8703,46 +8767,18 @@ fn run_deepgram_event_receiver(
                 backoff_secs,
                 ..
             } => reconnect_status.reconnecting(&ctx.pipeline_status, reason, backoff_secs),
-            DeepgramEvent::Reconnected => {
+            DeepgramEvent::Reconnected { audio_frames } => {
+                connection += 1;
+                // Deepgram timestamps refer to the mono 16 kHz PCM stream.
+                // A rounded provider end can overshoot the exact sample clock.
+                offset = previous_end.max(
+                    audio_frames as f64
+                        / f64::from(crate::audio::pipeline::PROCESSED_AUDIO_SAMPLE_RATE_HZ),
+                );
+                flux.minimum_time = offset;
                 reconnect_status.reconnected(&ctx.pipeline_status, asr_count);
             }
         }
-    }
-
-    receipts.publish();
-
-    // audio-graph-e70e: the event channel has disconnected (session end) —
-    // promote every span still waiting on a final that will now never
-    // arrive, sorted by start time for deterministic ordering, so words that
-    // only ever received interims are not silently dropped from the
-    // session's transcript record. Must run BEFORE `flush_pending_now`
-    // below: each promotion enqueues a coalesced extraction submission
-    // (`emit_transcript_and_extract_with_meta` -> `coalesce_submit`), and
-    // that flush call is what drains the coalescing buffer one last time
-    // before this thread exits.
-    let mut remaining_pending: Vec<(String, PendingInterimSpan)> =
-        pending_interims_by_span.drain().collect();
-    remaining_pending.sort_by(|(_, a), (_, b)| a.start.total_cmp(&b.start));
-    if !remaining_pending.is_empty() {
-        log::info!(
-            "Deepgram event receiver: promoting {} interim-only span(s) with no final at session end",
-            remaining_pending.len(),
-        );
-    }
-    for (stale_span_id, stale_pending) in remaining_pending {
-        promote_pending_interim(
-            stale_span_id,
-            stale_pending,
-            &ctx,
-            &mut revision_numbers_by_span,
-            &mut speaker_map,
-            &mut last_speaker,
-            max_speakers,
-            &mut asr_count,
-            &mut diarization_count,
-            &extraction_count,
-            &graph_update_count,
-        );
     }
 
     // Flush any coalesced batch so the final utterance before stop reaches the graph.
@@ -13659,6 +13695,138 @@ mod tests_status {
     }
 
     #[test]
+    fn transcript_conflicts_warn_and_count_only_refused_finals() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("final-conflict");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let submit = |payload| {
+            super::record_asr_span_revision_event_and_observe_projection(
+                Some(&app.status),
+                &app.transcript_ledger,
+                &app.transcript_event_writer,
+                &app.projection_schedulers,
+                None,
+                &payload,
+            )
+        };
+        assert!(submit(projection_asr_payload("fixture", 1, "0", true)));
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        assert!(!submit(projection_asr_payload("fixture", 1, "1", false)));
+        assert_eq!(
+            app.status
+                .snapshot()
+                .transcript_saving()
+                .transcript_finals_refused,
+            0
+        );
+        assert!(!submit(projection_asr_payload("fixture", 1, "1", true)));
+        let snapshot = app.status.snapshot();
+        assert_eq!(snapshot.transcript_saving().transcript_finals_refused, 1);
+        assert!(snapshot.transcript_saving().transcript_captions_lost);
+        assert_eq!(
+            capture
+                .finish()
+                .iter()
+                .filter(|record| record.level == log::Level::Warn
+                    && record.message == "transcript commit refused code=transcript_final_refused")
+                .count(),
+            1
+        );
+        drain_app_writers(&app);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn deepgram_reconnect_preserves_final_timeline_and_identity() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("reconnect-timeline");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let wire = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::asr::deepgram::reconnect_transcript_fixture());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for event in wire {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        super::run_deepgram_event_receiver(
+            rx,
+            moonshine_shared_for_app(&app, super::shared_test_app_handle()),
+            moonshine_speech_config(dir.clone()),
+            Arc::new(RwLock::new(Some("fixture".into()))),
+            0,
+            false,
+        );
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let finals: Vec<_> = events.iter().filter(|e| e.is_final).collect();
+        assert_eq!(
+            finals
+                .iter()
+                .map(|e| (e.start_time, e.end_time))
+                .collect::<Vec<_>>(),
+            [
+                (0., 0.25),
+                (1., 1.25),
+                (1.71875, 1.96875),
+                (2., 2.25),
+                (2.5, 2.75)
+            ]
+        );
+        assert_ne!(finals[0].span_id, finals[3].span_id);
+        for event in [finals[0], finals[3]] {
+            assert!(events.iter().any(|e| !e.is_final
+                && e.span_id == event.span_id
+                && e.revision_number + 1 == event.revision_number));
+        }
+        let session = app.current_session_id();
+        let basis = crate::projections::ProjectionBasis::from_transcript_events(&[
+            finals[0].clone(),
+            finals[1].clone(),
+            finals[2].clone(),
+        ]);
+        for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+            let job = ProjectionJob {
+                id: "fixture".into(),
+                session_id: session.clone(),
+                kind,
+                basis: basis.clone(),
+                priority: crate::projections::ProjectionPriority::Realtime,
+                queued_at_ms: 1,
+            };
+            let patch = test_projection_patch(&job, 1, super::current_unix_millis());
+            let applied = app
+                .projection_runtime_handle()
+                .apply_runtime_projection_patch(&session, &basis, patch)
+                .unwrap();
+            assert!(matches!(
+                applied.basis_currency_at_apply,
+                crate::projections::AppliedBasisCurrency::AppendedTail { .. }
+            ));
+        }
+        assert_eq!(
+            app.status
+                .snapshot()
+                .transcript_saving()
+                .transcript_finals_refused,
+            0
+        );
+        drain_app_writers(&app);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn deepgram_nova_and_flux_turn_text_reach_the_listener_only_after_a_receipt() {
         let _lock = crate::sessions::TEST_HOME_LOCK
@@ -13936,7 +14104,7 @@ mod tests_status {
                 },
                 Event::Disconnected,
                 reconnecting(),
-                Event::Reconnected,
+                Event::Reconnected { audio_frames: 0 },
             ]),
             unavailable
         );
@@ -13996,7 +14164,7 @@ mod tests_status {
                 Event::Disconnected,
                 reconnecting(),
                 final_transcript(0.0),
-                Event::Reconnected
+                Event::Reconnected { audio_frames: 0 }
             ]),
             StageStatus::Running { processed_count: 1 }
         ));
@@ -14006,7 +14174,7 @@ mod tests_status {
                 Event::Error {
                     message: unavailable.clone()
                 },
-                Event::Reconnected,
+                Event::Reconnected { audio_frames: 0 },
                 final_transcript(1.0),
             ]),
             unavailable
@@ -15387,7 +15555,8 @@ mod tests_status {
             capture
                 .finish()
                 .iter()
-                .any(|record| record.message == "transcript commit refused: WriterAbsent")
+                .any(|record| record.level == log::Level::Warn
+                    && record.message == "transcript commit refused code=transcript_final_refused")
         );
         assert_eq!(
             app.status
@@ -15395,6 +15564,13 @@ mod tests_status {
                 .transcript_saving()
                 .transcript_not_saving,
             Some(events::TranscriptSavingFailure::WriterAbsent)
+        );
+        assert_eq!(
+            app.status
+                .snapshot()
+                .transcript_saving()
+                .transcript_finals_refused,
+            1
         );
         assert!(app.transcript_buffer.read().unwrap().is_empty());
         let ledger = app.transcript_ledger.lock().unwrap();

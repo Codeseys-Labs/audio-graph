@@ -98,7 +98,11 @@ pub enum DeepgramEvent {
     },
     /// The client successfully re-established the WebSocket after a disconnect.
     #[serde(rename = "reconnected")]
-    Reconnected,
+    Reconnected {
+        /// PCM frames retired before this connection, excluding its queued backlog.
+        #[serde(skip)]
+        audio_frames: u64,
+    },
     /// A provider-native turn lifecycle signal from Nova endpointing/VAD or
     /// Flux conversational turn detection.
     #[serde(rename = "turn")]
@@ -312,6 +316,29 @@ const KEEPALIVE_PAYLOAD: &str = r#"{"type":"KeepAlive"}"#;
 const DEEPGRAM_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(900);
 const DEEPGRAM_STOP_BUDGET: Duration =
     DEEPGRAM_CLOSE_DRAIN_TIMEOUT.saturating_add(Duration::from_millis(500));
+
+#[cfg(feature = "wdio-e2e")]
+pub(crate) mod reconnect_test_hook {
+    use std::sync::{Arc, Mutex, Weak};
+    use tokio::sync::Notify;
+
+    static ACTIVE_SOCKET: Mutex<Weak<Notify>> = Mutex::new(Weak::new());
+
+    pub(super) fn arm() -> Arc<Notify> {
+        let signal = Arc::new(Notify::new());
+        *ACTIVE_SOCKET.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&signal);
+        signal
+    }
+
+    #[tauri::command]
+    pub(crate) fn force_deepgram_reconnect() -> Result<(), &'static str> {
+        let signal = std::mem::take(&mut *ACTIVE_SOCKET.lock().unwrap_or_else(|p| p.into_inner()))
+            .upgrade()
+            .ok_or("no_active_deepgram_socket")?;
+        signal.notify_one();
+        Ok(())
+    }
+}
 
 enum AudioCmd {
     /// Raw i16 LE PCM bytes ready to send as a binary frame.
@@ -1227,6 +1254,7 @@ async fn session_task_with_backoff(
     let mut socket = Some((initial_writer, initial_reader));
     let mut reconnect_attempts: u32 = 0;
     let flux = uses_flux_endpoint(&config.model);
+    let mut audio_frames = 0_u64;
     let mut reopened = false;
     let mut answers_pings = false;
     let write_guard = AsrWsWriteGuard::new("asr.deepgram", config.content_egress_policy);
@@ -1238,6 +1266,7 @@ async fn session_task_with_backoff(
         }
 
         let mut ready_at = (!flux).then(&now);
+        let connection_start = audio_frames;
         let on_flux_connected = flux.then_some(|| {
             if stop_signal.reason().is_some() {
                 return;
@@ -1246,7 +1275,9 @@ async fn session_task_with_backoff(
             connected.store(true, Ordering::SeqCst);
             disconnected_emitted.store(false, Ordering::SeqCst);
             let _ = event_tx.send(if reopened {
-                DeepgramEvent::Reconnected
+                DeepgramEvent::Reconnected {
+                    audio_frames: connection_start,
+                }
             } else {
                 DeepgramEvent::Connected
             });
@@ -1266,6 +1297,7 @@ async fn session_task_with_backoff(
             Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
             on_flux_connected,
             &mut answers_pings,
+            &mut audio_frames,
         )
         .await;
         // An abandoned frame must never be flushed on the next connection.
@@ -1406,7 +1438,7 @@ async fn session_task_with_backoff(
                             if !flux {
                                 connected.store(true, Ordering::SeqCst);
                                 disconnected_emitted.store(false, Ordering::SeqCst);
-                                let _ = event_tx.send(DeepgramEvent::Reconnected);
+                                let _ = event_tx.send(DeepgramEvent::Reconnected { audio_frames });
                             }
                             break true;
                         }
@@ -1538,6 +1570,7 @@ async fn run_io(
         Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
         None::<fn()>,
         &mut false,
+        &mut 0,
     )
     .await
 }
@@ -1554,11 +1587,14 @@ async fn run_io_with_keepalive_interval(
     keepalive_interval: Duration,
     mut on_flux_connected: Option<impl FnOnce()>,
     answers_pings: &mut bool,
+    audio_frames: &mut u64,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let write_guard = write_guard.interruptible(stop_signal);
     let mut peer = super::transport::PeerLiveness::learn_control_pong(answers_pings);
+    #[cfg(feature = "wdio-e2e")]
+    let forced_drop = reconnect_test_hook::arm();
     let mut last_outbound = tokio::time::Instant::now();
     let setup_wait = stop_signal.wait_for_stop_or_timeout(super::SESSION_SETUP_TIMEOUT);
     tokio::pin!(setup_wait);
@@ -1568,6 +1604,14 @@ async fn run_io_with_keepalive_interval(
         // accepts, leave audio in the existing capped queue across reconnects.
         // Stop sets the shared latch before enqueueing its command.
         let awaiting_flux = on_flux_connected.is_some();
+        let read = reader.next();
+        #[cfg(feature = "wdio-e2e")]
+        let read = async {
+            tokio::select! {
+                frame = read => frame,
+                _ = forced_drop.notified() => Some(Err(tungstenite::Error::ConnectionClosed)),
+            }
+        };
         tokio::select! {
             _ = &mut setup_wait, if awaiting_flux => break,
             // Provider keepalive: Deepgram expects this as a text frame during
@@ -1584,7 +1628,7 @@ async fn run_io_with_keepalive_interval(
                     {
                         let policy_blocked = e.is_policy_blocked();
                         let message = websocket_write_error(&e);
-                        log::error!("Deepgram: failed to send keepalive: {message}");
+                        log::warn!("Deepgram: failed to send keepalive: {message}");
                         return if policy_blocked {
                             DisconnectKind::PolicyBlocked(message)
                         } else {
@@ -1611,6 +1655,9 @@ async fn run_io_with_keepalive_interval(
                         // (`openai_realtime::write_audio_cmd`). Do NOT add replay to
                         // this client without moving the decrement past the write, or
                         // the replayed chunk will be double-decremented.
+                        // The next socket starts after this chunk even if its write
+                        // fails. An ambiguous write is retired, never replayed.
+                        *audio_frames += (pcm_bytes.len() / size_of::<i16>()) as u64;
                         pending_chunks.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                         if let Err(e) = write_guard
                             .send_binary(writer, AsrTransportPayloadKind::Audio, pcm_bytes)
@@ -1618,7 +1665,7 @@ async fn run_io_with_keepalive_interval(
                         {
                             let policy_blocked = e.is_policy_blocked();
                             let message = websocket_write_error(&e);
-                            log::error!("Deepgram: failed to send audio: {message}");
+                            log::warn!("Deepgram: failed to send audio: {message}");
                             return if policy_blocked {
                                 DisconnectKind::PolicyBlocked(message)
                             } else {
@@ -1687,7 +1734,7 @@ async fn run_io_with_keepalive_interval(
             }
 
             // Reader side: inbound frame from Deepgram.
-            incoming = peer.read_or_probe(reader.next(), !awaiting_flux) => {
+            incoming = peer.read_or_probe(read, !awaiting_flux) => {
                 let Some(result) = incoming else {
                     if let Err(message) = peer.probe(write_guard.send_ping(writer, super::transport::PROBE_PAYLOAD.to_vec())).await {
                         return DisconnectKind::NetworkError(message);
@@ -1741,7 +1788,7 @@ async fn run_io_with_keepalive_interval(
                     }
                     Err(e) => {
                         let message = websocket_error(&e);
-                        log::error!("Deepgram: WebSocket read error: {message}");
+                        log::warn!("Deepgram: WebSocket read error: {message}");
                         return DisconnectKind::NetworkError(message);
                     }
                 }
@@ -2235,11 +2282,134 @@ fn f32_to_i16_le_bytes(samples: &[f32]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) use tests::reconnect_transcript_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[path = "stop_drain.rs"]
     mod stop_drain;
+
+    #[cfg(feature = "wdio-e2e")]
+    #[tokio::test]
+    async fn wdio_command_disconnects_only_the_current_socket() {
+        let (ready, sent) = tokio::sync::oneshot::channel();
+        let (url, server) = ws_fixture::spawn_server(move |mut peer| async move {
+            assert!(matches!(peer.next().await, Some(Ok(Message::Binary(_)))));
+            ready.send(()).unwrap();
+            let _ = peer.next().await;
+        })
+        .await;
+        let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+        let (audio, mut queue) = tokio_mpsc::unbounded_channel();
+        audio.send(AudioCmd::Chunk(vec![0; 2])).unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let worker = tokio::spawn(async move {
+            run_io(
+                &mut writer,
+                &mut reader,
+                &mut queue,
+                &tx,
+                &AsrSessionStop::default(),
+                &Arc::new(1.into()),
+                &AsrWsWriteGuard::new(
+                    "asr.deepgram",
+                    crate::asr::ProviderContentEgressPolicy::allow(),
+                ),
+            )
+            .await
+        });
+        sent.await.unwrap();
+        reconnect_test_hook::force_deepgram_reconnect().unwrap();
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_secs(3), worker).await.unwrap().unwrap(),
+            DisconnectKind::NetworkError(message) if message == websocket_diagnostic(Code::NetworkUnreachable))
+        );
+        assert_eq!(
+            reconnect_test_hook::force_deepgram_reconnect(),
+            Err("no_active_deepgram_socket")
+        );
+        server.await.unwrap();
+    }
+
+    /// Two sockets each start their provider clock at zero. The first carries
+    /// two seconds of PCM, including silence after its last result.
+    pub(crate) async fn reconnect_transcript_fixture() -> Vec<DeepgramEvent> {
+        use ws_fixture::ServerStep;
+        fn result(start: f64, is_final: bool, token: u8) -> ServerStep {
+            ServerStep::send_text(
+                serde_json::json!({
+                    "type":"Results", "is_final":is_final, "start":start, "duration":0.25,
+                    "channel":{"alternatives":[{"transcript":token.to_string(),"words":[]}]}
+                })
+                .to_string(),
+            )
+        }
+        let (initial, first) = ws_fixture::spawn_scripted_server(vec![
+            ServerStep::expect_binary(vec![0; 64000]),
+            result(0., false, 1),
+            result(0., true, 1),
+            result(1., true, 2),
+            result(1.71875, false, 5),
+            ServerStep::send_close(),
+        ])
+        .await;
+        let (next, second) = ws_fixture::spawn_scripted_server(vec![
+            ServerStep::expect_binary(vec![0; 32000]),
+            result(0., false, 3),
+            result(0., true, 3),
+            result(0.5, true, 4),
+            ServerStep::expect_binary(Vec::new()),
+            ServerStep::send_close(),
+        ])
+        .await;
+        let (writer, reader) = ws_fixture::connect_client(&initial).await.split();
+        let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let pending_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        audio_tx.send(AudioCmd::Chunk(vec![0; 64000])).unwrap();
+        let worker = tokio::spawn(session_task_with_backoff(
+            DeepgramSessionCtx {
+                writer,
+                reader,
+                audio_rx,
+                config: test_config("nova-3"),
+                event_tx,
+                connected: Arc::new(AtomicBool::new(true)),
+                stop_signal: Arc::new(AsrSessionStop::default()),
+                disconnected_emitted: Arc::new(AtomicBool::new(false)),
+                pending_chunks: pending_chunks.clone(),
+                reconnect_opener: Some(Arc::new(move |_| {
+                    let url = next.clone();
+                    Box::pin(async move { Ok(ws_fixture::connect_client(&url).await.split()) })
+                })),
+                run_io_entries: None,
+            },
+            |_| Duration::ZERO,
+            tokio::time::Instant::now,
+        ));
+        let mut events = Vec::new();
+        let mut finals = 0;
+        while finals < 4 {
+            let event = recv_event(&event_rx, Duration::from_secs(3)).await;
+            if matches!(event, DeepgramEvent::Reconnecting { .. }) {
+                pending_chunks.fetch_add(1, Ordering::Relaxed);
+                audio_tx.send(AudioCmd::Chunk(vec![0; 32000])).unwrap();
+            }
+            finals += usize::from(matches!(
+                event,
+                DeepgramEvent::Transcript { is_final: true, .. }
+            ));
+            events.push(event);
+        }
+        audio_tx.send(AudioCmd::Stop).unwrap();
+        worker.await.unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        events.extend(event_rx.try_iter());
+        events
+    }
 
     #[test]
     fn exact_credit_exhaustion_is_terminal() {
@@ -2479,6 +2649,7 @@ mod tests {
                     keepalive_interval,
                     None::<fn()>,
                     &mut false,
+                    &mut 0,
                 )
                 .await;
                 let diagnostic = match disconnect {
@@ -3379,7 +3550,7 @@ mod tests {
                 backoff_secs: 2,
                 reason: AsrReconnectReason::ConnectionLost,
             },
-            DeepgramEvent::Reconnected,
+            DeepgramEvent::Reconnected { audio_frames: 0 },
             DeepgramEvent::Turn {
                 kind: DeepgramTurnKind::EndOfTurn,
                 text: Some("done".into()),
@@ -3711,6 +3882,7 @@ mod tests {
                     Duration::from_millis(20),
                     None::<fn()>,
                     &mut false,
+                    &mut 0,
                 )
                 .await
             }
@@ -4457,7 +4629,7 @@ mod tests {
         assert!(
             event_rx.try_iter().all(|event| !matches!(
                 event,
-                DeepgramEvent::Disconnected | DeepgramEvent::Reconnected
+                DeepgramEvent::Disconnected | DeepgramEvent::Reconnected { .. }
             )),
             "cancel during backoff must not emit duplicate Disconnected or Reconnected"
         );
@@ -4558,7 +4730,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn stalled_audio_write_reconnects_and_sends_only_the_next_chunk() {
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
         exercise_stalled_write(false).await;
+        let records = capture.finish();
+        assert!(records.iter().any(|r| r.level == log::Level::Warn
+            && r.message == "Deepgram: failed to send audio: runtime/network_unreachable"));
+        assert!(!records.iter().any(|r| r.level == log::Level::Error
+            && r.message.contains("failed to send audio")));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4632,7 +4810,7 @@ mod tests {
             assert_eq!(pending.load(Ordering::SeqCst), 0);
             assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected,
                 DeepgramEvent::Reconnecting { attempt: 1, reason: AsrReconnectReason::ConnectionLost, .. },
-                DeepgramEvent::Reconnected, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }]
+                DeepgramEvent::Reconnected { audio_frames: 524_288 }, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }]
                 if *message == websocket_diagnostic(Code::CapacityExhausted)));
         } else {
             assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected]));
@@ -4801,7 +4979,7 @@ mod tests {
             assert_eq!(pending.load(Ordering::SeqCst), 0);
             assert!(matches!(events.as_slice(), [
                 DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, .. },
-                DeepgramEvent::Reconnected, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }
+                DeepgramEvent::Reconnected { .. }, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }
             ] if *message == websocket_diagnostic(Code::CapacityExhausted)));
         } else {
             assert_eq!(pending.load(Ordering::SeqCst), 1);
@@ -4945,7 +5123,7 @@ mod tests {
         assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [
             DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, .. },
             DeepgramEvent::Advisory { message: refusal }, DeepgramEvent::Reconnecting { attempt: 2, .. },
-            DeepgramEvent::Reconnected, DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt, .. },
+            DeepgramEvent::Reconnected { .. }, DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt, .. },
             DeepgramEvent::Error { message: terminal }
         ] if *refusal == websocket_diagnostic(Code::RateLimited) && *attempt == next_attempt
             && *terminal == websocket_diagnostic(Code::CredentialRejected)));
@@ -5015,7 +5193,7 @@ mod tests {
         assert_eq!(
             events
                 .iter()
-                .filter(|event| matches!(event, DeepgramEvent::Reconnected))
+                .filter(|event| matches!(event, DeepgramEvent::Reconnected { .. }))
                 .count(),
             if accepted { budget } else { 0 }
         );
@@ -5088,7 +5266,7 @@ mod tests {
         let events: Vec<_> = event_rx.try_iter().collect();
         assert_fresh_outage(
             &events,
-            |event| matches!(event, DeepgramEvent::Reconnected),
+            |event| matches!(event, DeepgramEvent::Reconnected { .. }),
             |event| match event {
                 DeepgramEvent::Reconnecting { attempt, .. } => Some(*attempt),
                 _ => None,
@@ -5191,7 +5369,7 @@ mod tests {
             other => panic!("expected first Reconnecting event, got {other:?}"),
         }
         match recv_event(&event_rx, Duration::from_secs(3)).await {
-            DeepgramEvent::Reconnected => {}
+            DeepgramEvent::Reconnected { .. } => {}
             other => panic!("expected Reconnected event, got {other:?}"),
         }
         assert!(

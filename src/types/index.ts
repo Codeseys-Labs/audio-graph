@@ -731,6 +731,7 @@ export interface PipelineStatus extends PipelineStages {
     | "confirmation_delayed";
   transcript_crash_safety_unverified?: boolean;
   transcript_captions_lost?: boolean;
+  transcript_finals_refused?: number;
 }
 
 /** A capture that ended: see {@link PipelineStatus.last_ended}. */

@@ -54,6 +54,14 @@ VITE_WDIO_E2E=1 bun run tauri build --no-bundle --ci --config src-tauri/tauri.e2
 
 A cold build took 12 minutes on the E1 machine. Do not set `AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST` for this build: `build.rs` panics when it is set outside the debug profile. It is only for `cargo test` binaries.
 
+To exercise reconnect recovery at a chosen point during Deepgram transcription, call the test-build command once from the WebdriverIO driver:
+
+```ts
+await browser.tauri.execute(({ core }) => core.invoke("force_deepgram_reconnect"));
+```
+
+The command interrupts the current socket. The usual reconnect ladder opens its replacement. A call without an active socket returns `no_active_deepgram_socket`.
+
 ## 3. The kit
 
 The kit is the six files in the appendix plus a Python virtual environment. It lives in its own new directory under `%TEMP%`, outside the checkout, and can serve any number of runs. From the checkout root:

@@ -2212,6 +2212,7 @@ fn past_range_pending_span_ids_orders_by_start_ascending() {
         pending.insert(
             span_id,
             super::PendingInterimSpan {
+                connection: 0,
                 source_id: "src".to_string(),
                 text: format!("span at {start}"),
                 start,
