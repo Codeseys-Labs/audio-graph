@@ -305,6 +305,33 @@ fn graph_read_reports_each_unparseable_file_by_class() {
     });
 }
 
+#[cfg(windows)]
+#[test]
+fn graph_read_reports_a_refused_transcript_coordination_open_as_io() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    with_graph_read_session("graph-read-coordination-open-io", || {
+        let source = crate::user_data::resolve_transcript_events_path(GRAPH_READ_SESSION).unwrap();
+        let path = crate::persistence::canonical_durability::transcript_coordination_path(&source);
+        // Deny new opens without holding a byte-range lock. This exercises the
+        // coordination open error, separately from the retryable lock wait.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        assert_graph_read_fails(
+            GRAPH_READ_SESSION,
+            "ERROR",
+            "session_id=graph-read error_code=session_artifact_unreadable artifact_class=transcript_events reason=io",
+            unreadable_wire("transcript_events", "io"),
+        );
+        drop(held);
+        load_session_graph_artifact_impl(GRAPH_READ_SESSION.to_owned())
+            .expect("the same session reads after opens are allowed again");
+    });
+}
+
 #[test]
 fn graph_read_reports_a_file_the_system_refuses_as_io() {
     with_graph_read_session("graph-read-io", || {

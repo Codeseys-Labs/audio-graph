@@ -10,7 +10,7 @@ const runbook = readFileSync(runbookPath, "utf8").replaceAll("\r\n", "\n");
 const [, summarizer] = runbook.match(/<!-- kit: summarize\.ts -->\n```ts\n([\s\S]*?)\n```\n/);
 const busy = { error: "session_artifact_busy" };
 
-for (const [scenario, graph, result, missingLive = []] of [
+for (const [scenario, graph, result, missingLive = [], postStopGraph] of [
     ["busy between successful reads", [0, 2, 3, busy, 5], "pass"],
     ["decline across a gap", [0, 4, 5, busy, 4, 6], "fail"],
     ["actual zero", [0, 2, 3, 0, 5], "fail"],
@@ -22,6 +22,7 @@ for (const [scenario, graph, result, missingLive = []] of [
     ["missing live snapshot between reads", [0, 2, 3, 4, 5], "pass", [1]],
     ["missing live midpoint", [0, 2, 3, 4, 5], "not_testable", [2]],
     ["observed decline with missing live midpoint", [0, 2, 3, 2, 5], "fail", [2]],
+    ["missing post-stop graph after fully observed growth", [1, 2, 3, 4, 5], "pass", [], busy],
 ]) {
     test(`graph growth with ${scenario}`, (t) => {
         const dir = mkdtempSync(join(tmpdir(), "audio-graph-summary-"));
@@ -37,6 +38,13 @@ for (const [scenario, graph, result, missingLive = []] of [
             graph: missingLive.includes(index) ? busy : { nodes: index + 1 },
             materializedGraph: typeof count === "number" ? { nodes: count } : count,
         }));
+        if (postStopGraph) {
+            samples.push({
+                ...samples.at(-1),
+                stage: "post-stop+120s",
+                graph: postStopGraph,
+            });
+        }
         writeFileSync(join(dir, "evidence", "metrics.jsonl"), samples.map((s) => JSON.stringify(s)).join("\n"));
         const report = JSON.parse(execFileSync("bun", [script, dir], { encoding: "utf8" }));
         assert.equal(report.checks.e.result, result);

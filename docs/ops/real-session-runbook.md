@@ -1484,7 +1484,7 @@ console.log(
         b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
         c: { result: verdict(cOk), ...c },
         d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
-        e: { result: verdict(e.keptGrowing === false || e.liveNodes === 0 ? false : e.liveNodes === null ? null : e.keptGrowing), ...e },
+        e: { result: verdict(e.keptGrowing), ...e },
         f: { result: verdict(needs(f.toReadyMs !== null && f.lastSegmentSaved === true, stop, post(120))), ...f },
         g: { result: verdict(needs(gOk, post(120), relaunchRow)), ...g },
         h: { result: verdict(needs(hOk, post(120), logLive)), ...h },
