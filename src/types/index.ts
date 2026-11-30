@@ -2224,6 +2224,7 @@ export interface GraphNodeDraft {
 export type ProjectionOperation =
   | {
       type: "upsert_note";
+      speaker_refs?: NoteSpeakerRefs;
       id: string;
       title: string;
       body: string;
@@ -2363,6 +2364,28 @@ export interface ProjectionPatch {
   created_at_ms: number;
 }
 
+export interface NoteSpeakerAnchor {
+  source_id: string;
+  span_id: string;
+  transcript_segment_id?: string | null;
+  origin: ClusterRef;
+}
+export interface NoteSpeakerRef {
+  start: number;
+  end: number;
+  fallback: string;
+  k: string;
+  anchor: NoteSpeakerAnchor;
+}
+export interface NoteSpeakerRefs {
+  title?: NoteSpeakerRef[];
+  body?: NoteSpeakerRef[];
+}
+export interface NoteSpeakerLabelsEvent {
+  session_id: string;
+  speaker_revision: number;
+  labels: Record<string, string>;
+}
 /**
  * Mirrors Rust's `NoteBlock` (`src-tauri/src/projections.rs`, issue #255 /
  * ADR-0025 §2) — one addressable sub-note block with the same temporal
@@ -2373,6 +2396,7 @@ export interface ProjectionPatch {
  * "no stamp", never as meaningful time.
  */
 export interface NoteBlock {
+  speaker_refs?: NoteSpeakerRef[];
   block_id: string;
   text: string;
   valid_from_ms: number;
@@ -2380,6 +2404,7 @@ export interface NoteBlock {
 }
 
 export interface MaterializedNote {
+  title_speaker_refs?: NoteSpeakerRef[];
   id: string;
   title: string;
   body: string;
@@ -2981,6 +3006,7 @@ export interface LoadedSession {
  * `noteRevisionCounts` from. Fetched only when the Notes lens activates.
  */
 export interface SessionNotesArtifacts {
+  speaker_labels?: Record<string, string>;
   basis_unavailable?: ProjectionBasisUnavailable;
   notes: MaterializedNotes | null;
   projection_events: ProjectionPatch[];
@@ -3019,6 +3045,7 @@ export type SessionLensArtifactStatus =
  * ADR-0027 typed-manifest migration.
  */
 export interface SessionExportBundle {
+  notes_display?: { id: string; title: string; body: string }[];
   basis_unavailable?: ProjectionBasisUnavailable;
   projection_notice?: { en: string; pt: string };
   /** Bundle schema version; bump when the bundle shape changes. */
@@ -3561,6 +3588,12 @@ export interface AudioGraphStore {
   sessionTranscriptEvents: TranscriptEvent[];
   sessionProjectionEvents: ProjectionPatch[];
   materializedNotes: MaterializedNotes | null;
+  noteSpeakerLabels: {
+    sessionId: string;
+    speakerRevision: number;
+    labels: Record<string, string>;
+  } | null;
+  setNoteSpeakerLabels: (event: NoteSpeakerLabelsEvent) => void;
   materializedProjectionGraph: MaterializedGraph | null;
   /** Status of the Notes lens's own artifact fetch (seed audio-graph-4fa5
    * deliverable a) — see {@link SessionLensArtifactStatus}. */

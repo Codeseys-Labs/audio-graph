@@ -323,6 +323,7 @@ mod tests {
                 summarized_through_revision: None,
             },
             operations: vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-1".into(),
                 title: "Fixture".into(),
                 body: "Strict reader fixture".into(),

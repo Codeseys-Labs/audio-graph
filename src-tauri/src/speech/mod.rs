@@ -173,6 +173,9 @@ fn session_generation_is_current(
 }
 
 trait DiarizationEventSink {
+    fn note_labels_app(&self) -> Option<&AppHandle> {
+        None
+    }
     fn emit_diarization_span_revision(&self, payload: &events::DiarizationSpanRevisionPayload);
     fn emit_graph_delta(&self, delta: &GraphDelta);
     fn emit_graph_update(&self, snapshot: &GraphSnapshot);
@@ -183,6 +186,9 @@ struct TauriDiarizationEventSink<'a> {
 }
 
 impl DiarizationEventSink for TauriDiarizationEventSink<'_> {
+    fn note_labels_app(&self) -> Option<&AppHandle> {
+        Some(self.app_handle)
+    }
     fn emit_diarization_span_revision(&self, payload: &events::DiarizationSpanRevisionPayload) {
         events::emit_or_log(
             self.app_handle,
@@ -687,7 +693,23 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
             log::warn!("Speaker revision not committed");
             return rejected();
         }
+        let label_app = dispatch_ctx.event_sink.note_labels_app();
+        let index_state = label_app.and_then(|app| app.try_state::<crate::state::AppState>());
+        let affects_labels = index_state.as_ref().is_some_and(|state| {
+            state
+                .note_speaker_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .observe(
+                    &timeline.session_id,
+                    pos.map(|i| &timeline.latest_spans[i]),
+                    &revision,
+                )
+        });
         let remap = timeline.apply_validated_event(pos, revision);
+        if affects_labels && let (Some(app), Some(state)) = (label_app, index_state) {
+            schedule_note_label_refresh(app, &state, &timeline);
+        }
         let mut graph = match dispatch_ctx.knowledge_graph.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
@@ -808,6 +830,18 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
         *cached = snapshot.clone()
     }
     drop(graph);
+    let _publication = state
+        .note_speaker_publication
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let label_event = {
+        let mut index = state
+            .note_speaker_index
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        index.recount(&timeline);
+        index.refresh(&timeline)
+    };
     drop(timeline);
     for revision in &batch.revisions {
         events::emit_or_log(app, events::DIARIZATION_SPAN_REVISION, revision);
@@ -816,6 +850,7 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
         events::emit_or_log(app, events::GRAPH_DELTA, &delta);
     }
     events::emit_or_log(app, events::GRAPH_UPDATE, &snapshot);
+    emit_note_labels(app, session_id, label_event);
     Ok(edges_retconned)
 }
 
@@ -2816,6 +2851,90 @@ impl ProjectionDataMovementSink for FileProjectionDataMovementSink {
     }
 }
 
+// Publication order is timeline -> publication -> index. Snapshot while the timeline
+// is locked and keep the publication guard through emission. The index is taken last.
+fn emit_note_labels(
+    app: &AppHandle,
+    session: &str,
+    map: Option<crate::note_speakers::NoteSpeakerLabels>,
+) {
+    let Some(map) = map else {
+        return;
+    };
+    let event = events::NoteSpeakerLabelsEvent {
+        session_id: session.to_owned(),
+        map,
+    };
+    if app.emit(events::NOTE_SPEAKER_LABELS, event).is_err() {
+        // Retry an equal map on the next publication. Log only the closed code.
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            state
+                .note_speaker_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .emission_failed(session);
+        }
+        log::warn!("note_speaker_labels_unavailable");
+    }
+}
+
+fn schedule_note_label_refresh(
+    app: &AppHandle,
+    state: &crate::state::AppState,
+    speakers: &SpeakerTimeline,
+) {
+    use crate::note_speakers::Refresh;
+    let _publication = state
+        .note_speaker_publication
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut index = state
+        .note_speaker_index
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match index.schedule(tokio::time::Instant::now()) {
+        Refresh::None => {}
+        Refresh::Now => {
+            let map = index.refresh(speakers);
+            drop(index);
+            emit_note_labels(app, &speakers.session_id, map);
+        }
+        Refresh::At(deadline) => {
+            drop(index);
+            let app = app.clone();
+            let session = speakers.session_id.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let Some(state) = app.try_state::<crate::state::AppState>() else {
+                    return;
+                };
+                let timeline = state
+                    .speaker_timeline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if timeline.session_id != session {
+                    return;
+                }
+                let _publication = state
+                    .note_speaker_publication
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut index = state
+                    .note_speaker_index
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !index.due(&session, deadline) {
+                    return;
+                }
+                let map = index.refresh(&timeline);
+                drop(index);
+                drop(timeline);
+                emit_note_labels(&app, &session, map);
+            });
+        }
+    }
+}
+
 struct TauriProjectionRuntimeEventSink {
     app_handle: AppHandle,
 }
@@ -2826,11 +2945,33 @@ impl ProjectionRuntimeEventSink for TauriProjectionRuntimeEventSink {
     }
 
     fn emit_materialized_notes(&self, notes: &MaterializedNotes) {
+        let state = self.app_handle.try_state::<crate::state::AppState>();
+        let timeline = state
+            .as_ref()
+            .map(|s| s.speaker_timeline.lock().unwrap_or_else(|p| p.into_inner()));
+        let _publication = state.as_ref().map(|s| {
+            s.note_speaker_publication
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let map = state.as_ref().zip(timeline.as_ref()).and_then(|(s, t)| {
+            let mut index = s
+                .note_speaker_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if index.replace_notes(notes, t) {
+                index.refresh(t)
+            } else {
+                None
+            }
+        });
+        drop(timeline);
         events::emit_or_log(
             &self.app_handle,
             events::MATERIALIZED_NOTES_UPDATE,
             notes.clone(),
         );
+        emit_note_labels(&self.app_handle, &notes.session_id, map);
     }
 
     fn emit_materialized_graph(&self, graph: &MaterializedGraph) {
@@ -10186,6 +10327,9 @@ pub(crate) fn shared_test_app_handle() -> tauri::AppHandle {
 #[cfg(test)]
 mod tests_integration;
 
+#[cfg(test)]
+mod note_speaker_emission_contract_tests;
+
 // Unit tests for AudioAccumulator (loop-15 A3 — closes loop-12 HIGH #2's
 // open test gap on the segment-batching helper).
 #[cfg(test)]
@@ -11168,6 +11312,7 @@ mod tests_status {
     ) -> ProjectionPatch {
         let operations = match job.kind {
             ProjectionKind::Notes => vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: format!("note-{}", job.basis.transcript_hash),
                 title: "Projection note".to_string(),
                 body: format!(
@@ -18733,6 +18878,7 @@ mod tests_status {
                         llm_request_id: "racing-patch".to_string(),
                         basis: job.basis.clone(),
                         operations: vec![ProjectionOperation::UpsertNote {
+                            speaker_refs: Default::default(),
                             id: "note:racing".to_string(),
                             title: "Racing note".to_string(),
                             body: "Applied concurrently, mid-dispatch.".to_string(),

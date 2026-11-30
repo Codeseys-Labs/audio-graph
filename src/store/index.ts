@@ -105,6 +105,7 @@ import type {
   MaterializedNotes,
   ModelInfo,
   ModelStatus,
+  NoteSpeakerRefs,
   PipelineLatencyEvent,
   PipelineStatus,
   ProcessedAudioConsumerHealthPayload,
@@ -153,6 +154,7 @@ import {
   replySnapshot,
   START_OUTCOMES,
   STOP_OUTCOMES,
+  sessionAdmits,
   snapshotView,
   staleCommandReason,
   startSettledBy,
@@ -766,12 +768,14 @@ function projectionUpsertNoteMaterialized(
   body: string,
   tags: string[],
   headingLevel: number | null | undefined,
+  refs?: NoteSpeakerRefs,
 ): MaterializedNote {
   return {
     id,
     title,
     body,
     tags,
+    ...(refs?.title?.length ? { title_speaker_refs: refs.title } : {}),
     // W1 (audio-graph-a6b5) still in flight on the Rust side — carried
     // through byte-faithfully so `MaterializedNotes` stays a truthful
     // mirror of the wire patch (`liveDocumentModel.ts` is the only reader
@@ -789,6 +793,7 @@ function projectionUpsertNoteMaterialized(
       {
         block_id: "body",
         text: body,
+        ...(refs?.body?.length ? { speaker_refs: refs.body } : {}),
         valid_from_ms: patch.created_at_ms,
         valid_until_ms: null,
       },
@@ -868,6 +873,7 @@ function applyProjectionNotesPatch(
           operation.body,
           operation.tags,
           operation.heading_level,
+          operation.speaker_refs,
         );
         const index = notes.notes.findIndex((note) => note.id === operation.id);
         if (index >= 0) notes.notes[index] = next;
@@ -976,6 +982,7 @@ function applyProjectionNotesPatch(
         // expands `$&`/`$'`/`$$` patterns in `replace`, silently rewriting
         // a replacement string that happens to contain them. The anchor is
         // unique (guard above), so `indexOf` is exact.
+        delete block.speaker_refs;
         const start = block.text.indexOf(operation.search);
         block.text =
           block.text.slice(0, start) +
@@ -1562,6 +1569,7 @@ function clearSamplePreviewState() {
     graphEdgeFocus: null,
     sessionTranscriptEvents: [],
     sessionProjectionEvents: [],
+    noteSpeakerLabels: null,
     materializedNotes: null,
     materializedProjectionGraph: null,
     notesLensStatus: { type: "idle" as const },
@@ -1641,6 +1649,7 @@ function sessionViewReset(state: AudioGraphStore): Partial<AudioGraphStore> {
     graphEdgeFocus: null,
     sessionTranscriptEvents: [],
     sessionProjectionEvents: [],
+    noteSpeakerLabels: null,
     materializedNotes: null,
     materializedProjectionGraph: null,
     notesLensStatus: { type: "idle" as const },
@@ -2276,6 +2285,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   graphEdgeFocus: null,
   sessionTranscriptEvents: [],
   sessionProjectionEvents: [],
+  noteSpeakerLabels: null,
   materializedNotes: null,
   materializedProjectionGraph: null,
   notesLensStatus: { type: "idle" },
@@ -2390,6 +2400,23 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         patch,
       ),
     })),
+  setNoteSpeakerLabels: (event) =>
+    set((state) => {
+      const held = state.noteSpeakerLabels;
+      if (
+        !sessionAdmits(state.pipelineStatus, event.session_id) ||
+        (held?.sessionId === event.session_id &&
+          held.speakerRevision > event.speaker_revision)
+      )
+        return state;
+      return {
+        noteSpeakerLabels: {
+          sessionId: event.session_id,
+          speakerRevision: event.speaker_revision,
+          labels: event.labels,
+        },
+      };
+    }),
   setMaterializedNotes: (notes: MaterializedNotes) =>
     set((state) => ({
       ...exitSamplePreviewState(state.samplePreviewActive),
@@ -2920,6 +2947,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
             graphEdgeFocus: null,
             sessionTranscriptEvents: [],
             sessionProjectionEvents: [],
+            noteSpeakerLabels: null,
             materializedNotes: null,
             materializedProjectionGraph: null,
             notesLensStatus: { type: "idle" as const },
@@ -2997,8 +3025,19 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         { sessionId },
       );
       if (isStale()) return;
+      const { noteSpeakerLabels: held, pipelineStatus } = get();
       set({
         materializedNotes: artifacts.notes ?? null,
+        noteSpeakerLabels:
+          held?.sessionId === sessionId &&
+          held.speakerRevision >= 0 &&
+          sessionAdmits(pipelineStatus, sessionId)
+            ? held
+            : {
+                sessionId,
+                speakerRevision: -1,
+                labels: artifacts.speaker_labels ?? {},
+              },
         sessionProjectionEvents: artifacts.projection_events ?? [],
         notesLensStatus: { type: "ready" },
       });
@@ -3454,6 +3493,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       diarizationSpanRevisions: [],
       sessionTranscriptEvents: [],
       sessionProjectionEvents: [],
+      noteSpeakerLabels: null,
       materializedNotes: null,
       materializedProjectionGraph: null,
       notesLensStatus: { type: "idle" as const },
@@ -4569,6 +4609,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         graphEdgeFocus: null,
         sessionTranscriptEvents: [],
         sessionProjectionEvents: [],
+        noteSpeakerLabels: null,
         materializedNotes: null,
         materializedProjectionGraph: null,
         notesLensStatus: { type: "idle" as const },
@@ -4628,6 +4669,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // deliverable a) — idle until the Notes/Graph lens activates and
         // calls `loadSessionNotesArtifacts` / `loadSessionGraphArtifact`.
         sessionProjectionEvents: [],
+        noteSpeakerLabels: null,
         materializedNotes: null,
         materializedProjectionGraph: null,
         notesLensStatus: { type: "idle" },

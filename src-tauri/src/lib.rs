@@ -55,6 +55,7 @@ pub mod identity;
 pub mod llm;
 pub mod logging;
 pub mod models;
+pub mod note_speakers;
 pub mod ontology;
 pub mod openai_realtime;
 pub mod persistence;
@@ -87,6 +88,10 @@ pub mod ws_request;
 mod aec_vad_fixtures;
 #[cfg(test)]
 mod audio_signal_fixtures;
+#[cfg(test)]
+mod note_speaker_reader_contract_tests;
+#[cfg(test)]
+mod note_speaker_resolver_timing;
 #[cfg(test)]
 mod source_separation_fixtures;
 #[cfg(test)]

@@ -32,6 +32,9 @@
  * nesting.
  */
 
+import type { MaterializedNote } from "../../types";
+import { displayNote, EMPTY_NOTE_LABELS } from "../../utils/noteSpeakers";
+
 export const DOC_UNSECTIONED = "__doc_unsectioned__";
 
 /** A note's `heading_level` is clamped into this range once it exists,
@@ -40,11 +43,9 @@ export const DOC_UNSECTIONED = "__doc_unsectioned__";
 const MIN_HEADING_LEVEL = 2;
 const MAX_HEADING_LEVEL = 4;
 
-/** Minimal shape this module needs from `MaterializedNote` /
- * `MaterializedNotes` (`../../types`) — declared locally so this file has
- * zero import surface and stays trivially unit-testable; the real types
- * are structurally compatible and callers pass them directly. */
-export interface LiveDocumentSourceNote {
+/** The stored note fields used by the live document fold. */
+export interface LiveDocumentSourceNote
+  extends Pick<MaterializedNote, "title_speaker_refs" | "blocks"> {
   id: string;
   title: string;
   body: string;
@@ -178,14 +179,25 @@ function clampHeadingLevel(level: number): number {
  * inventing any. When W1's grammar lands this function is the one seam a
  * follow-up ticket replaces — the rest of the model is unaffected.
  */
-function splitBodyLines(body: string): Array<{ depth: 1 | 2; text: string }> {
-  const rawLines = body.split("\n");
-  const nonEmpty = rawLines.filter((line) => line.trim().length > 0);
+function nonEmptyBodyLines(body: string): string[] {
+  return body.split("\n").filter((line) => line.trim().length > 0);
+}
+
+function splitBodyLines(
+  body: string,
+  storedBody: string = body,
+): Array<{ depth: 1 | 2; text: string }> {
+  const nonEmpty = nonEmptyBodyLines(body);
   const source = nonEmpty.length > 0 ? nonEmpty : [body];
-  return source.slice(1).map((raw) => {
+  const storedLines =
+    storedBody === body
+      ? nonEmpty
+      : storedBody.split("\n").filter((line) => line.trim().length > 0);
+  return source.slice(1).map((raw, i) => {
     const leadingSpaces = raw.match(/^ */)?.[0].length ?? 0;
     const depth: 1 | 2 = leadingSpaces >= 2 ? 2 : 1;
-    const text = raw.trim().replace(/^[-*+]\s+/, "");
+    const hadMarker = /^[-*+]\s+/.test(storedLines[i + 1]?.trim() ?? "");
+    const text = hadMarker ? raw.trim().replace(/^[-*+]\s+/, "") : raw.trim();
     return { depth, text };
   });
 }
@@ -272,6 +284,7 @@ function foldNode(
 function appendNoteNodes(
   section: DocSection,
   note: LiveDocumentSourceNote,
+  display: { title: string; body: string },
   lead: string | null,
   previousById: Map<string, DocNode>,
   hasPreviousFold: boolean,
@@ -284,6 +297,7 @@ function appendNoteNodes(
   // with an empty body: `lead` (the title) is the only thing that note has
   // to show, and dropping it would silently delete the note from view.
   if (lead === null && note.body.trim().length === 0) return;
+  const start = section.nodes.length;
   const primaryText = firstLine(note.body);
   section.nodes.push(
     foldNode(
@@ -317,6 +331,16 @@ function appendNoteNodes(
       ),
     );
   });
+  // Node identity, line depth and revision history come from the stored words.
+  // Display names may themselves begin with a bullet character.
+  if (display.body !== note.body || display.title !== note.title) {
+    const lines = splitBodyLines(display.body, note.body);
+    section.nodes[start].text = firstLine(display.body);
+    if (lead !== null) section.nodes[start].lead = display.title;
+    lines.forEach((line, i) => {
+      section.nodes[start + i + 1].text = line.text;
+    });
+  }
 }
 
 function flatNodeOrder(vm: LiveDocumentVM): string[] {
@@ -392,6 +416,7 @@ function isAppendOnlyAtTail(
 export function notesToOutline(
   previous: LiveDocumentVM | null,
   notes: LiveDocumentSource | null,
+  labels: Readonly<Record<string, string>> = EMPTY_NOTE_LABELS,
 ): LiveDocumentVM {
   if (!notes || notes.notes.length === 0) {
     return { ...EMPTY_VM, lastSequence: notes?.last_sequence ?? 0 };
@@ -411,12 +436,20 @@ export function notesToOutline(
     // materialized state — same hidden-but-auditable posture as the graph's
     // invalidated nodes in `materializedGraph.ts`.
     if (note.valid_until_ms != null) continue;
+    let display = displayNote(note, labels);
+    if (
+      display.body !== note.body &&
+      (display.body.split("\n").length !== note.body.split("\n").length ||
+        nonEmptyBodyLines(display.body).length !==
+          nonEmptyBodyLines(note.body).length)
+    )
+      display = note;
     const headingLevel =
       note.heading_level != null ? clampHeadingLevel(note.heading_level) : null;
     if (headingLevel !== null) {
       const section: DocSection = {
         id: note.id,
-        heading: note.title,
+        heading: display.title,
         headingLevel,
         nodes: [],
       };
@@ -424,6 +457,7 @@ export function notesToOutline(
       appendNoteNodes(
         section,
         note,
+        display,
         null,
         previousById,
         hasPreviousFold,
@@ -434,6 +468,7 @@ export function notesToOutline(
       appendNoteNodes(
         section,
         note,
+        display,
         note.title,
         previousById,
         hasPreviousFold,

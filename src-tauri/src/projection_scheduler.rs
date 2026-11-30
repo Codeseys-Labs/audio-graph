@@ -3614,6 +3614,7 @@ mod tests {
     ) -> ProjectionPatch {
         let operations = match kind {
             ProjectionKind::Notes => vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: format!("coverage-head-note-{sequence}"),
                 title: "Coverage head fixture".to_string(),
                 body: "Fixture body for derive_coverage_heads tests.".to_string(),
@@ -4100,6 +4101,7 @@ mod tests {
             let operations = match &kind {
                 ProjectionKind::Notes => {
                     vec![crate::projections::ProjectionOperation::UpsertNote {
+                        speaker_refs: Default::default(),
                         id: format!("synth-note-{job_index}"),
                         title: format!("Milestone {i} update"),
                         body: text.clone(),

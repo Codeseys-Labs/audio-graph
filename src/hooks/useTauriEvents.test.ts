@@ -56,6 +56,7 @@ function resetStore() {
     asrSpanRevisions: [],
     diarizationSpanRevisions: [],
     sessionProjectionEvents: [],
+    noteSpeakerLabels: null,
     materializedNotes: null,
     materializedProjectionGraph: null,
     turnEvents: [],
@@ -103,7 +104,7 @@ describe("useTauriEvents", () => {
   // `expected` list in the "subscribes to all expected events on mount"
   // test. The count is also exercised by the unlisten-cleanup test and
   // the partial-failure test (which drops exactly one).
-  const TOTAL_LISTENERS = 27;
+  const TOTAL_LISTENERS = 28;
   async function waitForAllHandlers() {
     await waitFor(() => {
       expect(handlers.size).toBe(TOTAL_LISTENERS);
@@ -127,6 +128,7 @@ describe("useTauriEvents", () => {
       "graph-delta",
       "projection-patch",
       "materialized-notes-update",
+      "note-speaker-labels",
       "materialized-graph-update",
       "pipeline-status",
       "audio-consumer-health",

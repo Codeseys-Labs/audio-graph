@@ -3943,6 +3943,7 @@ mod shutdown_tests {
                 summarized_through_revision: None,
             },
             operations: vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: note_id.into(),
                 title: "Decision".into(),
                 body: "Persist projection patches.".into(),
@@ -4371,6 +4372,7 @@ mod local_memory_repository_tests {
             llm_request_id: format!("llm-notes-{sequence}"),
             basis,
             operations: vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-1".into(),
                 title: "Decision".into(),
                 body: "Persist the memory repository boundary.".into(),
@@ -4500,6 +4502,7 @@ mod local_memory_repository_tests {
             basis.clone(),
             vec![
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-a".into(),
                     title: "Launch owner".into(),
                     body: "Alice owns the launch plan.".into(),
@@ -4508,6 +4511,7 @@ mod local_memory_repository_tests {
                     heading_level: None,
                 },
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-b".into(),
                     title: "Temporary note".into(),
                     body: "This should be removed by a later diff.".into(),
@@ -4524,6 +4528,7 @@ mod local_memory_repository_tests {
             basis.clone(),
             vec![
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-a".into(),
                     title: "Launch owner".into(),
                     body: "Alice owns the revised launch plan.".into(),
@@ -4532,6 +4537,7 @@ mod local_memory_repository_tests {
                     heading_level: None,
                 },
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-c".into(),
                     title: "Follow up".into(),
                     body: "Confirm launch readiness next week.".into(),
@@ -5258,6 +5264,7 @@ mod local_memory_repository_tests {
             ProjectionKind::Notes,
             basis.clone(),
             vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-restore-summary".into(),
                 title: "Repository restore".into(),
                 body: "Materialized notes can be rebuilt from transcript and projection events."
@@ -5305,6 +5312,7 @@ mod local_memory_repository_tests {
             basis,
             vec![
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-restore-summary".into(),
                     title: "Repository restore".into(),
                     body:
@@ -5315,6 +5323,7 @@ mod local_memory_repository_tests {
                     heading_level: None,
                 },
                 ProjectionOperation::UpsertNote {
+                    speaker_refs: Default::default(),
                     id: "note-restore-risk".into(),
                     title: "Remaining command gap".into(),
                     body: "load_session state isolation still needs command-level coverage.".into(),
@@ -5437,6 +5446,7 @@ mod local_memory_repository_tests {
             ProjectionKind::Notes,
             stale_basis,
             vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-stale".into(),
                 title: "Stale patch".into(),
                 body: "This patch was based on a superseded transcript revision.".into(),
@@ -5451,6 +5461,7 @@ mod local_memory_repository_tests {
             ProjectionKind::Notes,
             current_basis,
             vec![ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: "note-current".into(),
                 title: "Current patch".into(),
                 body: "This patch uses the corrected transcript revision.".into(),

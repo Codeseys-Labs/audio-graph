@@ -30,6 +30,7 @@ import { createContext, type ReactNode, useContext, useMemo } from "react";
 import { useAudioGraphStore } from "../store";
 import type {
   AsrPartialEvent,
+  AudioGraphStore,
   DiarizationSpanRevisionEvent,
   GraphSnapshot,
   MaterializedGraph,
@@ -40,13 +41,22 @@ import type {
   TranscriptEvent,
   TranscriptSegment,
 } from "../types";
+import { EMPTY_NOTE_LABELS } from "../utils/noteSpeakers";
 import { type ArtifactKind, useReviewStore } from "./reviewStore";
 import {
   type ReviewTranscriptView,
   useReviewTranscript,
 } from "./useReviewTranscript";
 
+function liveNoteLabels(s: AudioGraphStore) {
+  const held = s.noteSpeakerLabels;
+  return held && held.sessionId === s.materializedNotes?.session_id
+    ? held.labels
+    : EMPTY_NOTE_LABELS;
+}
+
 export interface SessionView {
+  noteSpeakerLabels: Readonly<Record<string, string>>;
   transcriptSegments: TranscriptSegment[];
   graphSnapshot: GraphSnapshot;
   materializedNotes: MaterializedNotes | null;
@@ -119,6 +129,9 @@ export function SessionViewProvider({
   const artifacts = useReviewStore((s) =>
     reviewing && s.sessionId === reviewSessionId ? s.artifacts : null,
   );
+  const noteSpeakerLabels = useAudioGraphStore((s) =>
+    reviewing ? EMPTY_NOTE_LABELS : liveNoteLabels(s),
+  );
   const reviewedTranscript = review?.snapshot?.transcript;
   const reviewedGraph = review?.snapshot?.graph;
   const value = useMemo<SessionView>(
@@ -127,6 +140,10 @@ export function SessionViewProvider({
         ? {
             transcriptSegments: reviewedTranscript ?? EMPTY_SEGMENTS,
             graphSnapshot: reviewedGraph ?? EMPTY_GRAPH,
+            noteSpeakerLabels:
+              artifacts?.notes.data?.notes?.session_id === reviewSessionId
+                ? (artifacts.notes.data.speaker_labels ?? EMPTY_NOTE_LABELS)
+                : EMPTY_NOTE_LABELS,
             materializedNotes: artifacts?.notes.data?.notes ?? null,
             sessionTimeline: artifacts?.timeline.data?.entries ?? null,
             sessionProjectionEvents:
@@ -137,14 +154,17 @@ export function SessionViewProvider({
         : {
             transcriptSegments,
             graphSnapshot,
+            noteSpeakerLabels,
             materializedNotes,
             sessionTimeline,
             sessionProjectionEvents,
             materializedProjectionGraph,
           },
     [
+      reviewSessionId,
       reviewing,
       reviewedTranscript,
+      noteSpeakerLabels,
       reviewedGraph,
       artifacts,
       transcriptSegments,
@@ -175,6 +195,9 @@ export function SessionViewProvider({
 export function useSessionView(): SessionView {
   const ctx = useContext(SessionViewContext);
   const provided = ctx !== null;
+  const noteSpeakerLabels = useAudioGraphStore((s) =>
+    provided ? EMPTY_NOTE_LABELS : liveNoteLabels(s),
+  );
   const transcriptSegments = useAudioGraphStore((s) =>
     provided ? EMPTY_SEGMENTS : s.transcriptSegments,
   );
@@ -195,6 +218,7 @@ export function useSessionView(): SessionView {
   );
   return (
     ctx ?? {
+      noteSpeakerLabels,
       transcriptSegments,
       graphSnapshot,
       materializedNotes,

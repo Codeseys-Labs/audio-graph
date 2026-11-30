@@ -300,6 +300,8 @@ pub struct AppState {
 
     /// Provider-neutral diarization span ledger for the active session.
     pub speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
+    pub(crate) note_speaker_publication: Mutex<()>,
+    pub(crate) note_speaker_index: Mutex<crate::note_speakers::NoteSpeakerIndex>,
 
     /// Current materialized notes/graph projection state for the active session.
     pub materialized_projection_state: Arc<Mutex<MaterializedProjectionState>>,
@@ -1081,6 +1083,8 @@ impl AppState {
             transcript_publication: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(transcript_ledger)),
             speaker_timeline: Arc::new(Mutex::new(speaker_timeline)),
+            note_speaker_publication: Default::default(),
+            note_speaker_index: Default::default(),
             materialized_projection_state: Arc::new(Mutex::new(materialized_projection_state)),
             projection_schedulers: Arc::new(Mutex::new(projection_schedulers)),
             projection_event_writer: Arc::new(Mutex::new(projection_event_writer)),
@@ -1307,6 +1311,10 @@ impl AppState {
                 Err(poisoned) => poisoned.into_inner(),
             };
             *timeline = SpeakerTimeline::new(new_session_id);
+            *self
+                .note_speaker_index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Default::default();
         }
         {
             let mut materialized = match self.materialized_projection_state.lock() {
@@ -1691,6 +1699,7 @@ mod rotation_tests {
             llm_request_id: format!("llm-notes-{sequence}"),
             basis,
             operations: vec![crate::projections::ProjectionOperation::UpsertNote {
+                speaker_refs: Default::default(),
                 id: note_id.into(),
                 title: "Decision".into(),
                 body: body.into(),

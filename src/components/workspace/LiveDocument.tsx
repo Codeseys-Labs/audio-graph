@@ -162,7 +162,8 @@ function recomputeUnseenChanges(
  * doesn't render its entire content as "just changed."
  */
 export function useLiveDocumentModel(): LiveDocumentVM {
-  const { materializedNotes } = useSessionView();
+  const { materializedNotes, noteSpeakerLabels } = useSessionView();
+  const foldedLabels = useRef<typeof noteSpeakerLabels | undefined>(undefined);
   const sessionIdRef = useRef<string | null>(null);
   const foldedForRef = useRef<MaterializedNotes | null | undefined>(undefined);
   const vmRef = useRef<LiveDocumentVM | null>(null);
@@ -173,8 +174,16 @@ export function useLiveDocumentModel(): LiveDocumentVM {
     vmRef.current = null;
     foldedForRef.current = undefined;
   }
-  if (foldedForRef.current !== materializedNotes) {
-    vmRef.current = notesToOutline(vmRef.current, materializedNotes);
+  if (
+    foldedForRef.current !== materializedNotes ||
+    foldedLabels.current !== noteSpeakerLabels
+  ) {
+    vmRef.current = notesToOutline(
+      vmRef.current,
+      materializedNotes,
+      noteSpeakerLabels,
+    );
+    foldedLabels.current = noteSpeakerLabels;
     foldedForRef.current = materializedNotes;
   }
   return vmRef.current ?? notesToOutline(null, null);
