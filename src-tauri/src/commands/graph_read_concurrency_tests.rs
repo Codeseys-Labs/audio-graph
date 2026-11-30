@@ -7,6 +7,7 @@
 /// projection actor, whose savers rewrite the materialized graph.
 #[test]
 fn graph_read_returns_a_snapshot_or_busy_while_the_live_writers_publish() {
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let _lock = crate::sessions::TEST_HOME_LOCK
@@ -66,31 +67,40 @@ fn graph_read_returns_a_snapshot_or_busy_while_the_live_writers_publish() {
     publish_graph(1, &basis);
 
     let stop = AtomicBool::new(false);
+    let start = Barrier::new(3);
+    // Keep the fixture under the real artifact-size ceiling even if a reader
+    // is descheduled while the writers run.
+    const MAX_WRITES_PER_STREAM: u64 = 96;
     let speaker_writes = AtomicUsize::new(0);
     let graph_writes = AtomicUsize::new(0);
     let failures = std::thread::scope(|scope| {
         scope.spawn(|| {
-            let mut index = 100;
-            while !stop.load(Ordering::SeqCst) {
+            start.wait();
+            for index in 100..100 + MAX_WRITES_PER_STREAM {
                 publish_speaker(index);
                 speaker_writes.fetch_add(1, Ordering::SeqCst);
-                index += 1;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 // Live finals arrive in bursts with gaps between them.
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
         scope.spawn(|| {
-            let mut sequence = 2;
-            while !stop.load(Ordering::SeqCst) {
+            start.wait();
+            for sequence in 2..2 + MAX_WRITES_PER_STREAM {
                 let basis = publish_transcript(sequence);
                 publish_graph(sequence, &basis);
                 graph_writes.fetch_add(1, Ordering::SeqCst);
-                sequence += 1;
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
         });
 
         let mut failures = Vec::new();
+        start.wait();
         for _ in 0..30 {
             match load_session_graph_artifact_impl(session.clone()) {
                 Ok(Some(_)) | Err(AppError::SessionArtifactBusy { .. }) => {}
