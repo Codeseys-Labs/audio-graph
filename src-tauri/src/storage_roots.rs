@@ -288,10 +288,31 @@ pub(crate) mod test_root {
                         _ => return false,
                     }
                 }
+                #[cfg(windows)]
+                Err(error)
+                    if ancestor == path
+                        && error.kind() == std::io::ErrorKind::PermissionDenied
+                        && is_non_reparse_file(path) =>
+                {
+                    continue;
+                }
                 Err(_) => return false,
             }
         }
         false
+    }
+
+    #[cfg(windows)]
+    fn is_non_reparse_file(path: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        // An empty DACL can block canonicalizing a file while still allowing
+        // metadata without following links. The caller then canonicalizes
+        // the parent, which may itself be redirected.
+        path.symlink_metadata().is_ok_and(|metadata| {
+            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+        })
     }
 }
 
