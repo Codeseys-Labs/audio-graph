@@ -2299,9 +2299,10 @@ mod tests {
     /// sorted crash reports.
     fn store_panic_reports(kind: &str) -> Vec<String> {
         let nonce = Uuid::new_v4();
-        let root = std::env::temp_dir().join(format!("audiograph-runtime-panic-{nonce}"));
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("audiograph-runtime-panic-{nonce}"));
         let canary = format!("private store payload {nonce}");
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = crate::storage_roots::test_root::child_command(&root)
             .args([
                 "--exact",
                 "credentials::runtime::tests::store_panic_child",

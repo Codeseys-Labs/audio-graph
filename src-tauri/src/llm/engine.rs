@@ -1162,9 +1162,9 @@ mod tests {
 
     #[test]
     fn a_load_panic_reaches_no_error_log_or_crash_report() {
-        let root =
-            std::env::temp_dir().join(format!("audiograph-llm-load-{}", uuid::Uuid::new_v4()));
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("audiograph-llm-load-{}", uuid::Uuid::new_v4()));
+        let output = crate::storage_roots::test_root::child_command(&root)
             .args([
                 "--exact",
                 "llm::engine::tests::load_panic_child",

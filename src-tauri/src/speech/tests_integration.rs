@@ -62,7 +62,7 @@ fn unique_tempdir(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = crate::storage_roots::test_root::process_root().join(format!(
         "audio-graph-speech-integration-{}-{}-{}-{}",
         label,
         std::process::id(),
@@ -129,6 +129,7 @@ impl DataDirGuard {
         let home_lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::storage_roots::test_root::assert_owned(dir);
         let prev_data_dir = std::env::var_os(crate::user_data::DATA_DIR_ENV);
         let prev_home = std::env::var_os("HOME");
         let prev_userprofile = std::env::var_os("USERPROFILE");

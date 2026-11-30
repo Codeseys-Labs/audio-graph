@@ -228,6 +228,8 @@ pub fn scheduler_queue_path(session_id: &str) -> Result<PathBuf, String> {
 /// writers cannot isolate readers or background workers from other tests.
 #[cfg(test)]
 pub(crate) fn in_private_test_process(check: impl FnOnce()) {
+    use crate::storage_roots::test_root;
+
     const CHILD: &str = "AUDIOGRAPH_PRIVATE_TEST_CASE";
     let thread = std::thread::current();
     let name = thread.name().expect("named libtest case");
@@ -235,16 +237,15 @@ pub(crate) fn in_private_test_process(check: impl FnOnce()) {
         check();
         return;
     }
-    let dir = std::env::temp_dir().join(format!("audio-graph-test-{}", uuid::Uuid::new_v4()));
+    let dir = test_root::process_root().join(format!("private-test-{}", uuid::Uuid::new_v4()));
     let root = dir.join("store");
     fs::create_dir_all(&root).expect("create isolated data root");
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let output = test_root::child_command(&dir)
         .args(["--exact", name, "--format", "pretty"])
         .env(CHILD, name)
         .env("HOME", &dir)
         .env("USERPROFILE", &dir)
         .env(DATA_DIR_ENV, &root)
-        .env(crate::storage_roots::test_root::PROCESS_PARENT_ENV, &dir)
         .output()
         .expect("run isolated test");
     // The child and its background threads have exited before we remove the fixture.
@@ -298,6 +299,7 @@ mod tests {
                 .env(CHILD, "1")
                 .env_remove(DATA_DIR_ENV)
                 .env_remove(crate::storage_roots::test_root::PROCESS_PARENT_ENV)
+                .env_remove(crate::storage_roots::test_root::CHILD_TOKEN_ENV)
                 .env("TMPDIR", &fixture)
                 .env("TEMP", &fixture)
                 .env("TMP", &fixture)

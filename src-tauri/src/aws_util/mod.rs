@@ -506,7 +506,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-aws-util-{}-{}-{}-{}",
             label, pid, nanos, n
         ));

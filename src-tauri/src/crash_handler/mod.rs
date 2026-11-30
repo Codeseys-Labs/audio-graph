@@ -435,8 +435,9 @@ mod tests {
     #[test]
     fn concurrent_hook_reports() {
         let nonce = uuid::Uuid::new_v4().to_string();
-        let root = std::env::temp_dir().join(format!("audiograph-crashes-{nonce}"));
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("audiograph-crashes-{nonce}"));
+        let output = crate::storage_roots::test_root::child_command(&root)
             .args([
                 "--exact",
                 "crash_handler::tests::panic_hook_child",

@@ -17971,7 +17971,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-commands-{}-{}-{}-{}",
             label,
             std::process::id(),
@@ -17998,6 +17998,7 @@ mod tests {
         fn set(dir: &std::path::Path) -> Self {
             let prev_home = std::env::var("HOME").ok();
             let prev_userprofile = std::env::var("USERPROFILE").ok();
+            crate::storage_roots::test_root::assert_owned(dir);
             let prev_data_dir = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: callers hold crate::sessions::TEST_HOME_LOCK for the
             // lifetime of this guard, so process env mutation is serialized.
@@ -21510,7 +21511,7 @@ mod tests {
             })
             .expect("available drive for SUBST capture fixture");
         let root = std::path::PathBuf::from(format!("{}\\", mapping.0));
-        let child = Command::new(std::env::current_exe().unwrap())
+        let child = crate::storage_roots::test_root::child_command(&real)
             .args(["--exact", "commands::tests::writable_subst_storage_admits_capture_with_unverified_crash_safety","--nocapture"])
             .env(CHILD, "1")
             .env(crate::user_data::DATA_DIR_ENV, &root)
@@ -22474,7 +22475,7 @@ mod tests {
                 let _home = crate::sessions::TEST_HOME_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                std::process::Command::new(std::env::current_exe().unwrap())
+                crate::storage_roots::test_root::child_command(&dir)
                     .args([
                         "commands::tests::provider_deferred_registered_ipc_matrix",
                         "--exact",
@@ -22483,9 +22484,6 @@ mod tests {
                     ])
                     .env(IPC_DIR, &dir)
                     .env(crate::user_data::DATA_DIR_ENV, &dir)
-                    // Settings and credentials too, so they go with the fixture
-                    // even if the child is killed.
-                    .env(crate::storage_roots::test_root::PROCESS_PARENT_ENV, &dir)
                     .env("XDG_CONFIG_HOME", &dir)
                     .spawn()
                     .expect("launch isolated Wry IPC test")
@@ -22514,7 +22512,7 @@ mod tests {
             return;
         };
 
-        crate::storage_roots::test_root::assert_temporary(&dir);
+        crate::storage_roots::test_root::assert_owned(&dir);
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.ipc-test-{}", uuid::Uuid::new_v4());

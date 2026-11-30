@@ -7,7 +7,7 @@
 //! | settings | `<config>/<app identifier>` | `config.yaml` |
 //! | app data | `<data>/<app identifier>` | `models/`, legacy `settings.json` |
 //!
-//! Nothing here creates a folder. Callers that write create what they need.
+//! In production callers that write create what they need.
 //!
 //! In a test build the OS folders are replaced by folders under a temporary
 //! root owned by the process (see [`test_root`]), so no root can reach the
@@ -34,6 +34,8 @@ pub enum StorageRootError {
     ConfigUnavailable,
     /// The OS reports no per-user data folder.
     DataUnavailable,
+    #[cfg(test)]
+    TestPathUnowned,
 }
 
 impl StorageRootError {
@@ -44,6 +46,8 @@ impl StorageRootError {
             Self::HomeUnavailable => "home_unavailable",
             Self::ConfigUnavailable => "config_unavailable",
             Self::DataUnavailable => "data_unavailable",
+            #[cfg(test)]
+            Self::TestPathUnowned => "test_path_unowned",
         }
     }
 }
@@ -139,6 +143,9 @@ pub(crate) fn data_override() -> Result<Option<PathBuf>, StorageRootError> {
     #[cfg(test)]
     if let Some(path) = &path {
         test_root::assert_temporary(path);
+        if !test_root::owns(path) {
+            return Err(StorageRootError::TestPathUnowned);
+        }
     }
     Ok(path)
 }
@@ -153,14 +160,17 @@ pub(crate) fn data_root() -> Result<PathBuf, StorageRootError> {
 
 /// The data root of an install without an override, used by recovery.
 pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
-    data_root_in(base::home())
+    let path = data_root_in(base::home())?;
+    #[cfg(test)]
+    test_root::assert_owned(&path);
+    Ok(path)
 }
 
 /// Credential files and logs.
 pub(crate) fn credential_root() -> Result<PathBuf, StorageRootError> {
     let path = credential_root_in(base::config())?;
     #[cfg(test)]
-    test_root::assert_temporary(&path);
+    test_root::assert_owned(&path);
     Ok(path)
 }
 
@@ -170,7 +180,7 @@ pub(crate) fn settings_root<R: tauri::Runtime>(
 ) -> Result<PathBuf, StorageRootError> {
     let path = settings_root_in(base::config(), identifier(app))?;
     #[cfg(test)]
-    test_root::assert_temporary(&path);
+    test_root::assert_owned(&path);
     Ok(path)
 }
 
@@ -180,7 +190,7 @@ pub(crate) fn app_data_root<R: tauri::Runtime>(
 ) -> Result<PathBuf, StorageRootError> {
     let path = app_data_root_in(base::data(), identifier(app))?;
     #[cfg(test)]
-    test_root::assert_temporary(&path);
+    test_root::assert_owned(&path);
     Ok(path)
 }
 
@@ -197,12 +207,14 @@ fn identifier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &str {
 /// Where every root lives in a test build.
 #[cfg(test)]
 pub(crate) mod test_root {
+    use std::fs;
+    use std::io::ErrorKind;
     use std::path::{Component, Path, PathBuf};
+    use std::process::Command;
     use std::sync::OnceLock;
 
-    /// A parent test hands its child a root that the parent removes, so a child
-    /// that is killed leaves nothing behind.
     pub(crate) const PROCESS_PARENT_ENV: &str = "AUDIOGRAPH_TEST_PROCESS_PARENT";
+    pub(crate) const CHILD_TOKEN_ENV: &str = "AUDIOGRAPH_TEST_CHILD_TOKEN";
 
     /// Stands in for `os_base`.
     pub(in crate::storage_roots) mod base {
@@ -222,19 +234,99 @@ pub(crate) mod test_root {
         }
     }
 
-    pub(in crate::storage_roots) static PROCESS_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    struct ProcessRoot {
+        path: PathBuf,
+        canonical: PathBuf,
+        child_fixture: Option<PathBuf>,
+    }
 
-    /// Removed at normal process exit. Resolving it does not create it.
+    static PROCESS_ROOT: OnceLock<Result<ProcessRoot, ()>> = OnceLock::new();
+
+    /// Create a directory exclusive to this test process on first use.
     pub(crate) fn process_root() -> &'static Path {
-        PROCESS_ROOT.get_or_init(|| {
-            let parent = std::env::var_os(PROCESS_PARENT_ENV)
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let root = parent.join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()));
-            assert_temporary(&root);
-            super::tests::remove_process_root_at_exit();
-            root
+        &process_scope()
+            .unwrap_or_else(|| panic!("storage_root/test_path_outside_temporary_root"))
+            .path
+    }
+
+    fn process_scope() -> Option<&'static ProcessRoot> {
+        PROCESS_ROOT.get_or_init(create_process_scope).as_ref().ok()
+    }
+
+    fn create_process_scope() -> Result<ProcessRoot, ()> {
+        let parent = std::env::var_os(PROCESS_PARENT_ENV).map(PathBuf::from);
+        let child_fixture = parent.as_deref().map(accept_child_fixture).transpose()?;
+        let path = parent
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()));
+        let expected = temporary_path(&path).ok_or(())?;
+        fs::create_dir(&path).map_err(|_| ())?;
+        let canonical = path.canonicalize().map_err(|_| ())?;
+        if canonical != expected {
+            return Err(());
+        }
+        super::tests::remove_process_root_at_exit();
+        Ok(ProcessRoot {
+            path,
+            canonical,
+            child_fixture,
         })
+    }
+
+    pub(super) fn created_process_root() -> Option<&'static Path> {
+        PROCESS_ROOT
+            .get()?
+            .as_ref()
+            .ok()
+            .map(|root| root.path.as_path())
+    }
+
+    /// Authorize a child to use one of our fixtures. The parent owns cleanup
+    /// of the fixture even when it has to kill the child.
+    pub(crate) fn child_command(fixture: &Path) -> Command {
+        assert_owned(fixture);
+        fs::create_dir_all(fixture).expect("create child test fixture");
+        let token = uuid::Uuid::new_v4();
+        fs::File::create_new(child_marker(fixture, token)).expect("create child test handoff");
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .env(PROCESS_PARENT_ENV, fixture)
+            .env(CHILD_TOKEN_ENV, token.to_string());
+        command
+    }
+
+    fn child_marker(fixture: &Path, token: uuid::Uuid) -> PathBuf {
+        fixture.join(format!(".audiograph-child-{token}"))
+    }
+
+    fn accept_child_fixture(path: &Path) -> Result<PathBuf, ()> {
+        let fixture = temporary_path(path).ok_or(())?;
+        let token = std::env::var(CHILD_TOKEN_ENV).map_err(|_| ())?;
+        let token = uuid::Uuid::parse_str(&token).map_err(|_| ())?;
+        // Consume the handoff. A copied environment alone can't authorize
+        // another process or give it access to a different fixture.
+        fs::remove_file(child_marker(&fixture, token)).map_err(|_| ())?;
+        Ok(fixture)
+    }
+
+    pub(super) fn owns(path: &Path) -> bool {
+        let Some(path) = temporary_path(path) else {
+            return false;
+        };
+        process_scope().is_some_and(|root| {
+            path.starts_with(&root.canonical)
+                || root
+                    .child_fixture
+                    .as_ref()
+                    .is_some_and(|fixture| path.starts_with(fixture))
+        })
+    }
+
+    /// Require a process-owned path or a fixture explicitly handed to us.
+    #[track_caller]
+    pub(crate) fn assert_owned(path: &Path) {
+        assert_temporary(path);
+        assert!(owns(path), "storage_root/test_path_unowned");
     }
 
     /// Fail unless `path` is below the OS temporary folder after links, drive
@@ -242,7 +334,7 @@ pub(crate) mod test_root {
     #[track_caller]
     pub(crate) fn assert_temporary(path: &Path) {
         assert!(
-            is_temporary(path),
+            temporary_path(path).is_some(),
             "storage_root/test_path_outside_temporary_root"
         );
     }
@@ -265,7 +357,7 @@ pub(crate) mod test_root {
         }
     }
 
-    fn is_temporary(path: &Path) -> bool {
+    fn temporary_path(path: &Path) -> Option<PathBuf> {
         static TEMPORARY: OnceLock<PathBuf> = OnceLock::new();
         let temporary = TEMPORARY.get_or_init(|| {
             std::env::temp_dir()
@@ -273,33 +365,46 @@ pub(crate) mod test_root {
                 .expect("the OS temporary folder exists")
         });
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-            return false;
+            return None;
         }
-        // The path need not exist. Once an ancestor is present, a failed
-        // canonicalization (for example, a dangling link) must refuse the path.
+        // A missing path or one below a regular file can still belong to an
+        // owned fixture. Let its writer report the directory error. A link
+        // that cannot be resolved must still be refused.
         for ancestor in path.ancestors() {
             match ancestor.canonicalize() {
-                Ok(real) => {
-                    return real.starts_with(temporary) && (ancestor != path || &real != temporary);
+                Ok(mut real) => {
+                    if ancestor != path {
+                        real.push(path.strip_prefix(ancestor).ok()?);
+                    }
+                    return (real != *temporary && real.starts_with(temporary)).then_some(real);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
                     match ancestor.symlink_metadata() {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        _ => return false,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            continue;
+                        }
+                        _ => return None,
                     }
                 }
                 #[cfg(windows)]
                 Err(error)
                     if ancestor == path
-                        && error.kind() == std::io::ErrorKind::PermissionDenied
+                        && error.kind() == ErrorKind::PermissionDenied
                         && is_non_reparse_file(path) =>
                 {
                     continue;
                 }
-                Err(_) => return false,
+                Err(_) => return None,
             }
         }
-        false
+        None
     }
 
     #[cfg(windows)]
@@ -327,7 +432,7 @@ mod tests {
     // allows no foreign function declaration outside a test module.
     pub(super) fn remove_process_root_at_exit() {
         extern "C" fn remove() {
-            if let Some(root) = test_root::PROCESS_ROOT.get()
+            if let Some(root) = test_root::created_process_root()
                 && let Err(error) = std::fs::remove_dir_all(root)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
@@ -567,17 +672,13 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn os_folders_are_pinned_on_windows() {
+    fn windows_uses_the_same_base_for_config_and_data() {
         let _home = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        // The shape on a default profile. Redirected folders are compared with
-        // the previous resolvers only.
+        // Both use the OS roaming folder, including a redirected profile.
+        // The Tauri parity test above compares the resolved locations.
         assert_eq!(os_base::config(), os_base::data());
-        let roaming = os_base::config().unwrap();
-        if roaming.starts_with(os_base::home().unwrap()) {
-            assert!(roaming.ends_with("AppData/Roaming"));
-        }
     }
 
     #[test]
@@ -683,6 +784,60 @@ mod tests {
             }
             assert!(std::panic::catch_unwind(crate::user_data::data_root).is_err());
             assert!(!outside.exists());
+        });
+    }
+
+    #[test]
+    fn an_inherited_temporary_sibling_cannot_open_writers() {
+        const CHILD: &str = "AUDIOGRAPH_TEST_UNOWNED_SIBLING";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::spawn(|| {
+                assert_eq!(
+                    crate::user_data::data_root().unwrap_err(),
+                    "storage_root/test_path_unowned"
+                );
+                let state = crate::state::AppState::new();
+                assert!(state.transcript_event_writer.lock().unwrap().is_none());
+            })
+            .join()
+            .unwrap();
+            return;
+        }
+
+        let sibling =
+            std::env::temp_dir().join(format!("audiograph-foreign-data-{}", uuid::Uuid::new_v4()));
+        let _cleanup = test_root::RemoveOnDrop(sibling.clone());
+        std::fs::create_dir(&sibling).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env(DATA_DIR_ENV, &sibling)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(std::fs::read_dir(&sibling).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_owned_child_fixture_is_visible_to_writer_threads() {
+        crate::user_data::in_private_test_process(|| {
+            let fixture = data_root().unwrap();
+            let path = std::thread::spawn(crate::user_data::sessions_index_path)
+                .join()
+                .unwrap()
+                .unwrap();
+            assert_eq!(path, fixture.join("sessions.json"));
+            let state = crate::state::AppState::new();
+            assert!(state.transcript_event_writer.lock().unwrap().is_some());
+            assert!(
+                crate::credentials::credentials_path()
+                    .unwrap()
+                    .starts_with(test_root::process_root())
+            );
         });
     }
 }

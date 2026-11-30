@@ -813,6 +813,7 @@ mod shutdown_tests {
     impl DataDirGuard {
         #[allow(unsafe_code)]
         fn set(path: &std::path::Path) -> Self {
+            crate::storage_roots::test_root::assert_owned(path);
             let previous = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: the shared sessions test lock serializes process-global
             // data-root mutation for the full test body.
@@ -839,7 +840,7 @@ mod shutdown_tests {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-shutdown-capture-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
@@ -915,7 +916,7 @@ mod shutdown_tests {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let root = std::env::temp_dir().join(format!(
+        let root = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-shutdown-uncertain-start-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()

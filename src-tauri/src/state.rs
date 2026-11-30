@@ -1516,7 +1516,7 @@ mod rotation_tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-rotation-{}-{}-{}-{}",
             label, pid, nanos, n
         ));
@@ -1540,6 +1540,7 @@ mod rotation_tests {
         fn set(dir: &std::path::Path) -> Self {
             let prev_home = std::env::var("HOME").ok();
             let prev_userprofile = std::env::var("USERPROFILE").ok();
+            crate::storage_roots::test_root::assert_owned(dir);
             let prev_data_dir = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: serialized by crate::sessions::TEST_HOME_LOCK; callers
             // MUST hold that lock for the lifetime of this guard. Mirrors
