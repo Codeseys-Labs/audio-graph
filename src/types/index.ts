@@ -3007,6 +3007,18 @@ export interface LoadedSession {
  */
 export interface SessionNotesArtifacts {
   speaker_labels?: Record<string, string>;
+  /** Shared replay revision and count-only diagnostics for speaker_labels. */
+  speaker_revision?: number;
+  speaker_resolve_stats?: {
+    spans_visited: number;
+    anchors_resolved: number;
+    resolved: number;
+    no_winner: number;
+    moved: number;
+    divided: number;
+    unconfirmed: number;
+    bad_label: number;
+  };
   basis_unavailable?: ProjectionBasisUnavailable;
   notes: MaterializedNotes | null;
   projection_events: ProjectionPatch[];
