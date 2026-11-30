@@ -151,7 +151,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 5. Every 15 s (smoke) or 20 s (long), takes a sample: transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, the session's speaker clusters, notes counts (and whether any note names a run label, a `Speaker N`, or a renamed cluster's anonymous label), materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready"; a timeout is recorded as such. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript.
-8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens it scrolls to the top and records whether the first saved segment is mounted.
+8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s. With capture stopped the app exits normally, which runs its exit-time session finalization.
 
 **Relaunch phase**
@@ -174,7 +174,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | The same for live graph nodes and materialized graph nodes |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
-| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after scrolling to the top (#611). The Graph lens counts equal the materialized graph counts |
+| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts |
 | h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
 
 **Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
@@ -216,6 +216,8 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - E1 did not check the session row after a relaunch, access to the first saved segment, or post-Stop stage states as pass conditions. Now g and h do.
 - E1 restored the output device to unmuted at 100 % on whatever endpoint was default at the end. Now the exact saved endpoint is restored to its saved state.
 - E1 downloaded the audio from YouTube once per run. Repeated downloads from one machine later made YouTube demand a sign-in. Now the audio comes from the podcast feed, once per kit.
+- Up to and including the final run of 2026-11-29 ([`real-session-run-2026-11-29-final.md`](real-session-run-2026-11-29-final.md)), the driver only scrolled the Transcript lens, so check g could not pass for a session over 200 segments. Now it presses "Show N earlier segments" first (#630).
+- Up to and including that run, the Transcript lens's `loadMs` also counted the first-segment step (at least 2 s of scrolling and waiting). Now it stops when the lens is loaded, so it reads about 2 s lower for the same load.
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
 
 ## Appendix: kit files
@@ -962,22 +964,56 @@ async function lensState(lens: string) {
   }, lens, LABELS)) as unknown as { state: string } & Record<string, unknown>;
 }
 
-/** Scroll the transcript lens to its top and report whether the first saved segment is mounted. */
+/**
+ * Show the whole transcript lens and report whether the first saved segment is mounted.
+ * The lens mounts the last 200 segments; "Show N earlier segments" adds up to 200 per press.
+ * Presses it until the first saved segment is mounted, the control is gone, or a bound is hit.
+ */
+const SHOW_EARLIER_MAX_PRESSES = 25;
 async function firstSegmentAccess(sessionId: string) {
+  // The first saved segment's id stays in the page.
+  const saved = (await browser.tauri.execute(async ({ core }, sid: string) => {
+    const segments = (await core.invoke("load_session_transcript", { sessionId: sid })) as { id: string }[];
+    window.__rsFirstSaved = segments[0]?.id ?? null;
+    return segments.length;
+  }, sessionId)) as unknown as number;
+  const read = async () =>
+    (await browser.execute(() => {
+      const panel = document.querySelector("#sessions-lens-panel-transcript");
+      const label = (panel?.querySelector('[data-testid="transcript-window-notice"] button')?.textContent ?? "").trim();
+      const first = window.__rsFirstSaved;
+      return {
+        mounted: panel?.querySelectorAll("[data-segment-id]").length ?? 0,
+        firstSavedMounted: typeof first === "string" && Boolean(panel?.querySelector(`[data-segment-id="${CSS.escape(first)}"]`)),
+        control: /^Show \d+ earlier segments?$/.test(label),
+      };
+    })) as unknown as { mounted: number; firstSavedMounted: boolean; control: boolean };
+  let now = await read();
+  const mountedBefore = now.mounted;
+  let presses = 0;
+  let stopped = "";
+  while (!stopped) {
+    if (now.firstSavedMounted) stopped = "first_mounted";
+    else if (!now.control) stopped = "control_gone";
+    else if (presses >= SHOW_EARLIER_MAX_PRESSES) stopped = "press_limit";
+    else {
+      const mounted = now.mounted;
+      await (await $('#sessions-lens-panel-transcript [data-testid="transcript-window-notice"] button')).click();
+      presses += 1;
+      const grew = await waitFor(async () => {
+        now = await read();
+        return now.mounted > mounted;
+      }, 10000, 100);
+      if (grew === null) stopped = "press_no_effect";
+    }
+  }
   await browser.execute(() => {
     const panel = document.querySelector("#sessions-lens-panel-transcript");
     for (const el of panel?.querySelectorAll("*") ?? []) if (el.scrollHeight > el.clientHeight) el.scrollTop = 0;
   });
   await browser.pause(2000);
-  return (await browser.tauri.execute(async ({ core }, sid: string) => {
-    const saved = (await core.invoke("load_session_transcript", { sessionId: sid })) as { id: string }[];
-    const panel = document.querySelector("#sessions-lens-panel-transcript");
-    return {
-      saved: saved.length,
-      mounted: panel?.querySelectorAll("[data-segment-id]").length ?? 0,
-      firstSavedMounted: saved.length > 0 && Boolean(panel?.querySelector(`[data-segment-id="${CSS.escape(saved[0].id)}"]`)),
-    };
-  }, sessionId)) as Record<string, unknown>;
+  now = await read();
+  return { saved, mountedBefore, presses, stopped, mounted: now.mounted, firstSavedMounted: now.firstSavedMounted, controlLeft: now.control };
 }
 
 async function reviewLenses(sessionId: string): Promise<void> {
@@ -998,9 +1034,10 @@ async function reviewLenses(sessionId: string): Promise<void> {
       await browser.pause(500);
       s = await lensState(lens);
     }
+    const loadMs = Date.now() - began;
     const state = s.state === "loading" ? "timeout" : s.state;
     const extra = lens === "transcript" && state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
-    record("lens", { lens, ...s, state, loadMs: Date.now() - began, ...extra });
+    record("lens", { lens, ...s, state, loadMs, ...extra });
   }
 }
 
@@ -1385,6 +1422,7 @@ const g = {
   lensesAfterStop: lensSummary(live),
   lensesAfterRelaunch: lensSummary(relaunch),
   firstSegmentAccess: access,
+  firstSegmentAccessRelaunch: lens(relaunch, "transcript")?.access ?? null,
   graphLensCounts: { nodes: lens(live, "graph")?.graphNodes ?? null, edges: lens(live, "graph")?.graphEdges ?? null },
   sameAfterRelaunch,
 };
