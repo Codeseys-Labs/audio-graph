@@ -245,9 +245,6 @@ impl SurrealMemoryRepository {
         }
         let mut sessions = latest.into_values().collect::<Vec<_>>();
         sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-        if sessions.len() > 100 {
-            sessions.truncate(100);
-        }
         Ok(sessions)
     }
 
@@ -684,6 +681,21 @@ impl LocalMemoryRepository for SurrealMemoryRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surreal_memory_repository_lists_150_distinct_sessions() {
+        let repo = SurrealMemoryRepository::in_memory().unwrap();
+        let ids: Vec<_> = (0..150).map(|n| format!("fixture-{n:03}")).collect();
+        for id in &ids {
+            repo.register_session(id).unwrap();
+        }
+
+        let rows = repo.load_session_index().unwrap();
+        assert_eq!(rows.len(), 150);
+        let mut actual: Vec<_> = rows.into_iter().map(|row| row.id).collect();
+        actual.sort();
+        assert_eq!(actual, ids);
+    }
 
     #[test]
     fn surreal_memory_repository_passes_replay_parity_conformance_suite() {

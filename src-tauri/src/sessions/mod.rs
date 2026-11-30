@@ -268,10 +268,6 @@ pub fn register_session(session_id: &str) -> Result<(), String> {
         deleted_at: None,
     };
     index.insert(0, meta);
-    // Trim to 100 most recent
-    if index.len() > 100 {
-        index.truncate(100);
-    }
     save_index(&index)
 }
 
@@ -420,7 +416,8 @@ pub fn purge_expired_sessions_excluding(
         // Every id removed here has already had its complete managed artifact
         // inventory unlinked (or found absent). If this atomic index save
         // fails, the old entries remain durable and a retry is harmless.
-        index.retain(|entry| !purged.contains(&entry.id));
+        let purged_ids: HashSet<_> = purged.iter().collect();
+        index.retain(|entry| !purged_ids.contains(&entry.id));
         save_index(&index)?;
     }
 
@@ -1365,6 +1362,28 @@ mod tests {
     #[test]
     fn home_guard_isolates_session_storage_and_recovery() {
         crate::user_data::check_home_guard(HomeGuard::set);
+    }
+
+    #[test]
+    fn registration_retains_150_rows_in_order_including_trash() {
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("retains-rows");
+        let _home = HomeGuard::set(&dir);
+        let ids: Vec<_> = (0..150).map(|n| format!("fixture-{n:03}")).collect();
+
+        for id in &ids {
+            register_session(id).unwrap();
+            if id == &ids[0] {
+                soft_delete_session(id).unwrap();
+            }
+        }
+
+        let rows = crate::commands::list_sessions(None);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(rows.len(), 150);
+        assert!(rows.iter().map(|row| &row.id).eq(ids.iter().rev()));
+        let oldest = rows.last().unwrap();
+        assert!(oldest.deleted && oldest.deleted_at.is_some());
     }
 
     impl HomeGuard {

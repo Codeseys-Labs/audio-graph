@@ -274,6 +274,25 @@ describe("SessionsBrowser component", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
+  it("can search sessions past the first 200 rows", async () => {
+    const sessions = Array.from({ length: 350 }, (_, n) =>
+      makeSession({ id: `fixture-${n}`, title: `Recording ${n}` }),
+    );
+    mockedInvoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== "list_sessions") return null;
+      const limit = (args as { limit: number | null }).limit;
+      return limit === null ? sessions : sessions.slice(0, limit);
+    });
+    useAudioGraphStore.setState({ sessions: [] });
+    render(<SessionsBrowser />);
+
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "Recording 349" },
+    });
+    expect(await screen.findByText("Recording 349")).toBeInTheDocument();
+    expect(useAudioGraphStore.getState().sessions).toHaveLength(350);
+  });
+
   it("filters by search text live (no submit)", async () => {
     seed([
       makeSession({ id: "alpha-1", title: "Alpha Meeting" }),
