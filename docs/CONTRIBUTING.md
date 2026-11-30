@@ -156,6 +156,19 @@ On Windows library/test builds, set
 test uses the repository's supported CRT manifest. Cloud-only focused gates use
 `--no-default-features --features cloud` and must still use `--locked`.
 
+Tests never use the real per-user folders: `storage_roots.rs` puts all four
+roots under a temporary folder in a test build, and
+`storage_roots::tests::every_root_is_temporary_in_a_test_build` fails if one
+escapes. To check a whole run from outside, close the app and compare the real
+folders by name, size and time (no file is opened, no name is printed):
+
+```bash
+python scripts/real-folder-fingerprint.py > before.txt
+# run the tests
+python scripts/real-folder-fingerprint.py > after.txt
+diff before.txt after.txt   # no output: nothing changed
+```
+
 `cargo audit` is a hard gate in CI. If it flags a new advisory, either fix
 the dep or add a justified ignore entry to `.cargo/audit.toml`. Don't
 silently suppress.

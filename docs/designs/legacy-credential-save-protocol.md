@@ -451,7 +451,7 @@ Tests come before code. On master they fail for R1 and for every row listed unde
   - a keychain write that lands and reports an error, with or without a failing read back.
 
   `DefaultCredentialBackend` is generic over the keychain only; the file and state stores are concrete. The implementation adds a step hook or injectable stores for K, F and S. The exhaustive pair matrix runs in memory over those. Real temporary files are kept for the named cases, the atomic rename and the golden. Millions of pairs over real files are not practical.
-- **Hygiene.** No test opens the OS keychain. Credentials live under the OS config directory, which `AUDIOGRAPH_DATA_DIR` does not isolate. The tests stay out of the real one by building every store on an explicit temporary path, never the default paths from `config_dir()`. The keychain is `FakeKeychainStore` or its replacement, with per-key failure injection.
+- **Hygiene.** No test opens the OS keychain. Credentials live under the OS config directory, which `AUDIOGRAPH_DATA_DIR` does not isolate. The tests stay out of the real one by building every store on an explicit temporary path, never the default paths from `config_dir()`. Since #636 a test build also resolves `config_dir()` under a temporary folder and refuses an explicit path outside the OS temporary folder. The keychain is `FakeKeychainStore` or its replacement, with per-key failure injection.
 
 ## Copy and closed codes the UI lacks
 

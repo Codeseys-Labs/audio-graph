@@ -75,6 +75,7 @@ pub mod speech;
 pub mod speech_span_revision;
 pub mod state;
 pub mod status;
+pub mod storage_roots;
 pub mod timeline;
 #[cfg(desktop)]
 pub mod tray;

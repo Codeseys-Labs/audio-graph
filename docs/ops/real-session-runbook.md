@@ -116,7 +116,7 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
 ```
 
-`run.sh` takes no paths and no overrides. It refuses to start if `AUDIOGRAPH_DATA_DIR` is set at all (an empty value makes the app fall back to the real `~\.audiograph`, see `src-tauri/src/user_data.rs`) or if any `E1_*` or `RS_*` variable other than `RS_MUTE` is set. `RS_MUTE=0` keeps the output unmuted at 5 % volume, for devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
 
 A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. A run that cannot get its audio stops before it touches the output device or launches the app, prints `run not started: <reason>`, and records `"started": false` with a closed `failure_reason` in `evidence/run.json`: `audio_source_unavailable` (the feed or the episode could not be fetched, or the feed no longer lists the pinned episode) or `audio_too_short` (a fresh cut is shorter than 34 minutes). Such a run has no `summary.json`; it is not a failed check. A run that started records `"started": true` and `failure_reason: "none"`, and `audio_source` says whether the audio was `downloaded` or `cached`.
 
@@ -271,7 +271,7 @@ lower_win() { cygpath -w -l "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\\$//'; }
 inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" || "$c" == "$p"\\* ]]; }
 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
-[[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (even empty would mean the real data root); unset it"
+[[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
   [[ "$v" == RS_MUTE ]] || die "$v is set; the run derives every path itself, unset it"
 done
@@ -618,8 +618,9 @@ const run = required("RS_RUN");
 const data = required("RS_DATA");
 const checkout = required("RS_CHECKOUT");
 const app = required("RS_APP");
-// An empty or relative AUDIOGRAPH_DATA_DIR makes the app fall back to the
-// real ~\.audiograph (src-tauri/src/user_data.rs), so check the exact value.
+// The app rejects an empty or relative AUDIOGRAPH_DATA_DIR
+// (src-tauri/src/storage_roots.rs) and then saves nothing, so check the exact
+// value. A build from before that check used the real ~\.audiograph instead.
 if (!/^[A-Za-z]:\\/.test(data) || lower(data) !== lower(`${run}\\data`)) {
   throw new Error("RS_DATA must be the run directory's data folder");
 }

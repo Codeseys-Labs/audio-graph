@@ -22466,10 +22466,11 @@ mod tests {
             // The real handler takes AppHandle<Wry>, not MockRuntime. Isolate
             // its event loop from the shared Wry app used by other tests.
             let dir = unique_tempdir("provider-ipc");
+            let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
             let mut child = {
                 // HomeGuard tests swap HOME/USERPROFILE under this lock. The
-                // child copies the environment at spawn and needs the real
-                // profile to resolve Tauri's config directory.
+                // child copies the environment at spawn, and the webview needs
+                // a whole profile.
                 let _home = crate::sessions::TEST_HOME_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -22482,6 +22483,12 @@ mod tests {
                     ])
                     .env(IPC_DIR, &dir)
                     .env(crate::user_data::DATA_DIR_ENV, &dir)
+                    // Settings and credentials too, so they go with the fixture
+                    // even if the child is killed.
+                    .env(
+                        crate::storage_roots::test_root::PROCESS_ROOT_ENV,
+                        dir.join("process"),
+                    )
                     .env("XDG_CONFIG_HOME", &dir)
                     .spawn()
                     .expect("launch isolated Wry IPC test")
@@ -22502,7 +22509,6 @@ mod tests {
             // A filter that matches nothing also exits 0. Only the marker
             // written after the last assertion proves the matrix ran.
             let completed = dir.join(COMPLETED).is_file();
-            let _ = std::fs::remove_dir_all(&dir);
             let status = status.expect("Wry IPC test exceeded its deadline");
             assert!(
                 status.success() && completed,
@@ -22773,9 +22779,9 @@ mod tests {
         assert_no_start_side_effects("start_streaming_chat with speak-aloud");
 
         drain_test_writers(&state);
+        // The parent removes the whole fixture, however this process ends.
         let path = crate::settings::get_settings_path(app.handle()).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let _ = std::fs::remove_dir(path.parent().unwrap());
+        assert!(path.is_file() && path.starts_with(&dir));
         std::fs::write(dir.join(COMPLETED), b"completed").unwrap();
     }
 
@@ -23150,11 +23156,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = unique_tempdir("settings-save-locked-hydration");
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
         let _guard = HomeGuard::set(&dir);
-
-        // Windows' roaming AppData lookup requires the folder to exist.
-        #[cfg(target_os = "windows")]
-        std::fs::create_dir_all(dir.join("AppData").join("Roaming")).unwrap();
 
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
@@ -23163,6 +23166,10 @@ mod tests {
             .manage(AppState::new())
             .build(context)
             .unwrap();
+        let path = crate::settings::get_settings_path(app.handle()).unwrap();
+        assert!(path.starts_with(crate::storage_roots::test_root::process_root()));
+        let _settings_cleanup =
+            crate::storage_roots::test_root::RemoveOnDrop(path.parent().unwrap().to_owned());
         let state = app.state::<AppState>();
         let settings = crate::settings::AppSettings {
             asr_provider: crate::settings::AsrProvider::LocalWhisper,
@@ -23193,10 +23200,7 @@ mod tests {
                 &["canary-lark-old"],
             );
         });
-        let path = crate::settings::get_settings_path(app.handle()).unwrap();
         assert!(path.is_file());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
         assert!(matches!(
             state.app_settings.read().unwrap().asr_provider,
             crate::settings::AsrProvider::LocalWhisper
@@ -23204,7 +23208,6 @@ mod tests {
         assert!(state.api_client.lock().unwrap().is_none());
 
         drain_test_writers(&state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

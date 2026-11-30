@@ -111,6 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve Deepgram transcript times and span identities across reconnects, give replacement speakers fresh anonymous labels, and surface refused final captions in pipeline status (#643).
 - Open sessions after copying or moving the data folder, and validate indexed paths before permanent delete or trash purge (#638).
 
+- Tests can no longer reach the real session, credential, settings or model
+  folders (#636, part 1): one module resolves all four, and a test build puts
+  them under a temporary folder. An empty or relative `AUDIOGRAPH_DATA_DIR` is
+  now an error instead of the home folder or a folder under the working
+  directory.
 - Keep the selected Sessions lens open when the just-stopped session finishes loading during a tab click (#629).
 - Capture starts as one all-or-nothing aggregate (#141). Every selected source
   must acknowledge before capture reports Running. One failing source stops

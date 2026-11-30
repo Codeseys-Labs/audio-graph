@@ -1,0 +1,635 @@
+//! The four folders AudioGraph keeps on disk, resolved in one place.
+//!
+//! | Root | Where | Holds |
+//! |---|---|---|
+//! | data | `$AUDIOGRAPH_DATA_DIR`, else `<home>/.audiograph` | session artifacts |
+//! | credentials | `<config>/audio-graph` | credential files, `logs/` |
+//! | settings | `<config>/<app identifier>` | `config.yaml` |
+//! | app data | `<data>/<app identifier>` | `models/`, legacy `settings.json` |
+//!
+//! Nothing here creates a folder. Callers that write create what they need.
+//!
+//! In a test build the OS folders are replaced by folders under a temporary
+//! root owned by the process (see [`test_root`]), so no root can reach the
+//! profile of whoever runs the tests, on any platform. This does not depend on
+//! an environment variable: on Windows the known folders come from an OS call
+//! that environment variables do not reliably redirect.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// Moves the data root. The other three roots are not affected by it.
+pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
+
+/// Why a root could not be resolved. Carries no path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageRootError {
+    /// `AUDIOGRAPH_DATA_DIR` is set to the empty string.
+    DataDirEmpty,
+    /// `AUDIOGRAPH_DATA_DIR` is not an absolute path.
+    DataDirRelative,
+    /// The OS reports no home folder.
+    HomeUnavailable,
+    /// The OS reports no per-user config folder.
+    ConfigUnavailable,
+    /// The OS reports no per-user data folder.
+    DataUnavailable,
+}
+
+impl StorageRootError {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::DataDirEmpty => "data_dir_empty",
+            Self::DataDirRelative => "data_dir_relative",
+            Self::HomeUnavailable => "home_unavailable",
+            Self::ConfigUnavailable => "config_unavailable",
+            Self::DataUnavailable => "data_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for StorageRootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "storage_root/{}", self.as_code())
+    }
+}
+
+impl std::error::Error for StorageRootError {}
+
+impl From<StorageRootError> for String {
+    fn from(error: StorageRootError) -> Self {
+        error.to_string()
+    }
+}
+
+/// The per-user folders the OS reports. Lookups only; nothing is created.
+mod os_base {
+    use std::path::PathBuf;
+
+    pub(super) fn home() -> Option<PathBuf> {
+        dirs::home_dir()
+    }
+
+    pub(super) fn config() -> Option<PathBuf> {
+        dirs::config_dir()
+    }
+
+    pub(super) fn data() -> Option<PathBuf> {
+        dirs::data_dir()
+    }
+}
+
+#[cfg(not(test))]
+use os_base as base;
+#[cfg(test)]
+use test_root::base;
+
+fn data_root_in(home: Option<PathBuf>) -> Result<PathBuf, StorageRootError> {
+    home.map(|home| home.join(".audiograph"))
+        .ok_or(StorageRootError::HomeUnavailable)
+}
+
+fn credential_root_in(config: Option<PathBuf>) -> Result<PathBuf, StorageRootError> {
+    config
+        .map(|config| config.join("audio-graph"))
+        .ok_or(StorageRootError::ConfigUnavailable)
+}
+
+// The next two are Tauri's desktop `app_config_dir` and `app_data_dir`. A test
+// below compares them with Tauri's own answer on the platform it runs on.
+
+fn settings_root_in(
+    config: Option<PathBuf>,
+    identifier: &str,
+) -> Result<PathBuf, StorageRootError> {
+    config
+        .map(|config| config.join(identifier))
+        .ok_or(StorageRootError::ConfigUnavailable)
+}
+
+fn app_data_root_in(data: Option<PathBuf>, identifier: &str) -> Result<PathBuf, StorageRootError> {
+    data.map(|data| data.join(identifier))
+        .ok_or(StorageRootError::DataUnavailable)
+}
+
+fn models_root_in(app_data: Result<PathBuf, StorageRootError>) -> PathBuf {
+    app_data
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("models")
+}
+
+/// An empty or relative override is an error. Falling back to the home root or
+/// to the working directory would put sessions somewhere nobody asked for.
+fn parse_data_override(value: Option<OsString>) -> Result<Option<PathBuf>, StorageRootError> {
+    let Some(path) = value.map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if path.as_os_str().is_empty() {
+        Err(StorageRootError::DataDirEmpty)
+    } else if !path.is_absolute() {
+        Err(StorageRootError::DataDirRelative)
+    } else {
+        Ok(Some(path))
+    }
+}
+
+/// The data root selected by the environment, if any.
+pub(crate) fn data_override() -> Result<Option<PathBuf>, StorageRootError> {
+    let path = parse_data_override(std::env::var_os(DATA_DIR_ENV))?;
+    #[cfg(test)]
+    if let Some(path) = &path {
+        test_root::assert_temporary(path);
+    }
+    Ok(path)
+}
+
+/// Session artifacts.
+pub(crate) fn data_root() -> Result<PathBuf, StorageRootError> {
+    match data_override()? {
+        Some(path) => Ok(path),
+        None => home_data_root(),
+    }
+}
+
+/// The data root of an install without an override, used by recovery.
+pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
+    data_root_in(base::home())
+}
+
+/// Credential files and logs.
+pub(crate) fn credential_root() -> Result<PathBuf, StorageRootError> {
+    credential_root_in(base::config())
+}
+
+/// `config.yaml`.
+pub(crate) fn settings_root<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, StorageRootError> {
+    settings_root_in(base::config(), identifier(app))
+}
+
+/// Managed models and the legacy `settings.json`.
+pub(crate) fn app_data_root<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, StorageRootError> {
+    app_data_root_in(base::data(), identifier(app))
+}
+
+/// The managed model folder. When the OS reports no per-user data folder this
+/// is `models` under the working directory.
+pub(crate) fn models_root<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
+    models_root_in(app_data_root(app))
+}
+
+fn identifier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &str {
+    &app.config().identifier
+}
+
+/// Where every root lives in a test build.
+#[cfg(test)]
+pub(crate) mod test_root {
+    use std::path::{Component, Path, PathBuf};
+    use std::sync::OnceLock;
+
+    /// A parent test hands its child a root that the parent removes, so a child
+    /// that is killed leaves nothing behind.
+    pub(crate) const PROCESS_ROOT_ENV: &str = "AUDIOGRAPH_TEST_PROCESS_ROOT";
+
+    /// Stands in for `os_base`.
+    pub(in crate::storage_roots) mod base {
+        use super::process_root;
+        use std::path::PathBuf;
+
+        pub(in crate::storage_roots) fn home() -> Option<PathBuf> {
+            Some(process_root().join("home"))
+        }
+
+        pub(in crate::storage_roots) fn config() -> Option<PathBuf> {
+            Some(process_root().join("config"))
+        }
+
+        pub(in crate::storage_roots) fn data() -> Option<PathBuf> {
+            Some(process_root().join("data"))
+        }
+    }
+
+    pub(in crate::storage_roots) static PROCESS_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+    /// Removed at normal process exit. Resolving it does not create it.
+    pub(crate) fn process_root() -> &'static Path {
+        PROCESS_ROOT.get_or_init(|| {
+            let root = std::env::var_os(PROCESS_ROOT_ENV).map_or_else(
+                || {
+                    std::env::temp_dir()
+                        .join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
+                },
+                PathBuf::from,
+            );
+            assert_temporary(&root);
+            super::tests::remove_process_root_at_exit();
+            root
+        })
+    }
+
+    /// Fail unless `path` is below the OS temporary folder after links, drive
+    /// mappings and short names are resolved. The message is closed.
+    #[track_caller]
+    pub(crate) fn assert_temporary(path: &Path) {
+        assert!(
+            is_temporary(path),
+            "storage_root/test_path_outside_temporary_root"
+        );
+    }
+
+    /// Removes a fixture when the test ends, whether it passed or panicked.
+    pub(crate) struct RemoveOnDrop(pub(crate) PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            // A writer thread or a webview process that is still closing can
+            // hold a file open on Windows for a moment.
+            for _ in 0..50 {
+                match std::fs::remove_dir_all(&self.0) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    _ => return,
+                }
+            }
+        }
+    }
+
+    fn is_temporary(path: &Path) -> bool {
+        static TEMPORARY: OnceLock<PathBuf> = OnceLock::new();
+        let temporary = TEMPORARY.get_or_init(|| {
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("the OS temporary folder exists")
+        });
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return false;
+        }
+        // The path need not exist. The deepest part that does decides where the
+        // rest would land.
+        path.ancestors()
+            .find_map(|ancestor| Some((ancestor, ancestor.canonicalize().ok()?)))
+            .is_some_and(|(ancestor, real)| {
+                real.starts_with(temporary) && (ancestor != path || &real != temporary)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const IDENTIFIER: &str = "com.rsac.audiograph";
+
+    // In this module because the source inventory of the credential adapters
+    // allows no foreign function declaration outside a test module.
+    pub(super) fn remove_process_root_at_exit() {
+        extern "C" fn remove() {
+            if let Some(root) = test_root::PROCESS_ROOT.get()
+                && let Err(error) = std::fs::remove_dir_all(root)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "libtest root cleanup failed: {:?}",
+                    error.kind()
+                );
+            }
+        }
+        // Rust statics do not run Drop at process exit. The caller registers
+        // once, even if several test or writer threads resolve the first root.
+        // SAFETY: this C callback has static lifetime and never unwinds.
+        #[allow(unsafe_code)]
+        let registered = unsafe { libc::atexit(remove) };
+        assert_eq!(registered, 0, "cannot register libtest root cleanup");
+    }
+
+    fn app_named(identifier: &str) -> tauri::App<tauri::test::MockRuntime> {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier = identifier.into();
+        tauri::test::mock_builder().build(context).unwrap()
+    }
+
+    /// The guard: no root resolves outside the temporary folder in a test build.
+    #[test]
+    fn every_root_is_temporary_in_a_test_build() {
+        use tauri::Manager;
+        let app = app_named(IDENTIFIER);
+        let handle = app.handle();
+        let mut roots = vec![
+            data_root().unwrap(),
+            home_data_root().unwrap(),
+            credential_root().unwrap(),
+            settings_root(handle).unwrap(),
+            app_data_root(handle).unwrap(),
+            models_root(handle),
+        ];
+        // Before anything that creates a folder.
+        for root in &roots {
+            test_root::assert_temporary(root);
+        }
+        // What the app's own entry points answer.
+        roots.extend([
+            crate::user_data::resolve_data_root().unwrap(),
+            crate::user_data::legacy_data_root().unwrap(),
+            crate::credentials::config_dir().unwrap(),
+            crate::credentials::credentials_path().unwrap(),
+            crate::logging::logs_dir().unwrap(),
+            crate::settings::get_settings_path(handle).unwrap(),
+            crate::settings::get_legacy_settings_json_path(handle).unwrap(),
+            crate::models::get_models_dir(handle),
+        ]);
+        for root in &roots {
+            test_root::assert_temporary(root);
+        }
+        for real in [
+            data_root_in(os_base::home()).ok(),
+            credential_root_in(os_base::config()).ok(),
+            app.path().app_config_dir().ok(),
+            app.path().app_data_dir().ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(roots.iter().all(|root| !root.starts_with(&real)));
+        }
+        // Not through the environment: these three ignore it altogether.
+        for root in [
+            credential_root().unwrap(),
+            settings_root(handle).unwrap(),
+            app_data_root(handle).unwrap(),
+        ] {
+            assert!(root.starts_with(test_root::process_root()));
+        }
+    }
+
+    /// Every folder lookup the app's own roots need lives in this file. The
+    /// other names below read a folder that belongs to another program.
+    #[test]
+    fn no_other_module_looks_up_a_root() {
+        fn visit(dir: &Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    let lookups = [
+                        "dirs::",
+                        ".app_config_dir()",
+                        ".app_data_dir()",
+                        ".app_local_data_dir()",
+                        ".app_log_dir()",
+                        ".app_cache_dir()",
+                        "SHGetKnownFolderPath(",
+                    ];
+                    let count = source
+                        .lines()
+                        .filter(|line| !line.trim_start().starts_with("//"))
+                        .filter(|line| lookups.iter().any(|lookup| line.contains(lookup)))
+                        .count();
+                    if count > 0 {
+                        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                        found.push(format!("{name}:{count}"));
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        visit(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        found.retain(|entry| !entry.starts_with("storage_roots.rs:"));
+        // The AWS profile files, which are the AWS SDK's and are only read.
+        assert_eq!(found, ["commands.rs:1"]);
+    }
+
+    /// The expressions `origin/master` used at 6357c530, per call site. Strings
+    /// only: no folder is created, listed or opened.
+    #[test]
+    fn roots_match_the_previous_resolvers_on_this_platform() {
+        use tauri::Manager;
+        assert_eq!(
+            data_root_in(os_base::home()).ok(),
+            dirs::home_dir().map(|home| home.join(".audiograph"))
+        );
+        assert_eq!(
+            credential_root_in(os_base::config()).ok(),
+            dirs::config_dir().map(|base| base.join("audio-graph"))
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"], IDENTIFIER);
+        // `com.rsac.audiograph` and what the test context uses by default.
+        for name in [IDENTIFIER, ""] {
+            let app = app_named(name);
+            assert_eq!(identifier(app.handle()), name);
+            assert_eq!(
+                settings_root_in(os_base::config(), name).ok(),
+                app.path().app_config_dir().ok()
+            );
+            let app_data = app_data_root_in(os_base::data(), name);
+            assert_eq!(app_data.clone().ok(), app.path().app_data_dir().ok());
+            assert_eq!(
+                models_root_in(app_data),
+                app.path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join("models")
+            );
+        }
+    }
+
+    /// The literal layout each platform has always had.
+    #[test]
+    fn layout_is_pinned_per_platform() {
+        let cases: &[(&str, &str, &str)] = &[
+            // Windows: roaming application data serves config and data.
+            ("H", "H/AppData/Roaming", "H/AppData/Roaming"),
+            // macOS.
+            (
+                "H",
+                "H/Library/Application Support",
+                "H/Library/Application Support",
+            ),
+            // Linux.
+            ("H", "H/.config", "H/.local/share"),
+        ];
+        for (home, config, data) in cases {
+            let some = |base: &str| Some(PathBuf::from(base));
+            let expect = |base: &str, name: &str| PathBuf::from(format!("{base}/{name}"));
+            assert_eq!(
+                data_root_in(some(home)).unwrap(),
+                expect(home, ".audiograph")
+            );
+            assert_eq!(
+                credential_root_in(some(config)).unwrap(),
+                expect(config, "audio-graph")
+            );
+            assert_eq!(
+                settings_root_in(some(config), IDENTIFIER).unwrap(),
+                expect(config, IDENTIFIER)
+            );
+            let app_data = app_data_root_in(some(data), IDENTIFIER);
+            assert_eq!(
+                models_root_in(app_data.clone()),
+                expect(data, "com.rsac.audiograph/models")
+            );
+            assert_eq!(app_data.unwrap(), expect(data, IDENTIFIER));
+        }
+        // Without a base folder: closed errors, and the models fallback.
+        assert_eq!(data_root_in(None), Err(StorageRootError::HomeUnavailable));
+        assert_eq!(
+            credential_root_in(None),
+            Err(StorageRootError::ConfigUnavailable)
+        );
+        assert_eq!(
+            settings_root_in(None, IDENTIFIER),
+            Err(StorageRootError::ConfigUnavailable)
+        );
+        assert_eq!(
+            models_root_in(app_data_root_in(None, IDENTIFIER)),
+            Path::new("./models")
+        );
+    }
+
+    /// What the OS lookups answer for a known profile, where the profile can be
+    /// chosen. Windows takes its known folders from an OS call.
+    #[test]
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    fn os_folders_are_pinned_for_a_made_up_profile() {
+        crate::user_data::in_private_test_process(|| {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            // SAFETY: this child process runs this one test.
+            unsafe {
+                std::env::remove_var("XDG_CONFIG_HOME");
+                std::env::remove_var("XDG_DATA_HOME");
+            }
+            let (config, data) = if cfg!(target_os = "macos") {
+                ("Library/Application Support", "Library/Application Support")
+            } else {
+                (".config", ".local/share")
+            };
+            assert_eq!(os_base::home(), Some(home.clone()));
+            assert_eq!(os_base::config(), Some(home.join(config)));
+            assert_eq!(os_base::data(), Some(home.join(data)));
+            assert!(!home.join(config).exists() && !home.join(data).exists());
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn os_folders_are_pinned_on_windows() {
+        // The shape on a default profile. Redirected folders are compared with
+        // the previous resolvers only.
+        assert_eq!(os_base::config(), os_base::data());
+        let roaming = os_base::config().unwrap();
+        if roaming.starts_with(os_base::home().unwrap()) {
+            assert!(roaming.ends_with("AppData/Roaming"));
+        }
+    }
+
+    #[test]
+    fn data_override_is_absolute_or_a_closed_error() {
+        let absolute = std::env::temp_dir().join("reed");
+        assert_eq!(parse_data_override(None), Ok(None));
+        assert_eq!(
+            parse_data_override(Some(absolute.clone().into())),
+            Ok(Some(absolute))
+        );
+        assert_eq!(
+            parse_data_override(Some("".into())),
+            Err(StorageRootError::DataDirEmpty)
+        );
+        for relative in [" ", ".", "..", "reed", "./reed", "reed/sedge", "~/reed"] {
+            assert_eq!(
+                parse_data_override(Some(relative.into())),
+                Err(StorageRootError::DataDirRelative)
+            );
+        }
+        // Relative to a drive's own directory, and to the current drive.
+        #[cfg(windows)]
+        for relative in ["C:reed", "\\reed", "/reed"] {
+            assert_eq!(
+                parse_data_override(Some(relative.into())),
+                Err(StorageRootError::DataDirRelative)
+            );
+        }
+        assert_eq!(
+            String::from(StorageRootError::DataDirEmpty),
+            "storage_root/data_dir_empty"
+        );
+        assert_eq!(
+            String::from(StorageRootError::DataDirRelative),
+            "storage_root/data_dir_relative"
+        );
+    }
+
+    #[test]
+    fn a_test_path_outside_the_temporary_folder_panics() {
+        let outside = [
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("reed"),
+            std::env::temp_dir(),
+            std::env::temp_dir().join("reed").join("..").join("sedge"),
+            PathBuf::from("reed"),
+        ];
+        for path in outside {
+            let panic = std::panic::catch_unwind(|| test_root::assert_temporary(&path))
+                .expect_err("the path is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_outside_temporary_root")
+            );
+        }
+        test_root::assert_temporary(&std::env::temp_dir().join("reed").join("sedge"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_out_of_the_temporary_folder_is_refused() {
+        let dir = std::env::temp_dir().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(env!("CARGO_MANIFEST_DIR"), &link).unwrap();
+        let refused =
+            std::panic::catch_unwind(|| test_root::assert_temporary(&link.join("reed"))).is_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused);
+    }
+
+    #[test]
+    fn a_fixture_is_removed_when_its_test_panics() {
+        let dir = std::env::temp_dir().join(format!("audio-graph-drop-{}", uuid::Uuid::new_v4()));
+        let fixture = dir.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _cleanup = test_root::RemoveOnDrop(fixture.clone());
+            std::fs::create_dir_all(fixture.join("nested")).unwrap();
+            std::fs::write(fixture.join("nested").join("willow"), b"leaf").unwrap();
+            panic!("planted failure");
+        });
+        assert!(panicked.is_err());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn an_ambient_override_outside_the_temporary_folder_fails_loudly() {
+        crate::user_data::in_private_test_process(|| {
+            let outside = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-data-root");
+            // SAFETY: this child process runs this one test.
+            #[allow(unsafe_code)]
+            unsafe {
+                std::env::set_var(DATA_DIR_ENV, &outside);
+            }
+            assert!(std::panic::catch_unwind(crate::user_data::data_root).is_err());
+            assert!(!outside.exists());
+        });
+    }
+}

@@ -829,8 +829,8 @@ fn redacted_presence(value: &Option<String>) -> &'static str {
 }
 
 pub fn config_dir() -> Result<PathBuf, LegacyCredentialError> {
-    let base = dirs::config_dir().ok_or(LegacyCredentialError(Code::StoreUnavailable))?;
-    let dir = base.join("audio-graph");
+    let dir = crate::storage_roots::credential_root()
+        .map_err(|_| LegacyCredentialError(Code::StoreUnavailable))?;
     fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
     Ok(dir)
 }
@@ -843,6 +843,14 @@ pub fn credentials_path() -> Result<PathBuf, LegacyCredentialError> {
 
 fn credential_state_path() -> Result<PathBuf, LegacyCredentialError> {
     Ok(config_dir()?.join("credentials-state.yaml"))
+}
+
+/// A path the caller chose. A test build refuses one outside the temporary
+/// folder, as `storage_roots` does for the default path.
+fn explicit_path(path: PathBuf) -> PathBuf {
+    #[cfg(test)]
+    crate::storage_roots::test_root::assert_temporary(&path);
+    path
 }
 
 pub trait CredentialBackend {
@@ -936,13 +944,13 @@ struct CredentialMigrationStateBackend {
 impl YamlCredentialBackend {
     pub fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(path.into()),
+            path: Some(explicit_path(path.into())),
         }
     }
 
     pub fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::LegacyFileRead, || match &self.path {
-            Some(path) => Ok(path.clone()),
+            Some(path) => Ok(explicit_path(path.clone())),
             None => credentials_path(),
         })
     }
@@ -987,13 +995,13 @@ impl CredentialMigrationStateBackend {
     #[cfg(test)]
     fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(path.into()),
+            path: Some(explicit_path(path.into())),
         }
     }
 
     fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         match &self.path {
-            Some(path) => Ok(path.clone()),
+            Some(path) => Ok(explicit_path(path.clone())),
             None => credential_state_path(),
         }
     }
@@ -3323,6 +3331,74 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    /// The default backend can only reach the process temporary root in a test
+    /// build, and a backend aimed anywhere else fails before any file access.
+    #[test]
+    fn a_test_cannot_reach_credential_files_outside_the_temporary_root() {
+        let root = crate::storage_roots::test_root::process_root();
+        // Before anything that creates a folder.
+        assert!(
+            crate::storage_roots::credential_root()
+                .unwrap()
+                .starts_with(root)
+        );
+        let backend = default_backend();
+        assert!(backend.file_backend);
+        for path in [
+            backend.yaml.resolved_path().unwrap(),
+            backend.state.resolved_path().unwrap(),
+            credentials_path().unwrap(),
+            credential_state_path().unwrap(),
+            config_dir().unwrap(),
+        ] {
+            assert!(path.starts_with(root));
+        }
+
+        let outside = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-credential-root");
+        let file = outside.join("credentials.yaml");
+        // Built through the constructors, or as a literal and then used.
+        let attempts: [&dyn Fn(); 7] = [
+            &|| drop(YamlCredentialBackend::with_path(&file)),
+            &|| drop(CredentialMigrationStateBackend::with_path(&file)),
+            &|| {
+                let yaml = YamlCredentialBackend {
+                    path: Some(file.clone()),
+                };
+                let _ = yaml.load();
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.load_with_source();
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.set("openai_api_key", "canary-juniper");
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.delete("openai_api_key");
+            },
+            &|| {
+                let state = CredentialMigrationStateBackend {
+                    path: Some(file.clone()),
+                };
+                let _ = state.mark_migrated("openai_api_key");
+            },
+        ];
+        for attempt in attempts {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt))
+                .expect_err("the path is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_outside_temporary_root")
+            );
+        }
+        assert!(!outside.exists());
     }
 
     #[test]

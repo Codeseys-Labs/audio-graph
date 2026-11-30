@@ -1,33 +1,15 @@
 //! User-data path resolution.
 //!
-//! Secrets intentionally stay in `dirs::config_dir()/audio-graph`; this module
-//! owns the non-secret session artifact root used by transcripts, graphs,
-//! token usage, crash reports, and the sessions index. The default remains the
+//! Secrets intentionally stay in their own root (`storage_roots`); this module
+//! owns the layout of the non-secret session artifact root used by transcripts,
+//! graphs, token usage, crash reports, and the sessions index. The default remains the
 //! legacy `~/.audiograph` location so existing installs stay readable while
 //! callers stop hand-assembling that path.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
-
-#[cfg(not(test))]
-fn home_data_root() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".audiograph"))
-}
-
-// This is also the root used by legacy discovery. A forgotten test guard must
-// not enumerate real sessions, even on hosts that ignore HOME and USERPROFILE.
-#[cfg(test)]
-fn home_data_root() -> Option<PathBuf> {
-    Some(env_data_root().unwrap_or_else(tests::process_fallback))
-}
-
-fn env_data_root() -> Option<PathBuf> {
-    std::env::var_os(DATA_DIR_ENV)
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-}
+pub use crate::storage_roots::DATA_DIR_ENV;
 
 fn ensure_dir(path: PathBuf) -> Result<PathBuf, String> {
     fs::create_dir_all(&path).map_err(|e| format!("create {}: {}", path.display(), e))?;
@@ -39,9 +21,7 @@ fn ensure_dir(path: PathBuf) -> Result<PathBuf, String> {
 /// Read-only persistence paths must use this resolver so a missing session
 /// remains observationally missing instead of materializing `~/.audiograph`.
 pub(crate) fn resolve_data_root() -> Result<PathBuf, String> {
-    env_data_root()
-        .or_else(home_data_root)
-        .ok_or_else(|| "cannot determine AudioGraph data directory".to_string())
+    Ok(crate::storage_roots::data_root()?)
 }
 
 pub fn data_root() -> Result<PathBuf, String> {
@@ -49,7 +29,7 @@ pub fn data_root() -> Result<PathBuf, String> {
 }
 
 pub fn legacy_data_root() -> Option<PathBuf> {
-    home_data_root()
+    crate::storage_roots::home_data_root().ok()
 }
 
 pub fn recovery_roots() -> Vec<PathBuf> {
@@ -57,7 +37,8 @@ pub fn recovery_roots() -> Vec<PathBuf> {
     if let Ok(root) = data_root() {
         roots.push(root);
     }
-    if env_data_root().is_some() {
+    // With an override, usable or not, the home root is not ours to scan.
+    if !matches!(crate::storage_roots::data_override(), Ok(None)) {
         return roots;
     }
     if let Some(legacy) = legacy_data_root()
@@ -263,6 +244,10 @@ pub(crate) fn in_private_test_process(check: impl FnOnce()) {
         .env("HOME", &dir)
         .env("USERPROFILE", &dir)
         .env(DATA_DIR_ENV, &root)
+        .env(
+            crate::storage_roots::test_root::PROCESS_ROOT_ENV,
+            dir.join("process"),
+        )
         .output()
         .expect("run isolated test");
     // The child and its background threads have exited before we remove the fixture.
@@ -279,10 +264,14 @@ pub(crate) fn in_private_test_process(check: impl FnOnce()) {
 #[cfg(test)]
 pub(crate) fn check_home_guard<G>(set: impl FnOnce(&Path) -> G) {
     in_private_test_process(|| {
-        let root = env_data_root().unwrap().join("guard");
+        let root = resolve_data_root().unwrap().join("guard");
         let _guard = set(&root);
         assert_eq!(resolve_data_root().unwrap(), root);
-        assert_eq!(legacy_data_root().as_deref(), Some(root.as_path()));
+        assert!(
+            legacy_data_root()
+                .unwrap()
+                .starts_with(crate::storage_roots::test_root::process_root())
+        );
         assert_eq!(recovery_roots(), [root]);
     });
 }
@@ -292,52 +281,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    pub(super) fn process_fallback() -> PathBuf {
-        static FALLBACK: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-        extern "C" fn remove_fallback() {
-            if let Some(root) = FALLBACK.get()
-                && let Err(error) = fs::remove_dir_all(root)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "libtest fallback cleanup failed: {:?}",
-                    error.kind()
-                );
-            }
-        }
-
-        FALLBACK
-            .get_or_init(|| {
-                // Rust statics do not run Drop at process exit. Register once,
-                // even if several test or writer threads resolve the first root.
-                // SAFETY: this C callback has static lifetime and never unwinds.
-                #[allow(unsafe_code)]
-                let registered = unsafe { libc::atexit(remove_fallback) };
-                assert_eq!(registered, 0, "cannot register libtest fallback cleanup");
-                std::env::temp_dir().join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
-            })
-            .clone()
-    }
-
     #[test]
     fn normal_libtest_exit_removes_only_its_fallback() {
         const CHILD: &str = "AUDIOGRAPH_TEST_FALLBACK_EXIT_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let root = data_root().unwrap();
-            assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
-            fs::write(root.join("willow"), b"leaf").unwrap();
+            let process_root = crate::storage_roots::test_root::process_root();
+            assert_eq!(process_root.parent(), Some(std::env::temp_dir().as_path()));
+            for root in [root, crate::credentials::config_dir().unwrap()] {
+                assert!(root.starts_with(process_root));
+                fs::write(root.join("willow"), b"leaf").unwrap();
+            }
             return;
         }
         in_private_test_process(|| {
-            let fixture = env_data_root().unwrap();
+            let fixture = resolve_data_root().unwrap();
             fs::write(fixture.join("keep"), b"leaf").unwrap();
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, "1")
                 .env_remove(DATA_DIR_ENV)
+                .env_remove(crate::storage_roots::test_root::PROCESS_ROOT_ENV)
                 .env("TMPDIR", &fixture)
                 .env("TEMP", &fixture)
                 .env("TMP", &fixture)
@@ -357,29 +321,57 @@ mod tests {
     fn unguarded_writes_and_legacy_reads_share_a_private_process_root() {
         in_private_test_process(|| {
             // This child runs this one test and has a disposable home.
-            let fixture = env_data_root().unwrap();
-            let home = dirs::home_dir().unwrap().join(".audiograph");
-            for value in [None, Some("")] {
-                unsafe {
-                    match value {
-                        None => std::env::remove_var(DATA_DIR_ENV),
-                        Some(empty) => std::env::set_var(DATA_DIR_ENV, empty),
-                    }
+            let fixture = resolve_data_root().unwrap();
+            unsafe { std::env::remove_var(DATA_DIR_ENV) };
+            let root = resolve_data_root().unwrap();
+            assert!(root.starts_with(crate::storage_roots::test_root::process_root()));
+            assert_ne!(root, fixture);
+            assert_eq!(legacy_data_root().as_deref(), Some(root.as_path()));
+            assert_eq!(
+                std::thread::spawn(resolve_data_root)
+                    .join()
+                    .unwrap()
+                    .unwrap(),
+                root
+            );
+            assert_eq!(sessions_index_path().unwrap(), root.join("sessions.json"));
+            assert_eq!(recovery_roots(), [root]);
+        });
+    }
+
+    /// Neither the home root nor the working directory stands in for an unusable
+    /// override, on any path that reads, writes or recovers sessions.
+    #[test]
+    #[allow(unsafe_code)]
+    fn an_empty_or_relative_override_is_an_error_everywhere() {
+        in_private_test_process(|| {
+            unsafe { std::env::remove_var(DATA_DIR_ENV) };
+            let home = resolve_data_root().unwrap();
+            let relative = format!("audio-graph-relative-{}", uuid::Uuid::new_v4());
+            for (value, code) in [
+                ("", "storage_root/data_dir_empty"),
+                (relative.as_str(), "storage_root/data_dir_relative"),
+            ] {
+                // SAFETY: this child runs this one test.
+                unsafe { std::env::set_var(DATA_DIR_ENV, value) };
+                for result in [
+                    resolve_data_root(),
+                    data_root(),
+                    sessions_index_path(),
+                    resolve_sessions_index_path(),
+                    transcripts_dir(),
+                    crashes_dir(),
+                    transcript_path("session-1"),
+                    resolve_notes_path("session-1"),
+                ] {
+                    assert_eq!(result.unwrap_err(), code);
                 }
-                let root = resolve_data_root().unwrap();
-                assert!(root.starts_with(std::env::temp_dir()));
-                assert_ne!(root, home);
-                assert_ne!(root, fixture);
-                assert_eq!(legacy_data_root().as_deref(), Some(root.as_path()));
-                assert_eq!(
-                    std::thread::spawn(resolve_data_root)
-                        .join()
-                        .unwrap()
-                        .unwrap(),
-                    root
-                );
-                assert_eq!(sessions_index_path().unwrap(), root.join("sessions.json"));
-                assert_eq!(recovery_roots(), [root]);
+                assert!(recovery_roots().is_empty());
+                assert!(crate::sessions::register_session("session-1").is_err());
+                let state = crate::state::AppState::new();
+                assert!(state.transcript_event_writer.lock().unwrap().is_none());
+                assert!(!home.exists());
+                assert!(!Path::new(&relative).exists());
             }
         });
     }

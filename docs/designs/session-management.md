@@ -6,7 +6,8 @@
 ## Current State
 
 Sessions auto-save per-UUID under the user-data root (`$AUDIOGRAPH_DATA_DIR`
-when set, otherwise the legacy `~/.audiograph/` path):
+when set, which must be an absolute path, otherwise the legacy `~/.audiograph/`
+path):
 - `transcripts/<uuid>.jsonl` — JSONL transcript segments (0600 perms)
 - `graphs/<uuid>.json` — pretty-printed graph (0600 perms, 30s auto-save)
 

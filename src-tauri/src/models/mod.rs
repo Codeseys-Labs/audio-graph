@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::events::MODEL_DOWNLOAD_PROGRESS;
 
@@ -546,14 +546,10 @@ pub struct ModelStatus {
 
 /// Return the directory where models are stored.
 ///
-/// Resolves relative to Tauri's app data directory for a stable,
-/// platform-appropriate location. Creates the directory if it doesn't exist.
-pub fn get_models_dir(app: &AppHandle) -> PathBuf {
-    let base = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
-    let dir = base.join("models");
+/// `models` under the app data root, or under the working directory when the OS
+/// reports no per-user data folder. Creates the directory if it doesn't exist.
+pub fn get_models_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> PathBuf {
+    let dir = crate::storage_roots::models_root(app);
     if !dir.exists() {
         let _ = fs::create_dir_all(&dir);
     }
