@@ -1840,10 +1840,9 @@ impl LocalMemoryRepository for FileMemoryRepository {
             lock_session_stream_for_removal(&self.resolve_transcript_events_path(session_id)?)?;
         let _projection_locks =
             lock_session_stream_for_removal(&self.resolve_projection_events_path(session_id)?)?;
-        Ok(remove_repository_files(
-            session_id,
-            self.session_artifact_paths(session_id)?,
-        ))
+        let paths = self.session_artifact_paths(session_id)?;
+        crate::sessions::validate_artifact_removal_paths(&self.resolve_data_root()?, &paths)?;
+        Ok(remove_repository_files(session_id, paths))
     }
 
     fn transcript_commit_path(
@@ -6256,6 +6255,68 @@ mod local_memory_repository_tests {
         assert!(!transcript_events_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn file_memory_repository_moved_row_refuses_linked_notes_before_unlink() {
+        let dir = unique_tempdir("moved-row-linked-notes");
+        let root = dir.join("copied-profile");
+        let original = dir.join("original-profile");
+        let repo = FileMemoryRepository::with_data_root(&root);
+        let session = "fixture";
+        repo.register_session(session).unwrap();
+        let index = root.join("sessions.json");
+        let mut rows = load_session_index_from_path(&index).unwrap();
+        rows[0].transcript_path = original
+            .join("transcripts/fixture.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        rows[0].graph_path = original
+            .join("graphs/fixture.json")
+            .to_string_lossy()
+            .into_owned();
+        save_session_index_to_path(&index, &rows).unwrap();
+
+        let transcript = root.join("transcripts/fixture.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, b"fixture transcript").unwrap();
+        let outside_notes = original.join("notes");
+        fs::create_dir_all(&outside_notes).unwrap();
+        let note = outside_notes.join("fixture.json");
+        fs::write(&note, b"fixture note").unwrap();
+        let linked_notes = root.join("notes");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_notes, &linked_notes).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&linked_notes)
+                .arg(&outside_notes)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let result = repo.delete_session_artifacts(session);
+        let note_after = fs::read(&note).ok();
+        let transcript_after = fs::read(&transcript).ok();
+        #[cfg(unix)]
+        fs::remove_file(linked_notes).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(linked_notes).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(
+            result.unwrap_err(),
+            "Invalid historical session artifact path"
+        );
+        assert_eq!(note_after.as_deref(), Some(b"fixture note".as_slice()));
+        assert_eq!(
+            transcript_after.as_deref(),
+            Some(b"fixture transcript".as_slice())
+        );
     }
 
     #[test]

@@ -456,31 +456,19 @@ pub(crate) fn resolve_indexed_session_paths(
     validate_session_id(session_id)?;
     let transcripts = root.join("transcripts");
     let graphs = root.join("graphs");
-    let transcript_suffix = Path::new("transcripts").join(format!("{session_id}.jsonl"));
-    let graph_suffix = Path::new("graphs").join(format!("{session_id}.json"));
-    let transcript = root.join(&transcript_suffix);
-    let graph = root.join(&graph_suffix);
+    let transcript_name = format!("{session_id}.jsonl");
+    let graph_name = format!("{session_id}.json");
+    let transcript = transcripts.join(&transcript_name);
+    let graph = graphs.join(&graph_name);
     if let Some(entry) = entry {
-        for (value, owned, suffix) in [
-            (&entry.transcript_path, &transcript, &transcript_suffix),
-            (&entry.graph_path, &graph, &graph_suffix),
+        for (value, folder, filename) in [
+            (&entry.transcript_path, "transcripts", &transcript_name),
+            (&entry.graph_path, "graphs", &graph_name),
         ] {
             if value.trim().is_empty() {
                 continue;
             }
-            let indexed = Path::new(value);
-            // Components normalizes interior `.` segments. Check the stored
-            // text too, and use components for drive-relative dot segments.
-            let has_dot_component = value
-                .split(std::path::is_separator)
-                .any(|part| matches!(part, "." | ".."))
-                || indexed.components().any(|part| {
-                    matches!(
-                        part,
-                        std::path::Component::CurDir | std::path::Component::ParentDir
-                    )
-                });
-            if has_dot_component || (indexed != owned.as_path() && !indexed.ends_with(suffix)) {
+            if !matches_legacy_index_path(value, folder, filename) {
                 return Err(INVALID_INDEXED_ARTIFACT_PATH.to_owned());
             }
         }
@@ -495,6 +483,23 @@ pub(crate) fn resolve_indexed_session_paths(
 }
 
 pub(crate) const INVALID_INDEXED_ARTIFACT_PATH: &str = "Invalid historical session artifact path";
+
+/// The stored path may have been written on another platform. Compare only
+/// its managed suffix and derive every path used for I/O from the current root.
+fn matches_legacy_index_path(value: &str, folder: &str, filename: &str) -> bool {
+    let unprefixed = value.strip_prefix(r"\\?\").unwrap_or(value);
+    let drive = matches!(unprefixed.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let path = if drive { &unprefixed[2..] } else { unprefixed };
+    // Preserve literal backslashes in absolute POSIX roots. Relative legacy
+    // suffixes and drive/UNC paths may use Windows separators on any host.
+    let windows = !value.starts_with('/');
+    let mut parts = path
+        .rsplit(|ch| ch == '/' || (windows && ch == '\\'))
+        .filter(|part| !part.is_empty());
+    parts.next() == Some(filename)
+        && parts.next() == Some(folder)
+        && !parts.any(|part| matches!(part, "." | ".."))
+}
 
 fn check_legacy_artifact_entry(
     path: &Path,
@@ -552,13 +557,27 @@ fn is_managed_artifact_path(root: &Path, path: &Path) -> bool {
     // Existing symlinks/reparse points must resolve inside the managed root as
     // well. Missing derived paths are safe to classify lexically because no
     // unlink will occur for them.
-    if path.exists() {
-        return match (fs::canonicalize(root), fs::canonicalize(path)) {
+    match fs::symlink_metadata(path) {
+        Ok(_) => match (fs::canonicalize(root), fs::canonicalize(path)) {
             (Ok(canonical_root), Ok(canonical_path)) => canonical_path.starts_with(canonical_root),
             _ => false,
-        };
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
     }
-    true
+}
+
+pub(crate) fn validate_artifact_removal_paths(
+    root: &Path,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let root = std::path::absolute(root).map_err(|_| INVALID_INDEXED_ARTIFACT_PATH.to_owned())?;
+    if paths.iter().any(|path| {
+        !std::path::absolute(path).is_ok_and(|path| is_managed_artifact_path(&root, &path))
+    }) {
+        return Err(INVALID_INDEXED_ARTIFACT_PATH.to_owned());
+    }
+    Ok(())
 }
 
 /// Best-effort inventory for callers displaying managed paths.
@@ -673,12 +692,7 @@ fn remove_session_artifacts(
     )?;
     let root = crate::user_data::resolve_data_root()?;
     let artifact_paths = checked_session_artifact_paths(&root, session_id, entry)?;
-    if artifact_paths
-        .iter()
-        .any(|path| !is_managed_artifact_path(&root, path))
-    {
-        return Err(INVALID_INDEXED_ARTIFACT_PATH.to_owned());
-    }
+    validate_artifact_removal_paths(&root, &artifact_paths)?;
     let mut report = SessionArtifactRemovalReport {
         session_id: session_id.to_string(),
         deleted_files: Vec::new(),
@@ -1578,6 +1592,44 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_paths_read_windows_legacy_spelling_on_every_host() {
+        let root = unique_tempdir("indexed-windows-paths");
+        let mut row = make_meta("fixture");
+        let derived = (
+            root.join("transcripts/fixture.jsonl"),
+            root.join("graphs/fixture.json"),
+        );
+        for (transcript, graph) in [
+            (
+                r"C:\old\transcripts\fixture.jsonl",
+                r"C:\old\graphs\fixture.json",
+            ),
+            (
+                r"\\server\share\transcripts\fixture.jsonl",
+                r"\\server\share\graphs\fixture.json",
+            ),
+            (r"transcripts\fixture.jsonl", r"graphs\fixture.json"),
+        ] {
+            row.transcript_path = transcript.into();
+            row.graph_path = graph.into();
+            assert_eq!(
+                resolve_indexed_session_paths(&root, &row.id, Some(&row)).unwrap(),
+                derived
+            );
+        }
+        for transcript in [
+            r"C:\old\.\transcripts\fixture.jsonl",
+            r"C:\old\..\transcripts\fixture.jsonl",
+            r"C:.\transcripts\fixture.jsonl",
+            r"C:\old\transcripts\other.jsonl",
+        ] {
+            row.transcript_path = transcript.into();
+            assert!(resolve_indexed_session_paths(&root, &row.id, Some(&row)).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn assert_historical_paths_refused(root: &Path, id: &str) {
