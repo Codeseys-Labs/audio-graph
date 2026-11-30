@@ -2292,8 +2292,15 @@ mod tests {
     mod stop_drain;
 
     #[cfg(feature = "wdio-e2e")]
-    #[tokio::test]
-    async fn wdio_command_disconnects_only_the_current_socket() {
+    #[test]
+    fn wdio_command_disconnects_only_the_current_socket() {
+        // Socket registration is process-wide, just like the command in the kit.
+        crate::user_data::in_private_test_process(check_wdio_disconnect);
+    }
+
+    #[cfg(feature = "wdio-e2e")]
+    #[tokio::main(flavor = "current_thread")]
+    async fn check_wdio_disconnect() {
         let (ready, sent) = tokio::sync::oneshot::channel();
         let (url, server) = ws_fixture::spawn_server(move |mut peer| async move {
             assert!(matches!(peer.next().await, Some(Ok(Message::Binary(_)))));
