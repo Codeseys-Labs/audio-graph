@@ -172,7 +172,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
 | c. Speaker identification | Two eligible clusters appeared (otherwise not testable); both renames read "Renamed to <name>" and read back with that label and `user_confirmed`; the first sample after the rename shows both names on transcript chips; the live graph and the materialized graph each carry both names; the relaunched Transcript lens shows both names; no question notification uses a renamed cluster's anonymous label after the rename; no note cites a renamed cluster's anonymous label 120 s after Stop. Exercised: **Rename** only. Not exercised: **This is me** (needs a display name in Settings and a microphone source), **Same as…**, **Not this person** |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
-| e. Knowledge graph | The same for live graph nodes and materialized graph nodes |
+| e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
 | g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts |
 | h. No crash, error toast or stuck state | 120 s after Stop neither `entity_extraction` nor `graph` reads `Running` (#609); the observer saw no error notification; no sample saw an alert region; the live phase's log has no `ERROR` line. Warnings are reported by template and code and are not graded |
@@ -1384,12 +1384,28 @@ const cOk =
 
 // d, e. Notes and graph
 const d = { notes: last?.notes?.notes ?? null, lastSequence: last?.notes?.lastSequence ?? null, keptGrowing: grew((r) => r.notes?.notes) };
+function graphGrowth(key: "graph" | "materializedGraph") {
+  const counts = liveSamples.map((r): number | null => {
+    if (key === "materializedGraph" && r[key] === null) return 0;
+    return typeof r[key]?.nodes === "number" ? r[key].nodes : null;
+  });
+  const observed = counts.filter((n): n is number => n !== null);
+  const declined = observed.some((n, i) => i > 0 && n < observed[i - 1]);
+  const mid = counts[Math.floor(counts.length / 2)];
+  const end = counts.at(-1);
+  const grew = declined ? false : mid == null || end == null ? null : end > mid;
+  return { grew, missing: counts.length - observed.length };
+}
+const liveGraph = graphGrowth("graph");
+const savedGraph = graphGrowth("materializedGraph");
 const e = {
   liveNodes: last?.graph?.nodes ?? null,
   liveLinks: last?.graph?.links ?? null,
   materializedNodes: last?.materializedGraph?.nodes ?? null,
   materializedEdges: last?.materializedGraph?.edges ?? null,
-  keptGrowing: grew((r) => r.graph?.nodes) && grew((r) => r.materializedGraph?.nodes),
+  missingLiveSamples: liveGraph.missing,
+  missingMaterializedSamples: savedGraph.missing,
+  keptGrowing: liveGraph.grew === false || savedGraph.grew === false ? false : liveGraph.grew && savedGraph.grew,
 };
 
 // f. Stop
@@ -1468,7 +1484,7 @@ console.log(
         b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
         c: { result: verdict(cOk), ...c },
         d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
-        e: { result: verdict((e.liveNodes ?? 0) > 0 && e.keptGrowing), ...e },
+        e: { result: verdict(e.keptGrowing === false || e.liveNodes === 0 ? false : e.liveNodes === null ? null : e.keptGrowing), ...e },
         f: { result: verdict(needs(f.toReadyMs !== null && f.lastSegmentSaved === true, stop, post(120))), ...f },
         g: { result: verdict(needs(gOk, post(120), relaunchRow)), ...g },
         h: { result: verdict(needs(hOk, post(120), logLive)), ...h },

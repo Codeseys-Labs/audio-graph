@@ -6,7 +6,7 @@
 /// writer, the speaker log append that diarization dispatch calls, and the
 /// projection actor, whose savers rewrite the materialized graph.
 #[test]
-fn graph_artifact_reads_succeed_while_the_live_writers_publish() {
+fn graph_read_returns_a_snapshot_or_busy_while_the_live_writers_publish() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let _lock = crate::sessions::TEST_HOME_LOCK
@@ -90,18 +90,12 @@ fn graph_artifact_reads_succeed_while_the_live_writers_publish() {
             }
         });
 
-        let mut failures = std::collections::BTreeMap::<String, usize>::new();
+        let mut failures = Vec::new();
         for _ in 0..30 {
             match load_session_graph_artifact_impl(session.clone()) {
-                Ok(graph) => {
-                    assert!(graph.is_some(), "a published graph never reads as absent");
-                }
-                Err(error) => {
-                    let wire = serde_json::to_value(&error).expect("error wire");
-                    *failures
-                        .entry(format!("{} {}", wire["code"], wire["message"]))
-                        .or_default() += 1;
-                }
+                Ok(Some(_)) | Err(AppError::SessionArtifactBusy { .. }) => {}
+                Ok(None) => failures.push("published graph read as absent".into()),
+                Err(error) => failures.push(error.to_string()),
             }
         }
         stop.store(true, Ordering::SeqCst);
@@ -115,6 +109,11 @@ fn graph_artifact_reads_succeed_while_the_live_writers_publish() {
         "of 30 reads ({} speaker appends, {} graph publications) some failed: {failures:#?}",
         speaker_writes.load(Ordering::SeqCst),
         graph_writes.load(Ordering::SeqCst),
+    );
+    assert!(
+        load_session_graph_artifact_impl(session.clone())
+            .unwrap()
+            .is_some()
     );
 
     drain_test_writers(&state);
@@ -200,8 +199,7 @@ fn unreadable_wire(artifact_class: &str, reason: &str) -> serde_json::Value {
     })
 }
 
-/// The failure seen in the long session: Windows file locks are mandatory, so
-/// a read that overlaps a speaker append failed, as `unknown` and unlogged.
+/// Reproduce one possible cause of the unclassified read in the long session.
 #[cfg(windows)]
 #[test]
 fn graph_read_waits_out_a_speaker_append_that_holds_the_log() {

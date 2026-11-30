@@ -1133,11 +1133,8 @@ impl FileMemoryRepository {
         &self,
         session_id: &str,
     ) -> Result<canonical_reader::StrictCanonicalRead<TranscriptEvent>, String> {
-        canonical_reader::load_transcript_revisions(
-            &self.resolve_transcript_events_path(session_id)?,
-            session_id,
-        )
-        .map_err(|error| error.to_string())
+        self.read_transcript_stream_classified(session_id)
+            .map_err(String::from)
     }
 
     pub(crate) fn append_speaker_relabel_batch(
@@ -1158,11 +1155,8 @@ impl FileMemoryRepository {
         canonical_reader::StrictCanonicalRead<speaker_log::CompatibleSpeakerRevisionRecord>,
         String,
     > {
-        canonical_reader::load_speaker_revisions(
-            &self.resolve_diarization_events_path(session_id)?,
-            session_id,
-        )
-        .map_err(|error| error.to_string())
+        self.read_speaker_stream_classified(session_id)
+            .map_err(String::from)
     }
 
     pub(crate) fn read_projection_history(

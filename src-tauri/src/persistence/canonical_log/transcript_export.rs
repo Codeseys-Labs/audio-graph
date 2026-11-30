@@ -177,25 +177,24 @@ fn capture<T, E: From<ArtifactReadError>>(
         )
     };
     let lock = transcript_coordination_path(path);
-    let acquire = || wait_for_transcript_lock(&lock, true, false);
-    let guard = match acquire() {
-        Ok(file) => Some(file),
-        Err(CanonicalCoordinationError::Missing) => None,
+    let acquire = || match wait_for_transcript_lock(&lock, true, false) {
+        Ok(file) => Ok(Some(file)),
+        Err(CanonicalCoordinationError::Missing) => Ok(None),
         Err(error) => {
             let fault = match error {
                 CanonicalCoordinationError::Contended => ArtifactReadFault::Busy,
                 _ => ArtifactReadFault::Io,
             };
             let detail = format!("Transcript recovery coordination: {error:?}");
-            return Err(ArtifactReadError::new(fault, detail).into());
+            Err(ArtifactReadError::new(fault, detail))
         }
     };
+    let guard = acquire()?;
     let paths = inventory(path).map_err(io_fault)?;
     let transcript = read_transcript()?;
     if paths.is_empty() {
         if guard.is_none()
-            && (!inventory(path).map_err(io_fault)?.is_empty()
-                || !matches!(acquire(), Err(CanonicalCoordinationError::Missing)))
+            && (!inventory(path).map_err(io_fault)?.is_empty() || acquire()?.is_some())
         {
             return Err(changed().into());
         }
@@ -221,10 +220,7 @@ fn capture<T, E: From<ArtifactReadError>>(
             .map_err(|error| io_fault(evidence_io(error)))?;
         captured_evidence.push((kind, bytes));
     }
-    if guard.is_none()
-        && (inventory(path).map_err(io_fault)? != paths
-            || !matches!(acquire(), Err(CanonicalCoordinationError::Missing)))
-    {
+    if guard.is_none() && (inventory(path).map_err(io_fault)? != paths || acquire()?.is_some()) {
         return Err(changed().into());
     }
     drop(guard);
