@@ -3494,6 +3494,7 @@ mod tests {
     impl DataDirGuard {
         #[allow(unsafe_code)]
         fn set(path: &std::path::Path) -> Self {
+            crate::storage_roots::test_root::assert_owned(path);
             let prev = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: serialized by crate::sessions::TEST_HOME_LOCK.
             unsafe {
@@ -3521,7 +3522,7 @@ mod tests {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-scheduler-queue-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

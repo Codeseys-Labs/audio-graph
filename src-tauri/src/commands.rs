@@ -17971,7 +17971,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::storage_roots::test_root::process_root().join(format!(
             "audio-graph-commands-{}-{}-{}-{}",
             label,
             std::process::id(),
@@ -17998,6 +17998,7 @@ mod tests {
         fn set(dir: &std::path::Path) -> Self {
             let prev_home = std::env::var("HOME").ok();
             let prev_userprofile = std::env::var("USERPROFILE").ok();
+            crate::storage_roots::test_root::assert_owned(dir);
             let prev_data_dir = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: callers hold crate::sessions::TEST_HOME_LOCK for the
             // lifetime of this guard, so process env mutation is serialized.
@@ -21510,7 +21511,7 @@ mod tests {
             })
             .expect("available drive for SUBST capture fixture");
         let root = std::path::PathBuf::from(format!("{}\\", mapping.0));
-        let child = Command::new(std::env::current_exe().unwrap())
+        let child = crate::storage_roots::test_root::child_command(&real)
             .args(["--exact", "commands::tests::writable_subst_storage_admits_capture_with_unverified_crash_safety","--nocapture"])
             .env(CHILD, "1")
             .env(crate::user_data::DATA_DIR_ENV, &root)
@@ -22466,14 +22467,15 @@ mod tests {
             // The real handler takes AppHandle<Wry>, not MockRuntime. Isolate
             // its event loop from the shared Wry app used by other tests.
             let dir = unique_tempdir("provider-ipc");
+            let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
             let mut child = {
                 // HomeGuard tests swap HOME/USERPROFILE under this lock. The
-                // child copies the environment at spawn and needs the real
-                // profile to resolve Tauri's config directory.
+                // child copies the environment at spawn, and the webview needs
+                // a whole profile.
                 let _home = crate::sessions::TEST_HOME_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                std::process::Command::new(std::env::current_exe().unwrap())
+                crate::storage_roots::test_root::child_command(&dir)
                     .args([
                         "commands::tests::provider_deferred_registered_ipc_matrix",
                         "--exact",
@@ -22502,7 +22504,6 @@ mod tests {
             // A filter that matches nothing also exits 0. Only the marker
             // written after the last assertion proves the matrix ran.
             let completed = dir.join(COMPLETED).is_file();
-            let _ = std::fs::remove_dir_all(&dir);
             let status = status.expect("Wry IPC test exceeded its deadline");
             assert!(
                 status.success() && completed,
@@ -22511,6 +22512,7 @@ mod tests {
             return;
         };
 
+        crate::storage_roots::test_root::assert_owned(&dir);
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.ipc-test-{}", uuid::Uuid::new_v4());
@@ -22773,9 +22775,9 @@ mod tests {
         assert_no_start_side_effects("start_streaming_chat with speak-aloud");
 
         drain_test_writers(&state);
+        // The parent removes the whole fixture, however this process ends.
         let path = crate::settings::get_settings_path(app.handle()).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let _ = std::fs::remove_dir(path.parent().unwrap());
+        assert!(path.is_file() && path.starts_with(&dir));
         std::fs::write(dir.join(COMPLETED), b"completed").unwrap();
     }
 
@@ -23146,16 +23148,10 @@ mod tests {
 
     #[test]
     fn settings_save_applies_local_provider_even_when_hydration_is_locked() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("settings-save-locked-hydration");
-        let _guard = HomeGuard::set(&dir);
+        crate::user_data::in_private_test_process(check_settings_save_with_locked_hydration);
+    }
 
-        // Windows' roaming AppData lookup requires the folder to exist.
-        #[cfg(target_os = "windows")]
-        std::fs::create_dir_all(dir.join("AppData").join("Roaming")).unwrap();
-
+    fn check_settings_save_with_locked_hydration() {
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.canary-lark-{}", uuid::Uuid::new_v4());
@@ -23163,6 +23159,8 @@ mod tests {
             .manage(AppState::new())
             .build(context)
             .unwrap();
+        let path = crate::settings::get_settings_path(app.handle()).unwrap();
+        assert!(path.starts_with(crate::storage_roots::test_root::process_root()));
         let state = app.state::<AppState>();
         let settings = crate::settings::AppSettings {
             asr_provider: crate::settings::AsrProvider::LocalWhisper,
@@ -23193,10 +23191,7 @@ mod tests {
                 &["canary-lark-old"],
             );
         });
-        let path = crate::settings::get_settings_path(app.handle()).unwrap();
         assert!(path.is_file());
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_dir(path.parent().unwrap()).unwrap();
         assert!(matches!(
             state.app_settings.read().unwrap().asr_provider,
             crate::settings::AsrProvider::LocalWhisper
@@ -23204,7 +23199,6 @@ mod tests {
         assert!(state.api_client.lock().unwrap().is_none());
 
         drain_test_writers(&state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

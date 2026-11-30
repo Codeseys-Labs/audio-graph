@@ -10,7 +10,6 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use tauri::Manager;
 
 use crate::llm::openrouter::OpenRouterRoutingPolicy;
 
@@ -1901,19 +1900,13 @@ pub fn hydrate_runtime_credentials(
 // ---------------------------------------------------------------------------
 
 pub fn get_settings_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("Failed to get app config directory: {}", e))?;
-    Ok(config_dir.join("config.yaml"))
+    Ok(crate::storage_roots::settings_root(app)?.join("config.yaml"))
 }
 
-pub fn get_legacy_settings_json_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data directory: {}", e))?;
-    Ok(data_dir.join("settings.json"))
+pub fn get_legacy_settings_json_path<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, String> {
+    Ok(crate::storage_roots::app_data_root(app)?.join("settings.json"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -829,20 +829,29 @@ fn redacted_presence(value: &Option<String>) -> &'static str {
 }
 
 pub fn config_dir() -> Result<PathBuf, LegacyCredentialError> {
-    let base = dirs::config_dir().ok_or(LegacyCredentialError(Code::StoreUnavailable))?;
-    let dir = base.join("audio-graph");
+    let dir = crate::storage_roots::credential_root()
+        .map_err(|_| LegacyCredentialError(Code::StoreUnavailable))?;
     fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
     Ok(dir)
 }
 
 pub fn credentials_path() -> Result<PathBuf, LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::LegacyFileRead, || {
-        Ok(config_dir()?.join("credentials.yaml"))
+        Ok(checked_file_path(config_dir()?.join("credentials.yaml")))
     })
 }
 
 fn credential_state_path() -> Result<PathBuf, LegacyCredentialError> {
-    Ok(config_dir()?.join("credentials-state.yaml"))
+    Ok(checked_file_path(
+        config_dir()?.join("credentials-state.yaml"),
+    ))
+}
+
+/// Check both default and explicit paths before test credential I/O.
+fn checked_file_path(path: PathBuf) -> PathBuf {
+    #[cfg(test)]
+    crate::storage_roots::test_root::assert_owned(&path);
+    path
 }
 
 pub trait CredentialBackend {
@@ -936,13 +945,13 @@ struct CredentialMigrationStateBackend {
 impl YamlCredentialBackend {
     pub fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(path.into()),
+            path: Some(checked_file_path(path.into())),
         }
     }
 
     pub fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::LegacyFileRead, || match &self.path {
-            Some(path) => Ok(path.clone()),
+            Some(path) => Ok(checked_file_path(path.clone())),
             None => credentials_path(),
         })
     }
@@ -987,13 +996,13 @@ impl CredentialMigrationStateBackend {
     #[cfg(test)]
     fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(path.into()),
+            path: Some(checked_file_path(path.into())),
         }
     }
 
     fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         match &self.path {
-            Some(path) => Ok(path.clone()),
+            Some(path) => Ok(checked_file_path(path.clone())),
             None => credential_state_path(),
         }
     }
@@ -1313,6 +1322,8 @@ impl<S: KeychainStore> CredentialBackend for KeychainCredentialBackend<S> {
 
 impl DefaultCredentialBackend<OsKeychainStore> {
     fn new() -> Self {
+        #[cfg(test)]
+        crate::storage_roots::credential_root().expect("resolve test credential root");
         Self {
             keychain: KeychainCredentialBackend::default(),
             yaml: YamlCredentialBackend::default(),
@@ -2066,6 +2077,7 @@ pub(crate) use tests::{assert_closed, with_partially_locked_keychain};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_roots::test_root::process_root;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2363,7 +2375,7 @@ mod tests {
 
     #[test]
     fn credential_file_failures_name_the_same_fix_on_every_platform() {
-        let dir = std::env::temp_dir().join(format!("canary-aspen-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-aspen-path-{}", uuid::Uuid::new_v4()));
         // A directory where each file belongs.
         fs::create_dir_all(dir.join("credentials.yaml")).unwrap();
         fs::create_dir_all(dir.join("state.yaml")).unwrap();
@@ -2398,7 +2410,7 @@ mod tests {
 
     #[test]
     fn stale_temp_cleanup_failure_leaves_the_store_intact() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "canary-chestnut-path-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -2422,8 +2434,7 @@ mod tests {
     #[test]
     fn locked_file_refuses_reads_and_writes_without_disclosing_its_path() {
         use std::os::windows::fs::OpenOptionsExt;
-        let path =
-            std::env::temp_dir().join(format!("canary-maple-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-maple-path-{}.yaml", uuid::Uuid::new_v4()));
         let original = "aws_region: canary-maple-value";
         fs::write(&path, original).unwrap();
         let lock = fs::OpenOptions::new()
@@ -2450,8 +2461,7 @@ mod tests {
 
     #[test]
     fn fallback_distinguishes_missing_empty_and_unreadable_files() {
-        let path =
-            std::env::temp_dir().join(format!("canary-finch-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-finch-path-{}.yaml", uuid::Uuid::new_v4()));
         let backend = DefaultCredentialBackend {
             keychain: KeychainCredentialBackend::with_store(FakeUnavailableKeychainStore),
             yaml: YamlCredentialBackend::with_path(&path),
@@ -2489,8 +2499,7 @@ mod tests {
 
     #[test]
     fn unknown_migration_names_survive_updates_but_invalid_state_remains_fatal() {
-        let path =
-            std::env::temp_dir().join(format!("canary-thrush-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-thrush-path-{}.yaml", uuid::Uuid::new_v4()));
         let backend = CredentialMigrationStateBackend::with_path(&path);
         fs::write(&path, "deleted_keys: [canary-thrush-field]").unwrap();
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
@@ -2513,7 +2522,7 @@ mod tests {
     }
 
     pub(crate) fn with_partially_locked_keychain(expected: Option<&str>, test: impl FnOnce()) {
-        let dir = std::env::temp_dir().join(format!("canary-cedar-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-cedar-path-{}", uuid::Uuid::new_v4()));
         let fake = FakeKeychainStore {
             unreadable_key: Some("aws_region"),
             ..Default::default()
@@ -2535,7 +2544,7 @@ mod tests {
 
     #[test]
     fn repaired_file_cannot_override_a_rotation_or_resurrect_a_deletion() {
-        let dir = std::env::temp_dir().join(format!("canary-beech-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-beech-path-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("credentials.yaml");
         let state_path = dir.join("state.yaml");
@@ -2631,7 +2640,7 @@ mod tests {
 
     #[test]
     fn failed_state_write_keeps_a_resaved_deleted_key_hidden() {
-        let dir = std::env::temp_dir().join(format!("canary-pear-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-pear-path-{}", uuid::Uuid::new_v4()));
         let backend = keychain_backend_in(&dir);
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         let key = "aws_region";
@@ -2666,7 +2675,7 @@ mod tests {
 
     #[test]
     fn failed_state_write_returns_a_warning_when_cleanup_makes_the_save_visible() {
-        let dir = std::env::temp_dir().join(format!("canary-plum-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-plum-path-{}", uuid::Uuid::new_v4()));
         let backend = keychain_backend_in(&dir);
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         let key = "aws_region";
@@ -2693,8 +2702,7 @@ mod tests {
 
     #[test]
     fn unreadable_secondary_yaml_never_blocks_keychain_reads_or_writes() {
-        let path =
-            std::env::temp_dir().join(format!("canary-pine-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-pine-path-{}.yaml", uuid::Uuid::new_v4()));
         let state_path = path.with_extension("state.yaml");
         let fake = FakeKeychainStore::default();
         fake.set_initial("aws_region", "canary-pine-old");
@@ -2741,8 +2749,7 @@ mod tests {
 
     #[test]
     fn read_remains_usable_when_bookkeeping_or_one_import_fails() {
-        let path =
-            std::env::temp_dir().join(format!("canary-elm-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-elm-path-{}.yaml", uuid::Uuid::new_v4()));
         let state_path = path.with_extension("state.yaml");
         let blocked = state_path.with_extension("yaml.tmp");
         fs::create_dir(&blocked).unwrap();
@@ -2808,8 +2815,7 @@ mod tests {
             },
             Storage::FileSystem::{READ_CONTROL, WRITE_DAC},
         };
-        let path =
-            std::env::temp_dir().join(format!("canary-birch-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-birch-path-{}.yaml", uuid::Uuid::new_v4()));
         let original = "aws_region: canary-birch-value";
         fs::write(&path, original).unwrap();
         // Hold the right to restore the ACL before denying subsequent read opens.
@@ -2858,8 +2864,7 @@ mod tests {
     #[test]
     fn denied_yaml_read_preserves_the_file() {
         use std::os::unix::fs::PermissionsExt;
-        let path =
-            std::env::temp_dir().join(format!("canary-oak-path-{}.yaml", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-oak-path-{}.yaml", uuid::Uuid::new_v4()));
         let original = "aws_region: canary-oak-value";
         fs::write(&path, original).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -3100,7 +3105,7 @@ mod tests {
 
     #[test]
     fn decision_credentials_survive_keychain_save_and_delete_without_plaintext_presence() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-decision-credentials-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3143,7 +3148,7 @@ mod tests {
     #[test]
     fn stdin_credential_save_uses_keychain_and_invalid_input_preserves_saved_value() {
         use std::io::Read as _;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-stdin-credential-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3193,7 +3198,7 @@ mod tests {
 
     #[test]
     fn stdin_credential_failure_never_creates_plaintext_fallback() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-stdin-unavailable-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3240,7 +3245,7 @@ mod tests {
 
     #[test]
     fn yaml_backend_round_trips_store_from_explicit_path() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-credentials-backend-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3261,7 +3266,7 @@ mod tests {
 
     #[test]
     fn yaml_backend_missing_file_returns_empty_store() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-missing-credentials-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3275,7 +3280,7 @@ mod tests {
 
     #[test]
     fn yaml_backend_malformed_file_surfaces_error() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-bad-credentials-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3292,8 +3297,7 @@ mod tests {
     #[test]
     fn malformed_credentials_yaml_parse_error_never_leaks_key_fragments() {
         const SENTINEL: &str = "canary-walnut-record";
-        let path =
-            std::env::temp_dir().join(format!("canary-walnut-path-{}", uuid::Uuid::new_v4()));
+        let path = process_root().join(format!("canary-walnut-path-{}", uuid::Uuid::new_v4()));
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         fs::write(&path, SENTINEL).unwrap();
         let backend = YamlCredentialBackend::with_path(&path);
@@ -3325,9 +3329,100 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    /// The default backend can only reach the process temporary root in a test
+    /// build, and a backend aimed anywhere else fails before any file access.
+    #[test]
+    fn a_test_cannot_reach_credential_files_outside_the_temporary_root() {
+        let root = crate::storage_roots::test_root::process_root();
+        // Before anything that creates a folder.
+        assert!(
+            crate::storage_roots::credential_root()
+                .unwrap()
+                .starts_with(root)
+        );
+        let backend = default_backend();
+        assert!(backend.file_backend);
+        for path in [
+            backend.yaml.resolved_path().unwrap(),
+            backend.state.resolved_path().unwrap(),
+            credentials_path().unwrap(),
+            credential_state_path().unwrap(),
+            config_dir().unwrap(),
+        ] {
+            assert!(path.starts_with(root));
+        }
+
+        let outside = root.with_file_name(format!("audiograph-unowned-{}", uuid::Uuid::new_v4()));
+        let file = outside.join("credentials.yaml");
+        // Built through the constructors, or as a literal and then used.
+        let attempts: [&dyn Fn(); 7] = [
+            &|| drop(YamlCredentialBackend::with_path(&file)),
+            &|| drop(CredentialMigrationStateBackend::with_path(&file)),
+            &|| {
+                let yaml = YamlCredentialBackend {
+                    path: Some(file.clone()),
+                };
+                let _ = yaml.load();
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.load_with_source();
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.set("openai_api_key", "canary-juniper");
+            },
+            &|| {
+                let mut backend = default_backend();
+                backend.yaml.path = Some(file.clone());
+                let _ = backend.delete("openai_api_key");
+            },
+            &|| {
+                let state = CredentialMigrationStateBackend {
+                    path: Some(file.clone()),
+                };
+                let _ = state.mark_migrated("openai_api_key");
+            },
+        ];
+        for attempt in attempts {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt))
+                .expect_err("the path is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_unowned")
+            );
+        }
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn default_backend_refuses_an_unowned_process_parent_at_construction() {
+        crate::user_data::in_private_test_process(|| {
+            let parent = std::env::var_os(crate::storage_roots::test_root::PROCESS_PARENT_ENV)
+                .map(PathBuf::from)
+                .expect("authorized child fixture");
+            let outside =
+                parent.with_file_name(format!("audiograph-unowned-{}", uuid::Uuid::new_v4()));
+            // SAFETY: this child process runs this one test.
+            unsafe {
+                std::env::set_var(crate::storage_roots::test_root::PROCESS_PARENT_ENV, outside);
+            }
+            let panic = std::panic::catch_unwind(default_backend)
+                .err()
+                .expect("the process root is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_outside_temporary_root")
+            );
+        });
+    }
+
     #[test]
     fn default_backend_uses_yaml_path_in_unit_tests() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-default-credentials-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3348,6 +3443,20 @@ mod tests {
         assert_eq!(snapshot.store.openai_api_key.as_deref(), Some("sk-file"));
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unowned_temporary_sibling_is_refused_by_file_backends() {
+        let fixture =
+            std::env::temp_dir().join(format!("audiograph-foreign-{}", uuid::Uuid::new_v4()));
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(fixture.clone());
+        std::fs::create_dir(&fixture).unwrap();
+        let path = fixture.join("credentials.yaml");
+        assert!(std::panic::catch_unwind(|| YamlCredentialBackend::with_path(&path)).is_err());
+        assert!(
+            std::panic::catch_unwind(|| CredentialMigrationStateBackend::with_path(&path)).is_err()
+        );
+        assert_eq!(std::fs::read_dir(fixture).unwrap().count(), 0);
     }
 
     #[test]
@@ -3439,7 +3548,7 @@ mod tests {
 
     #[test]
     fn yaml_backend_set_preserves_malformed_file() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-bad-set-credentials-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3459,7 +3568,7 @@ mod tests {
 
     #[test]
     fn yaml_backend_delete_preserves_malformed_file() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-bad-delete-credentials-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -3488,7 +3597,7 @@ mod tests {
 
     #[test]
     fn fake_unavailable_keychain_returns_diagnostics_without_fallback() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fake-keychain-unavailable-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3531,7 +3640,7 @@ mod tests {
             store: os_store.clone(),
         };
 
-        let dir = std::env::temp_dir().join(format!("audio-graph-os-keychain-smoke-{run_id}"));
+        let dir = process_root().join(format!("audio-graph-os-keychain-smoke-{run_id}"));
         fs::create_dir_all(&dir).expect("create smoke temp dir");
         let yaml_path = dir.join("credentials.yaml");
         let state_path = dir.join("credentials-state.yaml");
@@ -3639,7 +3748,7 @@ mod tests {
 
     #[test]
     fn fake_unavailable_keychain_fallback_labels_filtered_yaml_values() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fake-keychain-fallback-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3682,7 +3791,7 @@ mod tests {
 
     #[test]
     fn fallback_delete_tombstone_masks_recovered_keychain_value() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fallback-delete-tombstone-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3730,7 +3839,7 @@ mod tests {
 
     #[test]
     fn fake_keychain_import_labels_yaml_values_as_imported_file_source() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fake-keychain-source-labels-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3772,7 +3881,7 @@ mod tests {
         // plaintext value in credentials.yaml must NOT be silently ignored.
         // A present, non-empty file value overrides the stale keychain copy on
         // both the snapshot loader and the single-key getter.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-migrated-yaml-override-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3826,7 +3935,7 @@ mod tests {
         // the keychain but every read still returns the stale file value -> a
         // permanent 401 with a "successful" save. `set` must now clear the stale
         // file entry in the same critical section as the keychain write.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-save-clears-yaml-shadow-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3917,7 +4026,7 @@ mod tests {
         // file-override precedence and re-imports untracked YAML keys. After a
         // save clears the stale entry, no number of probes may bring it back
         // (the 401 loop was the probe validating the stale key on every mount).
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-probe-no-resurrect-{}",
             uuid::Uuid::new_v4()
         ));
@@ -3962,7 +4071,7 @@ mod tests {
         // save (a genuinely newer plaintext value) must still override the
         // keychain. The fix only clears the file DURING a save, so a later edit
         // is once again honored as a deliberate override.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-hand-edit-after-save-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4018,7 +4127,7 @@ mod tests {
         // credentials.yaml entry too, not just tombstone in state. If it only
         // tombstoned, a lost/reset credentials-state.yaml would let the import
         // path resurrect the deleted key from its leftover plaintext value.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-delete-clears-yaml-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4101,7 +4210,7 @@ mod tests {
         // Invariant (1) from audio-graph-79aa: in file_backend mode the yaml IS
         // the primary store. A save writes the value INTO credentials.yaml and
         // must never clear it — clearing here would drop the only copy.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-file-backend-keeps-yaml-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4156,7 +4265,7 @@ mod tests {
         // keychain is unavailable the save goes to yaml (the fallback primary
         // store). The clear_key path only runs on a SUCCESSFUL keychain write,
         // so the fallback value must survive.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fallback-keeps-yaml-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4194,7 +4303,7 @@ mod tests {
         // clear_key must never CREATE a plaintext credentials file: a keychain
         // save on a machine that never had a credentials.yaml must not write one
         // out just to clear a non-existent entry.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-clear-key-noop-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4297,7 +4406,7 @@ mod tests {
     fn migrated_yaml_override_does_not_resurrect_deleted_key() {
         // The override must never defeat a delete tombstone: a deleted key with
         // a stale plaintext value in credentials.yaml stays gone.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-migrated-override-tombstone-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4345,7 +4454,7 @@ mod tests {
         // and assert the key STAYS deleted afterward.
         use std::sync::Arc;
 
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-cred-probe-delete-race-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4423,7 +4532,7 @@ mod tests {
 
     #[test]
     fn fake_keychain_imports_missing_yaml_without_overwriting_existing_values() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fake-keychain-import-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4472,7 +4581,7 @@ mod tests {
 
     #[test]
     fn fake_default_backend_delete_tombstone_blocks_yaml_resurrection() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = process_root().join(format!(
             "audio-graph-fake-keychain-delete-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4619,7 +4728,7 @@ mod tests {
         // BUG 381c: save() must create the parent dir before rename, so a
         // state path under a non-existent directory succeeds instead of
         // failing with os error 2 (ENOENT) and spamming a WARN on every load.
-        let base = std::env::temp_dir().join(format!(
+        let base = process_root().join(format!(
             "audio-graph-state-missing-parent-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4644,7 +4753,7 @@ mod tests {
     fn yaml_backend_save_creates_missing_parent_dir() {
         // BUG 381c companion: the YAML credential save path shares the same
         // temp-write + rename idiom and must also create a missing parent dir.
-        let base = std::env::temp_dir().join(format!(
+        let base = process_root().join(format!(
             "audio-graph-yaml-missing-parent-{}",
             uuid::Uuid::new_v4()
         ));
@@ -4667,7 +4776,7 @@ mod tests {
 
     #[test]
     fn migration_state_backend_round_trips_without_secret_values() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-credential-state-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -4772,7 +4881,7 @@ mod tests {
     /// save is not aborted by (and does not depend on) the hardening result.
     #[test]
     fn save_completes_with_best_effort_hardening() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-credentials-besteffort-save-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -4795,7 +4904,7 @@ mod tests {
     /// 80)". The save path removes the known-stale sibling before create_new.
     #[test]
     fn save_succeeds_despite_pre_existing_stale_tmp() {
-        let path = std::env::temp_dir().join(format!(
+        let path = process_root().join(format!(
             "audio-graph-credentials-stale-blocks-{}.yaml",
             uuid::Uuid::new_v4()
         ));
@@ -4847,7 +4956,7 @@ mod tests {
     fn delete_fixture(
         fake: FakeKeychainStore,
     ) -> (PathBuf, DefaultCredentialBackend<FakeKeychainStore>) {
-        let dir = std::env::temp_dir().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("credentials.yaml"), LARCH_FILE).unwrap();
         fake.set_initial("openai_api_key", "canary-larch-value");
@@ -4965,7 +5074,7 @@ mod tests {
 
     #[test]
     fn a_fallback_delete_stays_whole_or_undone_when_the_keychain_returns() {
-        let dir = std::env::temp_dir().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-larch-path-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let yaml = YamlCredentialBackend::with_path(dir.join("credentials.yaml"));
         let state = CredentialMigrationStateBackend::with_path(dir.join("state.yaml"));
@@ -5008,7 +5117,7 @@ mod tests {
 
     #[test]
     fn rewrites_keep_unknown_top_level_entries_in_both_files() {
-        let dir = std::env::temp_dir().join(format!("canary-hazel-path-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("canary-hazel-path-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let yaml_path = dir.join("credentials.yaml");
         let state_path = dir.join("state.yaml");
@@ -5092,7 +5201,7 @@ mod tests {
     /// save, delete and re-save round trips leave on disk, and what the
     /// snapshot and `get` show after each step. `check` sees every snapshot.
     fn healthy_round_trip(check: impl Fn(&CredentialSnapshot)) -> Vec<String> {
-        let dir = std::env::temp_dir().join(format!("round-trip-{}", uuid::Uuid::new_v4()));
+        let dir = process_root().join(format!("round-trip-{}", uuid::Uuid::new_v4()));
         let read = |path: &Path| fs::read_to_string(path).unwrap_or_else(|_| "<absent>".into());
         let yaml_path = dir.join("credentials.yaml");
         let state_path = dir.join("credentials-state.yaml");

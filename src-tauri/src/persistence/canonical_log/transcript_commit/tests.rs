@@ -33,7 +33,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("orchard-path-{}", Uuid::new_v4()));
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("orchard-path-{}", Uuid::new_v4()));
         let dir = root.join("transcripts");
         fs::create_dir_all(&dir).unwrap();
         Self {

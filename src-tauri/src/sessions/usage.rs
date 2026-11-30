@@ -421,8 +421,8 @@ mod tests {
         // that breaks the "exactly one" count assertion (seed audio-graph-dce1).
         let tid = format!("{:?}", std::thread::current().id());
         let tid = tid.trim_start_matches("ThreadId(").trim_end_matches(')');
-        let dir =
-            std::env::temp_dir().join(format!("audio-graph-usage-{label}-{pid}-{tid}-{nanos}-{n}"));
+        let dir = crate::storage_roots::test_root::process_root()
+            .join(format!("audio-graph-usage-{label}-{pid}-{tid}-{nanos}-{n}"));
         // Defensive: if a dir with this exact name somehow survives (it should
         // not, given the entropy above), start from a guaranteed-empty state so
         // file-count assertions see only what THIS test writes.
@@ -449,6 +449,7 @@ mod tests {
         fn set(dir: &std::path::Path) -> Self {
             let prev_home = std::env::var("HOME").ok();
             let prev_userprofile = std::env::var("USERPROFILE").ok();
+            crate::storage_roots::test_root::assert_owned(dir);
             let prev_data_dir = std::env::var_os(crate::user_data::DATA_DIR_ENV);
             // SAFETY: serialized by USAGE_TEST_LOCK; no other thread reads env.
             unsafe {

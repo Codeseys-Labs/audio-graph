@@ -156,6 +156,23 @@ On Windows library/test builds, set
 test uses the repository's supported CRT manifest. Cloud-only focused gates use
 `--no-default-features --features cloud` and must still use `--locked`.
 
+`storage_roots.rs` resolves all four app storage roots under a temporary
+folder in a Rust unit-test build. To check a Windows library run, close the
+app and compare the real folders by name, size and modification time. The
+script reads directory entries and file metadata and prints folder digests.
+
+```powershell
+$before = python scripts/real-folder-fingerprint.py
+if ($LASTEXITCODE -ne 0) { throw "Could not record the baseline" }
+$env:AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST = '1'
+cargo +1.95.0 test --manifest-path src-tauri/Cargo.toml --locked --lib --no-default-features --features cloud -- --test-threads=1
+$testStatus = $LASTEXITCODE
+$after = python scripts/real-folder-fingerprint.py
+if ($LASTEXITCODE -ne 0) { throw "Could not record the final fingerprint" }
+if (Compare-Object $before $after) { throw "AudioGraph profile metadata changed" }
+if ($testStatus -ne 0) { throw "Library tests failed" }
+```
+
 `cargo audit` is a hard gate in CI. If it flags a new advisory, either fix
 the dep or add a justified ignore entry to `.cargo/audit.toml`. Don't
 silently suppress.

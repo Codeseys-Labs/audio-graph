@@ -4237,9 +4237,9 @@ mod tests {
 
     #[test]
     fn a_job_panic_payload_reaches_no_log_or_crash_report() {
-        let root =
-            std::env::temp_dir().join(format!("audiograph-llm-executor-{}", uuid::Uuid::new_v4()));
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("audiograph-llm-executor-{}", uuid::Uuid::new_v4()));
+        let mut child = crate::storage_roots::test_root::child_command(&root);
         child
             .args([
                 "--exact",

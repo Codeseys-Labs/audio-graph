@@ -61,9 +61,10 @@ mod panic_hook_canary {
     /// report and stream contents are never formatted.
     pub(super) fn redacted_report_codes(test: &str) -> Vec<String> {
         let nonce = uuid::Uuid::new_v4();
-        let root = std::env::temp_dir().join(format!("audiograph-native-panic-{nonce}"));
+        let root = crate::storage_roots::test_root::process_root()
+            .join(format!("audiograph-native-panic-{nonce}"));
         let canary = format!("private native payload {nonce}");
-        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        let output = crate::storage_roots::test_root::child_command(&root)
             .args(["--exact", test, "--ignored", "--nocapture"])
             .env(crate::user_data::DATA_DIR_ENV, &root)
             .env(CANARY_ENV, &canary)
