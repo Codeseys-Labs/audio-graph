@@ -30,7 +30,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1709,6 +1709,45 @@ fn create_quarantine_file(
     ))
 }
 
+/// How long a reader waits for appenders to leave a gap, the same bound the
+/// transcript coordination lock uses.
+const APPENDER_LOCK_WAIT: Duration = Duration::from_secs(3);
+const APPENDER_LOCK_POLL: Duration = Duration::from_millis(2);
+
+/// Read a stream whose appender locks the file itself.
+///
+/// Windows byte-range locks are mandatory, so a read that overlaps an append
+/// fails there until the appender closes (#644). The reader takes no lock of
+/// its own, which would make the appender's `try_lock` refuse its record: it
+/// retries until `wait` has passed and then reports
+/// [`CanonicalLogError::LockContended`]. Elsewhere the lock is advisory and
+/// the first read succeeds.
+fn read_between_appends(path: &Path, wait: Duration) -> Result<Vec<u8>, CanonicalLogError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if is_lock_violation(&error) => {
+                if Instant::now() >= deadline {
+                    return Err(CanonicalLogError::LockContended);
+                }
+                std::thread::sleep(APPENDER_LOCK_POLL);
+            }
+            Err(error) => {
+                return Err(CanonicalLogError::Io {
+                    operation: CanonicalIoOperation::Read,
+                    kind: error.kind(),
+                });
+            }
+        }
+    }
+}
+
+fn is_lock_violation(error: &io::Error) -> bool {
+    // ERROR_LOCK_VIOLATION; std gives it no `ErrorKind`.
+    cfg!(windows) && error.raw_os_error() == Some(33)
+}
+
 /// Strictly read and validate a canonical stream without mutating its tree.
 ///
 /// The legacy recovery selector remains in the signature for source
@@ -1722,10 +1761,7 @@ pub fn load_canonical_stream<T: DeserializeOwned>(
     _tail_recovery: CanonicalTailRecovery,
 ) -> Result<CanonicalLogSnapshot<T>, CanonicalLogError> {
     validate_stream_context(session_id, stream_id, domain_schema_version)?;
-    let bytes = fs::read(path).map_err(|error| CanonicalLogError::Io {
-        operation: CanonicalIoOperation::Read,
-        kind: error.kind(),
-    })?;
+    let bytes = read_between_appends(path, APPENDER_LOCK_WAIT)?;
     // Only an LF commits a speaker record. Read-only replay ignores an interrupted suffix;
     // it does not repair or modify the source.
     let bytes = if mixed_speaker_versions(stream_id, domain_schema_version) {

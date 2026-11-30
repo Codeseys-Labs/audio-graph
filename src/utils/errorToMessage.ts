@@ -123,6 +123,10 @@ function formatAppError(err: AppErrorPayload): string {
         sizeMb: (err.message.size_bytes / (1024 * 1024)).toFixed(1),
         ceilingMb: (err.message.ceiling_bytes / (1024 * 1024)).toFixed(1),
       });
+    case "session_artifact_busy":
+      return i18n.t("errors.sessionArtifactBusy");
+    case "session_artifact_unreadable":
+      return i18n.t("errors.sessionArtifactUnreadable");
     case "capture_start_failed":
       return captureStartFailureMessage(err.message?.reason);
     case "capture_stop_failed":

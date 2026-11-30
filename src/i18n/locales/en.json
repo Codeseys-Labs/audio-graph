@@ -1712,6 +1712,8 @@
     "providerDeferred": "{{provider}} is not available for new sessions in the current MVP. Your saved settings are unchanged.",
     "providerSettingsLoading": "Provider settings are still loading. Try again shortly.",
     "artifactTooLarge": "This artifact is {{sizeMb}} MB, over the {{ceilingMb}} MB limit.",
+    "sessionArtifactBusy": "This session is still being written. Try again.",
+    "sessionArtifactUnreadable": "Part of this session couldn't be read.",
     "captureStop": {
       "incomplete": "Capture did not stop cleanly. Press Stop again; if it still runs, restart AudioGraph.",
       "endedIncomplete": "Capture stopped, but some of its cleanup did not finish. If something looks wrong, restart AudioGraph."

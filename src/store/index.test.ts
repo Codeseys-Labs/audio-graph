@@ -1365,6 +1365,30 @@ describe("AudioGraphStore", () => {
     });
   });
 
+  it("loadSessionGraphArtifact raises no toast for a transient session_artifact_busy read", async () => {
+    useAudioGraphStore.setState({
+      loadedSessionId: "live-session",
+      notifications: [],
+      error: null,
+    });
+    vi.mocked(invoke).mockRejectedValueOnce({
+      code: "session_artifact_busy",
+      message: { artifact_class: "diarization_events" },
+    });
+
+    await useAudioGraphStore
+      .getState()
+      .loadSessionGraphArtifact("live-session");
+
+    const state = useAudioGraphStore.getState();
+    expect(state.graphLensStatus).toEqual({
+      type: "error",
+      message: "This session is still being written. Try again.",
+    });
+    expect(state.notifications).toEqual([]);
+    expect(state.error).toBeNull();
+  });
+
   it("loadSessionNotesArtifacts falls back to an error status for a non-ceiling failure", async () => {
     useAudioGraphStore.setState({ loadedSessionId: "broken-session" });
     vi.mocked(invoke).mockRejectedValueOnce({

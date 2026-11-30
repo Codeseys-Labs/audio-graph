@@ -496,7 +496,7 @@ pub(crate) fn resolve_indexed_session_paths(
     Ok((transcript, graph))
 }
 
-const INVALID_INDEXED_ARTIFACT_PATH: &str = "Invalid historical session artifact path";
+pub(crate) const INVALID_INDEXED_ARTIFACT_PATH: &str = "Invalid historical session artifact path";
 
 fn check_legacy_artifact_entry(
     path: &Path,

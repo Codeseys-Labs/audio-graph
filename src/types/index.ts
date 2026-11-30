@@ -3124,6 +3124,23 @@ export type AppErrorPayload =
       };
     }
   | {
+      /**
+       * A session artifact was being written for longer than the read waits
+       * (#644). Nothing is wrong with it: read again. A caller that samples
+       * treats this as no sample, never as an empty artifact.
+       */
+      code: "session_artifact_busy";
+      message: { artifact_class: SessionArtifactClass };
+    }
+  | {
+      /** A session artifact could not be read; reading again will not help. */
+      code: "session_artifact_unreadable";
+      message: {
+        artifact_class: SessionArtifactClass;
+        reason: "io" | "invalid_content";
+      };
+    }
+  | {
       code: "capture_start_failed";
       message: {
         reason: CaptureFailureReason;
@@ -3157,6 +3174,15 @@ export type AppErrorPayload =
     }
   | { code: "capture_attach_superseded"; message?: null }
   | { code: "unknown"; message: string };
+
+/** The files behind the Notes and Graph lenses, as their read errors name them. */
+export type SessionArtifactClass =
+  | "session_inventory"
+  | "materialized_graph"
+  | "materialized_notes"
+  | "projection_events"
+  | "transcript_events"
+  | "diarization_events";
 
 /** Closed reason `start_transcribe` refused a capture. */
 export type TranscriptionRefusalReason =

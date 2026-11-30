@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useAudioGraphStore } from "../store";
 import { type ArtifactKind, useReviewStore } from "./reviewStore";
 import {
   type Deferred,
@@ -1070,5 +1071,56 @@ describe("reviewStore rounds: snapshot and lens artifact together", () => {
       await seeking;
       expect(useReviewStore.getState().transcriptSeekTarget).toBeNull();
     });
+  });
+});
+
+describe("a Graph lens read refused as session_artifact_busy (#644)", () => {
+  const BUSY = {
+    code: "session_artifact_busy",
+    message: { artifact_class: "diarization_events" },
+  };
+
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+    useReviewStore.getState().close();
+    useAudioGraphStore.setState({ notifications: [], error: null });
+  });
+
+  /** The graph read fails on its `failOn`th call and answers otherwise. */
+  const busyOn = (failOn: number) =>
+    backend((cmd, id, nth) => {
+      if (cmd === COMMAND.graph && nth === failOn) throw BUSY;
+      return standard(cmd, id);
+    });
+
+  const expectNoToast = () => {
+    expect(useAudioGraphStore.getState().notifications).toEqual([]);
+    expect(useAudioGraphStore.getState().error).toBeNull();
+  };
+
+  it("keeps the graph already read, marked stale, and raises no toast", async () => {
+    busyOn(2);
+    await useReviewStore.getState().select("sess-a", "graph");
+    await useReviewStore.getState().refresh();
+
+    expect(artifacts().graph.status).toBe("ready");
+    expect(artifacts().graph.data).toEqual(GRAPH);
+    expect(artifacts().graph.stale).toBe(true);
+    expectNoToast();
+  });
+
+  it("with nothing read yet, records it on the lens only, and a retry reads", async () => {
+    busyOn(1);
+    await useReviewStore.getState().select("sess-a", "graph");
+
+    expect(artifacts().graph.status).toBe("error");
+    expect(artifacts().graph.data).toBeNull();
+    expect(artifacts().graph.refusal).toBeNull();
+    expectNoToast();
+
+    await useReviewStore.getState().refresh({ explicit: true });
+    expect(artifacts().graph.status).toBe("ready");
+    expect(artifacts().graph.data).toEqual(GRAPH);
+    expectNoToast();
   });
 });
