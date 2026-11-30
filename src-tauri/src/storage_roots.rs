@@ -158,21 +158,30 @@ pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
 
 /// Credential files and logs.
 pub(crate) fn credential_root() -> Result<PathBuf, StorageRootError> {
-    credential_root_in(base::config())
+    let path = credential_root_in(base::config())?;
+    #[cfg(test)]
+    test_root::assert_temporary(&path);
+    Ok(path)
 }
 
 /// `config.yaml`.
 pub(crate) fn settings_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
-    settings_root_in(base::config(), identifier(app))
+    let path = settings_root_in(base::config(), identifier(app))?;
+    #[cfg(test)]
+    test_root::assert_temporary(&path);
+    Ok(path)
 }
 
 /// Managed models and the legacy `settings.json`.
 pub(crate) fn app_data_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
-    app_data_root_in(base::data(), identifier(app))
+    let path = app_data_root_in(base::data(), identifier(app))?;
+    #[cfg(test)]
+    test_root::assert_temporary(&path);
+    Ok(path)
 }
 
 /// The managed model folder. When the OS reports no per-user data folder this
@@ -193,7 +202,7 @@ pub(crate) mod test_root {
 
     /// A parent test hands its child a root that the parent removes, so a child
     /// that is killed leaves nothing behind.
-    pub(crate) const PROCESS_ROOT_ENV: &str = "AUDIOGRAPH_TEST_PROCESS_ROOT";
+    pub(crate) const PROCESS_PARENT_ENV: &str = "AUDIOGRAPH_TEST_PROCESS_PARENT";
 
     /// Stands in for `os_base`.
     pub(in crate::storage_roots) mod base {
@@ -218,13 +227,10 @@ pub(crate) mod test_root {
     /// Removed at normal process exit. Resolving it does not create it.
     pub(crate) fn process_root() -> &'static Path {
         PROCESS_ROOT.get_or_init(|| {
-            let root = std::env::var_os(PROCESS_ROOT_ENV).map_or_else(
-                || {
-                    std::env::temp_dir()
-                        .join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()))
-                },
-                PathBuf::from,
-            );
+            let parent = std::env::var_os(PROCESS_PARENT_ENV)
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let root = parent.join(format!("audiograph-libtest-{}", uuid::Uuid::new_v4()));
             assert_temporary(&root);
             super::tests::remove_process_root_at_exit();
             root
@@ -269,13 +275,23 @@ pub(crate) mod test_root {
         if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
             return false;
         }
-        // The path need not exist. The deepest part that does decides where the
-        // rest would land.
-        path.ancestors()
-            .find_map(|ancestor| Some((ancestor, ancestor.canonicalize().ok()?)))
-            .is_some_and(|(ancestor, real)| {
-                real.starts_with(temporary) && (ancestor != path || &real != temporary)
-            })
+        // The path need not exist. Once an ancestor is present, a failed
+        // canonicalization (for example, a dangling link) must refuse the path.
+        for ancestor in path.ancestors() {
+            match ancestor.canonicalize() {
+                Ok(real) => {
+                    return real.starts_with(temporary) && (ancestor != path || &real != temporary);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match ancestor.symlink_metadata() {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        _ => return false,
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        false
     }
 }
 
@@ -416,6 +432,9 @@ mod tests {
     #[test]
     fn roots_match_the_previous_resolvers_on_this_platform() {
         use tauri::Manager;
+        let _home = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         assert_eq!(
             data_root_in(os_base::home()).ok(),
             dirs::home_dir().map(|home| home.join(".audiograph"))
@@ -528,6 +547,9 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn os_folders_are_pinned_on_windows() {
+        let _home = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // The shape on a default profile. Redirected folders are compared with
         // the previous resolvers only.
         assert_eq!(os_base::config(), os_base::data());
@@ -596,13 +618,23 @@ mod tests {
     #[cfg(unix)]
     fn a_link_out_of_the_temporary_folder_is_refused() {
         let dir = std::env::temp_dir().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
+        let _cleanup = test_root::RemoveOnDrop(dir.clone());
         std::fs::create_dir(&dir).unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(env!("CARGO_MANIFEST_DIR"), &link).unwrap();
-        let refused =
-            std::panic::catch_unwind(|| test_root::assert_temporary(&link.join("reed"))).is_err();
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(refused);
+        let outside = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (name, target) in [
+            ("existing", outside.to_owned()),
+            (
+                "dangling",
+                outside.join(format!("missing-{}", uuid::Uuid::new_v4())),
+            ),
+        ] {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(
+                std::panic::catch_unwind(|| test_root::assert_temporary(&link.join("reed")))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -156,17 +156,21 @@ On Windows library/test builds, set
 test uses the repository's supported CRT manifest. Cloud-only focused gates use
 `--no-default-features --features cloud` and must still use `--locked`.
 
-Tests never use the real per-user folders: `storage_roots.rs` puts all four
-roots under a temporary folder in a test build, and
-`storage_roots::tests::every_root_is_temporary_in_a_test_build` fails if one
-escapes. To check a whole run from outside, close the app and compare the real
-folders by name, size and time (no file is opened, no name is printed):
+`storage_roots.rs` resolves all four app storage roots under a temporary
+folder in a Rust unit-test build. To check a Windows library run, close the
+app and compare the real folders by name, size and modification time. The
+script reads directory entries and file metadata and prints folder digests.
 
-```bash
-python scripts/real-folder-fingerprint.py > before.txt
-# run the tests
-python scripts/real-folder-fingerprint.py > after.txt
-diff before.txt after.txt   # no output: nothing changed
+```powershell
+$before = python scripts/real-folder-fingerprint.py
+if ($LASTEXITCODE -ne 0) { throw "Could not record the baseline" }
+$env:AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST = '1'
+cargo +1.95.0 test --manifest-path src-tauri/Cargo.toml --locked --lib --no-default-features --features cloud -- --test-threads=1
+$testStatus = $LASTEXITCODE
+$after = python scripts/real-folder-fingerprint.py
+if ($LASTEXITCODE -ne 0) { throw "Could not record the final fingerprint" }
+if (Compare-Object $before $after) { throw "AudioGraph profile metadata changed" }
+if ($testStatus -ne 0) { throw "Library tests failed" }
 ```
 
 `cargo audit` is a hard gate in CI. If it flags a new advisory, either fix

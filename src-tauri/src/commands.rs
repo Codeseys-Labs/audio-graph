@@ -22485,10 +22485,7 @@ mod tests {
                     .env(crate::user_data::DATA_DIR_ENV, &dir)
                     // Settings and credentials too, so they go with the fixture
                     // even if the child is killed.
-                    .env(
-                        crate::storage_roots::test_root::PROCESS_ROOT_ENV,
-                        dir.join("process"),
-                    )
+                    .env(crate::storage_roots::test_root::PROCESS_PARENT_ENV, &dir)
                     .env("XDG_CONFIG_HOME", &dir)
                     .spawn()
                     .expect("launch isolated Wry IPC test")
@@ -22517,6 +22514,7 @@ mod tests {
             return;
         };
 
+        crate::storage_roots::test_root::assert_temporary(&dir);
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.ipc-test-{}", uuid::Uuid::new_v4());
@@ -23152,13 +23150,10 @@ mod tests {
 
     #[test]
     fn settings_save_applies_local_provider_even_when_hydration_is_locked() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("settings-save-locked-hydration");
-        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
-        let _guard = HomeGuard::set(&dir);
+        crate::user_data::in_private_test_process(check_settings_save_with_locked_hydration);
+    }
 
+    fn check_settings_save_with_locked_hydration() {
         let mut context = tauri::test::mock_context(tauri::test::noop_assets());
         context.config_mut().identifier =
             format!("com.audiograph.canary-lark-{}", uuid::Uuid::new_v4());
@@ -23168,8 +23163,6 @@ mod tests {
             .unwrap();
         let path = crate::settings::get_settings_path(app.handle()).unwrap();
         assert!(path.starts_with(crate::storage_roots::test_root::process_root()));
-        let _settings_cleanup =
-            crate::storage_roots::test_root::RemoveOnDrop(path.parent().unwrap().to_owned());
         let state = app.state::<AppState>();
         let settings = crate::settings::AppSettings {
             asr_provider: crate::settings::AsrProvider::LocalWhisper,

@@ -244,10 +244,7 @@ pub(crate) fn in_private_test_process(check: impl FnOnce()) {
         .env("HOME", &dir)
         .env("USERPROFILE", &dir)
         .env(DATA_DIR_ENV, &root)
-        .env(
-            crate::storage_roots::test_root::PROCESS_ROOT_ENV,
-            dir.join("process"),
-        )
+        .env(crate::storage_roots::test_root::PROCESS_PARENT_ENV, &dir)
         .output()
         .expect("run isolated test");
     // The child and its background threads have exited before we remove the fixture.
@@ -279,7 +276,6 @@ pub(crate) fn check_home_guard<G>(set: impl FnOnce(&Path) -> G) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn normal_libtest_exit_removes_only_its_fallback() {
@@ -301,7 +297,7 @@ mod tests {
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(CHILD, "1")
                 .env_remove(DATA_DIR_ENV)
-                .env_remove(crate::storage_roots::test_root::PROCESS_ROOT_ENV)
+                .env_remove(crate::storage_roots::test_root::PROCESS_PARENT_ENV)
                 .env("TMPDIR", &fixture)
                 .env("TEMP", &fixture)
                 .env("TMP", &fixture)
@@ -376,50 +372,13 @@ mod tests {
         });
     }
 
-    fn unique_tempdir(label: &str) -> PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "audio-graph-user-data-{label}-{}-{n}",
-            std::process::id()
-        ))
-    }
-
-    struct EnvGuard {
-        prev_data_dir: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        #[allow(unsafe_code)]
-        fn set_data_dir(path: &Path) -> Self {
-            let prev_data_dir = std::env::var_os(DATA_DIR_ENV);
-            unsafe {
-                std::env::set_var(DATA_DIR_ENV, path);
-            }
-            Self { prev_data_dir }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            unsafe {
-                match &self.prev_data_dir {
-                    Some(value) => std::env::set_var(DATA_DIR_ENV, value),
-                    None => std::env::remove_var(DATA_DIR_ENV),
-                }
-            }
-        }
-    }
-
     #[test]
     fn env_override_controls_non_secret_data_root() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("override");
-        let _guard = EnvGuard::set_data_dir(&dir);
+        in_private_test_process(check_env_override);
+    }
 
+    fn check_env_override() {
+        let dir = PathBuf::from(std::env::var_os(DATA_DIR_ENV).unwrap());
         assert_eq!(data_root().unwrap(), dir);
         assert!(transcripts_dir().unwrap().ends_with("transcripts"));
         assert!(projections_dir().unwrap().ends_with("projections"));
@@ -448,9 +407,7 @@ mod tests {
                 .unwrap()
                 .ends_with("session-1.movements.jsonl")
         );
-        assert_eq!(recovery_roots(), vec![dir.clone()]);
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(recovery_roots(), [dir]);
     }
 
     /// Defense-in-depth (seed audio-graph-62e6): the session-id path builders
@@ -494,16 +451,13 @@ mod tests {
         }
     }
 
-    /// A well-formed id still resolves to the expected file name (the guard
-    /// must not disturb the happy path).
+    /// A well-formed id resolves to the expected file name.
     #[test]
     fn path_resolvers_accept_valid_session_ids() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("valid-id");
-        let _guard = EnvGuard::set_data_dir(&dir);
+        in_private_test_process(check_valid_session_ids);
+    }
 
+    fn check_valid_session_ids() {
         let id = "session_ABC-123";
         assert!(
             transcript_path(id)
@@ -515,19 +469,18 @@ mod tests {
                 .unwrap()
                 .ends_with("session_ABC-123.movements.jsonl")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn strict_reader_resolvers_do_not_create_the_data_root() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = unique_tempdir("resolve-only");
-        let _ = fs::remove_dir_all(&dir);
-        let _guard = EnvGuard::set_data_dir(&dir);
+        in_private_test_process(check_reader_resolvers);
+    }
 
+    #[allow(unsafe_code)]
+    fn check_reader_resolvers() {
+        // SAFETY: this child process runs this one test.
+        unsafe { std::env::remove_var(DATA_DIR_ENV) };
+        let dir = legacy_data_root().unwrap();
         assert_eq!(resolve_data_root().unwrap(), dir);
         assert!(
             resolve_transcript_events_path("session-1")

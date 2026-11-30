@@ -837,17 +837,18 @@ pub fn config_dir() -> Result<PathBuf, LegacyCredentialError> {
 
 pub fn credentials_path() -> Result<PathBuf, LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::LegacyFileRead, || {
-        Ok(config_dir()?.join("credentials.yaml"))
+        Ok(checked_file_path(config_dir()?.join("credentials.yaml")))
     })
 }
 
 fn credential_state_path() -> Result<PathBuf, LegacyCredentialError> {
-    Ok(config_dir()?.join("credentials-state.yaml"))
+    Ok(checked_file_path(
+        config_dir()?.join("credentials-state.yaml"),
+    ))
 }
 
-/// A path the caller chose. A test build refuses one outside the temporary
-/// folder, as `storage_roots` does for the default path.
-fn explicit_path(path: PathBuf) -> PathBuf {
+/// Check both default and explicit paths before test credential I/O.
+fn checked_file_path(path: PathBuf) -> PathBuf {
     #[cfg(test)]
     crate::storage_roots::test_root::assert_temporary(&path);
     path
@@ -944,13 +945,13 @@ struct CredentialMigrationStateBackend {
 impl YamlCredentialBackend {
     pub fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(explicit_path(path.into())),
+            path: Some(checked_file_path(path.into())),
         }
     }
 
     pub fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         with_redacted_panic_scope(RedactedPanicOp::LegacyFileRead, || match &self.path {
-            Some(path) => Ok(explicit_path(path.clone())),
+            Some(path) => Ok(checked_file_path(path.clone())),
             None => credentials_path(),
         })
     }
@@ -995,13 +996,13 @@ impl CredentialMigrationStateBackend {
     #[cfg(test)]
     fn with_path(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: Some(explicit_path(path.into())),
+            path: Some(checked_file_path(path.into())),
         }
     }
 
     fn resolved_path(&self) -> Result<PathBuf, LegacyCredentialError> {
         match &self.path {
-            Some(path) => Ok(explicit_path(path.clone())),
+            Some(path) => Ok(checked_file_path(path.clone())),
             None => credential_state_path(),
         }
     }
@@ -1321,6 +1322,8 @@ impl<S: KeychainStore> CredentialBackend for KeychainCredentialBackend<S> {
 
 impl DefaultCredentialBackend<OsKeychainStore> {
     fn new() -> Self {
+        #[cfg(test)]
+        crate::storage_roots::credential_root().expect("resolve test credential root");
         Self {
             keychain: KeychainCredentialBackend::default(),
             yaml: YamlCredentialBackend::default(),
@@ -3399,6 +3402,25 @@ mod tests {
             );
         }
         assert!(!outside.exists());
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn default_backend_refuses_an_outside_process_root_at_construction() {
+        crate::user_data::in_private_test_process(|| {
+            let outside = Path::new(env!("CARGO_MANIFEST_DIR"));
+            // SAFETY: this child process runs this one test.
+            unsafe {
+                std::env::set_var(crate::storage_roots::test_root::PROCESS_PARENT_ENV, outside);
+            }
+            let panic = std::panic::catch_unwind(default_backend)
+                .err()
+                .expect("the process root is refused");
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"storage_root/test_path_outside_temporary_root")
+            );
+        });
     }
 
     #[test]
