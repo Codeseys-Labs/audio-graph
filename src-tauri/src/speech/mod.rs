@@ -14840,7 +14840,10 @@ mod tests_status {
         let logs = crate::test_log_capture::ThreadLogCapture::start();
         assert!(!publish(&final_revision));
         let refusal = crate::test_log_capture::render(&logs.finish());
-        assert!(refusal.contains("Coordination("), "{refusal}");
+        assert!(
+            refusal.contains("code=transcript_final_refused"),
+            "{refusal}"
+        );
         for canary in ["orchard path", "quiet pond", fixture.root.to_str().unwrap()] {
             assert!(!refusal.contains(canary));
         }
