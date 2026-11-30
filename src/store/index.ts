@@ -3281,7 +3281,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     });
     // Best-effort refresh so the rail picks up the ended session's real entry
     // (and the optimistic row clears itself) as soon as the index catches up.
-    if (ended !== null) void get().listSessions(200);
+    if (ended !== null) void get().listSessions();
   },
   reconcileCapture: async () => {
     // The Stops whose outcome is unknown when this read begins: only those
@@ -4518,10 +4518,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
     // Lazy cleanup of expired trash on every open. Fire-and-forget —
     // purge failures must not block the browser from rendering.
     void purgeExpiredSessions().catch(() => {});
-    // Fetch fresh on open; ignore errors (handled inside listSessions).
-    // Larger limit (200) than v1's 10 — the browser has its own search/
-    // sort UI, so a bigger pool makes filtering meaningful.
-    void listSessions(200).catch(() => {});
+    // Fetch the full index for the browser's search and sort controls.
+    void listSessions().catch(() => {});
   },
   closeSessionsBrowser: () => set({ sessionsBrowserOpen: false }),
   listSessions: async (limit?: number) => {
@@ -4725,7 +4723,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const report = await invoke<SessionRecoveryReport>(
         "recover_orphaned_sessions",
       );
-      const sessions = await get().listSessions(200);
+      const sessions = await get().listSessions();
       set({
         sessions,
         error:

@@ -1623,9 +1623,6 @@ impl FileMemoryRepository {
                 deleted_at: None,
             },
         );
-        if index.len() > 100 {
-            index.truncate(100);
-        }
         save_session_index_to_path(&index_path, &index)
     }
 
@@ -4966,6 +4963,21 @@ mod local_memory_repository_tests {
             last_error_code: None,
             last_error_message_redacted: None,
         }
+    }
+
+    #[test]
+    fn file_memory_repository_retains_150_rows_in_order() {
+        let dir = unique_tempdir("session-index-retention");
+        let repo = FileMemoryRepository::with_data_root(&dir);
+        let ids: Vec<_> = (0..150).map(|n| format!("fixture-{n:03}")).collect();
+        for id in &ids {
+            repo.register_session(id).unwrap();
+        }
+
+        let rows = repo.load_session_index().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(rows.len(), 150);
+        assert!(rows.iter().map(|row| &row.id).eq(ids.iter().rev()));
     }
 
     #[test]

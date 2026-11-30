@@ -301,14 +301,10 @@ function SessionsBrowser() {
   // global store: a row click must not load a historical session into it.
   const liveRunning = useAudioGraphStore(liveCaptureHoldsStore);
 
-  // Refresh on mount — match the v2 store's own larger fetch (200) so the
-  // rail's search can actually find old entries, not just the 10 most recent
-  // the v1 overlay loaded. Also the fallback net for the 1d92 race: if
-  // `stopCapture`'s own refresh raced the index write, this mount-time fetch
-  // (re-run every time the "after" tab is (re)entered, since the panel only
-  // mounts SessionsBrowser while active) tries again.
+  // Fetch the full index so every session is searchable. Mounting the rail
+  // also retries a refresh that may have raced the final index write on Stop.
   useEffect(() => {
-    void listSessions(200);
+    void listSessions();
   }, [listSessions]);
 
   const rows = useMemo(
