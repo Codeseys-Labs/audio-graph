@@ -19234,20 +19234,19 @@ mod tests_status {
         };
 
         run_projection_job(dispatch_one, job_one);
-        assert!(
-            captured_one
-                .lock()
-                .unwrap()
-                .first()
-                .is_some_and(|body| body.contains("speaker: Wire speaker"))
-        );
-
-        assert_eq!(
-            captured_one.lock().unwrap_or_else(|e| e.into_inner()).len(),
-            1,
-            "job 1 must reach the wire exactly once through the real \
-             AppState -> ExecutorProjectionPatchGenerator -> LlmExecutor chain"
-        );
+        {
+            let requests = captured_one.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                requests.len(),
+                1,
+                "job 1 must reach the wire exactly once through the real \
+                 AppState -> ExecutorProjectionPatchGenerator -> LlmExecutor chain"
+            );
+            let body = &requests[0];
+            assert!(body.contains("speaker: 6dda"));
+            assert!(body.contains("{{s:6dda-a5634ee2}}"));
+            assert!(!body.contains("Wire speaker"));
+        }
         {
             let materialized = app
                 .materialized_projection_state
