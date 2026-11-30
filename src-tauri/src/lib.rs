@@ -91,6 +91,8 @@ mod audio_signal_fixtures;
 #[cfg(test)]
 mod note_speaker_reader_contract_tests;
 #[cfg(test)]
+mod note_speaker_resolver_timing;
+#[cfg(test)]
 mod source_separation_fixtures;
 #[cfg(test)]
 pub(crate) mod test_log_capture;
