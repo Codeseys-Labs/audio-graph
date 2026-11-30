@@ -321,8 +321,8 @@ impl LocalMemoryRepository for SurrealMemoryRepository {
             segment_count: 0,
             speaker_count: 0,
             entity_count: 0,
-            transcript_path: format!("surrealdb://{TRANSCRIPT_EVENT_TABLE}/{session_id}"),
-            graph_path: format!("surrealdb://{MATERIALIZED_GRAPH_TABLE}/{session_id}"),
+            transcript_path: String::new(),
+            graph_path: String::new(),
             deleted: false,
             deleted_at: None,
         };
@@ -692,6 +692,10 @@ mod tests {
 
         let rows = repo.load_session_index().unwrap();
         assert_eq!(rows.len(), 150);
+        assert!(
+            rows.iter()
+                .all(|row| row.transcript_path.is_empty() && row.graph_path.is_empty())
+        );
         let mut actual: Vec<_> = rows.into_iter().map(|row| row.id).collect();
         actual.sort();
         assert_eq!(actual, ids);

@@ -1668,6 +1668,8 @@ impl FileMemoryRepository {
             }
         }
 
+        self.transcripts_dir_path()?;
+        self.graphs_dir_path()?;
         index.insert(
             0,
             SessionMetadata {
@@ -1680,11 +1682,8 @@ impl FileMemoryRepository {
                 segment_count: 0,
                 speaker_count: 0,
                 entity_count: 0,
-                transcript_path: self
-                    .transcript_path(session_id)?
-                    .to_string_lossy()
-                    .to_string(),
-                graph_path: self.graph_path(session_id)?.to_string_lossy().to_string(),
+                transcript_path: String::new(),
+                graph_path: String::new(),
                 deleted: false,
                 deleted_at: None,
             },
@@ -5065,14 +5064,8 @@ mod local_memory_repository_tests {
         assert_eq!(index[0].segment_count, 7);
         assert_eq!(index[0].speaker_count, 2);
         assert_eq!(index[0].entity_count, 3);
-        assert!(
-            index[0].transcript_path.ends_with("session-1.jsonl"),
-            "transcript path must preserve current artifact naming"
-        );
-        assert!(
-            index[0].graph_path.ends_with("session-1.json"),
-            "graph path must preserve current artifact naming"
-        );
+        assert!(index[0].transcript_path.is_empty());
+        assert!(index[0].graph_path.is_empty());
 
         let found = repo
             .find_session("session-1")
@@ -5083,6 +5076,8 @@ mod local_memory_repository_tests {
         let artifacts = repo
             .session_artifact_paths("session-1")
             .expect("artifact paths");
+        assert!(artifacts.contains(&dir.join("transcripts").join("session-1.jsonl")));
+        assert!(artifacts.contains(&dir.join("graphs").join("session-1.json")));
         assert!(
             artifacts
                 .iter()

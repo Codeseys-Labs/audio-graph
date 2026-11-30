@@ -13143,7 +13143,7 @@ pub fn delete_session(session_id: String, state: State<'_, AppState>) -> AppResu
     validate_session_id(&session_id)?;
     ensure_not_active_session(&session_id, state.inner())?;
     crate::sessions::soft_delete_session(&session_id)?;
-    log::info!("Session {} moved to trash", session_id);
+    log::info!("session_trashed");
     Ok(())
 }
 
@@ -13163,13 +13163,8 @@ pub fn restore_session(session_id: String) -> AppResult<()> {
 pub fn delete_session_permanently(session_id: String, state: State<'_, AppState>) -> AppResult<()> {
     validate_session_id(&session_id)?;
     ensure_not_active_session(&session_id, state.inner())?;
-    let report = crate::sessions::permanently_delete_session(&session_id)?;
-    log::info!(
-        "Permanently deleted session {} (removed={}, already_missing={})",
-        session_id,
-        report.deleted_files.len(),
-        report.missing_files.len()
-    );
+    crate::sessions::permanently_delete_session(&session_id)?;
+    log::info!("session_permanently_deleted");
     Ok(())
 }
 
@@ -13205,7 +13200,7 @@ pub fn purge_expired_sessions(state: State<'_, AppState>) -> AppResult<Vec<Strin
     let protected = std::collections::HashSet::from([state.current_session_id()]);
     let purged = crate::sessions::purge_expired_sessions_excluding(&protected)?;
     if !purged.is_empty() {
-        log::info!("Purged {} expired session(s) from trash", purged.len());
+        log::info!("expired_sessions_purged");
     }
     Ok(purged)
 }

@@ -250,8 +250,9 @@ pub fn register_session(session_id: &str) -> Result<(), String> {
             }
         }
     }
-    let transcript_path = crate::user_data::transcript_path(session_id)?;
-    let graph_path = crate::user_data::graph_path(session_id)?;
+    validate_session_id(session_id)?;
+    crate::user_data::transcripts_dir()?;
+    crate::user_data::graphs_dir()?;
     let meta = SessionMetadata {
         id: session_id.to_string(),
         title: None,
@@ -262,8 +263,8 @@ pub fn register_session(session_id: &str) -> Result<(), String> {
         segment_count: 0,
         speaker_count: 0,
         entity_count: 0,
-        transcript_path: transcript_path.to_string_lossy().to_string(),
-        graph_path: graph_path.to_string_lossy().to_string(),
+        transcript_path: String::new(),
+        graph_path: String::new(),
         deleted: false,
         deleted_at: None,
     };
@@ -319,7 +320,7 @@ pub fn soft_delete_session(session_id: &str) -> Result<(), String> {
         }
     }
     if !found {
-        return Err(format!("session not found: {}", session_id));
+        return Err("session not found".to_owned());
     }
     save_index(&index)
 }
@@ -356,8 +357,8 @@ pub const TRASH_RETENTION_MILLIS: u64 = 30 * 24 * 60 * 60 * 1000;
 ///
 /// Deletion is deliberately ordered as artifacts first, index entry last. A
 /// session whose artifacts cannot all be removed remains in `sessions.json`
-/// as a retry/recovery anchor, and the returned error names every residual
-/// path. Entries with `deleted_at = None` are never purged (grace for pre-v2
+/// as a retry/recovery anchor, and the error reports closed failure reasons.
+/// Entries with `deleted_at = None` are never purged (grace for pre-v2
 /// trash entries that never got stamped).
 ///
 /// Returns the list of purged session IDs so callers can log / report.
@@ -390,13 +391,13 @@ pub fn purge_expired_sessions_excluding(
     for entry in candidates {
         let session_id = &entry.id;
         if let Err(error) = check_session_before_unlink(session_id) {
-            residual_failures.push(format!("session {session_id}: {error}"));
+            residual_failures.push(error);
             continue;
         }
         let report = match remove_session_artifacts(session_id, Some(entry)) {
             Ok(report) => report,
             Err(error) => {
-                residual_failures.push(format!("session {session_id}: {error}"));
+                residual_failures.push(error);
                 continue;
             }
         };
@@ -445,20 +446,6 @@ pub(crate) fn find_session_resolve_only(session_id: &str) -> Option<SessionMetad
         .find(|entry| entry.id == session_id)
 }
 
-pub fn session_file_paths(entry: &SessionMetadata) -> (PathBuf, PathBuf) {
-    let transcript = if entry.transcript_path.trim().is_empty() {
-        crate::user_data::transcript_path(&entry.id).unwrap_or_else(|_| PathBuf::from(""))
-    } else {
-        PathBuf::from(&entry.transcript_path)
-    };
-    let graph = if entry.graph_path.trim().is_empty() {
-        crate::user_data::graph_path(&entry.id).unwrap_or_else(|_| PathBuf::from(""))
-    } else {
-        PathBuf::from(&entry.graph_path)
-    };
-    (transcript, graph)
-}
-
 /// Resolve only the legacy filenames the writers and recovery scan own. A
 /// historical timestamp is part of the session ID, not a filename alias.
 pub(crate) fn resolve_indexed_session_paths(
@@ -469,20 +456,31 @@ pub(crate) fn resolve_indexed_session_paths(
     validate_session_id(session_id)?;
     let transcripts = root.join("transcripts");
     let graphs = root.join("graphs");
-    let transcript = transcripts.join(format!("{session_id}.jsonl"));
-    let graph = graphs.join(format!("{session_id}.json"));
+    let transcript_suffix = Path::new("transcripts").join(format!("{session_id}.jsonl"));
+    let graph_suffix = Path::new("graphs").join(format!("{session_id}.json"));
+    let transcript = root.join(&transcript_suffix);
+    let graph = root.join(&graph_suffix);
     if let Some(entry) = entry {
-        for (value, owned) in [
-            (&entry.transcript_path, &transcript),
-            (&entry.graph_path, &graph),
+        for (value, owned, suffix) in [
+            (&entry.transcript_path, &transcript, &transcript_suffix),
+            (&entry.graph_path, &graph, &graph_suffix),
         ] {
+            if value.trim().is_empty() {
+                continue;
+            }
             let indexed = Path::new(value);
-            if !value.trim().is_empty()
-                && (indexed != owned.as_path()
-                    || indexed
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir))
-            {
+            // Components normalizes interior `.` segments. Check the stored
+            // text too, and use components for drive-relative dot segments.
+            let has_dot_component = value
+                .split(std::path::is_separator)
+                .any(|part| matches!(part, "." | ".."))
+                || indexed.components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::CurDir | std::path::Component::ParentDir
+                    )
+                });
+            if has_dot_component || (indexed != owned.as_path() && !indexed.ends_with(suffix)) {
                 return Err(INVALID_INDEXED_ARTIFACT_PATH.to_owned());
             }
         }
@@ -540,16 +538,13 @@ fn push_atomic_json_artifact(paths: &mut Vec<PathBuf>, path: PathBuf) {
     push_artifact_path(paths, path.with_extension("json.tmp"));
 }
 
-fn is_managed_artifact_path(path: &Path) -> bool {
-    let Ok(root) = crate::user_data::data_root() else {
-        return false;
-    };
+fn is_managed_artifact_path(root: &Path, path: &Path) -> bool {
     if !root.is_absolute()
         || !path.is_absolute()
         || path
             .components()
             .any(|component| component == std::path::Component::ParentDir)
-        || !path.starts_with(&root)
+        || !path.starts_with(root)
     {
         return false;
     }
@@ -558,7 +553,7 @@ fn is_managed_artifact_path(path: &Path) -> bool {
     // well. Missing derived paths are safe to classify lexically because no
     // unlink will occur for them.
     if path.exists() {
-        return match (fs::canonicalize(&root), fs::canonicalize(path)) {
+        return match (fs::canonicalize(root), fs::canonicalize(path)) {
             (Ok(canonical_root), Ok(canonical_path)) => canonical_path.starts_with(canonical_root),
             _ => false,
         };
@@ -568,27 +563,9 @@ fn is_managed_artifact_path(path: &Path) -> bool {
 
 /// Best-effort inventory for callers displaying managed paths.
 pub fn default_session_artifact_paths(session_id: &str) -> Vec<PathBuf> {
-    checked_default_session_artifact_paths(session_id).unwrap_or_default()
-}
-
-/// All known managed and indexed paths for this session.
-pub fn session_artifact_paths(entry: &SessionMetadata) -> Vec<PathBuf> {
-    let mut paths = default_session_artifact_paths(&entry.id);
-    push_indexed_paths(&mut paths, entry);
-    paths
-}
-
-fn push_indexed_paths(paths: &mut Vec<PathBuf>, entry: &SessionMetadata) {
-    let (transcript, graph) = session_file_paths(entry);
-    push_artifact_path(paths, transcript);
-    push_atomic_json_artifact(paths, graph);
-}
-
-/// Destructive operations require a complete inventory.
-fn checked_default_session_artifact_paths(session_id: &str) -> Result<Vec<PathBuf>, String> {
-    let root = crate::user_data::resolve_data_root()?;
-    let (transcript, graph) = resolve_indexed_session_paths(&root, session_id, None)?;
-    owned_session_artifact_paths(&root, session_id, transcript, graph)
+    crate::user_data::resolve_data_root()
+        .and_then(|root| checked_session_artifact_paths(&root, session_id, None))
+        .unwrap_or_default()
 }
 
 /// Resolve the complete current artifact inventory for a nominal read without
@@ -598,16 +575,15 @@ pub(crate) fn session_artifact_paths_for_id_resolve_only(
 ) -> Result<Vec<PathBuf>, String> {
     let root = crate::user_data::resolve_data_root()?;
     let entry = find_session_resolve_only(session_id);
-    let (transcript, graph) = resolve_indexed_session_paths(&root, session_id, entry.as_ref())?;
-    owned_session_artifact_paths(&root, session_id, transcript, graph)
+    checked_session_artifact_paths(&root, session_id, entry.as_ref())
 }
 
-fn owned_session_artifact_paths(
+fn checked_session_artifact_paths(
     root: &Path,
     session_id: &str,
-    transcript: PathBuf,
-    graph: PathBuf,
+    entry: Option<&SessionMetadata>,
 ) -> Result<Vec<PathBuf>, String> {
+    let (transcript, graph) = resolve_indexed_session_paths(root, session_id, entry)?;
     let mut paths = Vec::new();
     push_artifact_path(&mut paths, transcript);
     push_atomic_json_artifact(&mut paths, graph);
@@ -678,7 +654,7 @@ pub struct SessionArtifactRemovalReport {
     pub session_id: String,
     pub deleted_files: Vec<PathBuf>,
     pub missing_files: Vec<PathBuf>,
-    /// Human-readable `path: error` rows. Any row means the index entry must
+    /// Closed failure reasons. Any failure means the index entry must
     /// remain durable so a later attempt can retry the residual artifact.
     pub failed_files: Vec<String>,
 }
@@ -695,10 +671,13 @@ fn remove_session_artifacts(
     let _projection_locks = crate::persistence::lock_session_stream_for_removal(
         &crate::user_data::resolve_projection_events_path(session_id)?,
     )?;
-    let mut artifact_paths = checked_default_session_artifact_paths(session_id)?;
-    let allowed_paths: HashSet<_> = artifact_paths.iter().cloned().collect();
-    if let Some(entry) = entry {
-        push_indexed_paths(&mut artifact_paths, entry);
+    let root = crate::user_data::resolve_data_root()?;
+    let artifact_paths = checked_session_artifact_paths(&root, session_id, entry)?;
+    if artifact_paths
+        .iter()
+        .any(|path| !is_managed_artifact_path(&root, path))
+    {
+        return Err(INVALID_INDEXED_ARTIFACT_PATH.to_owned());
     }
     let mut report = SessionArtifactRemovalReport {
         session_id: session_id.to_string(),
@@ -706,22 +685,16 @@ fn remove_session_artifacts(
         missing_files: Vec::new(),
         failed_files: Vec::new(),
     };
-    for path in &artifact_paths {
-        if !allowed_paths.contains(path) || !is_managed_artifact_path(path) {
-            report.failed_files.push(format!(
-                "{}: unmanaged or cross-session artifact path rejected",
-                path.display()
-            ));
-            continue;
-        }
-        match fs::remove_file(path) {
-            Ok(()) => report.deleted_files.push(path.clone()),
+    for path in artifact_paths {
+        match fs::remove_file(&path) {
+            Ok(()) => report.deleted_files.push(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                report.missing_files.push(path.clone());
+                report.missing_files.push(path);
             }
-            Err(error) => report
-                .failed_files
-                .push(format!("{}: {error}", path.display())),
+            Err(error) => report.failed_files.push(format!(
+                "Session artifact unlink failed: {:?}",
+                error.kind()
+            )),
         }
     }
     Ok(report)
@@ -748,17 +721,15 @@ fn retire_session_control_plane_residue(session_id: &str) -> Vec<String> {
 
     let root = match crate::user_data::resolve_data_root() {
         Ok(root) => root,
-        Err(error) => {
-            return vec![format!(
-                "session control plane for {session_id}: data root unresolved: {error}"
-            )];
-        }
+        Err(_) => return vec!["Session control plane data root unavailable".to_owned()],
     };
     match retire_session_control_plane(&root, session_id) {
         SessionControlPlaneRetirement::Nothing | SessionControlPlaneRetirement::Retired => {
             Vec::new()
         }
-        SessionControlPlaneRetirement::Residual { failures } => failures,
+        SessionControlPlaneRetirement::Residual { .. } => {
+            vec!["Session control plane cleanup incomplete".to_owned()]
+        }
     }
 }
 
@@ -788,7 +759,7 @@ pub fn permanently_delete_session(
     let mut index = load_index_checked()?;
     check_session_before_unlink(session_id).map_err(|error| {
         format!(
-            "session deletion refused for {session_id}; no files unlinked and the index entry was preserved for retry: {error}"
+            "session deletion refused; no files unlinked and the index entry was preserved for retry: {error}"
         )
     })?;
     let report = remove_session_artifacts(
@@ -805,7 +776,7 @@ pub fn permanently_delete_session(
     }
     if !residual_failures.is_empty() {
         return Err(format!(
-            "session deletion incomplete for {session_id}; residual artifacts remain and the index entry was preserved for retry: {}",
+            "session deletion incomplete; residual artifacts remain and the index entry was preserved for retry: {}",
             residual_failures.join("; ")
         ));
     }
@@ -1214,17 +1185,6 @@ fn recovered_metadata(
     let created_at = mtimes.iter().copied().min().unwrap_or_else(now_millis);
     let ended_at = mtimes.iter().copied().max();
     let duration_seconds = ended_at.map(|end| end.saturating_sub(created_at) / 1000);
-    let transcript_path = candidate
-        .transcript_path
-        .clone()
-        .or_else(|| crate::user_data::transcript_path(&candidate.id).ok())
-        .unwrap_or_default();
-    let graph_path = candidate
-        .graph_path
-        .clone()
-        .or_else(|| crate::user_data::graph_path(&candidate.id).ok())
-        .unwrap_or_default();
-
     Some(SessionMetadata {
         id: candidate.id.clone(),
         title: None,
@@ -1235,8 +1195,8 @@ fn recovered_metadata(
         segment_count,
         speaker_count,
         entity_count,
-        transcript_path: transcript_path.to_string_lossy().to_string(),
-        graph_path: graph_path.to_string_lossy().to_string(),
+        transcript_path: String::new(),
+        graph_path: String::new(),
         deleted: false,
         deleted_at: None,
     })
@@ -1461,6 +1421,165 @@ mod tests {
         (transcript, graph)
     }
 
+    #[test]
+    fn moved_legacy_paths_allow_delete_and_purge() {
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("moved-session-cleanup");
+        let former_root = dir.join("former");
+        let current_root = dir.join("current");
+        let _home = HomeGuard::set(&current_root);
+        let id = "moved-fixture";
+        let mut outcomes = Vec::new();
+        for purge in [false, true] {
+            let (transcript, graph) = seed_legacy_artifacts(id);
+            let stored_transcript = former_root.join("transcripts").join("moved-fixture.jsonl");
+            let stored_graph = former_root.join("graphs").join("moved-fixture.json");
+            write_artifact(&stored_transcript, b"original transcript");
+            write_artifact(&stored_graph, b"original graph");
+            let mut entry = make_meta(id);
+            entry.transcript_path = stored_transcript.to_string_lossy().into_owned();
+            entry.graph_path = stored_graph.to_string_lossy().into_owned();
+            entry.deleted = purge;
+            entry.deleted_at = purge.then_some(0);
+            save_index(&[entry]).unwrap();
+
+            let succeeded = if purge {
+                purge_expired_sessions().is_ok()
+            } else {
+                permanently_delete_session(id).is_ok()
+            };
+            outcomes.push((
+                succeeded,
+                transcript.exists(),
+                graph.exists(),
+                find_session(id).is_some(),
+            ));
+            assert_eq!(fs::read(stored_transcript).unwrap(), b"original transcript");
+            assert_eq!(fs::read(stored_graph).unwrap(), b"original graph");
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            outcomes,
+            [(true, false, false, false); 2],
+            "operation succeeded, transcript remains, graph remains, index row remains"
+        );
+    }
+
+    #[test]
+    fn registration_writes_both_required_path_fields_as_empty_strings() {
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("blank-index-path-fields");
+        let _home = HomeGuard::set(&dir);
+        register_session("fixture").unwrap();
+
+        let bytes = fs::read(sessions_index_path().unwrap()).unwrap();
+        let rows: Vec<SessionMetadata> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].transcript_path.is_empty());
+        assert!(rows[0].graph_path.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copied_profile_can_list_review_export_trash_and_purge_all_sessions() {
+        use crate::commands::{build_session_timeline_cmd, export_session_bundle, load_session};
+
+        let _lock = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("copy-session-profile");
+        let original_root = dir.join("original");
+        let copied_root = dir.join("copy");
+        let ids = ["fixture-first", "fixture-second"];
+        let original_paths = {
+            let _home = HomeGuard::set(&original_root);
+            let mut rows = Vec::new();
+            let mut original_paths = Vec::new();
+            for id in ids {
+                let (transcript, graph) = seed_legacy_artifacts(id);
+                let mut row = make_meta(id);
+                row.transcript_path = transcript.to_string_lossy().into_owned();
+                row.graph_path = graph.to_string_lossy().into_owned();
+                rows.push(row);
+                original_paths.extend([transcript, graph]);
+            }
+            save_index(&rows).unwrap();
+            original_paths
+        };
+
+        let _home = HomeGuard::set(&copied_root);
+        let index = sessions_index_path().unwrap();
+        fs::copy(original_root.join("sessions.json"), &index).unwrap();
+        let before = fs::read(&index).unwrap();
+        let copied_paths: Vec<_> = original_paths
+            .iter()
+            .map(|original| {
+                let copy = copied_root.join(original.strip_prefix(&original_root).unwrap());
+                write_artifact(&copy, &fs::read(original).unwrap());
+                copy
+            })
+            .collect();
+
+        let listed = crate::commands::list_sessions(None);
+        assert!(listed.iter().map(|row| row.id.as_str()).eq(ids));
+        tauri::async_runtime::block_on(async {
+            for id in ids {
+                let review = load_session(id.into()).await.unwrap();
+                assert_eq!(review.transcript[0].text, "Recovered transcript");
+                let export = export_session_bundle(id.into()).await.unwrap();
+                assert_eq!(export.transcript[0].text, "Recovered transcript");
+                assert!(export.graph.is_some());
+                build_session_timeline_cmd(id.into(), None).await.unwrap();
+            }
+        });
+        assert_eq!(fs::read(&index).unwrap(), before);
+
+        for id in ids {
+            soft_delete_session(id).unwrap();
+        }
+        assert!(copied_paths.iter().all(|path| path.exists()));
+        let mut trashed = load_index_checked().unwrap();
+        for row in &mut trashed {
+            assert!(row.deleted && row.deleted_at.is_some());
+            let original = listed
+                .iter()
+                .find(|original| original.id == row.id)
+                .unwrap();
+            assert_eq!(row.transcript_path, original.transcript_path);
+            assert_eq!(row.graph_path, original.graph_path);
+            row.deleted_at = Some(0);
+        }
+        save_index(&trashed).unwrap();
+        assert_eq!(purge_expired_sessions().unwrap(), ids);
+        assert!(load_index_checked().unwrap().is_empty());
+        assert!(copied_paths.iter().all(|path| !path.exists()));
+        assert!(original_paths.iter().all(|path| path.exists()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_paths_accept_root_spelling_and_relative_legacy_paths() {
+        let dir = unique_tempdir("indexed-path-spelling");
+        let root = dir.join("MixedRoot");
+        fs::create_dir(&root).unwrap();
+        let transcript = Path::new("transcripts/fixture.jsonl");
+        let graph = Path::new("graphs/fixture.json");
+        let derived = (root.join(transcript), root.join(graph));
+        let mut row = make_meta("fixture");
+        for spelling in [
+            root.clone(),
+            dir.join("MIXEDROOT"),
+            fs::canonicalize(&root).unwrap(),
+            PathBuf::new(),
+        ] {
+            row.transcript_path = spelling.join(transcript).to_string_lossy().into_owned();
+            row.graph_path = spelling.join(graph).to_string_lossy().into_owned();
+            assert_eq!(
+                resolve_indexed_session_paths(&root, &row.id, Some(&row)).unwrap(),
+                derived
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn assert_historical_paths_refused(root: &Path, id: &str) {
         use crate::commands::{
             build_session_timeline_cmd, export_session_bundle, load_session,
@@ -1500,6 +1619,27 @@ mod tests {
         }
     }
 
+    fn assert_cleanup_preserves_files(id: &str, paths: &[&Path]) {
+        let index = sessions_index_path().unwrap();
+        let before = fs::read(&index).unwrap();
+        let contents: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+
+        assert_eq!(
+            permanently_delete_session(id).unwrap_err(),
+            INVALID_INDEXED_ARTIFACT_PATH
+        );
+        assert!(
+            purge_expired_sessions()
+                .unwrap_err()
+                .contains(INVALID_INDEXED_ARTIFACT_PATH)
+        );
+
+        assert_eq!(fs::read(index).unwrap(), before);
+        for (path, expected) in paths.iter().zip(contents) {
+            assert_eq!(fs::read(path).unwrap(), expected);
+        }
+    }
+
     #[test]
     fn historical_surfaces_require_the_same_session_and_managed_root() {
         use crate::commands::{build_session_timeline_cmd, export_session_bundle, load_session};
@@ -1515,6 +1655,8 @@ mod tests {
         let (other_transcript, other_graph) = seed_legacy_artifacts(other_id);
         register_session(id).unwrap();
         let mut entry = find_session(id).unwrap();
+        entry.deleted = true;
+        entry.deleted_at = Some(0);
 
         let (review, export) = tauri::async_runtime::block_on(async {
             let review = load_session(id.into()).await.expect("historical Review");
@@ -1555,6 +1697,16 @@ mod tests {
                 path.file_name().unwrap().to_string_lossy(),
             ))
         };
+        let with_current_component = |path: &Path| {
+            let sep = std::path::MAIN_SEPARATOR;
+            PathBuf::from(format!(
+                "{}{sep}.{sep}{}",
+                root.display(),
+                path.strip_prefix(&root).unwrap().display()
+            ))
+        };
+        let wrong_folder = root.join("wrong-folder");
+        let owned_files = [owned_transcript.as_path(), owned_graph.as_path()];
         for (bad_transcript, bad_graph) in [
             (
                 with_parent_component(&owned_transcript),
@@ -1562,14 +1714,24 @@ mod tests {
             ),
             (outside_transcript, outside_graph),
             (other_transcript, other_graph),
+            (
+                wrong_folder.join(owned_transcript.file_name().unwrap()),
+                wrong_folder.join(owned_graph.file_name().unwrap()),
+            ),
+            (
+                with_current_component(&owned_transcript),
+                with_current_component(&owned_graph),
+            ),
         ] {
             entry.transcript_path = bad_transcript.to_string_lossy().into_owned();
             save_index(std::slice::from_ref(&entry)).unwrap();
             assert_historical_paths_refused(&root, id);
+            assert_cleanup_preserves_files(id, &owned_files);
             entry.transcript_path = owned_transcript.to_string_lossy().into_owned();
             entry.graph_path = bad_graph.to_string_lossy().into_owned();
             save_index(std::slice::from_ref(&entry)).unwrap();
             assert_historical_paths_refused(&root, id);
+            assert_cleanup_preserves_files(id, &owned_files);
             entry.graph_path = owned_graph.to_string_lossy().into_owned();
         }
         fs::remove_dir_all(dir).unwrap();
@@ -1586,16 +1748,20 @@ mod tests {
         let root = crate::user_data::resolve_data_root().unwrap();
         let id = "linked-legacy";
         let artifacts = seed_legacy_artifacts(id);
-        register_session(id).unwrap();
+        let mut row = make_meta(id);
+        row.deleted = true;
+        row.deleted_at = Some(0);
+        save_index(&[row]).unwrap();
 
         #[cfg(unix)]
         {
-            let transcript = artifacts.0;
+            let transcript = &artifacts.0;
             let target = transcript.with_extension("original");
-            fs::rename(&transcript, &target).unwrap();
-            std::os::unix::fs::symlink(&target, &transcript).unwrap();
+            fs::rename(transcript, &target).unwrap();
+            std::os::unix::fs::symlink(&target, transcript).unwrap();
             assert_historical_paths_refused(&root, id);
-            fs::remove_file(&transcript).unwrap();
+            assert_cleanup_preserves_files(id, &[transcript, &artifacts.1, &target]);
+            fs::remove_file(transcript).unwrap();
             fs::rename(target, transcript).unwrap();
         }
         let managed_parent = artifacts.1.parent().unwrap();
@@ -1615,6 +1781,7 @@ mod tests {
             assert!(output.status.success(), "{output:?}");
         }
         assert_historical_paths_refused(&root, id);
+        assert_cleanup_preserves_files(id, &[&artifacts.0, &artifacts.1]);
         #[cfg(unix)]
         fs::remove_file(managed_parent).unwrap();
         #[cfg(windows)]
@@ -1729,10 +1896,7 @@ mod tests {
             let delete_error = permanently_delete_session(id).unwrap_err();
             assert!(delete_error.contains(reason), "{delete_error}");
             let purge_error = purge_expired_sessions().unwrap_err();
-            assert!(
-                purge_error.contains(id) && purge_error.contains(reason),
-                "{purge_error}"
-            );
+            assert!(purge_error.contains(reason), "{purge_error}");
             assert_eq!(fs::read(&index_path).unwrap(), index_bytes);
             assert_eq!(fs::read(&paths.manifest).unwrap(), head);
             for path in &content {
@@ -2292,7 +2456,7 @@ mod tests {
         let _g = HomeGuard::set(&dir);
         let session_id = "permanent-delete-retry";
         let metadata = make_meta(session_id);
-        let paths = session_artifact_paths(&metadata);
+        let paths = default_session_artifact_paths(session_id);
         let residual = crate::user_data::scheduler_queue_path(session_id).unwrap();
         for path in &paths {
             if path == &residual {
@@ -2306,8 +2470,8 @@ mod tests {
         let error = permanently_delete_session(session_id)
             .expect_err("directory-shaped artifact must preserve the index");
         assert!(
-            error.contains(&residual.display().to_string()),
-            "residual path should be reported: {error}"
+            error.contains("Session artifact unlink failed"),
+            "unlink failure should be reported: {error}"
         );
         assert!(
             find_session(session_id).is_some(),
@@ -2353,13 +2517,15 @@ mod tests {
         let outside_file = outside.join("must-not-delete.jsonl");
         write_artifact(&outside_file, b"outside managed root");
 
+        let (transcript, graph) = seed_legacy_artifacts(session_id);
         let mut metadata = make_meta(session_id);
         metadata.transcript_path = outside_file.to_string_lossy().to_string();
         save_index(&[metadata]).expect("seed tampered index path");
 
         let error = permanently_delete_session(session_id)
             .expect_err("external indexed path must block index removal");
-        assert!(error.contains("unmanaged or cross-session artifact path rejected"));
+        assert_eq!(error, INVALID_INDEXED_ARTIFACT_PATH);
+        assert!(transcript.exists() && graph.exists());
         assert!(
             outside_file.exists(),
             "external file must never be unlinked"
@@ -2384,6 +2550,7 @@ mod tests {
         let victim_path = crate::user_data::transcript_path("victim-session").unwrap();
         write_artifact(&victim_path, b"victim transcript must survive\n");
 
+        let (transcript, graph) = seed_legacy_artifacts("attacker-session");
         let mut attacker = make_meta("attacker-session");
         attacker.transcript_path = victim_path.to_string_lossy().to_string();
         attacker.graph_path = sessions_index_path()
@@ -2395,8 +2562,8 @@ mod tests {
 
         let error = permanently_delete_session("attacker-session")
             .expect_err("cross-session paths must preserve the index anchor");
-        assert!(error.contains(&victim_path.display().to_string()));
-        assert!(error.contains("sessions.json"));
+        assert_eq!(error, INVALID_INDEXED_ARTIFACT_PATH);
+        assert!(transcript.exists() && graph.exists());
         assert!(
             victim_path.exists(),
             "victim artifact must never be unlinked"
@@ -2423,7 +2590,7 @@ mod tests {
         let mut blocked = make_meta("purge-blocked");
         blocked.deleted = true;
         blocked.deleted_at = Some(now - TRASH_RETENTION_MILLIS - 1);
-        let blocked_paths = session_artifact_paths(&blocked);
+        let blocked_paths = default_session_artifact_paths(&blocked.id);
         let residual = crate::user_data::data_movement_ledger_path(&blocked.id).unwrap();
         for path in &blocked_paths {
             if path == &residual {
@@ -2436,7 +2603,7 @@ mod tests {
         let mut clean = make_meta("purge-clean");
         clean.deleted = true;
         clean.deleted_at = Some(now - TRASH_RETENTION_MILLIS - 1);
-        let clean_paths = session_artifact_paths(&clean);
+        let clean_paths = default_session_artifact_paths(&clean.id);
         for path in &clean_paths {
             write_artifact(path, b"clean");
         }
@@ -2444,8 +2611,8 @@ mod tests {
 
         let error = purge_expired_sessions().expect_err("residual must be reported");
         assert!(
-            error.contains(&residual.display().to_string()),
-            "purge error should identify the residual: {error}"
+            error.contains("Session artifact unlink failed"),
+            "purge should report the unlink failure: {error}"
         );
         let remaining = load_index();
         assert_eq!(
@@ -2560,7 +2727,7 @@ mod tests {
         let dir = unique_tempdir("recover-transcript");
         let _g = HomeGuard::set(&dir);
 
-        let transcript_path = write_transcript("orphan-1", Some("speaker-a"));
+        write_transcript("orphan-1", Some("speaker-a"));
         save_index(&[]).expect("seed empty index");
 
         let report = rebuild_index_from_files().expect("recover");
@@ -2572,10 +2739,8 @@ mod tests {
         assert_eq!(index[0].id, "orphan-1");
         assert_eq!(index[0].segment_count, 1);
         assert_eq!(index[0].speaker_count, 1);
-        assert_eq!(
-            index[0].transcript_path,
-            transcript_path.to_string_lossy().to_string()
-        );
+        assert!(index[0].transcript_path.is_empty());
+        assert!(index[0].graph_path.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
