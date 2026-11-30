@@ -4360,13 +4360,21 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         result.outcome
                     );
                     // The outline entry count is zero for graph jobs.
+                    let speakers = outcome.speaker_diagnostics;
                     log::debug!(
-                        "Projection job movement counts job_id={} kind={:?} \
-                         no_op_filtered={} notes_outline_entries={}",
-                        job.id,
+                        "Projection job movement counts kind={:?} \
+                         no_op_filtered={} notes_outline_entries={} references_stored={} \
+                         speaker_repairs={} clamped_atoms={} numbered_labels_accepted={} \
+                         first_draft_kept={} offer_collisions={}",
                         job.kind,
                         movement_facts.no_op_filtered_count,
-                        movement_facts.notes_snapshot_entries
+                        movement_facts.notes_snapshot_entries,
+                        speakers.references_stored,
+                        speakers.speaker_repairs,
+                        speakers.clamped_atoms,
+                        speakers.numbered_labels_accepted,
+                        speakers.first_draft_kept,
+                        speakers.offer_collisions
                     );
                     // audio-graph-caad / audio-graph-f3d4: the gate now applies a
                     // proven append-only tail instead of discarding it as stale —
@@ -16429,6 +16437,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, now),
                     tokens_used: 1,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, events) = projection_dispatch_for_app(&app, generator);
@@ -16538,6 +16547,7 @@ mod tests_status {
                         patch: test_projection_patch(&job, sequence, now),
                         tokens_used: 1,
                         no_op_filtered_count: 0,
+                        speaker_diagnostics: Default::default(),
                     })
                 });
             let (dispatch, _) = projection_dispatch_for_app(&state, generator);
@@ -16804,6 +16814,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 37,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -16908,6 +16919,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 37,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -17042,6 +17054,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 37,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             },
         );
@@ -17185,6 +17198,7 @@ mod tests_status {
                     patch,
                     tokens_used: 11,
                     no_op_filtered_count: 1,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -17296,6 +17310,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 73,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             },
         );
@@ -17383,6 +17398,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -17511,6 +17527,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             },
         );
@@ -17642,6 +17659,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             },
         );
@@ -17752,6 +17770,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -17870,6 +17889,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, _event_sink) = projection_dispatch_for_app(&app, generator);
@@ -17991,6 +18011,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -18104,6 +18125,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, _event_sink) = projection_dispatch_for_app(&app, generator);
@@ -18204,6 +18226,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
@@ -18475,6 +18498,7 @@ mod tests_status {
                     patch,
                     tokens_used: 55,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let openrouter = LlmProvider::OpenRouter {
@@ -18526,6 +18550,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 55,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let openrouter2 = LlmProvider::OpenRouter {
@@ -18619,6 +18644,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 9,
                     no_op_filtered_count: 3,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, _event_sink, movements) = projection_dispatch_for_app_with_movement(
@@ -18721,6 +18747,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 1,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let openrouter = LlmProvider::OpenRouter {
@@ -18912,6 +18939,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 1,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, _event_sink) = projection_dispatch_for_app(&app, generator);
@@ -19395,6 +19423,7 @@ mod tests_status {
                     patch,
                     tokens_used: 42,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, _event_sink, movements) = projection_dispatch_for_app_with_movement(
@@ -19723,6 +19752,7 @@ mod tests_status {
                     patch,
                     tokens_used: 12,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let generator = generator.with_attempted_route(attempted);
@@ -19817,6 +19847,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 5,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
 
@@ -19964,6 +19995,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 41,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             },
         );
@@ -20085,6 +20117,7 @@ mod tests_status {
                     patch: test_projection_patch(&job, sequence, created_at_ms),
                     tokens_used: 37,
                     no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
                 })
             });
         let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
