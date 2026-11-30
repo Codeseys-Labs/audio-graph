@@ -1,0 +1,266 @@
+{
+  "sessionId": "reader-contract-session",
+  "anchor": {
+    "source_id": "mic",
+    "span_id": "deepgram:mic:12400",
+    "transcript_segment_id": "turn-3@final",
+    "origin": {
+      "provider": "deepgram",
+      "timeline_id": "mic",
+      "speaker_id": "0"
+    }
+  },
+  "anchorKey": "251e62c43da86fa0",
+  "patches": [
+    {
+      "patch": {
+        "sequence": 1,
+        "kind": "notes",
+        "llm_request_id": "reader-contract-1",
+        "basis": {
+          "span_revisions": [],
+          "covered_prefix": null,
+          "diarization_span_revisions": [],
+          "transcript_hash": "fnv1a64:reader-contract",
+          "summarized_through_revision": null
+        },
+        "operations": [
+          {
+            "type": "upsert_note",
+            "id": "note-1",
+            "title": "Speaker 1 plans",
+            "body": "😀 é Speaker 1 will send it.",
+            "tags": ["plan"],
+            "speaker_refs": {
+              "title": [
+                {
+                  "start": 0,
+                  "end": 9,
+                  "fallback": "Speaker 1",
+                  "k": "251e62c43da86fa0",
+                  "anchor": {
+                    "source_id": "mic",
+                    "span_id": "deepgram:mic:12400",
+                    "transcript_segment_id": "turn-3@final",
+                    "origin": {
+                      "provider": "deepgram",
+                      "timeline_id": "mic",
+                      "speaker_id": "0"
+                    }
+                  }
+                }
+              ],
+              "body": [
+                {
+                  "start": 5,
+                  "end": 14,
+                  "fallback": "Speaker 1",
+                  "k": "251e62c43da86fa0",
+                  "anchor": {
+                    "source_id": "mic",
+                    "span_id": "deepgram:mic:12400",
+                    "transcript_segment_id": "turn-3@final",
+                    "origin": {
+                      "provider": "deepgram",
+                      "timeline_id": "mic",
+                      "speaker_id": "0"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "confidence": 0.9,
+        "provenance": {
+          "provider": "test",
+          "model": "reader-contract",
+          "prompt_id": "projection_patch_v1"
+        },
+        "created_at_ms": 1700000000001
+      },
+      "expected": {
+        "title": "Speaker 1 plans",
+        "body": "😀 é Speaker 1 will send it.",
+        "titleRefCount": 1,
+        "blockRefCounts": [1]
+      }
+    },
+    {
+      "patch": {
+        "sequence": 2,
+        "kind": "notes",
+        "llm_request_id": "reader-contract-2",
+        "basis": {
+          "span_revisions": [],
+          "covered_prefix": null,
+          "diarization_span_revisions": [],
+          "transcript_hash": "fnv1a64:reader-contract",
+          "summarized_through_revision": null
+        },
+        "operations": [
+          {
+            "type": "upsert_note_block",
+            "note_id": "note-1",
+            "block_id": "follow-up",
+            "text": "Follow up"
+          }
+        ],
+        "confidence": 0.9,
+        "provenance": {
+          "provider": "test",
+          "model": "reader-contract",
+          "prompt_id": "projection_patch_v1"
+        },
+        "created_at_ms": 1700000000002
+      },
+      "expected": {
+        "title": "Speaker 1 plans",
+        "body": "😀 é Speaker 1 will send it.\n\nFollow up",
+        "titleRefCount": 1,
+        "blockRefCounts": [1, 0]
+      }
+    },
+    {
+      "patch": {
+        "sequence": 3,
+        "kind": "notes",
+        "llm_request_id": "reader-contract-3",
+        "basis": {
+          "span_revisions": [],
+          "covered_prefix": null,
+          "diarization_span_revisions": [],
+          "transcript_hash": "fnv1a64:reader-contract",
+          "summarized_through_revision": null
+        },
+        "operations": [
+          {
+            "type": "replace_note_text",
+            "note_id": "note-1",
+            "block_id": "body",
+            "search": "send",
+            "replace": "share"
+          }
+        ],
+        "confidence": 0.9,
+        "provenance": {
+          "provider": "test",
+          "model": "reader-contract",
+          "prompt_id": "projection_patch_v1"
+        },
+        "created_at_ms": 1700000000003
+      },
+      "expected": {
+        "title": "Speaker 1 plans",
+        "body": "😀 é Speaker 1 will share it.\n\nFollow up",
+        "titleRefCount": 1,
+        "blockRefCounts": [0, 0]
+      }
+    }
+  ],
+  "renderCases": [
+    {
+      "name": "emoji and combining mark use scalar offsets",
+      "text": "😀 é Speaker 1 agreed",
+      "refs": [
+        { "start": 5, "end": 14, "fallback": "Speaker 1", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "😀 é Ada agreed",
+      "neutralExpected": "😀 é the speaker agreed"
+    },
+    {
+      "name": "an unresolved reference keeps its stored fallback",
+      "text": "😀 é Speaker 1 agreed",
+      "refs": [
+        { "start": 5, "end": 14, "fallback": "Speaker 1", "k": "251e62c43da86fa0" }
+      ],
+      "labels": {},
+      "expected": "😀 é Speaker 1 agreed",
+      "neutralExpected": "😀 é the speaker agreed"
+    },
+    {
+      "name": "multiple references preserve the prose between them",
+      "text": "Speaker 1 and Speaker 2",
+      "refs": [
+        { "start": 0, "end": 9, "fallback": "Speaker 1", "k": "251e62c43da86fa0" },
+        { "start": 14, "end": 23, "fallback": "Speaker 2", "k": "other-key" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "Ada and Speaker 2",
+      "neutralExpected": "the speaker and the speaker"
+    },
+    {
+      "name": "unsorted ranges invalidate the whole field",
+      "text": "AAAAAA",
+      "refs": [
+        { "start": 2, "end": 6, "fallback": "AAAA", "k": "other-key" },
+        { "start": 0, "end": 4, "fallback": "AAAA", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada", "other-key": "Bo" },
+      "expected": "AAAAAA",
+      "neutralExpected": "AAAAAA"
+    },
+    {
+      "name": "overlapping ranges invalidate the whole field",
+      "text": "AAAAAA",
+      "refs": [
+        { "start": 0, "end": 4, "fallback": "AAAA", "k": "251e62c43da86fa0" },
+        { "start": 2, "end": 6, "fallback": "AAAA", "k": "other-key" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada", "other-key": "Bo" },
+      "expected": "AAAAAA",
+      "neutralExpected": "AAAAAA"
+    },
+    {
+      "name": "an empty range invalidates the whole field",
+      "text": "AAAA",
+      "refs": [
+        { "start": 2, "end": 2, "fallback": "", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "AAAA",
+      "neutralExpected": "AAAA"
+    },
+    {
+      "name": "a reversed range invalidates the whole field",
+      "text": "AAAA",
+      "refs": [
+        { "start": 3, "end": 1, "fallback": "", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "AAAA",
+      "neutralExpected": "AAAA"
+    },
+    {
+      "name": "a scalar end beyond the text invalidates the whole field",
+      "text": "😀A",
+      "refs": [
+        { "start": 1, "end": 3, "fallback": "A", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "😀A",
+      "neutralExpected": "😀A"
+    },
+    {
+      "name": "a fallback mismatch invalidates the whole field",
+      "text": "😀 é Speaker 1",
+      "refs": [
+        { "start": 5, "end": 14, "fallback": "Speaker 2", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "😀 é Speaker 1",
+      "neutralExpected": "😀 é Speaker 1"
+    },
+    {
+      "name": "a newline in a fallback invalidates the whole field",
+      "text": "ab\ncd",
+      "refs": [
+        { "start": 1, "end": 4, "fallback": "b\nc", "k": "251e62c43da86fa0" }
+      ],
+      "labels": { "251e62c43da86fa0": "Ada" },
+      "expected": "ab\ncd",
+      "neutralExpected": "ab\ncd"
+    }
+  ]
+}
