@@ -201,7 +201,7 @@ The Notes check implements [§12.50](../designs/note-speaker-references.md#12-ac
 
 `checks.c.notesSpeakerRefs` reports the number of active v2 notes and notes without references, prohibited matches, resolved references by rename slot, and resolver and writer diagnostics. A prohibited match inside a verified unresolved reference is reported as such. If the matching snapshot has exactly one nonzero resolver failure class, the report names it. Other matches retain an unattributed count. The aggregate movement diagnostics describe repair and clamp behavior; the stored reader data omits literal-range and per-occurrence clamp provenance. Exact attribution of those matches needs a phase-scoped, content-free count by occurrence cause from the production path. Several aggregate counters can be nonzero for unrelated jobs or anchors.
 
-The base reader discards resolver statistics. The probe accepts a `speaker_resolve_stats` object alongside `speaker_labels` from `load_session_notes_artifacts_cmd`, with the eight §7.1 integer fields and the `speaker_revision` of that same resolver call. The revision must match the verified export's replay length. Until that input is available the counters are null. The log scanner takes the six §6.6 integers from the existing Notes movement line and the closed `speaker_ref_repair_suspended` message. The expected suffix fields are `speaker_refs_stored`, `speaker_repairs`, `speaker_clamped_atoms`, `speaker_numbered_labels_accepted`, `speaker_first_draft_kept` and `speaker_offer_collisions`. Repairs and first draft kept each take values of 0 or 1 per job. Writer counters cover the live phase, including jobs that leave no active note. Older kit records and absent or incomplete diagnostics yield missing evidence. An observed violation takes precedence.
+The probe reads the eight §7.1 integers in `speaker_resolve_stats` alongside `speaker_labels` from `load_session_notes_artifacts_cmd`. The `speaker_revision` from that resolver call must match the verified export's replay length. The log scanner reads `references_stored`, `speaker_repairs`, `clamped_atoms`, `numbered_labels_accepted`, `first_draft_kept` and `offer_collisions` from the Notes movement line. It reads the closed `speaker_ref_repair_suspended` message from the executor. Repairs and first draft kept each take values of 0 or 1 per job. Writer counters cover the live phase, including jobs that leave no active note. Older kit records and absent or incomplete diagnostics yield missing evidence. An observed violation takes precedence.
 
 For a qualifying long run, verify two commitments by each speaker before and two after their rename within the captured audio. The pinned podcast has prior two-speaker and rename evidence. Commitment coverage by speaker and window remains unverified. An operator can review the pinned cut offline and check the counts against the recorded capture bounds and each rename's click-to-acknowledgement window in `checks.c.notesSpeakerRefs.corpus`. These times are relative to player launch. Count only commitments clearly on the relevant side of the rename window, using the speaker assigned to each run label. Save only counts to `<run>/private/corpus-coverage.json` as `{"before":[2,2],"after":[2,2]}` with actual counts in E1 Host, E1 Guest order, then recreate the summary. Missing or insufficient commitments leave the Notes result `not_testable` unless a violation was observed. The fixture counts are an operator observation and do not require an additional provider call.
 
@@ -1538,13 +1538,13 @@ let reconnectAttempts = 0;
 let forcedReconnects = 0;
 let receiverDisconnects = 0;
 let networkUnreachable = 0;
-const writerKeys = ["speaker_refs_stored", "speaker_repairs", "speaker_clamped_atoms",
-  "speaker_numbered_labels_accepted", "speaker_first_draft_kept", "speaker_offer_collisions"] as const;
+const writerKeys = ["references_stored", "speaker_repairs", "clamped_atoms",
+  "numbered_labels_accepted", "first_draft_kept", "offer_collisions"] as const;
 const writerTotals = Object.fromEntries(writerKeys.map((k) => [k, 0]));
 let notesMovementLines = 0;
 let jobsWithDiagnostics = 0;
 let repairsSuspended = false;
-const movement = /^Projection job movement counts job_id=[^ ]+ kind=Notes no_op_filtered=\d+ notes_outline_entries=\d+(.*)$/;
+const movement = /^Projection job movement counts (?:job_id=[^ ]+ )?kind=Notes no_op_filtered=\d+ notes_outline_entries=\d+(.*)$/;
 for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const m = raw.match(LINE);
   if (!m) continue;
@@ -1555,8 +1555,8 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   if (msg === "Deepgram test hook: forced reconnect") forcedReconnects += 1;
   if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
   if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
+  if (/(^|::)llm::executor$/.test(target) && msg === "speaker_ref_repair_suspended") repairsSuspended = true;
   if (/(^|::)speech$/.test(target)) {
-    if (msg === "speaker_ref_repair_suspended") repairsSuspended = true;
     const row = msg.match(movement);
     if (row) {
       notesMovementLines += 1;
@@ -1697,8 +1697,8 @@ const reloadNotes = notesPhase(one(relaunch, "relaunchRow")?.notesSpeakerRefs);
 const displayMatchesReload = flag(one(relaunch, "relaunchRow")?.notesSpeakerRefs?.displayMatchesStop);
 const logLive = json("log-live.json");
 const writerLog = logLive?.notesWriter;
-const writerFields = ["speaker_refs_stored", "speaker_repairs", "speaker_clamped_atoms",
-  "speaker_numbered_labels_accepted", "speaker_first_draft_kept", "speaker_offer_collisions"];
+const writerFields = ["references_stored", "speaker_repairs", "clamped_atoms",
+  "numbered_labels_accepted", "first_draft_kept", "offer_collisions"];
 const writer = {
   notesMovementLines: count(writerLog?.notesMovementLines),
   jobsWithDiagnostics: count(writerLog?.jobsWithDiagnostics),

@@ -14,8 +14,8 @@ const counts = {
     moved: 0, divided: 0, unconfirmed: 0, bad_label: 0,
 };
 const writerFields = {
-    speaker_refs_stored: 2, speaker_repairs: 1, speaker_clamped_atoms: 1,
-    speaker_numbered_labels_accepted: 0, speaker_first_draft_kept: 0, speaker_offer_collisions: 0,
+    references_stored: 2, speaker_repairs: 1, clamped_atoms: 1,
+    numbered_labels_accepted: 0, first_draft_kept: 0, offer_collisions: 0,
 };
 const content = readFileSync(runbook, "utf8").replaceAll("\r\n", "\n");
 const extractor = content.match(/bun -e '\n([\s\S]*?)\n' docs\/ops\/real-session-runbook\.md/)[1];
@@ -46,10 +46,11 @@ function scan(kit, ev, lines, suffix = "live") {
     return report;
 }
 
-const movement = (kind, id, fields = writerFields) => "[2026-11-29 12:00:00.000 DEBUG audio_graph_lib::speech] " +
-    "Projection job movement counts job_id=" + id + " kind=" + kind + " no_op_filtered=0 notes_outline_entries=0 " +
+const movement = (kind, fields = writerFields, legacyId = null) => "[2026-11-29 12:00:00.000 DEBUG audio_graph_lib::speech] " +
+    "Projection job movement counts " + (legacyId ? "job_id=" + legacyId + " " : "") +
+    "kind=" + kind + " no_op_filtered=0 notes_outline_entries=0 " +
     Object.entries(fields).map(([k, v]) => k + "=" + v).join(" ");
-const suspended = "[2026-11-29 12:00:00.000 INFO audio_graph_lib::speech] speaker_ref_repair_suspended";
+const suspended = "[2026-11-29 12:00:00.000 DEBUG audio_graph_lib::llm::executor] speaker_ref_repair_suspended";
 const forced = "[2026-11-29 12:00:00.000 INFO audio_graph_lib::speech] Deepgram test hook: forced reconnect";
 const reconnecting = "[2026-11-29 12:00:00.000 WARN audio_graph_lib::speech] Deepgram session: reconnecting (attempt 1)";
 
@@ -191,7 +192,7 @@ function summaryFixture({ kit, ev, dir }, patch = {}) {
     writeFileSync(join(ev, "metrics.jsonl"), records.map(JSON.stringify).join("\n"));
     json(ev, "run.json", { mode: patch.reconnect ? "reconnect" : "long" });
     if (!patch.noCoverage) json(join(dir, "private"), "corpus-coverage.json", { before: [2, 2], after: [2, 3], extra: canary });
-    const lines = patch.log ?? [movement("Notes", canary)];
+    const lines = patch.log ?? [movement("Notes")];
     const writer = scan(kit, ev, patch.reconnect ? [...lines, forced, reconnecting] : lines);
     const stdout = execFileSync("bun", [join(kit, "summarize.ts"), dir], { encoding: "utf8" });
     assert.equal(stdout.includes(canary), false);
@@ -208,7 +209,7 @@ for (const [name, patch, expectedC, expectedNotes] of [
     ["missing one real reference", { stop: { namedReferences: [1, 0] }, noCoverage: true }, "fail", "fail"],
     ["display changes after reload", { reload: { displayMatchesStop: false } }, "fail", "fail"],
     ["missing reader diagnostics", { reload: { resolver: null } }, "not_testable", "not_testable"],
-    ["old evidence remains readable", { legacy: true, log: [movement("Notes", canary, {})] }, "not_testable", "not_testable"],
+    ["old evidence remains readable", { legacy: true, log: [movement("Notes", {}, canary)] }, "not_testable", "not_testable"],
     ["missing reload", { noReload: true }, "not_testable", "not_testable"],
     ["missing corpus", { noCoverage: true }, "not_testable", "not_testable"],
     ["known graph failure despite missing Notes evidence", { legacy: true, liveNodes: [true, false] }, "fail", "not_testable"],
@@ -231,10 +232,10 @@ for (const [name, patch, expectedC, expectedNotes] of [
 
 test("logscan captures only numeric Notes diagnostics and the closed suspension message", (t) => {
     const { checks, writer } = summaryFixture(extractedKit(t), { log: [
-        movement("Graph", canary),
-        movement("Notes", canary),
-        movement("Notes", canary, { ...writerFields, speaker_repairs: 2 }),
-        movement("Notes", canary, { ...writerFields, unexpected: canary }),
+        movement("Graph"),
+        movement("Notes"),
+        movement("Notes", { ...writerFields, speaker_repairs: 2 }),
+        movement("Notes", { ...writerFields, unexpected: canary }),
         suspended,
     ] });
     assert.deepEqual(writer.notesWriter, {
