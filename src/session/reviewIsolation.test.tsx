@@ -85,6 +85,36 @@ describe("Review pane isolation from Live (issue #140)", () => {
     });
   });
 
+  it("replays the reconnect marker at its saved row using the first accepted payload on a tie", async () => {
+    const saved = loadedSession("before", "", "Confirmed");
+    const after = segment("after", "", { start_time: 2, end_time: 3 });
+    saved.transcript.push(after);
+    const restarted = {
+      ...diarizationSpan(after.id, "next", "Confirmed"),
+      connection_number: 1,
+      revision_number: 2,
+    };
+    saved.diarization_events?.push(
+      restarted,
+      { ...restarted, connection_number: 0 },
+      { ...restarted, connection_number: 0, revision_number: 1 },
+    );
+    mockedInvoke.mockResolvedValue(saved);
+    render(
+      <SessionViewProvider reviewSessionId="past">
+        <LiveTranscript />
+      </SessionViewProvider>,
+    );
+    const marker = await screen.findByTestId("speaker-restart-marker");
+    expect(marker.nextElementSibling).toHaveAttribute(
+      "data-segment-id",
+      "after",
+    );
+    expect(marker.nextElementSibling).toHaveTextContent("Confirmed");
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    expect(screen.queryByTestId("speaker-quick-link")).toBeNull();
+  });
+
   it("renders the reviewed transcript with persisted speaker attribution, not Live content", async () => {
     mockedInvoke.mockResolvedValue(
       loadedSession("past-1", "historical line", "Alice"),

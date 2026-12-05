@@ -35,6 +35,7 @@
  * Transcript lens. No props.
  */
 import {
+  Fragment,
   type MouseEvent,
   useCallback,
   useEffect,
@@ -62,7 +63,7 @@ import {
 import { errorToMessage } from "../utils/errorToMessage";
 import { formatTime } from "../utils/format";
 import { scrollBehavior } from "../utils/motion";
-import { joinSpeakerTimelineToTranscript } from "../utils/speakerTimeline";
+import { speakerTranscriptView } from "../utils/speakerTimeline";
 import Icon from "./Icon";
 import { useRetryFocus } from "./useRetryFocus";
 
@@ -112,13 +113,21 @@ function LiveTranscript() {
     asrPartial,
   } = useTranscriptView();
   const isReview = reviewSessionId !== null;
+  const liveId = useAudioGraphStore((s) =>
+    isReview ? null : s.pipelineStatus.session?.id,
+  );
+  const sessionKey = reviewSessionId ?? liveId;
+  const priorMarkers = useRef<{
+    sessionKey: typeof sessionKey;
+    rows: Set<string>;
+  } | null>(null);
   // Materialize the speaker-timeline ledger (seed 8145): the backend resolves
   // speaker attribution in its own provider-neutral `SpeakerTimeline`, so JOIN
   // the same revision stream onto the rendered transcript here. Segments the
   // timeline does not attribute keep their inline speaker fields (and object
   // identity), so this is a no-op until diarization spans actually arrive.
   // Under Review the ledger is the session's persisted diarization log.
-  const segments = useMemo(() => {
+  const { segments, restartRows } = useMemo(() => {
     // Keep the event store in delivery order. Window, seek and export use
     // the same display order as the Rust transcript readers.
     const ordered = [...rawSegments].sort((a, b) => {
@@ -132,8 +141,17 @@ function LiveTranscript() {
       const right = b.transcript_segment_id ?? b.id;
       return left < right ? -1 : left > right ? 1 : 0;
     });
-    return joinSpeakerTimelineToTranscript(ordered, diarizationSpanRevisions);
-  }, [rawSegments, diarizationSpanRevisions]);
+    return speakerTranscriptView(
+      ordered,
+      diarizationSpanRevisions,
+      !isReview && priorMarkers.current?.sessionKey === sessionKey
+        ? priorMarkers.current?.rows
+        : undefined,
+    );
+  }, [isReview, sessionKey, rawSegments, diarizationSpanRevisions]);
+  useLayoutEffect(() => {
+    priorMarkers.current = { sessionKey, rows: restartRows };
+  }, [sessionKey, restartRows]);
   const exportTranscript = useAudioGraphStore((s) => s.exportTranscript);
   const getSessionId = useAudioGraphStore((s) => s.getSessionId);
   // Capture + transcription pipeline flags (same source of truth as ControlBar
@@ -719,63 +737,72 @@ function LiveTranscript() {
         ) : (
           <>
             {visibleSegments.map((seg) => (
-              <div
-                key={seg.id}
-                data-segment-id={seg.id}
-                className={`py-(--space-3) px-(--space-4) rounded-md transition-colors animate-[segment-fade-in_0.3s_ease-out] hover:bg-(--hover-overlay) ${
-                  seekedSegmentId === seg.id
-                    ? "bg-(--tint-accent-info) ring-1 ring-(--tint-border-accent-info)"
-                    : ""
-                }`}
-              >
-                <div className="flex items-center gap-(--space-4) mb-[3px]">
-                  {seg.speaker_label && (
-                    <span
-                      className="ag-label py-px px-(--space-4) rounded-[10px] border border-solid whitespace-nowrap"
-                      style={{
-                        backgroundColor: `${getSpeakerColor(seg.speaker_id)}20`,
-                        color: getSpeakerColor(seg.speaker_id),
-                        borderColor: `${getSpeakerColor(seg.speaker_id)}40`,
-                      }}
-                    >
-                      {seg.speaker_label}
+              <Fragment key={seg.id}>
+                {restartRows.has(seg.id) && (
+                  <p
+                    data-testid="speaker-restart-marker"
+                    className="my-(--space-3) border-t border-(--edge) pt-(--space-3) text-xs text-text-secondary"
+                  >
+                    {t("speakerIdentity.reconnect.marker")}
+                  </p>
+                )}
+                <div
+                  data-segment-id={seg.id}
+                  className={`py-(--space-3) px-(--space-4) rounded-md transition-colors animate-[segment-fade-in_0.3s_ease-out] hover:bg-(--hover-overlay) ${
+                    seekedSegmentId === seg.id
+                      ? "bg-(--tint-accent-info) ring-1 ring-(--tint-border-accent-info)"
+                      : ""
+                  }`}
+                >
+                  <div className="flex items-center gap-(--space-4) mb-[3px]">
+                    {seg.speaker_label && (
+                      <span
+                        className="ag-label py-px px-(--space-4) rounded-[10px] border border-solid whitespace-nowrap"
+                        style={{
+                          backgroundColor: `${getSpeakerColor(seg.speaker_id)}20`,
+                          color: getSpeakerColor(seg.speaker_id),
+                          borderColor: `${getSpeakerColor(seg.speaker_id)}40`,
+                        }}
+                      >
+                        {seg.speaker_label}
+                      </span>
+                    )}
+                    <span className="[font-family:'SF_Mono','Fira_Code','Consolas',monospace] text-xs text-text-muted shrink-0">
+                      {formatTime(seg.start_time)}
                     </span>
-                  )}
-                  <span className="[font-family:'SF_Mono','Fira_Code','Consolas',monospace] text-xs text-text-muted shrink-0">
-                    {formatTime(seg.start_time)}
-                  </span>
-                  {(transcriptRevisionNumbers.get(seg.id) ?? 0) > 1 && (
-                    <span className="text-[11px] leading-[1.25] text-accent-yellow shrink-0">
-                      {t("transcript.revisions", {
-                        count: transcriptRevisionNumbers.get(seg.id),
+                    {(transcriptRevisionNumbers.get(seg.id) ?? 0) > 1 && (
+                      <span className="text-[11px] leading-[1.25] text-accent-yellow shrink-0">
+                        {t("transcript.revisions", {
+                          count: transcriptRevisionNumbers.get(seg.id),
+                        })}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-md text-text-primary m-0 leading-normal break-words">
+                    {seg.text}
+                  </p>
+                  {seg.confidence < 1 && (
+                    // A native <meter> cannot host the custom inner fill element
+                    // used for styling; role="meter" keeps it accessible.
+                    // biome-ignore lint/a11y/useSemanticElements: see comment above
+                    <div
+                      className="h-[2px] bg-(--hover-overlay-strong) rounded-[1px] mt-(--space-2) overflow-hidden"
+                      role="meter"
+                      aria-valuenow={Math.round(seg.confidence * 100)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label={t("transcript.confidence", {
+                        percent: Math.round(seg.confidence * 100),
                       })}
-                    </span>
+                    >
+                      <div
+                        className="h-full bg-accent-green rounded-[1px] transition-[width] duration-300 ease-[ease]"
+                        style={{ width: `${seg.confidence * 100}%` }}
+                      />
+                    </div>
                   )}
                 </div>
-                <p className="text-md text-text-primary m-0 leading-normal break-words">
-                  {seg.text}
-                </p>
-                {seg.confidence < 1 && (
-                  // A native <meter> cannot host the custom inner fill element
-                  // used for styling; role="meter" keeps it accessible.
-                  // biome-ignore lint/a11y/useSemanticElements: see comment above
-                  <div
-                    className="h-[2px] bg-(--hover-overlay-strong) rounded-[1px] mt-(--space-2) overflow-hidden"
-                    role="meter"
-                    aria-valuenow={Math.round(seg.confidence * 100)}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={t("transcript.confidence", {
-                      percent: Math.round(seg.confidence * 100),
-                    })}
-                  >
-                    <div
-                      className="h-full bg-accent-green rounded-[1px] transition-[width] duration-300 ease-[ease]"
-                      style={{ width: `${seg.confidence * 100}%` }}
-                    />
-                  </div>
-                )}
-              </div>
+              </Fragment>
             ))}
             {asrPartial?.text && (
               <div

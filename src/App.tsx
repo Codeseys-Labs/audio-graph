@@ -542,7 +542,9 @@ function ShellRailContentAside({
           {/* #340: per-cluster manual identity edits (rename / this is me /
               same as / not this person) below the passive speaker roster.
               Same `asidePinned` gating as `SpeakerPanel` above. */}
-          {asidePinned && <SpeakerIdentityPanel />}
+          {asidePinned && workspaceView === "capture" && (
+            <SpeakerIdentityPanel />
+          )}
         </aside>
       ) : (
         <div className="shell-drawer-trigger shell-drawer-trigger--rail">
@@ -1339,7 +1341,7 @@ function App() {
         >
           <SpeakerPanel />
           {/* #340: the same identity panel the wide-tier aside pins inline. */}
-          <SpeakerIdentityPanel />
+          {workspaceView === "capture" && <SpeakerIdentityPanel />}
         </ShellDrawer>
       )}
 

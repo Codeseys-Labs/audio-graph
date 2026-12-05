@@ -1693,6 +1693,17 @@ describe("AudioGraphStore", () => {
     expect(state.transcriptSegments).toEqual([]);
   });
 
+  it("clears a hidden speaker restart notice when the live session rotates", () => {
+    useAudioGraphStore.setState({
+      hiddenSpeakerRestarts: {
+        sessionId: "previous",
+        sources: new Map([["input", 2]]),
+      },
+    });
+    useAudioGraphStore.getState().resetSessionView();
+    expect(useAudioGraphStore.getState().hiddenSpeakerRestarts).toBeNull();
+  });
+
   it("keeps the first named row after a long merge and rejects stale revisions", () => {
     const add = useAudioGraphStore.getState().addDiarizationSpanRevision;
     add(speakerRevision(0, 1, "Speaker 0"));

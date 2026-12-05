@@ -30,11 +30,14 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
+import en from "../i18n/locales/en.json";
+import pt from "../i18n/locales/pt.json";
 import { useAudioGraphStore } from "../store";
 import type { ClusterRef, SessionSpeakerCluster } from "../types";
 import SpeakerIdentityPanel from "./SpeakerIdentityPanel";
-import "../i18n";
 
 const mockedInvoke = vi.mocked(invoke);
 const mockedListen = listen as unknown as ReturnType<typeof vi.fn>;
@@ -80,6 +83,37 @@ function boundCluster(): SessionSpeakerCluster {
   };
 }
 
+function cluster(
+  label: string,
+  connection: number,
+  state: SessionSpeakerCluster["state"] = "anonymous",
+  count = 1,
+  source = "input",
+): SessionSpeakerCluster {
+  return {
+    ...anonCluster(),
+    cluster: {
+      provider: "deepgram",
+      timeline_id: source + connection,
+      speaker_id: label,
+    },
+    source_id: source,
+    connection_number: connection,
+    label,
+    state,
+    span_count: count,
+  };
+}
+
+function memberOf(speaker: SessionSpeakerCluster) {
+  return {
+    cluster: speaker.cluster,
+    original_label: speaker.label,
+    connection_number: speaker.connection_number,
+    span_count: speaker.span_count,
+  };
+}
+
 /**
  * Install a scriptable backend over the mocked `invoke`. `list` serves the
  * current cluster list (fresh copies — the component must not be able to
@@ -118,6 +152,7 @@ function installBackend(initial: SessionSpeakerCluster[]) {
       }
       case "mark_cluster_is_self":
       case "merge_speaker_clusters":
+      case "separate_speaker_cluster":
       case "unbind_speaker_cluster": {
         // Hold the mutation open until the test releases it (the in-flight
         // disabling assertions need a window where nothing resolved yet).
@@ -125,6 +160,37 @@ function installBackend(initial: SessionSpeakerCluster[]) {
           const message = mutError;
           mutError = null;
           throw new Error(message);
+        }
+        if (held) await held.promise;
+        if (cmd === "separate_speaker_cluster") {
+          const key = keyOf(record.args.cluster as ClusterRef);
+          const owner = current.find((c) =>
+            c.merged_speakers.some((m) => keyOf(m.cluster) === key),
+          );
+          const member = owner?.merged_speakers.find(
+            (m) => keyOf(m.cluster) === key,
+          );
+          if (owner && member) {
+            current = [
+              ...current.map((c) =>
+                c === owner
+                  ? {
+                      ...c,
+                      merged_speakers: c.merged_speakers.filter(
+                        (m) => m !== member,
+                      ),
+                    }
+                  : c,
+              ),
+              {
+                ...anonCluster(),
+                ...member,
+                source_id: owner.source_id,
+                label: member.original_label,
+              },
+            ];
+          }
+          return 0;
         }
         if (cmd === "merge_speaker_clusters") {
           const a = record.args as unknown as {
@@ -134,10 +200,20 @@ function installBackend(initial: SessionSpeakerCluster[]) {
           const target = current.find(
             (c) => keyOf(c.cluster) === keyOf(a.into),
           );
-          if (target) {
-            current = current.filter(
-              (c) => keyOf(c.cluster) !== keyOf(a.cluster),
-            );
+          const source = current.find(
+            (c) => keyOf(c.cluster) === keyOf(a.cluster),
+          );
+          if (target && source) {
+            current = current
+              .filter((c) => keyOf(c.cluster) !== keyOf(a.cluster))
+              .map((c) =>
+                c === target
+                  ? {
+                      ...c,
+                      merged_speakers: [...c.merged_speakers, memberOf(source)],
+                    }
+                  : c,
+              );
           }
         }
         if (cmd === "unbind_speaker_cluster") {
@@ -165,6 +241,9 @@ function installBackend(initial: SessionSpeakerCluster[]) {
 
   return {
     calls,
+    replace(list: SessionSpeakerCluster[]) {
+      current = list;
+    },
     /** The row `<li>` a cluster label rendered into. */
     rowFor(label: string) {
       const span = screen.getByText(label, { selector: "span" });
@@ -212,7 +291,8 @@ function captureListeners(): EventHandlers {
       handler as (event: { payload: unknown }) => void,
     );
     return () => {
-      handlers.delete(name as string);
+      if (handlers.get(name as string) === handler)
+        handlers.delete(name as string);
     };
   });
   return { handlers };
@@ -223,6 +303,7 @@ function seedStore(
 ) {
   useAudioGraphStore.setState({
     isCapturing: false,
+    hiddenSpeakerRestarts: null,
     getSessionId: vi.fn(async () => SESSION_ID),
     ...overrides,
   } as Parameters<typeof useAudioGraphStore.setState>[0]);
@@ -478,6 +559,263 @@ describe("SpeakerIdentityPanel", () => {
     );
   });
 
+  it("offers only earlier confirmed names on this source, unused first, then by speech and name", async () => {
+    const later = cluster("Speaker 4", 2);
+    const earlier = cluster("Speaker 0", 0);
+    const used = cluster("Used", 0, "user_confirmed", 99);
+    used.merged_speakers = [memberOf(cluster("Speaker 3", 2))];
+    const backend = installBackend([
+      later,
+      earlier,
+      used,
+      cluster("Low", 1, "user_confirmed"),
+      cluster("Large", 1, "user_confirmed", 12),
+      cluster("Beta", 0, "user_confirmed", 5),
+      cluster("Alpha", 1, "user_confirmed", 5),
+      cluster("Elsewhere", 0, "user_confirmed", 90, "other"),
+      cluster("Same connection", 2, "user_confirmed", 100),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    await screen.findByTestId("speaker-restart-notice");
+    const row = within(backend.rowFor(later.label));
+    expect(
+      row.getAllByTestId("speaker-quick-link").map((b) => b.textContent),
+    ).toEqual([
+      "Same as Large",
+      "Same as Alpha",
+      "Same as Beta",
+      "Same as Low",
+    ]);
+    expect(row.getByRole("combobox")).toHaveValue("");
+    expect(row.getByRole("option", { name: "Used" })).toBeInTheDocument();
+    expect(
+      within(backend.rowFor(earlier.label)).queryByTestId("speaker-quick-link"),
+    ).toBeNull();
+  });
+
+  it("keeps an already used name available and offers it after unused names", async () => {
+    const later = cluster("Speaker 4", 2);
+    const used = cluster("Used", 0, "user_confirmed", 99);
+    used.merged_speakers = [memberOf(cluster("Speaker 3", 2))];
+    installBackend([used, later, cluster("Unused", 1, "user_confirmed")]);
+    render(<SpeakerIdentityPanel />);
+    expect(
+      (await screen.findAllByTestId("speaker-quick-link")).map(
+        (b) => b.textContent,
+      ),
+    ).toEqual(["Same as Unused", "Same as Used"]);
+  });
+
+  it("hides the notice until a later eligible connection, including across panel remounts", async () => {
+    const { handlers } = captureListeners();
+    const named = cluster("Earlier name", 1, "user_confirmed");
+    const later = cluster("Speaker 3", 2);
+    const backend = installBackend([named]);
+    const update = (list: SessionSpeakerCluster[]) => {
+      backend.replace(list);
+      act(() => handlers.get("diarization-span-revision")?.({ payload: {} }));
+    };
+    const view = render(<SpeakerIdentityPanel />);
+    await screen.findByText(named.label, { selector: "span" });
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    update([
+      named,
+      cluster("Other input", 2, "anonymous", 1, "other"),
+      cluster("Earlier", 0),
+    ]);
+    await screen.findByText("Other input", { selector: "span" });
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    update([later, cluster("Suggested", 0, "suggested")]);
+    await screen.findByText(later.label, { selector: "span" });
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    update([later, named]);
+    await screen.findByTestId("speaker-restart-notice");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Hide the speaker names notice" }),
+    );
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    view.unmount();
+    render(<SpeakerIdentityPanel />);
+    await screen.findByTestId("speaker-quick-link");
+    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    update([later, named, cluster("Speaker 5", 3)]);
+    await screen.findByTestId("speaker-restart-notice");
+    update([named]);
+    await waitFor(() =>
+      expect(screen.queryByTestId("speaker-restart-notice")).toBeNull(),
+    );
+  });
+
+  it("links with the keyboard, focuses Undo and separates the member back to its card", async () => {
+    const user = userEvent.setup();
+    const later = cluster("Speaker 2", 1);
+    const target = cluster("Confirmed", 0, "user_confirmed");
+    const backend = installBackend([later, target]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByRole("button", {
+      name: "Link Speaker 2 to Confirmed",
+    });
+    for (let i = 0; i < 12 && document.activeElement !== button; i++)
+      await user.tab();
+    expect(button).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const undo = await screen.findByRole("button", {
+      name: "Undo the link between Speaker 2 and Confirmed",
+    });
+    expect(
+      backend.commandCalls("merge_speaker_clusters").map((c) => c.args),
+    ).toEqual([
+      { sessionId: SESSION_ID, cluster: later.cluster, into: target.cluster },
+    ]);
+    expect(undo).toHaveFocus();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Speaker 2 is now linked to Confirmed.",
+    );
+    await screen.findByTestId("speaker-member-separate");
+    await user.keyboard(" ");
+    await waitFor(() => expect(backend.rowFor(later.label)).toHaveFocus());
+    expect(
+      backend.commandCalls("separate_speaker_cluster").map((c) => c.args),
+    ).toEqual([{ sessionId: SESSION_ID, cluster: later.cluster }]);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Speaker 2 is separate from Confirmed again.",
+    );
+  });
+
+  it("separates a saved member without an Undo message and focuses its restored card", async () => {
+    const later = cluster("Speaker 2", 1);
+    const target = cluster("Confirmed", 0, "user_confirmed");
+    target.merged_speakers = [memberOf(later)];
+    const backend = installBackend([target]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByRole("button", {
+      name: "Separate Speaker 2 from Confirmed",
+    });
+    expect(screen.queryByTestId("speaker-link-undo")).toBeNull();
+    await userEvent.click(button);
+    await waitFor(() => expect(backend.rowFor(later.label)).toHaveFocus());
+    expect(backend.commandCalls("separate_speaker_cluster")[0].args).toEqual({
+      sessionId: SESSION_ID,
+      cluster: later.cluster,
+    });
+  });
+
+  it.each([
+    "speaker_session_changed",
+    "speaker_cluster_unknown",
+    "speaker_not_linked",
+    "speaker_edit_not_saved",
+    "private failure",
+  ] as const)("translates the rejection %s without printing the backend text", async (code) => {
+    const target = cluster("Confirmed", 0, "user_confirmed");
+    target.merged_speakers = [memberOf(cluster("Speaker 2", 1))];
+    const backend = installBackend([target]);
+    backend.failNextMutation(code);
+    render(<SpeakerIdentityPanel />);
+    await userEvent.click(await screen.findByTestId("speaker-member-separate"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      en.speakerIdentity.reconnect.errors[
+        code === "private failure" ? "generic" : code
+      ],
+    );
+    expect(alert.textContent).not.toContain(code);
+  });
+
+  it("reads the ledger once for each relabel batch, including duplicate final notifications", async () => {
+    const backend = installBackend([anonCluster()]);
+    const { handlers } = captureListeners();
+    render(<SpeakerIdentityPanel />);
+    await screen.findByText("Speaker 1", { selector: "span" });
+    const start = backend.listCalls().length;
+    const emit = (id: string, index: number) =>
+      handlers.get("diarization-span-revision")?.({
+        payload: { identity: { batch: { batch_id: id, index, len: 100 } } },
+      });
+    act(() => {
+      for (let i = 0; i < 99; i++) emit("merge", i);
+    });
+    expect(backend.listCalls().length).toBe(start);
+    await act(async () => {
+      emit("merge", 99);
+      emit("merge", 99);
+    });
+    expect(backend.listCalls().length).toBe(start + 1);
+    await act(async () => {
+      for (let i = 0; i < 100; i++) emit("split", i);
+    });
+    expect(backend.listCalls().length).toBe(start + 2);
+  });
+
+  it("shares the command refresh with its batch when revisions arrive before the link reply", async () => {
+    const { handlers } = captureListeners();
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Earlier name", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByTestId("speaker-quick-link");
+    const before = backend.listCalls().length;
+    backend.holdNextMutation();
+    fireEvent.click(button);
+    await act(async () => {
+      for (let i = 0; i < 4; i++)
+        handlers.get("diarization-span-revision")?.({
+          payload: {
+            identity: { batch: { batch_id: "link", index: i, len: 4 } },
+          },
+        });
+      backend.release();
+    });
+    await screen.findByTestId("speaker-link-undo");
+    expect(backend.listCalls().length).toBe(before + 1);
+  });
+
+  it("refreshes an incomplete batch once if the terminal event is missing", async () => {
+    const { handlers } = captureListeners();
+    const backend = installBackend([anonCluster()]);
+    render(<SpeakerIdentityPanel />);
+    await screen.findByText("Speaker 1", { selector: "span" });
+    const before = backend.listCalls().length;
+    const emit = (index: number) =>
+      handlers.get("diarization-span-revision")?.({
+        payload: {
+          identity: { batch: { batch_id: "partial", index, len: 3 } },
+        },
+      });
+    act(() => {
+      emit(0);
+      emit(1);
+    });
+    await waitFor(() => expect(backend.listCalls().length).toBe(before + 1));
+    await act(async () => emit(2));
+    expect(backend.listCalls().length).toBe(before + 1);
+  });
+
+  it("includes Portuguese and English copy for every reconnect label and error", () => {
+    for (const key of Object.keys(en.speakerIdentity.reconnect)
+      .filter((key) => key !== "errors")
+      .concat(
+        Object.keys(en.speakerIdentity.reconnect.errors).map(
+          (key) => `errors.${key}`,
+        ),
+      )) {
+      const path = `speakerIdentity.reconnect.${key}`;
+      expect(i18n.getResource("en", "translation", path)).toEqual(
+        expect.any(String),
+      );
+      expect(i18n.getResource("pt", "translation", path)).toEqual(
+        expect.any(String),
+      );
+      expect(i18n.getResource("pt", "translation", path)).not.toBe(
+        i18n.getResource("en", "translation", path),
+      );
+    }
+    expect(Object.keys(pt.speakerIdentity.reconnect).sort()).toEqual(
+      Object.keys(en.speakerIdentity.reconnect).sort(),
+    );
+  });
+
   it("renders the idle empty state and issues no cluster commands while there is no session", async () => {
     seedStore({ getSessionId: vi.fn(async () => "") });
     const backend = installBackend([anonCluster()]);
@@ -498,7 +836,7 @@ describe("SpeakerIdentityPanel", () => {
 
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toMatch(
-        /speaker session has changed/i,
+        /no longer the current session/i,
       ),
     );
     // Still a usable surface: the empty copy renders alongside the error.

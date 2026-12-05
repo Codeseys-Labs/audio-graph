@@ -3603,6 +3603,10 @@ export interface AudioGraphStore {
   asrPartial: AsrPartialEvent | null;
   asrSpanRevisions: AsrSpanRevisionEvent[];
   diarizationSpanRevisions: DiarizationSpanRevisionEvent[];
+  hiddenSpeakerRestarts: {
+    sessionId: string;
+    sources: ReadonlyMap<string, number>;
+  } | null;
   /**
    * Ordered, speaker-attributed session seek-timeline (audio-graph-3b3f /
    * ADR-0026 §4.1) for the currently-viewed loaded session, or `null` when no

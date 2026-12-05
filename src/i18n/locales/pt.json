@@ -1636,6 +1636,30 @@
     "talkTime": "{{duration}} · {{count}} segmentos"
   },
   "speakerIdentity": {
+    "reconnect": {
+      "marker": "A conexão de transcrição foi reiniciada aqui. A partir deste ponto, os falantes têm novos números. Para vinculá-los a nomes que você já confirmou, abra Falantes.",
+      "title": "Os nomes dos falantes não foram mantidos",
+      "body": "A conexão de transcrição foi reiniciada e as falas seguintes aparecem com novos números de falante. Se você já deu um nome a um deles, faça o vínculo abaixo.",
+      "hide": "Ocultar",
+      "hideLabel": "Ocultar o aviso sobre os nomes dos falantes",
+      "sameAs": "Mesma pessoa que {{name}}",
+      "link": "Vincular {{speaker}} a {{name}}",
+      "linked": "{{speaker}} está vinculado a {{name}}.",
+      "undo": "Desfazer",
+      "undoLabel": "Desfazer o vínculo entre {{speaker}} e {{name}}",
+      "separate": "Separar",
+      "separateLabel": "Separar {{speaker}} de {{name}}",
+      "separated": "{{speaker}} voltou a ficar separado de {{name}}.",
+      "errors": {
+        "speaker_session_changed": "Esta não é mais a sessão atual. Só é possível alterar os vínculos de falantes na sessão atual.",
+        "speaker_cluster_unknown": "Esse falante não está mais nesta sessão.",
+        "speaker_not_linked": "Esse falante não está vinculado a um nome.",
+        "speaker_edit_not_saved": "Não foi possível salvar a alteração. Nada foi alterado. Tente novamente.",
+        "generic": "Não foi possível alterar este falante. Tente novamente.",
+        "list": "Não foi possível carregar os falantes.",
+        "self": "Defina primeiro o seu nome de exibição."
+      }
+    },
     "title": "Identidade do falante",
     "label": "Identidade do falante",
     "empty": "Ainda não há clusters de falantes nesta sessão",
