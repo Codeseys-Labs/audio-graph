@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Finals enter Notes and Graph projection jobs only after about four seconds of holdback and can then wait behind a running job, reducing wasted work after late final results. Stop, resume repair, and finals with unknown receipt times (zero or later than now) do not wait for this holdback (#665).
+- Finals enter Notes and Graph projection jobs only after about four seconds of holdback and can then wait behind a running job, reducing wasted work after late final results. Stop and resume repair do not wait for this holdback. A final with an unknown receipt time (zero or later than now) counts as old enough, but still waits behind an earlier final that is not (#665).
 
 - Live diarization now chooses the highest-scoring one-to-one speaker assignment
   across each window, avoiding extra speaker IDs caused by greedy matches.
