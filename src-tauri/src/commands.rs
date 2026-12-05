@@ -3206,6 +3206,7 @@ async fn end_capture(
         let display_transcript_write_misses = state.display_transcript_write_misses.clone();
         let stop_session_id = state.current_session_id();
         let writer_slot = state.transcript_writer.clone();
+        let transcript_producers = state.transcript_producers.clone();
         let flush_ok = tokio::task::spawn_blocking(move || {
             let mut producers_done = true;
             if let Some(handle) = sp {
@@ -3247,6 +3248,9 @@ async fn end_capture(
                 &display_transcript_write_misses,
                 &stop_session_id,
             );
+            // The outer speech worker can finish while a nested receiver
+            // or its deferred canonical receipt still owns a final row.
+            producers_done &= transcript_producers.wait_for_drain(Duration::from_secs(3));
             let reply = writer_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -4035,6 +4039,7 @@ pub async fn start_transcribe(
             }
 
             let transcript_writer = state.transcript_writer.clone();
+            let transcript_producer = state.transcript_producers.register();
             let display_transcript_write_misses = state.display_transcript_write_misses.clone();
             let transcript_event_writer = state.transcript_event_writer.clone();
             let transcript_ledger = state.transcript_ledger.clone();
@@ -4060,6 +4065,7 @@ pub async fn start_transcribe(
                     };
                     let shared = speech::SpeechShared {
                         transcript_buffer,
+                        transcript_producer,
                         transcript_writer,
                         display_transcript_write_misses,
                         transcript_event_writer,
@@ -27938,14 +27944,69 @@ mod tests {
         assert_eq!(acknowledged_capture(state, "refused").unwrap().id, id);
     }
 
+    // Exercise the actual Stop command without constructing a GUI or starting
+    // platform audio. Acknowledge the one dispatcher barrier it sends.
+    fn stopped_capture_fixture(source: crate::state::AudioSourceType) -> AppState {
+        let state = AppState::new();
+        crate::sessions::register_session(&state.current_session_id()).unwrap();
+        state
+            .capture_manager
+            .lock()
+            .unwrap()
+            .insert_synthetic_source("source", false, source);
+        publish_manager_capture(&state);
+        let pipeline = state.pipeline_rx.clone();
+        std::thread::spawn(move || {
+            let AudioPipelineInput::ResetSession { completion } = pipeline.recv().unwrap() else {
+                panic!("expected Stop barrier");
+            };
+            completion.send(Ok(())).unwrap();
+        });
+        state
+    }
+
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "Tao requires the main thread")]
+    fn stop_refuses_to_confirm_a_tail_while_a_nested_transcript_producer_is_alive() {
+        crate::user_data::in_private_test_process(|| {
+            let state = stopped_capture_fixture(crate::state::AudioSourceType::SystemDefault);
+            let outer = state.transcript_producers.register();
+            let receiver = outer.clone();
+            drop(outer);
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(stop_capture_impl(test_stop_everything(&state), &state));
+            assert!(matches!(result, Err(AppError::CaptureStopFailed(_))));
+            assert_capture_idle(&state);
+            drop(receiver);
+            assert!(state.transcript_producers.wait_for_drain(Duration::ZERO));
+            drain_test_writers(&state);
+        });
+    }
+
+    #[test]
     fn close_after_stop_flushes_the_flat_tail_for_each_capture_target() {
         const CASE: &str = "AUDIOGRAPH_TEST_CLOSE_TARGET";
-        const SOURCES: [&str; 5] = ["system", "device:test", "app:42", "name:test", "tree:42"];
+        use crate::state::AudioSourceType;
+        let sources = [
+            AudioSourceType::SystemDefault,
+            AudioSourceType::Device {
+                device_id: String::new(),
+            },
+            AudioSourceType::Application {
+                pid: 1,
+                app_name: String::new(),
+                bundle_id: None,
+            },
+            AudioSourceType::ApplicationName {
+                app_name: String::new(),
+            },
+            AudioSourceType::ProcessTree { pid: 1 },
+        ];
         const EXIT_OBSERVED: i32 = 23;
         let Some(index) = std::env::var_os(CASE) else {
-            for index in 0..SOURCES.len() {
+            for index in 0..sources.len() {
                 crate::shutdown::tests::check_child_exit(
                     "commands::tests::close_after_stop_flushes_the_flat_tail_for_each_capture_target",
                     CASE,
@@ -27957,85 +28018,81 @@ mod tests {
             return;
         };
         let index = index.to_str().unwrap().parse::<usize>().unwrap();
-        capture_scenario("close-after-stop", move |state, app| async move {
-            let _controls = script_capture(
-                &state,
-                vec![ScriptedStart::Ready],
-                SCRIPTED_BOUND,
-                SCRIPTED_BOUND,
-            );
-            let capture = attach(&state)(1);
-            start_capture_impl(capture, capture_requests(&[SOURCES[index]]), &state, &app)
-                .await
-                .unwrap();
-            let deadline = std::sync::Once::new();
-            let hidden = std::cell::Cell::new(false);
-            crate::shutdown::main_window_close(
-                &state.is_capturing,
-                || true,
-                || {
-                    hidden.set(true);
-                    true
-                },
-                || panic!("capturing close requested exit"),
-                &deadline,
-            );
-            assert!(hidden.get());
-            let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
-            for n in 0..5 {
-                let row = crate::state::TranscriptSegment {
-                    id: n.to_string(),
-                    source_id: String::new(),
-                    text: String::new(),
-                    speaker_id: None,
-                    speaker_label: None,
-                    start_time: 0.0,
-                    end_time: 1.0,
-                    confidence: 1.0,
-                };
-                state
-                    .transcript_writer
-                    .lock()
+        let state = stopped_capture_fixture(sources[index].clone());
+        let deadline = std::sync::Once::new();
+        let hidden = std::cell::Cell::new(false);
+        crate::shutdown::main_window_close(
+            &state.is_capturing,
+            || true,
+            || {
+                hidden.set(true);
+                true
+            },
+            || panic!("capturing close requested exit"),
+            &deadline,
+        );
+        assert!(hidden.get());
+        let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
+        for n in 0..5 {
+            let row = crate::state::TranscriptSegment {
+                id: n.to_string(),
+                source_id: String::new(),
+                text: String::new(),
+                speaker_id: None,
+                speaker_label: None,
+                start_time: 0.0,
+                end_time: 1.0,
+                confidence: 1.0,
+            };
+            state
+                .transcript_writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .append(&row);
+        }
+        let reply = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stop_capture_impl(test_stop_everything(&state), &state))
+            .unwrap();
+        assert_eq!(reply.outcome, StopOutcome::Stopped);
+        assert_capture_idle(&state);
+        let rows = std::fs::read_to_string(path).unwrap();
+        let ids: Vec<_> = rows
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<crate::state::TranscriptSegment>(line)
                     .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .append(&row);
-            }
-            assert_eq!(stop(&state, capture).await.outcome, StopOutcome::Stopped);
-            assert_capture_idle(&state);
-            let rows = std::fs::read_to_string(path).unwrap();
-            let ids: Vec<_> = rows
-                .lines()
-                .map(|line| {
-                    serde_json::from_str::<crate::state::TranscriptSegment>(line)
-                        .unwrap()
-                        .id
-                })
-                .collect();
-            assert_eq!(ids, ["0", "1", "2", "3", "4"]);
-            // Prevent one real final save from ever acquiring its graph lock.
-            // The other targets exercise the ordinary, unstalled path.
-            let _held = (index == 0).then(|| state.knowledge_graph.lock().unwrap());
-            crate::shutdown::main_window_close(
-                &state.is_capturing,
-                || panic!("idle close queried tray"),
-                || panic!("hidden"),
-                || {
-                    let capture = crate::test_log_capture::ThreadLogCapture::start();
-                    crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
-                    let logs = crate::test_log_capture::render(&capture.finish());
-                    let graph = if index == 0 { "timeout" } else { "done" };
-                    assert!(logs.contains(&format!("shutdown.graph_save.{graph}")));
-                    assert!(logs.contains("shutdown.transcript_writer.done"));
-                    assert!(logs.contains("shutdown.exit"));
-                    assert!(state.transcript_writer.lock().unwrap().is_none());
-                    assert!(state.projection_event_writer.lock().unwrap().is_none());
-                    std::process::exit(EXIT_OBSERVED);
-                },
-                &deadline,
-            );
-            panic!("exit callback did not terminate process");
-        });
+                    .id
+            })
+            .collect();
+        assert_eq!(ids, ["0", "1", "2", "3", "4"]);
+        // Prevent one real final save from ever acquiring its graph lock.
+        // The other targets exercise the ordinary, unstalled path.
+        let _held = (index == 0).then(|| state.knowledge_graph.lock().unwrap());
+        crate::shutdown::tests::signal_close();
+        crate::shutdown::main_window_close(
+            &state.is_capturing,
+            || panic!("idle close queried tray"),
+            || panic!("hidden"),
+            || {
+                let capture = crate::test_log_capture::ThreadLogCapture::start();
+                crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+                let logs = crate::test_log_capture::render(&capture.finish());
+                let graph = if index == 0 { "timeout" } else { "done" };
+                assert!(logs.contains(&format!("shutdown.graph_save.{graph}")));
+                assert!(logs.contains("shutdown.transcript_writer.done"));
+                assert!(logs.contains("shutdown.exit"));
+                assert!(state.transcript_writer.lock().unwrap().is_none());
+                assert!(state.projection_event_writer.lock().unwrap().is_none());
+                crate::shutdown::exit_immediately(EXIT_OBSERVED);
+            },
+            &deadline,
+        );
+        panic!("exit callback did not terminate process");
     }
 
     #[test]

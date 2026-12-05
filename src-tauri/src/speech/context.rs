@@ -44,6 +44,7 @@ pub(crate) struct SpeechShared {
     /// so a task queued for session A cannot mutate session B after rotation.
     pub active_session_id: Arc<RwLock<String>>,
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
+    pub transcript_producer: Arc<crate::persistence::TranscriptProducer>,
     pub transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
     /// See `AppState::display_transcript_write_misses`.
     pub display_transcript_write_misses: Arc<AtomicU64>,

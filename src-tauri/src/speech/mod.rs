@@ -2694,6 +2694,7 @@ pub(crate) struct TranscriptProcessingContext {
     streaming_asr_terminated: Arc<AtomicBool>,
     pub active_session_id: Arc<RwLock<String>>,
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
+    _transcript_producer: Arc<crate::persistence::TranscriptProducer>,
     pub transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
     /// See `AppState::display_transcript_write_misses`.
     pub display_transcript_write_misses: Arc<AtomicU64>,
@@ -3046,6 +3047,7 @@ fn shared_to_transcript_context(
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id: shared.active_session_id,
         transcript_buffer: shared.transcript_buffer,
+        _transcript_producer: shared.transcript_producer,
         transcript_writer: shared.transcript_writer,
         display_transcript_write_misses: shared.display_transcript_write_misses,
         transcript_event_writer: shared.transcript_event_writer,
@@ -11453,6 +11455,7 @@ mod tests_status {
         SpeechShared {
             active_session_id: app.session_id.clone(),
             transcript_buffer: app.transcript_buffer.clone(),
+            transcript_producer: app.transcript_producers.register(),
             transcript_writer: app.transcript_writer.clone(),
             display_transcript_write_misses: app.display_transcript_write_misses.clone(),
             retired_session_workers: app.retired_session_workers.clone(),

@@ -248,6 +248,8 @@ pub struct AppState {
     /// Buffer of transcript segments (most recent last).
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
 
+    pub(crate) transcript_producers: Arc<crate::persistence::TranscriptProducers>,
+
     /// Async transcript writer (appends to JSONL file on disk).
     pub transcript_writer: Arc<Mutex<Option<TranscriptWriter>>>,
 
@@ -1131,6 +1133,7 @@ impl AppState {
         Self {
             session_id: session_id_handle,
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
+            transcript_producers: Arc::default(),
             transcript_writer: Arc::new(Mutex::new(transcript_writer)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             transcript_event_writer: Arc::new(Mutex::new(transcript_event_writer)),

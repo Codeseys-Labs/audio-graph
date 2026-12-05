@@ -2552,6 +2552,42 @@ fn flush_transcript_writer(writer: &mut impl Write, path: &Path) {
     );
 }
 
+/// A generation remains live while any receiver or deferred publication can
+/// append a flat row. Projection-only dispatch contexts hold no producer.
+#[derive(Default)]
+pub(crate) struct TranscriptProducers {
+    active: Mutex<usize>,
+    drained: std::sync::Condvar,
+}
+
+pub(crate) struct TranscriptProducer(Arc<TranscriptProducers>);
+
+impl TranscriptProducers {
+    pub(crate) fn register(self: &Arc<Self>) -> Arc<TranscriptProducer> {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Arc::new(TranscriptProducer(self.clone()))
+    }
+
+    pub(crate) fn wait_for_drain(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (active, _) = self
+            .drained
+            .wait_timeout_while(guard, timeout, |active| *active != 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *active == 0
+    }
+}
+
+impl Drop for TranscriptProducer {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
 /// Handle to the transcript writer thread.
 pub struct TranscriptWriter {
     tx: mpsc::Sender<TranscriptWriteMsg>,

@@ -2785,6 +2785,16 @@ impl AudioCaptureManager {
         source_id: &str,
         finished: bool,
     ) -> Arc<AtomicBool> {
+        self.insert_synthetic_source(source_id, finished, AudioSourceType::SystemDefault)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_synthetic_source(
+        &mut self,
+        source_id: &str,
+        finished: bool,
+        source_type: AudioSourceType,
+    ) -> Arc<AtomicBool> {
         let finished_flag = Arc::new(AtomicBool::new(finished));
         self.sources.insert(
             source_id.to_string(),
@@ -2796,7 +2806,7 @@ impl AudioCaptureManager {
                 source_info: AudioSourceInfo {
                     id: source_id.to_string(),
                     name: source_id.to_string(),
-                    source_type: AudioSourceType::SystemDefault,
+                    source_type,
                     capture_target: Some(source_id.to_string()),
                     device_kind: None,
                     is_default: Some(source_id == "system" || source_id == "system-default"),

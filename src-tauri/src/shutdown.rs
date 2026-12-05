@@ -79,11 +79,11 @@ pub(super) fn arm_exit_deadline(budget: Duration) {
         .name("close-deadline".into())
         .spawn(move || {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            exit_at_deadline();
+            exit_immediately(1);
         })
         .is_err()
     {
-        exit_at_deadline();
+        exit_immediately(1);
     }
     // Diagnostics get a short head start. Neither logging nor launching this
     // second thread can delay the independent terminal deadline above.
@@ -99,20 +99,20 @@ pub(super) fn arm_exit_deadline(budget: Duration) {
 // The event loop may already be inside ordinary process cleanup. Calling
 // process::exit again can wait on that cleanup's locks or exit handlers.
 #[allow(unsafe_code)]
-fn exit_at_deadline() -> ! {
+pub(super) fn exit_immediately(code: i32) -> ! {
     #[cfg(windows)]
     {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         // SAFETY: the pseudo-handle refers exclusively to this process.
         unsafe {
-            let _ = TerminateProcess(GetCurrentProcess(), 1);
+            let _ = TerminateProcess(GetCurrentProcess(), code as u32);
         }
         std::process::abort()
     }
     #[cfg(unix)]
     // SAFETY: _exit terminates the calling process without running handlers.
     unsafe {
-        libc::_exit(1)
+        libc::_exit(code)
     }
     #[cfg(not(any(windows, unix)))]
     std::process::abort()
@@ -143,6 +143,7 @@ pub(crate) mod tests {
     fn accepted_close_deadline_ends_a_stalled_process() {
         const CHILD: &str = "AUDIOGRAPH_TEST_STALLED_CLOSE";
         if std::env::var_os(CHILD).is_some() {
+            signal_close();
             arm_exit_deadline(Duration::from_millis(150));
             thread::park();
             unreachable!();
@@ -154,6 +155,11 @@ pub(crate) mod tests {
             1,
             Duration::from_secs(5),
         );
+    }
+
+    pub(crate) fn signal_close() {
+        let root = std::env::var_os(crate::user_data::DATA_DIR_ENV).unwrap();
+        std::fs::write(std::path::Path::new(&root).join("close-requested"), []).unwrap();
     }
 
     pub(crate) fn check_child_exit(
@@ -171,16 +177,24 @@ pub(crate) mod tests {
             .env(crate::user_data::DATA_DIR_ENV, &root)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + bound;
+        let setup_deadline = Instant::now() + Duration::from_secs(60);
+        let marker = root.join("close-requested");
+        let mut close_deadline = None;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
                 assert_eq!(status.code(), Some(expected), "{test}");
                 break;
             }
-            if Instant::now() >= deadline {
+            if close_deadline.is_none() && marker.exists() {
+                close_deadline = Some(Instant::now() + bound);
+            }
+            if Instant::now() >= close_deadline.unwrap_or(setup_deadline) {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("stalled child survived its close deadline");
+                panic!(
+                    "child exceeded deadline, close requested: {}",
+                    close_deadline.is_some()
+                );
             }
             thread::sleep(Duration::from_millis(10));
         }

@@ -123,6 +123,7 @@ struct ShutdownHandles {
     knowledge_graph: Arc<Mutex<crate::graph::temporal::TemporalKnowledgeGraph>>,
     transcript_buffer: Arc<RwLock<std::collections::VecDeque<state::TranscriptSegment>>>,
     transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
+    transcript_producers: Arc<crate::persistence::TranscriptProducers>,
     transcript_event_writer: Arc<Mutex<Option<crate::persistence::TranscriptEventWriter>>>,
     projection_event_writer: Arc<Mutex<Option<crate::persistence::ProjectionEventWriter>>>,
     capture_manager: Arc<Mutex<crate::audio::AudioCaptureManager>>,
@@ -140,6 +141,7 @@ impl ShutdownHandles {
             knowledge_graph: state.knowledge_graph.clone(),
             transcript_buffer: state.transcript_buffer.clone(),
             transcript_writer: state.transcript_writer.clone(),
+            transcript_producers: state.transcript_producers.clone(),
             transcript_event_writer: state.transcript_event_writer.clone(),
             projection_event_writer: state.projection_event_writer.clone(),
             capture_manager: state.capture_manager.clone(),
@@ -244,6 +246,9 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         log::warn!("shutdown.graph_save.skipped");
     }
     step("transcript_writer", |h| {
+        if !h.transcript_producers.wait_for_drain(STEP_BUDGET) {
+            return Outcome::Timeout;
+        }
         match take_writer(&h.transcript_writer) {
             Some(writer) => Outcome::from_flush(writer.shutdown_with_timeout(STEP_BUDGET)),
             None => Outcome::Absent,

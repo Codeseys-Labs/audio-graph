@@ -315,6 +315,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
         },
         SpeechShared {
             transcript_buffer: transcript_buffer.clone(),
+            transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+                .register(),
             transcript_writer: Arc::new(Mutex::new(None)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             retired_session_workers: Arc::new(Mutex::new(Vec::new())),
@@ -511,6 +513,8 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
     let projection_lane_stopping = Arc::new(AtomicBool::new(false));
     let shared = SpeechShared {
         transcript_buffer: transcript_buffer.clone(),
+        transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+            .register(),
         transcript_writer: Arc::new(Mutex::new(None)),
         display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
         retired_session_workers: Arc::new(Mutex::new(Vec::new())),
@@ -724,6 +728,8 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
     )));
     let shared = SpeechShared {
         transcript_buffer: transcript_buffer.clone(),
+        transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+            .register(),
         transcript_writer: Arc::new(Mutex::new(None)),
         display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
         retired_session_workers: Arc::new(Mutex::new(Vec::new())),
@@ -1037,6 +1043,8 @@ fn assemblyai_unformatted_final_waits_for_formatted_final_side_effects() {
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id,
         transcript_buffer: transcript_buffer.clone(),
+        _transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+            .register(),
         transcript_writer: Arc::new(Mutex::new(None)),
         display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
         transcript_event_writer: transcript_event_writer.clone(),
@@ -1610,6 +1618,8 @@ impl DeepgramReceiverHarness {
         let display_transcript_write_misses = Arc::new(AtomicU64::new(0));
         let shared = SpeechShared {
             transcript_buffer: transcript_buffer.clone(),
+            transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+                .register(),
             transcript_writer: transcript_writer.clone(),
             display_transcript_write_misses: display_transcript_write_misses.clone(),
             retired_session_workers: Arc::new(Mutex::new(Vec::new())),
