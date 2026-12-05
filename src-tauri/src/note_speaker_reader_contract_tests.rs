@@ -259,6 +259,35 @@ fn merge_named_anonymous_and_chained_merge_follow_the_surviving_cluster() {
 }
 
 #[test]
+fn separating_only_one_origin_restores_its_anchored_words() {
+    let (event, member) = turn("mic", "member", "1");
+    let (other, target) = turn("mic", "target", "2");
+    let member_ref = ClusterRef::origin(&member).unwrap();
+    let target_ref = ClusterRef::origin(&target).unwrap();
+    let stored = "Speaker 1 / Speaker 2";
+    let refs = [
+        text_ref(stored, 0, 9, anchor(&event, &member)),
+        text_ref(stored, 12, 21, anchor(&other, &target)),
+    ];
+    let rendered = |speakers: &SpeakerTimeline| {
+        let (labels, _) = resolve_note_speaker_labels(refs.iter().map(|r| &r.anchor), speakers);
+        render_note_text(stored, &refs, &labels.labels)
+    };
+    let mut speakers = timeline([member, target.clone()]);
+    assert_eq!(rendered(&speakers), stored);
+    rename(&mut speakers, &target, "Confirmed");
+    edit(
+        &mut speakers,
+        &member_ref,
+        ManualEdit::Merge(target_ref),
+        "",
+    );
+    assert_eq!(rendered(&speakers), "Confirmed / Confirmed");
+    edit(&mut speakers, &member_ref, ManualEdit::Separate, "");
+    assert_eq!(rendered(&speakers), "Speaker 1 / Confirmed");
+}
+
+#[test]
 fn unbind_after_merge_restores_each_reference_own_stored_words() {
     let (a_event, a_span) = turn("mic", "unbind-a", "1");
     let (b_event, b_span) = turn("mic", "unbind-b", "2");

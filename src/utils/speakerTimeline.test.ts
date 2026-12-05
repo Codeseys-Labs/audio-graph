@@ -64,6 +64,18 @@ function segment(
 }
 
 describe("materializeSpeakerTimeline (backend SpeakerTimeline parity)", () => {
+  it("retains the backend connection number and opens earlier payloads on connection zero", () => {
+    const initial = diarizationRevision("a", "deepgram", 1, "0", "final");
+    const replacement = diarizationRevision("b", "deepgram", 1, "1", "final", {
+      connection_number: 2,
+    });
+    expect(
+      materializeSpeakerTimeline([initial, replacement]).map(
+        (span) => span.connection_number,
+      ),
+    ).toEqual([0, 2]);
+  });
+
   it("collapses a provisional attribution into its stable supersede by span id", () => {
     // Backend: speaker_timeline_collapses_provisional_to_stable_supersede.
     const timeline = materializeSpeakerTimeline([

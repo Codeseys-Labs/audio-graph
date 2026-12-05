@@ -48,6 +48,9 @@ function keyOf(cluster: ClusterRef): string {
 
 function anonCluster(): SessionSpeakerCluster {
   return {
+    connection_number: 0,
+    source_id: null,
+    merged_speakers: [],
     suggested_self: false,
     cluster: {
       provider: "local-diarizer",
@@ -62,6 +65,9 @@ function anonCluster(): SessionSpeakerCluster {
 
 function boundCluster(): SessionSpeakerCluster {
   return {
+    connection_number: 0,
+    source_id: null,
+    merged_speakers: [],
     suggested_self: true,
     cluster: {
       provider: "local-diarizer",

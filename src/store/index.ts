@@ -136,6 +136,10 @@ import {
   normalizeRuntimeDiagnostic,
   parseRuntimeDiagnosticAppError,
 } from "../utils/runtimeDiagnostic";
+import {
+  compactSpeakerRevisions,
+  limitLiveSpeakerWindow,
+} from "../utils/speakerTimeline";
 import { createAnswerDraftsSlice } from "./answerDrafts";
 import {
   captureEndedSince,
@@ -2328,11 +2332,16 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const alreadyFoldedByRevision = [
         ...winningAsrRevisionsBySpan(existingRevisions).values(),
       ].some((revision) => revision.transcript_segment_id === segment.id);
+      const rows = alreadyFoldedByRevision
+        ? transcriptSegments
+        : [...transcriptSegments.slice(-499), segment];
       return {
         ...exitSamplePreviewState(state.samplePreviewActive),
-        transcriptSegments: alreadyFoldedByRevision
-          ? transcriptSegments
-          : [...transcriptSegments.slice(-499), segment],
+        transcriptSegments: rows,
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          state.samplePreviewActive ? [] : state.diarizationSpanRevisions,
+          rows,
+        ),
         asrPartial: null,
       };
     }),
@@ -2365,6 +2374,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
           asrRevisionToTranscriptEvent(revision),
         ],
         transcriptSegments,
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          state.samplePreviewActive ? [] : state.diarizationSpanRevisions,
+          transcriptSegments,
+        ),
         asrPartial:
           transcriptSegments === existingSegments ? state.asrPartial : null,
       };
@@ -2374,9 +2387,20 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const existing = state.samplePreviewActive
         ? []
         : state.diarizationSpanRevisions;
+      const current = existing.find(
+        (span) => span.span_id === revision.span_id,
+      );
+      if (current && current.revision_number >= revision.revision_number)
+        return state;
+      const others = current
+        ? existing.filter((span) => span !== current)
+        : existing;
       return {
         ...exitSamplePreviewState(state.samplePreviewActive),
-        diarizationSpanRevisions: [...existing.slice(-499), revision],
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          [...others, revision],
+          state.transcriptSegments,
+        ),
       };
     }),
   addTurnEvent: (event: TurnLifecycleEvent) =>
@@ -4603,6 +4627,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         ...exitSamplePreviewState(state.samplePreviewActive),
         pendingFinalizingSession: null,
         transcriptSegments: segments,
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          state.samplePreviewActive ? [] : state.diarizationSpanRevisions,
+          segments,
+        ),
         asrPartial: null,
         asrSpanRevisions: [],
         sessionTimeline: null,
@@ -4652,11 +4680,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         graphSnapshot: loaded.graph,
         asrPartial: null,
         asrSpanRevisions: [],
-        // Reset the seek-timeline for the incoming session; the backend fold
-        // (build_session_timeline_cmd) below repopulates it with trustworthy
-        // latest-wins speaker attribution (a *loaded* session has no in-store
-        // diarization ledger, so a frontend selector would fall back to
-        // untrusted inline labels — ADR-0026 F3).
+        // The backend fold below repopulates the seek timeline for this session.
         sessionTimeline: null,
         sessionTimelineTotalCount: null,
         sessionTimelineLoading: false,
@@ -4666,7 +4690,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // Hydrate the persisted speaker log so joinSpeakerTimelineToTranscript /
         // speakerAttributionIndex resolve trusted latest-wins attribution on a
         // loaded session instead of trusting inline ASR labels (audio-graph-0b33).
-        diarizationSpanRevisions: loaded.diarization_events ?? [],
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          compactSpeakerRevisions(loaded.diarization_events ?? []),
+          loaded.transcript,
+        ),
         // Notes / materialized graph / raw projection events are no longer
         // part of `load_session`'s response (seed audio-graph-4fa5
         // deliverable a) — idle until the Notes/Graph lens activates and
