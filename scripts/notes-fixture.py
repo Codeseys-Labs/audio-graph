@@ -209,7 +209,6 @@ def inspect_saved(run, log):
     flat = run / "data" / "transcripts" / (sid + ".jsonl")
     with flat.open("rb") as f:
         flat_rows = sum(bool(line.strip()) for line in f)
-    counts = {"window_close_intercepted": 0, "shutdown_begin": 0, "transcript_writer_flush": 0}
     level_counts = Counter()
     markers = 0
     with log.open(encoding="utf-8", errors="replace") as f:
@@ -220,18 +219,10 @@ def inspect_saved(run, log):
             level, target, msg = m.groups()
             level_counts[level] += 1
             markers += msg == "Deepgram test hook: forced reconnect"
-            if level != "INFO":
-                continue
-            if msg == "Window close intercepted while capturing — hiding to tray (capture continues in the background)":
-                counts["window_close_intercepted"] += 1
-            elif msg == "Graceful shutdown: begin":
-                counts["shutdown_begin"] += 1
-            elif re.fullmatch(r"Graceful shutdown: transcript writer flushed=(?:true|false)", msg):
-                counts["transcript_writer_flush"] += 1
     expected = json.loads((run / "evidence" / "log-live.json").read_text(encoding="utf-8"))
     require(markers == expected["forcedReconnects"] == 1 and dict(level_counts) == expected["levels"], "live_log_identity_mismatch")
     results = {"flat_rows": flat_rows, "canonical_spans": len(latest), "first_final_spans": len(starts),
-      "first_final_arrival_backward_starts": sum(b < a for a, b in zip(starts, starts[1:])), "close_info_counts": counts}
+      "first_final_arrival_backward_starts": sum(b < a for a, b in zip(starts, starts[1:]))}
     (run / "evidence" / "fixture-inspection.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results
 
@@ -322,6 +313,8 @@ def coverage(kit, run, read_only=False):
     run = outside(run)
     meta = json.loads((kit / "audio" / "notes-fixture-metadata.json").read_text(encoding="utf-8"))
     summary = json.loads((run / "evidence" / "summary.json").read_text(encoding="utf-8"))
+    # Only a full run reaches the fixture's bands; `reconnect-smoke` is a dry run.
+    require(summary["run"].get("mode") == "reconnect", "run_not_full_reconnect")
     require(summary["run"]["audio_fixture_sha256"] == meta["sha256"], "run_fixture_hash_mismatch")
     rows = [json.loads(line) for line in (run / "evidence" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     c = summary["checks"]["c"]["notesSpeakerRefs"]["corpus"]

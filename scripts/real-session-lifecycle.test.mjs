@@ -10,7 +10,6 @@ const driver = runbook.match(/<!-- kit: session\.e2e\.ts -->\n```ts\n([\s\S]*?)\
 const player = driver.slice(driver.indexOf("let player: ChildProcess"), driver.indexOf("\ninterface Cluster "));
 const close = driver.slice(driver.indexOf("function closeAppNormally()"), driver.indexOf("\nasync function waitFor"));
 const wait = driver.slice(driver.indexOf("async function waitFor("), driver.indexOf("\nasync function shellReady"));
-const scanner = runbook.match(/<!-- kit: logscan\.ts -->\n```ts\n([\s\S]*?)\n```\n/)[1];
 
 function dirFor(t) {
     const dir = mkdtempSync(join(tmpdir(), "ag-lifecycle-"));
@@ -29,7 +28,7 @@ for (const specific of [false, true]) {
     test(`immediate player exit fails the ${specific ? "targeted" : "default"} route`, (t) => {
         const result = runScript(t, `
 import { spawn as launch, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -68,7 +67,7 @@ for (const specific of [false, true]) {
     test(`planned player stop: ${specific ? "targeted" : "default"}`, (t) => {
         const result = runScript(t, `
 import { spawn as launch, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -101,7 +100,7 @@ for (const [name, runtime] of [["Node", process.execPath], ["Bun", "bun"]]) {
     test(`failed spawn is not an exit under ${name}`, (t) => {
         const result = runScript(t, `
 import { spawn, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -150,7 +149,8 @@ test("live flow guards sampling and Stop before marking planned stop", () => {
     assert.match(capture, /await playerPause\(SAMPLE_S \* 1000\);/);
     const stop = driver.slice(driver.indexOf("// Stop: pass needs"), driver.indexOf("const toReady ="));
     assert.match(stop, /const stop = await \$\('button\[aria-label="Stop"\]'\);\s+assertPlayerAlive\(\);\s+const stopAt = Date.now\(\);\s+await stop.click\(\);\s+stopClicked = true;\s+assertPlayerAlive\(\);\s+plannedPlayerStop = true;/);
-    assert.match(driver, /const spawned = startPlayer\(\);[\s\S]*?await playerPause\(3000\);/);
+    // Playback is under way, or the phase has failed, before Start is looked for.
+    assert.match(driver, /const playbackAt = await startPlayback\(\);\s+const start = await \$\('button\[aria-label="Start"\]'\);/);
     assert.match(driver, /startClicked = true;\s+await start.click\(\);/);
     assert.match(driver, /const toReady = await waitFor\([\s\S]*?captureReady = toReady !== null;/);
     assert.match(driver, /record\("playerStop", await stopPlayer\(\)\);[\s\S]*?record\("done"\);/);
@@ -291,31 +291,6 @@ console.log(JSON.stringify({timeout, close: observed}));
         processGoneBeforeWdioTeardown: null, wdioTeardownEnded: null});
 });
 
-test("each phase scanner counts only the three closed shutdown INFO templates", (t) => {
-    const dir = dirFor(t);
-    const log = join(dir, "fixture.log");
-    const timestamp = "2026-01-01 00:00:00.000";
-    const prefix = `[${timestamp} INFO  fixture]`;
-    const line = (msg) => `${prefix} ${msg}`;
-    const result = [];
-    for (const phase of ["live", "relaunch"]) {
-        writeFileSync(log, [
-            line("Graceful shutdown: begin"),
-            line("Graceful shutdown: transcript writer flushed=true"),
-            line("Graceful shutdown: transcript writer flushed=false"),
-            line("Graceful shutdown: transcript writer flushed=synthetic-private-CANARY"),
-            line("Graceful shutdown: begin extra"),
-            `[${timestamp} DEBUG fixture] Graceful shutdown: begin`,
-            ...(phase === "live" ? [line("Window close intercepted while capturing — hiding to tray (capture continues in the background)")] : []),
-        ].join("\n"));
-        result.push(runScript(t, scanner, [log, String(new Date(timestamp.replace(" ", "T")).getTime())]));
-    }
-    assert.deepEqual(result.map((r) => r.closeInfoCounts), [
-        { window_close_intercepted: 1, shutdown_begin: 1, transcript_writer_flush: 2 },
-        { window_close_intercepted: 0, shutdown_begin: 1, transcript_writer_flush: 2 },
-    ]);
-    assert.doesNotMatch(JSON.stringify(result), /synthetic-private-CANARY/);
-});
 test("summary lifecycle reducer preserves early exit and explicit phase attribution", (t) => {
     const dir = dirFor(t);
     const reducer = runbook.match(/bun -e '\n([\s\S]*?)\n    ' "\$RUNW\\evidence" \|\| \{ note "LIFECYCLE EVIDENCE FAILED"/)[1];

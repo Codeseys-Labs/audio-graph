@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,6 +14,12 @@ const fixture = fileURLToPath(new URL("./fixtures/real-session-audio.py", import
 const python = ["python3", "python", "py"].find((cmd) =>
     spawnSync(cmd, ["-I", "-S", "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).status === 0);
 const options = { skip: python ? false : "Python 3.10+ unavailable" };
+// The owner watcher polls a Windows pipe, like the kit it belongs to.
+const windows = { skip: process.platform !== "win32" ? "the owner watcher polls a Windows pipe" : options.skip };
+// Git's own bash, which runs run.sh. A bare "bash" can be another system's.
+const gitBash = process.platform === "win32"
+    ? join(spawnSync("git", ["--exec-path"], { encoding: "utf8" }).stdout?.trim() ?? "", "../../../bin/bash.exe")
+    : "";
 
 function extracted(t) {
     const dir = mkdtempSync(join(tmpdir(), "audio-graph-endpoint-"));
@@ -86,7 +92,7 @@ for (const change of ["switch", "unavailable", "stuck"]) {
     });
 }
 
-test("monitor fails at its maximum lifetime with an open owner pipe", options, (t) => {
+test("monitor fails at its maximum lifetime with an open owner pipe", windows, (t) => {
     const scenario = { match: "selected", steps: ["snapshot", "deadline"] };
     const { rows } = run(t, scenario);
     assert.deepEqual(rows.at(-1), { code: 4, result: { ok: false, reason: "monitor_lifetime_ended" } });
@@ -103,7 +109,7 @@ async function until(predicate) {
 }
 
 for (const watch of ["monitor", "play"]) {
-    test(watch + " stops when its owner dies", options, async (t) => {
+    test(watch + " stops when its owner dies", windows, async (t) => {
         const dir = extracted(t);
         const result = join(dir, "result");
         // Detach from the Windows owner's job so its own teardown cannot
@@ -130,3 +136,77 @@ for (const watch of ["monitor", "play"]) {
         }
     });
 }
+
+// The tests below run the real owner watcher. A process stuck behind its own
+// input does not always leave by itself, so each one is ended from outside.
+async function ownerProcess(t, owner, stdin, body) {
+    const dir = extracted(t);
+    const child = spawn(python, args(dir, { owner }), { stdio: [stdin, "ignore", "ignore"], windowsHide: true });
+    const exited = once(child, "exit").then(([code]) => code);
+    const abort = new AbortController();
+    const exit = () => Promise.race([exited, delay(8000, "still running", { signal: abort.signal })]);
+    try {
+        await body({ dir, child, exit });
+    } finally {
+        abort.abort();
+        child.stdin?.end();
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await exited;
+    }
+}
+
+test("the owner watcher leaves the input pipe free for a library that inspects it", windows, async (t) => {
+    await ownerProcess(t, "handle-query", "pipe", async ({ exit }) => {
+        assert.equal(await exit(), 0, "a standard-handle query stalled behind the owner watcher (exit 3)");
+    });
+});
+
+for (const [name, act] of [
+    ["closes the pipe", (stdin) => stdin.end()],
+    ["writes to the pipe", (stdin) => stdin.write("x")],
+]) {
+    test("the owner is gone within a second when it " + name, windows, async (t) => {
+        await ownerProcess(t, "present", "pipe", async ({ dir, child, exit }) => {
+            await until(() => existsSync(join(dir, "ready")));
+            const acted = Date.now();
+            act(child.stdin);
+            assert.equal(await exit(), 0);
+            const noticed = Number(readFileSync(join(dir, "gone-at"), "utf8")) - acted;
+            assert.ok(noticed < 1000, `noticed after ${noticed} ms`);
+        });
+    });
+}
+
+for (const [name, open] of [
+    ["a file", (dir) => openSync(join(dir, "audio.py"), "r")],
+    ["the null device", () => "ignore"],
+]) {
+    test("an input that is not a pipe reads as no owner at once: " + name, windows, async (t) => {
+        const stdin = open(extracted(t));
+        try {
+            await ownerProcess(t, "absent", stdin, async ({ exit }) => {
+                assert.equal(await exit(), 0);
+            });
+        } finally {
+            if (typeof stdin === "number") closeSync(stdin);
+        }
+    });
+}
+
+// run.sh holds the monitor's input as a bash coprocess, not as a Node pipe.
+test("a Git Bash coprocess pipe reads as an owner until bash closes it", windows, (t) => {
+    const dir = extracted(t);
+    const slash = (path) => path.replaceAll("\\", "/");
+    const script = [
+        'ready=$1; shift',
+        'coproc { exec "$@"; }',
+        'pid=$!',
+        'until [[ -f "$ready" ]]; do kill -0 "$pid" 2>/dev/null || break; (( SECONDS < 8 )) || exit 9; sleep 0.1; done',
+        'exec {COPROC[1]}>&- 2>/dev/null',
+        'wait "$pid"',
+    ].join("\n");
+    const res = spawnSync(gitBash, ["-c", script, "owner", slash(join(dir, "ready")), python,
+        ...args(dir, { owner: "present" })], { encoding: "utf8", timeout: 20000 });
+    assert.equal(res.status, 0, res.error?.message ?? `exit ${res.status}: ${res.stderr}`);
+    assert.ok(existsSync(join(dir, "ready")), "the owner read as gone while bash held the pipe");
+});
