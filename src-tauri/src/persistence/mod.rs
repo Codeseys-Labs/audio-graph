@@ -2429,14 +2429,14 @@ fn write_segment(
 fn acknowledge_flush(
     writer: &mut BufWriter<fs::File>,
     path: &Path,
-    rows_ok: bool,
+    rows_ok: &mut bool,
     reply: mpsc::Sender<bool>,
 ) {
     let flushed = writer
         .flush()
         .inspect_err(|error| io::handle_write_error(app_handle(), path, 0, 0, error))
         .is_ok();
-    let _ = reply.send(flushed && rows_ok);
+    let _ = reply.send(std::mem::replace(rows_ok, true) && flushed);
 }
 
 /// Drain any buffered messages after shutdown is requested, so segments that
@@ -2447,12 +2447,12 @@ fn drain_remaining(
     writer: &mut BufWriter<fs::File>,
     file_path: &Path,
     rows_ok: bool,
-) {
+) -> bool {
     let mut rows_ok = rows_ok;
     while let Ok(msg) = rx.try_recv() {
         match msg {
             TranscriptWriteMsg::Flush(reply) => {
-                acknowledge_flush(writer, file_path, rows_ok, reply)
+                acknowledge_flush(writer, file_path, &mut rows_ok, reply)
             }
             TranscriptWriteMsg::Append(segment) => {
                 rows_ok &= write_segment(writer, &segment, file_path);
@@ -2460,6 +2460,7 @@ fn drain_remaining(
             TranscriptWriteMsg::Shutdown => break,
         }
     }
+    rows_ok
 }
 
 #[cfg(test)]
@@ -2470,7 +2471,7 @@ fn projection_worker(
     rx: mpsc::Receiver<ProjectionEventWriteMsg>,
     storage: canonical_log::PreparedProjectionStorage,
     shutdown: &AtomicBool,
-) {
+) -> bool {
     let mut pending: Option<crate::state::PendingProjectionApply> = None;
     let mut retry = RecoveryBackoff::new();
     loop {
@@ -2509,8 +2510,10 @@ fn projection_worker(
     }
     // The outgoing lane's candidate, reply and model context end here.
     // Its verified canonical patch remains available to historical replay.
+    let flushed = pending.is_none() && !storage.has_pending_attempt();
     drop(pending);
     storage.retire_pending();
+    flushed
 }
 
 /// Open a session writer's append target before its worker thread is spawned.
@@ -2535,7 +2538,7 @@ fn open_session_writer_file(path: &Path) -> Option<fs::File> {
     }
 }
 
-fn flush_transcript_writer(writer: &mut impl Write, path: &Path) {
+fn flush_transcript_writer(writer: &mut impl Write, path: &Path) -> bool {
     let started = std::time::Instant::now();
     let result = writer.flush();
     let elapsed = started.elapsed();
@@ -2550,42 +2553,106 @@ fn flush_transcript_writer(writer: &mut impl Write, path: &Path) {
         "transcript_writer.final_flush elapsed_ms={} outcome={outcome}",
         elapsed.as_millis()
     );
+    outcome == "ok"
 }
 
 /// A generation remains live while any receiver or deferred publication can
 /// append a flat row. Projection-only dispatch contexts hold no producer.
 #[derive(Default)]
 pub(crate) struct TranscriptProducers {
-    active: Mutex<usize>,
+    active: Mutex<std::collections::BTreeMap<crate::events::CaptureId, usize>>,
     drained: std::sync::Condvar,
 }
 
-pub(crate) struct TranscriptProducer(Arc<TranscriptProducers>);
+pub(crate) struct TranscriptProducer {
+    registry: Arc<TranscriptProducers>,
+    capture: crate::events::CaptureId,
+}
 
 impl TranscriptProducers {
-    pub(crate) fn register(self: &Arc<Self>) -> Arc<TranscriptProducer> {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        Arc::new(TranscriptProducer(self.clone()))
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        capture: crate::events::CaptureId,
+    ) -> Arc<TranscriptProducer> {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(capture)
+            .or_default() += 1;
+        Arc::new(TranscriptProducer {
+            registry: self.clone(),
+            capture,
+        })
     }
 
-    pub(crate) fn wait_for_drain(&self, timeout: std::time::Duration) -> bool {
+    /// Stop fences its own capture. Process exit fences every remaining producer.
+    pub(crate) fn wait_for_drain(
+        &self,
+        capture: Option<crate::events::CaptureId>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let busy = |active: &std::collections::BTreeMap<_, _>| match capture {
+            Some(id) => active.contains_key(&id),
+            None => !active.is_empty(),
+        };
         let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let (active, _) = self
             .drained
-            .wait_timeout_while(guard, timeout, |active| *active != 0)
+            .wait_timeout_while(guard, timeout, |active| busy(active))
             .unwrap_or_else(|e| e.into_inner());
-        *active == 0
+        !busy(&active)
     }
 }
 
 impl Drop for TranscriptProducer {
     fn drop(&mut self) {
-        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
-        *active -= 1;
-        if *active == 0 {
-            self.0.drained.notify_all();
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = active.get_mut(&self.capture).expect("registered producer");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&self.capture);
+            self.registry.drained.notify_all();
         }
     }
+}
+
+/// Ok(false) means the worker joined but could not confirm persistence.
+fn join_writer(
+    name: &'static str,
+    handle: Option<std::thread::JoinHandle<bool>>,
+    timeout: std::time::Duration,
+) -> Result<bool, crate::shutdown::Outcome> {
+    use crate::shutdown::Outcome;
+    let Some(handle) = handle else {
+        return Ok(true);
+    };
+    let (send, receive) = mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::Builder::new()
+        .name(format!("{name}-join"))
+        .spawn(move || {
+            let _ = send.send(handle.join().map_err(|_| Outcome::Failed));
+        })
+        .map_err(|_| Outcome::Failed)?;
+    let result = receive
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => Outcome::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => Outcome::Failed,
+        })
+        .and_then(|joined| joined);
+    log::info!(
+        "{name}.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
+        started.elapsed().as_millis(),
+        timeout.as_millis(),
+        result.is_ok()
+    );
+    result
 }
 
 /// Handle to the transcript writer thread.
@@ -2594,7 +2661,7 @@ pub struct TranscriptWriter {
     /// Writer thread handle. Taken by `shutdown_with_timeout` so the caller
     /// can wait on it with a bounded timeout; left as `None` after that.
     /// On drop-without-shutdown the handle is simply released (detached).
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     /// Shutdown flag shared with the writer thread. Set by `shutdown()` /
     /// `shutdown_with_timeout()`; the writer's `recv_timeout` poll checks it
     /// each tick and exits promptly even if no `Shutdown` message is drained.
@@ -2649,19 +2716,19 @@ impl TranscriptWriter {
                             // After writing, if shutdown was requested, drain
                             // anything already queued (best-effort) and exit.
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
+                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
                         }
                         Ok(TranscriptWriteMsg::Flush(reply)) => {
-                            acknowledge_flush(&mut writer, &thread_path, rows_ok, reply);
+                            acknowledge_flush(&mut writer, &thread_path, &mut rows_ok, reply);
                         }
                         Ok(TranscriptWriteMsg::Shutdown) => {
                             break 'outer;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
+                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
                         }
@@ -2676,7 +2743,7 @@ impl TranscriptWriter {
                 // dominant term in the rotation shutdown budget. Logging
                 // it per-rotation gives us the data we need to tune
                 // TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT against real p99.
-                flush_transcript_writer(&mut writer, &thread_path);
+                flush_transcript_writer(&mut writer, &thread_path) && rows_ok
             })
             .ok()?;
 
@@ -2737,57 +2804,16 @@ impl TranscriptWriter {
     /// calling thread can `recv_timeout`. On timeout the watchdog is itself
     /// leaked — the JoinHandle inside it prevents the writer thread from
     /// becoming a true zombie, just an unobserved one.
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(TranscriptWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        // Watchdog thread: blocks on join, then signals. If join panics in the
-        // writer thread we still signal (the `Err` from join is just a panic
-        // propagation; we're shutting down anyway).
-        let spawned = std::thread::Builder::new()
-            .name("transcript-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                // `_watchdog`'s JoinHandle is dropped here (detached). That's
-                // fine: its lifetime is bounded by the writer thread's join,
-                // which is what we want. We wait on done_rx only.
-                //
-                // Instrumentation (ag#8): time how long the join actually
-                // takes. Combined with the writer-thread-side
-                // `transcript_writer.final_flush elapsed_ms=…` line, this
-                // gives us the full picture — caller-observed wall clock
-                // vs. kernel-side flush cost. Once we have a couple of
-                // weeks of field data, tune TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT
-                // to p99(join) + safety margin.
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "transcript_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn transcript-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                // Couldn't spawn the watchdog; we can't bound the wait, so
-                // report "timed out" rather than block the caller.
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("transcript_writer", self.handle.take(), timeout)
     }
 }
 
@@ -3019,7 +3045,7 @@ fn commit_to_live_ledger(
 pub struct TranscriptEventWriter {
     unqualified: bool,
     tx: mpsc::SyncSender<TranscriptEventWriteMsg>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     shutdown_requested: Arc<AtomicBool>,
     dropped_event_count: Arc<AtomicU64>,
     queue_full_active: Arc<AtomicBool>,
@@ -3074,7 +3100,9 @@ impl TranscriptEventWriter {
             .name("transcript-commit".into())
             .spawn(move || {
                 transcript_batch::run(rx, &storage, &path, &session_id, &flag);
+                let flushed = !storage.has_pending_attempt();
                 storage.retire_pending();
+                flushed
             })
             .ok()?;
         Some(Self {
@@ -3165,41 +3193,16 @@ impl TranscriptEventWriter {
         let _ = self.tx.try_send(TranscriptEventWriteMsg::Shutdown);
     }
 
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.try_send(TranscriptEventWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("transcript-event-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "transcript_event_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn transcript-event-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("transcript_event_writer", self.handle.take(), timeout)
     }
 }
 
@@ -3207,7 +3210,7 @@ impl TranscriptEventWriter {
 /// sync tier established for its canonical log.
 pub struct ProjectionEventWriter {
     tx: mpsc::SyncSender<ProjectionEventWriteMsg>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     shutdown_requested: Arc<AtomicBool>,
     queue_capacity: usize,
     dropped_event_count: Arc<AtomicU64>,
@@ -3352,41 +3355,16 @@ impl ProjectionEventWriter {
         let _ = self.tx.try_send(ProjectionEventWriteMsg::Shutdown);
     }
 
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.try_send(ProjectionEventWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("projection-event-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "projection_event_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn projection-event-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("projection_event_writer", self.handle.take(), timeout)
     }
 }
 
@@ -4037,6 +4015,50 @@ mod shutdown_tests {
             basis_currency_at_apply: None,
             created_at_ms: 1_700_000_000_000 + sequence,
         }
+    }
+
+    #[test]
+    fn shutdown_flush_markers_acknowledge_failures_only_once() {
+        let path = unique_tempfile("flush-markers");
+        let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        tx.send(TranscriptWriteMsg::Flush(reply.clone())).unwrap();
+        tx.send(TranscriptWriteMsg::Flush(reply)).unwrap();
+        assert!(drain_remaining(&rx, &mut writer, &path, false));
+        assert_eq!(result.into_iter().collect::<Vec<_>>(), [false, true]);
+        drop(writer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shutdown_writer_reports_failed_flush_and_panicked_worker() {
+        use crate::shutdown::Outcome;
+        let path = unique_tempfile("failed-flush");
+        fs::File::create(&path).unwrap();
+        let readonly = fs::File::open(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut writer = BufWriter::new(readonly);
+            writer.write_all(b"0").unwrap();
+            flush_transcript_writer(&mut writer, &path)
+        });
+        assert_eq!(
+            Outcome::writer(join_writer(
+                "test",
+                Some(handle),
+                std::time::Duration::from_secs(10)
+            )),
+            Outcome::Failed
+        );
+        let panic = std::thread::spawn(|| panic!("test worker"));
+        assert_eq!(
+            Outcome::writer(join_writer(
+                "test",
+                Some(panic),
+                std::time::Duration::from_secs(10)
+            )),
+            Outcome::Failed
+        );
     }
 
     #[test]

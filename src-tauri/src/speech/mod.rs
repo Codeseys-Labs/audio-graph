@@ -11452,31 +11452,48 @@ mod tests_status {
     }
 
     fn moonshine_shared_for_app(app: &AppState, app_handle: tauri::AppHandle) -> SpeechShared {
-        SpeechShared {
-            active_session_id: app.session_id.clone(),
-            transcript_buffer: app.transcript_buffer.clone(),
-            transcript_producer: app.transcript_producers.register(),
-            transcript_writer: app.transcript_writer.clone(),
-            display_transcript_write_misses: app.display_transcript_write_misses.clone(),
-            retired_session_workers: app.retired_session_workers.clone(),
-            transcript_event_writer: app.transcript_event_writer.clone(),
-            transcript_ledger: app.transcript_ledger.clone(),
-            speaker_timeline: app.speaker_timeline.clone(),
-            projection_schedulers: app.projection_schedulers.clone(),
-            projection_runtime: app.projection_runtime_handle(),
-            projection_job_workers: app.projection_job_workers.clone(),
-            projection_lane_stopping: app.projection_lane_stopping.clone(),
-            pipeline_status: app.status.clone(),
-            app_handle,
-            knowledge_graph: app.knowledge_graph.clone(),
-            graph_snapshot: app.graph_snapshot.clone(),
-            graph_extractor: app.graph_extractor.clone(),
-            llm_engine: app.llm_engine.clone(),
-            api_client: app.api_client.clone(),
-            mistralrs_engine: app.mistralrs_engine.clone(),
-            llm_executor: app.llm_executor.clone(),
-            pending_agent_proposals: app.pending_agent_proposals.clone(),
-        }
+        SpeechShared::for_capture(app, app_handle, app.status.read(|s| s.capture_state().id))
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn shutdown_speech_context_owns_its_capture_lease_until_last_clone_drops() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let capture = crate::events::CaptureId { epoch: 1, seq: 1 };
+            let shared =
+                SpeechShared::for_capture(&state, super::shared_test_app_handle(), capture);
+            assert!(Arc::ptr_eq(
+                &shared.display_transcript_write_misses,
+                &state.display_transcript_write_misses
+            ));
+            assert!(Arc::ptr_eq(
+                &shared.retired_session_workers,
+                &state.retired_session_workers
+            ));
+            let context = super::shared_to_transcript_context(
+                shared,
+                crate::settings::LlmProvider::LocalLlama,
+                false,
+                "test",
+            );
+            let last = context.clone();
+            drop(context);
+            assert!(
+                !state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+            drop(last);
+            assert!(
+                state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+        });
     }
 
     #[test]

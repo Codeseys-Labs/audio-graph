@@ -2401,10 +2401,15 @@ impl AudioCaptureManager {
     /// none forwards audio while another is joined, then join them against
     /// one deadline and retire those still running. Returns the stopped ids.
     fn stop_owned_sources(&mut self) -> Vec<String> {
+        self.stop_owned_sources_after_signal(|_| {})
+    }
+
+    fn stop_owned_sources_after_signal(&mut self, after_signal: impl FnOnce(bool)) -> Vec<String> {
         let handles: Vec<(String, CaptureHandle)> = self.sources.drain().collect();
         for (_, handle) in &handles {
             handle.stop_signal.store(true, Ordering::Release);
         }
+        after_signal(!handles.is_empty());
         let deadline = Instant::now() + self.hooks.join_timeout;
         let mut stopped = Vec::with_capacity(handles.len());
         let mut unjoined = Vec::new();
@@ -2667,11 +2672,15 @@ impl AudioCaptureManager {
     /// App shutdown: refuse every later start, cancel a pending one, and stop
     /// every owned source. Returns the source IDs that were stopped.
     pub fn stop_all(&mut self) -> Vec<String> {
+        self.stop_all_after_signal(|_| {})
+    }
+
+    pub(crate) fn stop_all_after_signal(&mut self, after_signal: impl FnOnce(bool)) -> Vec<String> {
         self.shutting_down = true;
         if let Some(pending) = self.pending_start.as_mut() {
             pending.cancel_tx = None;
         }
-        self.stop_owned_sources()
+        self.stop_owned_sources_after_signal(after_signal)
     }
 
     /// The committed aggregate, when at least one committed source is live

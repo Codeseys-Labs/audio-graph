@@ -3,27 +3,53 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(super) struct ExitDeadline {
+    armed: std::sync::Once,
+    close_requested: AtomicBool,
+    budget: Duration,
+}
+
+impl ExitDeadline {
+    pub(super) fn new(budget: Duration) -> Self {
+        Self {
+            armed: std::sync::Once::new(),
+            close_requested: AtomicBool::new(false),
+            budget,
+        }
+    }
+    pub(super) fn arm(&self) {
+        self.armed.call_once(|| arm_exit_deadline(self.budget));
+    }
+}
+
 pub(super) fn main_window_close(
     capturing: &AtomicBool,
     tray_available: impl FnOnce() -> bool,
     hide: impl FnOnce() -> bool,
     request_exit: impl FnOnce(),
-    deadline: &std::sync::Once,
+    deadline: &ExitDeadline,
 ) {
-    // An idle close never needs the tray manager's lock.
-    if capturing.load(Ordering::SeqCst) && tray_available() {
+    let capturing = capturing.load(Ordering::SeqCst);
+    if capturing && tray_available() {
         if hide() {
             log::info!("close.hidden_capturing");
         } else {
             log::warn!("close.hide_failed");
         }
-    } else {
-        deadline.call_once(|| {
-            arm_exit_deadline(super::CLOSE_BUDGET);
-            log::info!("close.exit_requested");
-            request_exit();
-        });
+        return;
     }
+    deadline.arm();
+    if deadline.close_requested.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if capturing {
+        log::info!("close.capturing_no_tray");
+    }
+    log::info!("close.exit_requested");
+    if !hide() {
+        log::warn!("close.hide_failed");
+    }
+    request_exit();
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,39 +61,77 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
-    pub(super) fn from_flush(finished: bool) -> Self {
-        if finished { Self::Done } else { Self::Timeout }
+    pub(super) fn writer(result: Result<bool, Self>) -> Self {
+        match result {
+            Ok(true) => Self::Done,
+            Ok(false) => Self::Failed,
+            Err(error) => error,
+        }
+    }
+
+    pub(super) fn analytics(flushed: bool) -> Self {
+        if flushed { Self::Done } else { Self::Timeout }
     }
 }
 
-/// Run the entire operation off the event loop, including lock acquisition.
+/// The deadline includes scheduling, lock acquisition and all synchronous I/O.
+pub(super) struct PendingStep {
+    name: &'static str,
+    deadline: Instant,
+    result: mpsc::Receiver<Outcome>,
+}
+
+pub(super) fn start_step(
+    name: &'static str,
+    budget: Duration,
+    work: impl FnOnce() -> Outcome + Send + 'static,
+) -> PendingStep {
+    let deadline = Instant::now() + budget;
+    let (send, result) = mpsc::channel();
+    let _ = thread::Builder::new()
+        .name(format!("shutdown-{name}"))
+        .spawn(move || {
+            let outcome = work();
+            let _ = send.send(if Instant::now() <= deadline {
+                outcome
+            } else {
+                Outcome::Timeout
+            });
+        });
+    PendingStep {
+        name,
+        deadline,
+        result,
+    }
+}
+
+impl PendingStep {
+    pub(super) fn finish(self) -> Outcome {
+        let name = self.name;
+        let outcome = match self
+            .result
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(outcome) => outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) => Outcome::Timeout,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Failed,
+        };
+        match outcome {
+            Outcome::Done => log::info!("shutdown.{name}.done"),
+            Outcome::Timeout => log::warn!("shutdown.{name}.timeout"),
+            Outcome::Failed => log::error!("shutdown.{name}.failed"),
+            Outcome::Absent => log::warn!("shutdown.{name}.absent"),
+        }
+        outcome
+    }
+}
+
 pub(super) fn run_step(
     name: &'static str,
     budget: Duration,
     work: impl FnOnce() -> Outcome + Send + 'static,
 ) -> Outcome {
-    let deadline = Instant::now() + budget;
-    let (send, receive) = mpsc::channel();
-    let worker = thread::Builder::new()
-        .name(format!("shutdown-{name}"))
-        .spawn(move || {
-            let _ = send.send(work());
-        });
-    let outcome = match worker {
-        Err(_) => Outcome::Failed,
-        Ok(_) => match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(outcome) => outcome,
-            Err(mpsc::RecvTimeoutError::Timeout) => Outcome::Timeout,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Outcome::Failed,
-        },
-    };
-    match outcome {
-        Outcome::Done => log::info!("shutdown.{name}.done"),
-        Outcome::Timeout => log::warn!("shutdown.{name}.timeout"),
-        Outcome::Failed => log::error!("shutdown.{name}.failed"),
-        Outcome::Absent => log::warn!("shutdown.{name}.absent"),
-    }
-    outcome
+    start_step(name, budget, work).finish()
 }
 
 /// Covers the interval between the accepted window close and Tauri's final
@@ -83,7 +147,8 @@ pub(super) fn arm_exit_deadline(budget: Duration) {
         })
         .is_err()
     {
-        exit_immediately(1);
+        log::error!("shutdown.watchdog_unavailable");
+        return;
     }
     // Diagnostics get a short head start. Neither logging nor launching this
     // second thread can delay the independent terminal deadline above.
@@ -123,6 +188,31 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn accepted_capturing_close_without_tray_hides_before_exit_and_requests_exit_once() {
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        let events = std::cell::RefCell::new(Vec::new());
+        let deadline = ExitDeadline::new(Duration::from_secs(300));
+        // Isolate the ordering test from the terminal OS action. A separate child
+        // exercises arming an actual watchdog through the same accepted close.
+        deadline.armed.call_once(|| {});
+        for _ in 0..2 {
+            main_window_close(
+                &AtomicBool::new(true),
+                || false,
+                || {
+                    events.borrow_mut().push("hide");
+                    true
+                },
+                || events.borrow_mut().push("exit"),
+                &deadline,
+            );
+        }
+        assert_eq!(events.into_inner(), ["hide", "exit"]);
+        let log = crate::test_log_capture::render(&capture.finish());
+        assert!(log.contains("close.capturing_no_tray"));
+    }
+
+    #[test]
     fn stalled_step_times_out_and_the_next_step_runs() {
         let (release, stalled) = mpsc::channel();
         assert_eq!(
@@ -144,8 +234,13 @@ pub(crate) mod tests {
         const CHILD: &str = "AUDIOGRAPH_TEST_STALLED_CLOSE";
         if std::env::var_os(CHILD).is_some() {
             signal_close();
-            arm_exit_deadline(Duration::from_millis(150));
-            thread::park();
+            main_window_close(
+                &AtomicBool::new(false),
+                || panic!("idle tray lookup"),
+                || true,
+                thread::park,
+                &ExitDeadline::new(Duration::from_millis(150)),
+            );
             unreachable!();
         }
         check_child_exit(

@@ -110,7 +110,10 @@ mod shutdown;
 use shutdown::{Outcome, run_step};
 
 const STEP_BUDGET: Duration = Duration::from_secs(1);
-const CLOSE_BUDGET: Duration = Duration::from_secs(12);
+const CLOSE_BUDGET: Duration = Duration::from_secs(20);
+const WRITER_JOIN: Duration = Duration::from_secs(3);
+const WAIT_MARGIN: Duration = Duration::from_millis(100);
+const GRAPH_BUDGET: Duration = Duration::from_secs(4);
 
 /// Cheap `Arc` clones of the shared [`AppState`] fields the graceful-shutdown
 /// teardown needs. Captured before `app_state` is moved into `.manage(...)` and
@@ -163,12 +166,23 @@ fn stop_captures_and_close_movement(h: &ShutdownHandles) -> Outcome {
     let capture_was_published = h
         .status
         .read(|status| status.capture_state().phase == crate::events::CapturePhase::Running);
-    let (stopped_sources, uncertain_start) = {
-        let mut manager = h.capture_manager.lock().unwrap_or_else(|p| p.into_inner());
-        let stopped = manager.stop_all();
-        crate::commands::publish_capture_state(&h.status, &manager, |_| false);
-        (stopped, manager.take_uncertain_capture_start())
-    };
+    let mut manager = h.capture_manager.lock().unwrap_or_else(|p| p.into_inner());
+    let uncertain_start = manager.take_uncertain_capture_start();
+    let mut outcome = Outcome::Done;
+    manager.stop_all_after_signal(|had_sources| {
+        // Every source has been signalled. Record closure before a slow join
+        // can use up the capture step's deadline.
+        outcome = close_capture_movement(h, uncertain_start, capture_was_published || had_sources);
+    });
+    crate::commands::publish_capture_state(&h.status, &manager, |_| false);
+    outcome
+}
+
+fn close_capture_movement(
+    h: &ShutdownHandles,
+    uncertain_start: Option<String>,
+    was_active: bool,
+) -> Outcome {
     let privacy_mode = match h.app_settings.read() {
         Ok(settings) => settings.privacy_mode,
         Err(poisoned) => poisoned.into_inner().privacy_mode,
@@ -182,7 +196,7 @@ fn stop_captures_and_close_movement(h: &ShutdownHandles) -> Outcome {
         outcome = Outcome::Failed;
         log::error!("shutdown.capture_ledger_uncertain");
     }
-    if !capture_was_published && stopped_sources.is_empty() {
+    if !was_active {
         return outcome;
     }
 
@@ -207,20 +221,56 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     log::info!("shutdown.begin");
     // The budget includes acquiring every slot and lock inside the step.
     // Timed-out workers keep ownership of their resources until process exit.
-    let step = |name, work: fn(&ShutdownHandles) -> Outcome| {
+    let step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
         let handles = handles.clone();
-        run_step(name, STEP_BUDGET, move || work(&handles))
+        run_step(name, budget, move || work(&handles))
     };
-    step("capture", stop_captures_and_close_movement);
-    step("status", |h| {
+    handles.autosave_stop.store(true, Ordering::SeqCst);
+    let analytics = shutdown::start_step("analytics", Duration::from_secs(2) + WAIT_MARGIN, || {
+        Outcome::analytics(crate::analytics::flush_on_exit())
+    });
+    step("capture", STEP_BUDGET, stop_captures_and_close_movement);
+    step("status", STEP_BUDGET, |h| {
         h.status.publish(|status| {
             status.end_transcription();
             *status.realtime_mut() = crate::events::RealtimeModes::default();
         });
         Outcome::Done
     });
-    handles.autosave_stop.store(true, Ordering::SeqCst);
-    let autosave = step("autosave_join", |h| {
+    step("transcript_producers", STEP_BUDGET + WAIT_MARGIN, |h| {
+        if h.transcript_producers.wait_for_drain(None, STEP_BUDGET) {
+            Outcome::Done
+        } else {
+            Outcome::Timeout
+        }
+    });
+    // Producers may overrun. Always close the writer and persist everything it accepted.
+    step(
+        "transcript_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.transcript_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    step(
+        "transcript_event_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.transcript_event_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    step(
+        "projection_event_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.projection_event_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    let graph_deadline = std::time::Instant::now() + GRAPH_BUDGET;
+    let autosave = step("autosave_join", GRAPH_BUDGET, |h| {
         match take_writer(&h.graph_autosave_thread) {
             Some(handle) => match handle.join() {
                 Ok(()) => Outcome::Done,
@@ -230,46 +280,26 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         }
     });
     if autosave == Outcome::Done {
-        step("graph_save", |h| {
-            if crate::persistence::autosave_final_save(
-                &h.session_id,
-                &h.knowledge_graph,
-                &h.transcript_buffer,
-            ) {
-                Outcome::Done
-            } else {
-                Outcome::Failed
-            }
-        });
+        step(
+            "graph_save",
+            graph_deadline.saturating_duration_since(std::time::Instant::now()),
+            |h| {
+                if crate::persistence::autosave_final_save(
+                    &h.session_id,
+                    &h.knowledge_graph,
+                    &h.transcript_buffer,
+                ) {
+                    Outcome::Done
+                } else {
+                    Outcome::Failed
+                }
+            },
+        );
     } else {
         // A detached autosave can still be writing this same file.
         log::warn!("shutdown.graph_save.skipped");
     }
-    step("transcript_writer", |h| {
-        if !h.transcript_producers.wait_for_drain(STEP_BUDGET) {
-            return Outcome::Timeout;
-        }
-        match take_writer(&h.transcript_writer) {
-            Some(writer) => Outcome::from_flush(writer.shutdown_with_timeout(STEP_BUDGET)),
-            None => Outcome::Absent,
-        }
-    });
-    step("transcript_event_writer", |h| {
-        match take_writer(&h.transcript_event_writer) {
-            Some(writer) => Outcome::from_flush(writer.shutdown_with_timeout(STEP_BUDGET)),
-            None => Outcome::Absent,
-        }
-    });
-    step("projection_event_writer", |h| {
-        match take_writer(&h.projection_event_writer) {
-            Some(writer) => Outcome::from_flush(writer.shutdown_with_timeout(STEP_BUDGET)),
-            None => Outcome::Absent,
-        }
-    });
-    step("analytics", |_| {
-        Outcome::from_flush(crate::analytics::flush(STEP_BUDGET))
-    });
-    step("finalize", |h| {
+    step("finalize", STEP_BUDGET, |h| {
         let session = h
             .session_id
             .read()
@@ -281,15 +311,19 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Outcome::Failed
         }
     });
-    step("card_summary", |h| {
+    step("card_summary", STEP_BUDGET, |h| {
         let current_sid = h
             .session_id
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        log_session_card_summary_best_effort(&current_sid, false);
-        Outcome::Done
+        if log_session_card_summary_best_effort(&current_sid, false) {
+            Outcome::Done
+        } else {
+            Outcome::Failed
+        }
     });
+    analytics.finish();
     log::info!("shutdown.exit");
 }
 
@@ -313,14 +347,14 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
 /// to fail louder than a debug log, and that debug log intentionally carries
 /// no interpolated data (not the session id, not the error) so it stays
 /// outside the `card_telemetry` seam without needing to route through it.
-pub(crate) fn log_session_card_summary_best_effort(session_id: &str, include_id: bool) {
+pub(crate) fn log_session_card_summary_best_effort(session_id: &str, include_id: bool) -> bool {
     use crate::persistence::LocalMemoryRepository;
-    let cards = crate::persistence::FileMemoryRepository::user_data()
-        .load_live_assist_cards(session_id)
-        .unwrap_or_else(|_| {
-            log::debug!("card_telemetry.summary_read_failed");
-            Vec::new()
-        });
+    let Ok(cards) =
+        crate::persistence::FileMemoryRepository::user_data().load_live_assist_cards(session_id)
+    else {
+        log::debug!("card_telemetry.summary_read_failed");
+        return false;
+    };
     let mut counts = crate::card_telemetry::SessionCardCounts::default();
     for card in &cards {
         counts.record(&card.proposal.kind, card.proposal.confidence);
@@ -328,6 +362,7 @@ pub(crate) fn log_session_card_summary_best_effort(session_id: &str, include_id:
     if counts.total() > 0 {
         crate::card_telemetry::log_session_summary(include_id.then_some(session_id), &counts);
     }
+    true
 }
 
 /// Take the owned writer out of a `Arc<Mutex<Option<W>>>` slot, recovering from
@@ -443,7 +478,8 @@ pub fn run() {
 
     let shutdown = Arc::new(ShutdownHandles::new(&app_state));
     let capturing = app_state.is_capturing.clone();
-    let close_deadline = std::sync::Once::new();
+    let exit_deadline = Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET));
+    let close_deadline = exit_deadline.clone();
 
     let builder = tauri::Builder::default()
         // BUG-3: single-instance guard MUST be the first plugin registered
@@ -632,8 +668,9 @@ pub fn run() {
         .expect("error while building AudioGraph")
         .run(move |_app_handle, event| match event {
             tauri::RunEvent::ExitRequested { .. } => {
-                run_step("pre_exit_analytics", STEP_BUDGET, || {
-                    Outcome::from_flush(crate::analytics::flush(STEP_BUDGET))
+                exit_deadline.arm();
+                run_step("pre_exit_analytics", STEP_BUDGET + WAIT_MARGIN, || {
+                    Outcome::analytics(crate::analytics::flush(STEP_BUDGET))
                 });
             }
             tauri::RunEvent::Exit => graceful_shutdown(&shutdown),

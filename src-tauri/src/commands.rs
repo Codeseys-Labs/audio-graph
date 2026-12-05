@@ -3208,9 +3208,8 @@ async fn end_capture(
         let writer_slot = state.transcript_writer.clone();
         let transcript_producers = state.transcript_producers.clone();
         let flush_ok = tokio::task::spawn_blocking(move || {
-            let mut producers_done = true;
             if let Some(handle) = sp {
-                producers_done &= join_worker_with_timeout(
+                join_worker_with_timeout(
                     handle,
                     std::time::Duration::from_secs(3),
                     "speech processor",
@@ -3218,7 +3217,7 @@ async fn end_capture(
                 );
             }
             if let Some(handle) = asr {
-                producers_done &= join_worker_with_timeout(
+                join_worker_with_timeout(
                     handle,
                     std::time::Duration::from_secs(3),
                     "ASR worker",
@@ -3250,7 +3249,8 @@ async fn end_capture(
             );
             // The outer speech worker can finish while a nested receiver
             // or its deferred canonical receipt still owns a final row.
-            producers_done &= transcript_producers.wait_for_drain(Duration::from_secs(3));
+            let producers_done =
+                transcript_producers.wait_for_drain(Some(id), Duration::from_secs(3));
             let reply = writer_slot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -3972,18 +3972,6 @@ pub async fn start_transcribe(
             // Bug 2 fix: pass AtomicBool so the speech processor can check it
             let is_transcribing = state.is_transcribing.clone();
 
-            let transcript_buffer = state.transcript_buffer.clone();
-            let pipeline_status = state.status.clone();
-            let app_handle = app.clone();
-            let knowledge_graph = state.knowledge_graph.clone();
-            let graph_snapshot_clone = state.graph_snapshot.clone();
-            let graph_extractor = state.graph_extractor.clone();
-            let llm_engine = state.llm_engine.clone();
-            let api_client = state.api_client.clone();
-            let mistralrs_engine = state.mistralrs_engine.clone();
-            let llm_executor = state.llm_executor.clone();
-            let pending_agent_proposals = state.pending_agent_proposals.clone();
-
             let models_dir = crate::models::get_models_dir(&app);
 
             let mut asr_provider = settings.asr_provider.clone();
@@ -4038,18 +4026,7 @@ pub async fn start_transcribe(
                 }
             }
 
-            let transcript_writer = state.transcript_writer.clone();
-            let transcript_producer = state.transcript_producers.register();
-            let display_transcript_write_misses = state.display_transcript_write_misses.clone();
-            let transcript_event_writer = state.transcript_event_writer.clone();
-            let transcript_ledger = state.transcript_ledger.clone();
-            let speaker_timeline = state.speaker_timeline.clone();
-            let projection_schedulers = state.projection_schedulers.clone();
-            let projection_runtime = state.projection_runtime_handle();
-            let projection_job_workers = state.projection_job_workers.clone();
-            let projection_lane_stopping = state.projection_lane_stopping.clone();
-            let active_session_id = state.session_id.clone();
-            let retired_session_workers = state.retired_session_workers.clone();
+            let shared = speech::SpeechShared::for_capture(&state, app.clone(), capture.id);
 
             #[cfg(test)]
             speech_spawn_fault::check()?;
@@ -4062,31 +4039,6 @@ pub async fn start_transcribe(
                     let channels = speech::SpeechChannels {
                         processed_rx: speech_rx,
                         is_transcribing,
-                    };
-                    let shared = speech::SpeechShared {
-                        transcript_buffer,
-                        transcript_producer,
-                        transcript_writer,
-                        display_transcript_write_misses,
-                        transcript_event_writer,
-                        transcript_ledger,
-                        speaker_timeline,
-                        projection_schedulers,
-                        projection_runtime,
-                        projection_job_workers,
-                        projection_lane_stopping,
-                        active_session_id,
-                        pipeline_status,
-                        app_handle,
-                        knowledge_graph,
-                        graph_snapshot: graph_snapshot_clone,
-                        graph_extractor,
-                        llm_engine,
-                        api_client,
-                        mistralrs_engine,
-                        llm_executor,
-                        pending_agent_proposals,
-                        retired_session_workers,
                     };
                     let config = speech::SpeechConfig {
                         models_dir,
@@ -17970,75 +17922,15 @@ mod tests {
         assert!(sweep_pos < marker("admit_speech.send(())"));
     }
 
-    /// audio-graph-64e3: pins that `start_transcribe` — the ONE production
-    /// site that constructs a `SpeechShared` (every other `SpeechShared {`
-    /// literal in the crate is a `#[cfg(test)]` fixture) — actually wires
-    /// `state.display_transcript_write_misses` and
-    /// `state.retired_session_workers` into the literal it hands to the
-    /// speech-processor thread, rather than a fresh/dangling `Arc`.
-    ///
-    /// Without this pin, mutating either of those two lines to construct a
-    /// fresh `Arc` instead of cloning the shared one survives every other
-    /// test in the suite: the repro test
-    /// (`deepgram_final_after_writer_cleared_reaches_ledger_but_is_counted_as_display_miss`)
-    /// and the `stop_capture_impl` counter tests all build their own
-    /// `SpeechShared`/`AppState` directly, so none of them exercise this
-    /// literal. A dangling `display_transcript_write_misses` would make the
-    /// 64e3 gap silent again in production even though every other test
-    /// stays green; a dangling `retired_session_workers` would silently
-    /// disable the receiver-join fencing this ticket's fix depends on.
     #[test]
-    fn start_transcribe_wires_the_shared_counter_and_retired_workers_arcs_into_speech_shared() {
+    fn start_transcribe_builds_its_speech_context_for_the_admitted_capture() {
         let body = start_transcribe_body_whitespace_stripped();
-
-        let shared_literal_marker = strip_whitespace("let shared = speech::SpeechShared {");
-        let shared_pos = find_unique_occurrence(
+        find_unique_occurrence(
             &body,
-            &shared_literal_marker,
-            "start_transcribe (SpeechShared literal)",
-        );
-
-        let misses_clone_marker = strip_whitespace(
-            "let display_transcript_write_misses = state.display_transcript_write_misses.clone();",
-        );
-        let misses_clone_pos = find_unique_occurrence(
-            &body,
-            &misses_clone_marker,
-            "start_transcribe (display_transcript_write_misses cloned from state)",
-        );
-        let misses_field_marker = strip_whitespace("display_transcript_write_misses,");
-        let misses_field_pos = find_unique_occurrence(
-            &body,
-            &misses_field_marker,
-            "start_transcribe (display_transcript_write_misses field in SpeechShared literal)",
-        );
-
-        let retired_clone_marker = strip_whitespace(
-            "let retired_session_workers = state.retired_session_workers.clone();",
-        );
-        let retired_clone_pos = find_unique_occurrence(
-            &body,
-            &retired_clone_marker,
-            "start_transcribe (retired_session_workers cloned from state)",
-        );
-        let retired_field_marker = strip_whitespace("retired_session_workers,");
-        let retired_field_pos = find_unique_occurrence(
-            &body,
-            &retired_field_marker,
-            "start_transcribe (retired_session_workers field in SpeechShared literal)",
-        );
-
-        assert!(
-            misses_clone_pos < shared_pos && misses_field_pos > shared_pos,
-            "display_transcript_write_misses must be cloned from `state` BEFORE the \
-             SpeechShared literal and used as a field INSIDE it, not shadowed by a fresh Arc"
-        );
-        assert!(
-            retired_clone_pos < shared_pos && retired_field_pos > shared_pos,
-            "retired_session_workers must be cloned from `state` BEFORE the SpeechShared \
-             literal and used as a field INSIDE it, not shadowed by a fresh Arc — otherwise \
-             a timed-out Deepgram receiver join spills into a vec `ensure_session_workers_\
-             quiesced` never looks at"
+            &strip_whitespace(
+                "let shared = speech::SpeechShared::for_capture(&state, app.clone(), capture.id);",
+            ),
+            "admitted speech context",
         );
     }
 
@@ -27965,11 +27857,154 @@ mod tests {
         state
     }
 
+    fn shutdown_test_row(n: usize) -> crate::state::TranscriptSegment {
+        crate::state::TranscriptSegment {
+            id: n.to_string(),
+            source_id: String::new(),
+            text: String::new(),
+            speaker_id: None,
+            speaker_label: None,
+            start_time: 0.,
+            end_time: 1.,
+            confidence: 1.,
+        }
+    }
+
+    #[test]
+    fn shutdown_flushes_queued_rows_even_with_an_undrained_producer() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let lease = state
+                .transcript_producers
+                .register(state.status.read(|s| s.capture_state().id));
+            let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
+            for n in 0..25 {
+                state
+                    .transcript_writer
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .append(&shutdown_test_row(n));
+            }
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let logs = crate::test_log_capture::render(&capture.finish());
+            let rows = std::fs::read_to_string(path).unwrap();
+            assert_eq!(rows.lines().count(), 25);
+            for (n, line) in rows.lines().enumerate() {
+                assert_eq!(
+                    serde_json::from_str::<crate::state::TranscriptSegment>(line)
+                        .unwrap()
+                        .id,
+                    n.to_string()
+                );
+            }
+            assert!(state.transcript_writer.lock().unwrap().is_none());
+            assert!(logs.contains("shutdown.transcript_producers.timeout"));
+            assert!(logs.contains("shutdown.transcript_writer.done"));
+            drop(lease);
+        });
+    }
+
+    #[test]
+    fn shutdown_stop_ignores_a_stuck_producer_from_an_earlier_capture() {
+        crate::user_data::in_private_test_process(|| {
+            let state = stopped_capture_fixture(crate::state::AudioSourceType::SystemDefault);
+            let current = crate::events::CaptureId { epoch: 1, seq: 2 };
+            state
+                .capture_manager
+                .lock()
+                .unwrap()
+                .set_synthetic_capture_id(current);
+            publish_manager_capture(&state);
+            let previous = current.predecessor();
+            assert_ne!(current, previous);
+            let lease = state.transcript_producers.register(previous);
+            let stopped = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(stop_capture_impl(test_stop_everything(&state), &state));
+            assert!(stopped.is_ok());
+            assert!(
+                !state
+                    .transcript_producers
+                    .wait_for_drain(None, Duration::ZERO)
+            );
+            drop(lease);
+            drain_test_writers(&state);
+        });
+    }
+
+    #[test]
+    fn shutdown_stop_confirms_worker_finishing_after_its_join_timeout() {
+        crate::user_data::in_private_test_process(|| {
+            let state = stopped_capture_fixture(crate::state::AudioSourceType::SystemDefault);
+            let lease = state
+                .transcript_producers
+                .register(state.status.read(|s| s.capture_state().id));
+            let writer = state.transcript_writer.clone();
+            let retired = state.retired_session_workers.clone();
+            *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                // Stop has finished its bounded join before it retires this worker.
+                while retired.lock().unwrap().is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                writer
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .append(&shutdown_test_row(0));
+                drop(lease);
+            }));
+            let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
+            let stopped = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(stop_capture_impl(test_stop_everything(&state), &state));
+            assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 1);
+            assert!(stopped.is_ok());
+            drain_test_writers(&state);
+        });
+    }
+
+    #[test]
+    fn shutdown_finishes_final_save_after_slow_autosave() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            crate::sessions::register_session(&state.current_session_id()).unwrap();
+            let path = crate::user_data::graph_path(&state.current_session_id()).unwrap();
+            state.knowledge_graph.lock().unwrap().add_entity(
+                &crate::graph::entities::ExtractedEntity {
+                    name: "0".into(),
+                    entity_type: "0".into(),
+                    description: None,
+                },
+                0.,
+                "",
+            );
+            *state.graph_autosave_thread.lock().unwrap() = Some(std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+            }));
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.autosave_join.done"));
+            assert!(path.is_file());
+            assert!(logs.contains("shutdown.graph_save.done"));
+        });
+    }
+
     #[test]
     fn stop_refuses_to_confirm_a_tail_while_a_nested_transcript_producer_is_alive() {
         crate::user_data::in_private_test_process(|| {
             let state = stopped_capture_fixture(crate::state::AudioSourceType::SystemDefault);
-            let outer = state.transcript_producers.register();
+            let outer = state
+                .transcript_producers
+                .register(state.status.read(|s| s.capture_state().id));
             let receiver = outer.clone();
             drop(outer);
             let result = tokio::runtime::Builder::new_current_thread()
@@ -27980,7 +28015,11 @@ mod tests {
             assert!(matches!(result, Err(AppError::CaptureStopFailed(_))));
             assert_capture_idle(&state);
             drop(receiver);
-            assert!(state.transcript_producers.wait_for_drain(Duration::ZERO));
+            assert!(
+                state
+                    .transcript_producers
+                    .wait_for_drain(None, Duration::ZERO)
+            );
             drain_test_writers(&state);
         });
     }
@@ -28019,7 +28058,7 @@ mod tests {
         };
         let index = index.to_str().unwrap().parse::<usize>().unwrap();
         let state = stopped_capture_fixture(sources[index].clone());
-        let deadline = std::sync::Once::new();
+        let deadline = crate::shutdown::ExitDeadline::new(crate::CLOSE_BUDGET);
         let hidden = std::cell::Cell::new(false);
         crate::shutdown::main_window_close(
             &state.is_capturing,
@@ -28077,14 +28116,14 @@ mod tests {
         crate::shutdown::main_window_close(
             &state.is_capturing,
             || panic!("idle close queried tray"),
-            || panic!("hidden"),
+            || true,
             || {
                 let capture = crate::test_log_capture::ThreadLogCapture::start();
                 crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
                 let logs = crate::test_log_capture::render(&capture.finish());
-                let graph = if index == 0 { "timeout" } else { "done" };
-                assert!(logs.contains(&format!("shutdown.graph_save.{graph}")));
-                assert!(logs.contains("shutdown.transcript_writer.done"));
+                if index == 0 {
+                    assert!(logs.contains("shutdown.graph_save.timeout"));
+                }
                 assert!(logs.contains("shutdown.exit"));
                 assert!(state.transcript_writer.lock().unwrap().is_none());
                 assert!(state.projection_event_writer.lock().unwrap().is_none());
