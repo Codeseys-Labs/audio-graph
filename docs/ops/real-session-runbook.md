@@ -505,18 +505,23 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 Run the extracted-kit tests without an app or output device:
 
 ```bash
-node --test scripts/real-session-*.test.mjs
-python -B scripts/test-notes-fixture.py
+bun run test:kit
 bun run verify:fast
 ```
+
+`test:kit` runs `scripts/real-session-*.test.mjs` with Node and
+`scripts/test-notes-fixture.py` with Python. It fails when it finds no test file,
+when a file declares no test or no test ran, and, on Windows, when any test is
+skipped.
 
 They run the kit's own code against a stand-in app, player, device and log; they
 play and record nothing. Several read `src-tauri/src` and fail when a log line,
 an exit code or the list of staleness codes there no longer matches what the kit
 counts; others read the speaker panel and transcript components and their English
 strings. The player helper's tests need Python 3.10+, and the owner watcher's run
-on Windows only, one of them under Git Bash. CI does not run these tests: run them
-after any change to the kit or to those lines.
+on Windows only, one of them under Git Bash. CI runs `test:kit` on a Windows
+runner (job `Real-session kit tests (Windows)`) for every pull request and every
+push to `master`, a change to this runbook alone included.
 
 ## Appendix: kit files
 

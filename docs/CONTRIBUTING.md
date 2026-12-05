@@ -182,9 +182,10 @@ silently suppress.
 ## 5. What CI runs
 
 See `.github/workflows/ci.yml`; it is authoritative and currently contains
-twelve jobs covering lint/static validation, frontend, security audit, Linux,
-cloud and optional Rust features, Windows debug CRT, default Tauri packaging,
-macOS, Windows, storage-engine evidence, and approval-gated live audio.
+thirteen jobs covering lint/static validation, frontend, the real-session kit's
+offline tests (Windows, `bun run test:kit`), security audit, Linux, cloud and
+optional Rust features, Windows debug CRT, default Tauri packaging, macOS,
+Windows, storage-engine evidence, and approval-gated live audio.
 
 Cargo pins rsac v0.4.4 directly. CI verifies the exact package identity through
 `cargo metadata --locked`; there is no sibling checkout or separately
