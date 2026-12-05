@@ -769,6 +769,42 @@ fn native_hard_c_repair() -> String {
     ])
 }
 
+/// A code is valid only as a whole (contract 3.1, 5.3): its speaker half must
+/// be the canonical cluster of the turn its turn half names. Each crossed code
+/// below joins one offered code's speaker half to the other offered code's
+/// turn half, so every half is real and only the pairing is wrong. Added after
+/// review: with the lookup changed to match on the turn half alone, every
+/// earlier test in this file still passed.
+#[test]
+fn a_code_with_another_clusters_speaker_half_is_unknown_never_an_anchor() {
+    let fixture = make_fixture(vec![
+        standard_turn(),
+        offered_turn("15800", "mic", 15.8, "1"),
+    ]);
+    // Offered here: {{s:71f5-eb1771af}} (speaker 0, first turn) and
+    // {{s:a483-e1a2b5f1}} (speaker 1, second turn).
+    for crossed in ["{{s:71f5-e1a2b5f1}}", "{{s:a483-eb1771af}}"] {
+        let raw = model_draft(vec![model_note(
+            "crossed",
+            "Decision",
+            &format!("{crossed} agreed"),
+        )]);
+        let error = compile_under_repair(&raw, &fixture, None)
+            .expect_err("a crossed code must be a speaker fault");
+        assert_eq!(error.to_string(), UNKNOWN_DISPLAY, "{crossed}");
+        let debug = format!("{error:?}");
+        assert!(debug.contains("faults: 1"), "{crossed}: {debug}");
+    }
+    // Control: each whole code compiles, so the fixture offers both turns and
+    // the refusals above are about the pairing, not about a missing offer.
+    let raw = model_draft(vec![model_note(
+        "whole",
+        "Decision",
+        &format!("{CODE} drafts; {SECOND_ORIGIN_CODE} reviews"),
+    )]);
+    compile_under_repair(&raw, &fixture, None).expect("whole codes compile");
+}
+
 #[test]
 fn speaker_fault_priority_is_malformed_unknown_too_many_then_bare_label() {
     let many = vec![CODE; 33].join(" ");
