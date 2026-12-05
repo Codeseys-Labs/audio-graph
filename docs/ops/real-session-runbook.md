@@ -103,7 +103,7 @@ Close every AudioGraph window first: `run.sh` refuses to start while any `audio-
 powershell -NoProfile -Command "Get-Process audio-graph -ErrorAction SilentlyContinue | Select-Object Id, StartTime, Path"
 ```
 
-Only a path under this checkout's `src-tauri\target\release\` is this run's build. The check runs only at start. The log counts in `log-*.json` come from the run's own data root (section 7, "The app log"), which a copy launched without that data root does not write to.
+Only a path under this checkout's `src-tauri\target\release\` is this run's build. The check runs only at start. The log counts in `log-*.json` come from the run's own data root, which a copy launched without that data root does not write to. A copy that does use it shows as an extra archived log (section 7, "The app log").
 
 Each command is complete. Run it from the checkout root in a fresh Git Bash; set `KIT` to the path the kit step printed.
 
@@ -456,7 +456,7 @@ Null means not measured, never zero: no jobs, no discards to take a share of, no
 
 **Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), archived at the next launch. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), archived at the next launch. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. `logscan.ts` counts the archived logs beside the active one, without reading them, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
 
 **Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0). `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
@@ -2906,7 +2906,7 @@ describe(`real session (${PHASE})`, () => {
  * no other; when that log cannot be counted it prints {"unavailable": reason}.
  *   bun logscan.ts <run data root> <phase start, epoch ms>
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [dataRoot, since] = process.argv.slice(2);
@@ -2915,12 +2915,16 @@ if (!dataRoot || !since) {
   process.exit(64);
 }
 // Where the app writes its log under its data root when AUDIOGRAPH_DATA_DIR is
-// set. Both names are the app's, and this is the only place the kit has them.
+// set. The names are the app's, and this scan is where they are matched.
 const LOG_FOLDER = "logs";
 const LOG_NAME = "audio-graph.log";
+// A launch renames the log it finds to this. Counted, never read.
+const ARCHIVED_LOG = /^audio-graph-\d{8}-\d{6}\.log$/;
+// The logs earlier launches left on this data root; null when not counted.
+let archivedLogs: number | null = null;
 /** No evidence, with a closed reason. The summary reads it as no log scan. */
 function unavailable(reason: string): never {
-  console.log(JSON.stringify({ unavailable: reason }));
+  console.log(JSON.stringify({ unavailable: reason, archivedLogs }));
   console.error(`log scan: not available (${reason})`);
   process.exit(0);
 }
@@ -2929,6 +2933,11 @@ function runLog(): string {
   // An app build that logs outside its data root leaves no such folder. The kit
   // does not look for its log anywhere else.
   if (!existsSync(folder)) unavailable("no_run_logs_folder");
+  try {
+    archivedLogs = readdirSync(folder).filter((name) => ARCHIVED_LOG.test(name)).length;
+  } catch {
+    unavailable("run_log_unreadable");
+  }
   const path = join(folder, LOG_NAME);
   if (!existsSync(path)) unavailable("no_run_log_file");
   try {
@@ -3218,7 +3227,7 @@ const staleDiscards = {
 // Null means no such line, as from an app build without it: not measured, never zero.
 const coverageLatency = latencyLines === 0 ? null
   : { malformed: latencyMalformed, notes: latencyLane(latency.notes), graph: latencyLane(latency.graph) };
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
+console.log(JSON.stringify({ archivedLogs, levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
   projectionProblemsBefore, projectionProblemsAfter, projectionStop: { codes: projectionCodes, unknown: unknownProjectionCodes },
   exit, captureFlow, staleDiscards, coverageLatency }, null, 2));
@@ -3289,8 +3298,20 @@ function logScanOf(f: string): { log: Rec | null; state: string } {
   const reason = /^[a-z_]{1,40}$/.test(String(log.unavailable)) ? String(log.unavailable) : "no_scan";
   return { log: null, state: reason };
 }
-const scanLive = logScanOf("log-live.json");
-const scanRelaunch = logScanOf("log-relaunch.json");
+// A run starts with an empty data root, so the live launch finds no archived
+// log and the relaunch finds one, the live launch's. More means another copy
+// used the same data root, and then neither count can be told to be this run's.
+const archivedLogs = {
+  live: count(json("log-live.json")?.archivedLogs),
+  relaunch: count(json("log-relaunch.json")?.archivedLogs),
+};
+const extraRunLog = (archivedLogs.live ?? 0) > 0 || (archivedLogs.relaunch ?? 0) > 1;
+function ownScan(f: string): { log: Rec | null; state: string } {
+  const scan = logScanOf(f);
+  return extraRunLog && scan.log !== null ? { log: null, state: "extra_run_log" } : scan;
+}
+const scanLive = ownScan("log-live.json");
+const scanRelaunch = ownScan("log-relaunch.json");
 // Whether audio reached the app's pipeline, from the live launch's log. Null
 // without a scan, without INFO lines, or when rows arrived although no
 // resampler was needed (a 16 kHz source never writes that line).
@@ -3716,6 +3737,8 @@ console.log(
       // What the app's Stop pass says about each lane. Reported, never graded.
       stopCoverage: without(one(live, "stopCoverage")),
       logScan: { live: scanLive.state, relaunch: scanRelaunch.state },
+      // Archived logs in the run's data root at each scan: 0, then 1.
+      archivedLogs,
       // The live launch's projection coverage latency. Reported, never graded.
       coverageLatency: logLive?.coverageLatency ?? null,
       exit,

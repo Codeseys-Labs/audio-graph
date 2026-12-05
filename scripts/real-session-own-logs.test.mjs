@@ -33,13 +33,15 @@ const stamp = "2026-01-01 00:00:00.000";
 const since = new Date(stamp.replace(" ", "T")).getTime();
 const line = (message, level = "INFO", target = "audio_graph_lib::speech") => `[${stamp} ${level.padEnd(5)} ${target}] ${message}`;
 /** Write `lines` as the app's log under `<data>/logs/` and scan that data root. */
-function scan(t, lines, { folder = true, name = "audio-graph.log", from = since, env } = {}) {
+function scan(t, lines, { folder = true, name = "audio-graph.log", from = since, env, also = [] } = {}) {
     const dir = dirFor(t);
     const script = join(dir, "logscan.ts");
     writeFileSync(script, scanner);
     const data = join(dir, "data");
     mkdirSync(folder ? join(data, "logs") : data, { recursive: true });
     if (folder && lines !== null) writeFileSync(join(data, "logs", name), lines.join("\n"));
+    // Other files in the folder, each holding a line that must not be counted.
+    for (const other of also) writeFileSync(join(data, "logs", other), line(canary, "ERROR"));
     return bun([script, data, String(from)], env);
 }
 
@@ -55,15 +57,47 @@ test("a data root without logs is a closed reason, whatever the real folder hold
     mkdirSync(join(appData, "audio-graph", "logs"), { recursive: true });
     writeFileSync(join(appData, "audio-graph", "logs", "audio-graph.log"), line("synthetic heartbeat", "ERROR"));
     const env = { APPDATA: appData };
-    assert.deepEqual(scan(t, null, { folder: false, env }), { unavailable: "no_run_logs_folder" });
-    assert.deepEqual(scan(t, null, { env }), { unavailable: "no_run_log_file" });
+    assert.deepEqual(scan(t, null, { folder: false, env }), { unavailable: "no_run_logs_folder", archivedLogs: null });
+    assert.deepEqual(scan(t, null, { env }), { unavailable: "no_run_log_file", archivedLogs: 0 });
     // A file of another name in the folder is not the app's log.
-    assert.deepEqual(scan(t, [line("synthetic heartbeat")], { name: "other.log", env }), { unavailable: "no_run_log_file" });
+    assert.deepEqual(scan(t, [line("synthetic heartbeat")], { name: "other.log", env }), { unavailable: "no_run_log_file", archivedLogs: 0 });
 });
 
 test("a log that is empty or starts before the phase counts nothing", (t) => {
-    assert.deepEqual(scan(t, [""]), { unavailable: "no_log_lines" });
-    assert.deepEqual(scan(t, [line(canary)], { from: since + 60000 }), { unavailable: "log_starts_before_phase" });
+    assert.deepEqual(scan(t, [""]), { unavailable: "no_log_lines", archivedLogs: 0 });
+    assert.deepEqual(scan(t, [line(canary)], { from: since + 60000 }), { unavailable: "log_starts_before_phase", archivedLogs: 0 });
+});
+
+test("archived logs are counted by the app's name for them and never read", (t) => {
+    const others = ["audio-graph-1.log", "audio-graph-20260101-000000.log.bak", "other-20260101-000000.log"];
+    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260102-030405.log"];
+    const report = scan(t, [line("synthetic heartbeat")], { also: [...archived, ...others] });
+    assert.deepEqual([report.archivedLogs, report.levels], [2, { INFO: 1 }]);
+    assert.equal(scan(t, [line("synthetic heartbeat")]).archivedLogs, 0);
+    // A count is still made when the active log cannot be counted.
+    assert.deepEqual(scan(t, null, { also: archived }), { unavailable: "no_run_log_file", archivedLogs: 2 });
+});
+
+test("another copy's log in the run's data root leaves neither launch's log as evidence", (t) => {
+    const clean = scan(t, cleanLines);
+    const at = (live, relaunch) => summarize(t, { live: { ...clean, archivedLogs: live }, relaunch: { ...clean, archivedLogs: relaunch } });
+    // A fresh data root: none archived while live, the live launch's one at the relaunch.
+    for (const [live, relaunch] of [[0, 1], [0, 0]]) {
+        const summary = at(live, relaunch);
+        assert.deepEqual([summary.logScan, summary.archivedLogs], [{ live: "scanned", relaunch: "scanned" }, { live, relaunch }]);
+        assert.deepEqual([summary.checks.g.result, summary.checks.h.result], ["pass", "pass"]);
+    }
+    for (const [live, relaunch] of [[1, 1], [0, 2], [1, 2]]) {
+        const summary = at(live, relaunch);
+        assert.deepEqual(summary.logScan, { live: "extra_run_log", relaunch: "extra_run_log" }, `${live} then ${relaunch}`);
+        assert.deepEqual(summary.archivedLogs, { live, relaunch });
+        assert.deepEqual([summary.checks.g.result, summary.checks.h.result], ["not_testable", "not_testable"]);
+        assert.deepEqual([summary.checks.h.logLive, summary.checks.h.logRelaunch, summary.audioReachedPipeline], [null, null, null]);
+    }
+    // A scan that already had its own reason keeps it.
+    const unread = { unavailable: "log_starts_before_phase", archivedLogs: 2 };
+    assert.deepEqual(summarize(t, { live: { ...clean, archivedLogs: 0 }, relaunch: unread }).logScan,
+        { live: "extra_run_log", relaunch: "log_starts_before_phase" });
 });
 
 test("no kit script names the real logs folder", () => {
@@ -157,7 +191,15 @@ test("without the run's log the checks that read it are not testable, and say wh
 test("the log's folder and name in the source are the ones the scan reads", () => {
     const logging = text("../src-tauri/src/logging/mod.rs");
     assert.equal(logging.match(/const LOG_FILE_NAME: &str = "([^"]+)";/)[1], scanner.match(/^const LOG_NAME = "([^"]+)";/m)[1]);
-    assert.match(logging, new RegExp(`\\.join\\("${scanner.match(/^const LOG_FOLDER = "([^"]+)";/m)[1]}"\\)`));
+    // The folder is joined where the logs directory is resolved: in logging, or in
+    // storage_roots once logging asks it for the root.
+    const resolver = logging.match(/\nfn logs_dir\(\)[\s\S]*?\n\}\n|\npub fn logs_dir\(\)[\s\S]*?\n\}\n/)[0];
+    const joined = resolver.includes("storage_roots::logs_root")
+        ? text("../src-tauri/src/storage_roots.rs").match(/\nfn logs_root_in\([\s\S]*?\n\}\n/)[0] : resolver;
+    assert.match(joined, new RegExp(`\\.join\\("${scanner.match(/^const LOG_FOLDER = "([^"]+)";/m)[1]}"\\)`));
+    // The name an earlier log is moved to is the one the scan counts.
+    assert.match(logging, /let stamp = chrono::Local::now\(\)\.format\("%Y%m%d-%H%M%S"\);\n\s*let archived = dir\.join\(format!\("audio-graph-\{stamp\}\.log"\)\);/);
+    assert.match(scanner, /^const ARCHIVED_LOG = \/\^audio-graph-\\d\{8\}-\\d\{6\}\\\.log\$\/;$/m);
     // The inspection looks for the same names, archived ones included.
     assert.match(text("./notes-fixture.py"), /folder = run \/ "data" \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
 });
