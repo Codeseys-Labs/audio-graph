@@ -4905,7 +4905,7 @@ mod tests {
                 );
                 format!(
                     "{:?}, route stamped: {}",
-                    attempt.outcome.map(|_| ()),
+                    attempt.outcome.map(|_| ()).map_err(String::from),
                     attempt.attempted_route.is_some()
                 )
             }
