@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import tempfile
 import wave
@@ -18,6 +20,12 @@ SLOT = 13
 WINDOWS = ((60, 450), (520, 700), (760, 1440))
 EMPTY = ((0, 30), (455, 515), (700, 760))
 LABELS = ("E1 Host", "E1 Guest")
+UNDERTAKING = re.compile(
+    r"\b(?:I|we)\s+(?:will|shall)\b|\bI\s+am\s+going\s+to\b|"
+    r"\bwe\s+are\s+going\s+to\b|\bI['’]m\s+going\s+to\b|"
+    r"\bwe['’]re\s+going\s+to\b|\b(?:I|we)['’]ll\b|\blet\s+(?:me|us)\b",
+    re.I,
+)
 
 
 def require(ok, code):
@@ -39,8 +47,7 @@ def schedule(path=DIALOGUE):
         for role, (offset, sentence) in enumerate(zip((2, 17), sentences)):
             require(not re.search(r"\bSpeaker\s+\d+\b|\bE1 (?:Host|Guest)\b", sentence, re.I), "forbidden_label")
             commitment = kind == "commitment"
-            first_person = re.search(r"\bI (?:will|am going to)\b|\bI['’]ll\b", sentence, re.I)
-            require(bool(first_person) == commitment, "commitment_marker_mismatch")
+            require(bool(UNDERTAKING.search(sentence)) == commitment, "commitment_marker_mismatch")
             if commitment:
                 require(sentence.startswith("I will ") and sentence.count(".") == 1 and sentence.endswith("."), "commitment_not_one_sentence")
             start = base + offset
@@ -145,14 +152,15 @@ def verify(kit):
     audio = outside(kit) / "audio"
     target = audio / "notes-fixture.mp3"
     meta = json.loads((audio / "notes-fixture-metadata.json").read_text(encoding="utf-8"))
-    require(meta["version"] == 1 and meta["duration"] == TOTAL and meta["dialogue_sha256"] == digest(DIALOGUE), "metadata_mismatch")
+    require(meta["version"] == 1 and meta["duration"] == TOTAL, "metadata_mismatch")
+    require(meta["dialogue_sha256"] == digest(DIALOGUE), "dialogue_differs_from_build")
     require(meta["sha256"] == digest(target), "hash_mismatch")
     expected = schedule()
     require(all((s["role"], s["start"], s["commitment"]) == (t["role"], t["start"], t["commitment"]) for s, t in zip(meta["slots"], expected)), "schedule_mismatch")
     counts, speaking = validate_slots(meta["slots"])
     length = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(target)], text=True))
     require(abs(length - TOTAL) <= .1, "wrong_mp3_duration")
-    return {"sha256": meta["sha256"], "length_s": length, "commitment_counts": counts, "clip_seconds": [round(x, 3) for x in speaking], "clip_share_pct": [round(100*x/sum(speaking), 2) for x in speaking], "slots": len(meta["slots"])}
+    return {"sha256": meta["sha256"], "dialogue_sha256": meta["dialogue_sha256"], "length_s": length, "commitment_counts": counts, "clip_seconds": [round(x, 3) for x in speaking], "clip_share_pct": [round(100*x/sum(speaking), 2) for x in speaking], "slots": len(meta["slots"])}
 
 
 def read_events(run, state):
@@ -227,9 +235,9 @@ def fourgrams(text):
 
 
 def role_matches(events, authored, target_ids, cutoff):
-    # Compare privately against the authored dialogue, not wall-clock overlap:
-    # ASR segment boundaries can straddle the synthetic silence and clock origins
-    # differ. A phrase shared by both roles provides no identity evidence.
+    # Compare privately against the authored dialogue, not raw clock overlap:
+    # the fixture position and transcript clock can have different rates.
+    # A phrase shared by both roles provides no identity evidence.
     grams = [set().union(*(fourgrams(s["text"]) for s in authored if s["role"] == r)) for r in (0, 1)]
     unique = [grams[0] - grams[1], grams[1] - grams[0]]
     scores = [[0, 0] for _ in target_ids]
@@ -245,7 +253,61 @@ def role_matches(events, authored, target_ids, cutoff):
     return mapping, scores
 
 
-def coverage(kit, run):
+def fit_clock(points):
+    """Robust affine fit from transcript time to fixture position, in seconds."""
+    require(len(points) >= 8 and all(math.isfinite(v) for point in points for v in point), "clock_fit_insufficient")
+    ordered = sorted(points)
+    require(ordered[-1][0] - ordered[0][0] >= 120, "clock_fit_insufficient")
+    # Median pairwise slope over separated anchors avoids overweighting split
+    # finals and near neighbours; median intercept resists boundary clipping.
+    slopes = [(y2-y1)/(x2-x1) for i, (x1, y1) in enumerate(ordered)
+              for x2, y2 in ordered[i+1:] if x2-x1 > 60]
+    require(bool(slopes), "clock_fit_insufficient")
+    slope = statistics.median(slopes)
+    intercept = statistics.median(y-slope*x for x, y in ordered)
+    residual = max(abs(y-intercept-slope*x) for x, y in ordered)
+    require(slope > 0 and math.isfinite(residual), "clock_fit_invalid")
+    return {"slope": slope, "intercept_s": intercept, "max_residual_s": residual, "matched_slots": len(ordered)}
+
+
+def fit_fixture_clock(events, authored, slots):
+    """Associate final spans with uniquely matching authored slots in private."""
+    owners = {}
+    for i, slot in enumerate(authored):
+        for gram in fourgrams(slot["text"]):
+            owners.setdefault(gram, set()).add(i)
+    unique = {g: next(iter(ids)) for g, ids in owners.items() if len(ids) == 1}
+    groups = {}
+    for event in events:
+        hits = Counter(unique[g] for g in fourgrams(event["text"] or "") if g in unique).most_common(2)
+        if hits and hits[0][1] >= 2 and (len(hits) == 1 or hits[0][1] > hits[1][1]):
+            groups.setdefault(hits[0][0], []).append(event)
+    socket_points = {"original": [], "replacement": []}
+    for i, group in groups.items():
+        sockets = {"replacement" if re.search(r":connection-\d+$", e["span_id"]) else "original" for e in group}
+        if len(sockets) != 1:
+            continue
+        # One anchor per authored slot: compare observed and synthesized clip
+        # midpoints, with all matching finals combined. Never emit an anchor.
+        x = (min(e["start_time"] for e in group) + max(e["end_time"] for e in group)) / 2
+        y = (slots[i]["start"] + slots[i]["end"]) / 2
+        socket_points[next(iter(sockets))].append((x, y))
+    all_points = socket_points["original"] + socket_points["replacement"]
+    return {"all": fit_clock(all_points), **{key: fit_clock(points) for key, points in socket_points.items()}}
+
+
+def fit_boundary(recorded_s, capture_start_s, band, clock):
+    pos = clock["intercept_s"] + clock["slope"] * (recorded_s-capture_start_s)
+    left, right = pos-band[0], band[1]-pos
+    require(math.isfinite(pos) and min(left, right) >= 0, "boundary_outside_empty_band")
+    # A fit whose observed residual reaches a band edge is not strong enough
+    # to qualify a commitment count, even if the point estimate is inside.
+    require(min(left, right) >= clock["max_residual_s"], "boundary_margin_insufficient")
+    return {"fixture_position_s": pos, "margin_from_start_s": left, "margin_to_end_s": right,
+            "recorded_minus_fitted_s": recorded_s-pos}
+
+
+def coverage(kit, run, read_only=False):
     verify(kit)
     run = outside(run)
     meta = json.loads((kit / "audio" / "notes-fixture-metadata.json").read_text())
@@ -258,27 +320,52 @@ def coverage(kit, run):
     state = json.loads((run / "private" / "state.json").read_text())
     targets = sorted(state["renameTargets"], key=lambda t: t["slot"])
     require([t["slot"] for t in targets] == [0, 1], "missing_rename_targets")
-    original = [e for e in read_events(run, state) if not re.search(r":connection-\d+$", e["span_id"])]
+    events = read_events(run, state)
+    original = [e for e in events if not re.search(r":connection-\d+$", e["span_id"])]
     slots = meta["slots"]
+    authored = schedule()
     cutoff = min(w["fromS"] for w in c["audioRenameWindows"]) - start
-    mapping, scores = role_matches(original, schedule(), [t["cluster"]["speaker_id"] for t in targets], cutoff)
+    mapping, scores = role_matches(original, authored, [t["cluster"]["speaker_id"] for t in targets], cutoff)
+    clocks = fit_fixture_clock(events, authored, slots)
+    clock = clocks["all"]
+    boundaries = {"capture_start": fit_boundary(start, start, EMPTY[0], clock),
+        "drop": fit_boundary(drop, start, EMPTY[2], clock),
+        "stop": fit_boundary(end, start, (WINDOWS[-1][1], TOTAL), clock)}
+    for i, rename in enumerate(c["audioRenameWindows"]):
+        boundaries[f"rename_{i+1}_from"] = fit_boundary(rename["fromS"], start, EMPTY[1], clock)
+        boundaries[f"rename_{i+1}_to"] = fit_boundary(rename["toS"], start, EMPTY[1], clock)
+    pos = {key: b["fixture_position_s"] for key, b in boundaries.items()}
     counts = []
     for i, role in enumerate(mapping):
-        rename = c["audioRenameWindows"][i]
-        commits = [s for s in slots if s["role"] == role and s["commitment"] and start <= s["start"] and s["end"] <= end]
-        counts.append([sum(s["end"] < rename["fromS"] for s in commits), sum(s["start"] > rename["toS"] and s["end"] < drop for s in commits), sum(s["start"] > drop for s in commits)])
+        commits = [s for s in slots if s["role"] == role and s["commitment"] and pos["capture_start"] <= s["start"] and s["end"] <= pos["stop"]]
+        counts.append([sum(s["end"] < pos[f"rename_{i+1}_from"] for s in commits),
+                       sum(s["start"] > pos[f"rename_{i+1}_to"] and s["end"] < pos["drop"] for s in commits),
+                       sum(s["start"] > pos["drop"] for s in commits)])
     # Exact existing kit input shape, in rename-slot order. Never copy metadata or ids into it.
     out = {"before": [x[0] for x in counts], "after": [x[1]+x[2] for x in counts]}
-    (run / "private" / "corpus-coverage.json").write_text(json.dumps(out), encoding="utf-8")
     result = {"counts_by_run_label": counts, "coverage": out, "role_match_unique_fourgrams": scores}
-    (run / "evidence" / "fixture-corpus.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    result["clock_fits"] = {key: {k: round(v, 6) for k, v in fit.items()} for key, fit in clocks.items()}
+    result["boundary_margins"] = {key: {k: round(v, 3) for k, v in b.items()} for key, b in boundaries.items()}
+    coverage_path = run / "private" / "corpus-coverage.json"
+    corpus_path = run / "evidence" / "fixture-corpus.json"
+    if read_only:
+        require(json.loads(coverage_path.read_text()) == out, "saved_coverage_mismatch")
+        saved = json.loads(corpus_path.read_text())
+        require(all(saved[k] == result[k] for k in ("counts_by_run_label", "coverage", "role_match_unique_fourgrams")), "saved_corpus_mismatch")
+    else:
+        coverage_path.write_text(json.dumps(out), encoding="utf-8")
+        corpus_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 
 def instrument(kit):
     kit = outside(kit)
     p = kit / "session.e2e.ts"
-    s = p.read_text(encoding="utf-8")
+    log = kit / "logscan.ts"
+    # Read both originals before checking or constructing either patch.
+    driver_text = p.read_text(encoding="utf-8")
+    log_text = log.read_text(encoding="utf-8")
+    s = driver_text
     old = re.search(r"function closeAppNormally\(\): string \{[\s\S]*?\n\}", s)
     require(old and 'Wait-Process -Id $id -Timeout 30' in old[0], "unexpected_close_helper")
     new = r'''function closeAppNormally(): { result: string; elapsedMs: number | null } {
@@ -289,9 +376,8 @@ def instrument(kit):
     require(s.count('record("appClose", { result: closeAppNormally() });') == 1, "unexpected_close_record")
     s = s[:old.start()] + new + s[old.end():]
     s = s.replace('record("appClose", { result: closeAppNormally() });', 'record("appClose", closeAppNormally());')
-    p.write_text(s, encoding="utf-8")
-    log = kit / "logscan.ts"
-    s = log.read_text(encoding="utf-8")
+    driver_new = s
+    s = log_text
     require(s.count('const levels: Record<string, number> = {};') == 1 and s.count('  bump(levels, level);') == 1, "unexpected_logscan")
     s = s.replace('const levels: Record<string, number> = {};', 'const closeTail: { target: string; template: string }[] = [];\nconst levels: Record<string, number> = {};')
     s = s.replace('  bump(levels, level);', r'''  bump(levels, level);
@@ -299,6 +385,8 @@ def instrument(kit):
   closeTail.push({ target, template: closeTemplate }); if (closeTail.length > 12) closeTail.shift();''')
     require(s.count('projectionProblemsBefore, projectionProblemsAfter }') == 1, "unexpected_logscan_output")
     s = s.replace('projectionProblemsBefore, projectionProblemsAfter }', 'projectionProblemsBefore, projectionProblemsAfter, closeTail }')
+    # Both sets of anchors have been validated; refusal above writes nothing.
+    p.write_text(driver_new, encoding="utf-8")
     log.write_text(s, encoding="utf-8")
     return {"close_wait_seconds": 300, "grader_unchanged": True}
 
@@ -309,7 +397,9 @@ def main():
     parser.add_argument("--kit", type=Path)
     parser.add_argument("--run", type=Path)
     parser.add_argument("--log", type=Path)
+    parser.add_argument("--read-only", action="store_true", help="coverage: compare retained counts without writing evidence")
     args = parser.parse_args()
+    require(not args.read_only or args.mode == "coverage", "read_only_coverage_only")
     if args.mode == "schedule":
         counts, speaking = validate_slots(schedule())
         result = {"commitment_counts": counts, "slots": len(schedule()), "slot_seconds": speaking}
@@ -320,7 +410,7 @@ def main():
         require(args.kit is not None, "kit_required")
         if args.mode == "coverage":
             require(args.run is not None, "run_required")
-            result = coverage(args.kit, args.run)
+            result = coverage(args.kit, args.run, args.read_only)
         else:
             result = {"build": build, "verify": verify, "instrument": instrument}[args.mode](args.kit)
     print(json.dumps(result, indent=2))

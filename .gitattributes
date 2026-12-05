@@ -11,3 +11,7 @@
 # Vendored source keeps upstream's bytes, CRLF line endings included, so it can
 # be compared with the published crate and hashed the same on every platform.
 src-tauri/vendor/** -text whitespace=cr-at-eol
+
+# The fixture metadata binds the authored dialogue bytes, including its
+# original mixed line endings. Preserve that hash on every checkout.
+scripts/notes-fixture-dialogue.txt -text !eol whitespace=cr-at-eol
