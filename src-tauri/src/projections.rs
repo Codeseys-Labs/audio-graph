@@ -1553,15 +1553,26 @@ impl TranscriptLedger {
             .collect();
         let ordered_current = ordered_for_window(&currency_events);
         let covered_count = basis.covered_span_count();
-        if let Some((_, inserted)) = ordered_current
+        if let Some((index, inserted)) = ordered_current
             .iter()
             .take(covered_count)
             .enumerate()
             .find(|(_, event)| !covered_ids.contains(event.span_id.as_str()))
         {
-            return BasisCurrency::Revised(ProjectionBasisStaleness::MissingCurrentSpan {
+            let following = ordered_current[index + 1..]
+                .iter()
+                .find(|event| covered_ids.contains(event.span_id.as_str()));
+            return BasisCurrency::Revised(ProjectionBasisStaleness::NonTailSpanInserted {
                 span_id: inserted.span_id.clone(),
                 current_revision: inserted.revision_number,
+                late_by_ms: following.map(|covered| LateInsertionTiming {
+                    speech_ms: millis(covered.start_time)
+                        .saturating_sub(millis(inserted.start_time)),
+                    arrival_ms: (i128::from(inserted.received_at_ms)
+                        - i128::from(covered.received_at_ms))
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                        as i64,
+                }),
             });
         }
 
@@ -1735,6 +1746,12 @@ pub enum TranscriptLedgerError {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProjectionBasisStaleness {
+    NonTailSpanInserted {
+        span_id: String,
+        current_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        late_by_ms: Option<LateInsertionTiming>,
+    },
     MissingCurrentSpan {
         span_id: String,
         current_revision: u64,
@@ -1786,6 +1803,32 @@ pub enum ProjectionBasisStaleness {
         current_summarized_through: Option<u64>,
         basis_summarized_through: Option<u64>,
     },
+}
+
+/// Numeric-only observations; never used by the acceptance gate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct LateInsertionTiming {
+    pub speech_ms: i64,
+    pub arrival_ms: i64,
+}
+
+impl ProjectionBasisStaleness {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NonTailSpanInserted { .. } => "non_tail_span_inserted",
+            Self::MissingCurrentSpan { .. } => "missing_current_span",
+            Self::UnknownBasisSpan { .. } => "unknown_basis_span",
+            Self::StaleSpanRevision { .. } => "stale_span_revision",
+            Self::TranscriptHashMismatch { .. } => "transcript_hash_mismatch",
+            Self::CoveredSpanCountMismatch { .. } => "covered_span_count_mismatch",
+            Self::CoveredSpanOrderMismatch { .. } => "covered_span_order_mismatch",
+            Self::DiarizationBasisUnavailable { .. } => "diarization_basis_unavailable",
+            Self::MissingCurrentDiarizationSpan { .. } => "missing_current_diarization_span",
+            Self::UnknownDiarizationBasisSpan { .. } => "unknown_diarization_basis_span",
+            Self::StaleDiarizationSpanRevision { .. } => "stale_diarization_span_revision",
+            Self::SummaryWindowMismatch { .. } => "summary_window_mismatch",
+        }
+    }
 }
 
 /// Relationship between a projection basis and the current transcript state.
@@ -5609,6 +5652,33 @@ mod tests {
     }
 
     #[test]
+    fn staleness_codes_are_unique_and_match_serialized_variant_names() {
+        use serde_json::json;
+        let samples = [
+            json!({"type":"non_tail_span_inserted","span_id":"s","current_revision":1}),
+            json!({"type":"missing_current_span","span_id":"s","current_revision":1}),
+            json!({"type":"unknown_basis_span","span_id":"s","basis_revision":1}),
+            json!({"type":"stale_span_revision","span_id":"s","basis_revision":1,"current_revision":2}),
+            json!({"type":"transcript_hash_mismatch","current_hash":"a","basis_hash":"b"}),
+            json!({"type":"covered_span_count_mismatch","current_count":1,"basis_count":2}),
+            json!({"type":"covered_span_order_mismatch","index":0,"current_span_id":"a","basis_span_id":"b"}),
+            json!({"type":"diarization_basis_unavailable","count":1}),
+            json!({"type":"missing_current_diarization_span","span_id":"s","current_revision":1}),
+            json!({"type":"unknown_diarization_basis_span","span_id":"s","basis_revision":1}),
+            json!({"type":"stale_diarization_span_revision","span_id":"s","basis_revision":1,"current_revision":2}),
+            json!({"type":"summary_window_mismatch","current_summarized_through":1,"basis_summarized_through":2}),
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for sample in samples {
+            let reason: ProjectionBasisStaleness = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(reason.code(), sample["type"].as_str().unwrap());
+            assert!(codes.insert(reason.code()));
+            assert_eq!(serde_json::to_value(reason).unwrap(), sample);
+        }
+        assert_eq!(codes.len(), 12);
+    }
+
+    #[test]
     fn basis_currency_rejects_deletion_reorder_and_non_tail_insertion() {
         let mut first = TranscriptEvent::from(asr_payload("span-1", 1, "first"));
         first.start_time = 2.0;
@@ -5654,9 +5724,13 @@ mod tests {
         inserted.end_time = 1.5;
         let inserted_ledger = TranscriptLedger::replay("session-1", [first, inserted])
             .expect("ledger with non-tail insertion");
-        let non_tail = ProjectionBasisStaleness::MissingCurrentSpan {
-            span_id: "span-z".to_string(),
+        let non_tail = ProjectionBasisStaleness::NonTailSpanInserted {
+            span_id: "span-z".into(),
             current_revision: 1,
+            late_by_ms: Some(LateInsertionTiming {
+                speech_ms: 1000,
+                arrival_ms: 0,
+            }),
         };
         assert_eq!(
             inserted_ledger.classify_basis_currency(&prefix_basis, None),
@@ -5760,7 +5834,7 @@ mod tests {
         assert!(
             matches!(
                 revised_ledger.classify_basis_currency(&basis, None),
-                BasisCurrency::Revised(_)
+                BasisCurrency::Revised(ProjectionBasisStaleness::CoveredSpanCountMismatch { .. })
             ),
             "revising a span folded into the summarized prefix must still classify Revised"
         );
@@ -10333,16 +10407,13 @@ mod tests {
         // the rest of this suite green.
         let speech_source = include_str!("speech/mod.rs");
         assert!(
-            speech_source.contains(
-                "Projection job applied append-only tail job_id={} kind={:?} staleness={:?}"
-            ),
+            speech_source
+                .contains("Projection job applied append-only tail lane={} staleness_code={}"),
             "the AppendedTail INFO arm's distinctive log line must stay in place"
         );
         assert!(
-            speech_source.contains(
-                "Projection job apply failed job_id={} kind={:?} stale_apply={stale_apply} error_code={error_code}"
-            ),
-            "the stale_apply warn telemetry must stay in place"
+            speech_source.contains("Projection job apply failed lane={} error_code={error_code}"),
+            "non-stale apply failure warning must stay in place"
         );
     }
 
@@ -10443,6 +10514,47 @@ mod tests {
             revised_replay.validation.errors.first(),
             Some(HistoricalProjectionValidationError::StaleBasis { .. })
         ));
+    }
+
+    #[test]
+    fn live_and_historical_gates_still_refuse_non_tail_insertion() {
+        let mut covered = TranscriptEvent::from(asr_payload("span-1", 1, "synthetic"));
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        covered.received_at_ms = 1000;
+        let mut inserted = TranscriptEvent::from(asr_payload("span-2", 1, "synthetic"));
+        inserted.start_time = 2.25;
+        inserted.end_time = 3.0;
+        inserted.received_at_ms = 1420;
+        let mut patch = notes_patch(1, "note", "synthetic", "synthetic");
+        patch.basis = ProjectionBasis::from_transcript_events(std::slice::from_ref(&covered));
+        patch.created_at_ms = 1500;
+        let ledger =
+            TranscriptLedger::replay("session-1", [covered.clone(), inserted.clone()]).unwrap();
+        let err = MaterializedProjectionState::new("session-1")
+            .apply_validated_patch_reporting_currency(&ledger, &patch)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ProjectionApplyError::StaleBasis {
+                staleness: ProjectionBasisStaleness::NonTailSpanInserted { .. },
+            }
+        ));
+        let replay = MaterializedProjectionState::replay_accepted_patches_with_transcript_history(
+            "session-1",
+            [covered, inserted],
+            [patch],
+        )
+        .unwrap();
+        assert_eq!(replay.validation.invalid_patch_count, 1);
+        assert!(matches!(
+            replay.validation.errors.as_slice(),
+            [HistoricalProjectionValidationError::StaleBasis {
+                staleness: ProjectionBasisStaleness::NonTailSpanInserted { .. },
+                ..
+            }]
+        ));
+        assert!(replay.state.notes.notes.is_empty());
     }
 
     /// audio-graph-f3d4 review fix: a boundary-correcting revision that

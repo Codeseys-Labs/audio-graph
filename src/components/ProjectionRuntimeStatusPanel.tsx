@@ -616,6 +616,11 @@ function SchedulerCard({
           label={t("projectionDiagnostics.stale")}
           value={formatCount(scheduler.metrics.stale_discards)}
         />
+        {Object.entries(scheduler.metrics.stale_discards_by_code ?? {}).map(
+          ([code, count]) => (
+            <Metric key={code} label={code} value={formatCount(count ?? 0)} />
+          ),
+        )}
         <Metric
           label={t("projectionDiagnostics.generationFailures")}
           value={formatCount(scheduler.metrics.generation_failures)}

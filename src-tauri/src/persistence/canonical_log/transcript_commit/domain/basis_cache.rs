@@ -732,3 +732,78 @@ impl PreparedProjectionStorage {
             .ok_or(Error::InvalidRevision)
     }
 }
+
+#[cfg(test)]
+mod staleness_tests {
+    use super::*;
+    use crate::projections::{TranscriptEvent, TranscriptEventStability};
+
+    fn event(id: &str, start: f64, arrival: u64) -> TranscriptEvent {
+        TranscriptEvent {
+            span_id: id.into(),
+            provider: "test".into(),
+            source_id: "test".into(),
+            provider_item_id: None,
+            transcript_segment_id: None,
+            speaker_id: None,
+            speaker_label: None,
+            channel: None,
+            text: "synthetic".into(),
+            start_time: start,
+            end_time: start + 0.5,
+            confidence: 1.0,
+            is_final: true,
+            stability: TranscriptEventStability::Final,
+            revision_number: 1,
+            supersedes: None,
+            turn_id: None,
+            end_of_turn: true,
+            raw_event_ref: None,
+            capture_latency_ms: None,
+            asr_latency_ms: None,
+            received_at_ms: arrival,
+        }
+    }
+
+    #[test]
+    fn fast_path_and_fallback_agree_on_current_append_and_non_tail_insertion() {
+        let mut ledger = TranscriptLedger::replay("test", [event("covered", 5.0, 1000)]).unwrap();
+        let basis = ledger.current_projection_basis();
+        for (extra, expected) in [
+            (None, None),
+            (Some(event("tail", 6.0, 1100)), Some("missing_current_span")),
+            (
+                Some(event("inserted", 2.0, 1200)),
+                Some("non_tail_span_inserted"),
+            ),
+        ] {
+            if let Some(extra) = extra {
+                ledger.apply_event(extra).unwrap();
+            }
+            let mut index = BasisIndex::default();
+            BasisIndex::update(&mut index.all, &ledger, 0, false);
+            BasisIndex::update(&mut index.eligible, &ledger, 0, true);
+            let general = ledger.classify_basis_currency(&basis, None);
+            let fast = index.classify(&ledger, &basis);
+            match expected {
+                None => {
+                    assert_eq!(general, BasisCurrency::Current);
+                    assert_eq!(fast.unwrap().0, general);
+                }
+                Some("missing_current_span") => {
+                    assert!(
+                        matches!(&general, BasisCurrency::AppendOnlyStale(s) if s.code() == "missing_current_span")
+                    );
+                    assert_eq!(fast.unwrap().0, general);
+                }
+                Some("non_tail_span_inserted") => {
+                    assert!(
+                        matches!(&general, BasisCurrency::Revised(s) if s.code() == "non_tail_span_inserted")
+                    );
+                    assert!(fast.is_none(), "must defer to the general classifier");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}

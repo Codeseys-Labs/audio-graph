@@ -329,6 +329,10 @@ describe("ProjectionRuntimeStatusPanel", () => {
               coalesced_updates: 1,
               coalesced_span_count: 4,
               stale_discards: 3,
+              stale_discards_by_code: {
+                non_tail_span_inserted: 2,
+                stale_span_revision: 1,
+              },
               repair_jobs_started: 1,
               follow_up_jobs_started: 1,
               accepted_patches: 2,
@@ -360,6 +364,14 @@ describe("ProjectionRuntimeStatusPanel", () => {
     expect(within(notes).getAllByText("2").length).toBeGreaterThanOrEqual(2);
     expect(within(notes).getByText("Stale")).toBeInTheDocument();
     expect(within(notes).getByText("3")).toBeInTheDocument();
+    expect(
+      within(notes).getByText("non_tail_span_inserted"),
+    ).toBeInTheDocument();
+    expect(within(notes).getByText("stale_span_revision")).toBeInTheDocument();
+    const graph = screen.getByRole("article", { name: /graph queue/i });
+    expect(
+      within(graph).queryByText("non_tail_span_inserted"),
+    ).not.toBeInTheDocument();
   });
 
   it("shows the graph lane's oldest-pending-since lag while it has a pending basis (ADR-0045 decision 4)", async () => {

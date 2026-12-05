@@ -302,6 +302,7 @@ pub(crate) mod test_probe {
             ) -> super::ProjectionPatchAttempt {
                 let _ = self.0.send(std::time::Instant::now());
                 super::ProjectionPatchAttempt {
+                    prompt_staleness: None,
                     outcome: Err("measurement complete".into()),
                     attempted_route: None,
                 }

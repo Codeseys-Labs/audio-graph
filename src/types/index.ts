@@ -2795,6 +2795,20 @@ export interface PromotionSyncState {
   last_error_message_redacted?: string | null;
 }
 
+export type ProjectionStalenessCode =
+  | "non_tail_span_inserted"
+  | "missing_current_span"
+  | "unknown_basis_span"
+  | "stale_span_revision"
+  | "transcript_hash_mismatch"
+  | "covered_span_count_mismatch"
+  | "covered_span_order_mismatch"
+  | "diarization_basis_unavailable"
+  | "missing_current_diarization_span"
+  | "unknown_diarization_basis_span"
+  | "stale_diarization_span_revision"
+  | "summary_window_mismatch";
+
 export interface ProjectionSchedulerMetrics {
   jobs_started: number;
   completed_jobs: number;
@@ -2803,6 +2817,7 @@ export interface ProjectionSchedulerMetrics {
   coalesced_updates: number;
   coalesced_span_count: number;
   stale_discards: number;
+  stale_discards_by_code?: Partial<Record<ProjectionStalenessCode, number>>;
   repair_jobs_started: number;
   follow_up_jobs_started: number;
   accepted_patches: number;
