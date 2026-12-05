@@ -78,8 +78,10 @@ read from the code and not reproduced.
 4. **Boundaries are derived, not stored.** The marker and the notice come from
    the connection number that is already saved with each speaker revision.
    One Rust rule reads it; the interface gets it as data and does not parse
-   ids. Nothing new is written to a saved session, sessions saved before this
-   change show no marker, and the same rule serves live and review.
+   ids. Nothing new is written to a saved session. A session saved before #649
+   carries no connection number and shows no marker; a session saved since #649
+   shows one wherever a replacement connection's speech begins. The same rule
+   serves live and review.
 5. **No automatic suggestion in this round.**
 6. **Fix the 500-event limit with this work.** The live store keeps the latest
    revision of each span.

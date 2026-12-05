@@ -912,12 +912,11 @@ impl TemporalKnowledgeGraph {
     /// A manual split also governs future mentions. A previous merge may
     /// still redirect the restored anonymous label when no edge or mention
     /// in the current graph carries one of the member's segment IDs.
-    pub(crate) fn restore_split_alias(&mut self, from: &str, restored: &str, timestamp: f64) {
-        if !same_name(from, restored)
-            && self
-                .name_index
-                .get(&restored.to_lowercase())
-                .is_some_and(|&idx| same_name(&self.graph[idx].name, from))
+    pub(crate) fn restore_split_alias(&mut self, restored: &str, timestamp: f64) {
+        if self
+            .name_index
+            .get(&restored.to_lowercase())
+            .is_some_and(|&idx| !same_name(&self.graph[idx].name, restored))
         {
             self.get_or_create_split_target(restored, timestamp);
         }
@@ -934,6 +933,7 @@ impl TemporalKnowledgeGraph {
             self.graph[idx]
                 .aliases
                 .retain(|alias| !same_name(alias, name));
+            self.track_updated_node(idx);
         }
         if let Some(idx) = self
             .graph
@@ -1583,9 +1583,37 @@ mod tests {
         graph.reattribute_speaker("Speaker 1", "Confirmed", RelabelScope::Entity, 2.0);
         assert_eq!(graph.resolve_entity("Speaker 1", 1.0), Some(target));
         graph.reattribute_speaker("Confirmed", "Speaker 1", segments(&["later"]), 3.0);
-        graph.restore_split_alias("Confirmed", "Speaker 1", 3.0);
+        graph.restore_split_alias("Speaker 1", 3.0);
         assert_eq!(graph.resolve_entity("Speaker 1", 1.0), Some(member));
         assert_eq!(graph.resolve_entity("Confirmed", 1.0), Some(target));
+    }
+
+    #[test]
+    fn split_after_unbinding_a_merged_group_routes_new_mentions_to_the_member() {
+        let mut graph = TemporalKnowledgeGraph::new();
+        let group = graph.add_entity(&entity("Speaker 0"), 1.0, "Speaker 0");
+        let member = graph.add_entity(&entity("Speaker 1"), 1.0, "Speaker 1");
+        graph.reattribute_speaker("Speaker 0", "Confirmed", RelabelScope::Entity, 2.0);
+        graph.reattribute_speaker("Speaker 1", "Confirmed", RelabelScope::Entity, 3.0);
+        assert_eq!(graph.resolve_entity("Speaker 1", 1.0), Some(group));
+
+        // The graph has no anchored observations for the edited turns.
+        graph.reattribute_speaker(
+            "Confirmed",
+            "Speaker 0",
+            segments(&["first", "second"]),
+            4.0,
+        );
+        assert_eq!(graph.graph[group].name, "Confirmed");
+        graph.reattribute_speaker("Speaker 0", "Speaker 1", segments(&["second"]), 5.0);
+        graph.restore_split_alias("Speaker 1", 5.0);
+
+        let new_mention = graph.add_entity(&entity("Speaker 1"), 6.0, "Speaker 1");
+        assert_eq!(new_mention, member);
+        assert_eq!(graph.graph[new_mention].name, "Speaker 1");
+        assert_eq!(graph.resolve_entity("Speaker 0", 1.0), Some(group));
+        assert_eq!(graph.resolve_entity("Confirmed", 1.0), Some(group));
+        assert_eq!(graph.graph[group].aliases, ["Speaker 0"]);
     }
 
     #[test]

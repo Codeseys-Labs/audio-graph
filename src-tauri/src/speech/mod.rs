@@ -852,7 +852,7 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
             .reattribute_speaker(&remap.superseded_label, &remap.canonical_label, scope, ts)
             .edges_retconned;
         if batch.kind == crate::identity::relabel::RelabelKind::Split {
-            graph.restore_split_alias(&remap.superseded_label, &remap.canonical_label, ts);
+            graph.restore_split_alias(&remap.canonical_label, ts);
         }
     }
     let delta = graph.has_delta().then(|| graph.take_delta());
