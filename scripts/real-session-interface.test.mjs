@@ -428,8 +428,7 @@ test("the selectors and strings the driver uses are the product's", () => {
     // Attributes on their own JSX line: the component also names them in selectors.
     for (const needle of ['data-testid="speaker-restart-notice"', 'data-testid="speaker-quick-link"',
         'data-testid="speaker-link-undo"', "data-cluster-key={key}", "aria-label={cluster.label}",
-        'aria-label={t("speakerIdentity.label")}']) assert.ok(panel.split("
-").some((line) => line.trim() === needle), needle);
+        'aria-label={t("speakerIdentity.label")}']) assert.ok(panel.split("\n").some((line) => line.trim() === needle), needle);
     assert.equal(english.speakerIdentity.label, "Speaker identity");
     assert.equal(english.speakerIdentity.rename, "Rename");
     assert.equal(english.speakerIdentity.renameSave, "Save name");

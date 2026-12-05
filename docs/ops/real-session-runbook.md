@@ -2964,7 +2964,7 @@ const playback = {
 const percent = (n: number | null, of: number | null): number | null =>
   n === null || of === null || of === 0 ? null : +((100 * n) / of).toFixed(1);
 const staleLog = logHasInfo ? logLive.staleDiscards ?? null : null;
-const runtimeSample = post(120)?.runtime?.notes ? post(120) : samples.findLast((r) => r.runtime?.notes);
+const runtimeSample = post(120)?.runtime?.notes ? post(120) : samples.filter((r) => r.runtime?.notes).at(-1);
 function staleLane(lane: "notes" | "graph") {
   const row = runtimeSample?.runtime?.[lane];
   const jobsStarted = count(row?.jobs_started);
