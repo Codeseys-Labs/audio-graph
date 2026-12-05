@@ -75,7 +75,10 @@ use crate::llm::{
 #[cfg(not(feature = "diarization-clustering"))]
 use crate::models::SORTFORMER_MODEL_FILENAME;
 use crate::persistence::{FileMemoryRepository, LocalMemoryRepository, MAX_TRANSCRIPT_GROUP};
-use crate::projection_scheduler::{ProjectionSchedulerDecision, ProjectionSchedulersObservation};
+use crate::projection_scheduler::{
+    ProjectionSchedulerDecision, ProjectionSchedulersObservation, StaleDiscardPhase,
+    log_stale_discard, stale_discard_reason,
+};
 use crate::projections::{
     AppliedBasisCurrency, DiarizationSpanRevision, MaterializedGraph, MaterializedNotes,
     ProjectionApplyError, ProjectionJob, ProjectionKind, ProjectionPatch, SpeakerTimeline,
@@ -3570,11 +3573,11 @@ fn observe_projection_schedulers_for_asr_revision(
 /// named in `PROJECTION_LANE_ATTEMPT_BUDGET`'s tuning-procedure doc comment.
 /// Logs only `kind`, the attempt count, and the cumulative
 /// `attempts_exhausted` metric — never the basis or transcript content — at
-/// `info` level so it is observable under the default log filter without
+/// `warn` level so it is observable under the default log filter without
 /// needing `RUST_LOG=debug`.
 fn log_attempt_budget_exhausted(decision: &ProjectionSchedulerDecision, attempts_exhausted: u64) {
     if let ProjectionSchedulerDecision::AttemptBudgetExhausted { kind, attempts, .. } = decision {
-        log::info!(
+        log::warn!(
             "projection_scheduler.attempt_budget_exhausted kind={:?} attempts={} attempts_exhausted={}",
             kind,
             attempts,
@@ -3617,7 +3620,7 @@ fn dispatch_projection_observation(
 fn dispatch_projection_decision(
     dispatch: ProjectionDispatchContext,
     decision: ProjectionSchedulerDecision,
-) {
+) -> bool {
     match decision {
         ProjectionSchedulerDecision::StartJob { job }
         | ProjectionSchedulerDecision::CompletedAndStartedFollowUp { job, .. }
@@ -3628,9 +3631,9 @@ fn dispatch_projection_decision(
             // releases the scheduler slot under the same lock.
             if !stop_projection::may_dispatch(&dispatch, &job) {
                 log::debug!("projection_dispatch.stopped");
-                return;
+                return false;
             }
-            spawn_projection_job(dispatch, job);
+            spawn_projection_job(dispatch, job)
         }
         // Disarm a clock discarded during stop and retain its deadline for
         // the post-drain diagnostic snapshot.
@@ -3644,9 +3647,10 @@ fn dispatch_projection_decision(
                     "projection_lane_stopping set; not arming deferred retry clock for failed_job_id={failed_job_id} kind={kind:?}"
                 );
                 abandon_discarded_deferred_retry(&dispatch, &kind, &failed_job_id, deferred_retry_at_ms);
-                return;
+                return false;
             }
             spawn_deferred_lane_observation(dispatch, kind, failed_job_id, deferred_retry_at_ms);
+            false
         }
         ProjectionSchedulerDecision::Idle
         | ProjectionSchedulerDecision::Coalesced { .. }
@@ -3660,7 +3664,7 @@ fn dispatch_projection_decision(
         | ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
         // Emit-only (audio-graph-ff10 / ADR-0045): no consumer is wired here.
         // Routing a stalled lane onward is ADR-0036 territory.
-        | ProjectionSchedulerDecision::AttemptBudgetExhausted { .. } => {}
+        | ProjectionSchedulerDecision::AttemptBudgetExhausted { .. } => false
     }
 }
 
@@ -3733,7 +3737,7 @@ impl Drop for ProjectionJobRegistrationGuard {
     }
 }
 
-fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
+fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) -> bool {
     let failure_dispatch = dispatch.clone();
     let failure_job = job.clone();
     let job_id = job.id.clone();
@@ -3752,7 +3756,7 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
     // dispatching worker times out between the first fence check and spawn.
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     if !stop_projection::may_dispatch(&dispatch, &job) {
-        return;
+        return false;
     }
     match std::thread::Builder::new()
         .name(thread_name)
@@ -3766,6 +3770,7 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
             // Stop instead of leaving it running unbounded in the background.
             guard.push((job_kind, job_id, handle));
             let _ = registered_tx.send(());
+            true
         }
         Err(_) => {
             drop(guard);
@@ -3775,6 +3780,7 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
                 &failure_job,
                 ProjectionJobCompletion::Failed,
             );
+            false
         }
     }
 }
@@ -4384,10 +4390,9 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         result.basis_currency_at_apply
                     {
                         log::info!(
-                            "Projection job applied append-only tail job_id={} kind={:?} staleness={:?}",
-                            job.id,
-                            job.kind,
-                            staleness
+                            "Projection job applied append-only tail lane={} staleness_code={}",
+                            projection_kind_key(&job.kind),
+                            staleness.code()
                         );
                     }
                     // Ticket W3 (audio-graph-a6b5): populate the additive,
@@ -4425,72 +4430,70 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     // Revised-only by construction: content this apply
                     // covered was actually superseded, not merely trailed by
                     // a later append.
-                    let (stale_apply, error_code) = match error {
+                    let error_code = match &error {
                         ProjectionRuntimeApplyError::Apply {
-                            error: ProjectionApplyError::StaleBasis { .. },
-                        } => (true, "stale_basis"),
-                        ProjectionRuntimeApplyError::Apply { .. } => (false, "patch_apply_failed"),
+                            error: ProjectionApplyError::StaleBasis { staleness },
+                        } => {
+                            finish_projection_scheduler_job_with_staleness(
+                                dispatch,
+                                &job,
+                                ProjectionJobCompletion::Completed,
+                                Some((StaleDiscardPhase::Apply, staleness)),
+                            );
+                            return;
+                        }
+                        ProjectionRuntimeApplyError::Apply { .. } => "patch_apply_failed",
                         ProjectionRuntimeApplyError::RotationInProgress { .. } => {
-                            (false, "rotation_in_progress")
+                            "rotation_in_progress"
                         }
-                        ProjectionRuntimeApplyError::SessionMismatch { .. } => {
-                            (false, "session_mismatch")
-                        }
+                        ProjectionRuntimeApplyError::SessionMismatch { .. } => "session_mismatch",
                         ProjectionRuntimeApplyError::PatchBasisMismatch { .. } => {
-                            (false, "patch_basis_mismatch")
+                            "patch_basis_mismatch"
                         }
                         ProjectionRuntimeApplyError::SaveMaterializedNotes { .. } => {
-                            (false, "save_notes_failed")
+                            "save_notes_failed"
                         }
                         ProjectionRuntimeApplyError::SaveMaterializedGraph { .. } => {
-                            (false, "save_graph_failed")
+                            "save_graph_failed"
                         }
-                        ProjectionRuntimeApplyError::ProjectionStorage { reason } => (
-                            false,
-                            match reason {
-                                crate::state::ProjectionSaveError::ConfirmationPending => {
-                                    "projection_save_confirmation_pending"
-                                }
-                                crate::state::ProjectionSaveError::StorageFull => {
-                                    "projection_storage_full"
-                                }
-                                crate::state::ProjectionSaveError::InvalidHistory => {
-                                    "projection_invalid_history"
-                                }
-                                crate::state::ProjectionSaveError::Refused => {
-                                    "projection_commit_refused"
-                                }
-                                crate::state::ProjectionSaveError::Uncommitted => {
-                                    "projection_uncommitted_attempt"
-                                }
-                                crate::state::ProjectionSaveError::WriteFailed => {
-                                    "projection_write_failed"
-                                }
-                            },
-                        ),
+                        ProjectionRuntimeApplyError::ProjectionStorage { reason } => match reason {
+                            crate::state::ProjectionSaveError::ConfirmationPending => {
+                                "projection_save_confirmation_pending"
+                            }
+                            crate::state::ProjectionSaveError::StorageFull => {
+                                "projection_storage_full"
+                            }
+                            crate::state::ProjectionSaveError::InvalidHistory => {
+                                "projection_invalid_history"
+                            }
+                            crate::state::ProjectionSaveError::Refused => {
+                                "projection_commit_refused"
+                            }
+                            crate::state::ProjectionSaveError::Uncommitted => {
+                                "projection_uncommitted_attempt"
+                            }
+                            crate::state::ProjectionSaveError::WriteFailed => {
+                                "projection_write_failed"
+                            }
+                        },
                         ProjectionRuntimeApplyError::ProjectionEventWriterUnavailable {
                             ..
-                        } => (false, "event_writer_unavailable"),
+                        } => "event_writer_unavailable",
                         ProjectionRuntimeApplyError::ProjectionEventEnqueueFailed { .. } => {
-                            (false, "event_enqueue_failed")
+                            "event_enqueue_failed"
                         }
                         ProjectionRuntimeApplyError::SessionChangedDuringApply { .. } => {
-                            (false, "session_changed_during_apply")
+                            "session_changed_during_apply"
                         }
                     };
                     log::warn!(
-                        "Projection job apply failed job_id={} kind={:?} stale_apply={stale_apply} error_code={error_code}",
-                        job.id,
-                        job.kind
+                        "Projection job apply failed lane={} error_code={error_code}",
+                        projection_kind_key(&job.kind)
                     );
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
-                        if stale_apply {
-                            ProjectionJobCompletion::Completed
-                        } else {
-                            ProjectionJobCompletion::Failed
-                        },
+                        ProjectionJobCompletion::Failed,
                     );
                 }
             }
@@ -4522,8 +4525,20 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 0,
                 false,
             );
-            log::warn!("Projection job generation failed kind={:?}", job.kind);
-            finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Failed);
+            if let Some(staleness) = &attempt.prompt_staleness {
+                finish_projection_scheduler_job_with_staleness(
+                    dispatch,
+                    &job,
+                    ProjectionJobCompletion::Failed,
+                    Some((StaleDiscardPhase::BeforePrompt, staleness)),
+                );
+            } else {
+                log::warn!(
+                    "Projection job generation failed lane={}",
+                    projection_kind_key(&job.kind)
+                );
+                finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Failed);
+            }
         }
     }
 }
@@ -4610,6 +4625,18 @@ fn finish_projection_scheduler_job(
     job: &ProjectionJob,
     completion: ProjectionJobCompletion,
 ) {
+    finish_projection_scheduler_job_with_staleness(dispatch, job, completion, None);
+}
+
+fn finish_projection_scheduler_job_with_staleness(
+    dispatch: ProjectionDispatchContext,
+    job: &ProjectionJob,
+    completion: ProjectionJobCompletion,
+    explicit: Option<(
+        StaleDiscardPhase,
+        &crate::projections::ProjectionBasisStaleness,
+    )>,
+) {
     let decision = {
         let ledger = dispatch
             .transcript_ledger
@@ -4625,7 +4652,7 @@ fn finish_projection_scheduler_job(
             }
         };
         let now_ms = current_unix_millis();
-        match (&job.kind, completion) {
+        let decision = match (&job.kind, completion) {
             (ProjectionKind::Notes, ProjectionJobCompletion::Completed) => {
                 schedulers.complete_notes_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
@@ -4638,17 +4665,17 @@ fn finish_projection_scheduler_job(
             (ProjectionKind::Graph, ProjectionJobCompletion::Failed) => {
                 schedulers.fail_graph_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
+        };
+        if let Some((_, staleness)) = explicit {
+            schedulers.record_explicit_stale_discard(&job.kind, staleness, &decision);
         }
-    };
-    log::debug!(
-        "Projection scheduler completion job_id={} session_id={} kind={:?} completion={:?} decision={:?}",
-        job.id,
-        job.session_id,
-        job.kind,
-        completion,
         decision
-    );
-    dispatch_projection_decision(dispatch, decision);
+    };
+    let stale_discard = stale_discard_reason(&decision, explicit);
+    let handled = dispatch_projection_decision(dispatch, decision);
+    if let Some((phase, staleness)) = stale_discard {
+        log_stale_discard(&job.kind, phase, &staleness, handled);
+    }
 }
 
 fn projection_kind_key(kind: &ProjectionKind) -> &'static str {
@@ -11013,6 +11040,7 @@ mod tests_status {
         ) -> ProjectionPatchAttempt {
             self.calls.fetch_add(1, Ordering::SeqCst);
             ProjectionPatchAttempt {
+                prompt_staleness: None,
                 outcome: (self.generate)(job, ledger, snapshots.notes, sequence, created_at_ms),
                 attempted_route: self.attempted_route,
             }
@@ -12707,6 +12735,387 @@ mod tests_status {
             asr_latency_ms: None,
             received_at_ms: 1_700_000_000_000 + revision_number,
         }
+    }
+
+    #[test]
+    fn stale_discard_logs_closed_codes_and_late_timing_without_private_content() {
+        use crate::projection_scheduler::ProjectionScheduler;
+        use crate::projections::TranscriptEvent;
+        use crate::test_log_capture::ThreadLogCapture;
+        let mut covered =
+            TranscriptEvent::from(projection_asr_payload("covered", 1, "synthetic", true));
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        covered.received_at_ms = 1000;
+        let mut ledger = TranscriptLedger::replay("test-session", [covered]).unwrap();
+        let mut scheduler = ProjectionScheduler::new("test-session", ProjectionKind::Notes);
+        let ProjectionSchedulerDecision::StartJob { job } = scheduler.observe_ledger(&ledger, 1001)
+        else {
+            panic!("expected start");
+        };
+        let mut inserted = TranscriptEvent::from(projection_asr_payload(
+            "PRIVATE_ID_CANARY",
+            1,
+            "PRIVATE_TEXT_CANARY",
+            true,
+        ));
+        inserted.speaker_label = Some("PRIVATE_SPEAKER_CANARY".into());
+        inserted.start_time = 2.25;
+        inserted.end_time = 3.0;
+        inserted.received_at_ms = 1420;
+        ledger.apply_event(inserted).unwrap();
+        let decision = scheduler.complete_in_flight(&job.id, &job.session_id, &ledger, 1500);
+        let ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. } =
+            &decision
+        else {
+            panic!("expected repair");
+        };
+        assert_eq!(scheduler.metrics().stale_discards, 1);
+        assert_eq!(scheduler.metrics().repair_jobs_started, 1);
+        assert_eq!(
+            scheduler
+                .metrics()
+                .stale_discards_by_code
+                .get("non_tail_span_inserted"),
+            Some(&1)
+        );
+        let capture = ThreadLogCapture::start();
+        let (phase, reason) = super::stale_discard_reason(
+            &decision,
+            Some((super::StaleDiscardPhase::Apply, staleness)),
+        )
+        .unwrap();
+        super::log_stale_discard(&ProjectionKind::Notes, phase, &reason, true);
+        let logs = capture.finish();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, log::Level::Info);
+        assert_eq!(
+            logs[0].message,
+            "Projection stale discard lane=notes phase=apply error_code=stale_basis staleness_code=non_tail_span_inserted late_by_speech_ms=2750 late_by_arrival_ms=420"
+        );
+        assert!(!logs[0].message.contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn live_stale_apply_discard_logs_info_and_repairs_without_persisting_refused_patch() {
+        assert_live_stale_apply_discard(false);
+    }
+
+    #[test]
+    fn round2_live_stale_apply_refused_repair_logs_warn_once() {
+        assert_live_stale_apply_discard(true);
+    }
+
+    fn assert_live_stale_apply_discard(refuse_repair: bool) {
+        use crate::projections::TranscriptEvent;
+        use crate::test_log_capture::ThreadLogCapture;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-stale-discard-log");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+
+        let mut covered = projection_asr_payload("covered", 1, "synthetic", true);
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        covered.received_at_ms = 1000;
+        seed_projection_source(&app, covered);
+        let ProjectionSchedulerDecision::StartJob { job } = ({
+            let ledger = app.transcript_ledger.lock().unwrap();
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, 1001)
+                .notes
+        }) else {
+            panic!("notes job must start");
+        };
+        let ledger = app.transcript_ledger.clone();
+        let client = app
+            .transcript_event_writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .client();
+        let once = std::sync::Once::new();
+        let stopping = app.projection_lane_stopping.clone();
+        let (generator, _calls) = FnProjectionPatchGenerator::new(move |job, _, _, seq, now| {
+            once.call_once(|| {
+                let mut inserted =
+                    projection_asr_payload("PRIVATE_ID_CANARY", 1, "PRIVATE_TEXT_CANARY", true);
+                inserted.speaker_label = Some("PRIVATE_SPEAKER_CANARY".into());
+                inserted.start_time = 2.25;
+                inserted.end_time = 3.0;
+                inserted.received_at_ms = 1420;
+                client
+                    .append_live(&TranscriptEvent::from(inserted), ledger.clone())
+                    .unwrap();
+                // The original attempt still owns its slot and reaches the
+                // apply gate. The follow-up's admission must be refused.
+                if refuse_repair {
+                    stopping.store(true, Ordering::SeqCst);
+                }
+            });
+            Ok(ProjectionPatchOutcome {
+                patch: test_projection_patch(&job, seq, now),
+                tokens_used: 1,
+                no_op_filtered_count: 0,
+                speaker_diagnostics: Default::default(),
+            })
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+
+        // Run the original attempt synchronously to capture precisely its logs;
+        // the real dispatch path starts the repair on its own registered worker.
+        let capture = ThreadLogCapture::start();
+        run_projection_job(dispatch, job);
+        let logs = capture.finish();
+        let discards: Vec<_> = logs
+            .iter()
+            .filter(|line| line.message.starts_with("Projection stale discard"))
+            .collect();
+        assert_eq!(discards.len(), 1);
+        assert_eq!(
+            discards[0].level,
+            if refuse_repair {
+                log::Level::Warn
+            } else {
+                log::Level::Info
+            }
+        );
+        assert_eq!(
+            discards[0].message,
+            "Projection stale discard lane=notes phase=apply error_code=stale_basis staleness_code=non_tail_span_inserted late_by_speech_ms=2750 late_by_arrival_ms=420"
+        );
+        assert!(!logs.iter().any(|line| line.message.contains("PRIVATE_")));
+        if refuse_repair {
+            assert_eq!(sink.patch_count(), 0);
+            assert!(app.projection_job_workers.lock().unwrap().is_empty());
+        } else {
+            assert!(
+                !logs
+                    .iter()
+                    .any(|line| line.level == log::Level::Warn && line.message.contains("stale"))
+            );
+            wait_until("repair accepted", || sink.patch_count() == 1);
+        }
+        drain_app_writers(&app);
+        let persisted = load_projection_events(&app.current_session_id()).unwrap();
+        if refuse_repair {
+            assert!(persisted.is_empty());
+        } else {
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].basis.covered_span_count(), 2);
+        }
+        let schedulers = app.projection_schedulers.lock().unwrap();
+        let metrics = schedulers.notes().metrics();
+        assert_eq!(metrics.stale_discards, 1);
+        assert_eq!(metrics.repair_jobs_started, 1);
+        assert_eq!(
+            metrics.stale_discards_by_code.values().sum::<u64>(),
+            discards.len() as u64
+        );
+        assert!(schedulers.notes().in_flight_job().is_none());
+        assert_eq!(
+            metrics.stale_discards_by_code.get("non_tail_span_inserted"),
+            Some(&1)
+        );
+        assert!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_explicit_prompt_and_completion_recheck_each_count_and_log_once() {
+        use crate::projections::BasisCurrency;
+        use crate::test_log_capture::ThreadLogCapture;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-stale-count-log-phases");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let mut covered = projection_asr_payload("covered", 1, "synthetic", true);
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        covered.received_at_ms = 1000;
+        seed_projection_source(&app, covered);
+        let observation = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, 1001)
+        };
+        let ProjectionSchedulerDecision::StartJob { job: notes } = observation.notes else {
+            panic!("notes must start");
+        };
+        let ProjectionSchedulerDecision::StartJob { job: graph } = observation.graph else {
+            panic!("graph must start");
+        };
+        let mut tail = projection_asr_payload("tail", 1, "synthetic", true);
+        tail.start_time = 7.0;
+        tail.end_time = 8.0;
+        tail.received_at_ms = 1200;
+        seed_projection_source(&app, tail);
+        let BasisCurrency::AppendOnlyStale(append) = app
+            .transcript_ledger
+            .lock()
+            .unwrap()
+            .classify_basis_currency(&notes.basis, None)
+        else {
+            panic!("notes must be append-only stale");
+        };
+        // Keep this test deterministic: the real admission path refuses new
+        // workers, while the scheduler still records its existing decisions.
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let (generator, calls) = FnProjectionPatchGenerator::new(|_, _, _, _, _| {
+            panic!("stopping must refuse dispatch")
+        });
+        let (dispatch, _) = projection_dispatch_for_app(&app, generator);
+        let capture = ThreadLogCapture::start();
+        super::finish_projection_scheduler_job_with_staleness(
+            dispatch.clone(),
+            &notes,
+            super::ProjectionJobCompletion::Failed,
+            Some((super::StaleDiscardPhase::BeforePrompt, &append)),
+        );
+        let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);
+        inserted.start_time = 2.25;
+        inserted.end_time = 3.0;
+        inserted.received_at_ms = 1420;
+        seed_projection_source(&app, inserted);
+        super::finish_projection_scheduler_job(
+            dispatch,
+            &graph,
+            super::ProjectionJobCompletion::Completed,
+        );
+        let logs = capture.finish();
+        let discards: Vec<_> = logs
+            .iter()
+            .filter(|line| line.message.starts_with("Projection stale discard"))
+            .collect();
+        assert_eq!(discards.len(), 2);
+        assert_eq!(
+            discards[0].message,
+            "Projection stale discard lane=notes phase=before_prompt error_code=stale_basis staleness_code=missing_current_span"
+        );
+        assert_eq!(
+            discards[1].message,
+            "Projection stale discard lane=graph phase=scheduler_completion_recheck error_code=stale_basis staleness_code=non_tail_span_inserted late_by_speech_ms=2750 late_by_arrival_ms=420"
+        );
+        assert!(discards.iter().all(|line| line.level == log::Level::Warn));
+        {
+            let schedulers = app.projection_schedulers.lock().unwrap();
+            let notes = schedulers.notes().metrics();
+            let graph = schedulers.graph().metrics();
+            assert_eq!(notes.stale_discards, 0);
+            assert_eq!(graph.stale_discards, 1);
+            assert_eq!(
+                notes.stale_discards_by_code.get("missing_current_span"),
+                Some(&1)
+            );
+            assert_eq!(
+                graph.stale_discards_by_code.get("non_tail_span_inserted"),
+                Some(&1)
+            );
+            assert_eq!(
+                notes.stale_discards_by_code.values().sum::<u64>()
+                    + graph.stale_discards_by_code.values().sum::<u64>(),
+                discards.len() as u64
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_superseded_explicit_stale_completion_neither_counts_nor_logs() {
+        use crate::projections::BasisCurrency;
+        use crate::test_log_capture::ThreadLogCapture;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("superseded-stale-discard-log");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let mut covered = projection_asr_payload("covered", 1, "synthetic", true);
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        seed_projection_source(&app, covered);
+        let ProjectionSchedulerDecision::StartJob { job: old } = ({
+            let ledger = app.transcript_ledger.lock().unwrap();
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, 10)
+                .notes
+        }) else {
+            panic!("original job must start");
+        };
+        let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);
+        inserted.start_time = 2.0;
+        inserted.end_time = 3.0;
+        seed_projection_source(&app, inserted);
+        let (replacement, reason) = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            let BasisCurrency::Revised(reason) = ledger.classify_basis_currency(&old.basis, None)
+            else {
+                panic!("original job must be stale");
+            };
+            let mut schedulers = app.projection_schedulers.lock().unwrap();
+            schedulers.abandon_in_flight(&old.kind, &old.id, &old.session_id);
+            let ProjectionSchedulerDecision::StartJob { job } =
+                schedulers.observe_ledger(&ledger, 20).notes
+            else {
+                panic!("replacement must start");
+            };
+            (job, reason)
+        };
+        let (generator, calls) = FnProjectionPatchGenerator::new(|_, _, _, _, _| {
+            panic!("superseded completion must not dispatch")
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+
+        // Simulate the explicit refusal returned by the gate just before the
+        // old completion reaches the real runtime scheduler callback.
+        let capture = ThreadLogCapture::start();
+        super::finish_projection_scheduler_job_with_staleness(
+            dispatch,
+            &old,
+            super::ProjectionJobCompletion::Completed,
+            Some((super::StaleDiscardPhase::Apply, &reason)),
+        );
+        let logs = capture.finish();
+        let discards = logs
+            .iter()
+            .filter(|line| line.message.starts_with("Projection stale discard"))
+            .count();
+        {
+            let schedulers = app.projection_schedulers.lock().unwrap();
+            let metrics = schedulers.notes().metrics();
+            assert_eq!(metrics.superseded_completions_ignored, 1);
+            assert_eq!(metrics.stale_discards, 0);
+            assert_eq!(metrics.stale_discards_by_code.values().sum::<u64>(), 0);
+            assert_eq!(discards, 0);
+            assert!(schedulers.owns_in_flight(
+                &replacement.kind,
+                &replacement.id,
+                &replacement.session_id
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.patch_count(), 0);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

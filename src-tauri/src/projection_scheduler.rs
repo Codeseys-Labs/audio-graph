@@ -45,6 +45,17 @@ pub struct ProjectionSchedulerMetrics {
     pub coalesced_updates: u64,
     pub coalesced_span_count: u64,
     pub stale_discards: u64,
+    /// Per-lane counts, populated exclusively from closed staleness codes.
+    /// The sum equals stale_discards plus explicit refusals whose scheduler
+    /// recheck was not Revised (excluding superseded completions, which
+    /// neither count nor log a discard).
+    /// covered_span_count_mismatch is ambiguous: it also absorbs an insertion
+    /// or a revision that lands in the compacted prefix. Report it as its own
+    /// kind, not as either cause.
+    /// phase=scheduler_completion_recheck can be logged for a patch already
+    /// applied and saved; the repair still runs, so generation is paid twice.
+    #[serde(default)]
+    pub stale_discards_by_code: std::collections::BTreeMap<String, u64>,
     pub repair_jobs_started: u64,
     pub follow_up_jobs_started: u64,
     #[serde(default)]
@@ -210,6 +221,85 @@ pub enum ProjectionSchedulerDecision {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StaleDiscardPhase {
+    BeforePrompt,
+    Apply,
+    SchedulerCompletionRecheck,
+}
+
+impl StaleDiscardPhase {
+    fn code(self) -> &'static str {
+        match self {
+            Self::BeforePrompt => "before_prompt",
+            Self::Apply => "apply",
+            Self::SchedulerCompletionRecheck => "scheduler_completion_recheck",
+        }
+    }
+}
+
+pub(crate) fn log_stale_discard(
+    kind: &ProjectionKind,
+    phase: StaleDiscardPhase,
+    staleness: &ProjectionBasisStaleness,
+    handled: bool,
+) {
+    let level = if handled {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    };
+    let lane = match kind {
+        ProjectionKind::Notes => "notes",
+        ProjectionKind::Graph => "graph",
+    };
+    let phase = phase.code();
+    let code = staleness.code();
+    if let ProjectionBasisStaleness::NonTailSpanInserted {
+        late_by_ms: Some(timing),
+        ..
+    } = staleness
+    {
+        log::log!(
+            level,
+            "Projection stale discard lane={lane} phase={phase} error_code=stale_basis staleness_code={code} late_by_speech_ms={} late_by_arrival_ms={}",
+            timing.speech_ms,
+            timing.arrival_ms
+        );
+    } else {
+        log::log!(
+            level,
+            "Projection stale discard lane={lane} phase={phase} error_code=stale_basis staleness_code={code}"
+        );
+    }
+}
+
+pub(crate) fn stale_discard_reason(
+    decision: &ProjectionSchedulerDecision,
+    explicit: Option<(StaleDiscardPhase, &ProjectionBasisStaleness)>,
+) -> Option<(StaleDiscardPhase, ProjectionBasisStaleness)> {
+    // Superseded work is outside the current lane's counts. Suppress the
+    // discard line as well so the log and the per-code map agree.
+    if matches!(
+        decision,
+        ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+    ) {
+        return None;
+    }
+    let rechecked = match decision {
+        ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. }
+        | ProjectionSchedulerDecision::FailedStaleAndStartedRepair { staleness, .. }
+        | ProjectionSchedulerDecision::DiscardedStaleNoCurrentBasis { staleness, .. }
+        | ProjectionSchedulerDecision::FailedStaleNoCurrentBasis { staleness, .. } => {
+            Some(staleness)
+        }
+        _ => None,
+    };
+    explicit
+        .or(rechecked.map(|s| (StaleDiscardPhase::SchedulerCompletionRecheck, s)))
+        .map(|(phase, staleness)| (phase, staleness.clone()))
+}
+
 /// Consecutive same-basis failures a lane may retry before `observe_ledger`
 /// emits [`ProjectionSchedulerDecision::AttemptBudgetExhausted`] instead of
 /// starting another retry job.
@@ -235,7 +325,7 @@ pub enum ProjectionSchedulerDecision {
 ///
 /// Tuning procedure: `AttemptBudgetExhausted` increments
 /// `ProjectionSchedulerMetrics::attempts_exhausted` and speech/mod.rs logs
-/// `projection_scheduler.attempt_budget_exhausted` at `info` level (kind +
+/// `projection_scheduler.attempt_budget_exhausted` at `warn` level (kind +
 /// attempts + the cumulative exhausted count — never transcript content).
 /// Once real sessions accumulate telemetry, grep that log key (or read the
 /// metric) for how often exhaustion fires and at what attempt count, then
@@ -655,6 +745,11 @@ impl ProjectionScheduler {
             BasisCurrency::Revised(staleness) => {
                 self.record_job_lag(&completed, now_ms);
                 self.metrics.stale_discards += 1;
+                *self
+                    .metrics
+                    .stale_discards_by_code
+                    .entry(staleness.code().into())
+                    .or_default() += 1;
                 self.pending_basis = None;
                 let current_basis = ledger.current_projection_basis();
                 if current_basis.span_revisions.is_empty() {
@@ -749,6 +844,11 @@ impl ProjectionScheduler {
             }
             BasisCurrency::Revised(staleness) => {
                 self.metrics.stale_discards += 1;
+                *self
+                    .metrics
+                    .stale_discards_by_code
+                    .entry(staleness.code().into())
+                    .or_default() += 1;
                 let current_basis = ledger.current_projection_basis();
                 if current_basis.span_revisions.is_empty() {
                     ProjectionSchedulerDecision::FailedStaleNoCurrentBasis {
@@ -1233,6 +1333,48 @@ impl ProjectionSchedulers {
     ) -> ProjectionSchedulerDecision {
         self.graph
             .fail_in_flight(expected_job_id, expected_session_id, ledger, now_ms)
+    }
+
+    /// Attribute an explicit refusal to the original gate rather than
+    /// counting it twice if the scheduler also found a revised basis.
+    pub(crate) fn record_explicit_stale_discard(
+        &mut self,
+        kind: &ProjectionKind,
+        staleness: &ProjectionBasisStaleness,
+        decision: &ProjectionSchedulerDecision,
+    ) {
+        let lane = match kind {
+            ProjectionKind::Notes => &mut self.notes,
+            ProjectionKind::Graph => &mut self.graph,
+        };
+        let recheck = match decision {
+            ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. }
+            | ProjectionSchedulerDecision::DiscardedStaleNoCurrentBasis { staleness, .. }
+            | ProjectionSchedulerDecision::FailedStaleAndStartedRepair { staleness, .. }
+            | ProjectionSchedulerDecision::FailedStaleNoCurrentBasis { staleness, .. } => {
+                Some(staleness)
+            }
+            _ => None,
+        };
+        let counts = &mut lane.metrics.stale_discards_by_code;
+        if let Some(recheck) = recheck {
+            if recheck.code() == staleness.code() {
+                return;
+            }
+            if let Some(count) = counts.get_mut(recheck.code()) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(recheck.code());
+                }
+            }
+        }
+        // A superseded completion may belong to another session.
+        if !matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) {
+            *counts.entry(staleness.code().into()).or_default() += 1;
+        }
     }
 
     /// Kind-dispatching wrapper over [`ProjectionScheduler::abandon_in_flight`]
@@ -1925,6 +2067,137 @@ mod tests {
             }
             other => panic!("expected Coalesced, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn unhandled_completion_recheck_logs_warning_with_closed_fields() {
+        let mut ledger = TranscriptLedger::new("session");
+        ledger
+            .apply_event(event("PRIVATE_ID_CANARY", 1, "synthetic"))
+            .unwrap();
+        let mut scheduler = ProjectionScheduler::new("session", ProjectionKind::Graph);
+        let ProjectionSchedulerDecision::StartJob { job } = scheduler.observe_ledger(&ledger, 10)
+        else {
+            panic!("graph must start");
+        };
+        let empty = TranscriptLedger::new("session");
+        let decision = scheduler.complete_in_flight(&job.id, &job.session_id, &empty, 20);
+        assert!(matches!(
+            decision,
+            ProjectionSchedulerDecision::DiscardedStaleNoCurrentBasis { .. }
+        ));
+        let (phase, reason) = stale_discard_reason(&decision, None).unwrap();
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        log_stale_discard(&ProjectionKind::Graph, phase, &reason, false);
+        let logs = capture.finish();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, log::Level::Warn);
+        assert_eq!(
+            logs[0].message,
+            "Projection stale discard lane=graph phase=scheduler_completion_recheck error_code=stale_basis staleness_code=unknown_basis_span"
+        );
+        assert_eq!(scheduler.metrics().stale_discards, 1);
+        assert_eq!(scheduler.metrics().repair_jobs_started, 0);
+        assert_eq!(
+            scheduler
+                .metrics()
+                .stale_discards_by_code
+                .get("unknown_basis_span"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn explicit_stale_refusals_are_counted_once_per_lane_without_changing_totals() {
+        let mut ledger = TranscriptLedger::new("session");
+        ledger.apply_event(event("first", 1, "synthetic")).unwrap();
+        let mut schedulers = ProjectionSchedulers::new("session");
+        let observation = schedulers.observe_ledger(&ledger, 10);
+        let ProjectionSchedulerDecision::StartJob { job: notes } = observation.notes else {
+            panic!("notes must start");
+        };
+        let ProjectionSchedulerDecision::StartJob { job: graph } = observation.graph else {
+            panic!("graph must start");
+        };
+        ledger.apply_event(event("tail", 2, "synthetic")).unwrap();
+        let BasisCurrency::AppendOnlyStale(append) =
+            ledger.classify_basis_currency(&notes.basis, None)
+        else {
+            panic!("append must stay append-only");
+        };
+        let decision = schedulers.fail_notes_in_flight(&notes.id, &notes.session_id, &ledger, 20);
+        assert!(matches!(
+            decision,
+            ProjectionSchedulerDecision::FailedAndStartedFollowUp { .. }
+        ));
+        schedulers.record_explicit_stale_discard(&ProjectionKind::Notes, &append, &decision);
+        assert_eq!(schedulers.notes().metrics().stale_discards, 0);
+        assert_eq!(
+            schedulers
+                .notes()
+                .metrics()
+                .stale_discards_by_code
+                .get("missing_current_span"),
+            Some(&1)
+        );
+        assert!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .is_empty()
+        );
+
+        ledger
+            .apply_event(event("first", 2, "synthetic revision"))
+            .unwrap();
+        let decision =
+            schedulers.complete_graph_in_flight(&graph.id, &graph.session_id, &ledger, 30);
+        let ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. } =
+            &decision
+        else {
+            panic!("graph must repair");
+        };
+        schedulers.record_explicit_stale_discard(&ProjectionKind::Graph, staleness, &decision);
+        assert_eq!(schedulers.graph().metrics().stale_discards, 1);
+        assert_eq!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .get("stale_span_revision"),
+            Some(&1)
+        );
+        assert_eq!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .values()
+                .sum::<u64>(),
+            1
+        );
+        // If another revision arrived between the refusal and the recheck,
+        // substitute the actual refusal's code, not a second discard.
+        schedulers.record_explicit_stale_discard(&ProjectionKind::Graph, &append, &decision);
+        assert_eq!(schedulers.graph().metrics().stale_discards, 1);
+        assert_eq!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .get("missing_current_span"),
+            Some(&1)
+        );
+        assert_eq!(
+            schedulers
+                .graph()
+                .metrics()
+                .stale_discards_by_code
+                .values()
+                .sum::<u64>(),
+            1
+        );
     }
 
     #[test]
