@@ -189,16 +189,16 @@ fn sanitize_id(raw: &str) -> String {
 /// test sink; this formatter needs none).
 fn format_line(
     event_name: &str,
-    session_id: &str,
+    session_id: Option<&str>,
     card_id: Option<&str>,
     kind: Option<&AgentProposalKind>,
     confidence_class: Option<ConfidenceClass>,
     extra: &[(&str, String)],
 ) -> String {
-    let mut line = format!(
-        "card_telemetry event={event_name} session_id={}",
-        sanitize_id(session_id)
-    );
+    let mut line = format!("card_telemetry event={event_name}");
+    if let Some(id) = session_id {
+        line.push_str(&format!(" session_id={}", sanitize_id(id)));
+    }
     if let Some(id) = card_id {
         line.push_str(&format!(" card_id={}", sanitize_id(id)));
     }
@@ -280,7 +280,7 @@ fn card_event_line(
     }
     format_line(
         event.name(),
-        session_id,
+        Some(session_id),
         Some(card_id),
         Some(kind),
         Some(class),
@@ -311,7 +311,7 @@ pub fn log_card_event(
 /// immediately followed by a `chat.invoked` line is at least a cheap,
 /// same-seam correlation signal instead of two differently-shaped log lines.
 pub fn log_chat_invoked(session_id: &str) {
-    let line = format_line("chat.invoked", session_id, None, None, None, &[]);
+    let line = format_line("chat.invoked", Some(session_id), None, None, None, &[]);
     log::info!("{line}");
 }
 
@@ -385,7 +385,7 @@ fn answer_event_line(
     }
     format_line(
         event.name(),
-        session_id,
+        Some(session_id),
         Some(card_id),
         Some(kind),
         None,
@@ -468,7 +468,7 @@ impl SessionCardCounts {
 /// Build the line [`log_session_summary`] emits, without emitting it. Pure
 /// and side-effect-free for the same reason [`card_event_line`] is — see its
 /// doc comment.
-fn session_summary_line(session_id: &str, counts: &SessionCardCounts) -> String {
+fn session_summary_line(session_id: Option<&str>, counts: &SessionCardCounts) -> String {
     format_line(
         "session.card_summary",
         session_id,
@@ -503,7 +503,7 @@ fn session_summary_line(session_id: &str, counts: &SessionCardCounts) -> String 
 /// session stop/finalize. See `finalize_session`'s call sites (`lib.rs`'s
 /// `RunEvent::Exit` handler and `commands::new_session_cmd`'s rotation path)
 /// for the natural hooks this is wired into.
-pub fn log_session_summary(session_id: &str, counts: &SessionCardCounts) {
+pub fn log_session_summary(session_id: Option<&str>, counts: &SessionCardCounts) {
     let line = session_summary_line(session_id, counts);
     log::info!("{line}");
 }
@@ -662,7 +662,7 @@ mod tests {
         counts.record(&AgentProposalKind::Question, 0.95); // question_high
         counts.record(&AgentProposalKind::Question, 0.6); // question_medium
         counts.record(&AgentProposalKind::Note, 0.1); // note_low
-        let line = session_summary_line("sess-summary", &counts);
+        let line = session_summary_line(Some("sess-summary"), &counts);
         assert!(line.contains("event=session.card_summary"), "{line}");
         assert!(line.contains("session_id=sess-summary"), "{line}");
         assert!(line.contains("question_high=1"), "{line}");
@@ -682,7 +682,7 @@ mod tests {
         // Wiring pin for the summary path's own `format_line` call, mirroring
         // `card_event_line_redacts_prose_passed_through_either_id_slot` above.
         let counts = SessionCardCounts::default();
-        let line = session_summary_line("not a real session id, just prose", &counts);
+        let line = session_summary_line(Some("not a real session id, just prose"), &counts);
         assert!(
             line.contains(&format!("session_id={ID_REDACTED}")),
             "{line}"
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn log_chat_invoked_line_contains_only_the_event_and_session_id() {
-        let line = format_line("chat.invoked", "sess-chat", None, None, None, &[]);
+        let line = format_line("chat.invoked", Some("sess-chat"), None, None, None, &[]);
         assert!(line.contains("event=chat.invoked"), "{line}");
         assert!(line.contains("session_id=sess-chat"), "{line}");
         assert!(!line.contains("card_id="), "{line}");
@@ -995,11 +995,11 @@ mod tests {
             "the session-summary helper must still call log_session_summary"
         );
         assert!(
-            lib_src.contains("log_session_card_summary_best_effort(&current_sid)"),
+            lib_src.contains("log_session_card_summary_best_effort(&current_sid, false)"),
             "the RunEvent::Exit shutdown hook must still call the summary helper"
         );
         assert!(
-            commands_src.contains("log_session_card_summary_best_effort(&previous_id)"),
+            commands_src.contains("log_session_card_summary_best_effort(&previous_id, true)"),
             "new_session_cmd's rotation hook must still call the summary helper"
         );
     }

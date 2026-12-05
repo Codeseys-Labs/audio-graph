@@ -44,6 +44,7 @@ pub(crate) struct SpeechShared {
     /// so a task queued for session A cannot mutate session B after rotation.
     pub active_session_id: Arc<RwLock<String>>,
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
+    pub transcript_producer: Arc<crate::persistence::TranscriptProducer>,
     pub transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
     /// See `AppState::display_transcript_write_misses`.
     pub display_transcript_write_misses: Arc<AtomicU64>,
@@ -79,6 +80,40 @@ pub(crate) struct SpeechShared {
     pub mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
     pub llm_executor: LlmExecutor,
     pub pending_agent_proposals: Arc<Mutex<HashMap<String, AgentProposalPayload>>>,
+}
+
+impl SpeechShared {
+    pub(crate) fn for_capture(
+        app: &crate::state::AppState,
+        app_handle: AppHandle,
+        capture: crate::events::CaptureId,
+    ) -> Self {
+        SpeechShared {
+            active_session_id: app.session_id.clone(),
+            transcript_buffer: app.transcript_buffer.clone(),
+            transcript_producer: app.transcript_producers.register(capture),
+            transcript_writer: app.transcript_writer.clone(),
+            display_transcript_write_misses: app.display_transcript_write_misses.clone(),
+            retired_session_workers: app.retired_session_workers.clone(),
+            transcript_event_writer: app.transcript_event_writer.clone(),
+            transcript_ledger: app.transcript_ledger.clone(),
+            speaker_timeline: app.speaker_timeline.clone(),
+            projection_schedulers: app.projection_schedulers.clone(),
+            projection_runtime: app.projection_runtime_handle(),
+            projection_job_workers: app.projection_job_workers.clone(),
+            projection_lane_stopping: app.projection_lane_stopping.clone(),
+            pipeline_status: app.status.clone(),
+            app_handle,
+            knowledge_graph: app.knowledge_graph.clone(),
+            graph_snapshot: app.graph_snapshot.clone(),
+            graph_extractor: app.graph_extractor.clone(),
+            llm_engine: app.llm_engine.clone(),
+            api_client: app.api_client.clone(),
+            mistralrs_engine: app.mistralrs_engine.clone(),
+            llm_executor: app.llm_executor.clone(),
+            pending_agent_proposals: app.pending_agent_proposals.clone(),
+        }
+    }
 }
 
 /// Immutable, process-local configuration applied to the whole speech session.

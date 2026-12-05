@@ -34,6 +34,11 @@ pub static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// mutex is sufficient: only one audio-graph process owns this file.
 static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_STATS_INDEX_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn session_id_is_valid(session_id: &str) -> bool {
     !session_id.is_empty()
         && session_id.len() <= 128
@@ -279,9 +284,37 @@ pub fn update_stats(
     speaker_count: u64,
     entity_count: u64,
 ) -> Result<(), String> {
+    update_stats_if(
+        session_id,
+        segment_count,
+        speaker_count,
+        entity_count,
+        || true,
+    )
+}
+
+/// Evaluate the periodic tick's stop condition while holding the same lock as
+/// the index write. An older snapshot cannot pass the check and then overtake
+/// a newer final save.
+pub(crate) fn update_stats_if(
+    session_id: &str,
+    segment_count: u64,
+    speaker_count: u64,
+    entity_count: u64,
+    still_wanted: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    #[cfg(test)]
+    BEFORE_STATS_INDEX_LOCK.with(|hook| {
+        if let Some(pause) = hook.take() {
+            pause();
+        }
+    });
     let _guard = INDEX_LOCK
         .lock()
         .map_err(|e| format!("index lock poisoned: {}", e))?;
+    if !still_wanted() {
+        return Ok(());
+    }
     let mut index = load_index_checked()?;
     if let Some(entry) = index.iter_mut().find(|e| e.id == session_id) {
         entry.segment_count = segment_count;
@@ -1339,6 +1372,20 @@ mod tests {
         prev_home: Option<String>,
         prev_userprofile: Option<String>,
         prev_data_dir: Option<std::ffi::OsString>,
+    }
+
+    #[test]
+    fn shutdown_periodic_stats_predicate_runs_under_the_index_lock() {
+        crate::user_data::in_private_test_process(|| {
+            update_stats_if("", 0, 0, 0, || {
+                assert!(matches!(
+                    INDEX_LOCK.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                false
+            })
+            .unwrap();
+        });
     }
 
     #[test]

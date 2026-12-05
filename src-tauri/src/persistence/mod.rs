@@ -2247,6 +2247,8 @@ impl LocalMemoryRepository for FileMemoryRepository {
 pub enum TranscriptWriteMsg {
     /// Append a transcript segment as a JSON line.
     Append(TranscriptSegment),
+    /// Acknowledge all preceding rows after draining the user-space buffer.
+    Flush(mpsc::Sender<bool>),
     /// Flush the writer and shut down.
     Shutdown,
 }
@@ -2408,16 +2410,33 @@ fn note_event_writer_disconnected(writer: &'static str) {
     );
 }
 
-fn write_segment(writer: &mut BufWriter<fs::File>, segment: &TranscriptSegment, file_path: &Path) {
-    match serde_json::to_string(segment) {
-        Ok(json) => {
-            let bytes_lost = json.len() as u64 + 1;
-            if let Err(e) = writeln!(writer, "{}", json) {
-                io::handle_write_error(app_handle(), file_path, 0, bytes_lost, &e);
-            }
-        }
-        Err(_) => log::warn!("transcript_writer.serialize_failed"),
+fn write_segment(
+    writer: &mut BufWriter<fs::File>,
+    segment: &TranscriptSegment,
+    file_path: &Path,
+) -> bool {
+    let Ok(json) = serde_json::to_string(segment) else {
+        log::warn!("transcript_writer.serialize_failed");
+        return false;
+    };
+    if let Err(error) = writeln!(writer, "{json}") {
+        io::handle_write_error(app_handle(), file_path, 0, json.len() as u64 + 1, &error);
+        return false;
     }
+    true
+}
+
+fn acknowledge_flush(
+    writer: &mut BufWriter<fs::File>,
+    path: &Path,
+    rows_ok: &mut bool,
+    reply: mpsc::Sender<bool>,
+) {
+    let flushed = writer
+        .flush()
+        .inspect_err(|error| io::handle_write_error(app_handle(), path, 0, 0, error))
+        .is_ok();
+    let _ = reply.send(std::mem::replace(rows_ok, true) && flushed);
 }
 
 /// Drain any buffered messages after shutdown is requested, so segments that
@@ -2427,15 +2446,21 @@ fn drain_remaining(
     rx: &mpsc::Receiver<TranscriptWriteMsg>,
     writer: &mut BufWriter<fs::File>,
     file_path: &Path,
-) {
+    rows_ok: bool,
+) -> bool {
+    let mut rows_ok = rows_ok;
     while let Ok(msg) = rx.try_recv() {
         match msg {
+            TranscriptWriteMsg::Flush(reply) => {
+                acknowledge_flush(writer, file_path, &mut rows_ok, reply)
+            }
             TranscriptWriteMsg::Append(segment) => {
-                write_segment(writer, &segment, file_path);
+                rows_ok &= write_segment(writer, &segment, file_path);
             }
             TranscriptWriteMsg::Shutdown => break,
         }
     }
+    rows_ok
 }
 
 #[cfg(test)]
@@ -2446,7 +2471,7 @@ fn projection_worker(
     rx: mpsc::Receiver<ProjectionEventWriteMsg>,
     storage: canonical_log::PreparedProjectionStorage,
     shutdown: &AtomicBool,
-) {
+) -> bool {
     let mut pending: Option<crate::state::PendingProjectionApply> = None;
     let mut retry = RecoveryBackoff::new();
     loop {
@@ -2485,8 +2510,10 @@ fn projection_worker(
     }
     // The outgoing lane's candidate, reply and model context end here.
     // Its verified canonical patch remains available to historical replay.
+    let flushed = pending.is_none() && !storage.has_pending_attempt();
     drop(pending);
     storage.retire_pending();
+    flushed
 }
 
 /// Open a session writer's append target before its worker thread is spawned.
@@ -2511,7 +2538,7 @@ fn open_session_writer_file(path: &Path) -> Option<fs::File> {
     }
 }
 
-fn flush_transcript_writer(writer: &mut impl Write, path: &Path) {
+fn flush_transcript_writer(writer: &mut impl Write, path: &Path) -> bool {
     let started = std::time::Instant::now();
     let result = writer.flush();
     let elapsed = started.elapsed();
@@ -2526,6 +2553,106 @@ fn flush_transcript_writer(writer: &mut impl Write, path: &Path) {
         "transcript_writer.final_flush elapsed_ms={} outcome={outcome}",
         elapsed.as_millis()
     );
+    outcome == "ok"
+}
+
+/// A generation remains live while any receiver or deferred publication can
+/// append a flat row. Projection-only dispatch contexts hold no producer.
+#[derive(Default)]
+pub(crate) struct TranscriptProducers {
+    active: Mutex<std::collections::BTreeMap<crate::events::CaptureId, usize>>,
+    drained: std::sync::Condvar,
+}
+
+pub(crate) struct TranscriptProducer {
+    registry: Arc<TranscriptProducers>,
+    capture: crate::events::CaptureId,
+}
+
+impl TranscriptProducers {
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        capture: crate::events::CaptureId,
+    ) -> Arc<TranscriptProducer> {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(capture)
+            .or_default() += 1;
+        Arc::new(TranscriptProducer {
+            registry: self.clone(),
+            capture,
+        })
+    }
+
+    /// Stop fences its own capture. Process exit fences every remaining producer.
+    pub(crate) fn wait_for_drain(
+        &self,
+        capture: Option<crate::events::CaptureId>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let busy = |active: &std::collections::BTreeMap<_, _>| match capture {
+            Some(id) => active.contains_key(&id),
+            None => !active.is_empty(),
+        };
+        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let (active, _) = self
+            .drained
+            .wait_timeout_while(guard, timeout, |active| busy(active))
+            .unwrap_or_else(|e| e.into_inner());
+        !busy(&active)
+    }
+}
+
+impl Drop for TranscriptProducer {
+    fn drop(&mut self) {
+        let mut active = self
+            .registry
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = active.get_mut(&self.capture).expect("registered producer");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&self.capture);
+            self.registry.drained.notify_all();
+        }
+    }
+}
+
+/// Ok(false) means the worker joined but could not confirm persistence.
+fn join_writer(
+    name: &'static str,
+    handle: Option<std::thread::JoinHandle<bool>>,
+    timeout: std::time::Duration,
+) -> Result<bool, crate::shutdown::Outcome> {
+    use crate::shutdown::Outcome;
+    let Some(handle) = handle else {
+        return Ok(true);
+    };
+    let (send, receive) = mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::Builder::new()
+        .name(format!("{name}-join"))
+        .spawn(move || {
+            let _ = send.send(handle.join().map_err(|_| Outcome::Failed));
+        })
+        .map_err(|_| Outcome::Failed)?;
+    let result = receive
+        .recv_timeout(timeout)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => Outcome::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => Outcome::Failed,
+        })
+        .and_then(|joined| joined);
+    log::info!(
+        "{name}.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
+        started.elapsed().as_millis(),
+        timeout.as_millis(),
+        result.is_ok()
+    );
+    result
 }
 
 /// Handle to the transcript writer thread.
@@ -2534,7 +2661,7 @@ pub struct TranscriptWriter {
     /// Writer thread handle. Taken by `shutdown_with_timeout` so the caller
     /// can wait on it with a bounded timeout; left as `None` after that.
     /// On drop-without-shutdown the handle is simply released (detached).
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     /// Shutdown flag shared with the writer thread. Set by `shutdown()` /
     /// `shutdown_with_timeout()`; the writer's `recv_timeout` poll checks it
     /// each tick and exits promptly even if no `Shutdown` message is drained.
@@ -2568,6 +2695,7 @@ impl TranscriptWriter {
             .name("transcript-writer".to_string())
             .spawn(move || {
                 let mut writer = BufWriter::new(file);
+                let mut rows_ok = true;
 
                 // `io::handle_write_error` owns the "first ENOSPC emits, rest
                 // log" debounce via the process-wide `STORAGE_FULL_ACTIVE`
@@ -2584,20 +2712,23 @@ impl TranscriptWriter {
                 'outer: loop {
                     match rx.recv_timeout(POLL_INTERVAL) {
                         Ok(TranscriptWriteMsg::Append(segment)) => {
-                            write_segment(&mut writer, &segment, &thread_path);
+                            rows_ok &= write_segment(&mut writer, &segment, &thread_path);
                             // After writing, if shutdown was requested, drain
                             // anything already queued (best-effort) and exit.
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path);
+                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
+                        }
+                        Ok(TranscriptWriteMsg::Flush(reply)) => {
+                            acknowledge_flush(&mut writer, &thread_path, &mut rows_ok, reply);
                         }
                         Ok(TranscriptWriteMsg::Shutdown) => {
                             break 'outer;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path);
+                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
                         }
@@ -2612,7 +2743,7 @@ impl TranscriptWriter {
                 // dominant term in the rotation shutdown budget. Logging
                 // it per-rotation gives us the data we need to tune
                 // TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT against real p99.
-                flush_transcript_writer(&mut writer, &thread_path);
+                flush_transcript_writer(&mut writer, &thread_path) && rows_ok
             })
             .ok()?;
 
@@ -2633,6 +2764,13 @@ impl TranscriptWriter {
         {
             log::warn!("transcript_writer.queue_disconnected");
         }
+    }
+
+    /// Queue a FIFO barrier without taking the session's writer out of service.
+    pub(crate) fn request_flush(&self) -> Option<mpsc::Receiver<bool>> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(TranscriptWriteMsg::Flush(tx)).ok()?;
+        Some(rx)
     }
 
     /// Signal the writer to flush and shut down.
@@ -2666,57 +2804,16 @@ impl TranscriptWriter {
     /// calling thread can `recv_timeout`. On timeout the watchdog is itself
     /// leaked — the JoinHandle inside it prevents the writer thread from
     /// becoming a true zombie, just an unobserved one.
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(TranscriptWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        // Watchdog thread: blocks on join, then signals. If join panics in the
-        // writer thread we still signal (the `Err` from join is just a panic
-        // propagation; we're shutting down anyway).
-        let spawned = std::thread::Builder::new()
-            .name("transcript-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                // `_watchdog`'s JoinHandle is dropped here (detached). That's
-                // fine: its lifetime is bounded by the writer thread's join,
-                // which is what we want. We wait on done_rx only.
-                //
-                // Instrumentation (ag#8): time how long the join actually
-                // takes. Combined with the writer-thread-side
-                // `transcript_writer.final_flush elapsed_ms=…` line, this
-                // gives us the full picture — caller-observed wall clock
-                // vs. kernel-side flush cost. Once we have a couple of
-                // weeks of field data, tune TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT
-                // to p99(join) + safety margin.
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "transcript_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn transcript-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                // Couldn't spawn the watchdog; we can't bound the wait, so
-                // report "timed out" rather than block the caller.
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("transcript_writer", self.handle.take(), timeout)
     }
 }
 
@@ -2948,7 +3045,7 @@ fn commit_to_live_ledger(
 pub struct TranscriptEventWriter {
     unqualified: bool,
     tx: mpsc::SyncSender<TranscriptEventWriteMsg>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     shutdown_requested: Arc<AtomicBool>,
     dropped_event_count: Arc<AtomicU64>,
     queue_full_active: Arc<AtomicBool>,
@@ -3003,7 +3100,9 @@ impl TranscriptEventWriter {
             .name("transcript-commit".into())
             .spawn(move || {
                 transcript_batch::run(rx, &storage, &path, &session_id, &flag);
+                let flushed = !storage.has_pending_attempt();
                 storage.retire_pending();
+                flushed
             })
             .ok()?;
         Some(Self {
@@ -3094,41 +3193,16 @@ impl TranscriptEventWriter {
         let _ = self.tx.try_send(TranscriptEventWriteMsg::Shutdown);
     }
 
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.try_send(TranscriptEventWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("transcript-event-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "transcript_event_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn transcript-event-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("transcript_event_writer", self.handle.take(), timeout)
     }
 }
 
@@ -3136,7 +3210,7 @@ impl TranscriptEventWriter {
 /// sync tier established for its canonical log.
 pub struct ProjectionEventWriter {
     tx: mpsc::SyncSender<ProjectionEventWriteMsg>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<bool>>,
     shutdown_requested: Arc<AtomicBool>,
     queue_capacity: usize,
     dropped_event_count: Arc<AtomicU64>,
@@ -3281,41 +3355,16 @@ impl ProjectionEventWriter {
         let _ = self.tx.try_send(ProjectionEventWriteMsg::Shutdown);
     }
 
-    pub fn shutdown_with_timeout(mut self, timeout: std::time::Duration) -> bool {
-        self.shutdown_requested.store(true, Ordering::SeqCst);
-        let _ = self.tx.try_send(ProjectionEventWriteMsg::Shutdown);
-        let Some(handle) = self.handle.take() else {
-            return true;
-        };
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("projection-event-writer-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            });
-        match spawned {
-            Ok(_watchdog) => {
-                let join_start = std::time::Instant::now();
-                let joined = done_rx.recv_timeout(timeout).is_ok();
-                let elapsed = join_start.elapsed();
-                log::info!(
-                    "projection_event_writer.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
-                    elapsed.as_millis(),
-                    timeout.as_millis(),
-                    joined
-                );
-                joined
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to spawn projection-event-writer-join watchdog: {} — \
-                     writer thread is detached",
-                    e
-                );
-                false
-            }
-        }
+    pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
+        self.shutdown_result(timeout).is_ok()
+    }
+
+    pub(crate) fn shutdown_result(
+        mut self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, crate::shutdown::Outcome> {
+        self.shutdown();
+        join_writer("projection_event_writer", self.handle.take(), timeout)
     }
 }
 
@@ -3661,7 +3710,8 @@ fn run_autosave_tick(
     session_id: &Arc<RwLock<String>>,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
-) {
+    periodic_stop: Option<&AtomicBool>,
+) -> bool {
     // Snapshot session_id ONCE at tick entry. Every subsequent write in this
     // tick uses `current_sid` — never re-reads `session_id` — so the file path
     // and the stats update are guaranteed to target the same session even if a
@@ -3674,22 +3724,21 @@ fn run_autosave_tick(
     let file_path = dir.join(format!("{}.json", current_sid));
 
     // ── Graph snapshot: save to disk + capture entity count ────────
-    let entity_count: u64 = {
+    let (entity_count, graph_saved) = {
         let graph = match knowledge_graph.lock() {
             Ok(g) => g,
             Err(e) => {
-                log::warn!("Graph auto-save: lock poisoned, recovering: {}", e);
+                log::warn!("autosave.graph_lock_poisoned");
                 e.into_inner()
             }
         };
 
         let node_count = graph.node_count();
-        if node_count > 0
-            && let Err(e) = graph.save_to_file(&file_path)
-        {
-            log::warn!("Graph auto-save: failed: {}", e);
+        let saved = node_count == 0 || graph.save_to_file(&file_path).is_ok();
+        if !saved {
+            log::warn!("autosave.graph_write_failed");
         }
-        node_count as u64
+        (node_count as u64, saved)
     };
 
     // ── Transcript buffer: segment + unique speaker counts ─────────
@@ -3701,7 +3750,7 @@ fn run_autosave_tick(
             (segments, speakers.len() as u64)
         }
         Err(e) => {
-            log::warn!("Graph auto-save: transcript buffer lock poisoned: {}", e);
+            log::warn!("autosave.transcript_lock_poisoned");
             let buf = e.into_inner();
             let segments = buf.len() as u64;
             let speakers: HashSet<&str> =
@@ -3713,20 +3762,26 @@ fn run_autosave_tick(
     // ── Refresh session index stats ────────────────────────────────
     // Pass the tick-start-cached `current_sid`, NOT a fresh read of
     // session_id, so the stats update matches the file we just wrote above.
-    if let Err(e) =
-        crate::sessions::update_stats(&current_sid, segment_count, speaker_count, entity_count)
+    if crate::sessions::update_stats_if(
+        &current_sid,
+        segment_count,
+        speaker_count,
+        entity_count,
+        || periodic_stop.is_none_or(|stop| !stop.load(Ordering::SeqCst)),
+    )
+    .is_err()
     {
-        log::warn!("Graph auto-save: session stats update failed: {}", e);
+        log::warn!("autosave.stats_write_failed");
+        return false;
     }
+    graph_saved
 }
 
 /// Run one final autosave tick synchronously at graceful shutdown.
 ///
-/// Called from the `RunEvent::Exit` handler AFTER the autosave thread has been
-/// signalled to stop and joined, so there is no concurrent writer for the same
-/// session file. Best-effort and bounded: it does a single graph save + stats
-/// refresh (the same work as one loop tick) so a clean File→Quit doesn't lose
-/// up to ~30s of derived-graph state to the next-missed autosave tick.
+/// Called after signalling the periodic autosave and attempting its bounded
+/// join. Both snapshots write under the graph mutex. Only the final snapshot
+/// commits stats after shutdown; the periodic check runs under the index lock.
 ///
 /// A no-op (returns without touching disk) if the graphs directory cannot be
 /// resolved — mirrors [`spawn_graph_autosave`] returning `None`.
@@ -3734,17 +3789,16 @@ pub fn autosave_final_save(
     session_id: &Arc<RwLock<String>>,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
-) {
+) -> bool {
     let Some(dir) = graphs_dir() else {
-        log::warn!("Graph auto-save: final save skipped (graphs dir unavailable)");
-        return;
+        log::warn!("autosave.graph_directory_unavailable");
+        return false;
     };
-    if let Err(e) = ensure_dir(&dir) {
-        log::warn!("Graph auto-save: final save skipped: {}", e);
-        return;
+    if ensure_dir(&dir).is_err() {
+        log::warn!("autosave.graph_directory_failed");
+        return false;
     }
-    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer);
-    log::info!("Graph auto-save: final save on exit complete");
+    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer, None)
 }
 
 /// Spawn a background thread that auto-saves the knowledge graph every 30 seconds
@@ -3765,8 +3819,8 @@ pub fn autosave_final_save(
 /// [`AUTOSAVE_POLL_INTERVAL`] and exits promptly when set, so the graceful-
 /// shutdown path (`RunEvent::Exit`) can signal it and join this thread within a
 /// bounded budget instead of waiting out a full 30s `sleep`. The Exit handler
-/// performs the single final save itself via [`autosave_final_save`] AFTER this
-/// thread has exited, so there is no double-writer race on the session file.
+/// performs the final save via [`autosave_final_save`]. A periodic tick already
+/// in flight serializes its file write under the same graph lock.
 ///
 /// Returns the thread handle (or `None` if the graphs directory cannot be resolved).
 pub fn spawn_graph_autosave(
@@ -3791,9 +3845,7 @@ pub fn spawn_graph_autosave(
                 std::thread::sleep(AUTOSAVE_POLL_INTERVAL);
 
                 // Graceful-shutdown stop signal. Exit WITHOUT saving here — the
-                // Exit handler owns the single final save (via
-                // `autosave_final_save`) once this thread has joined, so we
-                // never race the final writer for the same session file.
+                // Exit owns the final save. Do not begin another periodic tick.
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     log::info!("Graph auto-save: stop signalled, exiting");
                     break;
@@ -3816,7 +3868,13 @@ pub fn spawn_graph_autosave(
                     continue;
                 }
 
-                run_autosave_tick(&dir, &session_id, &knowledge_graph, &transcript_buffer);
+                run_autosave_tick(
+                    &dir,
+                    &session_id,
+                    &knowledge_graph,
+                    &transcript_buffer,
+                    Some(&stop),
+                );
             }
         })
         .ok()?;
@@ -3969,6 +4027,50 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn shutdown_flush_markers_acknowledge_failures_only_once() {
+        let path = unique_tempfile("flush-markers");
+        let mut writer = BufWriter::new(fs::File::create(&path).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        tx.send(TranscriptWriteMsg::Flush(reply.clone())).unwrap();
+        tx.send(TranscriptWriteMsg::Flush(reply)).unwrap();
+        assert!(drain_remaining(&rx, &mut writer, &path, false));
+        assert_eq!(result.into_iter().collect::<Vec<_>>(), [false, true]);
+        drop(writer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shutdown_writer_reports_failed_flush_and_panicked_worker() {
+        use crate::shutdown::Outcome;
+        let path = unique_tempfile("failed-flush");
+        fs::File::create(&path).unwrap();
+        let readonly = fs::File::open(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut writer = BufWriter::new(readonly);
+            writer.write_all(b"0").unwrap();
+            flush_transcript_writer(&mut writer, &path)
+        });
+        assert_eq!(
+            Outcome::writer(join_writer(
+                "test",
+                Some(handle),
+                std::time::Duration::from_secs(10)
+            )),
+            Outcome::Failed
+        );
+        let panic = std::thread::spawn(|| panic!("test worker"));
+        assert_eq!(
+            Outcome::writer(join_writer(
+                "test",
+                Some(panic),
+                std::time::Duration::from_secs(10)
+            )),
+            Outcome::Failed
+        );
+    }
+
+    #[test]
     fn drain_remaining_writes_pending_appends_then_stops() {
         // Simulates the writer hitting the shutdown flag mid-queue: the helper
         // must persist everything already in the channel so a caller-observed
@@ -3992,7 +4094,7 @@ mod shutdown_tests {
         tx.send(TranscriptWriteMsg::Append(seg("c", "after-sentinel")))
             .unwrap();
 
-        drain_remaining(&rx, &mut writer, &path);
+        drain_remaining(&rx, &mut writer, &path, true);
         writer.flush().unwrap();
 
         let contents = fs::read_to_string(&path).unwrap();
@@ -4092,13 +4194,13 @@ mod shutdown_tests {
 
         // Empty, still-open channel.
         let (tx, rx) = mpsc::channel::<TranscriptWriteMsg>();
-        drain_remaining(&rx, &mut writer, &path);
+        drain_remaining(&rx, &mut writer, &path, true);
         drop(tx);
 
         // Disconnected channel.
         let (tx2, rx2) = mpsc::channel::<TranscriptWriteMsg>();
         drop(tx2);
-        drain_remaining(&rx2, &mut writer, &path);
+        drain_remaining(&rx2, &mut writer, &path, true);
 
         writer.flush().unwrap();
         let contents = fs::read_to_string(&path).unwrap();
@@ -7217,6 +7319,66 @@ mod autosave_shutdown_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_periodic_tick_cannot_overwrite_the_final_graph_counts() {
+        crate::user_data::in_private_test_process(|| {
+            let state = crate::state::AppState::new();
+            let session = state.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            let add_node = |name: &str| {
+                state.knowledge_graph.lock().unwrap().add_entity(
+                    &ExtractedEntity {
+                        name: name.into(),
+                        entity_type: "0".into(),
+                        description: None,
+                    },
+                    0.,
+                    "",
+                );
+            };
+            add_node("0");
+            let dir = graphs_dir().unwrap();
+            ensure_dir(&dir).unwrap();
+            let (ready, paused) = std::sync::mpsc::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            let periodic = {
+                let graph = state.knowledge_graph.clone();
+                let session = state.session_id.clone();
+                let buffer = state.transcript_buffer.clone();
+                let stop = state.autosave_stop.clone();
+                std::thread::spawn(move || {
+                    crate::sessions::BEFORE_STATS_INDEX_LOCK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            ready.send(()).unwrap();
+                            release.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }))
+                    });
+                    assert!(!stop.load(Ordering::SeqCst));
+                    run_autosave_tick(&dir, &session, &graph, &buffer, Some(&stop))
+                })
+            };
+            paused.recv_timeout(Duration::from_secs(15)).unwrap();
+            state.autosave_stop.store(true, Ordering::SeqCst);
+            add_node("1");
+            assert!(autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let count = || {
+                crate::sessions::load_index()
+                    .into_iter()
+                    .find(|s| s.id == session)
+                    .unwrap()
+                    .entity_count
+            };
+            assert_eq!(count(), 2);
+            resume.send(()).unwrap();
+            assert!(periodic.join().unwrap());
+            assert_eq!(count(), 2);
+        });
     }
 
     #[test]

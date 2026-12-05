@@ -248,6 +248,8 @@ pub struct AppState {
     /// Buffer of transcript segments (most recent last).
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
 
+    pub(crate) transcript_producers: Arc<crate::persistence::TranscriptProducers>,
+
     /// Async transcript writer (appends to JSONL file on disk).
     pub transcript_writer: Arc<Mutex<Option<TranscriptWriter>>>,
 
@@ -348,7 +350,7 @@ pub struct AppState {
     pub status: crate::status::StatusAuthority,
 
     /// Whether capture is currently active. Written only by `status`.
-    pub is_capturing: Arc<RwLock<bool>>,
+    pub is_capturing: Arc<AtomicBool>,
 
     /// Whether transcribe mode is active (AtomicBool for lock-free flag checks
     /// from the speech processor thread — fixes Bug 2: stop_transcribe now
@@ -1041,7 +1043,7 @@ impl AppState {
             crossbeam_channel::bounded::<ProcessedAudioChunk>(1024);
         let is_transcribing = Arc::new(AtomicBool::new(false));
         let is_gemini_active = Arc::new(RwLock::new(false));
-        let is_capturing = Arc::new(RwLock::new(false));
+        let is_capturing = Arc::new(AtomicBool::new(false));
         let is_converse_active = Arc::new(RwLock::new(false));
         let is_openai_realtime_active = Arc::new(RwLock::new(false));
         let processed_audio_consumers = Arc::new(ProcessedAudioConsumerRegistry::new());
@@ -1131,6 +1133,7 @@ impl AppState {
         Self {
             session_id: session_id_handle,
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
+            transcript_producers: Arc::default(),
             transcript_writer: Arc::new(Mutex::new(transcript_writer)),
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             transcript_event_writer: Arc::new(Mutex::new(transcript_event_writer)),

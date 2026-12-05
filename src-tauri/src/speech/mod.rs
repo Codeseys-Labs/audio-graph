@@ -2732,6 +2732,7 @@ pub(crate) struct TranscriptProcessingContext {
     streaming_asr_terminated: Arc<AtomicBool>,
     pub active_session_id: Arc<RwLock<String>>,
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
+    _transcript_producer: Arc<crate::persistence::TranscriptProducer>,
     pub transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
     /// See `AppState::display_transcript_write_misses`.
     pub display_transcript_write_misses: Arc<AtomicU64>,
@@ -3084,6 +3085,7 @@ fn shared_to_transcript_context(
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id: shared.active_session_id,
         transcript_buffer: shared.transcript_buffer,
+        _transcript_producer: shared.transcript_producer,
         transcript_writer: shared.transcript_writer,
         display_transcript_write_misses: shared.display_transcript_write_misses,
         transcript_event_writer: shared.transcript_event_writer,
@@ -4739,10 +4741,8 @@ fn projection_kind_key(kind: &ProjectionKind) -> &'static str {
 /// `lib.rs`'s `graceful_shutdown` (`take_writer` clears the slot without
 /// ever joining the speech-processor/receiver threads first) -- i.e. a quit
 /// while transcribing. That path is not covered by the deepgram receiver
-/// join, and its miss is never surfaced because
-/// `warn_if_display_transcript_rows_missing_at_stop` is only called from
-/// `stop_capture_impl`/`stop_transcribe`, neither of which `graceful_shutdown`
-/// invokes.
+/// join. Stop reports and resets the counter. Exit samples it after writer
+/// cleanup and the final graph wait without changing Stop's accounting.
 ///
 /// This is a write-ATTEMPT miss counter, not a ledger-finals-vs-display-rows
 /// parity check: a final that lands under the WRONG session's writer (writer
@@ -7198,6 +7198,9 @@ pub(crate) fn run_speech_processor_diarization_only(
                 let owner = session.clone();
                 let revision = asr_payload.clone();
                 PendingPublication::register(owner, &asr_payload, move |receipt, _, id| {
+                    // This callback can outlive the worker on an uncertain receipt.
+                    // Capture its cloned lease alongside the fields used to publish.
+                    let _lease = &shared.transcript_producer;
                     let _publication = shared
                         .projection_runtime
                         .transcript_publication
@@ -11606,30 +11609,48 @@ mod tests_status {
     }
 
     fn moonshine_shared_for_app(app: &AppState, app_handle: tauri::AppHandle) -> SpeechShared {
-        SpeechShared {
-            active_session_id: app.session_id.clone(),
-            transcript_buffer: app.transcript_buffer.clone(),
-            transcript_writer: app.transcript_writer.clone(),
-            display_transcript_write_misses: app.display_transcript_write_misses.clone(),
-            retired_session_workers: app.retired_session_workers.clone(),
-            transcript_event_writer: app.transcript_event_writer.clone(),
-            transcript_ledger: app.transcript_ledger.clone(),
-            speaker_timeline: app.speaker_timeline.clone(),
-            projection_schedulers: app.projection_schedulers.clone(),
-            projection_runtime: app.projection_runtime_handle(),
-            projection_job_workers: app.projection_job_workers.clone(),
-            projection_lane_stopping: app.projection_lane_stopping.clone(),
-            pipeline_status: app.status.clone(),
-            app_handle,
-            knowledge_graph: app.knowledge_graph.clone(),
-            graph_snapshot: app.graph_snapshot.clone(),
-            graph_extractor: app.graph_extractor.clone(),
-            llm_engine: app.llm_engine.clone(),
-            api_client: app.api_client.clone(),
-            mistralrs_engine: app.mistralrs_engine.clone(),
-            llm_executor: app.llm_executor.clone(),
-            pending_agent_proposals: app.pending_agent_proposals.clone(),
-        }
+        SpeechShared::for_capture(app, app_handle, app.status.read(|s| s.capture_state().id))
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn shutdown_speech_context_owns_its_capture_lease_until_last_clone_drops() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let capture = crate::events::CaptureId { epoch: 1, seq: 1 };
+            let shared =
+                SpeechShared::for_capture(&state, super::shared_test_app_handle(), capture);
+            assert!(Arc::ptr_eq(
+                &shared.display_transcript_write_misses,
+                &state.display_transcript_write_misses
+            ));
+            assert!(Arc::ptr_eq(
+                &shared.retired_session_workers,
+                &state.retired_session_workers
+            ));
+            let context = super::shared_to_transcript_context(
+                shared,
+                crate::settings::LlmProvider::LocalLlama,
+                false,
+                "test",
+            );
+            let last = context.clone();
+            drop(context);
+            assert!(
+                !state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+            drop(last);
+            assert!(
+                state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+        });
     }
 
     #[test]
@@ -16805,6 +16826,110 @@ mod tests_status {
         drop(ctx);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+    )]
+    fn shutdown_diarization_receipt_holds_producer_after_worker_returns() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            app.projection_lane_stopping.store(true, Ordering::SeqCst);
+            let (begin, failed, resume) = {
+                let writer = app.transcript_event_writer.lock().unwrap();
+                let writer = writer.as_ref().unwrap();
+                let seed = projection_asr_payload("0", 1, "", false);
+                writer
+                    .client()
+                    .append_live(&seed.into(), app.transcript_ledger.clone())
+                    .unwrap();
+                writer.pause_recovery_after_next_sync_failure()
+            };
+            begin.send(()).unwrap();
+            let (tx, processed_rx) = crossbeam_channel::unbounded();
+            tx.send(ProcessedAudioChunk {
+                data: vec![0.25; super::TARGET_FRAMES],
+                num_frames: super::TARGET_FRAMES,
+                ..processed_audio_chunk("0", 0.25)
+            })
+            .unwrap();
+            drop(tx);
+            super::run_speech_processor_diarization_only(
+                SpeechChannels {
+                    processed_rx,
+                    is_transcribing: Arc::new(AtomicBool::new(true)),
+                },
+                moonshine_shared_for_app(&app, super::shared_test_app_handle()),
+                SpeechConfig {
+                    models_dir: crate::storage_roots::test_root::process_root().join("models"),
+                    llm_provider: LlmProvider::default(),
+                    llm_allow_cloud_fallbacks: false,
+                    provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::block(
+                        "local_only",
+                    ),
+                    diarization_mode: crate::settings::DiarizationMode::default(),
+                },
+            );
+            failed.recv_timeout(Duration::from_secs(10)).unwrap();
+            let busy_after_return = !app
+                .transcript_producers
+                .wait_for_drain(None, Duration::ZERO);
+            resume.send(()).unwrap();
+            assert!(
+                app.transcript_producers
+                    .wait_for_drain(None, Duration::from_secs(10))
+            );
+            assert!(busy_after_return);
+            assert_eq!(app.transcript_buffer.read().unwrap().len(), 1);
+            drain_app_writers(&app);
+        });
+    }
+
+    #[test]
+    fn shutdown_reports_a_row_published_after_flat_writer_removal() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let writer = state.transcript_writer.clone();
+            let misses = state.display_transcript_write_misses.clone();
+            *state.graph_autosave_thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                let bound = std::time::Instant::now() + Duration::from_secs(10);
+                while writer.lock().unwrap().is_some() {
+                    assert!(std::time::Instant::now() < bound);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let row = crate::state::TranscriptSegment {
+                    id: String::new(),
+                    text: String::new(),
+                    source_id: String::new(),
+                    speaker_id: None,
+                    speaker_label: None,
+                    start_time: 0.,
+                    end_time: 1.,
+                    confidence: 1.,
+                };
+                assert!(!super::persist_display_transcript_segment(
+                    &writer, &misses, &row
+                ));
+            }));
+            let log = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            assert_eq!(
+                state
+                    .display_transcript_write_misses
+                    .load(Ordering::Relaxed),
+                1
+            );
+            assert_eq!(
+                log.finish()
+                    .iter()
+                    .filter(|r| r.level == log::Level::Warn
+                        && r.message == "shutdown.transcript_rows_unwritten count=1")
+                    .count(),
+                1
+            );
+        });
     }
 
     #[test]
