@@ -220,7 +220,7 @@ level counts and forced-drop marker against the kit's live log extract, and
 writes only `evidence/fixture-inspection.json`: flat and canonical row counts,
 first-final arrival-order decreases, and the three closed shutdown INFO counts.
 
-A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
+A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player`, not in the setup-only `run.failure_reason`. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
 The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
@@ -263,7 +263,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
-9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A process that exits within the wait although the close request was not accepted is `exited_without_close_request`, never `graceful`. `run.player` exports the closed playback lifecycle records.
+9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
 **Relaunch phase**
 
@@ -302,7 +302,7 @@ For a qualifying long run, verify two commitments by each speaker before and two
 
 A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
-**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the three closed shutdown INFO templates in `closeInfoCounts` for each phase: intercepted close, shutdown begin and transcript writer flush (either Boolean result). These are diagnostic counts, not a grading threshold. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the three closed shutdown INFO templates in `closeInfoCounts` for each phase: intercepted close, shutdown begin and transcript writer flush (either Boolean result). These are diagnostic counts, not a grading threshold. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
 
 Queries over the scrubbed metrics, if you need more than the summary:
 
@@ -553,13 +553,14 @@ cleanup() {
       const phases = rows("phases.jsonl");
       const file = path.join(ev, "run.json");
       const run = JSON.parse(fs.readFileSync(file, "utf8"));
-      run.player = metrics.filter(r => ["playerExit", "playerStop", "failure"].includes(r.kind) && r.phase === "live")
+      run.player = metrics.filter(r => ["playerExit", "playerStop", "playerError", "failure"].includes(r.kind) && r.phase === "live")
         .map(({kind, result, exitCode, signal, early, specific, condition}) => ({kind, result, exitCode, signal, early, specific, condition}));
       run.phase_closes = ["live", "relaunch"].map(phase => {
         const row = metrics.find(r => r.phase === phase && r.kind === "appClose");
         const cleanup = phases.find(r => r.phase === phase)?.app_close ?? null;
-        return {phase, attempted: (phase === "live" ? run.wdio_live : run.wdio_relaunch) !== null,
-          result: row?.result ?? null, elapsedMs: row?.elapsedMs ?? null, closeRequested: row?.closeRequested ?? null,
+        return {phase, phaseRan: (phase === "live" ? run.wdio_live : run.wdio_relaunch) !== null,
+          result: row?.result ?? null, elapsedMs: row?.elapsedMs ?? null, exitCode: row?.exitCode ?? null,
+          captureStoppedBeforeClose: row?.captureStoppedBeforeClose ?? null, closeRequested: row?.closeRequested ?? null,
           exitedOnOwnWithinWait: row?.exitedOnOwnWithinWait ?? null, forceRequested: row?.forceRequested ?? null,
           // A shell cleanup of graceful, forced or still_running ran after WebdriverIO
           // returned and found the app alive: teardown did not end it, and it was not gone before.
@@ -1675,7 +1676,11 @@ function closeAppNormally() {
   const script = `
 $ErrorActionPreference = 'Stop'
 $ids = @(Get-CimInstance Win32_Process -Filter "Name='audio-graph.exe'" | Where-Object { $_.ExecutablePath -eq $env:RS_APP } | ForEach-Object { $_.ProcessId })
-if ($ids.Count -ne 1) { throw 'owned_process_not_unique' }
+if ($ids.Count -ne 1) {
+  $none = $ids.Count -eq 0
+  @{result=$(if ($none) { 'none' } else { 'not_unique' }); closeRequested=$null; elapsedMs=$null; exitCode=$null; exitedOnOwnWithinWait=$null; forceRequested=$null; endedBy='unknown'; processGoneBeforeWdioTeardown=$(if ($none) { $true } else { $null }); wdioTeardownEnded=$(if ($none) { $false } else { $null })} | ConvertTo-Json -Compress
+  exit
+}
 $p = Get-Process -Id $ids[0]
 $null = $p.Handle
 $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1684,21 +1689,26 @@ $requested = $p.CloseMainWindow()
 # app keeps its 30 s, and a "timeout" always means a wait really happened.
 $own = $p.WaitForExit(30000)
 $exitMs = if ($own) { $sw.ElapsedMilliseconds } else { $null }
-$result = if ($own -and $requested) { 'graceful' } elseif ($own) { 'exited_without_close_request' } else { 'timeout' }
+$result = if ($own) { 'graceful' } else { 'timeout' }
 $endedBy = if ($own) { 'app' } else { 'unknown' }
 $forceRequested = $false
 if (-not $own -and -not $p.HasExited) {
   try {
-    $p.Kill()
     $forceRequested = $true
+    $p.Kill()
     if ($p.WaitForExit(15000)) { $endedBy = 'kit'; $exitMs = $sw.ElapsedMilliseconds }
   } catch { }
 }
-if ($null -eq $exitMs -and $p.HasExited) { $exitMs = $sw.ElapsedMilliseconds }
-@{result=$result; closeRequested=$requested; elapsedMs=$exitMs; exitedOnOwnWithinWait=$own; forceRequested=$forceRequested; endedBy=$endedBy; processGoneBeforeWdioTeardown=$p.HasExited; wdioTeardownEnded=$(if ($p.HasExited) { $false } else { $null })} | ConvertTo-Json -Compress
+$gone = $p.HasExited
+$exitCode = $null
+if ($gone) {
+  if ($null -eq $exitMs) { $exitMs = $sw.ElapsedMilliseconds }
+  try { $exitCode = $p.ExitCode } catch { }
+}
+@{result=$result; closeRequested=$requested; elapsedMs=$exitMs; exitCode=$exitCode; exitedOnOwnWithinWait=$own; forceRequested=$forceRequested; endedBy=$endedBy; processGoneBeforeWdioTeardown=$gone; wdioTeardownEnded=$(if ($gone) { $false } else { $null })} | ConvertTo-Json -Compress
 `;
   const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf-8", timeout: 60000 });
-  const unavailable = { result: "error", closeRequested: null, elapsedMs: null, exitedOnOwnWithinWait: null, forceRequested: null, endedBy: "unknown", processGoneBeforeWdioTeardown: null, wdioTeardownEnded: null };
+  const unavailable = { result: "error", closeRequested: null, elapsedMs: null, exitCode: null, exitedOnOwnWithinWait: null, forceRequested: null, endedBy: "unknown", processGoneBeforeWdioTeardown: null, wdioTeardownEnded: null };
   try { return r.status === 0 ? JSON.parse(r.stdout) : unavailable; } catch { return unavailable; }
 }
 
@@ -1772,14 +1782,50 @@ async function stopPlayer() {
   const p = player;
   player = null;
   const status = () => ({ exitCode: p.exitCode, signal: p.signalCode });
+  // Node encodes a failed spawn as a negative libuv errno in exitCode.
+  // No player exited in that case; never report the errno as a process exit.
+  if (playerFailure === "player_spawn_failed") return { result: "spawn_failed", exitCode: null, signal: null };
   if (p.exitCode !== null || p.signalCode !== null) return { result: playerFailure ? "exited_early" : "already_exited", ...status() };
-  if (playerFailure === "player_spawn_failed") return { result: "spawn_failed", ...status() };
   plannedPlayerStop = true;
   if (specificPlayer) writeFileSync(playerStopPath, "");
   else p.kill();
   const deadline = Date.now() + 15000;
   while (p.exitCode === null && p.signalCode === null && Date.now() < deadline) await delay(100);
   return { result: p.exitCode !== null || p.signalCode !== null ? "stopped" : "still_running", ...status() };
+}
+
+let startClicked = false;
+let stopClicked = false;
+let captureReady = false;
+// DOM only: polling every IPC read at 250 ms would load the app while it stops.
+const captureDom = async () =>
+  (await browser.execute(() => {
+    const text = (document.querySelector(".workspace-switcher__state")?.textContent ?? "").trim();
+    const states: Record<string, string> = { Ready: "ready", "Live session": "live", "Loaded session": "loaded" };
+    return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length };
+  })) as unknown as { liveState: string; mountedSegments: number };
+
+/** Failure cleanup must not call the player-aware waitFor or playerPause. */
+async function stopCaptureBeforeClose(timeoutMs = 60000): Promise<boolean | null> {
+  if (!startClicked) return null;
+  if (captureReady) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!stopClicked) {
+      try {
+        const stop = await $('button[aria-label="Stop"]');
+        if (await stop.isExisting() && await stop.isEnabled()) {
+          await stop.click();
+          stopClicked = true;
+        }
+      } catch { /* The control may not be usable after a failed Start. */ }
+    }
+    try {
+      if ((await captureDom()).liveState === "ready") return true;
+    } catch { /* A lost session may not supply a usable Ready observation. */ }
+    await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+  }
+  return false;
 }
 
 interface Cluster { speaker: string; label: string; spans: number; state: string }
@@ -1857,7 +1903,10 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
 describe(`real session (${PHASE})`, () => {
   after(async () => {
     try { record("playerStop", await stopPlayer()); }
-    finally { record("appClose", closeAppNormally()); }
+    finally {
+      const captureStoppedBeforeClose = await stopCaptureBeforeClose();
+      record("appClose", { ...closeAppNormally(), captureStoppedBeforeClose });
+    }
   });
 
   if (PHASE === "live") {
@@ -1920,20 +1969,15 @@ describe(`real session (${PHASE})`, () => {
       await start.waitForEnabled({ timeout: 30000 });
       assertPlayerAlive();
       const startAt = Date.now();
+      // A remote click may have taken effect even if its reply is lost.
+      startClicked = true;
       await start.click();
-      // DOM only: polling every IPC read at 250 ms would load the app while it stops.
-      const dom = async () =>
-        (await browser.execute(() => {
-          const text = (document.querySelector(".workspace-switcher__state")?.textContent ?? "").trim();
-          const states: Record<string, string> = { Ready: "ready", "Live session": "live", "Loaded session": "loaded" };
-          return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length };
-        })) as unknown as { liveState: string; mountedSegments: number };
-      const toLive = await waitFor(async () => (await dom()).liveState === "live", 60000, 250);
+      const toLive = await waitFor(async () => (await captureDom()).liveState === "live", 60000, 250);
       record("live", { msFromStart: toLive, audioCaptureFromS: (startAt - playbackAt) / 1000 });
       if (toLive === null) throw new Error("never reached Live session");
       const sessionId = (await browser.tauri.execute(({ core }) => core.invoke("get_session_id"))) as string;
       writeState({ sessionId });
-      const firstMs = await waitFor(async () => ((await dom()).mountedSegments ?? 0) > 0, 180000, 250);
+      const firstMs = await waitFor(async () => ((await captureDom()).mountedSegments ?? 0) > 0, 180000, 250);
       record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt });
 
       let named = false;
@@ -1967,11 +2011,15 @@ describe(`real session (${PHASE})`, () => {
       }
 
       // Stop: pass needs the strip back at Ready and the last live segment saved.
+      const stop = await $('button[aria-label="Stop"]');
       assertPlayerAlive();
       const stopAt = Date.now();
+      await stop.click();
+      stopClicked = true;
+      assertPlayerAlive();
       plannedPlayerStop = true;
-      await (await $('button[aria-label="Stop"]')).click();
-      const toReady = await waitFor(async () => (await dom()).liveState === "ready", 60000, 250);
+      const toReady = await waitFor(async () => (await captureDom()).liveState === "ready", 60000, 250);
+      captureReady = toReady !== null;
       record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000 });
       record("playerStop", await stopPlayer());
       for (const waitS of [5, 15, 30, 60, 120]) {
