@@ -27859,6 +27859,124 @@ mod tests {
         state
     }
 
+    // The isolated child either reaches the late wait or (on the old path)
+    // returns to the test. Keep the real I/O blocked until the first of those.
+    fn release_on_late(
+        code: &'static str,
+        release: std::sync::mpsc::Sender<()>,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (snapshot_taken, stop) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while !crate::test_log_capture::process_logs_contain(code) {
+                if !matches!(
+                    stop.recv_timeout(Duration::from_millis(10)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
+                }
+            }
+            let _ = release.send(());
+        });
+        (snapshot_taken, thread)
+    }
+
+    fn assert_late_codes(records: &[crate::test_log_capture::CapturedLog], step: &str, last: &str) {
+        let prefix = format!("shutdown.{step}.");
+        let codes: Vec<_> = records
+            .iter()
+            .filter_map(|r| r.message.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(codes, ["timeout", "late", last]);
+    }
+
+    #[test]
+    fn shutdown_late_writer_persists_queued_rows_before_return() {
+        crate::user_data::in_private_test_process(|| {
+            let (release, pause) = std::sync::mpsc::channel();
+            crate::persistence::START_WRITER_AFTER.set(Some(pause));
+            let state = AppState::new();
+            let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
+            {
+                let slot = state.transcript_writer.lock().unwrap();
+                for n in 0..25 {
+                    slot.as_ref().unwrap().append(&shutdown_test_row(n));
+                }
+            }
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            let (snapshot, worker) = release_on_late("shutdown.transcript_writer.late", release);
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            let rows = std::fs::read_to_string(path).unwrap();
+            drop(snapshot);
+            worker.join().unwrap();
+            let actual: Vec<_> = rows
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<crate::state::TranscriptSegment>(line)
+                        .unwrap()
+                        .id
+                })
+                .collect();
+            assert_eq!(actual, (0..25).map(|n| n.to_string()).collect::<Vec<_>>());
+            assert_late_codes(&logs.finish(), "transcript_writer", "late_done");
+        });
+    }
+
+    #[test]
+    fn shutdown_late_finalizer_completes_session_before_return() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let session = state.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            let (release, pause) = std::sync::mpsc::channel();
+            *crate::sessions::FINALIZE_AFTER.lock().unwrap() = Some(pause);
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            let (snapshot, worker) = release_on_late("shutdown.finalize.late", release);
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            let entry = crate::sessions::load_index()
+                .into_iter()
+                .find(|s| s.id == session)
+                .unwrap();
+            drop(snapshot);
+            worker.join().unwrap();
+            assert_eq!(entry.status, "complete");
+            assert!(entry.ended_at.is_some() && entry.duration_seconds.is_some());
+            assert_late_codes(&logs.finish(), "finalize", "late_done");
+        });
+    }
+
+    #[test]
+    fn shutdown_late_steps_share_one_unarmed_fallback() {
+        crate::user_data::in_private_test_process(|| {
+            let (release_writer, pause_writer) = std::sync::mpsc::channel();
+            crate::persistence::START_WRITER_AFTER.set(Some(pause_writer));
+            let state = AppState::new();
+            let (release_finalize, pause_finalize) = std::sync::mpsc::channel();
+            *crate::sessions::FINALIZE_AFTER.lock().unwrap() = Some(pause_finalize);
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            release_writer.send(()).unwrap();
+            release_finalize.send(()).unwrap();
+            let records = logs.finish();
+            assert_late_codes(&records, "transcript_writer", "abandoned");
+            assert_late_codes(&records, "finalize", "abandoned");
+            let timestamp = |code| records.iter().find(|r| r.message == code).unwrap().at;
+            assert!(
+                timestamp("shutdown.transcript_writer.abandoned")
+                    <= timestamp("shutdown.finalize.late")
+            );
+            let waited = timestamp("shutdown.finalize.abandoned")
+                - timestamp("shutdown.transcript_writer.late");
+            assert!(
+                (Duration::from_millis(850)..Duration::from_millis(1800)).contains(&waited),
+                "late waits took {waited:?}"
+            );
+        });
+    }
+
     fn shutdown_test_row(n: usize) -> crate::state::TranscriptSegment {
         crate::state::TranscriptSegment {
             id: n.to_string(),
