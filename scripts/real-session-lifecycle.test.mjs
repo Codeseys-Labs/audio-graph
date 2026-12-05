@@ -10,7 +10,6 @@ const driver = runbook.match(/<!-- kit: session\.e2e\.ts -->\n```ts\n([\s\S]*?)\
 const player = driver.slice(driver.indexOf("let player: ChildProcess"), driver.indexOf("\ninterface Cluster "));
 const close = driver.slice(driver.indexOf("function closeAppNormally()"), driver.indexOf("\nasync function waitFor"));
 const wait = driver.slice(driver.indexOf("async function waitFor("), driver.indexOf("\nasync function shellReady"));
-const scanner = runbook.match(/<!-- kit: logscan\.ts -->\n```ts\n([\s\S]*?)\n```\n/)[1];
 
 function dirFor(t) {
     const dir = mkdtempSync(join(tmpdir(), "ag-lifecycle-"));
@@ -292,31 +291,6 @@ console.log(JSON.stringify({timeout, close: observed}));
         processGoneBeforeWdioTeardown: null, wdioTeardownEnded: null});
 });
 
-test("each phase scanner counts only the three closed shutdown INFO templates", (t) => {
-    const dir = dirFor(t);
-    const log = join(dir, "fixture.log");
-    const timestamp = "2026-01-01 00:00:00.000";
-    const prefix = `[${timestamp} INFO  fixture]`;
-    const line = (msg) => `${prefix} ${msg}`;
-    const result = [];
-    for (const phase of ["live", "relaunch"]) {
-        writeFileSync(log, [
-            line("Graceful shutdown: begin"),
-            line("Graceful shutdown: transcript writer flushed=true"),
-            line("Graceful shutdown: transcript writer flushed=false"),
-            line("Graceful shutdown: transcript writer flushed=synthetic-private-CANARY"),
-            line("Graceful shutdown: begin extra"),
-            `[${timestamp} DEBUG fixture] Graceful shutdown: begin`,
-            ...(phase === "live" ? [line("Window close intercepted while capturing — hiding to tray (capture continues in the background)")] : []),
-        ].join("\n"));
-        result.push(runScript(t, scanner, [log, String(new Date(timestamp.replace(" ", "T")).getTime())]));
-    }
-    assert.deepEqual(result.map((r) => r.closeInfoCounts), [
-        { window_close_intercepted: 1, shutdown_begin: 1, transcript_writer_flush: 2 },
-        { window_close_intercepted: 0, shutdown_begin: 1, transcript_writer_flush: 2 },
-    ]);
-    assert.doesNotMatch(JSON.stringify(result), /synthetic-private-CANARY/);
-});
 test("summary lifecycle reducer preserves early exit and explicit phase attribution", (t) => {
     const dir = dirFor(t);
     const reducer = runbook.match(/bun -e '\n([\s\S]*?)\n    ' "\$RUNW\\evidence" \|\| \{ note "LIFECYCLE EVIDENCE FAILED"/)[1];

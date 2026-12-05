@@ -160,6 +160,11 @@ playing time in seconds, whether it has ended, and why (`stopped`,
 once more when it ends, from the playback thread itself, so a stuck call stops
 the count. A replace that fails is skipped; it never stops playback.
 
+The player and the default monitor learn that their owner has gone by polling
+the pipe on their standard input, never by reading it: a blocking read on the
+input pipe stalls any native library that inspects the standard handles while
+it loads, and it stopped the player from ever starting.
+
 - **Before Start.** The count must be above zero and rising between 3 and 8
   seconds after launch. One block fits in the output buffer even when the output
   never drains, so a single non-zero count is not enough. Otherwise the driver
@@ -266,8 +271,9 @@ commit any of them. Preserve the graded evidence until independent regrading.
 For fixture shutdown and chronology diagnostics, `inspect --run <run> --log
 <live-launch-log>` accepts the live launch's archived log in place, verifies its
 level counts and forced-drop marker against the kit's live log extract, and
-writes only `evidence/fixture-inspection.json`: flat and canonical row counts,
-first-final arrival-order decreases, and the three closed shutdown INFO counts.
+writes only `evidence/fixture-inspection.json`: flat and canonical row counts
+and first-final arrival-order decreases. The close of each launch is in
+`summary.json` (section 7, "Exit").
 
 A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
@@ -314,6 +320,19 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
+**Reconnect run only: the restart notice and one re-link**
+
+These steps happen at the forced reconnect, inside step 5, and again in the relaunch phase. Check i (section 7) grades them. They use the controls a person would use. No suggestion is confirmed or dismissed. Records hold counts, booleans, milliseconds and closed words; no speaker name or transcript text.
+
+1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). Then the reconnect is forced.
+2. **Notice and marker.** Up to 120 s for the restart notice in the page and a restart marker in the live transcript. `reconnectNotice` records whether each was seen, the milliseconds from the forced reconnect, and the marker count.
+3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. Before the click it records that speaker's rows after the marker, whether its label is `anonymous` or `named`, and the rows after the marker that already show the name. It clicks once and waits up to 30 s for **Undo** and for more rows after the marker to show the name. Recorded: `undoPresent`, focus (`undo`, `body` or `other`), rows with the name before and after, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
+4. **Undo.** Clicks **Undo** and waits up to 30 s. Recorded: whether Undo is gone, speaker cards before and after, focus (`card`, `panel`, `body` or `other`), and rows after the marker that still show the name.
+5. **Link again**, with the same quick link, so the session ends linked. Recorded: the final count.
+6. **After the relaunch**, on the Transcript lens: presses "Show N earlier segments" until a marker is in the page (at most 25 times), then records the marker count, whether the last marker's text equals `speakerIdentity.reconnect.reviewMarker` in the checkout's `en.json` (only that equality is recorded), the rows after it that show the name, and the numbers of quick links and restart notices in the page (reported).
+
+`reconnectLink.result` is `done`, `undo_missing`, `no_quick_link` (none within 120 s, as with only one speaker) or `no_test_name` (step 1 gave no name). `reconnectRelink.result` is `done`, `undo_missing` or `no_quick_link`. A page error ends the steps without costing the capture and records `reconnectInterfaceError` with the step: `rename`, `notice`, `link`, `undo`, `relink` or `review`. A player failure during them still ends the live phase. The identity panel is pinned at the `wide` tier; otherwise the driver opens the Speakers drawer and closes it afterwards. These waits delay the next samples by up to about eight minutes in the worst case.
+
 **Relaunch phase**
 
 1. Starts the same binary on the same data root, waits for the shell, installs the observer.
@@ -334,8 +353,11 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
-| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts |
+| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts. Each launch must also have closed cleanly by its exit codes ("Exit" below) |
 | h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. Reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
+| i. Restart notice and one re-link | Reconnect mode only; other modes read `not_applicable`. The notice and the marker are seen within 120 s. The link gives the name to more rows after the marker, a row before it keeps the name, and **Undo** is offered. Undo takes the name back off those rows and the second link puts it back. After the relaunch the transcript has a marker with the review text and at least one row after it with the name. Focus after link and Undo is reported, never graded. Seen notice and marker with `no_quick_link`, or no speaker to name, read `not_measured` |
+
+A full rehearsal of the speaker work ([#667](https://github.com/Codeseys-Labs/audio-graph/issues/667)) is a `reconnect` run on the rehearsal audio with every check from a to h passing and check i passing: "8 of 8 plus i". `not_measured` is not a pass; run it again with audio in which two speakers talk on both sides of the restart.
 
 **Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
 
@@ -349,7 +371,7 @@ The probe reads the eight §7.1 integers in `speaker_resolve_stats` alongside `s
 
 For a qualifying long run, verify two commitments by each speaker before and two after their rename within the captured audio. The pinned podcast has prior two-speaker and rename evidence, but it cannot qualify: on 2026-12-05 two independent readers found no commitments by either speaker in any of the four windows (see the [acceptance report](real-session-run-2026-12-05-goal3-acceptance.md)), so its Notes result is always `not_testable`; use the rehearsal for check c. For other audio, an operator can review the cut offline and check the counts against the recorded capture bounds and each rename's click-to-acknowledgement window in `checks.c.notesSpeakerRefs.corpus`. These times are relative to player launch. Time since player launch is not necessarily audio position. Fit the mapping against the actual audio before counting commitment windows, or independently bound the mapping error and report the margin to both edges of every relevant commitment-free band. If uncertainty reaches a band edge, do not qualify the counts. Count only commitments clearly on the relevant side of the rename window, using the speaker assigned to each run label. Save only counts to `<run>/private/corpus-coverage.json` as `{"before":[2,2],"after":[2,2]}` with actual counts in E1 Host, E1 Guest order, then recreate the summary. Missing or insufficient commitments leave the Notes result `not_testable` unless a violation was observed. The fixture counts are an operator observation and do not require an additional provider call.
 
-A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
+A check whose evidence is missing (no +120 s sample, no relaunch record or exit scan for g, no log scan for h) reads `not_testable`, never `pass`. When `run.live_failure` is set and no transcript row was ever seen, b and d read `not_testable`: there was nothing to diarize or to take notes from. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
 **Read `run.live_failure` first.** If it is not null the live phase ended early, and the `result` of checks b to h describes a run that was never completed, not the app. `checks.a.liveFailure` repeats the first such reason. For `player_not_advancing` and `player_stalled` the kit's playback failed, so check a is `not_testable` unless something else settles it.
 
@@ -365,7 +387,35 @@ A check whose evidence is missing (no +120 s sample, no relaunch record for g, n
 
 Null means not measured, never zero: no jobs, no discards to take a share of, no runtime read, no log scan or no INFO lines, and no late insertion for the gap statistics. A run with no transcript has no staleness rate.
 
-**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the three closed shutdown INFO templates in `closeInfoCounts` for each phase: intercepted close, shutdown begin and transcript writer flush (either Boolean result). These are diagnostic counts, not a grading threshold. It also counts the capture and pipeline lines of `captureFlow` and the `Projection stale discard` lines described above; both are numbers and closed words only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow` and the `Projection stale discard` lines described above; both are numbers and closed words only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+
+### Exit
+
+The app logs its close as fixed codes. `logscan.ts` counts each one per launch, whole message only, in `logLive.exit` and `logRelaunch.exit`:
+
+- `close.hidden_capturing`, `close.capturing_no_tray`, `close.exit_requested`, `close.hide_failed`;
+- `shutdown.begin`, `shutdown.exit`, `shutdown.exit.deadline`, `shutdown.watchdog_unavailable`, `shutdown.capture_ledger_uncertain`, `shutdown.capture_ledger_failed`;
+- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `capture`, `status`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
+- `shutdown.transcript_rows_unwritten count=<n>`, summed into `transcriptRowsUnwritten`;
+- `capture_stop.transcript_tail_unconfirmed`.
+
+Any other line starting `close.` or `shutdown.` is counted in `unknown_exit_code` (expected 0). It means the app gained a code the kit does not know: read the source before trusting the verdict. The offline tests fail when a step name or a code in `src-tauri/src` is unknown to the kit.
+
+`summary.json` has `exit.live` and `exit.relaunch`. Each holds `closeRequestedToBeginMs`, `beginToExitMs` and `closeRequestedToLastLineMs` (from log timestamps; null is "not measured", never zero), `shutdownExitSeen`, `timeoutSteps`, `failedSteps`, `absentSteps`, `deadline` and `watchdogUnavailable` (counts), `lateCodes` (per step), `transcriptRowsUnwritten`, `transcriptTailUnconfirmed`, `unknown_exit_code`, every code's count, and `driverClose` (what the driver observed). A launch with no log scan, or a log with neither these codes nor any INFO line, is not measured. A launch with no such line that the driver did not close reads `not_testable` too.
+
+Check g grades both launches, on top of its other conditions. `checks.g.exitFailures` names what failed:
+
+| Reason | Meaning |
+|---|---|
+| `exit_codes_missing` | The driver closed the app (`graceful` or `timeout`) and the log has INFO lines but no `close.` or `shutdown.` line |
+| `exit_deadline` | `shutdown.exit.deadline`: the 20 s watchdog ended the process. A late save it cut off has no outcome line; that is this failure, not a second one |
+| `exit_not_reached` | `shutdown.begin` with neither `shutdown.exit` nor `shutdown.exit.deadline` |
+| `late_save_failed` | Any `.late_failed` |
+| `late_save_abandoned` | Any `.abandoned` |
+| `transcript_rows_unwritten` | A positive unwritten row count |
+| `writer_step_failed` | `transcript_writer`, `transcript_event_writer` or `projection_event_writer` `.failed` |
+
+Reported, not graded: a `.timeout` followed by `shutdown.exit`, a `.late` followed by `.late_done`, `.absent` on a writer step, any other step's `.failed` (`graph_save` and `finalize` included; they are in `failedSteps`) and `capture_stop.transcript_tail_unconfirmed`.
 
 Queries over the scrubbed metrics, if you need more than the summary:
 
@@ -404,6 +454,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - Up to and including that run, the Transcript lens's `loadMs` also counted the first-segment step (at least 2 s of scrolling and waiting). Now it stops when the lens is loaded, so it reads about 2 s lower for the same load.
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
 - Up to 2026-12-05 the kit clicked Start 3 s after launching the player, kept capturing with no first transcript, and sampled `capture` and `pipeline` stage counts that are always zero. One run captured for 25 minutes from a hung player. Now the explicit route requires progress, a missing first transcript ends the live phase, and those two counts are gone.
+- Up to 2026-12-05 the kit counted three shutdown INFO templates and graded no part of the close, and had no check i. Now it counts the app's exit codes, check g fails on an unclean close, and a `reconnect` run drives the restart notice and one re-link.
 
 ## Offline kit tests
 
@@ -416,9 +467,12 @@ bun run verify:fast
 ```
 
 They run the kit's own code against a stand-in app, player, device and log; they
-play and record nothing. Several read `src-tauri/src` and fail when a log line or
-the list of staleness codes there no longer matches what the kit counts. CI does
-not run them: run them after any change to the kit or to those lines.
+play and record nothing. Several read `src-tauri/src` and fail when a log line,
+an exit code or the list of staleness codes there no longer matches what the kit
+counts; others read the speaker panel and transcript components and their English
+strings. The player helper's tests need Python 3.10+, and the owner watcher's run
+on Windows only, one of them under Git Bash. CI does not run these tests: run them
+after any change to the kit or to those lines.
 
 ## Appendix: kit files
 
@@ -912,8 +966,18 @@ def owner_gone(max_seconds=None):
     gone = threading.Event()
 
     def watch():
+        # Poll. A blocking read holds the pipe's lock, and a native library that
+        # inspects the standard handles while it loads then waits for it forever.
         try:
-            os.read(0, 1)  # The owner holds stdin open and never writes to it.
+            import ctypes
+            import msvcrt
+
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(0))
+            peek = ctypes.WinDLL("kernel32").PeekNamedPipe
+            waiting = ctypes.c_ulong(0)
+            # The owner holds stdin open and never writes to it.
+            while peek(handle, None, 0, None, ctypes.byref(waiting), None) and not waiting.value:
+                time.sleep(0.2)
         finally:
             gone.set()
 
@@ -1770,7 +1834,7 @@ async function firstSegmentAccess(sessionId: string) {
   return { saved, mountedBefore, presses, stopped, mounted: now.mounted, firstSavedMounted: now.firstSavedMounted, controlLeft: now.control };
 }
 
-async function reviewLenses(sessionId: string): Promise<void> {
+async function reviewLenses(sessionId: string, onTranscript?: () => Promise<void>): Promise<void> {
   await (await $("#workspace-tab-sessions")).click();
   const row = await $(`[data-testid="session-select-${sessionId}"]`);
   await row.waitForDisplayed({ timeout: 30000 });
@@ -1793,6 +1857,7 @@ async function reviewLenses(sessionId: string): Promise<void> {
     if (extra.access) s = await lensState(lens);
     const state = s.state === "loading" ? "timeout" : s.state;
     record("lens", { lens, ...s, state, loadMs, ...extra });
+    if (lens === "transcript" && state === "loaded") await onTranscript?.();
   }
 }
 
@@ -2133,6 +2198,265 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
   }, renamed);
 }
 
+// ── The restart notice and one re-link through the interface (reconnect) ───
+// Speaker labels stay in this process and in the private state. Records hold
+// counts, booleans, milliseconds and closed words.
+const IDENTITY_PANEL = 'section[aria-label="Speaker identity"]';
+const LIVE_LOG = '[role="log"]';
+const REVIEW_LOG = "#sessions-lens-panel-transcript";
+// Used only when the run's own naming step has not named the largest speaker.
+const KIT_NAME = "Kit Speaker A";
+
+/** One entry of the transcript in display order: a restart marker or a row. */
+interface Item { marker: boolean; id: string | null; label: string | null }
+/** Rows before and after the last restart marker. A marker is not a row. */
+function aroundMarker(items: Item[]) {
+  const last = items.reduce((at, item, i) => (item.marker ? i : at), -1);
+  const rows = (list: Item[]) => list.filter((item) => !item.marker);
+  return {
+    markers: items.length - rows(items).length,
+    before: rows(last < 0 ? items : items.slice(0, last)),
+    after: last < 0 ? [] : rows(items.slice(last + 1)),
+  };
+}
+const labelled = (rows: Item[], label: string) => rows.filter((row) => row.label === label).length;
+/** Whether a row from before the restart still shows the name; null if it left the page. */
+function stillShows(items: Item[], id: string | null, name: string): boolean | null {
+  const row = id === null ? undefined : items.find((item) => item.id === id);
+  return row ? row.label === name : null;
+}
+interface QuickLink { index: number; speaker: string; accessible: string }
+/** The quick link to the name whose speaker has the most rows after the marker. */
+function pickQuickLink(links: QuickLink[], after: Item[], name: string): (QuickLink & { rows: number }) | null {
+  return links.filter((link) => link.accessible.startsWith(`Same as ${name}: link `))
+    .map((link) => ({ ...link, rows: labelled(after, link.speaker) }))
+    .sort((x, y) => y.rows - x.rows)[0] ?? null;
+}
+
+async function transcriptItems(root: string): Promise<Item[]> {
+  return (await browser.execute((sel: string) =>
+    Array.from(document.querySelectorAll(`${sel} [data-testid="speaker-restart-marker"], ${sel} [data-segment-id]`))
+      // biome-ignore lint/suspicious/noExplicitAny: WebView element
+      .map((el: any) => ({
+        marker: el.getAttribute("data-testid") === "speaker-restart-marker",
+        id: el.getAttribute("data-segment-id"),
+        label: (el.querySelector(".ag-label")?.textContent ?? "").trim() || null,
+      })), root)) as unknown as Item[];
+}
+async function identityState() {
+  return (await browser.execute((panel: string) => {
+    const el = document.activeElement;
+    const focus = !el || el === document.body ? "body"
+      : el.getAttribute("data-testid") === "speaker-link-undo" ? "undo"
+        : el.matches(`${panel} li[data-cluster-key]`) ? "card"
+          : el.matches(panel) ? "panel" : "other";
+    const undo = document.querySelector(`${panel} [data-testid="speaker-link-undo"]`);
+    return {
+      notice: Boolean(document.querySelector('[data-testid="speaker-restart-notice"]')),
+      cards: document.querySelectorAll(`${panel} li[data-cluster-key]`).length,
+      undo: Boolean(undo),
+      // The panel moves focus only once the edit is over and Undo is enabled.
+      busy: Boolean(undo?.disabled),
+      focus,
+      links: Array.from(document.querySelectorAll(`${panel} [data-testid="speaker-quick-link"]`))
+        // biome-ignore lint/suspicious/noExplicitAny: WebView element
+        .map((button: any, index: number) => ({
+          index,
+          speaker: button.closest("li[data-cluster-key]")?.getAttribute("aria-label") ?? "",
+          accessible: button.getAttribute("aria-label") ?? "",
+        })),
+    };
+  }, IDENTITY_PANEL)) as unknown as { notice: boolean; cards: number; undo: boolean; busy: boolean; focus: string; links: QuickLink[] };
+}
+/** The panel is pinned at the wide tier; otherwise it is in the Speakers drawer. */
+async function openIdentityPanel(): Promise<"pinned" | "drawer" | null> {
+  const shown = async () => (await $(IDENTITY_PANEL)).isDisplayed().catch(() => false);
+  if (await shown()) return "pinned";
+  const trigger = await $(".shell-drawer-trigger--aside button");
+  if (!(await trigger.isExisting())) return null;
+  await trigger.click();
+  return (await waitFor(shown, 10000, 250)) === null ? null : "drawer";
+}
+async function closeSpeakersDrawer(): Promise<void> {
+  const close = await $('button[aria-label="Close speakers panel"]');
+  if (await close.isExisting()) await close.click();
+}
+async function pressQuickLink(index: number): Promise<void> {
+  const button = (await $$(`${IDENTITY_PANEL} [data-testid="speaker-quick-link"]`))[index];
+  await button.waitForEnabled({ timeout: 10000 });
+  await button.click();
+}
+
+/**
+ * The name the re-link uses. When the run's naming step already renamed the
+ * largest speaker, through this panel, that name is used and nothing is renamed
+ * again: a second rename would take check c's name away. Otherwise the speaker
+ * with the most spans is renamed here, through the same controls.
+ */
+async function renameForReconnect(sessionId: string): Promise<{ result: string; name: string | null; by: string | null }> {
+  const list = () => browser.tauri.execute(async ({ core }, sid: string) =>
+    await core.invoke("list_session_speaker_clusters", { sessionId: sid }), sessionId) as unknown as Promise<SpeakerCluster[]>;
+  const confirmed = async (name: string) => (await list()).some((c) => c.label === name && c.state === "user_confirmed");
+  const slot0 = (readState().renameTargets as RenameTarget[] | undefined)?.some((t) => t.slot === 0);
+  if (slot0 && await confirmed(LABELS[0])) return { result: "done", name: LABELS[0], by: "run_label" };
+  const none = (result: string) => ({ result, name: null, by: null });
+  if (!(await openIdentityPanel())) return none("control_missing");
+  if ((await waitFor(async () => (await identityState()).cards > 0, 60000, 1000)) === null) return none("no_speaker");
+  const largest = [...(await list())].sort((x, y) => y.span_count - x.span_count)[0];
+  if (!largest) return none("no_speaker");
+  const key = [largest.cluster.provider, largest.cluster.timeline_id, largest.cluster.speaker_id].join(":");
+  const card = await $(`${IDENTITY_PANEL} li[data-cluster-key="${key}"]`);
+  const rename = await card.$("button=Rename");
+  if (!(await rename.isExisting())) return none("control_missing");
+  await rename.click();
+  const input = await card.$("input");
+  const save = await card.$("button=Save name");
+  if (!(await input.isExisting()) || !(await save.isExisting())) return none("control_missing");
+  await input.clearValue();
+  await input.setValue(KIT_NAME);
+  await save.click();
+  let saved = false;
+  await waitFor(async () => (saved = await confirmed(KIT_NAME)), 30000, 1000);
+  return saved ? { result: "done", name: KIT_NAME, by: "kit_name" } : none("refused");
+}
+
+/** Steps after the forced reconnect. Each wait is bounded; each result is recorded. */
+async function relinkThroughInterface(name: string | null, forcedAt: number, step: (name: string) => void): Promise<void> {
+  step("notice");
+  await openIdentityPanel();
+  let noticeMs: number | null = null;
+  let markerMs: number | null = null;
+  let markers = 0;
+  await waitFor(async () => {
+    const { notice } = await identityState();
+    markers = aroundMarker(await transcriptItems(LIVE_LOG)).markers;
+    if (notice) noticeMs ??= Date.now() - forcedAt;
+    if (markers > 0) markerMs ??= Date.now() - forcedAt;
+    return noticeMs !== null && markerMs !== null;
+  }, Math.max(0, forcedAt + 120000 - Date.now()), 1000);
+  record("reconnectNotice", { noticeSeen: noticeMs !== null, noticeMs, markerSeen: markerMs !== null, markerMs, markers });
+  if (name === null) {
+    record("reconnectLink", { result: "no_test_name" });
+    return;
+  }
+
+  step("link");
+  let items: Item[] = [];
+  let pick: ReturnType<typeof pickQuickLink> = null;
+  const look = async () => {
+    const state = await identityState();
+    items = await transcriptItems(LIVE_LOG);
+    pick = pickQuickLink(state.links, aroundMarker(items).after, name);
+    return state;
+  };
+  // Prefer a speaker that already has a row after the marker.
+  await waitFor(async () => (await look(), (pick?.rows ?? 0) > 0), 120000, 1000);
+  await look();
+  const chosen = pick as ReturnType<typeof pickQuickLink>;
+  if (!chosen) {
+    record("reconnectLink", { result: "no_quick_link" });
+    return;
+  }
+  const around = aroundMarker(items);
+  const rowsBefore = labelled(around.after, name);
+  const witness = around.before.filter((row) => row.label === name).at(-1)?.id ?? null;
+  const before = {
+    labelCategory: /^Speaker \d+$/.test(chosen.speaker) ? "anonymous" : "named",
+    speakerRows: chosen.rows,
+    rowsBefore,
+  };
+  await pressQuickLink(chosen.index);
+  let state = await identityState();
+  let rowsAfter = rowsBefore;
+  const follow = async () => {
+    state = await identityState();
+    items = await transcriptItems(LIVE_LOG);
+    rowsAfter = labelled(aroundMarker(items).after, name);
+  };
+  await waitFor(async () => (await follow(), state.undo && !state.busy && rowsAfter > rowsBefore), 30000, 500);
+  record("reconnectLink", {
+    result: state.undo ? "done" : "undo_missing",
+    ...before,
+    rowsAfter,
+    undoPresent: state.undo,
+    focusAfterLink: ["undo", "body"].includes(state.focus) ? state.focus : "other",
+    beforeMarkerKept: stillShows(items, witness, name),
+  });
+  if (!state.undo) return;
+
+  step("undo");
+  const cardsBefore = state.cards;
+  await (await $(`${IDENTITY_PANEL} [data-testid="speaker-link-undo"]`)).click();
+  await waitFor(async () => (await follow(), !state.undo && state.cards > cardsBefore && rowsAfter <= rowsBefore), 30000, 500);
+  const rowsAfterUndo = rowsAfter;
+  record("reconnectUndo", {
+    undoGone: !state.undo,
+    cardsBefore,
+    cardsAfter: state.cards,
+    focusAfterUndo: ["card", "panel", "body"].includes(state.focus) ? state.focus : "other",
+    rowsAfter: rowsAfterUndo,
+  });
+
+  step("relink");
+  // The same link again, so the session ends linked: what the relaunch reads.
+  const same: QuickLink[] = [];
+  await waitFor(async () => {
+    same.push(...(await identityState()).links.filter((link) => link.accessible === chosen.accessible));
+    return same.length > 0;
+  }, 30000, 1000);
+  if (!same.length) {
+    record("reconnectRelink", { result: "no_quick_link", rowsAfter: rowsAfterUndo });
+    return;
+  }
+  await pressQuickLink(same[0].index);
+  await waitFor(async () => (await follow(), state.undo && !state.busy && rowsAfter > rowsAfterUndo), 30000, 500);
+  record("reconnectRelink", { result: state.undo ? "done" : "undo_missing", rowsAfter });
+}
+
+/** Run one interface step. It never costs the capture; a player failure still ends it. */
+async function interfaceStep<T>(first: string, work: (step: (name: string) => void) => Promise<T>): Promise<T | null> {
+  let at = first;
+  try {
+    return await work((name) => { at = name; });
+  } catch {
+    assertPlayerAlive();
+    record("reconnectInterfaceError", { step: at });
+    return null;
+  } finally {
+    await closeSpeakersDrawer().catch(() => {});
+  }
+}
+
+/** In review: show earlier rows up to a marker, then read what the saved session shows. */
+async function reviewRestart(name: string | null): Promise<void> {
+  const { speakerIdentity } = JSON.parse(readFileSync(join(required("RS_CHECKOUT"), "src", "i18n", "locales", "en.json"), "utf-8"));
+  let items = await transcriptItems(REVIEW_LOG);
+  let presses = 0;
+  while (aroundMarker(items).markers === 0 && presses < SHOW_EARLIER_MAX_PRESSES) {
+    const more = await $(`${REVIEW_LOG} [data-testid="transcript-window-notice"] button`);
+    if (!(await more.isExisting())) break;
+    const mounted = items.length;
+    await more.click();
+    presses += 1;
+    if ((await waitFor(async () => (items = await transcriptItems(REVIEW_LOG)).length > mounted, 10000, 100)) === null) break;
+  }
+  const around = aroundMarker(items);
+  const page = (await browser.execute((root: string, expected: string) => {
+    const markers = document.querySelectorAll(`${root} [data-testid="speaker-restart-marker"]`);
+    return {
+      textEqual: markers.length > 0 && (markers[markers.length - 1].textContent ?? "").trim() === expected,
+      quickLinks: document.querySelectorAll('[data-testid="speaker-quick-link"]').length,
+      notices: document.querySelectorAll('[data-testid="speaker-restart-notice"]').length,
+    };
+  }, REVIEW_LOG, speakerIdentity.reconnect.reviewMarker as string)) as unknown as { textEqual: boolean; quickLinks: number; notices: number };
+  record("reconnectReview", {
+    markers: around.markers,
+    namedAfterMarker: name === null ? null : labelled(around.after, name),
+    presses,
+    ...page,
+  });
+}
+
 describe(`real session (${PHASE})`, () => {
   after(async () => {
     try { record("playerStop", await stopPlayer()); }
@@ -2227,6 +2551,11 @@ describe(`real session (${PHASE})`, () => {
         const minutes = (Date.now() - startAt) / 60000;
         if (FORCE_RECONNECT_AT_MIN > 0 && !reconnectRequested && minutes >= FORCE_RECONNECT_AT_MIN) {
           reconnectRequested = true;
+          // A name confirmed before the restart, for the re-link after it.
+          const renamed = await interfaceStep("rename", () => renameForReconnect(sessionId));
+          record("reconnectRename", { renameBeforeReconnect: renamed?.result ?? "control_missing", testName: renamed?.by ?? null });
+          writeState({ reconnectName: renamed?.name ?? null });
+          const forcedAt = Date.now();
           const accepted = await browser.tauri.execute(async ({ core }) => {
             try {
               await core.invoke("force_deepgram_reconnect");
@@ -2236,6 +2565,9 @@ describe(`real session (${PHASE})`, () => {
             }
           });
           record("forcedReconnect", { accepted, sinceStartS: minutes * 60 });
+          if (accepted) {
+            await interfaceStep("notice", (step) => relinkThroughInterface(renamed?.name ?? null, forcedAt, step));
+          }
         }
         const clusters = (Array.isArray(s.clusters) ? s.clusters : []) as Cluster[];
         const eligible = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).length;
@@ -2283,7 +2615,11 @@ describe(`real session (${PHASE})`, () => {
       const notesSpeakerRefs = await notesEvidence(sessionId);
       record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph, notesSpeakerRefs,
         saved: s.saved, sameSavedOrderAsStop: s.sameSavedOrderAsStop });
-      await reviewLenses(sessionId);
+      const name = (readState().reconnectName as string | null | undefined) ?? null;
+      // A reconnect run also reads the restart marker in review.
+      await reviewLenses(sessionId, Number(process.env.RS_FORCE_RECONNECT_AT_MIN) > 0
+        ? async () => { await interfaceStep("review", () => reviewRestart(name)); }
+        : undefined);
       record("done");
     });
   }
@@ -2318,12 +2654,46 @@ const LINE = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{3}) (TRACE|DEBUG|INFO|WAR
 const bump = (o: Record<string, number>, k: string) => {
   o[k] = (o[k] ?? 0) + 1;
 };
-const CLOSE_INFO: [string, RegExp][] = [
-  ["window_close_intercepted", /^Window close intercepted while capturing — hiding to tray \(capture continues in the background\)$/],
-  ["shutdown_begin", /^Graceful shutdown: begin$/],
-  ["transcript_writer_flush", /^Graceful shutdown: transcript writer flushed=(?:true|false)$/],
+// The fixed codes the app logs while it closes, from src-tauri/src/lib.rs and
+// shutdown.rs, and the one Stop logs from commands.rs. A line is one code, whole.
+const EXIT_STEPS = [
+  "pre_exit_analytics",
+  "capture",
+  "status",
+  "transcript_producers",
+  "transcript_writer",
+  "transcript_event_writer",
+  "projection_event_writer",
+  "autosave_join",
+  "graph_save",
+  "finalize",
+  "card_summary",
+  "analytics",
 ];
-const closeInfoCounts = Object.fromEntries(CLOSE_INFO.map(([code]) => [code, 0]));
+// Every step may log every one of these, so that a step gaining the late codes
+// graph_save has needs no change here.
+const STEP_OUTCOMES = ["done", "timeout", "failed", "absent", "late", "late_done", "late_failed", "abandoned"];
+const EXIT_CODES = [
+  "close.hidden_capturing",
+  "close.capturing_no_tray",
+  "close.exit_requested",
+  "close.hide_failed",
+  "shutdown.begin",
+  "shutdown.exit",
+  "shutdown.exit.deadline",
+  "shutdown.watchdog_unavailable",
+  "shutdown.capture_ledger_uncertain",
+  "shutdown.capture_ledger_failed",
+  "capture_stop.transcript_tail_unconfirmed",
+];
+const STEP_CODE = new RegExp(`^shutdown\\.(${EXIT_STEPS.join("|")})\\.(${STEP_OUTCOMES.join("|")})$`);
+const ROWS_UNWRITTEN = /^shutdown\.transcript_rows_unwritten count=(\d{1,15})$/;
+const exitCodes: Record<string, number> = {};
+// First time each end of a duration was logged.
+const exitAt: Record<string, number> = {};
+let unknownExitCodes = 0;
+let rowsUnwritten = 0;
+let lastMs: number | null = null;
 // Did audio flow from the capture into the pipeline? The pipeline creates its
 // resampler when the first chunk that needs one arrives.
 const CAPTURE_FLOW: [string, RegExp][] = [
@@ -2418,8 +2788,17 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   for (const [code, pattern] of CAPTURE_FLOW) {
     if (pattern.test(msg)) bump(captureFlow, code);
   }
-  if (level === "INFO") for (const [code, pattern] of CLOSE_INFO) {
-    if (pattern.test(msg)) bump(closeInfoCounts, code);
+  lastMs = atMs;
+  const unwritten = msg.match(ROWS_UNWRITTEN);
+  const exitCode = unwritten ? "shutdown.transcript_rows_unwritten"
+    : EXIT_CODES.includes(msg) || STEP_CODE.test(msg) ? msg : null;
+  if (exitCode) {
+    bump(exitCodes, exitCode);
+    exitAt[exitCode] ??= atMs;
+    if (unwritten) rowsUnwritten += Number(unwritten[1]);
+  } else if (/^(close|shutdown)\./.test(msg)) {
+    // A renamed or new code shows up here instead of vanishing.
+    unknownExitCodes += 1;
   }
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
   if (msg === "Deepgram test hook: forced reconnect") {
@@ -2473,6 +2852,17 @@ const notesWriter = {
   totals: jobsWithDiagnostics > 0 ? writerTotals : null,
   repairsSuspended: repairsSuspended ? true : jobsWithDiagnostics > 0 && jobsWithDiagnostics === notesMovementLines ? false : null,
 };
+// Null means an end was not logged: not measured, never zero.
+const msBetween = (from: number | undefined, to: number | null | undefined) =>
+  from === undefined || to === null || to === undefined ? null : to - from;
+const exit = {
+  codes: exitCodes,
+  unknown_exit_code: unknownExitCodes,
+  transcriptRowsUnwritten: rowsUnwritten,
+  closeRequestedToBeginMs: msBetween(exitAt["close.exit_requested"], exitAt["shutdown.begin"]),
+  beginToExitMs: msBetween(exitAt["shutdown.begin"], exitAt["shutdown.exit"]),
+  closeRequestedToLastLineMs: msBetween(exitAt["close.exit_requested"], lastMs),
+};
 const staleDiscards = {
   lines: staleLines,
   malformed: staleMalformed,
@@ -2485,7 +2875,7 @@ const staleDiscards = {
 };
 console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
-  projectionProblemsBefore, projectionProblemsAfter, closeInfoCounts, captureFlow, staleDiscards }, null, 2));
+  projectionProblemsBefore, projectionProblemsAfter, exit, captureFlow, staleDiscards }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -2618,6 +3008,9 @@ const by: Record<string, { segments: number; seconds: number }> = last?.transcri
 const total = Object.values(by).reduce((s, v) => s + v.seconds, 0) || 1;
 const shares = Object.fromEntries(Object.entries(by).map(([k, v]) => [k, { ...v, share: +((100 * v.seconds) / total).toFixed(1) }]));
 const b = { labels: Object.keys(by).length, shares };
+// A run the kit ended before any row says nothing about speakers or notes:
+// checks b and d are then not testable, and check a is the one that fails.
+const neverCaptured = (json("run.json")?.live_failure ?? liveFailure) !== null && !sawRows;
 
 // c. Speaker identification
 const names = live.filter((r) => r.kind === "nameResult");
@@ -2796,6 +3189,61 @@ const gOk =
   g.graphLensCounts.nodes === e.materializedNodes &&
   Object.values(sameAfterRelaunch ?? {}).every(Boolean);
 
+// Exit: the app's fixed close codes, per launch. Graded with check g.
+const WRITER_STEPS = ["transcript_writer", "transcript_event_writer", "projection_event_writer"];
+function launchExit(log: Rec | null, rows: Rec[]) {
+  const driverClose: string | null = one(rows, "appClose")?.result ?? null;
+  const scan = log?.exit ?? null;
+  const codes: Record<string, number> = scan?.codes ?? {};
+  const anyLine = scan !== null && (scan.unknown_exit_code > 0 || Object.keys(codes).some((k) => /^(close|shutdown)\./.test(k)));
+  // With no such line and no INFO line either, the saved log level may have hidden them.
+  const measured = scan !== null && (anyLine || (log?.levels?.INFO ?? 0) > 0);
+  const n = (code: string) => codes[code] ?? 0;
+  const stepsWith = (outcome: string) => Object.keys(codes)
+    .flatMap((k) => k.match(new RegExp(`^shutdown\\.([a-z_]+)\\.${outcome}$`))?.[1] ?? []).sort();
+  const lateCodes: Record<string, Record<string, number>> = {};
+  for (const [code, times] of Object.entries(codes)) {
+    const late = code.match(/^shutdown\.([a-z_]+)\.(late|late_done|late_failed|abandoned)$/);
+    if (late) (lateCodes[late[1]] ??= {})[late[2]] = times;
+  }
+  // Everything else about a close is reported and not graded.
+  const failures = !measured ? [] : ([
+    // The driver closed this launch and the app logged nothing about it.
+    [!anyLine && (driverClose === "graceful" || driverClose === "timeout"), "exit_codes_missing"],
+    [n("shutdown.exit.deadline") > 0, "exit_deadline"],
+    // The watchdog ending the process is why shutdown.exit is missing: one failure.
+    [n("shutdown.begin") > 0 && n("shutdown.exit") + n("shutdown.exit.deadline") === 0, "exit_not_reached"],
+    [stepsWith("late_failed").length > 0, "late_save_failed"],
+    [stepsWith("abandoned").length > 0, "late_save_abandoned"],
+    [(scan?.transcriptRowsUnwritten ?? 0) > 0, "transcript_rows_unwritten"],
+    [stepsWith("failed").some((step) => WRITER_STEPS.includes(step)), "writer_step_failed"],
+  ] as [boolean, string][]).filter(([failed]) => failed).map(([, reason]) => reason);
+  const seen = <T>(value: T) => (measured ? value : null);
+  return {
+    driverClose,
+    // A close nothing logged is not a pass, whoever ended the launch.
+    result: verdict(failures.length > 0 ? false : measured && anyLine ? true : null),
+    failures,
+    closeRequestedToBeginMs: scan?.closeRequestedToBeginMs ?? null,
+    beginToExitMs: scan?.beginToExitMs ?? null,
+    closeRequestedToLastLineMs: scan?.closeRequestedToLastLineMs ?? null,
+    shutdownExitSeen: seen(n("shutdown.exit") > 0),
+    timeoutSteps: seen(stepsWith("timeout")),
+    failedSteps: seen(stepsWith("failed")),
+    absentSteps: seen(stepsWith("absent")),
+    deadline: seen(n("shutdown.exit.deadline")),
+    watchdogUnavailable: seen(n("shutdown.watchdog_unavailable")),
+    lateCodes: seen(lateCodes),
+    transcriptRowsUnwritten: seen<number>(scan?.transcriptRowsUnwritten ?? 0),
+    transcriptTailUnconfirmed: seen(n("capture_stop.transcript_tail_unconfirmed")),
+    unknown_exit_code: seen<number>(scan?.unknown_exit_code ?? 0),
+    codes: seen(codes),
+  };
+}
+const logRelaunch = json("log-relaunch.json");
+const exit = { live: launchExit(logLive, live), relaunch: launchExit(logRelaunch, relaunch) };
+const exitOk = Object.values(exit).map((launch) => launch.result === "not_testable" ? null : launch.result === "pass");
+
 // h. Errors and stuck state
 const forcedReconnect = one(live, "forcedReconnect");
 const stages = last?.stages ?? {};
@@ -2807,7 +3255,7 @@ const h = {
   errorToasts,
   maxAlertsInSamples: maxAlerts,
   logLive,
-  logRelaunch: json("log-relaunch.json"),
+  logRelaunch,
   forcedReconnect: runInfo?.mode === "reconnect"
     ? { accepted: forcedReconnect?.accepted ?? false, observed: logLive?.forcedReconnects ?? null }
     : null,
@@ -2822,6 +3270,51 @@ const hOk =
   (h.forcedReconnect === null || (h.forcedReconnect.accepted && h.forcedReconnect.observed === 1 && logLive?.reconnectAttempts > 0)) &&
   (logLive?.levels?.ERROR ?? 0) === 0;
 
+// i. The restart notice and one re-link through the interface (reconnect only)
+/** Verdict of check i from the records of the interface steps. Focus is not graded. */
+function interfaceVerdict(
+  mode: unknown,
+  { rename, notice, link, undo, relink, review }: Record<string, Rec | undefined>,
+): string {
+  if (mode !== "reconnect") return "not_applicable";
+  if (!notice) return "not_testable";
+  if (!notice.noticeSeen || !notice.markerSeen) return "fail";
+  // One speaker, or none to name: no fault of the app, so no verdict on it.
+  if (link?.result === "no_quick_link") return "not_measured";
+  if (link?.result === "no_test_name") {
+    return rename?.renameBeforeReconnect === "no_speaker" ? "not_measured" : "not_testable";
+  }
+  if (!link) return "not_testable";
+  const offered = link.undoPresent === true;
+  return verdict(allObserved([
+    link.rowsAfter > link.rowsBefore,
+    link.beforeMarkerKept ?? null,
+    offered,
+    // Without Undo there was nothing to take back or put back.
+    !offered ? null : undo ? undo.rowsAfter <= link.rowsBefore : null,
+    !offered || !relink || !undo ? null : relink.rowsAfter > undo.rowsAfter,
+    !review ? null : review.markers > 0 && review.textEqual === true,
+    review?.namedAfterMarker === null || review?.namedAfterMarker === undefined ? null : review.namedAfterMarker > 0,
+  ]));
+}
+const without = (row: Rec | undefined) => {
+  if (!row) return null;
+  const { kind, phase, at, t, ...rest } = row;
+  return rest;
+};
+const steps = {
+  rename: one(live, "reconnectRename"),
+  notice: one(live, "reconnectNotice"),
+  link: one(live, "reconnectLink"),
+  undo: one(live, "reconnectUndo"),
+  relink: one(live, "reconnectRelink"),
+  review: one(relaunch, "reconnectReview"),
+};
+const i = {
+  ...Object.fromEntries(Object.entries(steps).map(([name, row]) => [name, without(row)])),
+  errors: m.filter((r) => r.kind === "reconnectInterfaceError").map((r) => r.step),
+};
+
 console.log(
   JSON.stringify(
     {
@@ -2831,6 +3324,7 @@ console.log(
       audioReachedPipeline,
       playback,
       staleness,
+      exit,
       checks: {
         a: {
           // A waited-out first transcript is an observed failure of this check,
@@ -2840,13 +3334,20 @@ console.log(
               post(120), savedLastEnd, captureS, maxBackwardStarts)),
           ...a,
         },
-        b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
+        b: { result: verdict(neverCaptured ? null : Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },
         c: { result: verdict(cOk), ...c },
-        d: { result: verdict((d.notes ?? 0) > 0 && d.keptGrowing), ...d },
+        d: { result: verdict(neverCaptured ? null : (d.notes ?? 0) > 0 && d.keptGrowing), ...d },
         e: { result: verdict(e.keptGrowing), ...e },
         f: { result: verdict(needs(f.toReadyMs !== null && f.lastSegmentSaved === true, stop, post(120))), ...f },
-        g: { result: verdict(needs(gOk, post(120), relaunchRow)), ...g },
+        g: {
+          result: verdict(allObserved([needs(gOk, post(120), relaunchRow), ...exitOk])),
+          ...g,
+          exitFailures: { live: exit.live.failures, relaunch: exit.relaunch.failures },
+        },
         h: { result: verdict(needs(hOk, post(120), logLive)), ...h },
+        i: runInfo?.mode === "reconnect"
+          ? { result: interfaceVerdict(runInfo.mode, steps), ...i }
+          : { result: "not_applicable" },
       },
     },
     null,

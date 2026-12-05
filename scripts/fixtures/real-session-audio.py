@@ -77,6 +77,37 @@ if "match" in scenario:
 snap = str(Path(script).with_name("snapshot.json"))
 stop = str(Path(script).with_name("stop"))
 
+# The real owner watcher in a process whose standard input is what is under
+# test. It answers by exit code: nothing else of this process is read.
+owner = scenario.get("owner")
+if owner == "handle-query":
+    import ctypes
+
+    gone = audio.owner_gone()
+    if gone.wait(0.5):
+        os._exit(5)
+    returned = threading.Event()
+
+    def query():
+        # What a native library does while it loads: the older C runtime's
+        # fstat on standard input. It stalls behind a pending read on a pipe.
+        ctypes.CDLL("msvcrt")._fstat64(0, ctypes.create_string_buffer(128))
+        returned.set()
+
+    threading.Thread(target=query, daemon=True).start()
+    os._exit(0 if returned.wait(2) else 3)
+elif owner == "present":
+    gone = audio.owner_gone()
+    if gone.wait(0.7):
+        os._exit(5)  # gone while the owner is still there
+    Path(script).with_name("ready").touch()
+    if not gone.wait(8):
+        os._exit(3)
+    Path(script).with_name("gone-at").write_text(str(time.time() * 1000), encoding="utf-8")
+    os._exit(0)
+elif owner == "absent":
+    os._exit(0 if audio.owner_gone().wait(1) else 3)
+
 
 def command(args):
     output = io.StringIO()
@@ -116,9 +147,10 @@ for step in scenario.get("steps", ["validate"]):
             assert max_seconds == 7200
             return start_watch(max_seconds=0.05)
 
-        # Model an open pipe that never returns EOF, independently of the runner's stdin.
-        with patch.object(os, "read", side_effect=lambda *_: threading.Event().wait()), \
-             patch.object(audio, "owner_gone", short_watch):
+        # An owner pipe that stays open and silent, independently of the runner's stdin.
+        held, kept_open = os.pipe()
+        os.dup2(held, 0)
+        with patch.object(audio, "owner_gone", short_watch):
             if scenario.get("blocked"):
                 audio.default_readback = lambda _: threading.Event().wait()
             rows.append(command(["monitor", snap, stop]))
