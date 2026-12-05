@@ -99,41 +99,43 @@ mod source_separation_fixtures;
 #[cfg(test)]
 pub(crate) mod test_log_capture;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use state::AppState;
 use tauri::Manager;
 
-/// Budget for joining the graph-autosave daemon during graceful shutdown. The
-/// loop polls its stop flag every ~500ms, so this only has to cover one poll
-/// tick plus one in-flight save; kept short so a wedged fs write can't hang the
-/// quit — an un-flushed tail is acceptable, a hung quit is not.
-const AUTOSAVE_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+mod shutdown;
+use shutdown::{Outcome, run_step};
 
-/// Per-writer flush budget at exit. Mirrors the rotation shutdown budget in
-/// [`crate::state`]; on timeout the writer thread is left detached (it exits on
-/// its own when the disk unsticks) rather than blocking the quit.
-const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Budget for the bounded Sentry flush on `RunEvent::ExitRequested` (the
-/// window-close path that fires before the terminal `Exit`). Short so it can't
-/// stall the quit if the network is wedged — an unsent tail is acceptable, a
-/// hung close is not; the `Exit` handler still gets its own (longer) flush.
-const SENTRY_EXIT_REQUEST_FLUSH_TIMEOUT: Duration = Duration::from_millis(1000);
+const STEP_BUDGET: Duration = Duration::from_secs(1);
+const CLOSE_BUDGET: Duration = Duration::from_secs(20);
+const WRITER_JOIN: Duration = Duration::from_secs(3);
+const WAIT_MARGIN: Duration = Duration::from_millis(100);
+// One pass: pre-exit analytics 1.1 + capture 1 + status 0.5 + producers 1.1
+// + three writers 9.3 + join/save 1.5/2.5 + finalize 1 + cards 0.5 = 18.5 s.
+// Terminal analytics overlaps the pass. Normally 1.5 s remains for framework
+// teardown. A late graph save may use all remaining time under the 20 s watchdog.
+const AUTOSAVE_JOIN_BUDGET: Duration = Duration::from_millis(1500);
+const GRAPH_SAVE_BUDGET: Duration = Duration::from_millis(2500);
+const LATE_SAVE_FALLBACK: Duration = Duration::from_secs(1);
+const DISPLAY_STEP_BUDGET: Duration = Duration::from_millis(500);
 
 /// Cheap `Arc` clones of the shared [`AppState`] fields the graceful-shutdown
 /// teardown needs. Captured before `app_state` is moved into `.manage(...)` and
 /// owned by the `move` `RunEvent` closure so teardown can run without a live
 /// `State<'_, AppState>` handle at Exit.
 struct ShutdownHandles {
+    exit_deadline: Arc<shutdown::ExitDeadline>,
+    display_transcript_write_misses: Arc<AtomicU64>,
     session_id: Arc<RwLock<String>>,
     autosave_stop: Arc<AtomicBool>,
     graph_autosave_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     knowledge_graph: Arc<Mutex<crate::graph::temporal::TemporalKnowledgeGraph>>,
     transcript_buffer: Arc<RwLock<std::collections::VecDeque<state::TranscriptSegment>>>,
     transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
+    transcript_producers: Arc<crate::persistence::TranscriptProducers>,
     transcript_event_writer: Arc<Mutex<Option<crate::persistence::TranscriptEventWriter>>>,
     projection_event_writer: Arc<Mutex<Option<crate::persistence::ProjectionEventWriter>>>,
     capture_manager: Arc<Mutex<crate::audio::AudioCaptureManager>>,
@@ -145,12 +147,15 @@ struct ShutdownHandles {
 impl ShutdownHandles {
     fn new(state: &AppState) -> Self {
         Self {
+            exit_deadline: Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET)),
+            display_transcript_write_misses: state.display_transcript_write_misses.clone(),
             session_id: state.session_id.clone(),
             autosave_stop: state.autosave_stop.clone(),
             graph_autosave_thread: state.graph_autosave_thread.clone(),
             knowledge_graph: state.knowledge_graph.clone(),
             transcript_buffer: state.transcript_buffer.clone(),
             transcript_writer: state.transcript_writer.clone(),
+            transcript_producers: state.transcript_producers.clone(),
             transcript_event_writer: state.transcript_event_writer.clone(),
             projection_event_writer: state.projection_event_writer.clone(),
             capture_manager: state.capture_manager.clone(),
@@ -161,23 +166,7 @@ impl ShutdownHandles {
     }
 }
 
-/// Bounded, best-effort graceful teardown run once from `RunEvent::Exit`.
-///
-/// Order matters:
-///  1. Flip every "mode active" running flag to false so worker/audio threads
-///     wind their loops down and stop producing new state.
-///  2. Signal the autosave daemon to stop and join it (bounded), so there is no
-///     concurrent writer for the session graph file...
-///  3. ...then perform ONE final synchronous graph save. A clean File→Quit
-///     otherwise loses up to ~30s of derived-graph state to the missed tick.
-///  4. Flush + shut down the transcript / event / projection writers (bounded
-///     per writer) so a clean quit gets the same durable flush a rotation does.
-///  5. Flush the Sentry transport (bounded) — `static` guards don't `Drop` at
-///     normal termination, so this is the intentional flush-at-quit hook.
-///
-/// Every step is individually timeout-bounded; the function NEVER blocks the
-/// exit indefinitely, even on a wedged disk or network.
-fn stop_captures_and_close_movement(h: &ShutdownHandles) {
+fn stop_captures_and_close_movement(h: &ShutdownHandles) -> Outcome {
     // Capture ends here, so, as on every other end, the projection coverage
     // check is cancelled first: verification installs and dispatches nothing
     // from now on.
@@ -188,121 +177,185 @@ fn stop_captures_and_close_movement(h: &ShutdownHandles) {
     let capture_was_published = h
         .status
         .read(|status| status.capture_state().phase == crate::events::CapturePhase::Running);
-    let (stopped_sources, uncertain_start) = {
-        let mut manager = h.capture_manager.lock().unwrap_or_else(|p| p.into_inner());
-        let stopped = manager.stop_all();
-        crate::commands::publish_capture_state(&h.status, &manager, |_| false);
-        (stopped, manager.take_uncertain_capture_start())
-    };
+    let mut manager = h.capture_manager.lock().unwrap_or_else(|p| p.into_inner());
+    let uncertain_start = manager.take_uncertain_capture_start();
+    let mut outcome = Outcome::Done;
+    manager.stop_all_after_signal(|had_sources| {
+        // Every source has been signalled. Record closure before a slow join
+        // can use up the capture step's deadline.
+        outcome = close_capture_movement(h, uncertain_start, capture_was_published || had_sources);
+    });
+    crate::commands::publish_capture_state(&h.status, &manager, |_| false);
+    outcome
+}
+
+fn close_capture_movement(
+    h: &ShutdownHandles,
+    uncertain_start: Option<String>,
+    was_active: bool,
+) -> Outcome {
     let privacy_mode = match h.app_settings.read() {
         Ok(settings) => settings.privacy_mode,
         Err(poisoned) => poisoned.into_inner().privacy_mode,
     };
     // A start whose CaptureStarted append reported failure published
     // nothing, but its row may have landed: close it if it did.
+    let mut outcome = Outcome::Done;
     if let Some(session_id) = uncertain_start
         && crate::commands::close_unmatched_capture_start(&session_id, privacy_mode).is_err()
     {
-        log::error!("Graceful shutdown: failed to resolve an uncertain capture start");
+        outcome = Outcome::Failed;
+        log::error!("shutdown.capture_ledger_uncertain");
     }
-    if !capture_was_published && stopped_sources.is_empty() {
-        return;
+    if !was_active {
+        return outcome;
     }
 
     let session_id = match h.session_id.read() {
         Ok(session_id) => session_id.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
-    if let Err(error) = crate::commands::append_capture_lifecycle_movement_for(
+    if crate::commands::append_capture_lifecycle_movement_for(
         &session_id,
         privacy_mode,
         crate::persistence::DataMovementEventType::CaptureStopped,
-    ) {
-        log::error!("Graceful shutdown: failed to close capture movement ledger: {error}");
+    )
+    .is_err()
+    {
+        outcome = Outcome::Failed;
+        log::error!("shutdown.capture_ledger_failed");
     }
+    outcome
 }
 
-fn graceful_shutdown(h: &ShutdownHandles) {
-    log::info!("Graceful shutdown: begin");
-
-    // 1. Stop every rsac worker through its per-handle stop signal before
-    // clearing UI/runtime flags. `is_capturing` alone is not observed by those
-    // workers. Close the durable capture lifecycle while writers are still
-    // available so a clean quit never leaves Review evidence permanently open.
-    stop_captures_and_close_movement(h);
-
-    // Wind down remaining worker/audio threads: the snapshot that says
-    // nothing runs also clears the mode-active flags their loops poll.
-    h.status.publish(|status| {
-        status.end_transcription();
-        *status.realtime_mut() = crate::events::RealtimeModes::default();
-    });
-
-    // 2. Signal the autosave daemon to stop, then join it (bounded) so the
-    // final save below is the sole writer for the session graph file.
-    h.autosave_stop.store(true, Ordering::SeqCst);
-    let autosave_handle = match h.graph_autosave_thread.lock() {
-        Ok(mut g) => g.take(),
-        Err(poisoned) => poisoned.into_inner().take(),
+fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
+    log::info!("shutdown.begin");
+    // The budget includes acquiring every slot and lock inside the step.
+    // Timed-out workers keep ownership of their resources until process exit.
+    let step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
+        let handles = handles.clone();
+        run_step(name, budget, move || work(&handles))
     };
-    if let Some(handle) = autosave_handle {
-        // JoinHandle::join has no timeout in std; join on a watchdog thread and
-        // wait on a bounded channel so a wedged tick can't hang the quit. On
-        // timeout the thread is left detached (it exits on its own next poll).
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        if std::thread::Builder::new()
-            .name("autosave-join".to_string())
-            .spawn(move || {
-                let _ = handle.join();
-                let _ = done_tx.send(());
-            })
-            .is_ok()
-        {
-            let joined = done_rx.recv_timeout(AUTOSAVE_JOIN_TIMEOUT).is_ok();
-            log::info!(
-                "Graceful shutdown: autosave thread joined={} (timeout_ms={})",
-                joined,
-                AUTOSAVE_JOIN_TIMEOUT.as_millis()
-            );
+    handles.autosave_stop.store(true, Ordering::SeqCst);
+    let analytics = shutdown::start_step("analytics", Duration::from_secs(2) + WAIT_MARGIN, || {
+        Outcome::analytics(crate::analytics::flush_on_exit())
+    });
+    step("capture", STEP_BUDGET, stop_captures_and_close_movement);
+    step("status", DISPLAY_STEP_BUDGET, |h| {
+        h.status.publish(|status| {
+            status.end_transcription();
+            *status.realtime_mut() = crate::events::RealtimeModes::default();
+        });
+        Outcome::Done
+    });
+    step("transcript_producers", STEP_BUDGET + WAIT_MARGIN, |h| {
+        if h.transcript_producers.wait_for_drain(None, STEP_BUDGET) {
+            Outcome::Done
+        } else {
+            Outcome::Timeout
+        }
+    });
+    // Producers may overrun. Always close the writer and persist everything it accepted.
+    step(
+        "transcript_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.transcript_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    step(
+        "transcript_event_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.transcript_event_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    step(
+        "projection_event_writer",
+        WRITER_JOIN + WAIT_MARGIN,
+        |h| match take_writer(&h.projection_event_writer) {
+            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            None => Outcome::Absent,
+        },
+    );
+    step(
+        "autosave_join",
+        AUTOSAVE_JOIN_BUDGET,
+        |h| match take_writer(&h.graph_autosave_thread) {
+            Some(handle) => match handle.join() {
+                Ok(()) => Outcome::Done,
+                Err(_) => Outcome::Failed,
+            },
+            None => Outcome::Done,
+        },
+    );
+    // Both graph writers serialize on the graph mutex. A late or panicked
+    // periodic worker must never suppress the final snapshot.
+    let (saved, completion) = std::sync::mpsc::channel();
+    let h = handles.clone();
+    let graph = run_step("graph_save", GRAPH_SAVE_BUDGET, move || {
+        let ok = crate::persistence::autosave_final_save(
+            &h.session_id,
+            &h.knowledge_graph,
+            &h.transcript_buffer,
+        );
+        let _ = saved.send(ok);
+        if ok { Outcome::Done } else { Outcome::Failed }
+    });
+    step("finalize", STEP_BUDGET, |h| {
+        let session = h
+            .session_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if crate::sessions::finalize_session(&session).is_ok() {
+            Outcome::Done
+        } else {
+            Outcome::Failed
+        }
+    });
+    step("card_summary", DISPLAY_STEP_BUDGET, |h| {
+        let current_sid = h
+            .session_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if log_session_card_summary_best_effort(&current_sid, false) {
+            Outcome::Done
+        } else {
+            Outcome::Failed
+        }
+    });
+    analytics.finish();
+    if graph == Outcome::Timeout {
+        log::warn!("shutdown.graph_save.late");
+        // Wait for the SAME save, including any in-progress atomic rename or
+        // index update. With a watchdog only that watchdog may cut it short.
+        use std::sync::mpsc::RecvTimeoutError;
+        let result = if handles.exit_deadline.is_armed() {
+            completion
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            completion.recv_timeout(LATE_SAVE_FALLBACK)
+        };
+        match result {
+            Ok(true) => log::info!("shutdown.graph_save.late_done"),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                log::error!("shutdown.graph_save.late_failed")
+            }
+            Err(RecvTimeoutError::Timeout) => log::warn!("shutdown.graph_save.abandoned"),
         }
     }
-
-    // 3. One final synchronous graph save + stats refresh (best-effort,
-    // bounded by the single fs write inside). Safe: the autosave thread is
-    // gone, so this is the only writer for the session graph file.
-    crate::persistence::autosave_final_save(
-        &h.session_id,
-        &h.knowledge_graph,
-        &h.transcript_buffer,
-    );
-
-    // 4. Flush + shut down the persistence writers (bounded per writer). Take
-    // the owned writer out of its slot so `shutdown_with_timeout` can consume
-    // it; the slot is left `None` (we are exiting, nothing respawns).
-    if let Some(writer) = take_writer(&h.transcript_writer) {
-        let flushed = writer.shutdown_with_timeout(WRITER_SHUTDOWN_TIMEOUT);
-        log::info!("Graceful shutdown: transcript writer flushed={}", flushed);
+    let missing = handles
+        .display_transcript_write_misses
+        .load(Ordering::SeqCst);
+    if missing > 0 {
+        log::warn!("shutdown.transcript_rows_unwritten count={missing}");
     }
-    if let Some(writer) = take_writer(&h.transcript_event_writer) {
-        let flushed = writer.shutdown_with_timeout(WRITER_SHUTDOWN_TIMEOUT);
-        log::info!(
-            "Graceful shutdown: transcript event writer flushed={}",
-            flushed
-        );
-    }
-    if let Some(writer) = take_writer(&h.projection_event_writer) {
-        let flushed = writer.shutdown_with_timeout(WRITER_SHUTDOWN_TIMEOUT);
-        log::info!(
-            "Graceful shutdown: projection event writer flushed={}",
-            flushed
-        );
-    }
-
-    // 5. Flush the Sentry transport (bounded; no-op when analytics is off).
-    let sentry_flushed = crate::analytics::flush_on_exit();
-    log::info!("Graceful shutdown: sentry flushed={}", sentry_flushed);
-
-    log::info!("Graceful shutdown: complete");
+    log::info!("shutdown.exit");
 }
 
 /// Log the [`card_telemetry`] per-session card summary (deliverable c) for
@@ -325,21 +378,22 @@ fn graceful_shutdown(h: &ShutdownHandles) {
 /// to fail louder than a debug log, and that debug log intentionally carries
 /// no interpolated data (not the session id, not the error) so it stays
 /// outside the `card_telemetry` seam without needing to route through it.
-pub(crate) fn log_session_card_summary_best_effort(session_id: &str) {
+pub(crate) fn log_session_card_summary_best_effort(session_id: &str, include_id: bool) -> bool {
     use crate::persistence::LocalMemoryRepository;
-    let cards = crate::persistence::FileMemoryRepository::user_data()
-        .load_live_assist_cards(session_id)
-        .unwrap_or_else(|_| {
-            log::debug!("card_telemetry: live-assist card summary read failed; degrading to empty");
-            Vec::new()
-        });
+    let Ok(cards) =
+        crate::persistence::FileMemoryRepository::user_data().load_live_assist_cards(session_id)
+    else {
+        log::debug!("card_telemetry.summary_read_failed");
+        return false;
+    };
     let mut counts = crate::card_telemetry::SessionCardCounts::default();
     for card in &cards {
         counts.record(&card.proposal.kind, card.proposal.confidence);
     }
     if counts.total() > 0 {
-        crate::card_telemetry::log_session_summary(session_id, &counts);
+        crate::card_telemetry::log_session_summary(include_id.then_some(session_id), &counts);
     }
+    true
 }
 
 /// Take the owned writer out of a `Arc<Mutex<Option<W>>>` slot, recovering from
@@ -453,16 +507,10 @@ pub fn run() {
         }
     }
 
-    // Capture the session_id handle for the shutdown finalizer. At Exit,
-    // we read the CURRENT session (may differ from `initial_session_id` if
-    // the user rotated via `new_session_cmd`).
-    let session_id_handle = app_state.session_id.clone();
-
-    // Capture the handles the graceful-shutdown teardown needs BEFORE
-    // `app_state` is moved into `.manage(...)`. The `RunEvent::Exit` closure is
-    // `move`, so it owns these clones. All are cheap `Arc` clones of the shared
-    // state (see [`crate::state::AppState`]).
-    let shutdown = ShutdownHandles::new(&app_state);
+    let shutdown = Arc::new(ShutdownHandles::new(&app_state));
+    let capturing = app_state.is_capturing.clone();
+    let exit_deadline = shutdown.exit_deadline.clone();
+    let close_deadline = exit_deadline.clone();
 
     let builder = tauri::Builder::default()
         // BUG-3: single-instance guard MUST be the first plugin registered
@@ -507,33 +555,33 @@ pub fn run() {
         // best-effort (log-and-continue), so if it FAILED there is no way to
         // reopen/stop/quit a hidden window — hiding would make the app vanish
         // mid-capture. No tray → the close proceeds normally instead.
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let capturing = window
-                    .try_state::<AppState>()
-                    .map(|state| state.is_capturing.read().map(|g| *g).unwrap_or(false))
-                    .unwrap_or(false);
-                #[cfg(desktop)]
-                let tray_available = window
-                    .app_handle()
-                    .tray_by_id(crate::tray::TRAY_ID)
-                    .is_some();
-                #[cfg(not(desktop))]
-                let tray_available = false;
-                if capturing && tray_available {
-                    api.prevent_close();
-                    let _ = window.hide();
-                    log::info!(
-                        "Window close intercepted while capturing — hiding to tray \
-                         (capture continues in the background)"
-                    );
-                } else if capturing {
-                    log::warn!(
-                        "Window close while capturing but no tray is available — \
-                         letting the close proceed (hiding would leave no way to \
-                         reopen/stop/quit)"
-                    );
-                }
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && cfg!(desktop)
+                && window.label() == "main"
+            {
+                // Both branches own the close: either preserve the capturing
+                // window, or explicitly request process exit from Tauri.
+                api.prevent_close();
+                shutdown::main_window_close(
+                    &capturing,
+                    || {
+                        #[cfg(desktop)]
+                        {
+                            window
+                                .app_handle()
+                                .tray_by_id(crate::tray::TRAY_ID)
+                                .is_some()
+                        }
+                        #[cfg(not(desktop))]
+                        {
+                            false
+                        }
+                    },
+                    || window.hide().is_ok(),
+                    || window.app_handle().exit(0),
+                    &close_deadline,
+                );
             }
         })
         .setup(|app| {
@@ -649,44 +697,15 @@ pub fn run() {
         .invoke_handler(app_invoke_handler())
         .build(tauri::generate_context!())
         .expect("error while building AudioGraph")
-        .run(move |_app_handle, event| {
-            match event {
-                // `ExitRequested` fires FIRST on the normal window-X close path
-                // (before the terminal `Exit`) and, crucially, on paths where
-                // `Exit` may never be observed cleanly. Get a bounded, non-close
-                // Sentry flush in here so an opted-in user's buffered events
-                // (e.g. the startup ping) get on the wire before the OS tears the
-                // process down. This is a FLUSH, not a close — it must not break
-                // the runtime OFF-toggle path — and it is a no-op when analytics
-                // is disabled. Belt-and-suspenders with the `Exit` flush below;
-                // we do NOT prevent the exit here.
-                tauri::RunEvent::ExitRequested { .. } => {
-                    let flushed = crate::analytics::flush(SENTRY_EXIT_REQUEST_FLUSH_TIMEOUT);
-                    log::info!("ExitRequested: sentry pre-exit flushed={}", flushed);
-                }
-                // On clean shutdown: run the bounded graceful teardown (stop the
-                // autosave daemon + one final save, flush the transcript/event/
-                // projection writers, wind down worker threads, flush Sentry),
-                // THEN mark the session complete. Best-effort throughout: if the
-                // process is killed instead we rely on register_session()'s
-                // "crashed" detection on the next launch. `Exit` is the terminal,
-                // non-vetoable event, so the durable teardown hangs off it.
-                tauri::RunEvent::Exit => {
-                    graceful_shutdown(&shutdown);
-
-                    let current_sid = match session_id_handle.read() {
-                        Ok(g) => g.clone(),
-                        Err(poisoned) => poisoned.into_inner().clone(),
-                    };
-                    if let Err(e) = crate::sessions::finalize_session(&current_sid) {
-                        log::warn!("Failed to finalize session {}: {}", current_sid, e);
-                    } else {
-                        log::info!("Session {} finalized on exit", current_sid);
-                    }
-                    log_session_card_summary_best_effort(&current_sid);
-                }
-                _ => {}
+        .run(move |_app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { .. } => {
+                exit_deadline.arm();
+                run_step("pre_exit_analytics", STEP_BUDGET + WAIT_MARGIN, || {
+                    Outcome::analytics(crate::analytics::flush(STEP_BUDGET))
+                });
             }
+            tauri::RunEvent::Exit => graceful_shutdown(&shutdown),
+            _ => {}
         });
 }
 
@@ -997,9 +1016,7 @@ mod shutdown_tests {
             "the summary line must be gated on a nonzero total:\n{body}"
         );
         assert!(
-            body.contains(
-                "card_telemetry: live-assist card summary read failed; degrading to empty"
-            ),
+            body.contains("card_telemetry.summary_read_failed"),
             "the load-error debug line must be the fixed, content-free string:\n{body}"
         );
     }

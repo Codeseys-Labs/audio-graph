@@ -279,8 +279,7 @@ pub fn flush(timeout: Duration) -> bool {
 /// The client guard lives in a `static OnceLock` and Rust does NOT run `Drop`
 /// for `static`s at normal termination, so buffered analytics events are not
 /// guaranteed to flush on exit on their own. This is the intentional
-/// flush-at-quit hook the `RunEvent::Exit` / `RunEvent::ExitRequested` handlers
-/// call so an opted-in user's last buffered events (e.g. a late error) get a
+/// flush-at-quit hook the terminal `RunEvent::Exit` handler calls so an opted-in user's last buffered events (e.g. a late error) get a
 /// bounded chance to leave the machine.
 ///
 /// A no-op when analytics is disabled / never inited (no live client), so it is

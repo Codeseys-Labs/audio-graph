@@ -1569,6 +1569,8 @@ function clearSamplePreviewState() {
     asrPartial: null,
     asrSpanRevisions: [],
     diarizationSpanRevisions: [],
+    observedSpeakerRestarts: null,
+    hiddenSpeakerRestarts: null,
     sessionTimeline: null,
     sessionTimelineTotalCount: null,
     sessionTimelineLoading: false,
@@ -1649,6 +1651,8 @@ function sessionViewReset(state: AudioGraphStore): Partial<AudioGraphStore> {
     asrPartial: null,
     asrSpanRevisions: [],
     diarizationSpanRevisions: [],
+    observedSpeakerRestarts: null,
+    hiddenSpeakerRestarts: null,
     sessionTimeline: null,
     sessionTimelineTotalCount: null,
     sessionTimelineLoading: false,
@@ -2285,6 +2289,8 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
   asrPartial: null,
   asrSpanRevisions: [],
   diarizationSpanRevisions: [],
+  observedSpeakerRestarts: null,
+  hiddenSpeakerRestarts: null,
   sessionTimeline: null,
   sessionTimelineTotalCount: null,
   sessionTimelineLoading: false,
@@ -4671,6 +4677,7 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       if (isStale()) return null;
       set((state) => ({
         ...exitSamplePreviewState(state.samplePreviewActive),
+        observedSpeakerRestarts: null,
         transcriptSegments: loaded.transcript,
         // The live graph snapshot only — the richer materialized graph is a
         // separate Graph-lens fetch (seed audio-graph-4fa5 deliverable a).

@@ -20,7 +20,7 @@ use tauri::Emitter;
 /// field of the snapshot and is written only by [`StatusAuthority::publish`].
 #[derive(Clone)]
 pub struct TruthFlags {
-    pub is_capturing: Arc<RwLock<bool>>,
+    pub is_capturing: Arc<AtomicBool>,
     pub is_transcribing: Arc<AtomicBool>,
     pub is_gemini_active: Arc<RwLock<bool>>,
     pub is_converse_active: Arc<RwLock<bool>>,
@@ -36,12 +36,12 @@ impl TruthFlags {
         // Capturing through stopping: the workers keep capturing until the
         // teardown joins them, so the window still hides to the tray and no
         // rotation starts before the capture is idle.
-        write(
-            &self.is_capturing,
+        self.is_capturing.store(
             matches!(
                 status.capture_state().phase,
                 CapturePhase::Running | CapturePhase::Stopping
             ),
+            Ordering::SeqCst,
         );
         self.is_transcribing
             .store(status.transcription().is_some(), Ordering::SeqCst);

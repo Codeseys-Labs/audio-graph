@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { diarizationSpan } from "../session/reviewTestUtils";
 import { useAudioGraphStore } from "../store";
 import type {
   AsrPartialEvent,
@@ -79,8 +80,10 @@ function resetStore(
   overrides: Partial<ReturnType<typeof useAudioGraphStore.getState>> = {},
 ) {
   useAudioGraphStore.setState({
+    observedSpeakerRestarts: null,
     samplePreviewActive: false,
     transcriptSegments: [],
+    diarizationSpanRevisions: [],
     asrPartial: null,
     sessionTranscriptEvents: [],
     transcriptSeekTarget: null,
@@ -197,6 +200,103 @@ function cleanupAndRender(segments: TranscriptSegment[]) {
 describe("LiveTranscript", () => {
   beforeEach(() => {
     resetStore();
+  });
+
+  it("places one ordinary marker before restarted speech and keeps it through a relabel", () => {
+    const rows = makeSegments(4);
+    rows[1].source_id = "other";
+    const spans = rows.map((row, i) => ({
+      ...diarizationSpan(row.id, "n", "Anonymous"),
+      source_id: row.source_id,
+      connection_number: i === 0 ? 0 : 1,
+    }));
+    resetStore({
+      transcriptSegments: [...rows].reverse(),
+      diarizationSpanRevisions: spans,
+    });
+    render(<LiveTranscript />);
+    const log = screen.getByRole("log");
+    const marker = screen.getByTestId("speaker-restart-marker");
+    expect(log).toContainElement(marker);
+    expect(marker.nextElementSibling).toHaveAttribute(
+      "data-segment-id",
+      rows[2].id,
+    );
+    expect(marker).not.toHaveAttribute("tabindex");
+    expect(marker).not.toHaveAttribute("role");
+    expect(marker).not.toHaveAttribute("aria-live");
+    expect(marker).not.toHaveFocus();
+    act(() =>
+      useAudioGraphStore.getState().addDiarizationSpanRevision({
+        ...spans[2],
+        revision_number: 2,
+        speaker_label: "Confirmed",
+      }),
+    );
+    expect(screen.getByTestId("speaker-restart-marker")).toBe(marker);
+    expect(marker.nextElementSibling).toHaveTextContent("Confirmed");
+    // Losing the baseline row must neither move the marker nor create another.
+    act(() =>
+      useAudioGraphStore.setState({ transcriptSegments: rows.slice(2) }),
+    );
+    expect(screen.getByTestId("speaker-restart-marker")).toBe(marker);
+    act(() =>
+      useAudioGraphStore.setState({ transcriptSegments: rows.slice(3) }),
+    );
+    expect(screen.queryByTestId("speaker-restart-marker")).toBeNull();
+  });
+
+  it("remembers an observed restart across remounts until the live session changes", () => {
+    const rows = makeSegments(2);
+    const spans = rows.map((row, index) => ({
+      ...diarizationSpan(row.id, "n", "Anonymous"),
+      connection_number: index,
+    }));
+    resetStore({ transcriptSegments: rows, diarizationSpanRevisions: spans });
+    const view = render(<LiveTranscript />);
+    expect(screen.getByTestId("speaker-restart-marker")).toHaveTextContent(
+      "open Speakers",
+    );
+    act(() =>
+      useAudioGraphStore.setState({ transcriptSegments: rows.slice(1) }),
+    );
+    view.unmount();
+    render(<LiveTranscript />);
+    expect(
+      screen.getByTestId("speaker-restart-marker").nextElementSibling,
+    ).toHaveAttribute("data-segment-id", rows[1].id);
+    // Even reusing that row's id in another session cannot inherit the boundary.
+    act(() => {
+      const store = useAudioGraphStore.getState();
+      store.setPipelineStatus({
+        ...store.pipelineStatus,
+        revision: store.pipelineStatus.revision + 1,
+        session: { id: "next", epoch: store.pipelineStatus.session.epoch + 1 },
+      });
+      useAudioGraphStore.setState({
+        transcriptSegments: rows.slice(1),
+        diarizationSpanRevisions: spans.slice(1),
+      });
+    });
+    expect(screen.queryByTestId("speaker-restart-marker")).toBeNull();
+  });
+
+  it.each([
+    ["deepgram", 0],
+    ["deepgram", undefined],
+    ["another-provider", 0],
+  ] as const)("omits the marker for %s with connection %s", (provider, connection_number) => {
+    const rows = makeSegments(2);
+    resetStore({
+      transcriptSegments: rows,
+      diarizationSpanRevisions: rows.map((row) => ({
+        ...diarizationSpan(row.id, "n", "Anonymous"),
+        provider,
+        connection_number,
+      })),
+    });
+    render(<LiveTranscript />);
+    expect(screen.queryByTestId("speaker-restart-marker")).toBeNull();
   });
 
   it("renders the panel title and an aria-live log region", () => {

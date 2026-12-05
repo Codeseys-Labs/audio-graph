@@ -456,6 +456,10 @@ sentry = { version = "0.48.3", default-features = false, features = [
     "rustls",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+# A terminal close deadline must bypass potentially stalled atexit handlers.
+libc = "0.2"
+
 [dev-dependencies]
 libc = "0.2"
 tauri = { version = "2.11.0", features = ["test"] }
