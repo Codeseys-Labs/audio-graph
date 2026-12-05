@@ -59,9 +59,10 @@ test("records the speaker chips after revealing the earlier transcript rows", (t
 });
 
 function scan(kit, ev, lines, suffix = "live") {
-    const path = join(ev, "fixture.log");
-    writeFileSync(path, lines.join("\n"));
-    const stdout = execFileSync("bun", [join(kit, "logscan.ts"), path, "1"], { encoding: "utf8" });
+    const data = join(ev, "data-" + suffix);
+    mkdirSync(join(data, "logs"), { recursive: true });
+    writeFileSync(join(data, "logs", "audio-graph.log"), lines.join("\n"));
+    const stdout = execFileSync("bun", [join(kit, "logscan.ts"), data, "1"], { encoding: "utf8" });
     assert.equal(stdout.includes(canary), false);
     const report = JSON.parse(stdout);
     json(ev, "log-" + suffix + ".json", report);
@@ -79,7 +80,7 @@ const reconnecting = "[2026-11-29 12:00:00.000 WARN audio_graph_lib::speech] Dee
 // Import from the exact extracted driver. Re-evaluate the transpiled function
 // the way WebdriverIO does so an accidental dependency on driver scope fails.
 const invokeDriver = [
-    'import { readFileSync } from "node:fs";',
+    'import { appendFileSync, readFileSync } from "node:fs";',
     'import { webcrypto } from "node:crypto";',
     'globalThis.describe = () => {};',
     'globalThis.window = { crypto: webcrypto };',
@@ -87,19 +88,24 @@ const invokeDriver = [
     'const probe = new Function("return (" + collectNotesEvidence.toString() + ")")();',
     'const cases = JSON.parse(readFileSync(process.argv[3], "utf8"));',
     'const responses = await Promise.all(cases.map(({ bundle, artifact, args }) => probe({',
-    '  core: { invoke: async (cmd) => cmd === "export_session_bundle" ? bundle : artifact },',
+    '  core: { invoke: async (cmd) => { appendFileSync(process.argv[4], cmd + ","); return cmd === "export_session_bundle" ? bundle : artifact; } },',
     '}, args)));',
     'console.log(JSON.stringify(responses));',
 ].join("\n");
 
 function driverCases({ kit, ev, dir }, cases) {
     const driver = join(kit, "session.e2e.ts");
-    writeFileSync(driver, readFileSync(driver, "utf8") + "\nexport { collectNotesEvidence };\n");
+    const extracted = readFileSync(driver, "utf8");
+    const exported = "\nexport { collectNotesEvidence };\n";
+    // A second read of one kit must not export it twice.
+    if (!extracted.endsWith(exported)) writeFileSync(driver, extracted + exported);
     const launcher = join(kit, "fixture.mjs");
     writeFileSync(launcher, invokeDriver);
     const input = join(ev, "input.json");
     json(ev, "input.json", cases);
-    const output = execFileSync("bun", [launcher, driver, input], { encoding: "utf8", env: {
+    const calls = join(ev, "calls.txt");
+    writeFileSync(calls, "");
+    const output = execFileSync("bun", [launcher, driver, input, calls], { encoding: "utf8", env: {
         ...process.env, RS_PHASE: "fixture", RS_RUN: dir, RS_APP: "fixture",
     } });
     assert.equal(output.includes(canary), false);
@@ -297,6 +303,29 @@ test("a reconnect-smoke run is graded as a reconnect run but never qualifies the
     assert.equal(checks.c.notesSpeakerRefs.result, "not_testable");
     assert.deepEqual(checks.h.forcedReconnect, { accepted: true, observed: 1 });
     assert.equal(checks.h.result, "pass");
+});
+
+// The late re-link reads the notes during the capture: the export alone, and the
+// same count of the linked speaker's label as the full read gives.
+test("the count-only read reads the export alone and counts the same notes", (t) => {
+    const kit = extractedKit(t);
+    const linked = () => {
+        const value = fixture();
+        value.bundle.notes.notes.push({ id: "f", provenance: { prompt_id: "projection_patch_v2" }, title: "Speaker 3", body: "Speaker 3 agreed" });
+        value.args.linked = "deepgram:mic:0";
+        return value;
+    };
+    const full = linked();
+    const [a] = driverCases(kit, [full]);
+    assert.equal(readFileSync(join(kit.ev, "calls.txt"), "utf8"), "export_session_bundle,load_session_notes_artifacts_cmd,");
+    const only = linked();
+    Object.assign(only.args, { countOnly: true, targets: [], key: [] });
+    const [b] = driverCases(kit, [only]);
+    assert.equal(readFileSync(join(kit.ev, "calls.txt"), "utf8"), "export_session_bundle,");
+    // Notes "e" and "f" show the label of the speaker whose key is linked.
+    assert.equal(a.evidence.notesShowingLinkedLabel, 2);
+    assert.equal(b.evidence.notesShowingLinkedLabel, 2);
+    assert.equal(b.digest, null);
 });
 
 test("logscan captures only numeric Notes diagnostics and the closed suspension message", (t) => {
