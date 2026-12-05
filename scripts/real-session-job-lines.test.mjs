@@ -233,7 +233,8 @@ test("the provider codes, status classes and apply codes are the source's", () =
     same(list("STATUS_CLASSES"), [...strings(between(diagnostic, "pub enum RuntimeStatusClass =>", "\n    }\n")), "none"], "status classes");
     const speech = text("../src-tauri/src/speech/mod.rs");
     const arms = between(speech, "let error_code = match &error {", "log::warn!(");
-    same(list("APPLY_CODES"), strings(arms), "apply codes");
+    // "none" there belongs to the cause and the operation, never to the code.
+    same(list("APPLY_CODES"), strings(arms).filter((code) => code !== "none"), "apply codes");
 });
 
 // The causes, outcomes and line formats arrive with the app change that writes
@@ -246,10 +247,11 @@ test("the causes, outcomes and line formats are the source's", () => {
         return;
     }
     const log = text("../src-tauri/src/llm/projection_job_log.rs");
-    const causes = strings(between(between(log, "impl ProjectionGenerationCause {", "\n}\n"), "fn code(", "\n    }\n"));
-    same(list("GENERATION_CAUSES"), causes.filter((code) => code !== "stale_basis"), "generation causes");
-    same(list("JOB_OUTCOMES"), strings(between(between(log, "impl ProjectionJobOutcome {", "\n}\n"), "fn code(", "\n    }\n")), "outcomes");
-    same(list("CALL_PHASES"), [...strings(between(between(log, "impl ProjectionCallPhase {", "\n}\n"), "fn code(", "\n    }\n")), "none"], "phases");
+    // The strings `code()` returns in one type's impl block.
+    const codes = (type) => strings(between(`${between(log, `impl ${type} {`, "\n}\n")}\n`, "fn code(", "\n    }\n"));
+    same(list("GENERATION_CAUSES"), codes("ProjectionGenerationCause").filter((code) => code !== "stale_basis"), "generation causes");
+    same(list("JOB_OUTCOMES"), codes("ProjectionJobOutcome"), "outcomes");
+    same(list("CALL_PHASES"), [...codes("ProjectionCallPhase"), "none"], "phases");
     const projections = text("../src-tauri/src/projections.rs");
     const causeArms = between(projections, "pub fn log_cause(&self)", "pub fn rejected_operation(");
     // The other strings in that function are the patterns it matches on.
