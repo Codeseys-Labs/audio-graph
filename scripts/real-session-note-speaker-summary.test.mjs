@@ -166,7 +166,7 @@ test("exact six-file kit and WebView reducer grade display, provenance, refs and
     const results = driverCases(kit, [good, same, bad, missing, wrongCluster, staleResolver, old]);
     assert.deepEqual(results[0].evidence, {
         complete: true, activeV2Notes: 3, notesWithNoReference: 2, prohibitedMatches: 0,
-        unresolvedReferenceMatches: 0, namedReferences: [1, 1], resolver: counts,
+        unresolvedReferenceMatches: 0, namedReferences: [1, 1], resolver: counts, notesShowingLinkedLabel: null,
     });
     assert.match(results[0].digest, /^[a-f0-9]{64}$/);
     assert.equal(results[0].digest === results[1].digest, true);
@@ -182,6 +182,41 @@ test("exact six-file kit and WebView reducer grade display, provenance, refs and
     assert.equal(results[5].evidence.resolver, null);
     assert.deepEqual(results[6].evidence.namedReferences, [null, null]);
     assert.equal(results[6].digest, null);
+});
+
+// Check i links a speaker of the new connection into a renamed one. Its spans
+// are then user-confirmed under the target's cluster, with their own origin.
+test("a linked speaker's old label is counted apart and prohibits nothing", (t) => {
+    const kit = extractedKit(t);
+    const linkedFixture = () => {
+        const linked = fixture();
+        const target = linked.args.targets[0].cluster;
+        const origin = { provider: "deepgram", timeline_id: "system:connection-2", speaker_id: "7" };
+        const initial = { ...origin, span_id: "later", speaker_label: "Speaker 9" };
+        linked.bundle.diarization_events.push(initial,
+            { ...initial, speaker_label: labels[0], identity: { state: "user_confirmed", person_ref: canary, cluster_ref: target } });
+        // Written between the reconnect and the link: the old label as plain text, twice in one note.
+        linked.bundle.notes.notes.push({ id: "f", provenance: { prompt_id: "projection_patch_v2" }, title: "Speaker 9",
+            body: "Speaker 9 agreed" });
+        linked.artifact.speaker_revision = linked.bundle.diarization_events.length;
+        linked.args.linked = [origin.provider, origin.timeline_id, origin.speaker_id].join(":");
+        return linked;
+    };
+    const linked = linkedFixture();
+    const unlinked = linkedFixture();
+    delete unlinked.args.linked;
+    const unknown = linkedFixture();
+    unknown.args.linked = "deepgram:system:99";
+    const [a, b, c] = driverCases(kit, [linked, unlinked, unknown]).map((result) => result.evidence);
+    assert.deepEqual([a.prohibitedMatches, a.unresolvedReferenceMatches, a.notesShowingLinkedLabel], [0, 0, 1]);
+    assert.deepEqual(a.namedReferences, [1, 1]);
+    // Without the link's key nothing is counted for it, and it is still not prohibited.
+    assert.deepEqual([b.prohibitedMatches, b.notesShowingLinkedLabel], [0, null]);
+    assert.deepEqual([c.prohibitedMatches, c.notesShowingLinkedLabel], [0, null]);
+    const { checks } = summaryFixture(kit, { stop: a, reload: { ...a, displayMatchesStop: true }, reconnect: true });
+    assert.deepEqual([checks.c.result, checks.c.notesSpeakerRefs.result], ["pass", "pass"]);
+    assert.deepEqual(checks.i.notesShowingLinkedLabel, { stopPlus120: 1, reload: 1 });
+    assert.doesNotMatch(readFileSync(join(kit.ev, "metrics.jsonl"), "utf8"), /Speaker 9|connection-2/);
 });
 
 function passedRecord() {
@@ -212,7 +247,7 @@ function summaryFixture({ kit, ev, dir }, patch = {}) {
     if (patch.reconnect) records.push(live("forcedReconnect", { accepted: true }));
     if (patch.noReload) records.splice(6, 1);
     writeFileSync(join(ev, "metrics.jsonl"), records.map(JSON.stringify).join("\n"));
-    json(ev, "run.json", { mode: patch.reconnect ? "reconnect" : "long" });
+    json(ev, "run.json", { mode: patch.mode ?? (patch.reconnect ? "reconnect" : "long") });
     if (!patch.noCoverage) json(join(dir, "private"), "corpus-coverage.json", { before: [2, 2], after: [2, 3], extra: canary });
     const lines = patch.log ?? [movement("Notes")];
     const writer = scan(kit, ev, patch.reconnect ? [...lines, forced, reconnecting] : lines);
@@ -253,6 +288,16 @@ for (const [name, patch, expectedC, expectedNotes] of [
         }
     });
 }
+
+test("a reconnect-smoke run is graded as a reconnect run but never qualifies the corpus", (t) => {
+    const { checks } = summaryFixture(extractedKit(t), { reconnect: true, mode: "reconnect-smoke" });
+    // The same records qualify in a full run (the table above); counts are present.
+    assert.equal(checks.c.notesSpeakerRefs.corpus.qualified, false);
+    assert.deepEqual(checks.c.notesSpeakerRefs.corpus.commitments, [{ before: 2, after: 2 }, { before: 2, after: 3 }]);
+    assert.equal(checks.c.notesSpeakerRefs.result, "not_testable");
+    assert.deepEqual(checks.h.forcedReconnect, { accepted: true, observed: 1 });
+    assert.equal(checks.h.result, "pass");
+});
 
 test("logscan captures only numeric Notes diagnostics and the closed suspension message", (t) => {
     const { checks, writer } = summaryFixture(extractedKit(t), { log: [

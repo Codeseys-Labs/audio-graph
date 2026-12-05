@@ -131,6 +131,32 @@ class ScheduleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hash_mismatch"):
                 fixture.verify(kit)
 
+    def test_coverage_refuses_a_run_that_is_not_a_full_reconnect(self):
+        verify = fixture.verify
+        fixture.verify = lambda kit: None
+        self.addCleanup(setattr, fixture, "verify", verify)
+        with TemporaryDirectory() as tmp:
+            kit, run = Path(tmp) / "kit", Path(tmp) / "run"
+            for directory in (kit / "audio", run / "evidence", run / "private"):
+                directory.mkdir(parents=True)
+            (kit / "audio" / "notes-fixture-metadata.json").write_text(json.dumps({"sha256": "same"}), encoding="utf-8")
+
+            def summary(mode):
+                data = {"run": {"mode": mode, "audio_fixture_sha256": "same"}}
+                (run / "evidence" / "summary.json").write_text(json.dumps(data), encoding="utf-8")
+
+            for mode in ("reconnect-smoke", "long", None):
+                with self.subTest(mode=mode):
+                    summary(mode)
+                    with self.assertRaisesRegex(ValueError, "^run_not_full_reconnect$"):
+                        fixture.coverage(kit, run)
+            # A full run gets past it and stops only at the evidence missing here.
+            summary("reconnect")
+            with self.assertRaises(OSError):
+                fixture.coverage(kit, run)
+            self.assertEqual(list((run / "private").iterdir()), [])
+            self.assertFalse((run / "evidence" / "fixture-corpus.json").exists())
+
     def test_instrument_refusal_preserves_both_files(self):
         driver = b'function closeAppNormally(): string {\n  Wait-Process -Id $id -Timeout 30\n}\nrecord("appClose", { result: closeAppNormally() });\n'
         good_scan = b'const levels: Record<string, number> = {};\n  bump(levels, level);\nprojectionProblemsBefore, projectionProblemsAfter }\n'
