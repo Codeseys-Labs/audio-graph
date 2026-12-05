@@ -722,6 +722,7 @@ pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) ->
         commands::mark_cluster_is_self,
         commands::merge_speaker_clusters,
         commands::unbind_speaker_cluster,
+        commands::separate_speaker_cluster,
         commands::list_session_speaker_clusters,
         commands::list_available_models,
         commands::download_model_cmd,

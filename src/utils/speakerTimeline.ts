@@ -10,10 +10,8 @@
  * span carries `basis_asr_span_ids` / `basis_transcript_segment_ids` — the link
  * back to the transcript spans/segments it attributes.
  *
- * The frontend stores the raw `diarizationSpanRevisions` event stream but, until
- * this module, never materialized them onto the rendered transcript, so the UI
- * speaker attribution could lag (or contradict) the backend ledger. This module
- * provides the missing JOIN:
+ * The live store compacts revisions by span. The same JOIN handles those
+ * winners and a saved history of revisions:
  *
  *   1. `materializeSpeakerTimeline(revisions)` replays the event stream into the
  *      same `latest_spans` shape the backend `SpeakerTimeline` exposes —
@@ -30,12 +28,28 @@
  */
 import type { DiarizationSpanRevisionEvent, TranscriptSegment } from "../types";
 
+/** Restore every distinct historical span, ordered by its last accepted update. */
+export function compactSpeakerRevisions(
+  revisions: Iterable<DiarizationSpanRevisionEvent>,
+): DiarizationSpanRevisionEvent[] {
+  const winners = new Map<string, DiarizationSpanRevisionEvent>();
+  for (const revision of revisions) {
+    const current = winners.get(revision.span_id);
+    if (current && current.revision_number >= revision.revision_number)
+      continue;
+    winners.delete(revision.span_id);
+    winners.set(revision.span_id, revision);
+  }
+  return [...winners.values()];
+}
+
 /**
  * A materialized speaker-timeline span — the winning revision for a given
  * `span_id`, mirroring one entry of the backend
  * `SpeakerTimeline::latest_spans`.
  */
 export interface MaterializedSpeakerSpan {
+  connection_number: number;
   span_id: string;
   provider: string;
   timeline_id: string;
@@ -67,6 +81,7 @@ function toMaterializedSpan(
   revision: DiarizationSpanRevisionEvent,
 ): MaterializedSpeakerSpan {
   return {
+    connection_number: revision.connection_number ?? 0,
     span_id: revision.span_id,
     provider: revision.provider,
     timeline_id: revision.timeline_id,

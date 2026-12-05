@@ -246,7 +246,17 @@ export interface SpeakerIdentityStamp {
     len: number;
   };
 }
+export interface MergedSpeaker {
+  cluster: ClusterRef;
+  original_label: string;
+  connection_number: number;
+  span_count: number;
+}
+
 export interface SessionSpeakerCluster {
+  connection_number: number;
+  source_id: SourceId | null;
+  merged_speakers: MergedSpeaker[];
   suggested_self: boolean;
   cluster: ClusterRef;
   label: string;
@@ -269,6 +279,7 @@ export interface SessionSpeakerCommandArgs {
     into: ClusterRef;
   };
   unbind_speaker_cluster: { sessionId: string; cluster: ClusterRef };
+  separate_speaker_cluster: { sessionId: string; cluster: ClusterRef };
 }
 export type SessionSpeakerCommandResults = {
   [K in keyof SessionSpeakerCommandArgs]: K extends "list_session_speaker_clusters"
@@ -277,6 +288,8 @@ export type SessionSpeakerCommandResults = {
 };
 /** Provider-neutral speaker timeline span revision for diffable diarization. */
 export interface DiarizationSpanRevisionEvent {
+  /** Derived on IPC. Older payloads omit this field. */
+  connection_number?: number;
   span_id: string;
   provider: string;
   timeline_id: string;

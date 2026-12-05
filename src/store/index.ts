@@ -136,6 +136,7 @@ import {
   normalizeRuntimeDiagnostic,
   parseRuntimeDiagnosticAppError,
 } from "../utils/runtimeDiagnostic";
+import { compactSpeakerRevisions } from "../utils/speakerTimeline";
 import { createAnswerDraftsSlice } from "./answerDrafts";
 import {
   captureEndedSince,
@@ -2374,9 +2375,17 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const existing = state.samplePreviewActive
         ? []
         : state.diarizationSpanRevisions;
+      const current = existing.find(
+        (span) => span.span_id === revision.span_id,
+      );
+      if (current && current.revision_number >= revision.revision_number)
+        return state;
+      const others = current
+        ? existing.filter((span) => span !== current)
+        : existing;
       return {
         ...exitSamplePreviewState(state.samplePreviewActive),
-        diarizationSpanRevisions: [...existing.slice(-499), revision],
+        diarizationSpanRevisions: [...others.slice(-499), revision],
       };
     }),
   addTurnEvent: (event: TurnLifecycleEvent) =>
@@ -4666,7 +4675,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // Hydrate the persisted speaker log so joinSpeakerTimelineToTranscript /
         // speakerAttributionIndex resolve trusted latest-wins attribution on a
         // loaded session instead of trusting inline ASR labels (audio-graph-0b33).
-        diarizationSpanRevisions: loaded.diarization_events ?? [],
+        diarizationSpanRevisions: compactSpeakerRevisions(
+          loaded.diarization_events ?? [],
+        ),
         // Notes / materialized graph / raw projection events are no longer
         // part of `load_session`'s response (seed audio-graph-4fa5
         // deliverable a) — idle until the Notes/Graph lens activates and

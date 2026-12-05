@@ -79,6 +79,7 @@ pub struct LoadedSession {
     /// resolve trusted (latest-wins) speaker attribution on a loaded session
     /// instead of silently falling back to the untrusted inline ASR labels
     /// (audio-graph-0b33; ADR-0026 §3/§4). Missing log → empty vec.
+    #[serde(serialize_with = "crate::identity::serialize_speaker_history")]
     pub diarization_events: Vec<crate::projections::DiarizationSpanRevision>,
     pub live_assist_cards: Vec<crate::events::LiveAssistCardRecord>,
 }
@@ -6320,19 +6321,10 @@ pub fn list_session_speaker_clusters(
         return Err("speaker session has changed".into());
     }
     let candidates = crate::identity::channel::self_candidates(&timeline, &sources);
-    Ok(
-        crate::identity::SessionIdentityLedger::from_timeline(&timeline)
-            .clusters
-            .into_values()
-            .map(|b| crate::identity::SessionSpeakerCluster {
-                suggested_self: candidates.contains(&b.cluster),
-                cluster: b.cluster,
-                label: b.label.to_owned(),
-                span_count: b.span_count,
-                state: b.state,
-            })
-            .collect(),
-    )
+    Ok(crate::identity::session_speaker_clusters(
+        &timeline,
+        &candidates,
+    ))
 }
 #[tauri::command]
 pub fn relabel_speaker_cluster(
@@ -6403,6 +6395,16 @@ pub fn unbind_speaker_cluster(
         crate::identity::ManualEdit::Unbind,
     )
 }
+#[tauri::command]
+pub fn separate_speaker_cluster(
+    session_id: String,
+    cluster: crate::identity::ClusterRef,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, &'static str> {
+    crate::speech::separate_speaker_cluster(&state, &app, &session_id, &cluster)
+}
+
 /// Retcon-merge a superseded graph entity into a canonical one (speaker /
 /// entity resolution).
 ///
