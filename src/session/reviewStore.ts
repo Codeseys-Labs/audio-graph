@@ -231,6 +231,40 @@ const ARTIFACT_SOURCES: {
   },
 };
 
+async function readSessionArtifact<K extends ArtifactKind>(
+  kind: K,
+  sessionId: string,
+) {
+  const source = ARTIFACT_SOURCES[kind];
+  return source.parse(
+    await invoke<unknown>(source.command, source.args(sessionId)),
+  );
+}
+
+export function savedProjectionStatuses(
+  kind: ArtifactKind,
+  data: ReviewArtifacts[ArtifactKind]["data"],
+) {
+  const projection =
+    kind === "notes" && data && "projection_events" in data
+      ? data.notes
+      : kind === "graph" && data && "nodes" in data
+        ? data
+        : null;
+  return projection?.reviewProjectionStatuses;
+}
+
+/** Read just the open resident lens. Only its verified notices leave this call. */
+export async function readResidentProjectionStatuses(
+  kind: "notes" | "graph",
+  sessionId: string,
+) {
+  return savedProjectionStatuses(
+    kind,
+    await readSessionArtifact(kind, sessionId),
+  );
+}
+
 interface ReviewState {
   /** The selected session id, or null when no Review is open. */
   sessionId: string | null;
@@ -470,15 +504,11 @@ export const useReviewStore = create<ReviewState>((set, get) => {
         sessionId,
         await invoke<unknown>("load_session", { sessionId }),
       );
-    const readArtifact = async (lens: ArtifactKind): Promise<unknown> => {
-      const source = ARTIFACT_SOURCES[lens];
-      return source.parse(
-        await invoke<unknown>(source.command, source.args(sessionId)),
-      );
-    };
     const [snapshotRes, artifactRes] = await Promise.allSettled([
       readSnapshot(),
-      kind === null ? Promise.resolve(null) : readArtifact(kind),
+      kind === null
+        ? Promise.resolve(null)
+        : readSessionArtifact(kind, sessionId),
     ]);
     if (isStale()) return;
 

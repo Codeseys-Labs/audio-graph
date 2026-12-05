@@ -3,6 +3,8 @@ import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as ipc from "../analytics/safeInvoke";
 import ReviewLensGate from "../components/ReviewLensGate";
 import i18n from "../i18n";
+import { useAudioGraphStore } from "../store";
+import { NO_PIPELINE_STATUS } from "../store/captureFacts";
 import { useReviewStore } from "./reviewStore";
 import { SessionViewProvider } from "./SessionViewProvider";
 
@@ -11,6 +13,7 @@ afterAll(() => backend.mockRestore());
 
 afterEach(async () => {
   cleanup();
+  useAudioGraphStore.setState({ pipelineStatus: NO_PIPELINE_STATUS });
   useReviewStore.getState().close();
   await i18n.changeLanguage("en");
 });
@@ -52,7 +55,10 @@ function show(kind: "notes" | "graph", fields: object) {
       const session = args && "sessionId" in args ? args.sessionId : null;
       if (session === "untouched")
         return kind === "notes" ? { notes: null, projection_events: [] } : null;
-      const statuses = session === "active" ? {} : fields;
+      const { capture_state, session: current } =
+        useAudioGraphStore.getState().pipelineStatus;
+      const statuses =
+        current.id === session && capture_state.committed ? {} : fields;
       return kind === "notes"
         ? { notes: { notes: [], ...statuses }, projection_events: [] }
         : { nodes: [], edges: [], ...statuses };
@@ -62,8 +68,17 @@ function show(kind: "notes" | "graph", fields: object) {
   return render(pane(kind, "orchard"));
 }
 
-it("shows that historical notes trail the transcript", async () => {
-  show("notes", { transcript_coverage: "behind_transcript" });
+it.each([
+  "notes",
+  "graph",
+] as const)("shows the stopped current session's %s coverage gap", async (lens) => {
+  useAudioGraphStore.setState({
+    pipelineStatus: {
+      ...NO_PIPELINE_STATUS,
+      session: { id: "orchard", epoch: 1 },
+    },
+  });
+  show(lens, { transcript_coverage: "behind_transcript" });
   await screen.findByText("orchard");
   expect(screen.getByRole("status")).toHaveTextContent(
     i18n.t("sessions.review.projectionBehindTranscript"),
@@ -133,6 +148,17 @@ it("renders the verified view without a notice for a normal legacy reply", async
 });
 
 it("replaces the notice with its own round when an active or untouched session is selected", async () => {
+  useAudioGraphStore.setState({
+    pipelineStatus: {
+      ...NO_PIPELINE_STATUS,
+      session: { id: "active", epoch: 1 },
+      capture_state: {
+        id: { epoch: 1, seq: 1 },
+        phase: "running",
+        committed: true,
+      },
+    },
+  });
   const view = show("notes", { transcript_coverage: "behind_transcript" });
   await screen.findByText("orchard");
   expect(screen.getByRole("status")).toHaveTextContent(

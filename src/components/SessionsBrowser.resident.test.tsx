@@ -25,6 +25,7 @@ import { NO_PIPELINE_STATUS } from "../store/captureFacts";
 import {
   captureBackendReply,
   resetCaptureBackend,
+  snapshot,
 } from "../test/captureBackend";
 import { preloadGraphLens } from "../test/lazyChunks";
 import type {
@@ -33,6 +34,7 @@ import type {
   SessionMetadata,
 } from "../types";
 import NowStrip from "./NowStrip";
+import { ResidentProjectionNotice } from "./ResidentProjectionNotice";
 import SessionsBrowser from "./SessionsBrowser";
 
 // react-force-graph-2d draws to a canvas jsdom cannot drive, and importing it
@@ -159,8 +161,8 @@ function seedJustStoppedB(rows: SessionMetadata[]): void {
   });
 }
 
-function mockBackend(load?: (id: string) => Promise<LoadedSession>): void {
-  mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+function mockBackend(load?: (id: string) => Promise<LoadedSession>) {
+  const backend = async (cmd: string, args?: unknown) => {
     if (cmd === "list_sessions") return useAudioGraphStore.getState().sessions;
     if (cmd === "load_session") {
       const sessionId = sessionIdOf(args);
@@ -174,7 +176,9 @@ function mockBackend(load?: (id: string) => Promise<LoadedSession>): void {
       return { notes: null, projection_events: [] };
     if (cmd === "load_session_graph_artifact_cmd") return null;
     return captureBackendReply(cmd, args) ?? null;
-  });
+  };
+  mockedInvoke.mockImplementation(backend);
+  return backend;
 }
 
 describe("SessionsBrowser: the just-stopped session's resident data", () => {
@@ -275,6 +279,207 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(moreActions()).not.toBeNull();
     expect(loadSessionIds()).toEqual([]);
     expect(mockedInvoke).not.toHaveBeenCalledWith("synthesize_notes");
+  });
+
+  it("refreshes the resident Graph notice on Stop settlement and clears it on Start", async () => {
+    resetCaptureBackend(SESSION_B.id);
+    useAudioGraphStore.setState({
+      captureAttach: "ready",
+      captureEpoch: 1,
+      selectedSourceIds: ["system-default"],
+      pipelineStatus: NO_PIPELINE_STATUS,
+      sessions: [],
+    });
+    let settled = false;
+    const backend = mockBackend();
+    const readGraph = vi.fn(() => ({
+      nodes: [],
+      edges: [],
+      transcript_coverage: settled ? "behind_transcript" : null,
+    }));
+    mockedInvoke.mockImplementation((cmd, args) =>
+      cmd === "load_session_graph_artifact_cmd"
+        ? Promise.resolve(readGraph())
+        : backend(cmd, args),
+    );
+    const store = useAudioGraphStore.getState;
+    store().setPipelineStatus(
+      snapshot({ session: { id: SESSION_B.id, epoch: 0 } }),
+    );
+    expect(await store().startCapture()).not.toBeNull();
+    expect(store().captureStatus).toBe("running");
+    await store().stopCapture();
+    expect(store().pendingFinalizingSession?.id).toBe(SESSION_B.id);
+    expect(store().nav).toEqual({
+      dest: "sessions",
+      sessionId: SESSION_B.id,
+      lens: "notes",
+    });
+    render(<SessionsBrowser />);
+    const notice = i18n.t("sessions.review.projectionBehindTranscript");
+    const selectLens = async (name: string) => {
+      await act(async () => {
+        fireEvent.click(screen.getByRole("tab", { name }));
+      });
+    };
+    expect(screen.queryByText(notice)).toBeNull();
+    await selectLens("Graph");
+    expect(screen.queryByText(notice)).toBeNull();
+    // The landing can be visible before the scheduler publishes its running
+    // stages. Replace that clean first read only once both stages have settled.
+    const stages = (notesRunning: boolean, graphRunning: boolean) => {
+      store().setPipelineStatus({
+        ...store().pipelineStatus,
+        revision: snapshot().revision,
+        entity_extraction: notesRunning
+          ? { type: "Running", processed_count: 0 }
+          : { type: "Idle" },
+        graph: graphRunning
+          ? { type: "Running", processed_count: 0 }
+          : { type: "Idle" },
+      });
+    };
+    await act(async () => {
+      stages(true, true);
+      stages(true, false);
+    });
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(readGraph).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      settled = true;
+      stages(false, false);
+    });
+    expect(
+      within(screen.getByRole("tabpanel")).getByText(notice),
+    ).toHaveAttribute("role", "status");
+    expect(readGraph).toHaveBeenCalledTimes(2);
+    await selectLens("Notes");
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(mockedInvoke).toHaveBeenCalledWith(
+      "load_session_notes_artifacts_cmd",
+      { sessionId: SESSION_B.id },
+    );
+    expect(moreActions()).not.toBeNull();
+    expect(loadSessionIds()).toEqual([]);
+    await selectLens("Graph");
+    expect(screen.getByText(notice)).toBeVisible();
+    await act(async () => {
+      await store().startCapture();
+    });
+    expect(store().isCapturing).toBe(true);
+    expect(store().pendingFinalizingSession).toBeNull();
+    expect(screen.queryByText(notice)).toBeNull();
+  });
+
+  it.each([
+    "clean",
+    "in flight",
+  ] as const)("recovers a missed Running snapshot when the previous read is %s", async (firstAnswer) => {
+    const applyStatus = useAudioGraphStore.getState().setPipelineStatus;
+    const idle = snapshot({ session: { id: SESSION_B.id, epoch: 0 } });
+    applyStatus(idle);
+    seedJustStoppedB([SESSION_B]);
+    const first = deferred<unknown>();
+    mockedInvoke.mockReturnValueOnce(first.promise).mockResolvedValue({
+      nodes: [],
+      edges: [],
+      transcript_coverage: "behind_transcript",
+    });
+    render(<ResidentProjectionNotice kind="graph" sessionId={SESSION_B.id} />);
+    if (firstAnswer === "clean") {
+      await act(async () => first.resolve(null));
+    }
+    act(() => {
+      for (let i = 0; i < 3; i++) applyStatus({ ...idle });
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(mockedInvoke).toHaveBeenCalledTimes(1);
+
+    // The final revision arrives without the intervening Running snapshot.
+    await act(async () => {
+      applyStatus({ ...idle, revision: idle.revision + 2 });
+    });
+    const notice = i18n.t("sessions.review.projectionBehindTranscript");
+    expect(screen.getByRole("status")).toHaveTextContent(notice);
+    if (firstAnswer === "in flight") {
+      await act(async () => first.resolve(null));
+    }
+    await act(async () => {
+      for (let i = 3; i <= 5; i++) {
+        applyStatus({ ...idle, revision: idle.revision + i });
+      }
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(notice);
+    expect(mockedInvoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards a late saved notice when the next session becomes resident", async () => {
+    seedJustStoppedB([SESSION_A, SESSION_B]);
+    const oldRead = deferred<unknown>();
+    const newRead = deferred<unknown>();
+    mockedInvoke.mockImplementation(async (_cmd, args) =>
+      sessionIdOf(args) === SESSION_B.id ? oldRead.promise : newRead.promise,
+    );
+    const pane = render(
+      <ResidentProjectionNotice kind="notes" sessionId={SESSION_B.id} />,
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith(
+      "load_session_notes_artifacts_cmd",
+      { sessionId: SESSION_B.id },
+    );
+    act(() => {
+      useAudioGraphStore.setState({
+        pendingFinalizingSession: { ...SESSION_A, optimistic: true },
+      });
+      pane.rerender(
+        <ResidentProjectionNotice kind="notes" sessionId={SESSION_A.id} />,
+      );
+    });
+    await act(async () =>
+      newRead.resolve({
+        notes: {
+          basis_unavailable: { first_sequence: 1, last_sequence: 1 },
+          projection_recovery: "recompute_required",
+        },
+        projection_events: [],
+      }),
+    );
+    const current = [
+      i18n.t("sessions.review.projectionBasisUnavailable"),
+      i18n.t("sessions.review.projectionGap"),
+    ].join(" ");
+    expect(screen.getByRole("status")).toHaveTextContent(current);
+    await act(async () =>
+      oldRead.resolve({
+        notes: { transcript_coverage: "behind_transcript" },
+        projection_events: [],
+      }),
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(current);
+    expect(
+      screen.queryByText(i18n.t("sessions.review.projectionBehindTranscript")),
+    ).toBeNull();
+  });
+
+  it("keeps the resident pane available when its saved notice cannot be read", async () => {
+    seedJustStoppedB([SESSION_B]);
+    const failed = deferred<unknown>();
+    const backend = mockBackend();
+    mockedInvoke.mockImplementation((cmd, args) =>
+      cmd === "load_session_notes_artifacts_cmd"
+        ? failed.promise
+        : backend(cmd, args),
+    );
+    render(<SessionsBrowser />);
+    expect(mockedInvoke).toHaveBeenCalledWith(
+      "load_session_notes_artifacts_cmd",
+      { sessionId: SESSION_B.id },
+    );
+    await act(async () => failed.reject(new Error("unreadable-fixture")));
+    await expectResident();
+    expect(moreActions()).not.toBeNull();
+    expect(screen.queryByText(/unreadable-fixture/)).toBeNull();
+    expect(loadSessionIds()).toEqual([]);
   });
 
   it.each([

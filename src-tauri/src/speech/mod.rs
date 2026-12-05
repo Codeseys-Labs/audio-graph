@@ -10820,6 +10820,7 @@ mod tests_provider_dispatch {
 // layer; the pure write half is tested here.
 #[cfg(test)]
 mod tests_status {
+    mod stopped_review;
     use super::{
         AGENT_SIGNAL_MIN_CHARS, AGENT_SIGNAL_MIN_TOKENS, AsrReconnectStatus,
         DiarizationDegradationReason, DiarizationDispatchContext, DiarizationEventSink,

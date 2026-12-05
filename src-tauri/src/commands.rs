@@ -12631,6 +12631,22 @@ fn rebuild_projection_view(
     Ok(view)
 }
 
+async fn suppress_live_projection_notices(state: &AppState, session_id: &str) -> bool {
+    if state.current_session_id() != session_id {
+        return false;
+    }
+    // Stop publishes idle before handing the final pass to the scheduler.
+    // Sample both under the lifecycle lock, then release it before disk I/O.
+    let _lifecycle = state.session_lifecycle.lock().await;
+    state.current_session_id() == session_id
+        && (state.status.read(|s| s.capture_state().committed)
+            || state
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_active_stop_settlement())
+}
+
 /// Load a past session's Notes-lens artifacts: the materialized notes
 /// (replayed against the canonical projection log when present, exactly like
 /// `load_session` used to do inline) plus the raw projection-patch log
@@ -12655,10 +12671,9 @@ pub async fn load_session_notes_artifacts_cmd(
     session_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<SessionNotesArtifacts> {
-    let mut result = load_session_notes_artifacts_impl(session_id.clone())?;
-    if state.current_session_id() == session_id
-        && let Some(view) = &mut result.notes
-    {
+    let suppress = suppress_live_projection_notices(&state, &session_id).await;
+    let mut result = load_session_notes_artifacts_impl(session_id)?;
+    if suppress && let Some(view) = &mut result.notes {
         view.transcript_coverage = None;
         view.projection_recovery = None;
     }
@@ -12788,10 +12803,9 @@ pub async fn load_session_graph_artifact_cmd(
     session_id: String,
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::projections::MaterializedGraph>> {
-    let mut result = load_session_graph_artifact_impl(session_id.clone())?;
-    if state.current_session_id() == session_id
-        && let Some(view) = &mut result
-    {
+    let suppress = suppress_live_projection_notices(&state, &session_id).await;
+    let mut result = load_session_graph_artifact_impl(session_id)?;
+    if suppress && let Some(view) = &mut result {
         view.transcript_coverage = None;
         view.projection_recovery = None;
     }
@@ -18376,7 +18390,7 @@ mod tests {
     }
 
     #[test]
-    fn review_only_marks_a_previously_projected_historical_lane_behind() {
+    fn stopped_review_suppresses_coverage_during_capture_and_stop_settlement() {
         use crate::projections::ProjectionCoverageStatus;
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
@@ -18414,11 +18428,61 @@ mod tests {
         second.start_time = 3.0;
         second.end_time = 4.0;
         repo.append_transcript_event(&session, &second).unwrap();
+        let set_capture = |running| {
+            let mut manager = state.capture_manager.lock().unwrap();
+            if running {
+                manager.insert_synthetic_handle("system", false);
+            } else {
+                manager.stop_capture("system").unwrap();
+            }
+            publish_capture_state(&state.status, &manager, |_| false);
+        };
+        set_capture(true);
         let (notes, graph) = review();
         assert!(graph.is_none());
         let notes = notes.unwrap();
         assert!(notes.projection_log_head.is_some());
         assert!(notes.transcript_coverage.is_none());
+        set_capture(false);
+        state
+            .projection_schedulers
+            .lock()
+            .unwrap()
+            .reserve_stop_settlement();
+        assert!(
+            review().0.unwrap().transcript_coverage.is_none(),
+            "waiting for producers"
+        );
+        let ledger =
+            crate::projections::TranscriptLedger::replay(&session, [first, second]).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (token, _) = state
+            .projection_schedulers
+            .lock()
+            .unwrap()
+            .begin_stop_pass(&ledger, 1, deadline);
+        assert!(
+            review().0.unwrap().transcript_coverage.is_none(),
+            "running final pass"
+        );
+        assert_eq!(
+            state
+                .projection_schedulers
+                .lock()
+                .unwrap()
+                .stop_progress(&token, deadline),
+            Some([crate::projection_scheduler::StopCoverage::DeadlineExceeded; 2])
+        );
+        assert_eq!(
+            review().0.unwrap().transcript_coverage,
+            Some(ProjectionCoverageStatus::BehindTranscript)
+        );
+        set_capture(true);
+        assert!(
+            review().0.unwrap().transcript_coverage.is_none(),
+            "capture resumed"
+        );
+        set_capture(false);
         assert!(matches!(
             state.rotate_session("new-session"),
             crate::state::RotateOutcome::Rotated(_)
