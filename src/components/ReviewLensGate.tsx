@@ -26,7 +26,10 @@
  */
 import { type ReactNode, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import type { ArtifactKind } from "../session/reviewStore";
+import {
+  type ArtifactKind,
+  savedProjectionStatuses,
+} from "../session/reviewStore";
 import {
   useReviewSessionId,
   useReviewView,
@@ -34,6 +37,7 @@ import {
 import { useReviewArtifact } from "../session/useReviewArtifact";
 import { ArtifactRefusalNotice } from "./ArtifactRefusalNotice";
 import Icon from "./Icon";
+import { ProjectionNotice } from "./ProjectionNotice";
 import { useRetryFocus } from "./useRetryFocus";
 
 export interface ReviewLensGateProps {
@@ -116,19 +120,6 @@ export function ReviewLensGate({ kind, children }: ReviewLensGateProps) {
     );
   }
 
-  const data = artifact.data;
-  const projection =
-    kind === "notes" && data && "projection_events" in data
-      ? data.notes
-      : kind === "graph" && data && "nodes" in data
-        ? data
-        : null;
-  const unavailable =
-    projection?.reviewProjectionStatuses?.includes("basis_unavailable");
-  const behind =
-    projection?.reviewProjectionStatuses?.includes("behind_transcript");
-  const gap =
-    projection?.reviewProjectionStatuses?.includes("recompute_required");
   const stale = review.stale || artifact.stale;
   return frame(
     <>
@@ -152,20 +143,9 @@ export function ReviewLensGate({ kind, children }: ReviewLensGateProps) {
           </button>
         </div>
       )}
-      {(unavailable || behind || gap) && (
-        <p
-          className="mx-(--space-5) mt-(--space-4) text-sm text-text-secondary"
-          role="status"
-        >
-          {[
-            unavailable && t("sessions.review.projectionBasisUnavailable"),
-            behind && t("sessions.review.projectionBehindTranscript"),
-            gap && t("sessions.review.projectionGap"),
-          ]
-            .filter(Boolean)
-            .join(" ")}
-        </p>
-      )}
+      <ProjectionNotice
+        statuses={savedProjectionStatuses(kind, artifact.data)}
+      />
       {children}
     </>,
   );

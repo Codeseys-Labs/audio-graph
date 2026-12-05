@@ -69,6 +69,7 @@ import IconButton from "./IconButton";
 import LiveTranscript from "./LiveTranscript";
 import NotesPanel from "./NotesPanel";
 import Popover, { PopoverItem } from "./Popover";
+import { ResidentProjectionNotice } from "./ResidentProjectionNotice";
 import ReviewLensGate from "./ReviewLensGate";
 import SeekTimeline from "./SeekTimeline";
 import SessionDataRoutePanel from "./SessionDataRoutePanel";
@@ -1033,6 +1034,11 @@ function SessionDetail({
           aria-labelledby={`sessions-lens-tab-${lens}`}
           className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
         >
+          {residentRow &&
+            !samplePreviewActive &&
+            (lens === "notes" || lens === "graph") && (
+              <ResidentProjectionNotice sessionId={row.id} kind={lens} />
+            )}
           {/* Loading the row removes the resident controller. Keep its scope
               below the tabs so a press and release still hit the same button. */}
           {synthesisOffered ? (
