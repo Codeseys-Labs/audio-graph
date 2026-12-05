@@ -266,8 +266,9 @@ test("every holdback and Stop code in the source is known to the scan", () => {
 
 test("the failed-job lines in the source still name the lane as the scan reads it", () => {
     const speech = text("../src-tauri/src/speech/mod.rs");
-    assert.match(speech, /"Projection job apply failed lane=\{\} error_code=\{error_code\}",\s*projection_kind_key\(&job\.kind\)/);
-    assert.match(speech, /"Projection job generation failed lane=\{\}",\s*projection_kind_key\(&job\.kind\)/);
+    // Whatever fields follow, the lane comes first.
+    assert.match(speech, /"Projection job apply failed lane=\{\} error_code=\{error_code\}[^"\n]*",\s*projection_kind_key\(&job\.kind\)/);
+    assert.match(speech, /"Projection job generation failed lane=\{\}(?: \{\})?",\s*projection_kind_key\(&job\.kind\)/);
     assert.match(speech, /fn projection_kind_key\(kind: &ProjectionKind\) -> &'static str \{\s*match kind \{\s*ProjectionKind::Notes => "notes",\s*ProjectionKind::Graph => "graph",/);
 });
 
