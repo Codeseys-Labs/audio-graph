@@ -571,7 +571,8 @@ Add `speech/mod.rs::emit_and_dispatch_speaker_relabel_batch(ctx, batch)` and the
    - emit `DIARIZATION_SPAN_REVISION` per revision, so the frontend `speakerTimeline.ts`
      materializes latest-wins
    - emit one `GRAPH_DELTA` and one `GRAPH_UPDATE`
-   - enqueue the notes and materialized-graph consumers (§5.4)
+   - notify the Notes label resolver and enqueue the materialized-graph consumer (§5.4).
+     Notes events follow the ordering in the speaker reference contract.
    - emit `SPEAKER_DETECTED` with the resolved label
 
 **Replay behavior.** Decode and validate the complete envelope, revision count, batch indices,
@@ -661,21 +662,14 @@ the timeline**, which the `1586` fix ensures.
   correction must not merge two people. This needs its own bug Seed and a regression test before
   this design lands.
 
-**Notes** (`262a`; depends on `4796`): **re-project affected notes for every relabel scope**.
-
-- Do not add a name-token replacement operation. A literal mention of Priya in a quote, title,
-  task description or user text is not necessarily speaker attribution, even if it matches a
-  whole, case-sensitive token.
-- Select affected generated notes/blocks by their cited diarization span ids or source transcript
-  segment/window basis, intersected with the batch's affected spans/segments. Legacy notes
-  without speaker-span citations use their source window, not a search for the old name.
-- Mark those generated projections stale through trusted invalidation and enqueue re-projection
-  with the timeline-resolved labels. Preserve human-authored text/edits under the existing notes
-  merge contract; no global search/replace in titles, bodies or `NoteBlock` text is permitted.
-- The replacement patch's basis is the current transcript basis **plus the diarization span
-  revisions actually used**, via `ProjectionBasis::from_transcript_events_and_speaker_spans`.
-  It goes through the same apply gate, JSONL patch log and historical replay as every other patch.
-  Until that patch is accepted, show the generated note as stale rather than claim it is corrected.
+**Notes:** apply [ADR-0057](../adr/0057-resolve-anchored-note-speaker-references.md)
+and the [speaker reference contract](note-speaker-references.md). Trusted Notes
+compilation stores an explicit reference for each valid attributed range.
+Rename, merge, and unbind update read-time resolution without re-projecting the
+note. Unmarked prose and the stored fallback remain literal. A correction that
+moves the cited turn away from its origin makes the reference fall back to the
+stored words. Correction-driven re-projection remains tracked in
+[#257](https://github.com/Codeseys-Labs/audio-graph/issues/257).
 
 **Materialized projection graph:** a trusted Graph patch. If a node named `superseded_label`
 exists, emit `UpsertGraphNode { id, name: canonical }` (a rename), or `MergeGraphNodes` when the
@@ -705,11 +699,12 @@ label.
 4. **I4. Cited spans get a staleness signal.** Requirement **R-basis**: once `1586` makes
    speaker-bearing prompts resolve labels from the timeline, the prompt builder must cite the
    diarization spans it used, through `from_transcript_events_and_speaker_spans`. Then:
-   - **Every relabel kind:** invalidate affected generated notes and schedule re-projection of
-     their source windows (§5.4); no deterministic name-token rewrite is safe. Any in-flight LLM
-     job whose basis cites the old revisions is classified `Revised`
-     (`classify_basis_currency`, `projections.rs:1150-1166`) and rescheduled with the new labels
-     (ADR-0031, ADR-0045 coalescing slots).
+   - **In-flight projections:** a job whose basis cites the old revisions is
+     classified `Revised` by `classify_basis_currency` and can be rescheduled
+     through the ADR-0031 and ADR-0045 apply and scheduling rules.
+   - **Accepted Notes:** rename, merge, and unbind update anchored references
+     at read time. For corrections that move a cited turn, apply the fallback in
+     §5.4 while correction-driven re-projection remains open.
 5. **I5. Stamps are not hashed.** The diarization basis is `(span_id, revision_number)` only, so
    identity stamps and `DecisionRecord`s never enter a hash.
 6. **I6. Compaction keeps stamps.** Compaction (`e2d5`) must keep each span's latest revision,

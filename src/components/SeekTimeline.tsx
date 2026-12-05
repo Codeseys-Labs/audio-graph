@@ -116,11 +116,8 @@ function SeekTimeline() {
     return map;
   }, [speakers]);
 
-  // Bound the rendered blocks to the LAST 200 utterances — the same window
-  // LiveTranscript mounts (`segments.slice(-200)`). Rendering the first 200
-  // would let a click land on a segment the transcript never mounted (a silent
-  // no-op seek). Then compute the media-clock domain and group by resolved
-  // speaker into lanes ordered by their first utterance.
+  // Show the latest timeline blocks by media-clock order. The transcript
+  // reveals a target outside its own window when the user selects a block.
   const { lanes, minMs, spanMs } = useMemo(() => {
     const entries = (timeline ?? []).slice(-MAX_BLOCKS);
     if (entries.length === 0) {

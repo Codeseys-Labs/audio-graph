@@ -106,9 +106,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- New Notes follow speaker renames, merges, and unbinds when a generated
+  attribution cites a transcript turn. Unmarked words remain literal (#257).
 - Keep older and trashed sessions in the index beyond 100 registrations and make the full index searchable in Sessions (#637).
 - A saved graph or notes read while a session is live no longer fails with `unknown` when it overlaps a speaker-log append on Windows (#644). The read waits for the append, up to 3 seconds. Past that it returns `session_artifact_busy`, which a caller reads again; a file that cannot be read returns `session_artifact_unreadable` with its class. Both are logged once.
 - Preserve Deepgram transcript times and span identities across reconnects, give replacement speakers fresh anonymous labels, and surface refused final captions in pipeline status (#643).
+- Live and saved transcripts show late speech at its original time, including finals that replace a promoted interim (#657).
 - Open sessions after copying or moving the data folder, and validate indexed paths before permanent delete or trash purge (#638).
 
 - Tests can no longer reach the real session, credential, settings or model

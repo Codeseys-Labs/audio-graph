@@ -130,9 +130,21 @@ fn cached_speaker_references_reload_and_export_without_a_projection_log() {
 
         let review = load_session_notes_artifacts_impl(session.into()).unwrap();
         assert_eq!(review.speaker_labels.get(&key).map(String::as_str), Some("Fixture Canary Name"));
+        let wire = serde_json::to_value(&review).unwrap();
+        assert_eq!(wire["speaker_resolve_stats"], serde_json::json!({
+            "spans_visited": 2,
+            "anchors_resolved": 1,
+            "resolved": 1,
+            "no_winner": 0,
+            "moved": 0,
+            "divided": 0,
+            "unconfirmed": 0,
+            "bad_label": 0,
+        }));
         assert_eq!(review.notes.unwrap().notes[0].body, body);
         assert!(review.projection_events.is_empty());
         let export = session_export_bundle(session).unwrap().core;
+        assert_eq!(wire["speaker_revision"], serde_json::json!(export.diarization_events.len()));
         assert_eq!(export.notes.unwrap().notes[0].body, body);
         assert_eq!(export.notes_display[0].body, "Fixture Canary Name closed fixture-canary-note.");
 
@@ -142,6 +154,9 @@ fn cached_speaker_references_reload_and_export_without_a_projection_log() {
         let review = load_session_notes_artifacts_impl(session.into()).unwrap();
         let logs = crate::test_log_capture::render(&capture.finish());
         assert!(review.speaker_labels.is_empty());
+        let wire = serde_json::to_value(&review).unwrap();
+        assert!(wire.get("speaker_revision").is_none());
+        assert!(wire.get("speaker_resolve_stats").is_none());
         assert_eq!(review.notes.unwrap().notes[0].body, body);
         assert!(logs.contains("note_speaker_labels_unavailable"));
         for private in ["Fixture Canary Name", "fixture-canary-note", "fixture-canary-unreadable"] {

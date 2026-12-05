@@ -769,7 +769,7 @@ impl fmt::Debug for SpeakerLabelRemap {
 /// same `span_id`), stale revisions are rejected, and a same-revision payload
 /// that disagrees with the accepted one is rejected as a conflict. The ledger
 /// never derives identity from a provider speaker id.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SpeakerTimeline {
     pub schema_version: u32,
     pub session_id: String,
@@ -777,6 +777,18 @@ pub struct SpeakerTimeline {
     pub latest_spans: Vec<DiarizationSpanRevision>,
     #[serde(skip)]
     forward_bindings: crate::identity::ForwardBindings,
+    #[serde(skip)]
+    anonymous_labels: BTreeMap<crate::identity::ClusterRef, String>,
+}
+
+impl fmt::Debug for SpeakerTimeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpeakerTimeline")
+            .field("schema_version", &self.schema_version)
+            .field("accepted_event_count", &self.accepted_event_count)
+            .field("latest_span_count", &self.latest_spans.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for SpeakerTimeline {
@@ -797,6 +809,7 @@ impl SpeakerTimeline {
             accepted_event_count: 0,
             latest_spans: Vec::new(),
             forward_bindings: Default::default(),
+            anonymous_labels: BTreeMap::new(),
         }
     }
 
@@ -820,6 +833,11 @@ impl SpeakerTimeline {
         self.forward_bindings
             .resolve(self, provider, lane, speaker_id)
     }
+
+    pub fn anonymous_label(&self, origin: &crate::identity::ClusterRef) -> Option<&str> {
+        self.anonymous_labels.get(origin).map(String::as_str)
+    }
+
     pub fn apply_event(
         &mut self,
         event: DiarizationSpanRevision,
@@ -860,6 +878,15 @@ impl SpeakerTimeline {
         pos: Option<usize>,
         event: DiarizationSpanRevision,
     ) -> Option<SpeakerLabelRemap> {
+        if event.identity.is_none()
+            && let Some(label) = event.speaker_label.as_deref().map(str::trim)
+            && !label.is_empty()
+            && let Some(origin) = crate::identity::ClusterRef::origin(&event)
+        {
+            self.anonymous_labels
+                .entry(origin)
+                .or_insert_with(|| label.to_owned());
+        }
         if pos.is_some() || event.identity.as_ref().is_some_and(|s| s.batch.is_some()) {
             self.forward_bindings.invalidate();
         }
@@ -1662,10 +1689,12 @@ impl TranscriptLiveIndex {
 pub fn derive_legacy_transcript_segments(
     ledger: &TranscriptLedger,
 ) -> Vec<crate::state::TranscriptSegment> {
-    ledger
-        .latest_spans
-        .iter()
-        .map(|event| crate::state::TranscriptSegment {
+    ledger.latest_spans.iter().map(Into::into).collect()
+}
+
+impl From<&TranscriptEvent> for crate::state::TranscriptSegment {
+    fn from(event: &TranscriptEvent) -> Self {
+        Self {
             id: event
                 .transcript_segment_id
                 .clone()
@@ -1677,8 +1706,8 @@ pub fn derive_legacy_transcript_segments(
             start_time: event.start_time,
             end_time: event.end_time,
             confidence: event.confidence,
-        })
-        .collect()
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -4229,6 +4258,7 @@ impl<'a> LedgerHistory<'a> {
     fn materialize_speaker_timeline(&self) -> SpeakerTimeline {
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            anonymous_labels: BTreeMap::new(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: self.session_id.to_string(),
             accepted_event_count: self.speaker_accepted,
@@ -4250,6 +4280,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            anonymous_labels: BTreeMap::new(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,
@@ -4295,6 +4326,7 @@ impl<'a> LedgerHistory<'a> {
         }
         let mut timeline = SpeakerTimeline {
             forward_bindings: Default::default(),
+            anonymous_labels: BTreeMap::new(),
             schema_version: SpeakerTimeline::SCHEMA_VERSION,
             session_id: session_id.to_string(),
             accepted_event_count: accepted,

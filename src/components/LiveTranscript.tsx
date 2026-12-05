@@ -118,11 +118,22 @@ function LiveTranscript() {
   // timeline does not attribute keep their inline speaker fields (and object
   // identity), so this is a no-op until diarization spans actually arrive.
   // Under Review the ledger is the session's persisted diarization log.
-  const segments = useMemo(
-    () =>
-      joinSpeakerTimelineToTranscript(rawSegments, diarizationSpanRevisions),
-    [rawSegments, diarizationSpanRevisions],
-  );
+  const segments = useMemo(() => {
+    // Keep the event store in delivery order. Window, seek and export use
+    // the same display order as the Rust transcript readers.
+    const ordered = [...rawSegments].sort((a, b) => {
+      const byTime = a.start_time - b.start_time || a.end_time - b.end_time;
+      if (byTime) return byTime;
+      // Same order as the Rust readers: start, end, source, then id.
+      if (a.source_id !== b.source_id) {
+        return a.source_id < b.source_id ? -1 : 1;
+      }
+      const left = a.transcript_segment_id ?? a.id;
+      const right = b.transcript_segment_id ?? b.id;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return joinSpeakerTimelineToTranscript(ordered, diarizationSpanRevisions);
+  }, [rawSegments, diarizationSpanRevisions]);
   const exportTranscript = useAudioGraphStore((s) => s.exportTranscript);
   const getSessionId = useAudioGraphStore((s) => s.getSessionId);
   // Capture + transcription pipeline flags (same source of truth as ControlBar
@@ -181,6 +192,7 @@ function LiveTranscript() {
   const referenceRef = useRef<{ id: string; top: number } | null>(null);
   const committedRef = useRef<{
     segments: readonly TranscriptSegment[];
+    lastArrivalId: string | undefined;
     startIndex: number;
   } | null>(null);
   // Polite SR confirmation of "show earlier" (the control itself may unmount).
@@ -336,57 +348,10 @@ function LiveTranscript() {
     }
   }, []);
 
-  // Ref mirror of the joined segments so the seek effect can build its SR
-  // announcement without re-firing the scroll on every transcript update.
-  const segmentsRef = useRef(segments);
-  segmentsRef.current = segments;
-
-  // Seek-to-segment: scroll the requested segment into view, flash it briefly,
-  // and announce the jump via the polite status region below — the scroll +
-  // flash alone are purely visual, so screen-reader users would otherwise get
-  // no signal that the view moved. Cancelling auto-follow
-  // (wasNearBottom=false) keeps the tail from yanking the view back to the
-  // bottom while the user inspects a moment.
-  // A Review pane has no segments until its snapshot has loaded, so it waits
-  // for `ready` (once: a later refresh does not re-fire the jump).
-  const seekReady = !review || review.status === "ready";
-  useEffect(() => {
-    if (!transcriptSeekTarget || !seekReady) return;
-    const { segmentId } = transcriptSeekTarget;
-    const container = scrollRef.current;
-    const el = container?.querySelector<HTMLElement>(
-      `[data-segment-id="${CSS.escape(segmentId)}"]`,
-    );
-    if (!el) return;
-    wasNearBottomRef.current = false;
-    el.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
-    setSeekedSegmentId(segmentId);
-    const seg = segmentsRef.current.find((s) => s.id === segmentId);
-    setSeekAnnouncement(
-      seg?.speaker_label
-        ? t("transcript.seekJumpedTo", {
-            speaker: seg.speaker_label,
-            time: formatTime(seg.start_time),
-          })
-        : t("transcript.seekJumpedToTime", {
-            time: formatTime(seg?.start_time ?? 0),
-          }),
-    );
-    const timer = window.setTimeout(() => {
-      setSeekedSegmentId(null);
-      // Clearing lets a repeat jump to the same segment re-announce (a live
-      // region only fires on content CHANGE).
-      setSeekAnnouncement("");
-    }, 1600);
-    return () => window.clearTimeout(timer);
-  }, [transcriptSeekTarget, seekReady, t]);
-
   // Mount a bounded window for performance, not the whole transcript. The
-  // default window is the shared tail (`TRANSCRIPT_WINDOW_SIZE`); the After
-  // SeekTimeline caps its blocks to the SAME constant, and any widened window
-  // is a superset of that tail, so every timeline block keeps a mounted seek
-  // target. The window start is the segment id in `windowStartId` when one is
-  // set (and still present), else the sliding tail. An anchored start does not
+  // default window shows the last `TRANSCRIPT_WINDOW_SIZE` rows in display
+  // order. Seeking or "Show earlier" can extend it. The window starts at
+  // `windowStartId` when that row is present, else the sliding tail. An anchored start does not
   // slide as live segments arrive, so rows are never dropped from under a
   // reader; a stale id (another session's segments) falls back to the tail.
   // Did this render's `segments` continue the committed ones (an append,
@@ -394,11 +359,9 @@ function LiveTranscript() {
   // session, or another reviewed session)? Judged by the newest committed
   // row still being present.
   const continuesPrevious = useMemo(() => {
-    const previous = committedRef.current?.segments;
-    if (!previous || previous.length === 0) return true;
-    const newestId = previous[previous.length - 1].id;
-    return segments.some((s) => s.id === newestId);
-  }, [segments]);
+    const newestId = committedRef.current?.lastArrivalId;
+    return newestId === undefined || rawSegments.some((s) => s.id === newestId);
+  }, [rawSegments]);
   const startIndex = useMemo(() => {
     const tailStart = Math.max(0, segments.length - TRANSCRIPT_WINDOW_SIZE);
     if (windowStartId === null) return tailStart;
@@ -432,6 +395,64 @@ function LiveTranscript() {
       setWindowStartId(segments[0]?.id ?? null);
     }
   }, [segments]);
+  // Ref mirror of the joined segments so the seek effect can build its SR
+  // announcement without re-firing the scroll on every transcript update.
+  const segmentsRef = useRef(segments);
+  segmentsRef.current = segments;
+
+  // Seek-to-segment: scroll the requested segment into view, flash it briefly,
+  // and announce the jump via the polite status region below — the scroll +
+  // flash alone are purely visual, so screen-reader users would otherwise get
+  // no signal that the view moved. Cancelling auto-follow
+  // (wasNearBottom=false) keeps the tail from yanking the view back to the
+  // bottom while the user inspects a moment.
+  // A Review pane has no segments until its snapshot has loaded, so it waits
+  // for `ready` (once: a later refresh does not re-fire the jump).
+  const seekReady = !review || review.status === "ready";
+  // Retry this request after React commits the expanded window. Ordinary
+  // transcript updates must not repeat the scroll or its announcement.
+  const [revealedSeek, setRevealedSeek] =
+    useState<typeof transcriptSeekTarget>(null);
+  useEffect(() => {
+    if (!transcriptSeekTarget || !seekReady) return;
+    const { segmentId } = transcriptSeekTarget;
+    const container = scrollRef.current;
+    const el = container?.querySelector<HTMLElement>(
+      `[data-segment-id="${CSS.escape(segmentId)}"]`,
+    );
+    const seg = segmentsRef.current.find((s) => s.id === segmentId);
+    if (!el) {
+      if (seg && revealedSeek !== transcriptSeekTarget) {
+        wasNearBottomRef.current = false;
+        userExpandedRef.current = true;
+        setMuteLog(true);
+        setWindowStartId(segmentId);
+        setRevealedSeek(transcriptSeekTarget);
+      }
+      return;
+    }
+    wasNearBottomRef.current = false;
+    el.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+    setSeekedSegmentId(segmentId);
+    setSeekAnnouncement(
+      seg?.speaker_label
+        ? t("transcript.seekJumpedTo", {
+            speaker: seg.speaker_label,
+            time: formatTime(seg.start_time),
+          })
+        : t("transcript.seekJumpedToTime", {
+            time: formatTime(seg?.start_time ?? 0),
+          }),
+    );
+    const timer = window.setTimeout(() => {
+      setSeekedSegmentId(null);
+      // Clearing lets a repeat jump to the same segment re-announce (a live
+      // region only fires on content CHANGE).
+      setSeekAnnouncement("");
+    }, 1600);
+    return () => window.clearTimeout(timer);
+  }, [transcriptSeekTarget, revealedSeek, seekReady, t]);
+
   const visibleSegments = useMemo(
     () => segments.slice(startIndex),
     [segments, startIndex],
@@ -513,7 +534,11 @@ function LiveTranscript() {
     const el = scrollRef.current;
     const reference = referenceRef.current;
     referenceRef.current = null;
-    committedRef.current = { segments, startIndex };
+    committedRef.current = {
+      segments,
+      startIndex,
+      lastArrivalId: rawSegments.at(-1)?.id,
+    };
     if (!el) return;
     if (focusLogRef.current) {
       focusLogRef.current = false;
@@ -526,7 +551,7 @@ function LiveTranscript() {
     if (!row) return;
     const delta = row.getBoundingClientRect().top - reference.top;
     if (delta !== 0) el.scrollTop += delta;
-  }, [segments, startIndex]);
+  }, [segments, startIndex, rawSegments]);
 
   return (
     <div

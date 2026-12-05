@@ -4,7 +4,7 @@
 //! work. Running both through this single executor prevents background
 //! extraction jobs from monopolizing the shared LLM/API handles.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
@@ -20,11 +20,12 @@ use crate::llm::engine::{ChatMessage, ChatOutcome, engine_not_loaded};
 use crate::llm::openrouter::OpenRouterConfig;
 use crate::llm::{ApiClient, ApiConfig, LlmEngine, MistralRsEngine, OpenRouterClient};
 use crate::projection_llm::{
-    PROJECTION_PATCH_PROMPT_ID, PROJECTION_PATCH_REPAIR_PROMPT_ID, ProjectionContext,
-    ProjectionPatchBuildContext, ProjectionPatchDraftError, ProjectionSnapshots,
-    projection_patch_draft_json_schema, projection_patch_prompt_messages,
-    projection_patch_repair_prompt_messages, projection_patch_strict_json_schema,
-    trusted_projection_patch_from_model_json,
+    NOTES_PROJECTION_PATCH_PROMPT_ID, NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID,
+    NoteSpeakerDiagnostics, PROJECTION_PATCH_PROMPT_ID, PROJECTION_PATCH_REPAIR_PROMPT_ID,
+    ProjectionContext, ProjectionPatchBuildContext, ProjectionPatchDraftError, ProjectionSnapshots,
+    SpeakerFaultPolicy, TrustedProjectionPatch, projection_patch_draft_json_schema,
+    projection_patch_prompt_messages, projection_patch_repair_prompt_messages,
+    projection_patch_strict_json_schema, trusted_projection_patch_from_model_json,
 };
 use crate::projections::{ProjectionJob, ProjectionKind, ProjectionPatch, TranscriptLedger};
 use crate::settings::LlmProvider;
@@ -253,6 +254,7 @@ pub struct ProjectionPatchOutcome {
     /// Graph-kind patch, or when the caller had no live notes state to
     /// compare against.
     pub no_op_filtered_count: u32,
+    pub speaker_diagnostics: NoteSpeakerDiagnostics,
 }
 
 /// One projection-patch dispatch attempt, paired with the identity of the
@@ -464,7 +466,7 @@ impl LlmExecutor {
                 openrouter_client,
                 mistralrs_engine,
             },
-            Arc::new(run_job),
+            production_runner(),
         )
     }
 
@@ -808,7 +810,14 @@ fn worker_loop(queue: Arc<(Mutex<QueueState>, Condvar)>, run: JobRunner) {
     }
 }
 
-fn run_job(job: LlmJob) {
+fn production_runner() -> JobRunner {
+    // The runner outlives a worker retirement and provider changes. Only
+    // sessions with a nonzero repair streak need an entry.
+    let speaker_repairs = Mutex::new(HashMap::new());
+    Arc::new(move |job| run_job(job, &speaker_repairs))
+}
+
+fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBudget>>) {
     match job {
         LlmJob::Extract {
             text,
@@ -842,6 +851,8 @@ fn run_job(job: LlmJob) {
             attempted_route,
             response_tx,
         } => {
+            let mut budgets = speaker_repairs.lock().unwrap_or_else(|e| e.into_inner());
+            let budget = budgets.entry(job.session_id.clone()).or_default();
             let result = run_projection_patch(
                 &backends,
                 &provider,
@@ -851,7 +862,11 @@ fn run_job(job: LlmJob) {
                 sequence,
                 created_at_ms,
                 &attempted_route,
+                budget,
             );
+            if budget.failed_repairs == 0 {
+                budgets.remove(&job.session_id);
+            }
             let _ = response_tx.send(LlmJobResult::ProjectionPatch(result));
         }
     }
@@ -1012,24 +1027,31 @@ fn no_worker_reply() -> RuntimeDiagnostic {
     executor_failure(Code::Internal)
 }
 
-/// One route attempt's content-free result.
-#[derive(Debug)]
-struct ProjectionBackendOutput {
-    raw_json: String,
+/// One route's completion and its trusted transport metadata.
+pub(crate) struct ProjectionBackendOutput {
+    pub(crate) raw_json: String,
     /// The route id stamped by trusted code, refined from the job's client config.
-    route_id: &'static str,
+    pub(crate) route_id: &'static str,
     /// The registry provider id the route was authorized against (ADR-0033).
-    provider_id: &'static str,
-    wire_skin: &'static str,
+    pub(crate) provider_id: &'static str,
+    pub(crate) wire_skin: &'static str,
     /// The SERVED model when the response reported one, else the requested id —
     /// which of those it is, is recorded in `model_source`, never guessed.
-    model: String,
-    model_source: ModelIdentitySource,
+    pub(crate) model: String,
+    pub(crate) model_source: ModelIdentitySource,
     /// Where the model ran: the endpoint the client dialled decides.
-    model_placement: ModelPlacement,
-    tokens_used: u32,
-    wire: WireOutcome,
-    completion_budget_clamped: bool,
+    pub(crate) model_placement: ModelPlacement,
+    pub(crate) tokens_used: u32,
+    pub(crate) wire: WireOutcome,
+    pub(crate) completion_budget_clamped: bool,
+}
+
+impl std::fmt::Debug for ProjectionBackendOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectionBackendOutput")
+            .field("tokens_used", &self.tokens_used)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProjectionBackendOutput {
@@ -1082,7 +1104,6 @@ impl ProjectionCacheContext {
 ///
 /// That identity is written through `attempted_route`, which the job's caller
 /// also holds, so it outlives a worker that ends before this returns.
-// 8 params with the caller-visible stamp; bundling would obscure it.
 #[allow(clippy::too_many_arguments)]
 fn run_projection_patch(
     handles: &BackendHandles,
@@ -1093,6 +1114,7 @@ fn run_projection_patch(
     sequence: u64,
     created_at_ms: u64,
     attempted_route: &Mutex<Option<AttemptedRouteIdentity>>,
+    speaker_repair_budget: &mut SpeakerRepairBudget,
 ) -> ProjectionPatchAttempt {
     // Held for the whole dispatch: the caller reads the stamp only after this
     // job is answered or its worker has ended.
@@ -1106,6 +1128,7 @@ fn run_projection_patch(
         sequence,
         created_at_ms,
         &mut attempted_route,
+        speaker_repair_budget,
     );
     ProjectionPatchAttempt {
         outcome,
@@ -1113,9 +1136,6 @@ fn run_projection_patch(
     }
 }
 
-// 8 params since the notes-snapshot wiring (seed audio-graph-253c part 2)
-// pushed this one over clippy's default threshold of 7; bundling would
-// obscure the out-param contract documented above.
 #[allow(clippy::too_many_arguments)]
 fn run_projection_patch_dispatch(
     handles: &BackendHandles,
@@ -1126,6 +1146,7 @@ fn run_projection_patch_dispatch(
     sequence: u64,
     created_at_ms: u64,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    speaker_repair_budget: &mut SpeakerRepairBudget,
 ) -> Result<ProjectionPatchOutcome, String> {
     let route = authorize_and_budget_route_dispatch(handles, provider)
         .map_err(|error| error.to_string())?;
@@ -1159,6 +1180,7 @@ fn run_projection_patch_dispatch(
         snapshot,
         sequence,
         created_at_ms,
+        speaker_repair_budget,
     )
 }
 
@@ -1201,6 +1223,34 @@ fn projection_on_route(
     }
 }
 
+/// Per-session state, independent of route and wire format.
+#[derive(Default)]
+pub(crate) struct SpeakerRepairBudget {
+    failed_repairs: u8,
+}
+
+impl SpeakerRepairBudget {
+    const LIMIT: u8 = 3;
+
+    fn suspended(&self) -> bool {
+        self.failed_repairs >= Self::LIMIT
+    }
+
+    fn record(&mut self, stored_faults: u32) {
+        if self.suspended() {
+            return;
+        }
+        if stored_faults == 0 {
+            self.failed_repairs = 0;
+        } else {
+            self.failed_repairs += 1;
+            if self.suspended() {
+                log::debug!("speaker_ref_repair_suspended");
+            }
+        }
+    }
+}
+
 /// Draft → terminal-status check → validate → **same-route** repair → validate.
 ///
 /// `run` is invoked with the draft prompt and, if the draft fails validation, with
@@ -1208,10 +1258,8 @@ fn projection_on_route(
 /// structurally cannot reach a second provider — that is the removal ADR-0038
 /// requires, expressed as the absence of a second candidate rather than as a rule.
 ///
-/// The honest cost: seed audio-graph-a324 measured 6/6 same-model repair
-/// double-failures, so when the route reproduces the failure the patch fails with
-/// `UnusableCompletion` and does not hop.
-fn run_projection_patch_on_route(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_projection_patch_on_route(
     mut run: impl FnMut(&[ChatMessage]) -> Result<ProjectionBackendOutput, String>,
     messages: &[ChatMessage],
     job: &ProjectionJob,
@@ -1219,53 +1267,83 @@ fn run_projection_patch_on_route(
     snapshot: ProjectionContext<'_>,
     sequence: u64,
     created_at_ms: u64,
+    speaker_repair_budget: &mut SpeakerRepairBudget,
 ) -> Result<ProjectionPatchOutcome, String> {
     let output = run(messages)?;
     ensure_usable_completion(&output)?;
 
-    match projection_outcome_from_output(
-        &output,
-        job,
-        ledger,
-        snapshot,
-        sequence,
-        created_at_ms,
-        PROJECTION_PATCH_PROMPT_ID,
-        None,
-    ) {
-        Ok(mut outcome) => {
-            outcome.tokens_used = output.tokens_used;
-            Ok(outcome)
+    let notes = job.kind == ProjectionKind::Notes;
+    let first_policy = if notes && speaker_repair_budget.suspended() {
+        SpeakerFaultPolicy::Clamp
+    } else {
+        SpeakerFaultPolicy::Repair
+    };
+    let build = |output: &ProjectionBackendOutput, policy, repair| {
+        build_projection_from_output(
+            output,
+            job,
+            ledger,
+            snapshot,
+            sequence,
+            created_at_ms,
+            policy,
+            repair,
+        )
+    };
+    let first_error = match build(&output, first_policy, false) {
+        Ok(mut first) => {
+            if notes && first.speaker_fault_count == 0 {
+                speaker_repair_budget.record(0);
+            }
+            first.speaker_diagnostics.first_draft_kept = u32::from(first.speaker_fault_count > 0);
+            return Ok(projection_outcome(first, output.tokens_used));
         }
-        Err(first_error) => {
-            let repair_messages = projection_patch_repair_prompt_messages(
-                job,
-                ledger,
-                snapshot,
-                &output.raw_json,
-                &first_error,
-            )
-            .map_err(|e| e.to_string())?;
-            let repair_output = run(&repair_messages)?;
-            ensure_usable_completion(&repair_output)?;
-            let mut outcome = projection_outcome_from_output(
-                &repair_output,
-                job,
-                ledger,
-                snapshot,
-                sequence,
-                created_at_ms,
-                PROJECTION_PATCH_REPAIR_PROMPT_ID,
-                Some("repair"),
-            )
-            // The validator's errors served the repair prompt and stop here:
-            // a parse error can quote the reply and a validation error can
-            // carry a model-chosen operation id.
-            .map_err(|_| unusable_reply())?;
-            outcome.tokens_used = output.tokens_used.saturating_add(repair_output.tokens_used);
-            Ok(outcome)
-        }
+        Err(error) => error,
+    };
+    let speaker_fault = matches!(
+        first_error,
+        ProjectionPatchDraftError::SpeakerReference { .. }
+    );
+    let mut tokens_used = output.tokens_used;
+    let mut repair_called = false;
+    let repair = (|| {
+        let repair_messages = projection_patch_repair_prompt_messages(
+            job,
+            ledger,
+            snapshot,
+            &output.raw_json,
+            &first_error,
+        )
+        .map_err(|e| e.to_string())?;
+        repair_called = true;
+        let repair_output = run(&repair_messages)?;
+        tokens_used = tokens_used.saturating_add(repair_output.tokens_used);
+        ensure_usable_completion(&repair_output)?;
+        // Draft diagnostics are for prompting only. They may contain a
+        // model-selected id or parser text and must stop at this boundary.
+        build(&repair_output, SpeakerFaultPolicy::Clamp, true).map_err(|_| unusable_reply())
+    })();
+
+    if !speaker_fault {
+        return repair.map(|patch| projection_outcome(patch, tokens_used));
     }
+    let mut first =
+        build(&output, SpeakerFaultPolicy::Clamp, false).map_err(|_| unusable_reply())?;
+    first.speaker_diagnostics.first_draft_kept = 1;
+    let mut selected = match repair {
+        Ok(repair)
+            if repair.speaker_fault_count < first.speaker_fault_count
+                && repair.preserves_operations_of(&first) =>
+        {
+            repair
+        }
+        _ => first,
+    };
+    if repair_called {
+        speaker_repair_budget.record(selected.speaker_fault_count);
+        selected.speaker_diagnostics.speaker_repairs = 1;
+    }
+    Ok(projection_outcome(selected, tokens_used))
 }
 
 /// Reject a non-`Completed` terminal status **before** the JSON parse.
@@ -1284,6 +1362,14 @@ fn run_projection_patch_on_route(
 /// not invent a resting state.
 fn ensure_usable_completion(output: &ProjectionBackendOutput) -> Result<(), String> {
     if output.wire.terminal_status == TerminalStatus::Completed {
+        log::debug!(
+            "Projection patch route output: route={}, provider={}, model_source={:?}, \
+             constrained_decoding={:?}",
+            output.route_id,
+            output.provider_id,
+            output.model_source,
+            output.wire.constrained_decoding
+        );
         return Ok(());
     }
     let record = output.route_record();
@@ -1299,35 +1385,30 @@ fn ensure_usable_completion(output: &ProjectionBackendOutput) -> Result<(), Stri
     ))
 }
 
-// 8 params, same clippy threshold reason as `run_projection_patch_dispatch`
-// above: the notes-snapshot wiring (seed audio-graph-253c part 2, extended by
-// audio-graph-a6b5 W2 to reach the no-op filter here) pushed this one over
-// clippy's default threshold of 7; bundling would obscure the arguments.
 #[allow(clippy::too_many_arguments)]
-fn projection_outcome_from_output(
+fn build_projection_from_output(
     output: &ProjectionBackendOutput,
     job: &ProjectionJob,
     ledger: &TranscriptLedger,
     snapshot: ProjectionContext<'_>,
     sequence: u64,
     created_at_ms: u64,
-    prompt_id: &str,
-    request_suffix: Option<&str>,
-) -> Result<ProjectionPatchOutcome, ProjectionPatchDraftError> {
-    log::debug!(
-        "Projection patch route output: route={}, provider={}, model_source={:?}, \
-         constrained_decoding={:?}",
-        output.route_id,
-        output.provider_id,
-        output.model_source,
-        output.wire.constrained_decoding
-    );
-    let route_key = output.route_id.replace('.', "_");
-    let llm_request_id = match request_suffix {
-        Some(suffix) => format!("{}:{}:{}:{}", job.id, route_key, sequence, suffix),
-        None => format!("{}:{}:{}", job.id, route_key, sequence),
+    policy: SpeakerFaultPolicy,
+    repair: bool,
+) -> Result<TrustedProjectionPatch, ProjectionPatchDraftError> {
+    let prompt_id = match (&job.kind, repair) {
+        (ProjectionKind::Notes, false) => NOTES_PROJECTION_PATCH_PROMPT_ID,
+        (ProjectionKind::Notes, true) => NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID,
+        (ProjectionKind::Graph, false) => PROJECTION_PATCH_PROMPT_ID,
+        (ProjectionKind::Graph, true) => PROJECTION_PATCH_REPAIR_PROMPT_ID,
     };
-    let trusted = trusted_projection_patch_from_model_json(
+    let route_key = output.route_id.replace('.', "_");
+    let llm_request_id = if repair {
+        format!("{}:{}:{}:repair", job.id, route_key, sequence)
+    } else {
+        format!("{}:{}:{}", job.id, route_key, sequence)
+    };
+    trusted_projection_patch_from_model_json(
         &output.raw_json,
         job,
         ledger,
@@ -1344,12 +1425,17 @@ fn projection_outcome_from_output(
             prompt_id: prompt_id.to_string(),
             created_at_ms,
         },
-    )?;
-    Ok(ProjectionPatchOutcome {
+        policy,
+    )
+}
+
+fn projection_outcome(trusted: TrustedProjectionPatch, tokens_used: u32) -> ProjectionPatchOutcome {
+    ProjectionPatchOutcome {
         patch: trusted.patch,
-        tokens_used: output.tokens_used,
+        tokens_used,
         no_op_filtered_count: trusted.no_op_filtered_count,
-    })
+        speaker_diagnostics: trusted.speaker_diagnostics,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,6 +2317,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect("repaired projection patch");
 
@@ -2238,7 +2325,7 @@ mod tests {
         assert_eq!(outcome.tokens_used, 24);
         assert_eq!(
             outcome.patch.provenance.prompt_id,
-            PROJECTION_PATCH_REPAIR_PROMPT_ID
+            NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID
         );
         // The request id is keyed on the stamped ROUTE id, not on a fourth ad-hoc
         // provider naming scheme.
@@ -2276,15 +2363,15 @@ mod tests {
         };
         let draft = reply("validation-value-canary");
         let repair = reply("repair-value-canary");
-        let private_detail = projection_outcome_from_output(
+        let private_detail = build_projection_from_output(
             &projection_output(draft.clone(), 3),
             &job,
             &ledger,
             None.into(),
             4,
             123,
-            PROJECTION_PATCH_PROMPT_ID,
-            None,
+            SpeakerFaultPolicy::Repair,
+            false,
         )
         .expect_err("the draft is invalid")
         .to_string();
@@ -2310,6 +2397,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect_err("repair remains invalid");
         let logs = render(&capture.finish());
@@ -2385,6 +2473,7 @@ mod tests {
             None.into(),
             9,
             456,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect("repaired schema-constrained output");
 
@@ -2445,6 +2534,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect_err("a truncated draft is not a usable completion");
 
@@ -2483,6 +2573,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect_err("a refusal is not a usable completion");
         assert_eq!(*calls.lock().unwrap_or_else(|e| e.into_inner()), 1);
@@ -2517,6 +2608,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect_err("the single authorized route fails");
 
@@ -2596,6 +2688,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect("same-route repair succeeds");
 
@@ -2606,7 +2699,7 @@ mod tests {
         );
         assert_eq!(
             outcome.patch.provenance.prompt_id,
-            PROJECTION_PATCH_REPAIR_PROMPT_ID
+            NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID
         );
         assert_eq!(
             outcome.patch.provenance.route_id.as_deref(),
@@ -2650,6 +2743,7 @@ mod tests {
             None.into(),
             4,
             123,
+            &mut SpeakerRepairBudget::default(),
         )
         .expect_err("the repair fails on the same route");
 
@@ -3177,6 +3271,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &mut SpeakerRepairBudget::default(),
             )
         })
         .join()
@@ -3246,6 +3341,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &mut SpeakerRepairBudget::default(),
             )
         })
         .join()
@@ -3313,6 +3409,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &mut SpeakerRepairBudget::default(),
             )
         })
         .join()
@@ -3372,6 +3469,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &mut SpeakerRepairBudget::default(),
             )
         })
         .join()
@@ -3468,6 +3566,7 @@ mod tests {
                     1,
                     100,
                     &stamp,
+                    &mut SpeakerRepairBudget::default(),
                 )
             })
             .join()
@@ -3603,6 +3702,7 @@ mod tests {
             1,
             100,
             &Mutex::new(None),
+            &mut SpeakerRepairBudget::default(),
         );
         let err = attempt
             .outcome
@@ -4280,7 +4380,7 @@ mod tests {
     // runner stands in for inference while holding the same guard as a job.
     fn local_slot_runner(job: LlmJob) {
         if matches!(&job, LlmJob::Chat { graph_context, .. } if graph_context == "production") {
-            return run_job(job);
+            return run_job(job, &Mutex::default());
         }
         let LlmJob::Chat {
             backends,
@@ -4667,7 +4767,7 @@ mod tests {
             Arc::new(move |job| {
                 let _ = taken_tx.lock().unwrap().send(());
                 let _ = release_rx.lock().unwrap().recv();
-                run_job(job);
+                run_job(job, &Mutex::default());
             }),
         );
         (executor, taken, release)
@@ -5004,7 +5104,7 @@ mod tests {
             api_client: Arc::new(Mutex::new(Some(gated.clone()))),
             ..empty_shared()
         };
-        let executor = LlmExecutor::with_runner(shared, Arc::new(run_job));
+        let executor = LlmExecutor::with_runner(shared, production_runner());
         let reply = executor
             .chat_with_history(
                 Vec::new(),
@@ -5069,6 +5169,7 @@ mod tests {
                     sequence,
                     created_at_ms,
                     &attempted_route,
+                    &mut SpeakerRepairBudget::default(),
                 );
                 // Still owned here when the unwind starts, as in a real job.
                 let _response_tx = response_tx;
@@ -5174,6 +5275,7 @@ mod tests {
                     sequence,
                     created_at_ms,
                     &attempted_route,
+                    &mut SpeakerRepairBudget::default(),
                 );
                 unreachable!("the dial unwound");
             }),

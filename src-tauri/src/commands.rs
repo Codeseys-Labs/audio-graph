@@ -7,7 +7,8 @@
 //! module — this file only contains thin `#[tauri::command]` wrappers.
 
 use crate::note_speakers::{
-    NoteDisplay, display_note, note_anchors, render_note_text, resolve_note_speaker_labels,
+    NoteDisplay, NoteSpeakerLabels, NoteSpeakerResolveStats, display_note, note_anchors,
+    render_note_text, resolve_note_speaker_labels,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,6 +104,10 @@ pub struct SessionTimelineFold {
 pub struct SessionNotesArtifacts {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub speaker_labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_resolve_stats: Option<NoteSpeakerResolveStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis_unavailable: Option<crate::projections::ProjectionBasisUnavailable>,
     #[serde(
@@ -4313,8 +4318,8 @@ pub async fn get_transcript(
 /// segment's ingestion-time speaker; these resolve through the live speaker
 /// timeline, so a speaker the user named reads by name (lazy speaker
 /// identification §5.3). The publication guard keeps a rotation from
-/// replacing the ledger and timeline between the copy and the join.
-fn live_transcript_segments(
+/// replacing the published rows and speaker timeline between the copy and the join.
+pub(crate) fn live_transcript_segments(
     state: &AppState,
     keep: impl Fn(&TranscriptSegment) -> bool,
 ) -> AppResult<Vec<TranscriptSegment>> {
@@ -4322,20 +4327,37 @@ fn live_transcript_segments(
         .transcript_publication
         .read()
         .unwrap_or_else(|p| p.into_inner());
-    let mut segments: Vec<TranscriptSegment> = state
-        .transcript_buffer
-        .read()
-        .map_err(|e| format!("Failed to read transcript buffer: {}", e))?
-        .iter()
-        .filter(|seg| keep(seg))
-        .cloned()
-        .collect();
-    crate::timeline::resolve_live_segment_speakers(
-        &mut segments,
-        &state.transcript_ledger,
-        &state.speaker_timeline,
+    // A commit receipt can advance the durable ledger before the receiver
+    // publishes its final. Read only revisions that reached publication.
+    let mut events = state.published_finals.snapshot();
+    // Canonical replay uses span identity for otherwise indistinguishable rows.
+    events.sort_by(|a, b| a.span_id.cmp(&b.span_id));
+    crate::timeline::resolve_event_speakers(
+        &mut events,
+        &state
+            .speaker_timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
     );
+    let mut segments: Vec<_> = events
+        .iter()
+        .map(TranscriptSegment::from)
+        .filter(keep)
+        .collect();
+    sort_transcript_view(&mut segments);
     Ok(segments)
+}
+
+/// Use exact media times for display. The source and persisted segment ID break ties
+/// across reloads (UTF-16 code units match the WebView's string ordering).
+fn sort_transcript_view(segments: &mut [TranscriptSegment]) {
+    segments.sort_by(|a, b| {
+        a.start_time
+            .total_cmp(&b.start_time)
+            .then_with(|| a.end_time.total_cmp(&b.end_time))
+            .then_with(|| a.source_id.encode_utf16().cmp(b.source_id.encode_utf16()))
+            .then_with(|| a.id.encode_utf16().cmp(b.id.encode_utf16()))
+    });
 }
 
 /// The last `count` live transcript turns as prompt context: `[speaker]: text`
@@ -11884,7 +11906,7 @@ impl AdmittedTranscriptBytes {
         session_id: &str,
         history: Option<&mut crate::persistence::ProjectionHistory>,
     ) -> Result<SessionTranscriptSnapshot, String> {
-        match self {
+        let mut snapshot = match self {
             Self::Legacy(bytes) => {
                 // Legacy segments remain readable, but even identical text
                 // cannot prove the physical head cited by a canonical patch.
@@ -11894,11 +11916,11 @@ impl AdmittedTranscriptBytes {
                         &[],
                     );
                 }
-                Ok(SessionTranscriptSnapshot {
+                SessionTranscriptSnapshot {
                     receipt_evidence: Default::default(),
                     transcript: parse_legacy_session_transcript(&bytes)?,
                     events: Vec::new(),
-                })
+                }
             }
             Self::Canonical(bytes) => {
                 let snapshot = bytes.verify(session_id).map_err(|e| e.to_string())?;
@@ -11919,13 +11941,15 @@ impl AdmittedTranscriptBytes {
                         .map_err(|error| {
                             format!("Transcript replay failed for session {session_id}: {error:?}")
                         })?;
-                Ok(SessionTranscriptSnapshot {
+                SessionTranscriptSnapshot {
                     receipt_evidence,
                     transcript: crate::projections::derive_legacy_transcript_segments(&ledger),
                     events,
-                })
+                }
             }
-        }
+        };
+        sort_transcript_view(&mut snapshot.transcript);
+        Ok(snapshot)
     }
 }
 
@@ -12663,19 +12687,15 @@ fn historical_note_labels(
     session_id: &str,
     notes: Option<&crate::projections::MaterializedNotes>,
     read: impl FnOnce() -> Option<crate::projections::SpeakerTimeline>,
-) -> BTreeMap<String, String> {
-    let Some(notes) = notes.filter(|n| n.session_id == session_id) else {
-        return BTreeMap::new();
-    };
+) -> Option<(NoteSpeakerLabels, NoteSpeakerResolveStats)> {
+    let notes = notes.filter(|n| n.session_id == session_id)?;
     let mut anchors = notes.notes.iter().flat_map(note_anchors).peekable();
-    if anchors.peek().is_none() {
-        return BTreeMap::new();
-    }
+    anchors.peek()?;
     if let Some(speakers) = read() {
-        return resolve_note_speaker_labels(anchors, &speakers).0.labels;
+        return Some(resolve_note_speaker_labels(anchors, &speakers));
     }
     log::warn!("note_speaker_labels_unavailable");
-    BTreeMap::new()
+    None
 }
 
 fn load_session_notes_artifacts_for_admitted_session(
@@ -12697,7 +12717,7 @@ fn load_session_notes_artifacts_for_admitted_session(
     let (history, view, display_speakers) =
         gather_projection_lens_state(session_id, crate::projections::ProjectionKind::Notes)?;
     let notes = choose_materialized_notes(loaded_notes, Some(&view), history.present);
-    let speaker_labels = historical_note_labels(session_id, notes.as_ref(), || {
+    let speaker_resolution = historical_note_labels(session_id, notes.as_ref(), || {
         if history.present {
             return display_speakers;
         }
@@ -12710,8 +12730,16 @@ fn load_session_notes_artifacts_for_admitted_session(
             .ok()??;
         crate::projections::SpeakerTimeline::replay(session_id, rows).ok()
     });
+    // Tie the diagnostics and labels to the same speaker replay. Absent
+    // evidence stays absent so a caller cannot mistake it for zero failures.
+    let (speaker_labels, speaker_revision, speaker_resolve_stats) = match speaker_resolution {
+        Some((labels, stats)) => (labels.labels, Some(labels.speaker_revision), Some(stats)),
+        None => (BTreeMap::new(), None, None),
+    };
     let artifacts = SessionNotesArtifacts {
         speaker_labels,
+        speaker_revision,
+        speaker_resolve_stats,
         basis_unavailable: history.basis_unavailable,
         notes,
         projection_events: history.patches,
@@ -12994,7 +13022,9 @@ fn session_export_for_admitted_session(
     let labels = historical_note_labels(session_id, notes.as_ref(), || {
         crate::projections::SpeakerTimeline::replay(session_id, diarization_events.iter().cloned())
             .ok()
-    });
+    })
+    .map(|(labels, _)| labels.labels)
+    .unwrap_or_default();
     let notes_display = notes
         .iter()
         .flat_map(|n| &n.notes)
@@ -19970,6 +20000,42 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_transcript_read_orders_exact_times_without_rewriting_the_file() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("legacy-transcript-order");
+        let _guard = HomeGuard::set(&dir);
+        let session = "legacy-transcript-order";
+        let path = crate::user_data::transcript_path(session).unwrap();
+        let rows = [
+            ("3", 1.0002, 2.),
+            ("2", 1.0001, 3.),
+            ("1", 1.0001, 3.),
+            ("4", 1.0001, 2.),
+        ];
+        let bytes = rows
+            .iter()
+            .map(|(id, start, end)| {
+                serde_json::json!({
+                    "id": id, "source_id":"fixture", "text":id, "start_time":start,
+                    "end_time":end, "confidence":1.0
+                })
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let saved = load_session_transcript_impl(session.into()).unwrap();
+        assert_eq!(
+            saved.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["4", "1", "2", "3"]
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Fix-round finding: the legacy (pre-event-log) transcript fallback

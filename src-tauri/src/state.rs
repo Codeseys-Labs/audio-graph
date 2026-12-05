@@ -34,7 +34,7 @@ use crate::projection_scheduler::ProjectionSchedulers;
 use crate::projections::{
     AppliedBasisCurrency, MaterializedGraph, MaterializedNotes, MaterializedProjectionApplyOutcome,
     MaterializedProjectionState, ProjectionApplyError, ProjectionBasis, ProjectionKind,
-    ProjectionPatch, SpeakerTimeline, TranscriptLedger,
+    ProjectionPatch, SpeakerTimeline, TranscriptEvent, TranscriptLedger,
 };
 
 /// Transcript segment for frontend consumption.
@@ -295,6 +295,8 @@ pub struct AppState {
 
     /// Fence caption side effects against replacement of the active session.
     pub(crate) transcript_publication: Arc<RwLock<()>>,
+    /// The last 500 distinct published spans, each at its highest published revision.
+    pub(crate) published_finals: Arc<PublishedFinals>,
     /// Canonical transcript span ledger for projection-basis checks.
     pub transcript_ledger: Arc<Mutex<TranscriptLedger>>,
 
@@ -711,12 +713,63 @@ pub struct ProjectionRuntimeHandle {
     app_settings: Arc<RwLock<crate::settings::AppSettings>>,
     rotation_in_progress: Arc<AtomicBool>,
     pub(crate) transcript_publication: Arc<RwLock<()>>,
+    pub(crate) published_finals: Arc<PublishedFinals>,
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
     materialized_projection_state: Arc<Mutex<MaterializedProjectionState>>,
     projection_event_writer: Arc<Mutex<Option<ProjectionEventWriter>>>,
 }
 
+const LIVE_TRANSCRIPT_CAPACITY: usize = 500;
+
+#[derive(Default)]
+pub(crate) struct PublishedFinals(Mutex<VecDeque<TranscriptEvent>>);
+
+impl PublishedFinals {
+    pub(crate) fn snapshot(&self) -> Vec<TranscriptEvent> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn publish(&self, event: TranscriptEvent) {
+        let mut published = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // Corrections keep one visible row and do not evict another utterance.
+        // A delayed receipt for a lower revision cannot rewind the visible span.
+        if let Some(i) = published
+            .iter()
+            .position(|old| old.span_id == event.span_id)
+        {
+            if published[i].revision_number >= event.revision_number {
+                return;
+            }
+            published.remove(i);
+        } else if published.len() == LIVE_TRANSCRIPT_CAPACITY {
+            published.pop_front();
+        }
+        published.push_back(event);
+    }
+}
+
 impl ProjectionRuntimeHandle {
+    /// Append both views at publication time. The durable ledger can already
+    /// contain later receipts from the same writer batch.
+    pub(crate) fn publish_transcript_row(
+        &self,
+        ring: &RwLock<VecDeque<TranscriptSegment>>,
+        segment: TranscriptSegment,
+        event: TranscriptEvent,
+    ) {
+        let mut rows = ring.write().unwrap_or_else(|p| p.into_inner());
+        rows.push_back(segment);
+        if rows.len() > LIVE_TRANSCRIPT_CAPACITY {
+            rows.pop_front();
+        }
+        self.published_finals.publish(event);
+    }
+
     #[cfg(test)]
     pub(crate) fn in_memory_for_tests(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
@@ -725,6 +778,7 @@ impl ProjectionRuntimeHandle {
             app_settings: Arc::default(),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
             transcript_publication: Arc::default(),
+            published_finals: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(TranscriptLedger::new(session_id.clone()))),
             materialized_projection_state: Arc::new(Mutex::new(MaterializedProjectionState::new(
                 session_id,
@@ -1081,6 +1135,7 @@ impl AppState {
             display_transcript_write_misses: Arc::new(AtomicU64::new(0)),
             transcript_event_writer: Arc::new(Mutex::new(transcript_event_writer)),
             transcript_publication: Arc::default(),
+            published_finals: Arc::default(),
             transcript_ledger: Arc::new(Mutex::new(transcript_ledger)),
             speaker_timeline: Arc::new(Mutex::new(speaker_timeline)),
             note_speaker_publication: Default::default(),
@@ -1182,6 +1237,7 @@ impl AppState {
             app_settings: self.app_settings.clone(),
             rotation_in_progress: self.rotation_in_progress.clone(),
             transcript_publication: self.transcript_publication.clone(),
+            published_finals: self.published_finals.clone(),
             transcript_ledger: self.transcript_ledger.clone(),
             materialized_projection_state: self.materialized_projection_state.clone(),
             projection_event_writer: self.projection_event_writer.clone(),
@@ -1357,6 +1413,11 @@ impl AppState {
                 Err(poisoned) => poisoned.into_inner(),
             };
             transcript.clear();
+            self.published_finals
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
         }
         {
             let mut graph = match self.knowledge_graph.lock() {

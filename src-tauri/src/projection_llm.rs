@@ -28,6 +28,14 @@ use crate::projections::{
     ROLLING_SUMMARY_HOT_WINDOW_TURNS, TranscriptEvent, TranscriptLedger, ordered_for_window,
 };
 
+#[path = "note_speaker_writer.rs"]
+mod note_speaker_writer;
+pub use note_speaker_writer::{
+    NoteSpeakerDiagnostics, NoteSpeakerOffer, NoteSpeakerOffers, SpeakerFaultCode,
+    SpeakerFaultPolicy, note_speaker_offers,
+};
+use note_speaker_writer::{compile_note_speakers, neutral_body, neutral_title};
+
 /// Session data captured together for the initial prompt, repair, and evidence judge.
 #[derive(Clone, Default)]
 pub struct ProjectionSnapshots {
@@ -70,6 +78,10 @@ impl<'a> From<Option<&'a MaterializedNotes>> for ProjectionContext<'a> {
 
 pub const PROJECTION_PATCH_PROMPT_ID: &str = "projection_patch_v1";
 pub const PROJECTION_PATCH_REPAIR_PROMPT_ID: &str = "projection_patch_repair_v1";
+pub const NOTES_PROJECTION_PATCH_PROMPT_ID: &str = "projection_patch_v2";
+pub const NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID: &str = "projection_patch_repair_v2";
+
+pub const NOTE_SPEAKER_INSTRUCTION: &str = r#"Speaker references: a turn's speaker_label may be a code such as {{s:71f5-eb1771af}}. The four characters before the dash identify the speaker; the rest identify the turn. In `title` and `body`, to say who said, asked, decided or will do something, write the code of a turn in which that speaker says it, copied exactly with its braces, where a name would go: "- {{s:71f5-eb1771af}} agreed to send the draft". Never write "Speaker 1" or any other speaker label in its place, never alter, shorten or invent a code, and never put a code inside a quotation or in `tags`. A name spoken aloud in the transcript is ordinary text. To mention a numbered label literally, such as a device or a quoted phrase, write {{l:Speaker 1}}. If no turn has a code for the speaker, state the fact without saying who. The Document outline shows earlier speaker references as "the speaker"; when you send a section again, keep its title as shown."#;
 
 /// Number of leading messages in a projection prompt that form the byte-stable,
 /// cache-eligible prefix (ADR-0025 §2d / seed audio-graph-d77e).
@@ -447,6 +459,10 @@ pub struct ProjectionPatchBuildContext {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectionPatchDraftError {
+    SpeakerReference {
+        code: SpeakerFaultCode,
+        faults: u32,
+    },
     InvalidJson {
         error: String,
     },
@@ -524,6 +540,9 @@ pub enum ProjectionPatchDraftError {
 impl fmt::Display for ProjectionPatchDraftError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SpeakerReference { code, .. } => {
+                write!(f, "{code}: {}", code.repair_instruction())
+            }
             Self::InvalidJson { error } => write!(f, "invalid projection patch JSON: {error}"),
             Self::StaleBasis { staleness } => {
                 write!(f, "projection job basis is stale: {staleness:?}")
@@ -1432,7 +1451,7 @@ fn strip_delimiter_pairs(text: &str, delim: char, intraword_forbidden: bool) -> 
 /// itself, plus the (ADR-0025-safe, count-only) no-op-filter metric
 /// (audio-graph-a6b5 W2 / design-b §1.5b) that the caller threads into the
 /// existing movement-facts/log surface — see `speech::mod::run_projection_job`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TrustedProjectionPatch {
     pub patch: ProjectionPatch,
     /// Count of `upsert_note` operations dropped at this admission because
@@ -1441,6 +1460,33 @@ pub struct TrustedProjectionPatch {
     /// `notes` was `None` (nothing to compare against) or for a Graph-kind
     /// patch (no `upsert_note` operations exist there at all).
     pub no_op_filtered_count: u32,
+    pub speaker_diagnostics: NoteSpeakerDiagnostics,
+    pub speaker_fault_count: u32,
+    // Capture before no-op filtering so a repair must reproduce even the
+    // operations the first draft tried to re-emit unchanged.
+    operation_pairs: BTreeSet<(&'static str, String)>,
+    omitted_blank_upserts: bool,
+}
+
+impl fmt::Debug for TrustedProjectionPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustedProjectionPatch")
+            .field("no_op_filtered_count", &self.no_op_filtered_count)
+            .field("speaker_diagnostics", &self.speaker_diagnostics)
+            .field("speaker_fault_count", &self.speaker_fault_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrustedProjectionPatch {
+    pub(crate) fn preserves_operations_of(&self, first: &Self) -> bool {
+        !self.omitted_blank_upserts
+            && self.operation_pairs.is_superset(&first.operation_pairs)
+            && !self
+                .operation_pairs
+                .difference(&first.operation_pairs)
+                .any(|(name, _)| *name == "delete_note")
+    }
 }
 
 /// `notes` is the SAME live materialized-notes snapshot threaded to
@@ -1458,6 +1504,7 @@ pub fn trusted_projection_patch_from_model_json<'a>(
     ledger: &TranscriptLedger,
     context_snapshot: impl Into<ProjectionContext<'a>>,
     context: ProjectionPatchBuildContext,
+    speaker_fault_policy: SpeakerFaultPolicy,
 ) -> Result<TrustedProjectionPatch, ProjectionPatchDraftError> {
     let snapshot = context_snapshot.into();
     // The SAME basis-covered set the repair prompt (`projection_patch_repair_prompt_messages`)
@@ -1479,14 +1526,82 @@ pub fn trusted_projection_patch_from_model_json<'a>(
     // also classifies `Revised`), but the route differs: `metrics.failed_jobs`
     // increments instead of `metrics.completed_jobs`, and the failure surfaces
     // as a typed draft error instead of a stale discard downstream.
-    let events = basis_events(job, ledger, snapshot.speakers)?;
+    let mut events = basis_events(job, ledger)?;
+    let speakers = session_speakers(job, ledger, snapshot.speakers);
+    if job.kind == ProjectionKind::Graph {
+        resolve_prompt_speakers(&mut events, speakers);
+    }
     let basis: BTreeMap<&str, &TranscriptEvent> = events
         .iter()
         .map(|event| (event.span_id.as_str(), event))
         .collect();
-    let draft = parse_projection_patch_draft(raw, &job.kind, &basis)?;
+    let mut draft = parse_projection_patch_draft(raw, &job.kind, &basis)?;
+    let offers = speakers
+        .filter(|_| job.kind == ProjectionKind::Notes)
+        .map_or_else(NoteSpeakerOffers::default, |s| {
+            note_speaker_offers(&events, s)
+        });
+    let faults = compile_note_speakers(&mut draft.operations, &offers, snapshot.notes);
+    if speaker_fault_policy == SpeakerFaultPolicy::Repair
+        && let Some(code) = faults.code()
+    {
+        return Err(ProjectionPatchDraftError::SpeakerReference {
+            code,
+            faults: faults.total(),
+        });
+    }
+    let operation_pairs = if job.kind == ProjectionKind::Notes {
+        draft
+            .operations
+            .iter()
+            .map(|op| (operation_name(op), operation_identity(op).1.to_owned()))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let operation_count = draft.operations.len();
+    let mut omitted_new_notes = BTreeSet::new();
+    draft.operations.retain(|op| match op {
+        ProjectionOperation::UpsertNote {
+            id, title, body, ..
+        } if title.trim().is_empty() || body.trim().is_empty() => {
+            omitted_new_notes.insert(id.clone());
+            false
+        }
+        _ => true,
+    });
+    // An omitted upsert leaves no section behind only when nothing else gives
+    // its id one: no kept upsert of the same id, and no note already stored.
+    for op in &draft.operations {
+        if let ProjectionOperation::UpsertNote { id, .. } = op {
+            omitted_new_notes.remove(id);
+        }
+    }
+    if let Some(notes) = snapshot.notes {
+        for note in &notes.notes {
+            omitted_new_notes.remove(&note.id);
+        }
+    }
+    // A move that names such a section would fail the whole patch at apply
+    // (`MissingNoteForReorder` or `MissingNoteAfter`) and take every valid
+    // sibling with it. Drop the move; keep the rest.
+    draft.operations.retain(|op| {
+        !matches!(op, ProjectionOperation::ReorderNote { id, after_id }
+            if omitted_new_notes.contains(id)
+                || after_id.as_ref().is_some_and(|after| omitted_new_notes.contains(after)))
+    });
+    let omitted_blank_upserts = draft.operations.len() != operation_count;
     let (operations, no_op_filtered_count) =
         filter_no_op_upsert_notes(draft.operations, snapshot.notes);
+    let references_stored = operations
+        .iter()
+        .filter_map(|op| match op {
+            ProjectionOperation::UpsertNote { speaker_refs, .. } => {
+                Some((speaker_refs.title.len() + speaker_refs.body.len()) as u32)
+            }
+            _ => None,
+        })
+        .sum();
     Ok(TrustedProjectionPatch {
         patch: ProjectionPatch {
             sequence: context.sequence,
@@ -1514,6 +1629,16 @@ pub fn trusted_projection_patch_from_model_json<'a>(
             created_at_ms: context.created_at_ms,
         },
         no_op_filtered_count,
+        speaker_diagnostics: NoteSpeakerDiagnostics {
+            references_stored,
+            clamped_atoms: faults.clamped_atoms,
+            numbered_labels_accepted: faults.numbered_labels,
+            offer_collisions: offers.collision_count(),
+            ..Default::default()
+        },
+        speaker_fault_count: faults.total(),
+        operation_pairs,
+        omitted_blank_upserts,
     })
 }
 
@@ -1565,6 +1690,7 @@ fn filter_no_op_upsert_notes(
                 body,
                 tags,
                 heading_level,
+                speaker_refs,
                 ..
             } = operation
             else {
@@ -1576,7 +1702,17 @@ fn filter_no_op_upsert_notes(
             let unchanged = existing.title == *title
                 && existing.body == *body
                 && existing.tags == *tags
-                && existing.heading_level == *heading_level;
+                && existing.heading_level == *heading_level
+                && existing.title_speaker_refs == speaker_refs.title
+                && match existing.blocks.as_slice() {
+                    [block] if block.block_id == MaterializedNote::BODY_BLOCK_ID => {
+                        block.speaker_refs == speaker_refs.body
+                    }
+                    blocks => {
+                        speaker_refs.body.is_empty()
+                            && blocks.iter().all(|block| block.speaker_refs.is_empty())
+                    }
+                };
             if unchanged {
                 filtered_count += 1;
             }
@@ -1644,11 +1780,10 @@ pub fn projection_prompt_shape_with_notes<'a>(
     context_snapshot: impl Into<ProjectionContext<'a>>,
 ) -> ProjectionPromptShape {
     let snapshot = context_snapshot.into();
-    let Ok(events) = basis_events(job, ledger, snapshot.speakers) else {
+    let Ok((events, pinned)) = prompt_events_and_facts(job, ledger, snapshot.speakers) else {
         return ProjectionPromptShape::default();
     };
     let (older, _hot) = split_summary_window(&events);
-    let pinned = pinned_typed_facts(&events);
     let pinned_chars: usize = pinned.iter().map(|line| line.chars().count()).sum();
     let (notes_snapshot_chars, notes_snapshot_entries) = match snapshot.notes {
         Some(notes) if job.kind == ProjectionKind::Notes && !notes.notes.is_empty() => {
@@ -1690,7 +1825,7 @@ pub fn projection_patch_prompt_messages<'a>(
         .validate_basis(&job.basis)
         .map_err(|staleness| ProjectionPatchDraftError::StaleBasis { staleness })?;
 
-    let events = basis_events(job, ledger, snapshot.speakers)?;
+    let (events, pinned_facts) = prompt_events_and_facts(job, ledger, snapshot.speakers)?;
     // ADR-0025 §2c (seed audio-graph-18ee): feed a rolling summary of older
     // turns + the last K turns verbatim, NOT the whole transcript. The summary
     // is folded incrementally (one line per turn leaving the hot window) and
@@ -1699,7 +1834,6 @@ pub fn projection_patch_prompt_messages<'a>(
     let summary = RollingSummary::from_older_turns(&older);
     let hot_events: Vec<TranscriptEvent> = hot.iter().map(|event| (*event).clone()).collect();
     let transcript = format_transcript_events_json(&hot_events);
-    let pinned_facts = pinned_typed_facts(&events);
 
     let operation_guidance = match job.kind {
         // NOTE: this text lives in the byte-stable prefix (`[0]` above), so it
@@ -1756,6 +1890,12 @@ pub fn projection_patch_prompt_messages<'a>(
         }
     };
 
+    let speaker_guidance = if job.kind == ProjectionKind::Notes {
+        format!(" {NOTE_SPEAKER_INSTRUCTION}")
+    } else {
+        String::new()
+    };
+
     let schema = projection_patch_draft_json_schema()
         .map(|value| value.to_string())
         .unwrap_or_else(|_| {
@@ -1793,7 +1933,7 @@ pub fn projection_patch_prompt_messages<'a>(
             content: format!(
                 "You generate AudioGraph projection patch drafts. Return strict JSON only, with no markdown. \
                  Do not include trusted metadata such as sequence, basis, provenance, session_id, or llm_request_id; \
-                 the backend stamps those fields. {operation_guidance} {EVIDENCE_GUIDANCE}\n\n\
+                 the backend stamps those fields. {operation_guidance}{speaker_guidance} {EVIDENCE_GUIDANCE}\n\n\
                  Output JSON schema:\n{schema}"
             ),
         },
@@ -1952,6 +2092,32 @@ fn render_document_outline(notes: &MaterializedNotes) -> String {
 /// count, mirroring the old snapshot's own `NOTES_SNAPSHOT_MAX_ENTRIES` cap
 /// reporting.
 fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (String, u32) {
+    render_document_outline_tracking_titles(notes, None)
+}
+
+fn shown_anchored_outline_titles(notes: &MaterializedNotes) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    render_document_outline_tracking_titles(notes, Some(&mut titles));
+    titles
+}
+
+fn full_outline_title(note: &MaterializedNote) -> String {
+    one_line_bounded(&neutral_title(note), DOC_OUTLINE_TITLE_MAX_CHARS)
+}
+
+fn could_be_bounded_outline_title(neutral: &str, title: &str) -> bool {
+    [
+        DOC_OUTLINE_TITLE_MAX_CHARS,
+        DOC_OUTLINE_TAIL_TITLE_MAX_CHARS,
+    ]
+    .into_iter()
+    .any(|limit| one_line_bounded(neutral, limit) == title)
+}
+
+fn render_document_outline_tracking_titles(
+    notes: &MaterializedNotes,
+    mut shown_titles: Option<&mut BTreeMap<String, String>>,
+) -> (String, u32) {
     if notes.notes.is_empty() {
         return (format!("{DOC_OUTLINE_HEADER}\n(no sections yet)"), 0);
     }
@@ -2015,11 +2181,12 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
             lines.push(format!(
                 "{indent}[{}] h{heading_level}  {} · {bullets} bullet{plural} · {chars} chars",
                 one_line_bounded(&note.id, DOC_OUTLINE_ID_MAX_CHARS),
-                one_line_bounded(&note.title, DOC_OUTLINE_TITLE_MAX_CHARS),
+                full_outline_title(note),
                 plural = if bullets == 1 { "" } else { "s" },
             ));
             if include_previews && rank < DOC_OUTLINE_PREVIEW_SECTIONS {
-                let last_line = note.body.lines().next_back().unwrap_or(&note.body);
+                let body = neutral_body(note);
+                let last_line = body.lines().next_back().unwrap_or(&body);
                 lines.push(format!(
                     "{indent}     recent: \"{}\"",
                     one_line_bounded(last_line, DOC_OUTLINE_PREVIEW_MAX_CHARS)
@@ -2073,6 +2240,13 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
         }
     };
 
+    if let Some(titles) = shown_titles.as_deref_mut() {
+        for note in by_recency.iter().take(shown as usize) {
+            if !note.title_speaker_refs.is_empty() {
+                titles.insert(note.id.clone(), full_outline_title(note));
+            }
+        }
+    }
     if shown as usize >= total {
         return (entries_text, shown);
     }
@@ -2086,7 +2260,7 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
         .filter(|note| recency_rank[note.id.as_str()] >= shown as usize)
         .copied()
         .collect();
-    let tail = render_ids_only_tail(&dropped);
+    let tail = render_ids_only_tail(&dropped, shown_titles);
     (format!("{entries_text}\n\n{tail}"), shown)
 }
 
@@ -2134,7 +2308,10 @@ fn render_document_outline_with_shown_count(notes: &MaterializedNotes) -> (Strin
 /// chars — with the current constants, 77. At the cap, the whole block is
 /// bounded by `DOC_OUTLINE_TAIL_HEADER.len() + DOC_OUTLINE_TAIL_MAX_IDS * 77 +
 /// (one disclosure line)`.
-fn render_ids_only_tail(dropped: &[&MaterializedNote]) -> String {
+fn render_ids_only_tail(
+    dropped: &[&MaterializedNote],
+    mut shown_titles: Option<&mut BTreeMap<String, String>>,
+) -> String {
     debug_assert!(
         !dropped.is_empty(),
         "render_ids_only_tail must not be called with nothing dropped"
@@ -2157,11 +2334,13 @@ fn render_ids_only_tail(dropped: &[&MaterializedNote]) -> String {
 
     let mut lines = vec![DOC_OUTLINE_TAIL_HEADER.to_string()];
     for note in &selected {
-        lines.push(format!(
-            "{} — {}",
-            collapse_whitespace(&note.id),
-            one_line_bounded(&note.title, DOC_OUTLINE_TAIL_TITLE_MAX_CHARS),
-        ));
+        let title = one_line_bounded(&neutral_title(note), DOC_OUTLINE_TAIL_TITLE_MAX_CHARS);
+        lines.push(format!("{} — {title}", collapse_whitespace(&note.id)));
+        if let Some(titles) = shown_titles.as_deref_mut()
+            && !note.title_speaker_refs.is_empty()
+        {
+            titles.insert(note.id.clone(), title);
+        }
     }
     let listed = selected.len();
     let further = total_dropped - listed;
@@ -2225,9 +2404,19 @@ pub fn projection_patch_repair_prompt_messages<'a>(
             r#"{"type":"object","required":["operations"],"properties":{"operations":{"type":"array"},"confidence":{"type":"number"}}"#.to_string()
         });
 
+    let speaker_error = matches!(error, ProjectionPatchDraftError::SpeakerReference { .. });
+    let last_sentence = if speaker_error {
+        ""
+    } else {
+        " Prefer the smallest operation set needed to repair the draft."
+    };
     messages.push(ChatMessage {
         role: "assistant".to_string(),
-        content: compact_model_output(invalid_model_output),
+        content: if speaker_error {
+            invalid_model_output.to_owned()
+        } else {
+            compact_model_output(invalid_model_output)
+        },
     });
     messages.push(ChatMessage {
         role: "user".to_string(),
@@ -2237,8 +2426,7 @@ pub fn projection_patch_repair_prompt_messages<'a>(
              validation_error: {error}\n\n\
              Output JSON schema:\n{schema}\n\n\
              Return only one corrected compact JSON patch draft. Do not include trusted metadata \
-             such as sequence, basis, provenance, session_id, or llm_request_id. Prefer the \
-             smallest operation set needed to repair the draft.",
+             such as sequence, basis, provenance, session_id, or llm_request_id.{last_sentence}",
             kind = projection_kind_key(&job.kind),
         ),
     });
@@ -2565,14 +2753,10 @@ fn operation_identity(operation: &ProjectionOperation) -> (&'static str, &str) {
 fn basis_events(
     job: &ProjectionJob,
     ledger: &TranscriptLedger,
-    speakers: Option<&crate::projections::SpeakerTimeline>,
 ) -> Result<Vec<TranscriptEvent>, ProjectionPatchDraftError> {
     // The summarized prefix is reconstructed and verified against raw ASR bytes.
-    let mut events = job.basis.resolve_covered_events(&ledger.latest_spans);
+    let events = job.basis.resolve_covered_events(&ledger.latest_spans);
     if events.len() == job.basis.covered_span_count() {
-        let speakers = speakers
-            .filter(|s| s.session_id == job.session_id && s.session_id == ledger.session_id);
-        resolve_prompt_speakers(&mut events, speakers);
         return Ok(events);
     }
 
@@ -2602,6 +2786,35 @@ fn basis_events(
             .as_ref()
             .map_or(0, |prefix| prefix.span_count),
     })
+}
+
+fn session_speakers<'a>(
+    job: &ProjectionJob,
+    ledger: &TranscriptLedger,
+    speakers: Option<&'a crate::projections::SpeakerTimeline>,
+) -> Option<&'a crate::projections::SpeakerTimeline> {
+    speakers.filter(|s| s.session_id == job.session_id && s.session_id == ledger.session_id)
+}
+
+fn prompt_events_and_facts(
+    job: &ProjectionJob,
+    ledger: &TranscriptLedger,
+    speakers: Option<&crate::projections::SpeakerTimeline>,
+) -> Result<(Vec<TranscriptEvent>, Vec<String>), ProjectionPatchDraftError> {
+    let mut events = basis_events(job, ledger)?;
+    let speakers = session_speakers(job, ledger, speakers);
+    if job.kind == ProjectionKind::Notes
+        && let Some(speakers) = speakers
+    {
+        let offers = note_speaker_offers(&events, speakers);
+        if !offers.is_empty() {
+            let facts = offers.prompt_events(&mut events);
+            return Ok((events, facts));
+        }
+    }
+    resolve_prompt_speakers(&mut events, speakers);
+    let facts = pinned_typed_facts(&events);
+    Ok((events, facts))
 }
 
 /// Apply the same latest-wins, source-aware segment-then-span join as the
@@ -2762,9 +2975,16 @@ mod tests {
         })
         .to_string();
 
-        let patch = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect("valid patch")
-            .patch;
+        let patch = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("valid patch")
+        .patch;
 
         assert_eq!(patch.sequence, 7);
         assert_eq!(patch.kind, ProjectionKind::Notes);
@@ -2872,8 +3092,15 @@ mod tests {
         // `ProjectionPatchDraft` is `deny_unknown_fields`, so the draft is rejected
         // outright rather than partially honored — the new `route_id` / `route`
         // fields inherit that boundary instead of widening it.
-        let error = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect_err("a draft carrying trusted route metadata must be rejected");
+        let error = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect_err("a draft carrying trusted route metadata must be rejected");
         assert!(
             matches!(
                 &error,
@@ -2901,8 +3128,15 @@ mod tests {
         })
         .to_string();
 
-        let err = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect_err("wrong operation kind");
+        let err = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect_err("wrong operation kind");
 
         assert_eq!(
             err,
@@ -2974,9 +3208,16 @@ mod tests {
         })
         .to_string();
 
-        let patch = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect("graph patch")
-            .patch;
+        let patch = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("graph patch")
+        .patch;
 
         assert_eq!(patch.kind, ProjectionKind::Graph);
         assert_eq!(patch.operations.len(), 3);
@@ -3009,9 +3250,16 @@ mod tests {
         })
         .to_string();
 
-        let patch = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect("invented entity_type must not be rejected outright")
-            .patch;
+        let patch = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("invented entity_type must not be rejected outright")
+        .patch;
 
         assert!(matches!(
             patch.operations.first(),
@@ -3043,9 +3291,16 @@ mod tests {
         })
         .to_string();
 
-        let patch = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect("valid patch")
-            .patch;
+        let patch = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("valid patch")
+        .patch;
 
         assert!(matches!(
             patch.operations.first(),
@@ -3098,9 +3353,16 @@ mod tests {
         })
         .to_string();
 
-        let patch = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect("valid patch")
-            .patch;
+        let patch = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("valid patch")
+        .patch;
 
         assert!(matches!(
             patch.operations.last(),
@@ -3336,6 +3598,7 @@ mod tests {
             &ledger,
             None,
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("first note patch")
         .patch;
@@ -3368,6 +3631,7 @@ mod tests {
             &ledger,
             None,
             second_context,
+            SpeakerFaultPolicy::Repair,
         )
         .expect("retcon note patch")
         .patch;
@@ -3411,6 +3675,7 @@ mod tests {
             &ledger,
             None,
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("first graph patch")
         .patch;
@@ -3443,6 +3708,7 @@ mod tests {
             &ledger,
             None,
             second_context,
+            SpeakerFaultPolicy::Repair,
         )
         .expect("updated graph patch")
         .patch;
@@ -3466,7 +3732,7 @@ mod tests {
     }
 
     #[test]
-    fn speaker_relabels_reach_pinned_facts_summary_and_hot_turns_without_changing_basis() {
+    fn speaker_relabels_reach_graph_pinned_facts_summary_and_hot_turns_without_changing_basis() {
         use crate::identity::{ClusterRef, ManualEdit, manual_batch, tests::span};
         use crate::projections::SpeakerTimeline;
         let mut ledger = TranscriptLedger::new("session-1");
@@ -3496,37 +3762,34 @@ mod tests {
             notes: None,
             speakers: Some(&timeline),
         };
-        for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
-            let job = job(kind, &ledger);
-            assert!(job.basis.covered_prefix.is_some());
-            let messages = projection_patch_prompt_messages(&job, &ledger, snapshot).unwrap();
-            assert!(
-                messages[1]
-                    .content
-                    .contains("speaker: Zoe\nspeaker: Ada\nspeaker: Speaker 1")
-            );
-            assert!(messages[1].content.contains("[Zoe] turn 0"));
-            assert!(messages[2].content.contains("\"speaker_label\": \"Ada\""));
-            assert!(ledger.validate_basis(&job.basis).is_ok());
+        let job = job(ProjectionKind::Graph, &ledger);
+        assert!(job.basis.covered_prefix.is_some());
+        let messages = projection_patch_prompt_messages(&job, &ledger, snapshot).unwrap();
+        assert!(
+            messages[1]
+                .content
+                .contains("speaker: Zoe\nspeaker: Ada\nspeaker: Speaker 1")
+        );
+        assert!(messages[1].content.contains("[Zoe] turn 0"));
+        assert!(messages[2].content.contains("\"speaker_label\": \"Ada\""));
+        assert!(ledger.validate_basis(&job.basis).is_ok());
 
-            let mut foreign = timeline.clone();
-            foreign.session_id = "foreign".into();
-            let foreign_prompt = projection_patch_prompt_messages(
-                &job,
-                &ledger,
-                ProjectionContext {
-                    notes: None,
-                    speakers: Some(&foreign),
-                },
-            )
-            .unwrap();
-            assert!(
-                !foreign_prompt
-                    .iter()
-                    .any(|m| m.content.contains("speaker: Zoe")
-                        || m.content.contains("speaker: Ada"))
-            );
-        }
+        let mut foreign = timeline.clone();
+        foreign.session_id = "foreign".into();
+        let foreign_prompt = projection_patch_prompt_messages(
+            &job,
+            &ledger,
+            ProjectionContext {
+                notes: None,
+                speakers: Some(&foreign),
+            },
+        )
+        .unwrap();
+        assert!(
+            !foreign_prompt
+                .iter()
+                .any(|m| m.content.contains("speaker: Zoe") || m.content.contains("speaker: Ada"))
+        );
     }
 
     #[test]
@@ -5323,6 +5586,7 @@ mod tests {
             &ledger,
             None,
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("verified-quote note admits")
         .patch;
@@ -5363,6 +5627,7 @@ mod tests {
             &ledger,
             None,
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("evidence-annotated graph ops admit")
         .patch;
@@ -5394,8 +5659,15 @@ mod tests {
         })
         .to_string();
 
-        let err = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect_err("missing span_id must refuse the whole patch");
+        let err = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect_err("missing span_id must refuse the whole patch");
 
         assert_eq!(
             err,
@@ -5462,8 +5734,15 @@ mod tests {
         })
         .to_string();
 
-        let err = trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-            .expect_err("a span outside the job's basis must be rejected");
+        let err = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect_err("a span outside the job's basis must be rejected");
 
         assert_eq!(
             err,
@@ -6351,6 +6630,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("byte-identical upsert must still admit, just filtered");
 
@@ -6395,6 +6675,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("changed title must admit");
 
@@ -6438,6 +6719,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("changed body must admit");
 
@@ -6483,6 +6765,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("changed tags must admit");
 
@@ -6528,6 +6811,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("changed heading_level must admit");
 
@@ -6553,9 +6837,15 @@ mod tests {
             &["decision"],
             Some(2),
         );
-        let trusted =
-            trusted_projection_patch_from_model_json(&raw, &job, &ledger, None, context())
-                .expect("upsert must admit with no notes state to compare against");
+        let trusted = trusted_projection_patch_from_model_json(
+            &raw,
+            &job,
+            &ledger,
+            None,
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("upsert must admit with no notes state to compare against");
 
         assert_eq!(trusted.patch.operations.len(), 1);
         assert_eq!(trusted.no_op_filtered_count, 0);
@@ -6594,6 +6884,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("a genuinely new note must admit");
 
@@ -6665,6 +6956,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("mixed patch must admit");
 
@@ -6744,6 +7036,7 @@ mod tests {
             &ledger,
             Some(&existing),
             context(),
+            SpeakerFaultPolicy::Repair,
         )
         .expect("genuine rewrite of note:research must admit");
 

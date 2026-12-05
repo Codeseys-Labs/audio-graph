@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LiveTranscript from "../components/LiveTranscript";
+import SeekTimeline from "../components/SeekTimeline";
 import i18n from "../i18n";
 import { useAudioGraphStore } from "../store";
 import type { AsrPartialEvent, SpeakerInfo } from "../types";
@@ -240,6 +241,65 @@ describe("Review pane isolation from Live (issue #140)", () => {
     });
     fireEvent.click(retry);
     expect(await screen.findByText("recovered line")).toBeInTheDocument();
+  });
+
+  it("reveals a hidden transcript row when its saved Timeline block is clicked", async () => {
+    const saved = loadedSession("0", "0", "0");
+    saved.diarization_events = [];
+    saved.transcript = Array.from({ length: 201 }, (_, i) =>
+      segment(String(i), String(i), {
+        start_time: Math.max(0, i - 1),
+        end_time: Math.max(0, i - 1) + 1,
+      }),
+    );
+    // The tied rows have opposite span-ID and display-ID order. The Timeline
+    // tail includes display row 0 while the Transcript tail hides it.
+    const events = saved.transcript.map((row, i) => ({
+      ...row,
+      span_id: i === 0 ? "b" : i === 1 ? "a" : row.id,
+      transcript_segment_id: row.id,
+      provider: "fixture",
+      revision_number: 1,
+      is_final: true,
+      end_of_turn: true,
+      stability: "final" as const,
+      received_at_ms: i,
+    }));
+    saved.transcript_events = events;
+    const entries = [events[0], ...events.slice(2)].map((event) => ({
+      ...event,
+      start_ms: event.start_time * 1000,
+      end_ms: event.end_time * 1000,
+      related_edge_ids: [],
+    }));
+    mockedInvoke.mockImplementation(async (cmd) =>
+      cmd === "load_session" ? saved : { entries, total_count: 201 },
+    );
+    const original = HTMLElement.prototype.scrollIntoView;
+    const scroll = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scroll;
+    const view = render(
+      <SessionViewProvider reviewSessionId="past" reviewLens="timeline">
+        <SeekTimeline />
+        <LiveTranscript />
+      </SessionViewProvider>,
+    );
+    try {
+      const blocks = await screen.findAllByTestId("seek-timeline-block");
+      expect(blocks).toHaveLength(200);
+      const target = () =>
+        view.container.querySelector('[data-segment-id="0"]');
+      expect(target()).toBeNull();
+      const block = blocks.find((item) => item.dataset.spanId === "b");
+      expect(block).toBeDefined();
+      if (block) fireEvent.click(block);
+      expect(target()).toBeInTheDocument();
+      expect(scroll.mock.contexts).toEqual([target()]);
+      expect(screen.getByText(/jumped to.*0:00/i)).toBeVisible();
+    } finally {
+      view.unmount();
+      HTMLElement.prototype.scrollIntoView = original;
+    }
   });
 
   it("honours the Review seek target once its snapshot has loaded, and ignores the Live one", async () => {

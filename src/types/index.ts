@@ -160,7 +160,9 @@ export interface ProcessInfo {
 
 // Transcript types
 export interface TranscriptSegment {
-  id: string; // UUID
+  id: string; // row identity (span ID for event-derived rows)
+  /** Persisted display ID when the live row uses a different span ID. */
+  transcript_segment_id?: string;
   source_id: SourceId;
   speaker_id: string | null;
   speaker_label: string | null;
@@ -3007,6 +3009,18 @@ export interface LoadedSession {
  */
 export interface SessionNotesArtifacts {
   speaker_labels?: Record<string, string>;
+  /** Shared replay revision and count-only diagnostics for speaker_labels. */
+  speaker_revision?: number;
+  speaker_resolve_stats?: {
+    spans_visited: number;
+    anchors_resolved: number;
+    resolved: number;
+    no_winner: number;
+    moved: number;
+    divided: number;
+    unconfirmed: number;
+    bad_label: number;
+  };
   basis_unavailable?: ProjectionBasisUnavailable;
   notes: MaterializedNotes | null;
   projection_events: ProjectionPatch[];

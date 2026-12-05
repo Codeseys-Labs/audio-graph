@@ -419,3 +419,15 @@ Regression fixtures: remove the sole winning span's cited key in its next revisi
 Test 16 and 13.4 cover legacy provider identities. Issue #643 scopes replacement Deepgram connections for future data.
 
 Section 8.2 applies after the notes view passes its existing canonical admission checks. When the speaker stream is needed only for display, a missing or unreadable stream yields stored words and the closed diagnostic. If a corrupt stream prevents verification of the projection evidence itself, the existing canonical reader still refuses that historical view. Export retains its existing canonical evidence checks.
+
+## Erratum for PR 2, 2026-11-30
+
+The [writer review](https://github.com/Codeseys-Labs/audio-graph/pull/656) found cases where a speaker-only edit could erase stored content. The owner delegated the resolution under [Goal 3](https://github.com/Codeseys-Labs/audio-graph/issues/646).
+
+- In 5.7, a raw title with no speaker syntax that exactly matches the text shown for the existing anchored title also carries it forward. Use that section's actual heading or ids-only entry after whitespace collapse and truncation. A title counted but omitted supplies no rendered text for this rule.
+- In 5.8, an otherwise identical upsert with no body references is also a no-op when every existing block is reference-free. This preserves block identities on notes whose joined body has stayed the same.
+- In 5.1 and 6.2, a title or body made blank by compiling speaker syntax is unusable. A valid whitespace-only literal that leaves a field blank adds one `speaker_ref_malformed` fault. A malformed atom already counted in that field incurs no second fault for the blank. When the first draft is kept under `Clamp`, omit the unusable upsert and retain the sibling operations and stored section.
+- In 6.3, the fixed malformed instruction says to use speaker codes and literals in titles or bodies, and to use plain text or remove the tag when speaker syntax appears in a tag.
+- In 6.4, a speaker repair must retain the first draft's operation identities and may add a section to split an attribution-heavy note. It cannot introduce a new `delete_note` identity. A repair that still produces any blank upsert is unusable.
+
+An upsert's body may deliberately replace earlier prose. The last-line preview alone cannot distinguish that intent from an echo, so preview-based body carry-over stays open on [#257](https://github.com/Codeseys-Labs/audio-graph/issues/257).

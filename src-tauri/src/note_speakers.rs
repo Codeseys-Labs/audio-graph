@@ -94,7 +94,7 @@ impl fmt::Debug for NoteSpeakerLabels {
     }
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, Serialize, PartialEq, Eq)]
 pub struct NoteSpeakerResolveStats {
     pub spans_visited: u32,
     pub anchors_resolved: u32,
