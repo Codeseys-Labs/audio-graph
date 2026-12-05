@@ -127,6 +127,59 @@ for step in scenario.get("steps", ["validate"]):
                 "same": [snap], "restore": [snap]}[step]
         rows.append(command([step, *args]))
 
+playback = scenario.get("playback")
+if playback:
+    # Run the extracted play command on a fake clock. Each device call takes
+    # 0.125 s of it, and every published progress record is captured.
+    clock = [100.0]
+    gone = threading.Event()
+    progress = Path(script).with_name("progress")
+    published, seen_while_blocked, failures = [], [], [playback.get("failed_replaces", 0)]
+    decoder = MagicMock()
+    decoder.__enter__.return_value = decoder
+    decoder.wait.return_value = 0
+    reads = [0]
+
+    def read(size):
+        reads[0] += 1
+        if playback["end"] == "end_of_audio" and reads[0] > playback["blocks"]:
+            return b""
+        return bytes(size)
+
+    decoder.stdout.read.side_effect = read
+    player = MagicMock()
+    soundcards[1].player = lambda **kwargs: contextlib.nullcontext(player)
+    calls = [0]
+
+    def consume(*args):
+        calls[0] += 1
+        if calls[0] == playback.get("blocked_call"):
+            # A device call that takes a minute: nothing else may publish.
+            clock[0] += 60
+            seen_while_blocked.append(json.loads(progress.read_text(encoding="utf-8")))
+        clock[0] += 0.125
+        if calls[0] == playback["blocks"]:
+            if playback["end"] == "stopped":
+                Path(stop).touch()
+            elif playback["end"] == "owner_gone":
+                gone.set()
+
+    player.play.side_effect = consume
+    replace = os.replace
+
+    def publish(source, target):
+        if failures[0]:
+            failures[0] -= 1
+            raise PermissionError("fixture")
+        replace(source, target)
+        published.append(json.loads(Path(target).read_text(encoding="utf-8")))
+
+    with patch.object(subprocess, "Popen", return_value=decoder),          patch.object(audio, "owner_gone", lambda: gone),          patch.object(os, "replace", publish),          patch.object(time, "monotonic", lambda: clock[0]):
+        rows.append(command(["play", snap, "fixture.input", stop, str(progress)]))
+    print(json.dumps({"rows": rows, "published": published, "blocked": seen_while_blocked, "calls": calls[0],
+                      "last": json.loads(progress.read_text(encoding="utf-8")) if progress.exists() else None}))
+    sys.exit(0)
+
 watch = scenario.get("watch")
 if watch:
     # Write readiness outside command()'s captured output so the test can kill
@@ -156,7 +209,7 @@ if watch:
 
         player.play.side_effect = consume
         with patch.object(subprocess, "Popen", return_value=decoder) as popen:
-            rows.append(command(["play", snap, "fixture.input", stop]))
+            rows.append(command(["play", snap, "fixture.input", stop, str(Path(script).with_name("progress"))]))
         assert popen.call_args.args[0][-3:] == ["-f", "s16le", "pipe:1"]
         assert popen.call_args.kwargs["stdout"] == subprocess.PIPE
         decoder.kill.assert_called_once()

@@ -145,6 +145,55 @@ buffering and native call timing differ. They suggest a block-size-sensitive
 effect but do not isolate the cause of the prior rehearsal's drift or prove
 a safe playback change. Retain the existing player and fit the actual
 fixture clock; do not assume either of these rates applies to another run.
+Every explicit-route run now measures its own rate
+(`playback.positionPerPlayingSecond`, section 7).
+
+#### Player progress (explicit route only)
+
+A player can hang inside a decoder read or a device call without exiting, and
+then no audio reaches the app although nothing has failed
+([#663](https://github.com/Codeseys-Labs/audio-graph/issues/663)). On the
+explicit route the player helper therefore writes
+`<run>\private\player-progress.json`: frames handed to the device, its own
+playing time in seconds, whether it has ended, and why (`stopped`,
+`end_of_audio` or `owner_gone`). It replaces the file about once a second and
+once more when it ends, from the playback thread itself, so a stuck call stops
+the count. A replace that fails is skipped; it never stops playback.
+
+- **Before Start.** The count must be above zero and rising between 3 and 8
+  seconds after launch. One block fits in the output buffer even when the output
+  never drains, so a single non-zero count is not enough. Otherwise the driver
+  records `playerNotAdvancing`, closes the player's input, waits 5 s, forces it
+  if it is still there, and starts it once more. A second failure, or a player
+  that cannot be removed, fails the live phase with `player_not_advancing`.
+  Start has not been clicked: there was no capture and no provider call. A
+  player that exits during the wait is `player_exited_early`, with no restart.
+- **During the capture.** A count that has not advanced for 30 seconds fails
+  the live phase with `player_stalled`. The driver looks while it waits and at
+  every sample, so detection can take one slow sample longer than 30 s.
+- **At Stop.** The count and the playing time are recorded with the capture time.
+
+The default route plays with `ffplay`, which writes no progress. It keeps the
+fixed 3-second pause before Start, has neither check, and reports no position.
+A hung `ffplay` is caught only by the missing first transcript below, or not at
+all if it hangs later.
+
+#### No first transcript
+
+If no transcript row appears within 180 seconds of reaching the Live session
+state, the live phase fails at once with `no_first_transcript`, on both routes.
+Read `audioReachedPipeline` (section 7) to see whether audio reached the app.
+
+#### How a failed live phase ends
+
+`player_exited_early`, `player_spawn_failed`, `player_not_advancing`,
+`player_stalled` and `no_first_transcript` all take the same path: the driver
+records a `failure` row with the closed reason, stops the player, clicks Stop if
+Start was clicked and Stop was not, waits for an idle Ready, closes the app and
+records the close. The live phase writes no `done` record, so the relaunch phase
+does not run; the live log is still scanned and `run.json` and `summary.json`
+are still written. `run.json` holds the reason in `live_failure`, the player
+rows in `player`, and `summary.json` repeats it in `checks.a.liveFailure`.
 
 In a fresh process there is no live transcript. Both `relaunchRow.saved.lastSegmentSaved` and `relaunchRow.saved.sameOrderWithLive` therefore read false. The saved order can still be compared across processes using the recorded digest.
 
@@ -220,7 +269,7 @@ level counts and forced-drop marker against the kit's live log extract, and
 writes only `evidence/fixture-inspection.json`: flat and canonical row counts,
 first-final arrival-order decreases, and the three closed shutdown INFO counts.
 
-A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player`, not in the setup-only `run.failure_reason`. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
+A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
 The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
@@ -233,7 +282,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
    |---|---|---|
    | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
    | `download\` | the feed and the full episode while it is cut | deleted at the end |
-   | `private\` | the endpoint snapshot, session and cluster identities, player PID, run-local comparison key and digest, optional corpus counts | never |
+   | `private\` | the endpoint snapshot, session and cluster identities, player PID, player stop file and progress counts (explicit route; a `.tmp` beside it if a replace failed), run-local comparison key and digest, optional corpus counts | never |
    | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
    | `evidence\summary.json` | the check table | **yes, this is the export** |
    | `evidence\log-*.json` | counts from the app log | through `summary.json` |
@@ -258,10 +307,10 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
-4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit), waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
-5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
+4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
+5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
-7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
+7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
@@ -279,7 +328,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 
 | Check | Passes when |
 |---|---|
-| a. Live transcript, saved | A transcript row appears within 180 s of Start. At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
+| a. Live transcript, saved | A transcript row appears within 180 s of the Live session state (none fails this check and ends the live phase; `liveFailure` names it, and `audioReachedPipeline` says whether audio got that far). At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
 | c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, both graph views, and the relaunched Transcript lens show both names. Sample the saved lens after revealing earlier rows. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below. Exercised through **Rename**. |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
@@ -302,7 +351,21 @@ For a qualifying long run, verify two commitments by each speaker before and two
 
 A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
-**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the three closed shutdown INFO templates in `closeInfoCounts` for each phase: intercepted close, shutdown begin and transcript writer flush (either Boolean result). These are diagnostic counts, not a grading threshold. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+**Read `run.live_failure` first.** If it is not null the live phase ended early, and the `result` of checks b to h describes a run that was never completed, not the app. `checks.a.liveFailure` repeats the first such reason. For `player_not_advancing` and `player_stalled` the kit's playback failed, so check a is `not_testable` unless something else settles it.
+
+**Did audio reach the app.** `audioReachedPipeline` (also in `checks.a`) comes from the live launch's log. `false` means the pipeline never created its resampler and no transcript row was seen: look at the player and the capture before the speech provider. Read it with `logLive.captureFlow`, which counts capture committed, capture receiving, pipeline started, pipeline first chunk (the resampler line), recoverable capture errors and capture stream ends. `null` means not measured: no log scan, no INFO lines at the saved log level, or rows arrived without that line (a 16 kHz source needs no resampler).
+
+**Playback.** `playback.notAdvancingStarts` counts starts that were replaced before Start. At Stop, `positionAtStopS` is the audio handed to the device, `playingS` the player's own time at that count, `sinceLaunchS` the driver's time since launch, and `positionPerPlayingSecond` their ratio (1 is real time). The ratio is the measure of the slow player clock (#663). It is reported, never graded, and is null on the default route.
+
+**Stale projection discards** (#665). `staleness.notes` and `staleness.graph` come from the last sample that read the runtime (`runtimeFrom`): jobs started, repair jobs started, scheduler stale discards, `discardsByCode`, and:
+
+- `generatedTwicePercent`: repair jobs started over jobs started, the measure used for the 2026-12-05 baseline comparison. A job refused before its prompt (`beforePromptDiscards`, from the log) is repaired but was never generated the first time.
+- `codeSharePercent`: of all discards counted by code, the shares of `non_tail_span_inserted` (a late result), `stale_span_revision` (a replaced interim) and `covered_span_count_mismatch`. The third is ambiguous, because it absorbs both of the others when they land in the compacted part of a basis. Report it as its own kind and never add it to either.
+- `staleness.log`: the log's discard lines by lane, phase, code and level; `malformed`, lines that carry the marker but not the format (expected 0); and for late insertions the count, minimum, median, 90th percentile, maximum and counts at or below 0, 1000, 2000, 3000, 4000, 6000 and 8000 ms of `late_by_arrival_ms` (and the same for `late_by_speech_ms`). Percentiles are nearest rank.
+
+Null means not measured, never zero: no jobs, no discards to take a share of, no runtime read, no log scan or no INFO lines, and no late insertion for the gap statistics. A run with no transcript has no staleness rate.
+
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the three closed shutdown INFO templates in `closeInfoCounts` for each phase: intercepted close, shutdown begin and transcript writer flush (either Boolean result). These are diagnostic counts, not a grading threshold. It also counts the capture and pipeline lines of `captureFlow` and the `Projection stale discard` lines described above; both are numbers and closed words only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
 
 Queries over the scrubbed metrics, if you need more than the summary:
 
@@ -323,7 +386,7 @@ jq -c 'select(.kind=="nameResult")' "$M"
 - `real_root_unchanged` is `true`.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
-Left on the machine by design: the run directory (data root, private, evidence), the kit with its cached audio, and one archived app log per launch in `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript. Delete the kit directory, and with it the cached audio, when no more runs need it.
+Left on the machine by design: the run directory (data root, private with the player's progress counts on the explicit route, evidence), the kit with its cached audio, and one archived app log per launch in `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript. Delete the kit directory, and with it the cached audio, when no more runs need it.
 
 ## 9. Changes since E1
 
@@ -340,6 +403,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - Up to and including the final run of 2026-11-29 ([`real-session-run-2026-11-29-final.md`](real-session-run-2026-11-29-final.md)), the driver only scrolled the Transcript lens, so check g could not pass for a session over 200 segments. Now it presses "Show N earlier segments" first (#630).
 - Up to and including that run, the Transcript lens's `loadMs` also counted the first-segment step (at least 2 s of scrolling and waiting). Now it stops when the lens is loaded, so it reads about 2 s lower for the same load.
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
+- Up to 2026-12-05 the kit clicked Start 3 s after launching the player, kept capturing with no first transcript, and sampled `capture` and `pipeline` stage counts that are always zero. One run captured for 25 minutes from a hung player. Now the explicit route requires progress, a missing first transcript ends the live phase, and those two counts are gone.
 
 ## Offline kit tests
 
@@ -350,6 +414,11 @@ node --test scripts/real-session-*.test.mjs
 python -B scripts/test-notes-fixture.py
 bun run verify:fast
 ```
+
+They run the kit's own code against a stand-in app, player, device and log; they
+play and record nothing. Several read `src-tauri/src` and fail when a log line or
+the list of staleness codes there no longer matches what the kit counts. CI does
+not run them: run them after any change to the kit or to those lines.
 
 ## Appendix: kit files
 
@@ -553,8 +622,12 @@ cleanup() {
       const phases = rows("phases.jsonl");
       const file = path.join(ev, "run.json");
       const run = JSON.parse(fs.readFileSync(file, "utf8"));
-      run.player = metrics.filter(r => ["playerExit", "playerStop", "playerError", "failure"].includes(r.kind) && r.phase === "live")
-        .map(({kind, result, exitCode, signal, early, specific, condition}) => ({kind, result, exitCode, signal, early, specific, condition}));
+      run.player = metrics.filter(r => r.phase === "live" && (["playerExit", "playerStop", "playerError", "playerNotAdvancing"].includes(r.kind)
+          || (r.kind === "failure" && r.condition.startsWith("player_"))))
+        .map(({kind, result, exitCode, signal, early, specific, condition, retired, attempt, frames, ended}) =>
+          ({kind, result, exitCode, signal, early, specific, condition, retired, attempt, frames, ended}));
+      // The closed reason that failed the live phase, a player one or not.
+      run.live_failure = metrics.find(r => r.phase === "live" && r.kind === "failure")?.condition ?? null;
       run.phase_closes = ["live", "relaunch"].map(phase => {
         const row = metrics.find(r => r.phase === phase && r.kind === "appClose");
         const cleanup = phases.find(r => r.phase === phase)?.app_close ?? null;
@@ -725,7 +798,8 @@ bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-r
   audio.py loopback SECONDS   record default-output loopback, print its level
   audio.py loopback FILE SECONDS  record the selected output's loopback
   audio.py tone FILE          play a six-second tone on the selected output
-  audio.py play FILE AUDIO STOP  stream decoded audio until STOP or owner-pipe EOF
+  audio.py play FILE AUDIO STOP PROGRESS  stream decoded audio until STOP or
+                              owner-pipe EOF, keeping PROGRESS current
   audio.py monitor FILE STOP  sample the default endpoint without writing to it
   audio.py enclosure FEED GUID  print the https audio enclosure URL of feed item GUID
 
@@ -874,8 +948,30 @@ def monitor(path, stop):
     sys.exit(0 if id_ok and state_ok else 4)
 
 
-def play(path, audio_path, stop):
+def write_progress(path, frames, playing_s, reason=None, attempts=1):
+    """Replace PATH in one step with counts and a closed end reason.
+
+    The reader may hold the old file for an instant, which makes a replace fail
+    on Windows. A failed write never stops playback: the next one is a second
+    away, and a count that stays unwritten reads as a stalled player.
+    """
+    record = {"frames": frames, "playing_s": round(playing_s, 3), "ended": reason is not None, "reason": reason}
+    temporary = path + ".tmp"
+    for attempt in range(attempts):
+        try:
+            with open(temporary, "w", encoding="utf-8") as f:
+                json.dump(record, f)
+            os.replace(temporary, path)
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(0.05)
+
+
+def play(path, audio_path, stop, progress):
     gone = owner_gone()
+    # Before any import or device call, so "0 frames" and "no file" differ.
+    write_progress(progress, 0, 0.0)
     import subprocess
     import numpy as np
 
@@ -886,13 +982,30 @@ def play(path, audio_path, stop):
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
         try:
             with speaker.player(samplerate=48000, channels=2, blocksize=4800) as player:
-                while not gone.is_set() and not os.path.exists(stop):
+                # Written from this thread only: a stuck decoder read or device
+                # call stops the count, which is what the driver watches.
+                frames, written, began = 0, None, time.monotonic()
+                while True:
+                    if os.path.exists(stop):
+                        reason = "stopped"
+                        break
+                    if gone.is_set():
+                        reason = "owner_gone"
+                        break
                     raw = decoder.stdout.read(4800 * 4)
                     if not raw:
                         if decoder.wait() != 0:
                             fail("pcm_decode_failed", 2)
+                        reason = "end_of_audio"
                         break
                     player.play(np.frombuffer(raw, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768)
+                    frames += len(raw) // 4
+                    now = time.monotonic()
+                    if written is None or now - written >= 1.0:
+                        write_progress(progress, frames, now - began)
+                        written = now
+                # Before the device is closed, which can itself block.
+                write_progress(progress, frames, time.monotonic() - began, reason, attempts=5)
         finally:
             decoder.kill()
 
@@ -938,8 +1051,8 @@ def main(argv):
         speaker = soundcard_endpoint(snap)
         tone = (0.125 * np.sin(2 * np.pi * 440 * np.arange(48000 * 6) / 48000)).astype(np.float32)
         speaker.play(np.column_stack((tone, tone)), samplerate=48000, channels=2, blocksize=4800)
-    elif cmd == "play" and len(argv) == 5:
-        play(argv[2], argv[3], argv[4])
+    elif cmd == "play" and len(argv) == 6:
+        play(argv[2], argv[3], argv[4], argv[5])
     elif cmd == "enclosure" and len(argv) == 4:
         import xml.etree.ElementTree as ET
 
@@ -1065,7 +1178,7 @@ export const config: WebdriverIO.Config = {
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // The callbacks passed to browser.execute run inside the WebView.
@@ -1245,20 +1358,35 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
     else {
       const stages: Record<string, unknown> = {};
       for (const k of ["capture", "pipeline", "asr", "diarization", "entity_extraction", "graph"]) {
-        stages[k] = { type: /^[A-Z][A-Za-z]+$/.test(p.v[k]?.type ?? "") ? p.v[k].type : "other", count: p.v[k]?.processed_count ?? null };
+        const type = /^[A-Z][A-Za-z]+$/.test(p.v[k]?.type ?? "") ? p.v[k].type : "other";
+        // The app never raises the capture or pipeline count: both read 0 in a
+        // good run too, so they are not recorded.
+        stages[k] = k === "capture" || k === "pipeline" ? { type } : { type, count: p.v[k]?.processed_count ?? null };
       }
       stages.transcript_not_saving = typeof p.v.transcript_not_saving === "string" ? p.v.transcript_not_saving : null;
       stages.transcript_finals_refused = p.v.transcript_finals_refused ?? 0; // omitted by IPC when zero
       out.stages = stages;
     }
     const rt = await call("get_projection_runtime_status_cmd");
+    // One lane's counters, with its closed staleness code counts. The map is
+    // the only nested field kept; an app without it reads null, not empty.
+    const lane = (s: { metrics?: { stale_discards_by_code?: unknown } } | undefined) => {
+      const byCode = s?.metrics?.stale_discards_by_code;
+      return {
+        ...nums(s),
+        ...nums(s?.metrics),
+        stale_discards_by_code: byCode !== null && typeof byCode === "object"
+          ? Object.fromEntries(Object.entries(byCode).filter(([k, v]) => /^[a-z][a-z_]{1,63}$/.test(k) && typeof v === "number"))
+          : null,
+      };
+    };
     out.runtime = rt.error
       ? { error: rt.error }
       : {
           transcript_span_count: rt.v.transcript_span_count,
           materialized: nums(rt.v.materialized),
-          notes: { ...nums(rt.v.schedulers?.notes), ...nums(rt.v.schedulers?.notes?.metrics) },
-          graph: { ...nums(rt.v.schedulers?.graph), ...nums(rt.v.schedulers?.graph?.metrics) },
+          notes: lane(rt.v.schedulers?.notes),
+          graph: lane(rt.v.schedulers?.graph),
         };
     if (a.sessionId) {
       const cl = await call("list_session_speaker_clusters", { sessionId: a.sessionId });
@@ -1738,9 +1866,25 @@ let specificPlayer = false;
 let playerStopPath: string;
 let plannedPlayerStop = false;
 let playerFailure: string | null = null;
+// Players the kit itself took down before Start; their exit is not a failure.
+const retiredPlayers = new WeakSet<ChildProcess>();
+// Only the explicit-endpoint helper writes progress; ffplay has none.
+let progressSeen: { frames: number; advancedAt: number } | null = null;
+const progressPath = () => join(RUN, "private", "player-progress.json");
+function readProgress(): { frames: number; playingS: number | null } | null {
+  try {
+    const p = JSON.parse(readFileSync(progressPath(), "utf-8"));
+    if (!Number.isSafeInteger(p.frames) || p.frames < 0) return null;
+    return { frames: p.frames, playingS: Number.isFinite(p.playing_s) ? p.playing_s : null };
+  } catch {
+    return null; // Not written yet, or caught mid-replace.
+  }
+}
 function startPlayer() {
+  // A count left by an earlier player must never vouch for this one.
+  if (specificPlayer) rmSync(progressPath(), { force: true });
   const spawned = specificPlayer
-    ? spawn(required("RS_PYTHON"), [required("RS_AUDIO_PY"), "play", join(RUN, "private", "endpoint.json"), required("RS_AUDIO"), playerStopPath], { stdio: ["pipe", "ignore", "ignore"] })
+    ? spawn(required("RS_PYTHON"), [required("RS_AUDIO_PY"), "play", join(RUN, "private", "endpoint.json"), required("RS_AUDIO"), playerStopPath, progressPath()], { stdio: ["pipe", "ignore", "ignore"] })
     : spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
   watchPlayer(spawned);
   return spawned;
@@ -1748,20 +1892,101 @@ function startPlayer() {
 function watchPlayer(p: ChildProcess) {
   player = p;
   p.once("exit", (exitCode, signal) => {
-    const early = !plannedPlayerStop;
+    const retired = retiredPlayers.has(p);
+    const early = !plannedPlayerStop && !retired;
     if (early) {
       playerFailure = "player_exited_early";
       record("failure", { condition: playerFailure });
     }
-    record("playerExit", { early, exitCode, signal, specific: specificPlayer });
+    record("playerExit", { early, exitCode, signal, specific: specificPlayer, ...(retired ? { retired } : {}) });
   });
   p.once("error", () => {
-    if (!plannedPlayerStop) {
+    if (!plannedPlayerStop && !retiredPlayers.has(p)) {
       playerFailure = "player_spawn_failed";
       record("failure", { condition: playerFailure });
     }
     record("playerError", { condition: "player_process_error", specific: specificPlayer });
   });
+}
+/** Wait 3 to 8 s from launch for the frame count to be above zero and rising.
+ * One block fits in the output buffer even when the output never drains, so a
+ * single non-zero count does not show that audio is moving.
+ */
+async function playerAdvancing(launchedAt: number) {
+  let first: number | null = null;
+  let frames: number | null = null;
+  let rising = false;
+  for (;;) {
+    assertPlayerAlive();
+    frames = readProgress()?.frames ?? frames;
+    if (frames !== null && frames > 0) {
+      first ??= frames;
+      rising ||= frames > first;
+    }
+    const waited = Date.now() - launchedAt;
+    if (rising && waited >= 3000) return { advancing: true, frames };
+    if (waited >= 8000) return { advancing: false, frames };
+    await playerPause(250);
+  }
+}
+/** Close the player's input (the helper ends itself 2 s later, even from a
+ * stuck device call), wait, and only then force it.
+ */
+async function retirePlayer(p: ChildProcess) {
+  retiredPlayers.add(p);
+  const goneWithin = async (ms: number) => {
+    const end = Date.now() + ms;
+    while (p.exitCode === null && p.signalCode === null && Date.now() < end) await delay(100);
+    return p.exitCode !== null || p.signalCode !== null;
+  };
+  p.stdin?.end();
+  let ended = "input_closed";
+  if (!(await goneWithin(5000))) {
+    p.kill();
+    ended = (await goneWithin(10000)) ? "forced" : "still_running";
+  }
+  if (ended !== "still_running") player = null;
+  return ended;
+}
+/** Start playback. On the explicit route, require progress: one restart, then
+ * the closed failure player_not_advancing. Returns the launch time.
+ */
+async function startPlayback(): Promise<number> {
+  for (let attempt = 1; ; attempt++) {
+    const launchedAt = Date.now();
+    const spawned = startPlayer();
+    writeState({ playerPid: spawned.pid });
+    if (!specificPlayer) {
+      await playerPause(3000);
+      return launchedAt;
+    }
+    const seen = await playerAdvancing(launchedAt);
+    if (seen.advancing) {
+      progressSeen = { frames: seen.frames!, advancedAt: Date.now() };
+      return launchedAt;
+    }
+    const ended = await retirePlayer(spawned);
+    record("playerNotAdvancing", { attempt, frames: seen.frames, ended });
+    // A player that would not go is never joined by a second one.
+    if (attempt >= 2 || ended === "still_running") {
+      playerFailure = "player_not_advancing";
+      record("failure", { condition: playerFailure });
+      throw new Error(playerFailure);
+    }
+  }
+}
+/** Fail when the count has not advanced for 30 s while playback is expected. */
+function assertPlayerProgress() {
+  if (!progressSeen || plannedPlayerStop || playerFailure) return;
+  const frames = readProgress()?.frames;
+  const now = Date.now();
+  if (frames !== undefined && frames > progressSeen.frames) {
+    progressSeen = { frames, advancedAt: now };
+  } else if (now - progressSeen.advancedAt >= 30000) {
+    playerFailure = "player_stalled";
+    record("failure", { condition: playerFailure, frames: progressSeen.frames });
+    throw new Error(playerFailure);
+  }
 }
 function assertPlayerAlive() {
   if (playerFailure) throw new Error(playerFailure);
@@ -1773,6 +1998,7 @@ async function playerPause(ms: number) {
   const end = Date.now() + ms;
   do {
     assertPlayerAlive();
+    assertPlayerProgress();
     await delay(Math.min(250, Math.max(0, end - Date.now())));
   } while (Date.now() < end);
   assertPlayerAlive();
@@ -1967,11 +2193,9 @@ describe(`real session (${PHASE})`, () => {
       record("selection", selection);
       if (selection.checked !== 1 || !selection.systemChecked) throw new Error("the matched source must be the only selected source");
 
-      // Play, then Start.
-      const playbackAt = Date.now();
-      const spawned = startPlayer();
-      writeState({ playerPid: spawned.pid, notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [] });
-      await playerPause(3000);
+      // Play, then Start. Start is not clicked unless playback is under way.
+      writeState({ notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [] });
+      const playbackAt = await startPlayback();
       const start = await $('button[aria-label="Start"]');
       await start.waitForEnabled({ timeout: 30000 });
       assertPlayerAlive();
@@ -1986,13 +2210,20 @@ describe(`real session (${PHASE})`, () => {
       writeState({ sessionId });
       const firstMs = await waitFor(async () => ((await captureDom()).mountedSegments ?? 0) > 0, 180000, 250);
       record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt });
+      // No transcript, no run: a full capture would only grade an empty session.
+      if (firstMs === null) {
+        record("failure", { condition: "no_first_transcript" });
+        throw new Error("no_first_transcript");
+      }
 
       let named = false;
       let reconnectRequested = false;
       while (Date.now() - startAt < CAPTURE_MIN * 60000) {
         const s = await probe({ sessionId, labels: LABELS, checkSaved: false });
-        record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s });
+        const progress = specificPlayer ? readProgress() : null;
+        record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s, player: progress });
         assertPlayerAlive();
+        assertPlayerProgress();
         const minutes = (Date.now() - startAt) / 60000;
         if (FORCE_RECONNECT_AT_MIN > 0 && !reconnectRequested && minutes >= FORCE_RECONNECT_AT_MIN) {
           reconnectRequested = true;
@@ -2025,9 +2256,14 @@ describe(`real session (${PHASE})`, () => {
       stopClicked = true;
       assertPlayerAlive();
       plannedPlayerStop = true;
+      // The player's position at Stop, with its own playing time at that count.
+      const atStop = specificPlayer ? readProgress() : null;
+      const position = atStop
+        ? { frames: atStop.frames, positionS: atStop.frames / 48000, playingS: atStop.playingS }
+        : null;
       const toReady = await waitFor(async () => (await captureDom()).liveState === "ready", 60000, 250);
       captureReady = toReady !== null;
-      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000 });
+      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000, player: position });
       record("playerStop", await stopPlayer());
       for (const waitS of [5, 15, 30, 60, 120]) {
         await browser.pause(Math.max(0, waitS * 1000 - (Date.now() - stopAt)));
@@ -2058,7 +2294,8 @@ describe(`real session (${PHASE})`, () => {
 ```ts
 /**
  * Count the app log in place (#605): levels, WARN/ERROR by target and known
- * message template, closed codes, ASR reconnects. Message bodies are never
+ * message template, closed codes, ASR reconnects, whether audio reached the
+ * pipeline, and stale projection discards (#665). Message bodies are never
  * printed; a WARN or ERROR whose message matches no template counts as
  * "unlisted" under its target.
  *   bun logscan.ts <log path> <run start, epoch ms>
@@ -2087,6 +2324,53 @@ const CLOSE_INFO: [string, RegExp][] = [
   ["transcript_writer_flush", /^Graceful shutdown: transcript writer flushed=(?:true|false)$/],
 ];
 const closeInfoCounts = Object.fromEntries(CLOSE_INFO.map(([code]) => [code, 0]));
+// Did audio flow from the capture into the pipeline? The pipeline creates its
+// resampler when the first chunk that needs one arrives.
+const CAPTURE_FLOW: [string, RegExp][] = [
+  ["capture_committed", /^Committed a capture of \d+ source/],
+  ["capture_receiving", /^\[capture .*\] Receiving audio buffers/],
+  ["pipeline_started", /^AudioPipeline: starting processing loop/],
+  ["pipeline_first_chunk", /^AudioPipeline: created a resampler/],
+  ["capture_recoverable_error", /^\[capture .*\] Recoverable stream error/],
+  ["capture_stream_ended", /^\[capture .*\] Audio stream ended/],
+];
+const captureFlow = Object.fromEntries(CAPTURE_FLOW.map(([code]) => [code, 0]));
+// The twelve codes of ProjectionBasisStaleness::code() in src-tauri/src/projections.rs.
+const STALENESS_CODES = [
+  "non_tail_span_inserted",
+  "missing_current_span",
+  "unknown_basis_span",
+  "stale_span_revision",
+  "transcript_hash_mismatch",
+  "covered_span_count_mismatch",
+  "covered_span_order_mismatch",
+  "diarization_basis_unavailable",
+  "missing_current_diarization_span",
+  "unknown_diarization_basis_span",
+  "stale_diarization_span_revision",
+  "summary_window_mismatch",
+];
+const STALE = new RegExp("^Projection stale discard lane=(notes|graph) phase=(before_prompt|apply|scheduler_completion_recheck)" +
+  ` error_code=stale_basis staleness_code=(${STALENESS_CODES.join("|")})(?: late_by_speech_ms=(-?\\d+) late_by_arrival_ms=(-?\\d+))?$`);
+const staleRows = new Map<string, number>();
+let staleLines = 0;
+let staleMalformed = 0;
+const lateBySpeech: number[] = [];
+const lateByArrival: number[] = [];
+const GAP_BOUNDS_MS = [0, 1000, 2000, 3000, 4000, 6000, 8000];
+/** Nearest-rank statistics. With no values, every statistic is null: not measured. */
+function gapStats(values: number[]) {
+  const sorted = [...values].sort((x, y) => x - y);
+  const rank = (p: number) => sorted.length ? sorted[Math.ceil((p * sorted.length) / 100) - 1] : null;
+  return {
+    count: sorted.length,
+    min: sorted[0] ?? null,
+    median: rank(50),
+    p90: rank(90),
+    max: sorted.at(-1) ?? null,
+    atOrBelow: sorted.length ? Object.fromEntries(GAP_BOUNDS_MS.map((ms) => [`ms${ms}`, sorted.filter((v) => v <= ms).length])) : null,
+  };
+}
 const levels: Record<string, number> = {};
 const problems: Record<string, number> = {};
 const codes: Record<string, number> = {};
@@ -2111,11 +2395,29 @@ let repairsSuspended = false;
 const movement = /^Projection job movement counts (?:job_id=[^ ]+ )?kind=Notes no_op_filtered=\d+ notes_outline_entries=\d+(.*)$/;
 for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const m = raw.match(LINE);
+  // A line with the marker is either counted by its fields or counted as malformed.
+  if (raw.includes("Projection stale discard")) {
+    const s = m?.[5].match(STALE);
+    // The two timing numbers belong to a late insertion and to nothing else.
+    if (!m || !s || (s[4] !== undefined && s[3] !== "non_tail_span_inserted")) staleMalformed += 1;
+    else {
+      staleLines += 1;
+      const key = [s[1], s[2], s[3], m[3]].join(" ");
+      staleRows.set(key, (staleRows.get(key) ?? 0) + 1);
+      if (s[4] !== undefined) {
+        lateBySpeech.push(Number(s[4]));
+        lateByArrival.push(Number(s[5]));
+      }
+    }
+  }
   if (!m) continue;
   const [, day, time, level, target, msg] = m;
   const atMs = new Date(`${day}T${time}`).getTime();
   firstMs ??= atMs;
   bump(levels, level);
+  for (const [code, pattern] of CAPTURE_FLOW) {
+    if (pattern.test(msg)) bump(captureFlow, code);
+  }
   if (level === "INFO") for (const [code, pattern] of CLOSE_INFO) {
     if (pattern.test(msg)) bump(closeInfoCounts, code);
   }
@@ -2171,9 +2473,19 @@ const notesWriter = {
   totals: jobsWithDiagnostics > 0 ? writerTotals : null,
   repairsSuspended: repairsSuspended ? true : jobsWithDiagnostics > 0 && jobsWithDiagnostics === notesMovementLines ? false : null,
 };
+const staleDiscards = {
+  lines: staleLines,
+  malformed: staleMalformed,
+  counts: [...staleRows].sort(([x], [y]) => x.localeCompare(y)).map(([key, count]) => {
+    const [lane, phase, code, level] = key.split(" ");
+    return { lane, phase, code, level, count };
+  }),
+  lateByArrivalMs: gapStats(lateByArrival),
+  lateBySpeechMs: gapStats(lateBySpeech),
+};
 console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
-  projectionProblemsBefore, projectionProblemsAfter, closeInfoCounts }, null, 2));
+  projectionProblemsBefore, projectionProblemsAfter, closeInfoCounts, captureFlow, staleDiscards }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -2230,10 +2542,75 @@ const maxBackwardStarts = orderedSamples.length > 0
   ? Math.max(...orderedSamples.map((r) => r.transcript.backwardStarts))
   : null;
 const timelineOk = maxBackwardStarts === 0 && Math.abs(savedLastEnd - captureS) <= Math.max(15, captureS * 0.1);
+// The closed reason that failed the live phase, if one did.
+const liveFailure: string | null = one(live, "failure")?.condition ?? null;
+// Whether audio reached the app's pipeline, from the live launch's log. Null
+// without a scan, without INFO lines, or when rows arrived although no
+// resampler was needed (a 16 kHz source never writes that line).
+const logLive = json("log-live.json");
+const logHasInfo = (logLive?.levels?.INFO ?? 0) > 0;
+const firstChunks = logHasInfo ? count(logLive.captureFlow?.pipeline_first_chunk) : null;
+const sawRows = first !== null || samples.some((r) => (r.transcript?.segments ?? 0) > 0);
+const audioReachedPipeline: boolean | null = firstChunks === null ? null : firstChunks > 0 ? true : sawRows ? null : false;
 const a = {
   firstTranscriptMs: first, segments: segs, savedSegments: saved,
   minutesCovered: savedLastEnd === null ? null : +(savedLastEnd / 60).toFixed(1),
-  captureS, maxBackwardStarts,
+  captureS, maxBackwardStarts, liveFailure, audioReachedPipeline,
+};
+
+// Player: restarts before Start, and its position at Stop. Reported, not graded.
+const atStop = one(live, "stop")?.player ?? null;
+const playback = {
+  notAdvancingStarts: live.filter((r) => r.kind === "playerNotAdvancing").length,
+  positionAtStopS: Number.isFinite(atStop?.positionS) ? atStop.positionS : null,
+  playingS: Number.isFinite(atStop?.playingS) ? atStop.playingS : null,
+  sinceLaunchS: one(live, "stop")?.audioCaptureToS ?? null,
+  // 1.0 is real time; below 1 the player hands audio over slower than the clock.
+  positionPerPlayingSecond: Number.isFinite(atStop?.positionS) && atStop?.playingS > 0
+    ? +(atStop.positionS / atStop.playingS).toFixed(4) : null,
+};
+
+// Stale projection discards (#665): runtime counters per lane, log counts.
+const percent = (n: number | null, of: number | null): number | null =>
+  n === null || of === null || of === 0 ? null : +((100 * n) / of).toFixed(1);
+const staleLog = logHasInfo ? logLive.staleDiscards ?? null : null;
+const runtimeSample = post(120)?.runtime?.notes ? post(120) : samples.findLast((r) => r.runtime?.notes);
+function staleLane(lane: "notes" | "graph") {
+  const row = runtimeSample?.runtime?.[lane];
+  const jobsStarted = count(row?.jobs_started);
+  const repairJobsStarted = count(row?.repair_jobs_started);
+  const byCode: Record<string, number> | null = row?.stale_discards_by_code ?? null;
+  const total = byCode === null ? null : Object.values(byCode).reduce((s, v) => s + v, 0);
+  const share = (code: string) => percent(byCode === null ? null : byCode[code] ?? 0, total);
+  const logged = staleLog === null ? null : (staleLog.counts as Rec[]).filter((r) => r.lane === lane);
+  const sum = (rows: Rec[]) => rows.reduce((s, r) => s + r.count, 0);
+  return {
+    jobsStarted,
+    repairJobsStarted,
+    staleDiscards: count(row?.stale_discards),
+    // A repair is the second generation for its job; one refused before its
+    // prompt was never generated the first time (beforePromptDiscards).
+    generatedTwicePercent: percent(repairJobsStarted, jobsStarted),
+    beforePromptDiscards: logged === null ? null : sum(logged.filter((r) => r.phase === "before_prompt")),
+    loggedDiscards: logged === null ? null : sum(logged),
+    discardsByCode: byCode,
+    // Of the discards counted by code. The third is ambiguous (a late result or
+    // a replaced interim in the compacted prefix): never add it to the others.
+    codeSharePercent: {
+      non_tail_span_inserted: share("non_tail_span_inserted"),
+      stale_span_revision: share("stale_span_revision"),
+      covered_span_count_mismatch: share("covered_span_count_mismatch"),
+    },
+  };
+}
+const staleness = {
+  runtimeFrom: runtimeSample?.stage ?? null,
+  notes: staleLane("notes"),
+  graph: staleLane("graph"),
+  log: staleLog === null ? null : {
+    lines: staleLog.lines, malformed: staleLog.malformed, counts: staleLog.counts,
+    lateByArrivalMs: staleLog.lateByArrivalMs, lateBySpeechMs: staleLog.lateBySpeechMs,
+  },
 };
 
 // b. Diarization
@@ -2283,7 +2660,6 @@ function notesPhase(row: Rec | undefined) {
 const stopNotes = notesPhase(post(120)?.notesSpeakerRefs);
 const reloadNotes = notesPhase(one(relaunch, "relaunchRow")?.notesSpeakerRefs);
 const displayMatchesReload = flag(one(relaunch, "relaunchRow")?.notesSpeakerRefs?.displayMatchesStop);
-const logLive = json("log-live.json");
 const writerLog = logLive?.notesWriter;
 const writerFields = ["references_stored", "speaker_repairs", "clamped_atoms",
   "numbered_labels_accepted", "first_draft_kept", "offer_collisions"];
@@ -2452,10 +2828,16 @@ console.log(
       route: one(live, "route")?.route ?? null,
       run: runInfo,
       redactedStrings: m.filter((r) => JSON.stringify(r).includes("<redacted>")).length,
+      audioReachedPipeline,
+      playback,
+      staleness,
       checks: {
         a: {
-          result: verdict(needs(first !== null && (segs ?? 0) > 0 && saved === segs && timelineOk,
-            post(120), savedLastEnd, captureS, maxBackwardStarts)),
+          // A waited-out first transcript is an observed failure of this check,
+          // although the run ended before the evidence the pass needs.
+          result: verdict(liveFailure === "no_first_transcript" ? false
+            : needs(first !== null && (segs ?? 0) > 0 && saved === segs && timelineOk,
+              post(120), savedLastEnd, captureS, maxBackwardStarts)),
           ...a,
         },
         b: { result: verdict(Object.values(shares).filter((s) => s.share >= 5).length >= 2), ...b },

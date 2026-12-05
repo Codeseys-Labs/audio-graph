@@ -29,7 +29,7 @@ for (const specific of [false, true]) {
     test(`immediate player exit fails the ${specific ? "targeted" : "default"} route`, (t) => {
         const result = runScript(t, `
 import { spawn as launch, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -68,7 +68,7 @@ for (const specific of [false, true]) {
     test(`planned player stop: ${specific ? "targeted" : "default"}`, (t) => {
         const result = runScript(t, `
 import { spawn as launch, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -101,7 +101,7 @@ for (const [name, runtime] of [["Node", process.execPath], ["Bun", "bun"]]) {
     test(`failed spawn is not an exit under ${name}`, (t) => {
         const result = runScript(t, `
 import { spawn, type ChildProcess } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 const RUN = "fixture";
@@ -150,7 +150,8 @@ test("live flow guards sampling and Stop before marking planned stop", () => {
     assert.match(capture, /await playerPause\(SAMPLE_S \* 1000\);/);
     const stop = driver.slice(driver.indexOf("// Stop: pass needs"), driver.indexOf("const toReady ="));
     assert.match(stop, /const stop = await \$\('button\[aria-label="Stop"\]'\);\s+assertPlayerAlive\(\);\s+const stopAt = Date.now\(\);\s+await stop.click\(\);\s+stopClicked = true;\s+assertPlayerAlive\(\);\s+plannedPlayerStop = true;/);
-    assert.match(driver, /const spawned = startPlayer\(\);[\s\S]*?await playerPause\(3000\);/);
+    // Playback is under way, or the phase has failed, before Start is looked for.
+    assert.match(driver, /const playbackAt = await startPlayback\(\);\s+const start = await \$\('button\[aria-label="Start"\]'\);/);
     assert.match(driver, /startClicked = true;\s+await start.click\(\);/);
     assert.match(driver, /const toReady = await waitFor\([\s\S]*?captureReady = toReady !== null;/);
     assert.match(driver, /record\("playerStop", await stopPlayer\(\)\);[\s\S]*?record\("done"\);/);
