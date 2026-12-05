@@ -83,7 +83,7 @@ test("the literal lines of both lanes are the ones read", (t) => {
         [{ error_code: "save_graph_failed", apply_cause: "none", operation: "none", count: 1 }]);
     const notes = report.lanes.notes.jobs;
     assert.deepEqual([notes.lines, notes.calls, notes.repair_calls, notes.usage_reports], [2, 2, 1, 2]);
-    assert.deepEqual(notes.byOutcome, { accepted: 0, superseded: 0, stale_before_prompt: 0, stale_at_apply: 0, generation_failed: 1, apply_failed: 1 });
+    assert.deepEqual(notes.byOutcome, { accepted: 0, superseded: 0, stale_before_prompt: 0, stale_at_apply: 0, generation_failed: 1, apply_failed: 1, unfinished: 0 });
     // The job without a count is counted beside the sum, not added as zero.
     assert.deepEqual(notes.tokens.input_tokens, { sum: 1900, knownJobs: 1, unknownJobs: 1 });
     assert.deepEqual(notes.tokens.cached_input_tokens, { sum: null, knownJobs: 0, unknownJobs: 2 });
@@ -117,7 +117,7 @@ const sets = [
     ["apply", apply, "error_code", list("APPLY_CODES"), 15],
     ["apply", apply, "apply_cause", list("APPLY_CAUSES"), 20],
     ["apply", apply, "operation", list("APPLY_OPERATIONS"), 14],
-    ["tokens", tokens, "outcome", list("JOB_OUTCOMES"), 6],
+    ["tokens", tokens, "outcome", list("JOB_OUTCOMES"), 7],
 ];
 const build = { generation, apply, tokens };
 
@@ -199,6 +199,13 @@ test("the summary says whether the lines and the token lines could be read", (t)
     // Without a counted log there is nothing to report.
     assert.equal(summarize(t, { unavailable: "no_run_log_file" }).projectionJobs, null);
     assert.equal(summarize(t, null).projectionJobs, null);
+});
+
+test("a job whose worker unwound is read as unfinished", (t) => {
+    const report = scan(t, [line("projection.job_tokens lane=notes outcome=unfinished calls=1 repair_calls=0 usage_reports=0 input_tokens=unknown output_tokens=unknown total_tokens=unknown cached_input_tokens=unknown")]).projectionJobs;
+    assert.deepEqual(report.findings, []);
+    const { jobs } = report.lanes.notes;
+    assert.deepEqual([jobs.lines, jobs.calls, jobs.byOutcome.unfinished], [1, 1, 1]);
 });
 
 // ── The lane a failure line names ──────────────────────────────────────────

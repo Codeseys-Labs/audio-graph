@@ -136,6 +136,49 @@ test("a path that cannot be resolved is a closed reason that prints no path", (t
         { live: "extra_run_log", relaunch: "run_log_unreadable" });
 });
 
+test("every refusal after the first count counts the archived logs again", (t) => {
+    const imported = /^import \{ existsSync, readdirSync, readFileSync, realpathSync \} from "node:fs";$/m;
+    assert.match(scanner, imported);
+    // The relaunch scan has counted the one archive it expects. Then another
+    // launch moves the active log aside, just as the scan reaches the named step.
+    const moveAside = 'renameSync(path, path.replace(/audio-graph\\.log$/, "audio-graph-20260101-000000.log"));';
+    const standIns = {
+        missing: `function existsSync(path: string) { if (path.endsWith("audio-graph.log")) ${moveAside} return existsNow(path); }`,
+        unresolved: `function realpathSync(path: string) { if (path.endsWith("audio-graph.log")) { ${moveAside} throw new Error("ENOENT " + path); } return resolveNow(path); }`,
+        linked: `function realpathSync(path: string) { if (path.endsWith("audio-graph.log")) { ${moveAside} return resolveNow(path.replace(/audio-graph\\.log$/, "audio-graph-20260101-000000.log")); } return resolveNow(path); }`,
+        unreadable: `function readFileSync(path: string, encoding: BufferEncoding): string { ${moveAside} throw new Error("EBUSY " + path); }`,
+    };
+    // The count itself can fail on the way out; the reason is still the one found.
+    const recountFails = [
+        "let listed = 0;",
+        'function readdirSync(path: string) { if (++listed > 1) throw new Error("EPERM " + path); return listNow(path); }',
+    ].join("\n");
+    function refused(standIn, active = true) {
+        const dir = dirFor(t);
+        const script = join(dir, "logscan.ts");
+        const own = (name) => new RegExp(`function ${name}\\(`).test(standIn);
+        const names = [["existsSync", "existsNow"], ["readdirSync", "listNow"], ["readFileSync", "readNow"], ["realpathSync", "resolveNow"]]
+            .map(([name, now]) => (own(name) ? `${name} as ${now}` : name));
+        writeFileSync(script, scanner.replace(imported, `import { ${names.join(", ")}, renameSync } from "node:fs";\n${standIn}`));
+        mkdirSync(join(dir, "data", "logs"), { recursive: true });
+        writeFileSync(join(dir, "data", "logs", "audio-graph-20251231-000000.log"), line(canary));
+        if (active) writeFileSync(join(dir, "data", "logs", "audio-graph.log"), line("synthetic heartbeat"));
+        const output = spawnSync("bun", [script, join(dir, "data"), String(since)], { encoding: "utf8", timeout: 60000 });
+        assert.equal(output.status, 0, standIn);
+        assert.doesNotMatch(output.stdout + output.stderr, /ag-own-logs-|ENOENT|EBUSY|EPERM/, standIn);
+        return JSON.parse(output.stdout);
+    }
+    const reasons = { missing: "no_run_log_file", unresolved: "run_log_unreadable", linked: "log_outside_run_data_root", unreadable: "run_log_unreadable" };
+    const clean = scan(t, cleanLines);
+    for (const [step, reason] of Object.entries(reasons)) {
+        const report = refused(standIns[step]);
+        assert.deepEqual(report, { unavailable: reason, archivedLogs: 2 }, step);
+        // So the live launch's log is no longer evidence.
+        assert.deepEqual(summarize(t, { live: clean, relaunch: report }).logScan, { live: "extra_run_log", relaunch: reason }, step);
+    }
+    assert.deepEqual(refused(recountFails, false), { unavailable: "no_run_log_file", archivedLogs: 1 });
+});
+
 /** Make `link` lead to the file `target`. Without the right to link a file, a
  * junction to its folder leads out of the same place. */
 function linkFile(target, link) {

@@ -455,8 +455,9 @@ Null means not measured, never zero: no jobs, no discards to take a share of, no
 
 **Failed jobs and tokens per lane** ([#614](https://github.com/Codeseys-Labs/audio-graph/issues/614), [#613](https://github.com/Codeseys-Labs/audio-graph/issues/613)). `projectionJobs` reads three lines of the live launch's log, `Projection job generation failed`, `Projection job apply failed` and `projection.job_tokens`. Their fields and closed codes are the app's, from [#727](https://github.com/Codeseys-Labs/audio-graph/pull/727): a build without that change writes no `projection.job_tokens` line and no cause fields. Per lane (`lanes.notes`, `lanes.graph`):
 
-- `generationFailures`: one row for each `error_code`, `phase`, `provider_code` and `status_class` seen together, with its count. `applyFailures` the same for `error_code`, `apply_cause` and `operation`.
-- `jobs`: `lines` (one per job), `byOutcome`, `calls`, `repair_calls`, `usage_reports`, and for each of the four token counts `sum`, `knownJobs` and `unknownJobs`. An `unknown` count is never added as zero; `sum` is null when no job had a number. `jobs` is null when the lane has no `projection.job_tokens` line.
+- `generationFailures`: one row for each `error_code`, `phase`, `provider_code` and `status_class` seen together, with its count. `applyFailures` the same for `error_code`, `apply_cause` and `operation`. `client_refused` includes a refusal at the transport's own check before a send.
+- `jobs`: `lines` (one per job that reached generation, written when its worker ends), `byOutcome`, `calls`, `repair_calls`, `usage_reports`, and for each of the four token counts `sum`, `knownJobs` and `unknownJobs`. An `unknown` count is never added as zero; `sum` is null when no job had a number. `jobs` is null when the lane has no `projection.job_tokens` line.
+- What the app counts: `calls` are those whose request was sent (0 for a call stopped before any send; a resend inside a call is not counted again), and `repair_calls` is the repair among them. `usage_reports` includes the usage on a reply that failed for want of a choice; only the reply that ended a call is read, so after a resend the tokens need not match what was billed. A token count is `unknown` also when the provider sent a value that is not a non-negative 32-bit integer. The outcome `unfinished` is a worker that unwound before any other outcome. A job whose process exits before its worker returns has no token line: a limit of the app, not a finding of the kit.
 
 Beside the lanes, `format` is `fail` when any of these lines is not exactly its fixed form, `pass` when all are, and `not_testable` when there is none. `findings` counts such lines by line kind, lane (`unknown` when the line gave none), `finding` (`missing_field`, `field_order`, `unexpected_text` or `unlisted_value`) and field; nothing else is taken from them. `tokens` is `not_testable` when the log has no `projection.job_tokens` line, as from an older app build or a saved level without INFO, and `jobsInLog` says whether any job ran. `lines` counts the lines of each kind, rejected ones included. An older build's failure lines lack fields, so they read as `missing_field`. No rule across fields is checked. All of it is reported and never part of a check. `projectionJobs` is null without a counted log; the relaunch's reading is in `checks.h.logRelaunch.projectionJobs`.
 
@@ -466,7 +467,7 @@ Beside the lanes, `format` is `fail` when any of these lines is not exactly its 
 
 **Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. `logscan.ts` counts the archived logs beside the active one, without reading them, once more after it has read the active one, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
 
 **Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0). `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
@@ -2943,13 +2944,25 @@ function runLog(): string {
   // An app build that logs outside its data root leaves no such folder. The kit
   // does not look for its log anywhere else.
   if (!existsSync(folder)) unavailable("no_run_logs_folder");
+  const countNow = () => readdirSync(folder).filter((name) => ARCHIVED_LOG.test(name)).length;
+  // Every refusal once the folder has been counted counts it again: a launch
+  // since then has moved the log aside. The reason stays the one found, and a
+  // count that cannot be taken again stays as it was.
+  const refuse = (reason: string): never => {
+    if (archivedLogs !== null) {
+      try {
+        archivedLogs = countNow();
+      } catch {}
+    }
+    unavailable(reason);
+  };
   // Where a path really lies, as it reads from `base`. A path that cannot be
   // resolved is a closed reason: the error would name a local path.
   const resolved = (path: string): string => {
     try {
       return realpathSync(path);
     } catch {
-      unavailable("run_log_unreadable");
+      refuse("run_log_unreadable");
     }
   };
   const liesAt = (base: string, path: string) => relative(base, path).replaceAll("\\", "/").toLowerCase();
@@ -2960,22 +2973,21 @@ function runLog(): string {
   if (liesAt(root, real) !== LOG_FOLDER) unavailable("log_outside_run_data_root");
   const countArchived = () => {
     try {
-      archivedLogs = readdirSync(folder).filter((name) => ARCHIVED_LOG.test(name)).length;
+      archivedLogs = countNow();
     } catch {
       unavailable("run_log_unreadable");
     }
   };
   countArchived();
   const path = join(folder, LOG_NAME);
-  if (!existsSync(path)) unavailable("no_run_log_file");
-  // Nor may the log be a link that leads elsewhere. The folder's count stands
-  // from here on, whatever happens to the log.
-  if (liesAt(real, resolved(path)) !== LOG_NAME) unavailable("log_outside_run_data_root");
+  if (!existsSync(path)) refuse("no_run_log_file");
+  // Nor may the log be a link that leads elsewhere.
+  if (liesAt(real, resolved(path)) !== LOG_NAME) refuse("log_outside_run_data_root");
   let text = "";
   try {
     text = readFileSync(path, "utf-8");
   } catch {
-    unavailable("run_log_unreadable");
+    refuse("run_log_unreadable");
   }
   // Counted again after the read: a launch since the first count has moved the
   // log aside, and what was read may be that launch's.
@@ -3147,7 +3159,7 @@ const APPLY_CAUSES = ["wrong_kind", "stale_sequence", "graph_operation_in_notes_
 const APPLY_OPERATIONS = ["upsert_graph_edge", "invalidate_graph_node", "invalidate_graph_edge", "strengthen_graph_edge",
   "weaken_graph_edge", "merge_graph_nodes", "split_graph_node", "reorder_note", "upsert_note_block", "invalidate_note",
   "invalidate_note_block", "replace_note_text", "other", "none"];
-const JOB_OUTCOMES = ["accepted", "superseded", "stale_before_prompt", "stale_at_apply", "generation_failed", "apply_failed"];
+const JOB_OUTCOMES = ["accepted", "superseded", "stale_before_prompt", "stale_at_apply", "generation_failed", "apply_failed", "unfinished"];
 const TOKEN_COUNTS = ["input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"];
 const CALL_COUNTS = ["calls", "repair_calls", "usage_reports"];
 type FieldRule = [string, string[] | "count" | "count_or_unknown"];
