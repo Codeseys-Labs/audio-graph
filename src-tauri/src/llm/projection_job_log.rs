@@ -27,7 +27,10 @@ pub enum ProjectionGenerationCause {
     /// Nothing was sent.
     ClientUnavailable,
     /// The job's client was replaced by a settings save, or its slot is
-    /// poisoned, before the call. Nothing was sent.
+    /// poisoned: refused at the executor's check before the call, or at the
+    /// transport's admission check before a send. A resend refused after an
+    /// earlier send of the same call is this cause too; that call was sent
+    /// and is counted.
     ClientRefused,
     /// The request could not be built (its output schema). Nothing was sent.
     RequestBuildFailed,
@@ -38,7 +41,10 @@ pub enum ProjectionGenerationCause {
     /// never as a generation failure; listed so the set is total.
     StaleBasis,
     /// An HTTP provider call failed: transport, status, timeout, or an
-    /// unreadable response. `provider_code` and `status_class` say which.
+    /// unreadable response, or the client stopped it before its send (a
+    /// prompt policy block, an address that does not parse, a deadline that
+    /// ran out first). `provider_code` and `status_class` say which; the
+    /// job's `calls` says whether it was sent.
     ProviderCallFailed,
     /// A local engine call failed.
     LocalEngineFailed,
@@ -119,12 +125,6 @@ impl ProjectionGenerationCause {
             TerminalStatus::TransportLost => Some(Self::CompletionTransportLost),
         }
     }
-
-    /// Whether a call that failed this way was dispatched to the provider and
-    /// so counts as one of the job's calls.
-    pub(crate) const fn dispatched(self) -> bool {
-        matches!(self, Self::ProviderCallFailed | Self::LocalEngineFailed)
-    }
 }
 
 /// Which of a job's model calls a failure came from.
@@ -199,6 +199,9 @@ fn provider_code(diagnostic: &RuntimeDiagnostic) -> (&'static str, Option<Runtim
 pub struct ProjectionGenerationError {
     pub failure: ProjectionGenerationFailure,
     message: String,
+    /// The usage block of a reply that failed validation (no choice), so
+    /// the job's tally keeps what the provider reported for it.
+    reported_usage: Option<ReportedTokenUsage>,
 }
 
 /// The error reads as its message, as the plain string it replaced did.
@@ -217,12 +220,10 @@ impl PartialEq<&str> for ProjectionGenerationError {
 }
 
 impl ProjectionGenerationError {
-    /// A failure before anything was dispatched.
+    /// A failure named by its cause alone, with no provider code. Whether a
+    /// call was sent is not read from it: see [`ProjectionJobUsage::calls`].
     pub fn before_call(cause: ProjectionGenerationCause, message: impl Into<String>) -> Self {
-        Self {
-            failure: ProjectionGenerationFailure::new(cause),
-            message: message.into(),
-        }
+        Self::with_failure(ProjectionGenerationFailure::new(cause), message)
     }
 
     /// A failure already classified, with the text its path returns.
@@ -230,6 +231,7 @@ impl ProjectionGenerationError {
         Self {
             failure,
             message: message.into(),
+            reported_usage: None,
         }
     }
 
@@ -244,6 +246,7 @@ impl ProjectionGenerationError {
                 status_class,
             },
             message: diagnostic.to_string(),
+            reported_usage: None,
         }
     }
 
@@ -260,11 +263,30 @@ impl ProjectionGenerationError {
         self.failure.phase = Some(phase);
         self
     }
+
+    /// The usage block of the reply this failure came from, if it had one.
+    pub(crate) fn reported_usage(&self) -> Option<ReportedTokenUsage> {
+        self.reported_usage
+    }
 }
 
+/// A refusal at the transport's admission check is `client_refused`, as the
+/// executor's own check is; every other HTTP failure is a provider failure.
+/// The text is the diagnostic's either way, as before.
 impl From<HttpFailure> for ProjectionGenerationError {
     fn from(error: HttpFailure) -> Self {
-        Self::provider(&error.diagnostic)
+        let failure = if error.refused_at_admission {
+            Self::before_call(
+                ProjectionGenerationCause::ClientRefused,
+                error.diagnostic.to_string(),
+            )
+        } else {
+            Self::provider(&error.diagnostic)
+        };
+        Self {
+            reported_usage: error.usage,
+            ..failure
+        }
     }
 }
 
@@ -301,16 +323,22 @@ impl TokenSum {
 /// provider reported for them. In memory and in the log only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProjectionJobUsage {
-    /// Model calls dispatched to the provider or local engine, answered or
-    /// not: the draft, and the repair when there was one. A call refused
-    /// before dispatch (no route, no client) is not counted. Resends inside
-    /// one call (a transport retry, or the same-route resend in JSON mode
-    /// after a refused output schema) are not counted separately; only the
-    /// answer that ended the call reports usage.
+    /// Model calls whose request was sent, answered or not: the draft, and
+    /// the repair when there was one. A call counts once, when its first
+    /// request leaves the HTTP transport or its local engine is invoked, as
+    /// the transport or the engine path records it. A call stopped before
+    /// any send (no route, no client, a refused admission, a prompt policy
+    /// block, an address that does not parse, a deadline that ran out first)
+    /// counts zero. Resends inside one call (a transport retry, or the
+    /// same-route resend in JSON mode after a refused output schema) are
+    /// not counted again, also when the resend is refused; only the reply
+    /// that ended the call reports usage, so the counts need not be what
+    /// was billed.
     pub calls: u32,
     /// Of `calls`, the repair calls.
     pub repair_calls: u32,
-    /// Of `calls`, the answers that carried a usage report.
+    /// Usage blocks received: one per reply that carried one, the reply that
+    /// failed validation for want of a choice included.
     pub usage_reports: u32,
     input: TokenSum,
     output: TokenSum,
@@ -319,29 +347,25 @@ pub struct ProjectionJobUsage {
 }
 
 impl ProjectionJobUsage {
-    fn count_call(&mut self, phase: ProjectionCallPhase) {
+    /// One call whose request was sent.
+    pub fn record_call(&mut self, phase: ProjectionCallPhase) {
         self.calls = self.calls.saturating_add(1);
-        if phase == ProjectionCallPhase::Repair {
-            self.repair_calls = self.repair_calls.saturating_add(1);
+        match phase {
+            ProjectionCallPhase::Draft => {}
+            ProjectionCallPhase::Repair => {
+                self.repair_calls = self.repair_calls.saturating_add(1);
+            }
         }
     }
 
-    /// A call that came back with output and, maybe, a usage report.
-    pub fn record_answer(&mut self, phase: ProjectionCallPhase, usage: Option<ReportedTokenUsage>) {
-        self.count_call(phase);
+    /// The usage block of one reply, when it carried one.
+    pub fn record_report(&mut self, usage: Option<ReportedTokenUsage>) {
         if let Some(usage) = usage {
             self.usage_reports = self.usage_reports.saturating_add(1);
             self.input.add(usage.input);
             self.output.add(usage.output);
             self.total.add(usage.total);
             self.cached_input.add(usage.cached_input);
-        }
-    }
-
-    /// A call that ended in a failure. Counted when it was dispatched.
-    pub fn record_failure(&mut self, phase: ProjectionCallPhase, cause: ProjectionGenerationCause) {
-        if cause.dispatched() {
-            self.count_call(phase);
         }
     }
 
@@ -413,6 +437,11 @@ pub enum ProjectionJobOutcome {
     GenerationFailed,
     /// Its patch failed to apply.
     ApplyFailed,
+    /// It reached generation and its worker ended without any of the
+    /// outcomes above: it unwound, or it was dropped first. Written when the
+    /// worker's job ends, so a worker Stop stopped waiting for writes it when
+    /// it returns; a process that exits first writes nothing.
+    Unfinished,
 }
 
 impl ProjectionJobOutcome {
@@ -423,6 +452,7 @@ impl ProjectionJobOutcome {
         Self::StaleAtApply,
         Self::GenerationFailed,
         Self::ApplyFailed,
+        Self::Unfinished,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -433,6 +463,7 @@ impl ProjectionJobOutcome {
             Self::StaleAtApply => "stale_at_apply",
             Self::GenerationFailed => "generation_failed",
             Self::ApplyFailed => "apply_failed",
+            Self::Unfinished => "unfinished",
         }
     }
 }
@@ -465,6 +496,16 @@ mod tests {
         }
     }
 
+    /// A sent call whose reply carried `usage`.
+    fn answered(
+        tally: &mut ProjectionJobUsage,
+        phase: ProjectionCallPhase,
+        usage: Option<ReportedTokenUsage>,
+    ) {
+        tally.record_call(phase);
+        tally.record_report(usage);
+    }
+
     #[test]
     fn closed_codes_are_unique_lowercase_words() {
         let mut seen = std::collections::BTreeSet::new();
@@ -484,17 +525,19 @@ mod tests {
             assert!(seen.insert(code), "duplicate code {code}");
         }
         assert_eq!(ProjectionGenerationCause::ALL.len(), 17);
-        assert_eq!(ProjectionJobOutcome::ALL.len(), 6);
+        assert_eq!(ProjectionJobOutcome::ALL.len(), 7);
     }
 
     #[test]
     fn a_job_with_one_repair_sums_both_answers() {
         let mut usage = ProjectionJobUsage::default();
-        usage.record_answer(
+        answered(
+            &mut usage,
             ProjectionCallPhase::Draft,
             Some(report(100, 20, 120, Some(64))),
         );
-        usage.record_answer(
+        answered(
+            &mut usage,
             ProjectionCallPhase::Repair,
             Some(report(150, 30, 180, Some(0))),
         );
@@ -508,11 +551,16 @@ mod tests {
     #[test]
     fn a_count_one_answer_omits_is_unknown_not_zero() {
         let mut usage = ProjectionJobUsage::default();
-        usage.record_answer(
+        answered(
+            &mut usage,
             ProjectionCallPhase::Draft,
             Some(report(100, 20, 120, Some(8))),
         );
-        usage.record_answer(ProjectionCallPhase::Repair, Some(report(10, 2, 12, None)));
+        answered(
+            &mut usage,
+            ProjectionCallPhase::Repair,
+            Some(report(10, 2, 12, None)),
+        );
         assert_eq!(usage.cached_input_tokens(), None);
         assert_eq!(usage.total_tokens(), Some(132));
         assert!(usage.to_string().ends_with("cached_input_tokens=unknown"));
@@ -521,7 +569,7 @@ mod tests {
     #[test]
     fn no_usage_report_leaves_every_count_unknown() {
         let mut usage = ProjectionJobUsage::default();
-        usage.record_answer(ProjectionCallPhase::Draft, None);
+        answered(&mut usage, ProjectionCallPhase::Draft, None);
         assert_eq!(
             usage.to_string(),
             "calls=1 repair_calls=0 usage_reports=0 input_tokens=unknown \
@@ -535,21 +583,31 @@ mod tests {
     }
 
     #[test]
-    fn only_dispatched_failures_count_as_calls() {
+    fn calls_and_usage_reports_are_counted_apart() {
         let mut usage = ProjectionJobUsage::default();
-        usage.record_failure(
-            ProjectionCallPhase::Draft,
-            ProjectionGenerationCause::ClientUnavailable,
-        );
-        assert_eq!(usage.calls, 0);
-        usage.record_failure(
-            ProjectionCallPhase::Repair,
-            ProjectionGenerationCause::ProviderCallFailed,
-        );
+        // A reply that failed validation still reports its usage.
+        usage.record_report(Some(report(5, 0, 5, None)));
+        assert_eq!((usage.calls, usage.usage_reports), (0, 1));
+        usage.record_call(ProjectionCallPhase::Repair);
         assert_eq!(
             (usage.calls, usage.repair_calls, usage.usage_reports),
-            (1, 1, 0)
+            (1, 1, 1)
         );
+        usage.record_report(None);
+        assert_eq!(usage.usage_reports, 1);
+    }
+
+    #[test]
+    fn a_refusal_at_the_transport_is_client_refused_with_the_same_text() {
+        let refused = super::super::http_diag::SendError::Refused(
+            crate::llm::admission::SendRefused::Replaced,
+        )
+        .into_failure();
+        let text = refused.to_string();
+        let error = ProjectionGenerationError::from(refused);
+        assert_eq!(error.cause(), ProjectionGenerationCause::ClientRefused);
+        assert_eq!(error.failure.provider_code, None);
+        assert_eq!(String::from(error), text);
     }
 
     #[test]
@@ -582,7 +640,11 @@ mod tests {
     #[test]
     fn the_job_tokens_line_has_the_documented_shape() {
         let mut usage = ProjectionJobUsage::default();
-        usage.record_answer(ProjectionCallPhase::Draft, Some(report(7, 3, 10, None)));
+        answered(
+            &mut usage,
+            ProjectionCallPhase::Draft,
+            Some(report(7, 3, 10, None)),
+        );
         assert_eq!(
             job_tokens_line("graph", ProjectionJobOutcome::Accepted, &usage),
             "projection.job_tokens lane=graph outcome=accepted calls=1 repair_calls=0 \

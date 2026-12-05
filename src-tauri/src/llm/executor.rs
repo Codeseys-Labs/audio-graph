@@ -1069,12 +1069,13 @@ fn route_refused(error: String) -> ProjectionGenerationError {
     ProjectionGenerationError::before_call(Cause::RouteRefused, error)
 }
 
-/// The wire outcome of a local engine's completed answer. The engine counts
-/// the whole call; it reports no split between prompt and completion.
-fn local_wire(grade: ConstrainedDecodingGrade, tokens_used: u32) -> WireOutcome {
+/// The wire outcome of a local engine's completed answer. `usage` is the
+/// engine's own count of the whole call, when it gave one; it reports no
+/// split between prompt and completion.
+fn local_wire(grade: ConstrainedDecodingGrade, total_tokens: Option<u32>) -> WireOutcome {
     WireOutcome {
-        usage: Some(ReportedTokenUsage {
-            total: Some(tokens_used),
+        usage: total_tokens.map(|total| ReportedTokenUsage {
+            total: Some(total),
             ..ReportedTokenUsage::default()
         }),
         ..WireOutcome::plain(TerminalStatus::Completed, grade)
@@ -1234,14 +1235,26 @@ fn run_projection_patch_dispatch(
     // license the model to mint ids as if none existed, which is the same
     // overwrite-storm failure mode this seed exists to fix.
     let messages = projection_patch_prompt_messages(job, ledger, snapshot).map_err(|e| {
-        let cause = if let crate::projection_llm::ProjectionPatchDraftError::StaleBasis {
-            staleness,
-        } = &e
-        {
-            *prompt_staleness = Some(staleness.clone());
-            Cause::StaleBasis
-        } else {
-            Cause::PromptBuildFailed
+        let cause = match &e {
+            ProjectionPatchDraftError::StaleBasis { staleness } => {
+                *prompt_staleness = Some(staleness.clone());
+                Cause::StaleBasis
+            }
+            // Listed, not wildcarded: a new variant must be classified here.
+            ProjectionPatchDraftError::SpeakerReference { .. }
+            | ProjectionPatchDraftError::InvalidJson { .. }
+            | ProjectionPatchDraftError::MissingBasisSpan { .. }
+            | ProjectionPatchDraftError::MissingBasisSummarizedPrefix { .. }
+            | ProjectionPatchDraftError::InvalidConfidence { .. }
+            | ProjectionPatchDraftError::WrongOperationKind { .. }
+            | ProjectionPatchDraftError::EmptyOperationField { .. }
+            | ProjectionPatchDraftError::DuplicateOperationId { .. }
+            | ProjectionPatchDraftError::InvalidGraphEdgeWeight { .. }
+            | ProjectionPatchDraftError::InvalidGraphEdgeWeightDelta { .. }
+            | ProjectionPatchDraftError::InvalidGraphSplitReplacementCount { .. }
+            | ProjectionPatchDraftError::DuplicateGraphSplitReplacementId { .. }
+            | ProjectionPatchDraftError::ClaimEvidenceRefused { .. }
+            | ProjectionPatchDraftError::DerivedOnlyOperation { .. } => Cause::PromptBuildFailed,
         };
         ProjectionGenerationError::before_call(cause, e.to_string())
     })?;
@@ -1253,7 +1266,16 @@ fn run_projection_patch_dispatch(
     };
 
     run_projection_patch_on_route(
-        |messages| projection_on_route(handles, &route, messages, &cache_context, attempted_route),
+        |messages, dispatch| {
+            projection_on_route(
+                handles,
+                &route,
+                messages,
+                &cache_context,
+                attempted_route,
+                dispatch,
+            )
+        },
         &messages,
         job,
         ledger,
@@ -1286,21 +1308,83 @@ fn projection_on_route(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     match route.descriptor().blocking_backend {
         Some(BlockingBackend::NativeLlama) => {
-            projection_native(handles, route, messages, attempted_route)
+            projection_native(handles, route, messages, attempted_route, dispatch)
         }
         Some(BlockingBackend::OpenAiCompatible) => {
-            projection_api(handles, route, messages, cache, attempted_route)
+            projection_api(handles, route, messages, cache, attempted_route, dispatch)
         }
         Some(BlockingBackend::OpenRouter) => {
-            projection_openrouter(handles, route, messages, cache, attempted_route)
+            projection_openrouter(handles, route, messages, cache, attempted_route, dispatch)
         }
         Some(BlockingBackend::MistralRs) => {
-            projection_mistralrs(handles, route, messages, attempted_route)
+            projection_mistralrs(handles, route, messages, attempted_route, dispatch)
         }
         None => Err(no_blocking_route_error(route)),
+    }
+}
+
+/// Whether one model call's request was sent: written by the dial where the
+/// request leaves (the HTTP transport's report of a send, or the local
+/// engine's invocation), read by the call's tally. A call refused or timed
+/// out before any send leaves it unset.
+#[derive(Default)]
+pub(crate) struct CallDispatch(std::cell::Cell<bool>);
+
+impl CallDispatch {
+    pub(crate) fn mark_sent(&self) {
+        self.0.set(true);
+    }
+
+    fn was_sent(&self) -> bool {
+        self.0.get()
+    }
+}
+
+/// Marks a dial's call sent when the dial ends, by returning or by
+/// unwinding, if its client handed a request to the transport since the
+/// dial began. The client is the job's own copy, so its count moves only
+/// with this job's sends.
+struct MarkSentOnDrop<'a> {
+    dispatch: &'a CallDispatch,
+    sent_before: u64,
+    requests_sent: &'a dyn Fn() -> u64,
+}
+
+impl<'a> MarkSentOnDrop<'a> {
+    fn new(dispatch: &'a CallDispatch, requests_sent: &'a dyn Fn() -> u64) -> Self {
+        Self {
+            dispatch,
+            sent_before: requests_sent(),
+            requests_sent,
+        }
+    }
+}
+
+impl Drop for MarkSentOnDrop<'_> {
+    fn drop(&mut self) {
+        if (self.requests_sent)() > self.sent_before {
+            self.dispatch.mark_sent();
+        }
+    }
+}
+
+/// Counts one call in the job's tally when the call ends, by returning or by
+/// unwinding, if its request was sent.
+struct CallTally<'a> {
+    usage: &'a mut ProjectionJobUsage,
+    phase: ProjectionCallPhase,
+    dispatch: CallDispatch,
+}
+
+impl Drop for CallTally<'_> {
+    fn drop(&mut self) {
+        if self.dispatch.was_sent() {
+            self.usage.record_call(self.phase);
+        }
     }
 }
 
@@ -1339,12 +1423,18 @@ impl SpeakerRepairBudget {
 /// structurally cannot reach a second provider — that is the removal ADR-0038
 /// requires, expressed as the absence of a second candidate rather than as a rule.
 ///
-/// Every call `run` makes is counted in `usage` as it ends, with the token
-/// counts its answer reported (#613), and every failure carries its closed
-/// cause and the step it came from (#614).
+/// Every call `run` makes is counted in `usage` as it ends, returning or
+/// unwinding, if `run` marked its request sent in the [`CallDispatch`] it is
+/// given (an answer is proof of a send) (#613). The token counts of every
+/// reply that carried them are added, a reply that failed validation
+/// included, and every failure carries its closed cause and the step it came
+/// from (#614).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_projection_patch_on_route(
-    mut run: impl FnMut(&[ChatMessage]) -> Result<ProjectionBackendOutput, ProjectionGenerationError>,
+    mut run: impl FnMut(
+        &[ChatMessage],
+        &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError>,
     messages: &[ChatMessage],
     job: &ProjectionJob,
     ledger: &TranscriptLedger,
@@ -1354,14 +1444,22 @@ pub(crate) fn run_projection_patch_on_route(
     speaker_repair_budget: &mut SpeakerRepairBudget,
     usage: &mut ProjectionJobUsage,
 ) -> Result<ProjectionPatchOutcome, ProjectionGenerationError> {
-    let mut call = |phase: ProjectionCallPhase, messages: &[ChatMessage]| match run(messages) {
-        Ok(output) => {
-            usage.record_answer(phase, output.wire.usage);
-            Ok(output)
-        }
-        Err(error) => {
-            usage.record_failure(phase, error.cause());
-            Err(error.in_phase(phase))
+    let mut call = |phase: ProjectionCallPhase, messages: &[ChatMessage]| {
+        let tally = CallTally {
+            usage: &mut *usage,
+            phase,
+            dispatch: CallDispatch::default(),
+        };
+        match run(messages, &tally.dispatch) {
+            Ok(output) => {
+                tally.dispatch.mark_sent();
+                tally.usage.record_report(output.wire.usage);
+                Ok(output)
+            }
+            Err(error) => {
+                tally.usage.record_report(error.reported_usage());
+                Err(error.in_phase(phase))
+            }
         }
     };
     let output = call(ProjectionCallPhase::Draft, messages)?;
@@ -1613,6 +1711,7 @@ fn projection_api(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = handles
         .api_client
@@ -1636,6 +1735,8 @@ fn projection_api(
         identity: AttemptedRouteIdentity::for_route(live, Some(&client.config().endpoint)),
         admitted: &|| client.attempt_was_admitted(),
     };
+    let requests_sent = || client.requests_sent();
+    let _sent = MarkSentOnDrop::new(dispatch, &requests_sent);
     projection_api_dial(route, live, client, messages, cache)
 }
 
@@ -1732,6 +1833,7 @@ fn projection_openrouter(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = handles
         .openrouter_client
@@ -1752,6 +1854,8 @@ fn projection_openrouter(
         identity: AttemptedRouteIdentity::for_route(live, None),
         admitted: &|| client.attempt_was_admitted(),
     };
+    let requests_sent = || client.requests_sent();
+    let _sent = MarkSentOnDrop::new(dispatch, &requests_sent);
     projection_openrouter_dial(route, live, client, messages, cache)
 }
 
@@ -1879,6 +1983,7 @@ fn projection_native(
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     // No live client to diverge from a snapshot here — the route is the
     // identity, known before any fallible call. Folded, not overwritten (see
@@ -1896,6 +2001,8 @@ fn projection_native(
     let engine = guard.as_ref().ok_or_else(|| {
         ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
     })?;
+    // The engine is invoked: the call is sent, whatever it returns.
+    dispatch.mark_sent();
     let outcome = engine
         .chat(messages, "")
         .map_err(|e| ProjectionGenerationError::local_engine(e.to_string()))?;
@@ -1910,7 +2017,10 @@ fn projection_native(
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used: outcome.tokens_used,
-        wire: local_wire(ConstrainedDecodingGrade::Unconstrained, outcome.tokens_used),
+        wire: local_wire(
+            ConstrainedDecodingGrade::Unconstrained,
+            Some(outcome.tokens_used),
+        ),
         completion_budget_clamped: route.completion_budget_clamped(),
     })
 }
@@ -1920,6 +2030,7 @@ fn projection_mistralrs(
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
+    dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     // Folded, not overwritten (see `stamp_attempted_route`) — always a no-op
     // fold since this route is fixed for the whole job, but kept consistent
@@ -1936,10 +2047,18 @@ fn projection_mistralrs(
             "mistral.rs LLM is not loaded",
         )
     })?;
-    let (raw_json, tokens_used, grade) = match engine.projection_patch_draft_with_usage(messages) {
+    // The engine is invoked: the call is sent, whatever it returns. The
+    // JSON-mode fallback below is the same call.
+    dispatch.mark_sent();
+    // The schema-constrained path returns a legacy 0 for `tokens_used`: it
+    // has no usage report, so its call reports none (`unknown`, not zero).
+    let (raw_json, tokens_used, reported_total, grade) = match engine
+        .projection_patch_draft_with_usage(messages)
+    {
         Ok((raw_json, tokens_used)) => (
             raw_json,
             tokens_used,
+            None,
             ConstrainedDecodingGrade::AdvertisedHint,
         ),
         Err(e) => {
@@ -1954,6 +2073,7 @@ fn projection_mistralrs(
             (
                 raw_json,
                 tokens_used,
+                Some(tokens_used),
                 ConstrainedDecodingGrade::Unconstrained,
             )
         }
@@ -1967,7 +2087,7 @@ fn projection_mistralrs(
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used,
-        wire: local_wire(grade, tokens_used),
+        wire: local_wire(grade, reported_total),
         completion_budget_clamped: route.completion_budget_clamped(),
     })
 }
@@ -2467,7 +2587,7 @@ mod tests {
             {
                 let call_count = call_count.clone();
                 let seen_messages = seen_messages.clone();
-                move |messages| {
+                move |messages, _dispatch| {
                     let mut count = call_count.lock().unwrap_or_else(|e| e.into_inner());
                     *count += 1;
                     seen_messages
@@ -2555,7 +2675,7 @@ mod tests {
         let err = run_projection_patch_on_route(
             {
                 let call_count = call_count.clone();
-                move |_messages| {
+                move |_messages, _dispatch| {
                     let mut count = call_count.lock().unwrap_or_else(|e| e.into_inner());
                     *count += 1;
                     let raw = if *count == 1 { &draft } else { &repair };
@@ -2621,7 +2741,7 @@ mod tests {
         let outcome = run_projection_patch_on_route(
             {
                 let call_count = call_count.clone();
-                move |_messages| {
+                move |_messages, _dispatch| {
                     let mut count = call_count.lock().unwrap_or_else(|e| e.into_inner());
                     *count += 1;
                     if *count == 1 {
@@ -2694,7 +2814,7 @@ mod tests {
         let err = run_projection_patch_on_route(
             {
                 let calls = calls.clone();
-                move |_messages| {
+                move |_messages, _dispatch| {
                     *calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     let mut output = projection_output("{\"operations\":[".to_string(), 40_960);
                     output.wire.terminal_status = TerminalStatus::Truncated;
@@ -2734,7 +2854,7 @@ mod tests {
         let err = run_projection_patch_on_route(
             {
                 let calls = calls.clone();
-                move |_messages| {
+                move |_messages, _dispatch| {
                     *calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     let mut output = projection_output("{}".to_string(), 3);
                     output.wire.terminal_status = TerminalStatus::Refused;
@@ -2772,7 +2892,7 @@ mod tests {
         let err = run_projection_patch_on_route(
             {
                 let calls = calls.clone();
-                move |_messages| {
+                move |_messages, _dispatch| {
                     *calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
                     Err(ProjectionGenerationError::before_call(
                         Cause::ClientUnavailable,
@@ -2847,7 +2967,7 @@ mod tests {
             {
                 let route_ids = route_ids.clone();
                 let mut seen = 0usize;
-                move |_messages| {
+                move |_messages, _dispatch| {
                     seen += 1;
                     let output = if seen == 1 {
                         route_projection_output("route.openrouter", invalid_first.clone(), 5)
@@ -2909,7 +3029,7 @@ mod tests {
         let mut seen = 0usize;
 
         let err = run_projection_patch_on_route(
-            move |_messages| {
+            move |_messages, _dispatch| {
                 seen += 1;
                 if seen == 1 {
                     Ok(projection_output(invalid_first.clone(), 5))
@@ -3958,8 +4078,17 @@ mod tests {
                 requires_cloud_transfer: true,
             });
 
-            projection_api(&handles, &route, &messages, &cache, &mut attempted_route)
-                .expect("the loopback mock responds");
+            let dispatch = CallDispatch::default();
+            projection_api(
+                &handles,
+                &route,
+                &messages,
+                &cache,
+                &mut attempted_route,
+                &dispatch,
+            )
+            .expect("the loopback mock responds");
+            assert!(dispatch.was_sent(), "the dial's request was sent");
 
             assert_eq!(
                 attempted_route,
@@ -4904,9 +5033,10 @@ mod tests {
                     100,
                 );
                 format!(
-                    "{:?}, route stamped: {}",
+                    "{:?}, route stamped: {}, calls: {}",
                     attempt.outcome.map(|_| ()).map_err(String::from),
-                    attempt.attempted_route.is_some()
+                    attempt.attempted_route.is_some(),
+                    attempt.usage.calls
                 )
             }
             Queued::Extraction => {
@@ -5043,7 +5173,8 @@ mod tests {
 
                 let refused = match kind {
                     Queued::Projection => {
-                        "Err(\"runtime/policy_blocked\"), route stamped: false".to_string()
+                        "Err(\"runtime/policy_blocked\"), route stamped: false, calls: 0"
+                            .to_string()
                     }
                     Queued::Extraction => "extracted: false".to_string(),
                     Queued::Chat => format!(
@@ -5172,10 +5303,22 @@ mod tests {
                 100,
             );
 
+            let error = attempt.outcome.expect_err(second_attempt);
             assert_eq!(
-                attempt.outcome.expect_err(second_attempt),
-                "runtime/policy_blocked",
+                error, "runtime/policy_blocked",
                 "{second_attempt} must be refused"
+            );
+            // #614/#613: refused at the transport after the call's first
+            // request was sent: the refusal's cause, and that one call.
+            assert_eq!(
+                error.failure,
+                failure(Cause::ClientRefused, ProjectionCallPhase::Draft, None, None),
+                "{second_attempt}"
+            );
+            assert_eq!(
+                (attempt.usage.calls, attempt.usage.repair_calls),
+                (1, 0),
+                "{second_attempt}"
             );
             // Taken out on this thread, for the reason the swap gives.
             assert!(slot.lock().unwrap().take().is_some());
@@ -5201,7 +5344,7 @@ mod tests {
         for (kind, sent_as) in [
             (
                 Queued::Projection,
-                Some("Err(\"runtime/invalid_response\"), route stamped: true"),
+                Some("Err(\"runtime/invalid_response\"), route stamped: true, calls: 2"),
             ),
             // What an extraction makes of this reply is not the point.
             (Queued::Extraction, None),
@@ -5490,16 +5633,34 @@ mod tests {
             api_key: "sk-route-removal-probe".to_string(),
             model: "probe-model".to_string(),
         };
-        let outcome = spawn_caller(move || {
+        let (outcome, token_lines) = spawn_caller(move || {
             let (job, ledger) = projection_test_job(ProjectionKind::Notes);
-            executor.generate_projection_patch(
+            // As the projection job's own worker does: the token line is
+            // armed before generation and given the tally it returns.
+            let capture = ThreadLogCapture::start();
+            let mut tokens = crate::speech::ProjectionJobTokens::arm(&job);
+            let attempt = executor.generate_projection_patch(
                 job,
                 ledger,
                 None::<crate::projections::MaterializedNotes>,
                 provider,
                 1,
                 100,
-            )
+            );
+            tokens.record(attempt.usage);
+            // That worker then unwinds too, before the job has an outcome.
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _tokens = tokens;
+                panic!("the job's worker unwinds");
+            }));
+            assert!(unwound.is_err());
+            let token_lines: Vec<String> = capture
+                .finish()
+                .into_iter()
+                .filter(|record| record.message.starts_with("projection.job_tokens "))
+                .map(|record| record.message)
+                .collect();
+            (attempt, token_lines)
         })
         .recv_timeout(JOB_WAIT)
         .expect("the projection's caller");
@@ -5516,6 +5677,17 @@ mod tests {
             ))
         );
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // #613: the call sent before the unwind is counted once, and the job
+        // writes exactly one token line, as unfinished.
+        assert_eq!((outcome.usage.calls, outcome.usage.repair_calls), (1, 0));
+        assert_eq!(
+            token_lines,
+            [
+                "projection.job_tokens lane=notes outcome=unfinished calls=1 repair_calls=0 \
+              usage_reports=0 input_tokens=unknown output_tokens=unknown \
+              total_tokens=unknown cached_input_tokens=unknown"
+            ]
+        );
     }
 
     // ----- #614 closed generation causes, #613 calls and token counts -------
@@ -5575,7 +5747,11 @@ mod tests {
         let mut answers = answers.into_iter();
         let mut usage = ProjectionJobUsage::default();
         let outcome = run_projection_patch_on_route(
-            |_messages| answers.next().expect("no call beyond the answers"),
+            // Every answer stands for a call whose request was sent.
+            |_messages, dispatch| {
+                dispatch.mark_sent();
+                answers.next().expect("no call beyond the answers")
+            },
             &projection_patch_prompt_messages(&job, &ledger, None).expect("initial prompt"),
             &job,
             &ledger,
@@ -5960,5 +6136,148 @@ mod tests {
             &line,
             &["quota-text-canary", "127.0.0.1", "sk-route-removal-probe"],
         );
+    }
+
+    /// Run a Notes job against `handles` on a thread of its own (a blocking
+    /// client cannot run on the mock's runtime), `before` first on it.
+    fn run_api_notes_job(
+        handles: BackendHandles,
+        endpoint: &str,
+        before: impl FnOnce() + Send + 'static,
+    ) -> ProjectionPatchAttempt {
+        let provider = LlmProvider::Api {
+            endpoint: endpoint.to_string(),
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        std::thread::spawn(move || {
+            before();
+            let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+            run_projection_patch(
+                &handles,
+                &provider,
+                &job,
+                &ledger,
+                None.into(),
+                1,
+                100,
+                &Mutex::new(None),
+                &Mutex::default(),
+                &mut SpeakerRepairBudget::default(),
+            )
+        })
+        .join()
+        .expect("worker thread panic")
+    }
+
+    /// #614/#613: the job's client is replaced after the executor's own
+    /// check passed and before the transport's check, which refuses the
+    /// draft: the cause is the refusal, and nothing was sent.
+    #[test]
+    fn a_refusal_at_the_transport_before_any_send_is_client_refused_and_counts_no_call() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("notes")]));
+        let client = probe_api_client(&base);
+        let slot = Arc::new(Mutex::new(Some(client.clone())));
+        let handles = BackendHandles {
+            api_client: AdmittedClient::Present(client.admitted_from(slot.clone())),
+            ..empty_handles()
+        };
+        let attempt = run_api_notes_job(handles, &base, move || {
+            crate::llm::http_diag::before_leave::set(move || {
+                slot.lock().unwrap().take();
+            });
+        });
+
+        let error = attempt.outcome.expect_err("the transport refuses");
+        assert_eq!(error, "runtime/policy_blocked", "the text is unchanged");
+        assert_eq!(
+            error.failure,
+            failure(Cause::ClientRefused, ProjectionCallPhase::Draft, None, None)
+        );
+        assert_eq!(attempt.usage, ProjectionJobUsage::default());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// #613: a call the client stops before its send counts no call, and
+    /// keeps the cause and text it had. (A deadline that runs out before the
+    /// send cannot be reached here, under a 60 s budget; the transport's own
+    /// test shows it reports no send.)
+    #[test]
+    fn calls_stopped_before_their_send_count_no_call() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("notes")]));
+        // The prompt policy blocks cloud content.
+        let blocked = probe_api_client(&base).with_content_egress_policy(
+            crate::asr::ProviderContentEgressPolicy::block("explicit_policy_required"),
+        );
+        let attempt = run_api_notes_job(
+            BackendHandles {
+                api_client: present(blocked),
+                ..empty_handles()
+            },
+            &base,
+            || {},
+        );
+        let error = attempt.outcome.expect_err("the prompt is blocked");
+        assert_eq!(error, "runtime/policy_blocked");
+        assert_eq!(error.failure.cause, Cause::ProviderCallFailed);
+        assert_eq!(error.failure.provider_code, Some("policy_blocked"));
+        assert_eq!(attempt.usage, ProjectionJobUsage::default());
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // An address that does not parse: the port is out of range.
+        let invalid = "http://127.0.0.1:99999/v1";
+        let attempt = run_api_notes_job(handles_with_only_api_client(invalid), invalid, || {});
+        let error = attempt.outcome.expect_err("the address does not parse");
+        assert_eq!(error, "runtime/request_rejected");
+        assert_eq!(error.failure.cause, Cause::ProviderCallFailed);
+        assert_eq!(error.failure.provider_code, Some("request_rejected"));
+        assert_eq!(attempt.usage, ProjectionJobUsage::default());
+    }
+
+    /// #613: a reply that carries usage but no choice fails as before, and
+    /// the job's tally keeps the usage the provider reported for it.
+    #[test]
+    fn a_reply_without_a_choice_keeps_its_usage() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![
+            serde_json::json!({
+                "choices": [],
+                "usage": { "prompt_tokens": 15, "completion_tokens": 2, "total_tokens": 17 }
+            })
+            .to_string(),
+        ]));
+        let attempt = run_api_notes_job(handles_with_only_api_client(&base), &base, || {});
+        let error = attempt.outcome.expect_err("no choice");
+        assert_eq!(error, "runtime/invalid_response", "the text is unchanged");
+        assert_eq!(
+            error.failure.to_string(),
+            "error_code=provider_call_failed phase=draft provider_code=invalid_response \
+             status_class=none"
+        );
+        assert_eq!(
+            attempt.usage.to_string(),
+            "calls=1 repair_calls=0 usage_reports=1 input_tokens=15 output_tokens=2 \
+             total_tokens=17 cached_input_tokens=unknown"
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// #613: a local engine's call with no usage report reports none:
+    /// `unknown`, not the legacy zero the schema-constrained path returns.
+    #[test]
+    fn a_local_answer_without_a_usage_report_is_unknown_not_zero() {
+        let mut usage = ProjectionJobUsage::default();
+        usage.record_call(ProjectionCallPhase::Draft);
+        usage.record_report(local_wire(ConstrainedDecodingGrade::AdvertisedHint, None).usage);
+        assert_eq!(
+            usage.to_string(),
+            "calls=1 repair_calls=0 usage_reports=0 input_tokens=unknown \
+             output_tokens=unknown total_tokens=unknown cached_input_tokens=unknown"
+        );
+        // The JSON-mode fallback keeps its real count.
+        usage.record_report(local_wire(ConstrainedDecodingGrade::Unconstrained, Some(42)).usage);
+        assert_eq!(usage.total_tokens(), Some(42));
     }
 }
