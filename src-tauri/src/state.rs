@@ -348,7 +348,7 @@ pub struct AppState {
     pub status: crate::status::StatusAuthority,
 
     /// Whether capture is currently active. Written only by `status`.
-    pub is_capturing: Arc<RwLock<bool>>,
+    pub is_capturing: Arc<AtomicBool>,
 
     /// Whether transcribe mode is active (AtomicBool for lock-free flag checks
     /// from the speech processor thread — fixes Bug 2: stop_transcribe now
@@ -1041,7 +1041,7 @@ impl AppState {
             crossbeam_channel::bounded::<ProcessedAudioChunk>(1024);
         let is_transcribing = Arc::new(AtomicBool::new(false));
         let is_gemini_active = Arc::new(RwLock::new(false));
-        let is_capturing = Arc::new(RwLock::new(false));
+        let is_capturing = Arc::new(AtomicBool::new(false));
         let is_converse_active = Arc::new(RwLock::new(false));
         let is_openai_realtime_active = Arc::new(RwLock::new(false));
         let processed_audio_consumers = Arc::new(ProcessedAudioConsumerRegistry::new());

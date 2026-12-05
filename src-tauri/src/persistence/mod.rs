@@ -2247,6 +2247,8 @@ impl LocalMemoryRepository for FileMemoryRepository {
 pub enum TranscriptWriteMsg {
     /// Append a transcript segment as a JSON line.
     Append(TranscriptSegment),
+    /// Acknowledge all preceding rows after draining the user-space buffer.
+    Flush(mpsc::Sender<bool>),
     /// Flush the writer and shut down.
     Shutdown,
 }
@@ -2408,16 +2410,33 @@ fn note_event_writer_disconnected(writer: &'static str) {
     );
 }
 
-fn write_segment(writer: &mut BufWriter<fs::File>, segment: &TranscriptSegment, file_path: &Path) {
-    match serde_json::to_string(segment) {
-        Ok(json) => {
-            let bytes_lost = json.len() as u64 + 1;
-            if let Err(e) = writeln!(writer, "{}", json) {
-                io::handle_write_error(app_handle(), file_path, 0, bytes_lost, &e);
-            }
-        }
-        Err(_) => log::warn!("transcript_writer.serialize_failed"),
+fn write_segment(
+    writer: &mut BufWriter<fs::File>,
+    segment: &TranscriptSegment,
+    file_path: &Path,
+) -> bool {
+    let Ok(json) = serde_json::to_string(segment) else {
+        log::warn!("transcript_writer.serialize_failed");
+        return false;
+    };
+    if let Err(error) = writeln!(writer, "{json}") {
+        io::handle_write_error(app_handle(), file_path, 0, json.len() as u64 + 1, &error);
+        return false;
     }
+    true
+}
+
+fn acknowledge_flush(
+    writer: &mut BufWriter<fs::File>,
+    path: &Path,
+    rows_ok: bool,
+    reply: mpsc::Sender<bool>,
+) {
+    let flushed = writer
+        .flush()
+        .inspect_err(|error| io::handle_write_error(app_handle(), path, 0, 0, error))
+        .is_ok();
+    let _ = reply.send(flushed && rows_ok);
 }
 
 /// Drain any buffered messages after shutdown is requested, so segments that
@@ -2427,11 +2446,16 @@ fn drain_remaining(
     rx: &mpsc::Receiver<TranscriptWriteMsg>,
     writer: &mut BufWriter<fs::File>,
     file_path: &Path,
+    rows_ok: bool,
 ) {
+    let mut rows_ok = rows_ok;
     while let Ok(msg) = rx.try_recv() {
         match msg {
+            TranscriptWriteMsg::Flush(reply) => {
+                acknowledge_flush(writer, file_path, rows_ok, reply)
+            }
             TranscriptWriteMsg::Append(segment) => {
-                write_segment(writer, &segment, file_path);
+                rows_ok &= write_segment(writer, &segment, file_path);
             }
             TranscriptWriteMsg::Shutdown => break,
         }
@@ -2568,6 +2592,7 @@ impl TranscriptWriter {
             .name("transcript-writer".to_string())
             .spawn(move || {
                 let mut writer = BufWriter::new(file);
+                let mut rows_ok = true;
 
                 // `io::handle_write_error` owns the "first ENOSPC emits, rest
                 // log" debounce via the process-wide `STORAGE_FULL_ACTIVE`
@@ -2584,20 +2609,23 @@ impl TranscriptWriter {
                 'outer: loop {
                     match rx.recv_timeout(POLL_INTERVAL) {
                         Ok(TranscriptWriteMsg::Append(segment)) => {
-                            write_segment(&mut writer, &segment, &thread_path);
+                            rows_ok &= write_segment(&mut writer, &segment, &thread_path);
                             // After writing, if shutdown was requested, drain
                             // anything already queued (best-effort) and exit.
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path);
+                                drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
+                        }
+                        Ok(TranscriptWriteMsg::Flush(reply)) => {
+                            acknowledge_flush(&mut writer, &thread_path, rows_ok, reply);
                         }
                         Ok(TranscriptWriteMsg::Shutdown) => {
                             break 'outer;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                drain_remaining(&rx, &mut writer, &thread_path);
+                                drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
                                 break 'outer;
                             }
                         }
@@ -2633,6 +2661,13 @@ impl TranscriptWriter {
         {
             log::warn!("transcript_writer.queue_disconnected");
         }
+    }
+
+    /// Queue a FIFO barrier without taking the session's writer out of service.
+    pub(crate) fn request_flush(&self) -> Option<mpsc::Receiver<bool>> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(TranscriptWriteMsg::Flush(tx)).ok()?;
+        Some(rx)
     }
 
     /// Signal the writer to flush and shut down.
@@ -3661,7 +3696,7 @@ fn run_autosave_tick(
     session_id: &Arc<RwLock<String>>,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
-) {
+) -> bool {
     // Snapshot session_id ONCE at tick entry. Every subsequent write in this
     // tick uses `current_sid` — never re-reads `session_id` — so the file path
     // and the stats update are guaranteed to target the same session even if a
@@ -3674,22 +3709,21 @@ fn run_autosave_tick(
     let file_path = dir.join(format!("{}.json", current_sid));
 
     // ── Graph snapshot: save to disk + capture entity count ────────
-    let entity_count: u64 = {
+    let (entity_count, graph_saved) = {
         let graph = match knowledge_graph.lock() {
             Ok(g) => g,
             Err(e) => {
-                log::warn!("Graph auto-save: lock poisoned, recovering: {}", e);
+                log::warn!("autosave.graph_lock_poisoned");
                 e.into_inner()
             }
         };
 
         let node_count = graph.node_count();
-        if node_count > 0
-            && let Err(e) = graph.save_to_file(&file_path)
-        {
-            log::warn!("Graph auto-save: failed: {}", e);
+        let saved = node_count == 0 || graph.save_to_file(&file_path).is_ok();
+        if !saved {
+            log::warn!("autosave.graph_write_failed");
         }
-        node_count as u64
+        (node_count as u64, saved)
     };
 
     // ── Transcript buffer: segment + unique speaker counts ─────────
@@ -3701,7 +3735,7 @@ fn run_autosave_tick(
             (segments, speakers.len() as u64)
         }
         Err(e) => {
-            log::warn!("Graph auto-save: transcript buffer lock poisoned: {}", e);
+            log::warn!("autosave.transcript_lock_poisoned");
             let buf = e.into_inner();
             let segments = buf.len() as u64;
             let speakers: HashSet<&str> =
@@ -3713,18 +3747,20 @@ fn run_autosave_tick(
     // ── Refresh session index stats ────────────────────────────────
     // Pass the tick-start-cached `current_sid`, NOT a fresh read of
     // session_id, so the stats update matches the file we just wrote above.
-    if let Err(e) =
-        crate::sessions::update_stats(&current_sid, segment_count, speaker_count, entity_count)
+    if crate::sessions::update_stats(&current_sid, segment_count, speaker_count, entity_count)
+        .is_err()
     {
-        log::warn!("Graph auto-save: session stats update failed: {}", e);
+        log::warn!("autosave.stats_write_failed");
+        return false;
     }
+    graph_saved
 }
 
 /// Run one final autosave tick synchronously at graceful shutdown.
 ///
 /// Called from the `RunEvent::Exit` handler AFTER the autosave thread has been
 /// signalled to stop and joined, so there is no concurrent writer for the same
-/// session file. Best-effort and bounded: it does a single graph save + stats
+/// session file. The shutdown coordinator bounds the wait for this graph save + stats
 /// refresh (the same work as one loop tick) so a clean File→Quit doesn't lose
 /// up to ~30s of derived-graph state to the next-missed autosave tick.
 ///
@@ -3734,17 +3770,16 @@ pub fn autosave_final_save(
     session_id: &Arc<RwLock<String>>,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
-) {
+) -> bool {
     let Some(dir) = graphs_dir() else {
-        log::warn!("Graph auto-save: final save skipped (graphs dir unavailable)");
-        return;
+        log::warn!("autosave.graph_directory_unavailable");
+        return false;
     };
-    if let Err(e) = ensure_dir(&dir) {
-        log::warn!("Graph auto-save: final save skipped: {}", e);
-        return;
+    if ensure_dir(&dir).is_err() {
+        log::warn!("autosave.graph_directory_failed");
+        return false;
     }
-    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer);
-    log::info!("Graph auto-save: final save on exit complete");
+    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer)
 }
 
 /// Spawn a background thread that auto-saves the knowledge graph every 30 seconds
@@ -3992,7 +4027,7 @@ mod shutdown_tests {
         tx.send(TranscriptWriteMsg::Append(seg("c", "after-sentinel")))
             .unwrap();
 
-        drain_remaining(&rx, &mut writer, &path);
+        drain_remaining(&rx, &mut writer, &path, true);
         writer.flush().unwrap();
 
         let contents = fs::read_to_string(&path).unwrap();
@@ -4092,13 +4127,13 @@ mod shutdown_tests {
 
         // Empty, still-open channel.
         let (tx, rx) = mpsc::channel::<TranscriptWriteMsg>();
-        drain_remaining(&rx, &mut writer, &path);
+        drain_remaining(&rx, &mut writer, &path, true);
         drop(tx);
 
         // Disconnected channel.
         let (tx2, rx2) = mpsc::channel::<TranscriptWriteMsg>();
         drop(tx2);
-        drain_remaining(&rx2, &mut writer, &path);
+        drain_remaining(&rx2, &mut writer, &path, true);
 
         writer.flush().unwrap();
         let contents = fs::read_to_string(&path).unwrap();
