@@ -1335,8 +1335,15 @@ pub(crate) fn update_session_boundary(
     save_index(&index)
 }
 
+#[cfg(test)]
+pub(crate) static FINALIZE_AFTER: Mutex<Option<std::sync::mpsc::Receiver<()>>> = Mutex::new(None);
+
 /// Finalize on rotation or shutdown, retaining the last Stop time if idle.
 pub fn finalize_session(session_id: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(release) = FINALIZE_AFTER.lock().unwrap().take() {
+        release.recv().unwrap();
+    }
     update_session_boundary(session_id, SessionBoundary::RotationOrExit)
 }
 

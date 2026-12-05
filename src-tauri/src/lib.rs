@@ -116,7 +116,7 @@ const WAIT_MARGIN: Duration = Duration::from_millis(100);
 // One pass: pre-exit analytics 1.1 + capture 1 + status 0.5 + producers 1.1
 // + three writers 9.3 + join/save 1.5/2.5 + finalize 1 + cards 0.5 = 18.5 s.
 // Terminal analytics overlaps the pass. Normally 1.5 s remains for framework
-// teardown. A late graph save may use all remaining time under the 20 s watchdog.
+// teardown. Late persistence waits run in the time the 20 s watchdog leaves.
 const AUTOSAVE_JOIN_BUDGET: Duration = Duration::from_millis(1500);
 const GRAPH_SAVE_BUDGET: Duration = Duration::from_millis(2500);
 const LATE_SAVE_FALLBACK: Duration = Duration::from_secs(1);
@@ -236,6 +236,19 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         let handles = handles.clone();
         run_step(name, budget, move || work(&handles))
     };
+    let mut late = Vec::new();
+    let mut save_step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
+        let handles = handles.clone();
+        let (saved, completion) = std::sync::mpsc::channel();
+        let first_pass = run_step(name, budget, move || {
+            let outcome = work(&handles);
+            let _ = saved.send(outcome == Outcome::Done);
+            outcome
+        });
+        if first_pass == Outcome::Timeout {
+            late.push((name, completion));
+        }
+    };
     handles.autosave_stop.store(true, Ordering::SeqCst);
     let analytics = shutdown::start_step("analytics", Duration::from_secs(2) + WAIT_MARGIN, || {
         Outcome::analytics(crate::analytics::flush_on_exit())
@@ -256,27 +269,27 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         }
     });
     // Producers may overrun. Always close the writer and persist everything it accepted.
-    step(
+    save_step(
         "transcript_writer",
         WRITER_JOIN + WAIT_MARGIN,
         |h| match take_writer(&h.transcript_writer) {
-            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            Some(writer) => Outcome::writer(writer.shutdown_result(None)),
             None => Outcome::Absent,
         },
     );
-    step(
+    save_step(
         "transcript_event_writer",
         WRITER_JOIN + WAIT_MARGIN,
         |h| match take_writer(&h.transcript_event_writer) {
-            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            Some(writer) => Outcome::writer(writer.shutdown_result(None)),
             None => Outcome::Absent,
         },
     );
-    step(
+    save_step(
         "projection_event_writer",
         WRITER_JOIN + WAIT_MARGIN,
         |h| match take_writer(&h.projection_event_writer) {
-            Some(writer) => Outcome::writer(writer.shutdown_result(WRITER_JOIN)),
+            Some(writer) => Outcome::writer(writer.shutdown_result(None)),
             None => Outcome::Absent,
         },
     );
@@ -293,18 +306,15 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     );
     // Both graph writers serialize on the graph mutex. A late or panicked
     // periodic worker must never suppress the final snapshot.
-    let (saved, completion) = std::sync::mpsc::channel();
-    let h = handles.clone();
-    let graph = run_step("graph_save", GRAPH_SAVE_BUDGET, move || {
+    save_step("graph_save", GRAPH_SAVE_BUDGET, |h| {
         let ok = crate::persistence::autosave_final_save(
             &h.session_id,
             &h.knowledge_graph,
             &h.transcript_buffer,
         );
-        let _ = saved.send(ok);
         if ok { Outcome::Done } else { Outcome::Failed }
     });
-    step("finalize", STEP_BUDGET, |h| {
+    save_step("finalize", STEP_BUDGET, |h| {
         let session = h
             .session_id
             .read()
@@ -329,24 +339,27 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         }
     });
     analytics.finish();
-    if graph == Outcome::Timeout {
-        log::warn!("shutdown.graph_save.late");
-        // Wait for the SAME save, including any in-progress atomic rename or
-        // index update. With a watchdog only that watchdog may cut it short.
+    let fallback_deadline = std::time::Instant::now() + LATE_SAVE_FALLBACK;
+    for (name, completion) in late {
+        log::warn!("shutdown.{name}.late");
+        // Keep waiting for the original worker. Only an unarmed exit has a
+        // local deadline, shared across the entire list in dispatch order.
         use std::sync::mpsc::RecvTimeoutError;
         let result = if handles.exit_deadline.is_armed() {
             completion
                 .recv()
                 .map_err(|_| RecvTimeoutError::Disconnected)
         } else {
-            completion.recv_timeout(LATE_SAVE_FALLBACK)
+            completion.recv_timeout(
+                fallback_deadline.saturating_duration_since(std::time::Instant::now()),
+            )
         };
         match result {
-            Ok(true) => log::info!("shutdown.graph_save.late_done"),
+            Ok(true) => log::info!("shutdown.{name}.late_done"),
             Ok(false) | Err(RecvTimeoutError::Disconnected) => {
-                log::error!("shutdown.graph_save.late_failed")
+                log::error!("shutdown.{name}.late_failed")
             }
-            Err(RecvTimeoutError::Timeout) => log::warn!("shutdown.graph_save.abandoned"),
+            Err(RecvTimeoutError::Timeout) => log::warn!("shutdown.{name}.abandoned"),
         }
     }
     let missing = handles
