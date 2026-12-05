@@ -19,7 +19,7 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnostic, RuntimeErrorCode as Code, RuntimeOperation,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ use crate::llm::http_diag::{
 };
 use crate::llm::route::{
     ConstrainedDecodingGrade, RequestOutputForm, TerminalStatus, WireOutcome,
-    terminal_status_from_finish_reason,
+    terminal_status_from_finish_reason, usage_telemetry,
 };
 use crate::llm::stream_contract::StreamUsage;
 
@@ -826,9 +826,27 @@ struct Usage {
     completion_tokens: Option<u32>,
     #[serde(default)]
     total_tokens: Option<u32>,
+    /// `prompt_tokens_details.cached_tokens`, read for the projection job's
+    /// token line alone: a breakdown it cannot read is `None` and never fails
+    /// the reply or sends the request again (see [`usage_telemetry`]).
+    #[serde(
+        default,
+        rename = "prompt_tokens_details",
+        deserialize_with = "usage_telemetry::cached_tokens_or_unknown"
+    )]
+    cached_tokens: Option<u32>,
 }
 
 impl Usage {
+    fn report(&self) -> crate::llm::route::ReportedTokenUsage {
+        crate::llm::route::ReportedTokenUsage {
+            input: self.prompt_tokens,
+            output: self.completion_tokens,
+            total: self.total_tokens,
+            cached_input: self.cached_tokens,
+        }
+    }
+
     /// Lower this OpenRouter usage block into the provider-neutral
     /// [`StreamUsage`] triple so blocking callers see the same shape the
     /// streaming path reports.
@@ -1374,6 +1392,9 @@ pub struct OpenRouterClient {
     admitted_from: Option<ClientSlot<OpenRouterClient>>,
     /// Set once a transport attempt from this copy passed admission.
     attempt_admitted: Arc<AtomicBool>,
+    /// Requests this copy handed to the transport, for the projection job's
+    /// call count. Changes nothing about sending.
+    requests_sent: Arc<AtomicU64>,
 }
 
 impl OpenRouterClient {
@@ -1412,6 +1433,7 @@ impl OpenRouterClient {
             ),
             admitted_from: None,
             attempt_admitted: Arc::default(),
+            requests_sent: Arc::default(),
         }
     }
 
@@ -1454,6 +1476,7 @@ impl OpenRouterClient {
     pub(crate) fn admitted_from(mut self, slot: ClientSlot<Self>) -> Self {
         self.admitted_from = Some(slot);
         self.attempt_admitted = Arc::default();
+        self.requests_sent = Arc::default();
         self
     }
 
@@ -1479,6 +1502,16 @@ impl OpenRouterClient {
     /// Whether any transport attempt from this client passed admission.
     pub(crate) fn attempt_was_admitted(&self) -> bool {
         self.attempt_admitted.load(Ordering::Acquire)
+    }
+
+    /// How many requests this client handed to the transport.
+    pub(crate) fn requests_sent(&self) -> u64 {
+        self.requests_sent.load(Ordering::Acquire)
+    }
+
+    /// [`send_admitted`]'s report of one request handed to the transport.
+    fn count_request_sent(&self) {
+        self.requests_sent.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns `true` when the config has the minimum fields populated to
@@ -1768,6 +1801,7 @@ impl OpenRouterClient {
                         .header("X-OpenRouter-Title", &self.config.app_title)
                         .json(&request)
                 },
+                || self.count_request_sent(),
             );
 
             match outcome {
@@ -1844,6 +1878,7 @@ impl OpenRouterClient {
         };
 
         let latency_ms = u64::try_from(started.elapsed().as_millis()).ok();
+        let reported_usage = completion.usage.as_ref().map(Usage::report);
         let usage = completion
             .usage
             .map(Usage::into_stream_usage)
@@ -1875,11 +1910,11 @@ impl OpenRouterClient {
         // and token/latency sums accrue.
         OpenRouterRuntimeAccounting::record_global(&telemetry);
 
-        let choice = completion
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| HttpFailure::new(Code::InvalidResponse, INFERENCE))?;
+        // A reply without a choice keeps its usage block for the token line;
+        // the error is the one it always was.
+        let choice = completion.choices.into_iter().next().ok_or_else(|| {
+            HttpFailure::new(Code::InvalidResponse, INFERENCE).with_usage(reported_usage)
+        })?;
 
         // ADR-0038 defect 1 + 3: read the stop signal and the SERVED identity off
         // the response instead of dropping both. `served_model` /
@@ -1909,6 +1944,7 @@ impl OpenRouterClient {
             served_model: telemetry.served_model.clone(),
             served_upstream_provider: telemetry.selected_provider.clone(),
             constrained_decoding: form.achieved_grade(constrained_decoding_ceiling),
+            usage: reported_usage,
         };
         // Rendered as `""`, never fabricated — the caller's own JSON parse /
         // validator rejects an empty string on its own merits, and
@@ -3654,6 +3690,104 @@ mod tests {
             "a completed turn with null content is not a usable completion and must not \
              read as an empty Completed success"
         );
+    }
+
+    /// The first reply of one call, decoded as the projection path decodes
+    /// it, and how many requests the server read. A second, different reply
+    /// is served if the client sends again.
+    fn first_reply_for(
+        usage: serde_json::Value,
+    ) -> (Result<(String, u32, WireOutcome), String>, usize) {
+        let reply = |content: &str, usage: serde_json::Value| {
+            serde_json::json!({
+                "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
+                "usage": usage
+            })
+            .to_string()
+        };
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (base, requests) = rt.block_on(spawn_scripted_mock(vec![
+            (200, "OK", "", reply("first", usage)),
+            (
+                200,
+                "OK",
+                "",
+                reply("second", serde_json::json!({ "total_tokens": 1 })),
+            ),
+        ]));
+        let client = OpenRouterClient::new(retry_test_config(base))
+            .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+        let result = std::thread::spawn(move || {
+            client
+                .chat_completion_diagnostic(
+                    vec![("user".to_string(), "hi".to_string())],
+                    &RequestOutputForm::JsonObject,
+                    None,
+                )
+                .map_err(String::from)
+        })
+        .join()
+        .expect("worker thread panic");
+        (result, requests.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// #613: the cache breakdown is read only for the projection token line.
+    /// One that cannot be read is unknown: the reply is accepted at once,
+    /// nothing is sent again, and the usage triple is kept.
+    #[test]
+    fn a_cache_breakdown_that_cannot_be_read_never_fails_or_resends_the_reply() {
+        for details in [
+            serde_json::json!([]),
+            serde_json::json!(""),
+            serde_json::json!({ "cached_tokens": "4" }),
+        ] {
+            let (result, requests) = first_reply_for(serde_json::json!({
+                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                "prompt_tokens_details": details
+            }));
+            let (text, total_tokens, wire) = result.expect("the reply is accepted");
+            assert_eq!((text.as_str(), total_tokens), ("first", 15), "{details}");
+            assert_eq!(
+                wire.usage,
+                Some(crate::llm::route::ReportedTokenUsage {
+                    input: Some(12),
+                    output: Some(3),
+                    total: Some(15),
+                    cached_input: None,
+                }),
+                "{details}"
+            );
+            assert_eq!(requests, 1, "{details}");
+        }
+    }
+
+    /// The usage triple decodes as it did before the token line: a `null`
+    /// count is absent, and a non-integer one is still the decode failure
+    /// (and the decode retry) it was.
+    #[test]
+    fn the_usage_triple_decodes_as_it_always_has() {
+        let (result, requests) = first_reply_for(serde_json::json!({
+            "prompt_tokens": null, "completion_tokens": 3, "total_tokens": null
+        }));
+        let (text, total_tokens, wire) = result.expect("null counts are accepted");
+        assert_eq!((text.as_str(), total_tokens), ("first", 0));
+        assert_eq!(
+            wire.usage,
+            Some(crate::llm::route::ReportedTokenUsage {
+                input: None,
+                output: Some(3),
+                total: None,
+                cached_input: None,
+            })
+        );
+        assert_eq!(requests, 1);
+
+        let (result, requests) = first_reply_for(serde_json::json!({
+            "prompt_tokens": "12", "completion_tokens": 3, "total_tokens": 15
+        }));
+        let (text, _, _) = result.expect("the retry is answered");
+        assert_eq!(text, "second", "a strict count still fails the first reply");
+        assert_eq!(requests, 2);
     }
 
     #[tokio::test]

@@ -754,6 +754,51 @@ pub struct WireOutcome {
     /// request downgraded to JSON mode records `Unconstrained`, not the route's
     /// declared grade.
     pub constrained_decoding: ConstrainedDecodingGrade,
+    /// The response's usage block, when it carried one. Read by the
+    /// projection job's token line only; never persisted.
+    pub usage: Option<ReportedTokenUsage>,
+}
+
+/// The token counts one response's usage block reported. A count the block
+/// did not carry is `None`, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportedTokenUsage {
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+    pub total: Option<u32>,
+    pub cached_input: Option<u32>,
+}
+
+/// Decoders for usage fields read only for the projection job's token line.
+///
+/// Such a field must never decide whether a reply is accepted, or whether a
+/// client sends its request again: each accepts any JSON value, and a value
+/// it cannot read as a count is `None`, which the token line logs as
+/// `unknown`. Fields a client decoded before the token line existed keep
+/// their own decoding.
+pub(crate) mod usage_telemetry {
+    use serde::{Deserialize, Deserializer};
+
+    fn count(value: &serde_json::Value) -> Option<u32> {
+        value.as_u64().and_then(|count| u32::try_from(count).ok())
+    }
+
+    /// A token count: a non-negative integer that fits `u32`, else `None`.
+    pub(crate) fn count_or_unknown<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(count(&serde_json::Value::deserialize(deserializer)?))
+    }
+
+    /// `prompt_tokens_details.cached_tokens`, read as [`count_or_unknown`]
+    /// reads a count; `None` whenever the breakdown is not an object.
+    pub(crate) fn cached_tokens_or_unknown<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(serde_json::Value::deserialize(deserializer)?
+            .get("cached_tokens")
+            .and_then(count))
+    }
 }
 
 impl WireOutcome {
@@ -767,6 +812,7 @@ impl WireOutcome {
             served_model: None,
             served_upstream_provider: None,
             constrained_decoding,
+            usage: None,
         }
     }
 }

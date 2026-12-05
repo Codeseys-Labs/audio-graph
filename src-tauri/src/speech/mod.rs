@@ -69,6 +69,7 @@ use crate::events::{self, StageStatus};
 use crate::graph::entities::{ExtractedEntity, ExtractionResult, GraphDelta, GraphSnapshot};
 use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::{RelabelScope, TemporalKnowledgeGraph};
+use crate::llm::projection_job_log::ProjectionJobOutcome;
 use crate::llm::{
     ApiClient, LlmEngine, LlmExecutor, LlmPriority, MistralRsEngine, ProjectionPatchAttempt,
 };
@@ -4458,6 +4459,9 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
         );
     }
 
+    // Armed before the call: whatever happens from here, this job writes one
+    // token line.
+    let mut tokens = ProjectionJobTokens::arm(&job);
     let attempt = dispatch.patch_generator.generate_projection_patch(
         job.clone(),
         ledger.clone(),
@@ -4466,6 +4470,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
         created_at_ms,
     );
     let attempted_route = attempt.attempted_route;
+    tokens.record(attempt.usage);
     match attempt.outcome {
         Ok(outcome) => {
             let generation_latency_ms = current_unix_millis().saturating_sub(generation_started_ms);
@@ -4511,6 +4516,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     job.id,
                     job.session_id
                 );
+                tokens.finish(ProjectionJobOutcome::Superseded);
                 finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Completed);
                 return;
             }
@@ -4534,6 +4540,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 &job,
                 patch,
             ) else {
+                tokens.finish(ProjectionJobOutcome::Superseded);
                 finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Completed);
                 return;
             };
@@ -4612,6 +4619,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                             emit_projection_runtime_events(&dispatch, &emitted_patch);
                         }
                     }
+                    tokens.finish(ProjectionJobOutcome::Accepted);
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
@@ -4634,6 +4642,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         ProjectionRuntimeApplyError::Apply {
                             error: ProjectionApplyError::StaleBasis { staleness },
                         } => {
+                            tokens.finish(ProjectionJobOutcome::StaleAtApply);
                             finish_projection_scheduler_job_with_staleness(
                                 dispatch,
                                 &job,
@@ -4686,10 +4695,20 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                             "session_changed_during_apply"
                         }
                     };
+                    // #614: which apply error a `patch_apply_failed` was, and
+                    // the kind of operation it rejected; `none` for the other
+                    // codes, whose code already says it.
+                    let (apply_cause, operation) = match &error {
+                        ProjectionRuntimeApplyError::Apply { error } => {
+                            (error.log_cause(), error.rejected_operation())
+                        }
+                        _ => ("none", "none"),
+                    };
                     log::warn!(
-                        "Projection job apply failed lane={} error_code={error_code}",
+                        "Projection job apply failed lane={} error_code={error_code} apply_cause={apply_cause} operation={operation}",
                         projection_kind_key(&job.kind)
                     );
+                    tokens.finish(ProjectionJobOutcome::ApplyFailed);
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
@@ -4698,7 +4717,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 }
             }
         }
-        Err(_) => {
+        Err(error) => {
             let movement_facts = projection_movement_facts(
                 &dispatch,
                 &job,
@@ -4726,6 +4745,7 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 false,
             );
             if let Some(staleness) = &attempt.prompt_staleness {
+                tokens.finish(ProjectionJobOutcome::StaleBeforePrompt);
                 finish_projection_scheduler_job_with_staleness(
                     dispatch,
                     &job,
@@ -4733,13 +4753,65 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     Some((StaleDiscardPhase::BeforePrompt, staleness)),
                 );
             } else {
+                // #614: the closed cause, the step it came from, and for a
+                // provider call its closed runtime code and status class.
                 log::warn!(
-                    "Projection job generation failed lane={}",
-                    projection_kind_key(&job.kind)
+                    "Projection job generation failed lane={} {}",
+                    projection_kind_key(&job.kind),
+                    error.failure
                 );
+                tokens.finish(ProjectionJobOutcome::GenerationFailed);
                 finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Failed);
             }
         }
+    }
+}
+
+/// The one INFO line of a projection job that reached generation (#613): its
+/// lane, how it ended, its model calls, and the token counts reported for
+/// them. Armed where the job reaches generation and written exactly once: by
+/// [`Self::finish`] with the job's outcome, or else when it is dropped,
+/// unwinding included, as [`ProjectionJobOutcome::Unfinished`]. Neither the
+/// registration guard nor Stop is involved: a worker Stop retired writes its
+/// line when it returns.
+pub(crate) struct ProjectionJobTokens {
+    lane: &'static str,
+    usage: crate::llm::projection_job_log::ProjectionJobUsage,
+    written: bool,
+}
+
+impl ProjectionJobTokens {
+    pub(crate) fn arm(job: &ProjectionJob) -> Self {
+        Self {
+            lane: projection_kind_key(&job.kind),
+            usage: Default::default(),
+            written: false,
+        }
+    }
+
+    /// The tally generation returned.
+    pub(crate) fn record(&mut self, usage: crate::llm::projection_job_log::ProjectionJobUsage) {
+        self.usage = usage;
+    }
+
+    fn finish(mut self, outcome: ProjectionJobOutcome) {
+        self.write(outcome);
+    }
+
+    fn write(&mut self, outcome: ProjectionJobOutcome) {
+        if !self.written {
+            self.written = true;
+            log::info!(
+                "{}",
+                crate::llm::projection_job_log::job_tokens_line(self.lane, outcome, &self.usage)
+            );
+        }
+    }
+}
+
+impl Drop for ProjectionJobTokens {
+    fn drop(&mut self) {
+        self.write(ProjectionJobOutcome::Unfinished);
     }
 }
 
@@ -11288,6 +11360,10 @@ mod tests_status {
         /// [`Self::with_attempted_route`] get this default, so they keep
         /// exercising the snapshot-derived fallback unchanged.
         attempted_route: Option<crate::llm::route::AttemptedRouteIdentity>,
+        /// The closed cause a failed `generate` reports, and the calls and
+        /// token counts every attempt reports, as a real dispatch would.
+        failure: crate::llm::projection_job_log::ProjectionGenerationFailure,
+        usage: crate::llm::projection_job_log::ProjectionJobUsage,
         #[allow(clippy::type_complexity)]
         generate: Arc<
             dyn Fn(
@@ -11320,6 +11396,10 @@ mod tests_status {
                 Self {
                     calls: calls.clone(),
                     attempted_route: None,
+                    failure: crate::llm::projection_job_log::ProjectionGenerationFailure::new(
+                        crate::llm::projection_job_log::ProjectionGenerationCause::ProviderCallFailed,
+                    ),
+                    usage: Default::default(),
                     generate: Arc::new(generate),
                 },
                 calls,
@@ -11337,6 +11417,18 @@ mod tests_status {
             self.attempted_route = Some(identity);
             self
         }
+
+        /// Report this closed failure and these calls, as a real dispatch
+        /// would, so a test can read the job's log lines (#613, #614).
+        fn with_report(
+            mut self,
+            failure: crate::llm::projection_job_log::ProjectionGenerationFailure,
+            usage: crate::llm::projection_job_log::ProjectionJobUsage,
+        ) -> Self {
+            self.failure = failure;
+            self.usage = usage;
+            self
+        }
     }
 
     impl ProjectionPatchGenerator for FnProjectionPatchGenerator {
@@ -11351,8 +11443,15 @@ mod tests_status {
             self.calls.fetch_add(1, Ordering::SeqCst);
             ProjectionPatchAttempt {
                 prompt_staleness: None,
-                outcome: (self.generate)(job, ledger, snapshots.notes, sequence, created_at_ms),
+                outcome: (self.generate)(job, ledger, snapshots.notes, sequence, created_at_ms)
+                    .map_err(|message| {
+                        crate::llm::projection_job_log::ProjectionGenerationError::with_failure(
+                            self.failure,
+                            message,
+                        )
+                    }),
                 attempted_route: self.attempted_route,
+                usage: self.usage,
             }
         }
     }
@@ -22584,5 +22683,286 @@ mod tests_status {
             other => panic!("expected Error after poison recovery, got {other:?}"),
         }
         assert_eq!(status.recorded().len(), 1);
+    }
+
+    // ----- #613 / #614: a projection job's closed log lines -----------------
+
+    /// A fresh app with one seeded final and the Notes job the scheduler
+    /// starts for it.
+    fn app_with_notes_job(label: &str) -> (AppState, ProjectionJob) {
+        let app = AppState::new();
+        let seed = projection_asr_payload(label, 1, "A sentence nobody should log.", true);
+        super::commit_asr_span_revision(
+            &app.transcript_ledger,
+            &app.transcript_event_writer,
+            &seed,
+        )
+        .expect("seed canonical transcript");
+        let job = {
+            let ledger = app
+                .transcript_ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut schedulers = app
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match schedulers.observe_ledger(&ledger, 10).notes {
+                ProjectionSchedulerDecision::StartJob { job } => job,
+                other => panic!("expected notes job, got {other:?}"),
+            }
+        };
+        (app, job)
+    }
+
+    fn two_reported_calls() -> crate::llm::projection_job_log::ProjectionJobUsage {
+        use crate::llm::projection_job_log::{ProjectionCallPhase, ProjectionJobUsage};
+        use crate::llm::route::ReportedTokenUsage;
+        let mut usage = ProjectionJobUsage::default();
+        usage.record_call(ProjectionCallPhase::Draft);
+        usage.record_report(Some(ReportedTokenUsage {
+            input: Some(900),
+            output: Some(60),
+            total: Some(960),
+            cached_input: None,
+        }));
+        usage.record_call(ProjectionCallPhase::Repair);
+        usage.record_report(Some(ReportedTokenUsage {
+            input: Some(1000),
+            output: Some(40),
+            total: Some(1040),
+            cached_input: None,
+        }));
+        usage
+    }
+
+    /// The speech target's lines for this job, by message.
+    fn speech_lines(records: &[crate::test_log_capture::CapturedLog]) -> Vec<(log::Level, String)> {
+        records
+            .iter()
+            .filter(|record| record.target.ends_with("::speech"))
+            .filter(|record| {
+                record.message.starts_with("Projection job ")
+                    || record.message.starts_with("projection.job_tokens ")
+            })
+            .map(|record| (record.level, record.message.clone()))
+            .filter(|(_, message)| {
+                !message.starts_with("Projection job applied")
+                    && !message.starts_with("Projection job movement")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_generation_logs_its_closed_cause_and_the_job_tokens() {
+        use crate::llm::projection_job_log::{
+            ProjectionCallPhase, ProjectionGenerationCause, ProjectionGenerationFailure,
+        };
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-generation-cause-log");
+        let _guard = DataDirGuard::set(&dir);
+        let (app, job) = app_with_notes_job("generation-cause-span");
+
+        let (generator, _calls) =
+            FnProjectionPatchGenerator::new(|_job, _ledger, _notes, _sequence, _created_at_ms| {
+                Err("provider-text-canary".to_string())
+            });
+        let generator = generator.with_report(
+            ProjectionGenerationFailure {
+                cause: ProjectionGenerationCause::RepairExhausted,
+                phase: Some(ProjectionCallPhase::Repair),
+                provider_code: None,
+                status_class: None,
+            },
+            two_reported_calls(),
+        );
+        let (dispatch, _sink) = projection_dispatch_for_app(&app, generator);
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        run_projection_job(dispatch, job);
+        let records = capture.finish();
+
+        assert_eq!(
+            speech_lines(&records),
+            vec![
+                (
+                    log::Level::Warn,
+                    "Projection job generation failed lane=notes error_code=repair_exhausted \
+                     phase=repair provider_code=none status_class=none"
+                        .to_string()
+                ),
+                (
+                    log::Level::Info,
+                    "projection.job_tokens lane=notes outcome=generation_failed calls=2 \
+                     repair_calls=1 usage_reports=2 input_tokens=1900 output_tokens=100 \
+                     total_tokens=2000 cached_input_tokens=unknown"
+                        .to_string()
+                ),
+            ]
+        );
+        let rendered = crate::test_log_capture::render(&records);
+        assert!(!rendered.contains("provider-text-canary"), "{rendered}");
+        assert!(!rendered.contains("nobody should log"), "{rendered}");
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_accepted_job_logs_its_calls_and_token_counts() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-job-tokens-accepted");
+        let _guard = DataDirGuard::set(&dir);
+        let (app, job) = app_with_notes_job("job-tokens-span");
+
+        let (generator, _calls) =
+            FnProjectionPatchGenerator::new(|job, _ledger, _notes, sequence, created_at_ms| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, sequence, created_at_ms),
+                    tokens_used: 2000,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+        let generator = generator.with_report(
+            crate::llm::projection_job_log::ProjectionGenerationFailure::new(
+                crate::llm::projection_job_log::ProjectionGenerationCause::ProviderCallFailed,
+            ),
+            two_reported_calls(),
+        );
+        let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        run_projection_job(dispatch, job);
+        let records = capture.finish();
+
+        assert_eq!(event_sink.patch_count(), 1, "the patch was applied");
+        assert_eq!(
+            speech_lines(&records),
+            vec![(
+                log::Level::Info,
+                "projection.job_tokens lane=notes outcome=accepted calls=2 repair_calls=1 \
+                 usage_reports=2 input_tokens=1900 output_tokens=100 total_tokens=2000 \
+                 cached_input_tokens=unknown"
+                    .to_string()
+            )]
+        );
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rejected_patch_logs_its_apply_cause_and_operation() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-apply-cause-log");
+        let _guard = DataDirGuard::set(&dir);
+        let (app, job) = app_with_notes_job("apply-cause-span");
+
+        let (generator, _calls) =
+            FnProjectionPatchGenerator::new(|job, _ledger, _notes, sequence, created_at_ms| {
+                let mut patch = test_projection_patch(&job, sequence, created_at_ms);
+                patch.operations = vec![ProjectionOperation::InvalidateNote {
+                    id: "note-id-canary".to_string(),
+                }];
+                Ok(ProjectionPatchOutcome {
+                    patch,
+                    tokens_used: 0,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+        let (dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        run_projection_job(dispatch, job);
+        let records = capture.finish();
+
+        assert_eq!(event_sink.patch_count(), 0, "the patch was rejected");
+        assert_eq!(
+            speech_lines(&records),
+            vec![
+                (
+                    log::Level::Warn,
+                    "Projection job apply failed lane=notes error_code=patch_apply_failed \
+                     apply_cause=missing_note operation=invalidate_note"
+                        .to_string()
+                ),
+                (
+                    log::Level::Info,
+                    "projection.job_tokens lane=notes outcome=apply_failed calls=0 \
+                     repair_calls=0 usage_reports=0 input_tokens=unknown \
+                     output_tokens=unknown total_tokens=unknown cached_input_tokens=unknown"
+                        .to_string()
+                ),
+            ]
+        );
+        assert!(!crate::test_log_capture::render(&records).contains("note-id-canary"));
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A movement sink whose test-observability hook unwinds: it runs in the
+    /// job's worker after generation returned and before any outcome.
+    struct UnwindingMovementSink;
+
+    impl ProjectionDataMovementSink for UnwindingMovementSink {
+        fn record(&self, _session_id: &str, _event: &crate::persistence::DataMovementEvent) {}
+
+        fn record_movement_facts(
+            &self,
+            _facts: &crate::projection_data_movement::ProjectionMovementFacts,
+        ) {
+            panic!("the projection job's worker unwinds");
+        }
+    }
+
+    #[test]
+    fn a_job_whose_worker_unwinds_after_generation_logs_one_unfinished_token_line() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-job-tokens-unwound");
+        let _guard = DataDirGuard::set(&dir);
+        let (app, job) = app_with_notes_job("job-tokens-unwound-span");
+
+        let (generator, _calls) =
+            FnProjectionPatchGenerator::new(|job, _ledger, _notes, sequence, created_at_ms| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, sequence, created_at_ms),
+                    tokens_used: 2000,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+        let generator = generator.with_report(
+            crate::llm::projection_job_log::ProjectionGenerationFailure::new(
+                crate::llm::projection_job_log::ProjectionGenerationCause::ProviderCallFailed,
+            ),
+            two_reported_calls(),
+        );
+        let (mut dispatch, event_sink) = projection_dispatch_for_app(&app, generator);
+        dispatch.data_movement_sink = Arc::new(UnwindingMovementSink);
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_projection_job(dispatch, job);
+        }));
+        let records = capture.finish();
+
+        assert!(unwound.is_err(), "the worker unwound");
+        assert_eq!(event_sink.patch_count(), 0, "nothing was applied");
+        assert_eq!(
+            speech_lines(&records),
+            vec![(
+                log::Level::Info,
+                "projection.job_tokens lane=notes outcome=unfinished calls=2 repair_calls=1 \
+                 usage_reports=2 input_tokens=1900 output_tokens=100 total_tokens=2000 \
+                 cached_input_tokens=unknown"
+                    .to_string()
+            )]
+        );
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

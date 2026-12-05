@@ -5222,6 +5222,83 @@ pub enum ProjectionApplyError {
     },
 }
 
+/// The operation names an apply error can carry, as the patch format spells
+/// them. Anything else is logged as `other`.
+const APPLY_ERROR_OPERATIONS: &[&str] = &[
+    "upsert_note_block",
+    "invalidate_note",
+    "invalidate_note_block",
+    "replace_note_text",
+    "invalidate_graph_node",
+    "invalidate_graph_edge",
+    "strengthen_graph_edge",
+    "weaken_graph_edge",
+    "merge_graph_nodes",
+    "split_graph_node",
+];
+
+impl ProjectionApplyError {
+    /// The closed cause a `patch_apply_failed` log line carries (#614): one
+    /// per variant, split where a static field names a meaningful group.
+    /// Chosen from the variant and its static fields only, never from an id.
+    pub fn log_cause(&self) -> &'static str {
+        match self {
+            Self::WrongKind { .. } => "wrong_kind",
+            Self::StaleSequence { .. } => "stale_sequence",
+            Self::UnsupportedOperation { kind } => match *kind {
+                "graph_operation_in_notes_patch" => "graph_operation_in_notes_patch",
+                "note_operation_in_graph_patch" => "note_operation_in_graph_patch",
+                _ => "unsupported_operation",
+            },
+            Self::MissingGraphNode { .. } => "missing_edge_endpoint",
+            Self::MissingGraphNodeForOperation { .. } => "missing_graph_node",
+            Self::MissingGraphEdgeForOperation { .. } => "missing_graph_edge",
+            Self::InvalidGraphEdgeWeightDelta { .. } => "invalid_edge_weight_delta",
+            Self::InvalidGraphMerge { .. } => "merge_into_self",
+            Self::InvalidGraphSplit { reason, .. } => match *reason {
+                "split_requires_at_least_two_replacement_nodes" => "split_too_few_nodes",
+                "replacement_node_reuses_split_node_id" => "split_reuses_node_id",
+                _ => "invalid_split",
+            },
+            Self::MissingNoteForReorder { .. } => "missing_note_to_reorder",
+            Self::MissingNoteAfter { .. } => "missing_reorder_anchor",
+            Self::MissingNoteForOperation { .. } => "missing_note",
+            Self::MissingNoteBlockForOperation { .. } => "missing_note_block",
+            Self::InvalidNoteTextAnchor { occurrences: 0, .. } => "note_text_anchor_missing",
+            Self::InvalidNoteTextAnchor { .. } => "note_text_anchor_ambiguous",
+            Self::StaleBasis { .. } => "stale_basis",
+        }
+    }
+
+    /// The kind of operation the apply rejected, as the patch format names
+    /// it; `none` when the error is about the patch as a whole.
+    pub fn rejected_operation(&self) -> &'static str {
+        let closed = |operation: &str| {
+            APPLY_ERROR_OPERATIONS
+                .iter()
+                .copied()
+                .find(|known| *known == operation)
+                .unwrap_or("other")
+        };
+        match self {
+            Self::WrongKind { .. }
+            | Self::StaleSequence { .. }
+            | Self::UnsupportedOperation { .. }
+            | Self::StaleBasis { .. } => "none",
+            Self::MissingGraphNode { .. } => "upsert_graph_edge",
+            Self::MissingGraphNodeForOperation { operation, .. }
+            | Self::MissingGraphEdgeForOperation { operation, .. }
+            | Self::InvalidGraphEdgeWeightDelta { operation, .. }
+            | Self::MissingNoteForOperation { operation, .. }
+            | Self::MissingNoteBlockForOperation { operation, .. } => closed(operation),
+            Self::InvalidGraphMerge { .. } => "merge_graph_nodes",
+            Self::InvalidGraphSplit { .. } => "split_graph_node",
+            Self::MissingNoteForReorder { .. } | Self::MissingNoteAfter { .. } => "reorder_note",
+            Self::InvalidNoteTextAnchor { .. } => "replace_note_text",
+        }
+    }
+}
+
 pub(crate) fn millis(value: f64) -> i64 {
     if value.is_finite() {
         (value * 1000.0).round() as i64
@@ -8720,6 +8797,218 @@ mod tests {
         assert_eq!(node.confidence, 1.0);
         assert_eq!(node.valid_from_ms, 0);
         assert_eq!(node.valid_until_ms, None);
+    }
+
+    /// #614: every apply error variant has one closed log cause and names the
+    /// kind of operation it rejected, from static fields only.
+    #[test]
+    fn every_apply_error_has_a_closed_log_cause_and_operation() {
+        let id = || "id-canary".to_string();
+        let cases: Vec<(ProjectionApplyError, &str, &str)> = vec![
+            (
+                ProjectionApplyError::WrongKind {
+                    expected: ProjectionKind::Graph,
+                    actual: ProjectionKind::Notes,
+                },
+                "wrong_kind",
+                "none",
+            ),
+            (
+                ProjectionApplyError::StaleSequence {
+                    current: 2,
+                    incoming: 2,
+                },
+                "stale_sequence",
+                "none",
+            ),
+            (
+                ProjectionApplyError::UnsupportedOperation {
+                    kind: "graph_operation_in_notes_patch",
+                },
+                "graph_operation_in_notes_patch",
+                "none",
+            ),
+            (
+                ProjectionApplyError::UnsupportedOperation {
+                    kind: "note_operation_in_graph_patch",
+                },
+                "note_operation_in_graph_patch",
+                "none",
+            ),
+            (
+                ProjectionApplyError::UnsupportedOperation { kind: "future" },
+                "unsupported_operation",
+                "none",
+            ),
+            (
+                ProjectionApplyError::MissingGraphNode {
+                    edge_id: id(),
+                    node_id: id(),
+                },
+                "missing_edge_endpoint",
+                "upsert_graph_edge",
+            ),
+            (
+                ProjectionApplyError::MissingGraphNodeForOperation {
+                    operation: "invalidate_graph_node",
+                    node_id: id(),
+                },
+                "missing_graph_node",
+                "invalidate_graph_node",
+            ),
+            (
+                ProjectionApplyError::MissingGraphEdgeForOperation {
+                    operation: "strengthen_graph_edge",
+                    edge_id: id(),
+                },
+                "missing_graph_edge",
+                "strengthen_graph_edge",
+            ),
+            (
+                ProjectionApplyError::InvalidGraphEdgeWeightDelta {
+                    operation: "weaken_graph_edge",
+                    edge_id: id(),
+                    weight_delta: 2.0,
+                },
+                "invalid_edge_weight_delta",
+                "weaken_graph_edge",
+            ),
+            (
+                ProjectionApplyError::InvalidGraphMerge {
+                    source_id: id(),
+                    target_id: id(),
+                },
+                "merge_into_self",
+                "merge_graph_nodes",
+            ),
+            (
+                ProjectionApplyError::InvalidGraphSplit {
+                    node_id: id(),
+                    reason: "split_requires_at_least_two_replacement_nodes",
+                },
+                "split_too_few_nodes",
+                "split_graph_node",
+            ),
+            (
+                ProjectionApplyError::InvalidGraphSplit {
+                    node_id: id(),
+                    reason: "replacement_node_reuses_split_node_id",
+                },
+                "split_reuses_node_id",
+                "split_graph_node",
+            ),
+            (
+                ProjectionApplyError::MissingNoteForReorder { id: id() },
+                "missing_note_to_reorder",
+                "reorder_note",
+            ),
+            (
+                ProjectionApplyError::MissingNoteAfter {
+                    id: id(),
+                    after_id: id(),
+                },
+                "missing_reorder_anchor",
+                "reorder_note",
+            ),
+            (
+                ProjectionApplyError::MissingNoteForOperation {
+                    operation: "invalidate_note",
+                    note_id: id(),
+                },
+                "missing_note",
+                "invalidate_note",
+            ),
+            (
+                ProjectionApplyError::MissingNoteBlockForOperation {
+                    operation: "replace_note_text",
+                    note_id: id(),
+                    block_id: id(),
+                },
+                "missing_note_block",
+                "replace_note_text",
+            ),
+            (
+                ProjectionApplyError::MissingNoteBlockForOperation {
+                    operation: "not_an_operation",
+                    note_id: id(),
+                    block_id: id(),
+                },
+                "missing_note_block",
+                "other",
+            ),
+            (
+                ProjectionApplyError::InvalidNoteTextAnchor {
+                    note_id: id(),
+                    block_id: id(),
+                    occurrences: 0,
+                },
+                "note_text_anchor_missing",
+                "replace_note_text",
+            ),
+            (
+                ProjectionApplyError::InvalidNoteTextAnchor {
+                    note_id: id(),
+                    block_id: id(),
+                    occurrences: 2,
+                },
+                "note_text_anchor_ambiguous",
+                "replace_note_text",
+            ),
+        ];
+        for (error, cause, operation) in cases {
+            assert_eq!(
+                (error.log_cause(), error.rejected_operation()),
+                (cause, operation),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// #614 through a real apply: the rejected patch's error names its cause
+    /// and the operation, and no id reaches either.
+    #[test]
+    fn a_rejected_graph_patch_names_its_cause_and_operation() {
+        let mut graph = MaterializedGraph::new("session-1");
+        let rejected = |graph: &mut MaterializedGraph, operation: ProjectionOperation| {
+            let error = graph
+                .apply_patch(&graph_patch(2, vec![operation]), None)
+                .expect_err("rejected");
+            (error.log_cause(), error.rejected_operation())
+        };
+        assert_eq!(
+            rejected(
+                &mut graph,
+                ProjectionOperation::InvalidateGraphNode {
+                    id: "node-canary".to_string(),
+                }
+            ),
+            ("missing_graph_node", "invalidate_graph_node")
+        );
+        assert_eq!(
+            rejected(
+                &mut graph,
+                ProjectionOperation::MergeGraphNodes {
+                    source_id: "node-canary".to_string(),
+                    target_id: "node-canary-2".to_string(),
+                }
+            ),
+            ("missing_graph_node", "merge_graph_nodes")
+        );
+        assert_eq!(
+            rejected(
+                &mut graph,
+                ProjectionOperation::UpsertGraphEdge {
+                    id: "edge-canary".to_string(),
+                    source: "node-canary".to_string(),
+                    target: "node-canary-2".to_string(),
+                    relation_type: "mentions".to_string(),
+                    label: None,
+                    weight: 0.5,
+                    evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                }
+            ),
+            ("missing_edge_endpoint", "upsert_graph_edge")
+        );
     }
 
     #[test]
