@@ -3,10 +3,13 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-spec = importlib.util.spec_from_file_location("notes_fixture", Path(__file__).with_name("notes-fixture.py"))
+SCRIPT = Path(__file__).resolve().with_name("notes-fixture.py")
+spec = importlib.util.spec_from_file_location("notes_fixture", SCRIPT)
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
 
@@ -184,6 +187,14 @@ class ScheduleTests(unittest.TestCase):
             self.assertIn(b"closeTail", log.read_bytes())
 
 
+    def test_inspect_help_names_the_forms_that_write_nothing_into_the_run(self):
+        shown = subprocess.run([sys.executable, "-B", "-W", "error", str(SCRIPT), "--help"],
+                               capture_output=True, text=True, timeout=60, check=True).stdout
+        text = " ".join(shown.split())
+        self.assertIn("inspect: write nothing, print the counts only", text)
+        self.assertIn("--out OUT", text)
+        self.assertIn("outside the run folder, and nothing into the run folder", text)
+
     def test_final_event_rule_matches_the_app(self):
         for event in ({"is_final": True}, {"end_of_turn": True}, {"stability": "final"},
                       {"is_final": False, "end_of_turn": False, "stability": "final"}):
@@ -191,6 +202,122 @@ class ScheduleTests(unittest.TestCase):
         for event in ({}, {"is_final": False}, {"stability": "interim"},
                       {"is_final": False, "end_of_turn": False, "stability": "stable"}):
             self.assertFalse(fixture.is_final_event(event), event)
+
+
+def log_line(message, level="INFO"):
+    return f"[2026-01-01 00:00:00.000 {level:<5} fixture] {message}"
+
+
+LIVE_LOG = [log_line("synthetic heartbeat"), log_line("Deepgram test hook: forced reconnect"),
+            log_line("synthetic warning", "WARN")]
+LIVE_SCAN = {"forcedReconnects": 1, "levels": {"INFO": 2, "WARN": 1}}
+RELAUNCH_LOG = [log_line("synthetic heartbeat")]
+COUNTS = {"flat_rows": 2, "canonical_spans": 2, "first_final_spans": 2, "first_final_arrival_backward_starts": 1}
+
+
+def saved_run(tmp, logs=None, scan=LIVE_SCAN):
+    """A retained run folder as `inspect` reads it, with synthetic content."""
+    run = Path(tmp) / "run"
+    transcripts = run / "data" / "transcripts"
+    for directory in (transcripts, run / "private", run / "evidence"):
+        directory.mkdir(parents=True)
+    (run / "private" / "state.json").write_text(json.dumps({"sessionId": "fixture"}), encoding="utf-8")
+    with (transcripts / "fixture.events.jsonl").open("wb") as f:
+        for sequence, (span, start) in enumerate((("a", 5.0), ("b", 2.0)), 1):
+            payload = {"span_id": span, "revision_number": 1, "start_time": start, "is_final": True}
+            body = json.dumps({"sequence": sequence, "payload": payload}).encode()
+            f.write(b"AGCL1 %016x " % len(body) + body + b"\n")
+    (transcripts / "fixture.jsonl").write_text("{}\n{}\n", encoding="utf-8")
+    (run / "evidence" / "log-live.json").write_text(json.dumps(scan), encoding="utf-8")
+    # The relaunch archives the live launch's log and starts a new one.
+    logs = {"audio-graph-20260101-000000.log": LIVE_LOG, "audio-graph.log": RELAUNCH_LOG} if logs is None else logs
+    if logs is not False:
+        (run / "data" / "logs").mkdir()
+        for name, lines in logs.items():
+            (run / "data" / "logs" / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return run
+
+
+def snapshot(folder):
+    """Every entry with its bytes and write time: any write at all shows."""
+    return {str(p.relative_to(folder)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+            for p in sorted(folder.rglob("*"))}
+
+
+class InspectTests(unittest.TestCase):
+    def test_read_only_writes_nothing_into_the_run(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            before = snapshot(run)
+            self.assertEqual(fixture.inspect_saved(run, read_only=True), COUNTS)
+            self.assertEqual(snapshot(run), before)
+            # The command line takes the same path, and prints the counts.
+            shown = subprocess.run([sys.executable, "-B", str(SCRIPT), "inspect", "--run", str(run), "--read-only"],
+                                   capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertEqual(json.loads(shown), COUNTS)
+            self.assertEqual(snapshot(run), before)
+
+    def test_without_the_options_the_counts_are_saved_as_before(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            self.assertEqual(fixture.inspect_saved(run), COUNTS)
+            saved = json.loads((run / "evidence" / "fixture-inspection.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved, COUNTS)
+
+    def test_out_writes_a_new_file_outside_the_run_only(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            before = snapshot(run)
+            out = Path(tmp) / "report.json"
+            shown = subprocess.run([sys.executable, "-B", str(SCRIPT), "inspect", "--run", str(run), "--out", str(out)],
+                                   capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertEqual(json.loads(shown), COUNTS)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), COUNTS)
+            self.assertEqual(snapshot(run), before)
+            kept = out.read_bytes()
+            for target, reason in ((out, "out_exists"), (run / "report.json", "out_inside_run"),
+                                   (run / "evidence" / "report.json", "out_inside_run"),
+                                   (run / ".." / "run" / "report.json", "out_inside_run"),
+                                   (SCRIPT.parent / "report.json", "path_inside_checkout")):
+                with self.subTest(reason=reason, target=target.name):
+                    with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                        fixture.inspect_saved(run, out=target)
+            self.assertEqual(out.read_bytes(), kept)
+            self.assertEqual(snapshot(run), before)
+            self.assertFalse((SCRIPT.parent / "report.json").exists())
+
+    def test_only_a_log_in_the_run_data_root_is_read(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            archived = run / "data" / "logs" / "audio-graph-20260101-000000.log"
+            self.assertEqual(fixture.inspect_saved(run, archived, read_only=True), COUNTS)
+            with self.assertRaisesRegex(ValueError, "^live_log_identity_mismatch$"):
+                fixture.inspect_saved(run, run / "data" / "logs" / "audio-graph.log", read_only=True)
+            # The same bytes outside the run's own logs folder are refused unread.
+            for elsewhere in (Path(tmp) / "audio-graph.log", run / "data" / "audio-graph.log"):
+                elsewhere.write_bytes(archived.read_bytes())
+                with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
+                    fixture.inspect_saved(run, elsewhere, read_only=True)
+
+    def test_a_run_without_its_own_logs_has_a_closed_reason(self):
+        cases = ((False, LIVE_SCAN, "no_run_logs_folder"), ({}, LIVE_SCAN, "no_run_log_file"),
+                 ({"audio-graph.log": RELAUNCH_LOG}, LIVE_SCAN, "live_log_identity_mismatch"),
+                 ({"audio-graph.log": LIVE_LOG, "audio-graph-1.log": LIVE_LOG}, LIVE_SCAN, "live_log_ambiguous"),
+                 (None, {"unavailable": "no_run_logs_folder"}, "live_log_not_scanned"))
+        for logs, scan, reason in cases:
+            with self.subTest(reason=reason), TemporaryDirectory() as tmp:
+                run = saved_run(tmp, logs, scan)
+                before = snapshot(run)
+                with self.assertRaisesRegex(ValueError, f"^{reason}$"):
+                    fixture.inspect_saved(run)
+                self.assertEqual(snapshot(run), before)
+
+    def test_the_options_belong_to_their_modes(self):
+        for args, reason in ((["schedule", "--read-only"], "read_only_not_for_this_mode"),
+                             (["coverage", "--out", "x"], "out_inspect_only")):
+            done = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual(json.loads(done.stdout), {"ok": False, "reason": reason})
 
 
 if __name__ == "__main__":
