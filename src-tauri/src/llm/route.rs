@@ -769,6 +769,38 @@ pub struct ReportedTokenUsage {
     pub cached_input: Option<u32>,
 }
 
+/// Decoders for usage fields read only for the projection job's token line.
+///
+/// Such a field must never decide whether a reply is accepted, or whether a
+/// client sends its request again: each accepts any JSON value, and a value
+/// it cannot read as a count is `None`, which the token line logs as
+/// `unknown`. Fields a client decoded before the token line existed keep
+/// their own decoding.
+pub(crate) mod usage_telemetry {
+    use serde::{Deserialize, Deserializer};
+
+    fn count(value: &serde_json::Value) -> Option<u32> {
+        value.as_u64().and_then(|count| u32::try_from(count).ok())
+    }
+
+    /// A token count: a non-negative integer that fits `u32`, else `None`.
+    pub(crate) fn count_or_unknown<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(count(&serde_json::Value::deserialize(deserializer)?))
+    }
+
+    /// `prompt_tokens_details.cached_tokens`, read as [`count_or_unknown`]
+    /// reads a count; `None` whenever the breakdown is not an object.
+    pub(crate) fn cached_tokens_or_unknown<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(serde_json::Value::deserialize(deserializer)?
+            .get("cached_tokens")
+            .and_then(count))
+    }
+}
+
 impl WireOutcome {
     /// A wire outcome from a response that carried no route metadata at all.
     pub fn plain(

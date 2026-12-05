@@ -7,7 +7,7 @@
 use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::graph::entities::ExtractionResult;
@@ -17,7 +17,7 @@ use crate::llm::http_diag::{
 };
 use crate::llm::route::{
     RequestOutputForm, WireOutcome, route_for_api_endpoint, sanitize_model_id,
-    terminal_status_from_finish_reason,
+    terminal_status_from_finish_reason, usage_telemetry,
 };
 
 const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -221,25 +221,32 @@ struct ChoiceMessage {
 ///
 /// `total_tokens` is serde-`default` so a provider omitting it yields 0 rather
 /// than a deserialization error — a missing count is reported as 0, never
-/// fabricated.
+/// fabricated. Otherwise it decodes as it always has (a `null` or a
+/// non-integer is still a decode error); `Some` records only that the block
+/// carried it, so the token line can tell an omitted total from a zero. The
+/// other three fields are read for the projection job's token line alone and
+/// can never fail the reply: see [`usage_telemetry`].
 #[derive(Deserialize)]
 struct Usage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "legacy_total_tokens")]
     total_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage_telemetry::count_or_unknown")]
     prompt_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage_telemetry::count_or_unknown")]
     completion_tokens: Option<u32>,
-    #[serde(default)]
-    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(
+        default,
+        rename = "prompt_tokens_details",
+        deserialize_with = "usage_telemetry::cached_tokens_or_unknown"
+    )]
+    cached_tokens: Option<u32>,
 }
 
-/// The OpenAI-compatible breakdown of the prompt count. Only the cached part
-/// is read.
-#[derive(Deserialize)]
-struct PromptTokensDetails {
-    #[serde(default)]
-    cached_tokens: Option<u32>,
+/// The `u32` this field was always decoded as, recording that it was present.
+fn legacy_total_tokens<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(deserializer).map(Some)
 }
 
 impl Usage {
@@ -248,10 +255,7 @@ impl Usage {
             input: self.prompt_tokens,
             output: self.completion_tokens,
             total: self.total_tokens,
-            cached_input: self
-                .prompt_tokens_details
-                .as_ref()
-                .and_then(|details| details.cached_tokens),
+            cached_input: self.cached_tokens,
         }
     }
 }
@@ -278,6 +282,9 @@ pub struct ApiClient {
     admitted_from: Option<ClientSlot<ApiClient>>,
     /// Set once a transport attempt from this copy passed admission.
     attempt_admitted: Arc<AtomicBool>,
+    /// Requests this copy handed to the transport, for the projection job's
+    /// call count. Changes nothing about sending.
+    requests_sent: Arc<AtomicU64>,
 }
 
 impl ApiClient {
@@ -305,6 +312,7 @@ impl ApiClient {
             ),
             admitted_from: None,
             attempt_admitted: Arc::default(),
+            requests_sent: Arc::default(),
         }
     }
 
@@ -347,6 +355,7 @@ impl ApiClient {
     pub(crate) fn admitted_from(mut self, slot: ClientSlot<Self>) -> Self {
         self.admitted_from = Some(slot);
         self.attempt_admitted = Arc::default();
+        self.requests_sent = Arc::default();
         self
     }
 
@@ -372,6 +381,16 @@ impl ApiClient {
     /// Whether any transport attempt from this client passed admission.
     pub(crate) fn attempt_was_admitted(&self) -> bool {
         self.attempt_admitted.load(Ordering::Acquire)
+    }
+
+    /// How many requests this client handed to the transport.
+    pub(crate) fn requests_sent(&self) -> u64 {
+        self.requests_sent.load(Ordering::Acquire)
+    }
+
+    /// [`send_admitted`]'s report of one request handed to the transport.
+    fn count_request_sent(&self) {
+        self.requests_sent.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns `true` if the client has a non-empty endpoint and model.
@@ -532,6 +551,7 @@ impl ApiClient {
                     None => builder,
                 }
             },
+            || self.count_request_sent(),
         )
         .map_err(crate::llm::http_diag::SendError::into_failure)?;
 
@@ -561,11 +581,12 @@ impl ApiClient {
             .as_deref()
             .and_then(|served| sanitize_model_id(served, ran_remotely));
 
-        let choice = completion
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| HttpFailure::new(Code::InvalidResponse, INFERENCE))?;
+        // A reply without a choice keeps its usage block for the token line;
+        // the error is the one it always was.
+        let choice =
+            completion.choices.into_iter().next().ok_or_else(|| {
+                HttpFailure::new(Code::InvalidResponse, INFERENCE).with_usage(usage)
+            })?;
 
         let wire = WireOutcome {
             terminal_status: terminal_status_from_finish_reason(choice.finish_reason.as_deref()),
@@ -1327,6 +1348,155 @@ mod tests {
             .chat_completion(vec![("user".into(), "hi".into())], false)
             .expect_err("there is no HTTP client to dispatch with");
         assert_eq!(err, "runtime/internal");
+    }
+
+    /// Serves `replies` in order, one per connection, and counts the
+    /// requests it read.
+    async fn spawn_counting_replies(
+        replies: Vec<String>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            for body in replies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let mut total = String::new();
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                    let Some(end) = total.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let declared = total[..end]
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if total.len() >= end + 4 + declared {
+                        break;
+                    }
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body,
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    fn reply_with_usage(content: &str, usage: serde_json::Value) -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
+            "usage": usage
+        })
+        .to_string()
+    }
+
+    /// The reply, the legacy total and the usage report of one call, and how
+    /// many requests the server read. A second, different reply is served if
+    /// the client sends again.
+    fn first_reply_for(
+        usage: serde_json::Value,
+    ) -> (Result<(String, u32, WireOutcome), String>, usize) {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, count) = rt.block_on(spawn_counting_replies(vec![
+            reply_with_usage("first", usage),
+            reply_with_usage("second", serde_json::json!({ "total_tokens": 1 })),
+        ]));
+        let client = ApiClient::new(config(&base, Some("sk-test")))
+            .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+        let result = run_blocking(move || {
+            client
+                .chat_completion_with_wire_outcome(
+                    vec![("user".to_string(), "hi".to_string())],
+                    RequestOutputForm::JsonObject,
+                )
+                .map_err(String::from)
+        });
+        (result, count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// #613: a usage count read only for the projection token line never
+    /// decides whether a reply is accepted. A count that cannot be read is
+    /// unknown; the reply, the legacy total and the other counts are kept.
+    #[test]
+    fn a_token_line_count_that_cannot_be_read_is_unknown_and_never_fails_the_reply() {
+        use crate::llm::route::ReportedTokenUsage;
+        let usage = |input, output, cached_input| ReportedTokenUsage {
+            input,
+            output,
+            total: Some(15),
+            cached_input,
+        };
+        for (block, expected) in [
+            (
+                serde_json::json!({
+                    "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                    "prompt_tokens_details": []
+                }),
+                usage(Some(12), Some(3), None),
+            ),
+            (
+                serde_json::json!({
+                    "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                    "prompt_tokens_details": ""
+                }),
+                usage(Some(12), Some(3), None),
+            ),
+            (
+                serde_json::json!({
+                    "prompt_tokens": "12", "completion_tokens": 3.5, "total_tokens": 15,
+                    "prompt_tokens_details": { "cached_tokens": 4 }
+                }),
+                usage(None, None, Some(4)),
+            ),
+            (
+                serde_json::json!({
+                    "prompt_tokens": -1, "completion_tokens": 3, "total_tokens": 15,
+                    "prompt_tokens_details": { "cached_tokens": 5_000_000_000_u64 }
+                }),
+                usage(None, Some(3), None),
+            ),
+        ] {
+            let (result, requests) = first_reply_for(block.clone());
+            let (text, total_tokens, wire) = result.expect("the reply is accepted");
+            assert_eq!(text, "first", "{block}");
+            assert_eq!(total_tokens, 15, "{block}");
+            assert_eq!(wire.usage, Some(expected), "{block}");
+            assert_eq!(requests, 1, "{block}");
+        }
+    }
+
+    /// `total_tokens` decodes as it did before the token line: absent is the
+    /// legacy 0 (and unknown to the token line), and `null` is still the
+    /// decode failure it was.
+    #[test]
+    fn total_tokens_decodes_as_it_always_has() {
+        let (result, requests) = first_reply_for(serde_json::json!({ "prompt_tokens": 12 }));
+        let (text, total_tokens, wire) = result.expect("an absent total is accepted");
+        assert_eq!((text.as_str(), total_tokens), ("first", 0));
+        assert_eq!(wire.usage.and_then(|usage| usage.total), None);
+        assert_eq!(requests, 1);
+
+        let (result, requests) = first_reply_for(serde_json::json!({ "total_tokens": null }));
+        assert_eq!(
+            result.expect_err("a null total is a decode failure, as before"),
+            "runtime/invalid_response"
+        );
+        assert_eq!(requests, 1);
     }
 
     #[test]
