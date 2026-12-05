@@ -330,11 +330,14 @@ marker against the kit's live log extract, and counts flat and canonical rows
 and first-final arrival-order decreases. It prints them and writes them to
 `evidence/fixture-inspection.json`. For a regrade, add `--read-only`: it prints
 the counts and writes nothing. `--out <file>` writes them instead to a new file
-under `%TEMP%` and outside the run folder, again with nothing written into the
-run folder. `--log` names one file of `<run>\data\logs\` and takes no file
+under `%TEMP%` and outside the run folder, with nothing written into the run
+folder. The two options are not taken together (`read_only_with_out`):
+`--read-only` writes nothing anywhere. `--log` names one file of `<run>\data\logs\` and takes no file
 elsewhere. Closed refusals: `no_run_logs_folder`, `no_run_log_file`,
 `log_outside_run_data_root`, `live_log_not_scanned`, `live_log_identity_mismatch`,
-`live_log_ambiguous`, `out_inside_run`, `out_exists`. The close of each launch is
+`live_log_ambiguous`, `extra_run_log` (the summary's rule on the two scans'
+archive counts, or more than one archived log in the folder now),
+`read_only_with_out`, `out_inside_run`, `out_exists`. The close of each launch is
 in `summary.json` (section 7, "Exit").
 
 A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
@@ -450,7 +453,7 @@ A check whose evidence is missing (no +120 s sample, no relaunch record or exit 
 
 Null means not measured, never zero: no jobs, no discards to take a share of, no runtime read, no log scan or no INFO lines, and no late insertion for the gap statistics. A run with no transcript has no staleness rate.
 
-**Failed jobs and tokens per lane** ([#614](https://github.com/Codeseys-Labs/audio-graph/issues/614), [#613](https://github.com/Codeseys-Labs/audio-graph/issues/613)). `projectionJobs` reads three lines of the live launch's log, `Projection job generation failed`, `Projection job apply failed` and `projection.job_tokens`. Their fields and closed codes are the app's, and arrive with [#727](https://github.com/Codeseys-Labs/audio-graph/pull/727). Per lane (`lanes.notes`, `lanes.graph`):
+**Failed jobs and tokens per lane** ([#614](https://github.com/Codeseys-Labs/audio-graph/issues/614), [#613](https://github.com/Codeseys-Labs/audio-graph/issues/613)). `projectionJobs` reads three lines of the live launch's log, `Projection job generation failed`, `Projection job apply failed` and `projection.job_tokens`. Their fields and closed codes are the app's, from [#727](https://github.com/Codeseys-Labs/audio-graph/pull/727): a build without that change writes no `projection.job_tokens` line and no cause fields. Per lane (`lanes.notes`, `lanes.graph`):
 
 - `generationFailures`: one row for each `error_code`, `phase`, `provider_code` and `status_class` seen together, with its count. `applyFailures` the same for `error_code`, `apply_cause` and `operation`.
 - `jobs`: `lines` (one per job), `byOutcome`, `calls`, `repair_calls`, `usage_reports`, and for each of the four token counts `sum`, `knownJobs` and `unknownJobs`. An `unknown` count is never added as zero; `sum` is null when no job had a number. `jobs` is null when the lane has no `projection.job_tokens` line.
@@ -517,7 +520,7 @@ jq -c 'select(.kind=="nameResult")' "$M"
 - `real_root_unchanged` is `true`.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
-Left on the machine by design: the run directory (data root with the run's app logs, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, the app writes no log files into `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
+Left on the machine by design: the run directory (data root with the run's app logs, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, a build that logs under the data root writes no log files into `%APPDATA%\audio-graph\logs\`. A build from before [#724](https://github.com/Codeseys-Labs/audio-graph/pull/724) leaves the run's log in that default folder, where deleting the run directory does not remove it. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
 
 ## 9. Changes since E1
 
@@ -2940,6 +2943,21 @@ function runLog(): string {
   // An app build that logs outside its data root leaves no such folder. The kit
   // does not look for its log anywhere else.
   if (!existsSync(folder)) unavailable("no_run_logs_folder");
+  // Where a path really lies, as it reads from `base`. A path that cannot be
+  // resolved is a closed reason: the error would name a local path.
+  const resolved = (path: string): string => {
+    try {
+      return realpathSync(path);
+    } catch {
+      unavailable("run_log_unreadable");
+    }
+  };
+  const liesAt = (base: string, path: string) => relative(base, path).replaceAll("\\", "/").toLowerCase();
+  // The folder must be the data root's own before anything in it is looked at,
+  // a count of its archived logs included.
+  const root = resolved(dataRoot);
+  const real = resolved(folder);
+  if (liesAt(root, real) !== LOG_FOLDER) unavailable("log_outside_run_data_root");
   const countArchived = () => {
     try {
       archivedLogs = readdirSync(folder).filter((name) => ARCHIVED_LOG.test(name)).length;
@@ -2950,9 +2968,9 @@ function runLog(): string {
   countArchived();
   const path = join(folder, LOG_NAME);
   if (!existsSync(path)) unavailable("no_run_log_file");
-  // Neither the folder nor the log may be a link that leads somewhere else.
-  const lies = relative(realpathSync(dataRoot), realpathSync(path)).replaceAll("\\", "/").toLowerCase();
-  if (lies !== `${LOG_FOLDER}/${LOG_NAME}`) unavailable("log_outside_run_data_root");
+  // Nor may the log be a link that leads elsewhere. The folder's count stands
+  // from here on, whatever happens to the log.
+  if (liesAt(real, resolved(path)) !== LOG_NAME) unavailable("log_outside_run_data_root");
   let text = "";
   try {
     text = readFileSync(path, "utf-8");

@@ -193,9 +193,9 @@ class ScheduleTests(unittest.TestCase):
         shown = subprocess.run([sys.executable, "-B", "-W", "error", str(SCRIPT), "--help"],
                                capture_output=True, text=True, timeout=60, check=True).stdout
         text = " ".join(shown.split())
-        self.assertIn("inspect: write nothing, print the counts only", text)
+        self.assertIn("inspect: write nothing anywhere, print the counts only; refused with --out", text)
         self.assertIn("--out OUT", text)
-        self.assertIn("outside the run folder, and nothing into the run folder", text)
+        self.assertIn("outside the run folder; nothing is written into the run folder; refused with --read-only", text)
 
     def test_final_event_rule_matches_the_app(self):
         for event in ({"is_final": True}, {"end_of_turn": True}, {"stability": "final"},
@@ -358,6 +358,58 @@ class InspectTests(unittest.TestCase):
             link_folder(elsewhere, run / "data" / "logs")
             with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
                 fixture.inspect_saved(run, read_only=True)
+
+    def test_a_run_the_summary_rejects_is_refused(self):
+        def archives(count):
+            logs = {"audio-graph.log": RELAUNCH_LOG}
+            for day in range(1, count + 1):
+                logs[f"audio-graph-2026010{day}-000000.log"] = LIVE_LOG if day == 1 else RELAUNCH_LOG
+            return logs
+
+        def inspect(tmp, folder, live, relaunch):
+            scan = LIVE_SCAN if live is None else {**LIVE_SCAN, "archivedLogs": live}
+            run = saved_run(tmp, archives(folder), scan)
+            if relaunch is not None:
+                (run / "evidence" / "log-relaunch.json").write_text(json.dumps({"archivedLogs": relaunch}), encoding="utf-8")
+            before = snapshot(run)
+            try:
+                return fixture.inspect_saved(run, read_only=True)
+            finally:
+                self.assertEqual(snapshot(run), before)
+
+        # The summary's rule on the two scans' counts, and the folder as it is now.
+        for folder, live, relaunch in ((1, 0, 1), (1, 0, 0), (1, 0, None), (1, None, None)):
+            with self.subTest(folder=folder, live=live, relaunch=relaunch), TemporaryDirectory() as tmp:
+                self.assertEqual(inspect(tmp, folder, live, relaunch), COUNTS)
+        for folder, live, relaunch in ((1, 1, 1), (1, 1, None), (1, 0, 2), (2, 0, 1), (2, None, None)):
+            with self.subTest(folder=folder, live=live, relaunch=relaunch), TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "^extra_run_log$"):
+                    inspect(tmp, folder, live, relaunch)
+
+    def test_a_named_log_that_is_not_a_file_has_a_closed_reason(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            (run / "data" / "logs" / "audio-graph-folder").mkdir()
+            for name in ("audio-graph-missing.log", "audio-graph-folder"):
+                with self.subTest(name=name):
+                    done = subprocess.run([sys.executable, "-B", str(SCRIPT), "inspect", "--run", str(run), "--read-only",
+                                           "--log", str(run / "data" / "logs" / name)], capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(json.loads(done.stdout), {"ok": False, "reason": "no_run_log_file"})
+
+    def test_read_only_with_out_is_refused_and_nothing_is_written(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            before = snapshot(run)
+            out = Path(tmp) / "report.json"
+            done = subprocess.run([sys.executable, "-B", str(SCRIPT), "inspect", "--run", str(run), "--read-only",
+                                   "--out", str(out)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual(json.loads(done.stdout), {"ok": False, "reason": "read_only_with_out"})
+            with self.assertRaisesRegex(ValueError, "^read_only_with_out$"):
+                fixture.inspect_saved(run, read_only=True, out=out)
+            self.assertFalse(out.exists())
+            self.assertEqual(snapshot(run), before)
 
     def test_a_run_without_its_own_logs_has_a_closed_reason(self):
         cases = ((False, LIVE_SCAN, "no_run_logs_folder"), ({}, LIVE_SCAN, "no_run_log_file"),
