@@ -3084,6 +3084,139 @@ const latencyLane = ({ lines, keys }: { lines: number; keys: Map<string, number[
   lines,
   keys: Object.fromEntries([...keys].sort(([x], [y]) => x.localeCompare(y)).map(([key, values]) => [key, rankStats(values)])),
 };
+// What a failed Notes or Graph job says it failed on, and what each job spent
+// (#614, #613). Three lines, each a fixed list of `key=value` fields in a fixed
+// order. A line is read whole or not at all: one that is not exactly that is
+// counted under a finding code, and nothing else is taken from it.
+const LANES = ["notes", "graph"];
+const GENERATION_CAUSES = ["route_refused", "client_unavailable", "client_refused", "request_build_failed",
+  "prompt_build_failed", "provider_call_failed", "local_engine_failed", "completion_truncated", "completion_refused",
+  "completion_failed", "completion_transport_lost", "repair_prompt_failed", "repair_exhausted", "draft_unusable",
+  "executor_unavailable", "executor_mismatch"];
+const CALL_PHASES = ["draft", "repair", "none"];
+const PROVIDER_CODES = ["rate_limited", "network_unreachable", "timeout", "provider_unavailable", "protocol_error",
+  "invalid_response", "request_rejected", "credential_rejected", "credential_expired", "permission_denied",
+  "invalid_configuration", "capacity_exhausted", "policy_blocked", "unsupported", "cancelled", "internal",
+  "credential_store", "none"];
+const STATUS_CLASSES = ["redirect", "client_error", "server_error", "none"];
+const APPLY_CODES = ["patch_apply_failed", "rotation_in_progress", "session_mismatch", "patch_basis_mismatch",
+  "save_notes_failed", "save_graph_failed", "projection_save_confirmation_pending", "projection_storage_full",
+  "projection_invalid_history", "projection_commit_refused", "projection_uncommitted_attempt",
+  "projection_write_failed", "event_writer_unavailable", "event_enqueue_failed", "session_changed_during_apply"];
+const APPLY_CAUSES = ["wrong_kind", "stale_sequence", "graph_operation_in_notes_patch", "note_operation_in_graph_patch",
+  "unsupported_operation", "missing_edge_endpoint", "missing_graph_node", "missing_graph_edge",
+  "invalid_edge_weight_delta", "merge_into_self", "split_too_few_nodes", "split_reuses_node_id", "invalid_split",
+  "missing_note_to_reorder", "missing_reorder_anchor", "missing_note", "missing_note_block",
+  "note_text_anchor_missing", "note_text_anchor_ambiguous", "none"];
+const APPLY_OPERATIONS = ["upsert_graph_edge", "invalidate_graph_node", "invalidate_graph_edge", "strengthen_graph_edge",
+  "weaken_graph_edge", "merge_graph_nodes", "split_graph_node", "reorder_note", "upsert_note_block", "invalidate_note",
+  "invalidate_note_block", "replace_note_text", "other", "none"];
+const JOB_OUTCOMES = ["accepted", "superseded", "stale_before_prompt", "stale_at_apply", "generation_failed", "apply_failed"];
+const TOKEN_COUNTS = ["input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"];
+const CALL_COUNTS = ["calls", "repair_calls", "usage_reports"];
+type FieldRule = [string, string[] | "count" | "count_or_unknown"];
+type JobLine = "generation" | "apply" | "tokens";
+const JOB_LINES: { line: JobLine; mark: string; fields: FieldRule[] }[] = [
+  { line: "generation", mark: "Projection job generation failed", fields: [["lane", LANES],
+    ["error_code", GENERATION_CAUSES], ["phase", CALL_PHASES], ["provider_code", PROVIDER_CODES],
+    ["status_class", STATUS_CLASSES]] },
+  { line: "apply", mark: "Projection job apply failed", fields: [["lane", LANES], ["error_code", APPLY_CODES],
+    ["apply_cause", APPLY_CAUSES], ["operation", APPLY_OPERATIONS]] },
+  { line: "tokens", mark: "projection.job_tokens", fields: [["lane", LANES], ["outcome", JOB_OUTCOMES],
+    ...CALL_COUNTS.map((name): FieldRule => [name, "count"]),
+    ...TOKEN_COUNTS.map((name): FieldRule => [name, "count_or_unknown"])] },
+];
+// Any line that shows a projection job ran, in this build's form or an older one.
+const JOB_EVIDENCE = /^(Projection job |projection\.job_tokens|projection\.coverage_latency |Projection stale discard )/;
+const COUNT = /^(0|[1-9]\d{0,14})$/;
+const jobLines: Record<JobLine, number> = { generation: 0, apply: 0, tokens: 0 };
+let jobsInLog = false;
+const jobFindings = new Map<string, number>();
+const generationRows = new Map<string, number>();
+const applyRows = new Map<string, number>();
+const jobTotals = Object.fromEntries(LANES.map((lane) => [lane, {
+  lines: 0,
+  byOutcome: Object.fromEntries(JOB_OUTCOMES.map((outcome) => [outcome, 0])),
+  calls: Object.fromEntries(CALL_COUNTS.map((name) => [name, 0])),
+  tokens: Object.fromEntries(TOKEN_COUNTS.map((name) => [name, { sum: 0, knownJobs: 0, unknownJobs: 0 }])),
+}]));
+/** The first way the fields are not the fixed ones, as [finding, field], or null. */
+function jobFinding(pairs: [string, string][], rules: FieldRule[]): [string, string] | null {
+  const names = pairs.map(([name]) => name);
+  const missing = rules.find(([name]) => !names.includes(name));
+  if (missing) return ["missing_field", missing[0]];
+  // Anything beside the fixed fields: an added or repeated field, or loose text.
+  if (pairs.length !== rules.length) return ["unexpected_text", "none"];
+  const moved = rules.find(([name], i) => names[i] !== name);
+  if (moved) return ["field_order", moved[0]];
+  const unlisted = rules.find(([, rule], i) => {
+    const value = pairs[i][1];
+    if (rule === "count") return !COUNT.test(value);
+    if (rule === "count_or_unknown") return value !== "unknown" && !COUNT.test(value);
+    return !rule.includes(value);
+  });
+  return unlisted ? ["unlisted_value", unlisted[0]] : null;
+}
+function countJobLine(msg: string) {
+  const known = JOB_LINES.find(({ mark }) => msg.startsWith(mark));
+  if (!known) return;
+  const { line, mark, fields } = known;
+  jobLines[line] += 1;
+  const rest = msg.slice(mark.length);
+  const pairs = rest.split(" ").slice(1).map((entry): [string, string] => {
+    const at = entry.indexOf("=");
+    return at < 0 ? ["", entry] : [entry.slice(0, at), entry.slice(at + 1)];
+  });
+  const finding = rest.startsWith(" ") || rest === "" ? jobFinding(pairs, fields) : ["unexpected_text", "none"];
+  if (finding) {
+    const lane = pairs.find(([name]) => name === "lane")?.[1] ?? "";
+    const key = [line, LANES.includes(lane) ? lane : "unknown", ...finding].join(" ");
+    jobFindings.set(key, (jobFindings.get(key) ?? 0) + 1);
+    return;
+  }
+  const values = pairs.map(([, value]) => value);
+  if (line !== "tokens") {
+    const rows = line === "generation" ? generationRows : applyRows;
+    const key = values.join(" ");
+    rows.set(key, (rows.get(key) ?? 0) + 1);
+    return;
+  }
+  const [lane, outcome] = values;
+  const total = jobTotals[lane];
+  total.lines += 1;
+  total.byOutcome[outcome] += 1;
+  fields.forEach(([name], i) => {
+    if (CALL_COUNTS.includes(name)) total.calls[name] += Number(values[i]);
+    if (!TOKEN_COUNTS.includes(name)) return;
+    // An unknown count is counted as a job without one, never as zero tokens.
+    if (values[i] === "unknown") total.tokens[name].unknownJobs += 1;
+    else {
+      total.tokens[name].knownJobs += 1;
+      total.tokens[name].sum += Number(values[i]);
+    }
+  });
+}
+/** The rows of one lane, named by the line's own fields. */
+const failureRows = (rows: Map<string, number>, line: JobLine, lane: string) => {
+  const names = JOB_LINES.find((known) => known.line === line)!.fields.map(([name]) => name);
+  return [...rows].sort(([x], [y]) => x.localeCompare(y)).flatMap(([key, count]) => {
+    const values = key.split(" ");
+    return values[0] === lane ? [{ ...Object.fromEntries(names.slice(1).map((name, i) => [name, values[i + 1]])), count }] : [];
+  });
+};
+/** A lane with no job_tokens line has no job counts: not measured, never zero. */
+function jobLane(lane: string) {
+  const { lines, byOutcome, calls, tokens } = jobTotals[lane];
+  return {
+    generationFailures: failureRows(generationRows, "generation", lane),
+    applyFailures: failureRows(applyRows, "apply", lane),
+    jobs: lines === 0 ? null : {
+      lines, byOutcome, ...calls,
+      // A sum of no known count is null, not zero.
+      tokens: Object.fromEntries(Object.entries(tokens).map(([name, t]) => [name, { ...t, sum: t.knownJobs === 0 ? null : t.sum }])),
+    },
+  };
+}
 const levels: Record<string, number> = {};
 const problems: Record<string, number> = {};
 const codes: Record<string, number> = {};
@@ -3126,6 +3259,8 @@ for (const raw of content.split(/\r?\n/)) {
   if (!m) continue;
   const [, day, time, level, target, msg] = m;
   if (msg.startsWith(LATENCY_MARK)) countLatency(msg);
+  jobsInLog ||= JOB_EVIDENCE.test(msg);
+  countJobLine(msg);
   const atMs = new Date(`${day}T${time}`).getTime();
   firstMs ??= atMs;
   bump(levels, level);
@@ -3227,10 +3362,19 @@ const staleDiscards = {
 // Null means no such line, as from an app build without it: not measured, never zero.
 const coverageLatency = latencyLines === 0 ? null
   : { malformed: latencyMalformed, notes: latencyLane(latency.notes), graph: latencyLane(latency.graph) };
+const projectionJobs = {
+  jobsInLog,
+  lines: jobLines,
+  findings: [...jobFindings].sort(([x], [y]) => x.localeCompare(y)).map(([key, count]) => {
+    const [line, lane, finding, field] = key.split(" ");
+    return { line, lane, finding, field, count };
+  }),
+  lanes: Object.fromEntries(LANES.map((lane) => [lane, jobLane(lane)])),
+};
 console.log(JSON.stringify({ archivedLogs, levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
   projectionProblemsBefore, projectionProblemsAfter, projectionStop: { codes: projectionCodes, unknown: unknownProjectionCodes },
-  exit, captureFlow, staleDiscards, coverageLatency }, null, 2));
+  exit, captureFlow, staleDiscards, coverageLatency, projectionJobs }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -3570,6 +3714,23 @@ const gOk =
   g.graphLensCounts.nodes === e.materializedNodes &&
   Object.values(sameAfterRelaunch ?? {}).every(Boolean);
 
+// Failed projection jobs and what each job spent (#614, #613), from the live
+// launch's log. Reported, never part of a check. `format` says whether every
+// such line had the fixed shape; `tokens` whether the job_tokens lines could be
+// read, and is not_testable when the log has none (an older app build, or a
+// saved level without INFO).
+function projectionJobsOf(log: Rec | null) {
+  const jobs = log?.projectionJobs;
+  if (!jobs) return null;
+  const lines = Object.values(jobs.lines as Record<string, number>).reduce((s, n) => s + n, 0);
+  const findings = jobs.findings as { line: string }[];
+  return {
+    format: findings.length > 0 ? "fail" : lines === 0 ? "not_testable" : "pass",
+    tokens: jobs.lines.tokens === 0 ? "not_testable" : findings.some((f) => f.line === "tokens") ? "fail" : "pass",
+    ...jobs,
+  };
+}
+
 // Exit: the app's fixed close codes, per launch. Graded with check g.
 // Every step lib.rs registers with save_step. A failed one is lost user data.
 const SAVE_STEPS = ["transcript_writer", "transcript_event_writer", "projection_event_writer", "graph_save", "finalize"];
@@ -3741,6 +3902,8 @@ console.log(
       archivedLogs,
       // The live launch's projection coverage latency. Reported, never graded.
       coverageLatency: logLive?.coverageLatency ?? null,
+      // The live launch's failed projection jobs and token counts. Reported.
+      projectionJobs: projectionJobsOf(logLive),
       exit,
       checks: {
         a: {
