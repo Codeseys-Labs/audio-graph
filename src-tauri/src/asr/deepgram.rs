@@ -2285,7 +2285,7 @@ fn f32_to_i16_le_bytes(samples: &[f32]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) use tests::reconnect_transcript_fixture;
+pub(crate) use tests::{late_transcript_fixture, reconnect_transcript_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -2343,44 +2343,103 @@ mod tests {
         server.await.unwrap();
     }
 
+    fn result(start: f64, is_final: bool, token: u8) -> ws_fixture::ServerStep {
+        timed_result(start, 0.25, is_final, token)
+    }
+
+    fn timed_result(
+        start: f64,
+        duration: f64,
+        is_final: bool,
+        token: u8,
+    ) -> ws_fixture::ServerStep {
+        ws_fixture::ServerStep::send_text(
+            serde_json::json!({
+                "type":"Results", "is_final":is_final, "start":start, "duration":duration,
+                "channel":{"alternatives":[{"transcript":token.to_string(),"words":[{
+                    "word":token.to_string(), "start":start, "end":start+duration, "speaker":0
+                }]}]}
+            })
+            .to_string(),
+        )
+    }
+
+    pub(crate) async fn late_transcript_fixture(reconnect: bool) -> Vec<DeepgramEvent> {
+        // Distinct finals, with the earlier speech finalized last. On the
+        // second socket also send an interim that the past-range rule promotes.
+        let first = vec![
+            // Monotone wire starts. The interim touches the first final, so
+            // the 50 ms past-range margin delays its promotion until 17 s.
+            timed_result(13.23, 3.02, false, 5),
+            result(16.25, true, 6),
+            result(17., true, 7),
+            // Two genuine finals in reverse media order, without an interim.
+            result(26.25, true, 2),
+            result(23.23, true, 1),
+        ];
+        let next = reconnect.then(|| {
+            vec![
+                result(23.23, false, 3),
+                result(26.25, true, 4),
+                result(23.23, true, 3),
+            ]
+        });
+        run_transcript_fixture(28, first, next, if reconnect { 6 } else { 4 }).await
+    }
+
     /// Two sockets each start their provider clock at zero. The first carries
     /// two seconds of PCM, including silence after its last result.
     pub(crate) async fn reconnect_transcript_fixture() -> Vec<DeepgramEvent> {
+        run_transcript_fixture(
+            2,
+            vec![
+                result(0., false, 1),
+                result(0., true, 1),
+                result(1., true, 2),
+                result(1.71875, false, 5),
+            ],
+            Some(vec![
+                result(0., false, 3),
+                result(0., true, 3),
+                result(0.5, true, 4),
+            ]),
+            4,
+        )
+        .await
+    }
+
+    async fn run_transcript_fixture(
+        first_seconds: usize,
+        initial_results: Vec<ws_fixture::ServerStep>,
+        next_results: Option<Vec<ws_fixture::ServerStep>>,
+        final_count: usize,
+    ) -> Vec<DeepgramEvent> {
         use ws_fixture::ServerStep;
-        fn result(start: f64, is_final: bool, token: u8) -> ServerStep {
-            ServerStep::send_text(
-                serde_json::json!({
-                    "type":"Results", "is_final":is_final, "start":start, "duration":0.25,
-                    "channel":{"alternatives":[{"transcript":token.to_string(),"words":[{
-                        "word":token.to_string(), "start":start, "end":start+0.25, "speaker":0
-                    }]}]}
-                })
-                .to_string(),
-            )
+        let pcm = vec![0; first_seconds * 32000];
+        let mut initial_steps = vec![ServerStep::expect_binary(pcm.clone())];
+        initial_steps.extend(initial_results);
+        if next_results.is_none() {
+            initial_steps.push(ServerStep::expect_binary(Vec::new()));
         }
-        let (initial, first) = ws_fixture::spawn_scripted_server(vec![
-            ServerStep::expect_binary(vec![0; 64000]),
-            result(0., false, 1),
-            result(0., true, 1),
-            result(1., true, 2),
-            result(1.71875, false, 5),
-            ServerStep::send_close(),
-        ])
-        .await;
-        let (next, second) = ws_fixture::spawn_scripted_server(vec![
-            ServerStep::expect_binary(vec![0; 32000]),
-            result(0., false, 3),
-            result(0., true, 3),
-            result(0.5, true, 4),
-            ServerStep::expect_binary(Vec::new()),
-            ServerStep::send_close(),
-        ])
-        .await;
+        initial_steps.push(ServerStep::send_close());
+        let (initial, first) = ws_fixture::spawn_scripted_server(initial_steps).await;
+        let (next, second) = if let Some(results) = next_results {
+            let mut steps = vec![ServerStep::expect_binary(pcm.clone())];
+            steps.extend(results);
+            steps.extend([
+                ServerStep::expect_binary(Vec::new()),
+                ServerStep::send_close(),
+            ]);
+            let (url, server) = ws_fixture::spawn_scripted_server(steps).await;
+            (Some(url), Some(server))
+        } else {
+            (None, None)
+        };
         let (writer, reader) = ws_fixture::connect_client(&initial).await.split();
         let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = crossbeam_channel::unbounded();
         let pending_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        audio_tx.send(AudioCmd::Chunk(vec![0; 64000])).unwrap();
+        audio_tx.send(AudioCmd::Chunk(pcm.clone())).unwrap();
         let worker = tokio::spawn(session_task_with_backoff(
             DeepgramSessionCtx {
                 writer,
@@ -2393,7 +2452,7 @@ mod tests {
                 disconnected_emitted: Arc::new(AtomicBool::new(false)),
                 pending_chunks: pending_chunks.clone(),
                 reconnect_opener: Some(Arc::new(move |_| {
-                    let url = next.clone();
+                    let url = next.clone().expect("unexpected reconnect");
                     Box::pin(async move { Ok(ws_fixture::connect_client(&url).await.split()) })
                 })),
                 run_io_entries: None,
@@ -2403,11 +2462,11 @@ mod tests {
         ));
         let mut events = Vec::new();
         let mut finals = 0;
-        while finals < 4 {
+        while finals < final_count {
             let event = recv_event(&event_rx, Duration::from_secs(3)).await;
             if matches!(event, DeepgramEvent::Reconnecting { .. }) {
                 pending_chunks.fetch_add(1, Ordering::Relaxed);
-                audio_tx.send(AudioCmd::Chunk(vec![0; 32000])).unwrap();
+                audio_tx.send(AudioCmd::Chunk(pcm.clone())).unwrap();
             }
             finals += usize::from(matches!(
                 event,
@@ -2418,7 +2477,9 @@ mod tests {
         audio_tx.send(AudioCmd::Stop).unwrap();
         worker.await.unwrap();
         first.await.unwrap();
-        second.await.unwrap();
+        if let Some(second) = second {
+            second.await.unwrap();
+        }
         events.extend(event_rx.try_iter());
         events
     }

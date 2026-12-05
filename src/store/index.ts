@@ -619,6 +619,9 @@ function asrRevisionToTranscriptSegment(
 ): TranscriptSegment {
   return {
     id: revision.span_id,
+    ...(revision.transcript_segment_id && {
+      transcript_segment_id: revision.transcript_segment_id,
+    }),
     source_id: revision.source_id,
     speaker_id: revision.speaker_id ?? null,
     speaker_label: revision.speaker_label ?? null,

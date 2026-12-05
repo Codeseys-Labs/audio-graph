@@ -602,11 +602,11 @@ pub(crate) mod test_support {
                 .unwrap()
                 .apply_event(event.clone())
                 .expect("accept the turn");
-            state
-                .transcript_buffer
-                .write()
-                .unwrap()
-                .push_back(segment.clone());
+            state.projection_runtime_handle().publish_transcript_row(
+                &state.transcript_buffer,
+                segment.clone(),
+                event.clone(),
+            );
         }
         let mut speakers =
             SpeakerTimeline::replay(session_id, turns.iter().map(|(_, _, span)| span.clone()))

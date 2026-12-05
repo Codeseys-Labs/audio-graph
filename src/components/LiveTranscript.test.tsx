@@ -96,7 +96,12 @@ function resetStore(
 
 function makeSegments(count: number, prefix = "seg"): TranscriptSegment[] {
   return Array.from({ length: count }, (_, i) =>
-    segment({ id: `${prefix}-${i}`, text: `line ${i}`, start_time: i }),
+    segment({
+      id: `${prefix}-${i}`,
+      text: `line ${i}`,
+      start_time: i,
+      end_time: i + 1,
+    }),
   );
 }
 
@@ -457,6 +462,72 @@ describe("LiveTranscript", () => {
       ).toBeEnabled();
     });
 
+    it("windows by speech time when a transcript event arrives late", () => {
+      const rows = makeSegments(200);
+      resetStore({ transcriptSegments: rows });
+      const { container } = render(<LiveTranscript />);
+      act(() => {
+        useAudioGraphStore
+          .getState()
+          .addTranscriptSegment(
+            segment({ id: "late", start_time: 0.5, end_time: 0.75 }),
+          );
+      });
+      expect(mountedSegmentIds(container)).toEqual([
+        "late",
+        ...rows.slice(1).map((r) => r.id),
+      ]);
+      fireEvent.click(
+        screen.getByRole("button", { name: /show 1 earlier segment/i }),
+      );
+      expect(mountedSegmentIds(container).slice(0, 3)).toEqual([
+        "seg-0",
+        "late",
+        "seg-1",
+      ]);
+      expect(useAudioGraphStore.getState().transcriptSegments.at(-1)?.id).toBe(
+        "late",
+      );
+    });
+
+    it("breaks simultaneous turn ties by the persisted ID before and after reload", () => {
+      resetStore({ asrSpanRevisions: [] });
+      const { container } = render(<LiveTranscript />);
+      act(() => {
+        const store = useAudioGraphStore.getState();
+        for (const [spanId, id] of [
+          ["span-1", "2"],
+          ["span-2", "1"],
+        ]) {
+          store.addAsrSpanRevision(
+            transcriptEvent(2, {
+              span_id: spanId,
+              transcript_segment_id: id,
+              text: id,
+            }),
+          );
+          store.addTranscriptSegment(segment({ id, text: id }));
+        }
+      });
+      expect(mountedSegmentIds(container)).toEqual(["span-2", "span-1"]);
+      const saved = cleanupAndRender([
+        segment({ id: "2", text: "2" }),
+        segment({ id: "1", text: "1" }),
+      ]);
+      expect(mountedSegmentIds(saved.container)).toEqual(["1", "2"]);
+    });
+
+    it("breaks simultaneous turn ties by source before the persisted ID", () => {
+      // Two sources speak over the same interval. The Rust readers order by
+      // start, end, source, then id; an id-only tie-break would put "a"
+      // (source "system") ahead of "b" (source "mic").
+      const saved = cleanupAndRender([
+        segment({ id: "a", text: "a", source_id: "system" }),
+        segment({ id: "b", text: "b", source_id: "mic" }),
+      ]);
+      expect(mountedSegmentIds(saved.container)).toEqual(["b", "a"]);
+    });
+
     it("shows no notice when everything fits in the window", () => {
       resetStore({ transcriptSegments: makeSegments(200) });
       render(<LiveTranscript />);
@@ -560,7 +631,12 @@ describe("LiveTranscript", () => {
         useAudioGraphStore.setState({
           transcriptSegments: [
             ...makeSegments(250),
-            segment({ id: "seg-250", text: "line 250" }),
+            segment({
+              id: "seg-250",
+              text: "line 250",
+              start_time: 250,
+              end_time: 251,
+            }),
           ],
         });
       });
@@ -689,6 +765,30 @@ describe("LiveTranscript", () => {
       expect(mountedSegmentIds(container)).toHaveLength(201);
     });
 
+    it("keeps the expanded window when the oldest arrival sorts last and is evicted", () => {
+      const rows = makeSegments(500);
+      rows[0] = { ...rows[0], start_time: 900, end_time: 901 };
+      resetStore({ transcriptSegments: rows });
+      const { container } = render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      const before = mountedSegmentIds(container);
+      expect(before).toHaveLength(400);
+      expect(before.at(-1)).toBe("seg-0");
+      act(() => {
+        useAudioGraphStore
+          .getState()
+          .addTranscriptSegment(
+            segment({ id: "500", start_time: 500, end_time: 501 }),
+          );
+      });
+      expect(mountedSegmentIds(container)).toEqual([
+        ...before.slice(0, -1),
+        "500",
+      ]);
+    });
+
     it("keeps a mounted segment in place when the store evicts the oldest at its 500 cap", () => {
       resetStore({ transcriptSegments: makeSegments(500) });
       const { container } = render(<LiveTranscript />);
@@ -707,9 +807,14 @@ describe("LiveTranscript", () => {
       const before = rowTop(container, "seg-125");
       const scrollBefore = log.scrollTop;
       act(() => {
-        useAudioGraphStore
-          .getState()
-          .addTranscriptSegment(segment({ id: "seg-500", text: "line 500" }));
+        useAudioGraphStore.getState().addTranscriptSegment(
+          segment({
+            id: "seg-500",
+            text: "line 500",
+            start_time: 500,
+            end_time: 501,
+          }),
+        );
       });
       // The real store evicted exactly segment 0.
       const stored = useAudioGraphStore.getState().transcriptSegments;
