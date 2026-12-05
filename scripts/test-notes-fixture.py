@@ -134,5 +134,14 @@ class ScheduleTests(unittest.TestCase):
             self.assertIn(b"closeTail", log.read_bytes())
 
 
+    def test_final_event_rule_matches_the_app(self):
+        for event in ({"is_final": True}, {"end_of_turn": True}, {"stability": "final"},
+                      {"is_final": False, "end_of_turn": False, "stability": "final"}):
+            self.assertTrue(fixture.is_final_event(event), event)
+        for event in ({}, {"is_final": False}, {"stability": "interim"},
+                      {"is_final": False, "end_of_turn": False, "stability": "stable"}):
+            self.assertFalse(fixture.is_final_event(event), event)
+
+
 if __name__ == "__main__":
     unittest.main()

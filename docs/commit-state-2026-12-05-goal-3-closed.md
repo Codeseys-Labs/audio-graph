@@ -61,7 +61,7 @@ Dated decisions still ahead: ADR-0056's freeze check fails from 2027-02-01 unles
 - **Output device.** `RS_OUTPUT_ENDPOINT` points a run at an output device that is not the system default; the default is then never lowered, muted or changed, and a monitor checks that. The runbook section is "Optional non-default render endpoint". Tests with fake devices are in `scripts/real-session-audio.test.mjs`.
 - **Rehearsal audio.** `scripts/notes-fixture.py` builds the two-voice rehearsal from `scripts/notes-fixture-dialogue.txt` with local speech voices; the audio and its timing data are never committed. `RS_AUDIO_SOURCE=notes_fixture` in `reconnect` mode uses it.
 - **Forced reconnect.** `reconnect` mode, test builds only.
-- **Nothing is kept.** Run folders live under the temporary directory and are removed once their report has merged. Kit folders live there too and can be cleaned at any time: the podcast cut is downloaded again when needed, and the rehearsal is rebuilt by the generator.
+- **Nothing is kept for long.** Run folders and kit folders live under the temporary directory. A run folder, and the kit folder its audio came from, stay until that run's report has merged and its regrade is finished: the rehearsal's schedule check reads the kit's audio metadata. After that both are removed. A later run starts from a new kit: the podcast cut is downloaded again, and the rehearsal is rebuilt by the generator.
 
 ## Review record
 

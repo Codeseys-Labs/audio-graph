@@ -163,6 +163,11 @@ def verify(kit):
     return {"sha256": meta["sha256"], "dialogue_sha256": meta["dialogue_sha256"], "length_s": length, "commitment_counts": counts, "clip_seconds": [round(x, 3) for x in speaking], "clip_share_pct": [round(100*x/sum(speaking), 2) for x in speaking], "slots": len(meta["slots"])}
 
 
+def is_final_event(event):
+    """The app's rule for a final transcript event (`projection_event_is_eligible`)."""
+    return bool(event.get("is_final") or event.get("end_of_turn") or event.get("stability") == "final")
+
+
 def read_events(run, state):
     sid = state["sessionId"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid), "invalid_session_identity")
@@ -175,14 +180,16 @@ def read_events(run, state):
             record = json.loads(m[2])
             require(record["sequence"] == seq, "invalid_sequence")
             e = record["payload"]
-            latest[e["span_id"]] = {k: e.get(k) for k in ("span_id", "speaker_id", "start_time", "end_time", "is_final", "text")}
+            row = {k: e.get(k) for k in ("span_id", "speaker_id", "start_time", "end_time", "is_final", "text")}
+            row["is_final"] = is_final_event(e)
+            latest[e["span_id"]] = row
     return [e for e in latest.values() if e["is_final"]]
 
 
 def inspect_saved(run, log):
     """Only counts from the retained test root and the live launch's log."""
     run = outside(run)
-    state = json.loads((run / "private" / "state.json").read_text())
+    state = json.loads((run / "private" / "state.json").read_text(encoding="utf-8"))
     sid = state["sessionId"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid), "invalid_session_identity")
     stream = run / "data" / "transcripts" / (sid + ".events.jsonl")
@@ -196,7 +203,7 @@ def inspect_saved(run, log):
             event = record["payload"]
             span = event["span_id"]
             latest[span] = event["revision_number"]
-            if event["is_final"] or event["stability"] == "final":
+            if is_final_event(event):
                 first_finals.setdefault(span, event["start_time"])
     starts = list(first_finals.values())
     flat = run / "data" / "transcripts" / (sid + ".jsonl")
@@ -221,7 +228,7 @@ def inspect_saved(run, log):
                 counts["shutdown_begin"] += 1
             elif re.fullmatch(r"Graceful shutdown: transcript writer flushed=(?:true|false)", msg):
                 counts["transcript_writer_flush"] += 1
-    expected = json.loads((run / "evidence" / "log-live.json").read_text())
+    expected = json.loads((run / "evidence" / "log-live.json").read_text(encoding="utf-8"))
     require(markers == expected["forcedReconnects"] == 1 and dict(level_counts) == expected["levels"], "live_log_identity_mismatch")
     results = {"flat_rows": flat_rows, "canonical_spans": len(latest), "first_final_spans": len(starts),
       "first_final_arrival_backward_starts": sum(b < a for a, b in zip(starts, starts[1:])), "close_info_counts": counts}
@@ -310,14 +317,14 @@ def fit_boundary(recorded_s, capture_start_s, band, clock):
 def coverage(kit, run, read_only=False):
     verify(kit)
     run = outside(run)
-    meta = json.loads((kit / "audio" / "notes-fixture-metadata.json").read_text())
-    summary = json.loads((run / "evidence" / "summary.json").read_text())
+    meta = json.loads((kit / "audio" / "notes-fixture-metadata.json").read_text(encoding="utf-8"))
+    summary = json.loads((run / "evidence" / "summary.json").read_text(encoding="utf-8"))
     require(summary["run"]["audio_fixture_sha256"] == meta["sha256"], "run_fixture_hash_mismatch")
-    rows = [json.loads(line) for line in (run / "evidence" / "metrics.jsonl").read_text().splitlines()]
+    rows = [json.loads(line) for line in (run / "evidence" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     c = summary["checks"]["c"]["notesSpeakerRefs"]["corpus"]
     start, end = c["audioCaptureFromS"], c["audioCaptureToS"]
     drop = next(r["sinceStartS"] for r in rows if r["kind"] == "forcedReconnect") + start
-    state = json.loads((run / "private" / "state.json").read_text())
+    state = json.loads((run / "private" / "state.json").read_text(encoding="utf-8"))
     targets = sorted(state["renameTargets"], key=lambda t: t["slot"])
     require([t["slot"] for t in targets] == [0, 1], "missing_rename_targets")
     events = read_events(run, state)
@@ -349,8 +356,8 @@ def coverage(kit, run, read_only=False):
     coverage_path = run / "private" / "corpus-coverage.json"
     corpus_path = run / "evidence" / "fixture-corpus.json"
     if read_only:
-        require(json.loads(coverage_path.read_text()) == out, "saved_coverage_mismatch")
-        saved = json.loads(corpus_path.read_text())
+        require(json.loads(coverage_path.read_text(encoding="utf-8")) == out, "saved_coverage_mismatch")
+        saved = json.loads(corpus_path.read_text(encoding="utf-8"))
         require(all(saved[k] == result[k] for k in ("counts_by_run_label", "coverage", "role_match_unique_fourgrams")), "saved_corpus_mismatch")
     else:
         coverage_path.write_text(json.dumps(out), encoding="utf-8")
