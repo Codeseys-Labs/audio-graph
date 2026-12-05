@@ -127,7 +127,10 @@ function installBackend(initial: SessionSpeakerCluster[]) {
     promise: Promise<unknown>;
     resolve: (value: unknown) => void;
   } | null = null;
+  let listGate: Promise<void> | undefined;
+  let releaseList: (() => void) | undefined;
   let mutError: string | null = null;
+  let successfulCallsBeforeFailure = 0;
   let listError: string | null = null;
 
   mockedInvoke.mockImplementation(async (cmd: unknown, args?: unknown) => {
@@ -136,10 +139,21 @@ function installBackend(initial: SessionSpeakerCluster[]) {
       args: (args ?? {}) as Record<string, unknown>,
     };
     calls.push(record);
+    if (cmd !== "list_session_speaker_clusters") {
+      if (held) await held.promise;
+      if (mutError !== null && successfulCallsBeforeFailure-- === 0) {
+        const message = mutError;
+        mutError = null;
+        throw new Error(message);
+      }
+    }
     switch (cmd) {
-      case "list_session_speaker_clusters":
+      case "list_session_speaker_clusters": {
         if (listError !== null) throw new Error(listError);
-        return current.map((c) => ({ ...c }));
+        const snapshot = current.map((c) => ({ ...c }));
+        if (listGate) await listGate;
+        return snapshot;
+      }
       case "relabel_speaker_cluster": {
         const a = record.args as unknown as {
           cluster: ClusterRef;
@@ -154,14 +168,6 @@ function installBackend(initial: SessionSpeakerCluster[]) {
       case "merge_speaker_clusters":
       case "separate_speaker_cluster":
       case "unbind_speaker_cluster": {
-        // Hold the mutation open until the test releases it (the in-flight
-        // disabling assertions need a window where nothing resolved yet).
-        if (mutError !== null) {
-          const message = mutError;
-          mutError = null;
-          throw new Error(message);
-        }
-        if (held) await held.promise;
         if (cmd === "separate_speaker_cluster") {
           const key = keyOf(record.args.cluster as ClusterRef);
           const owner = current.find((c) =>
@@ -210,7 +216,11 @@ function installBackend(initial: SessionSpeakerCluster[]) {
                 c === target
                   ? {
                       ...c,
-                      merged_speakers: [...c.merged_speakers, memberOf(source)],
+                      merged_speakers: [
+                        ...c.merged_speakers,
+                        memberOf(source),
+                        ...source.merged_speakers,
+                      ],
                     }
                   : c,
               );
@@ -220,7 +230,12 @@ function installBackend(initial: SessionSpeakerCluster[]) {
           const a = record.args as unknown as { cluster: ClusterRef };
           current = current.map((c) =>
             keyOf(c.cluster) === keyOf(a.cluster)
-              ? { ...c, state: "anonymous", suggested_self: false }
+              ? {
+                  ...c,
+                  state: "anonymous",
+                  suggested_self: false,
+                  label: "Speaker 0",
+                }
               : c,
           );
         }
@@ -259,7 +274,17 @@ function installBackend(initial: SessionSpeakerCluster[]) {
       listError = message;
     },
     /** Make the next mutation command reject with `message`. */
-    failNextMutation(message: string) {
+    holdNextList() {
+      listGate = new Promise<void>((resolve) => {
+        releaseList = resolve;
+      });
+      return () => {
+        listGate = undefined;
+        releaseList?.();
+      };
+    },
+    failNextMutation(message: string, after = 0) {
+      successfulCallsBeforeFailure = after;
       mutError = message;
     },
     /** Hold the next mutation open until `release()` (in-flight window). */
@@ -564,12 +589,14 @@ describe("SpeakerIdentityPanel", () => {
     const earlier = cluster("Speaker 0", 0);
     const used = cluster("Used", 0, "user_confirmed", 99);
     used.merged_speakers = [memberOf(cluster("Speaker 3", 2))];
+    const large = cluster("Large", 1, "user_confirmed", 12);
+    large.merged_speakers = [memberOf(cluster("Speaker 6", 1))];
     const backend = installBackend([
       later,
       earlier,
       used,
       cluster("Low", 1, "user_confirmed"),
-      cluster("Large", 1, "user_confirmed", 12),
+      large,
       cluster("Beta", 0, "user_confirmed", 5),
       cluster("Alpha", 1, "user_confirmed", 5),
       cluster("Elsewhere", 0, "user_confirmed", 90, "other"),
@@ -591,6 +618,26 @@ describe("SpeakerIdentityPanel", () => {
     expect(
       within(backend.rowFor(earlier.label)).queryByTestId("speaker-quick-link"),
     ).toBeNull();
+  });
+
+  it("excludes a confirmed name from another provider on the same source", async () => {
+    const otherProvider = cluster(
+      "Different provider",
+      0,
+      "user_confirmed",
+      100,
+    );
+    otherProvider.cluster.provider = "local-diarizer";
+    installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+      otherProvider,
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const links = await screen.findAllByTestId("speaker-quick-link");
+    expect(links.map((link) => link.textContent)).toEqual([
+      "Same as Confirmed",
+    ]);
   });
 
   it("keeps an already used name available and offers it after unused names", async () => {
@@ -634,6 +681,7 @@ describe("SpeakerIdentityPanel", () => {
       screen.getByRole("button", { name: "Hide the speaker names notice" }),
     );
     expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
+    expect(screen.getByTestId("speaker-quick-link")).toHaveFocus();
     view.unmount();
     render(<SpeakerIdentityPanel />);
     await screen.findByTestId("speaker-quick-link");
@@ -653,7 +701,7 @@ describe("SpeakerIdentityPanel", () => {
     const backend = installBackend([later, target]);
     render(<SpeakerIdentityPanel />);
     const button = await screen.findByRole("button", {
-      name: "Link Speaker 2 to Confirmed",
+      name: "Same as Confirmed: link Speaker 2",
     });
     for (let i = 0; i < 12 && document.activeElement !== button; i++)
       await user.tab();
@@ -680,6 +728,226 @@ describe("SpeakerIdentityPanel", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "Speaker 2 is separate from Confirmed again.",
     );
+  });
+
+  it("keeps Separate after unlinking the group from its person", async () => {
+    const later = cluster("Speaker 2", 1);
+    const backend = installBackend([
+      later,
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    await screen.findByTestId("speaker-link-undo");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Not this person" }),
+    );
+    const separate = await screen.findByRole("button", {
+      name: "Separate Speaker 2 from Speaker 0",
+    });
+    await userEvent.click(separate);
+    await waitFor(() => expect(backend.rowFor(later.label)).toHaveFocus());
+    expect(
+      backend.commandCalls("separate_speaker_cluster")[0].args.cluster,
+    ).toEqual(later.cluster);
+  });
+
+  it.each([
+    1, 2,
+  ])("undoes a link with %i additional group members", async (count) => {
+    const group = cluster("Speaker 2", 1);
+    const others = Array.from({ length: count }, (_, i) =>
+      cluster(`Speaker ${3 + i}`, 1),
+    );
+    group.merged_speakers = others.map(memberOf);
+    const backend = installBackend([
+      group,
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    const undo = await screen.findByTestId("speaker-link-undo");
+    expect(screen.getAllByTestId("speaker-member-separate")).toHaveLength(
+      1 + count,
+    );
+    await userEvent.click(undo);
+    await waitFor(() => expect(backend.rowFor(group.label)).toHaveFocus());
+    expect(
+      backend
+        .commandCalls("separate_speaker_cluster")
+        .map((c) => c.args.cluster),
+    ).toEqual([group, ...others].map((c) => c.cluster));
+    for (const c of others)
+      expect(
+        screen.getByRole("listitem", { name: c.label }),
+      ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      `Speaker 2 and ${count} linked speaker${count === 1 ? "" : "s"} are separate from Confirmed again.`,
+    );
+  });
+
+  it("clears a partially completed Undo and leaves the remaining Separate action", async () => {
+    const group = cluster("Speaker 2", 1);
+    group.merged_speakers = [memberOf(cluster("Speaker 3", 1))];
+    const backend = installBackend([
+      group,
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    const undo = await screen.findByTestId("speaker-link-undo");
+    backend.failNextMutation("speaker_cluster_unknown", 1);
+    await userEvent.click(undo);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      en.speakerIdentity.reconnect.errors.speaker_cluster_unknown,
+    );
+    await screen.findByRole("listitem", { name: group.label });
+    expect(screen.queryByTestId("speaker-link-undo")).toBeNull();
+    expect(screen.getByTestId("speaker-member-separate")).toHaveAccessibleName(
+      "Separate Speaker 3 from Confirmed",
+    );
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it("reads revisions received during a refused edit", async () => {
+    const { handlers } = captureListeners();
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByTestId("speaker-quick-link");
+    backend.holdNextMutation();
+    fireEvent.click(button);
+    backend.replace([cluster("New speaker", 2)]);
+    act(() => handlers.get("diarization-span-revision")?.({ payload: {} }));
+    backend.failNextMutation("unknown speaker cluster");
+    backend.release();
+    await screen.findByRole("alert");
+    await screen.findByRole("listitem", { name: "New speaker" });
+  });
+
+  it("reads again when a revision arrives after the edit's list snapshot", async () => {
+    const { handlers } = captureListeners();
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByTestId("speaker-quick-link");
+    const release = backend.holdNextList();
+    const before = backend.listCalls().length;
+    fireEvent.click(button);
+    await waitFor(() => expect(backend.listCalls()).toHaveLength(before + 1));
+    backend.replace([cluster("New speaker", 2)]);
+    act(() => handlers.get("diarization-span-revision")?.({ payload: {} }));
+    release();
+    await screen.findByRole("listitem", { name: "New speaker" });
+  });
+
+  it("respects focus moved elsewhere while a command is pending", async () => {
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(
+      <>
+        <SpeakerIdentityPanel />
+        <button type="button">Elsewhere</button>
+      </>,
+    );
+    backend.holdNextMutation();
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    elsewhere.focus();
+    backend.release();
+    await screen.findByTestId("speaker-link-undo");
+    expect(elsewhere).toHaveFocus();
+  });
+
+  it("focuses the panel when Hide has no enabled quick link", async () => {
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    backend.holdNextMutation();
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Hide the speaker names notice" }),
+    );
+    expect(
+      screen.getByRole("region", { name: "Speaker identity" }),
+    ).toHaveFocus();
+    backend.release();
+    await screen.findByTestId("speaker-link-undo");
+    expect(
+      screen.getByRole("region", { name: "Speaker identity" }),
+    ).toHaveFocus();
+  });
+
+  it("refreshes on session rotation while idle and clears the previous Undo and status", async () => {
+    let id = SESSION_ID;
+    seedStore({ getSessionId: async () => id });
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    await userEvent.click(await screen.findByTestId("speaker-quick-link"));
+    await screen.findByTestId("speaker-link-undo");
+    expect(screen.getByRole("status")).not.toBeEmptyDOMElement();
+    id = "next";
+    backend.replace([cluster("New speaker", 0)]);
+    act(() =>
+      useAudioGraphStore.setState((s) => ({
+        pipelineStatus: {
+          ...s.pipelineStatus,
+          session: { id, epoch: s.pipelineStatus.session.epoch + 1 },
+        },
+      })),
+    );
+    await screen.findByRole("listitem", { name: "New speaker" });
+    expect(screen.queryByTestId("speaker-link-undo")).toBeNull();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
+  it.each([
+    [
+      "invalid or reserved speaker name",
+      "That name cannot be used. Choose another.",
+    ],
+    [
+      "unknown speaker cluster",
+      en.speakerIdentity.reconnect.errors.speaker_cluster_unknown,
+    ],
+    [
+      "unknown surviving speaker cluster",
+      en.speakerIdentity.reconnect.errors.speaker_cluster_unknown,
+    ],
+    [
+      "unknown speaker cluster details",
+      en.speakerIdentity.reconnect.errors.generic,
+    ],
+  ])("explains a refused edit for %s and refreshes without an event", async (error, message) => {
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const quick = await screen.findByTestId("speaker-quick-link");
+    backend.failNextMutation(error);
+    backend.replace([cluster("New speaker", 0)]);
+    if (error === "invalid or reserved speaker name") {
+      const row = within(backend.rowFor("Next"));
+      fireEvent.click(row.getByRole("button", { name: "Rename" }));
+      fireEvent.change(row.getByRole("textbox"), {
+        target: { value: "Speaker 9" },
+      });
+      fireEvent.click(row.getByRole("button", { name: "Save name" }));
+    } else fireEvent.click(quick);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    await screen.findByRole("listitem", { name: "New speaker" });
   });
 
   it("separates a saved member without an Undo message and focuses its restored card", async () => {
@@ -771,6 +1039,36 @@ describe("SpeakerIdentityPanel", () => {
     expect(backend.listCalls().length).toBe(before + 1);
   });
 
+  it("does not read a locally edited batch again when its missing terminal event times out", async () => {
+    const { handlers } = captureListeners();
+    const backend = installBackend([
+      cluster("Next", 1),
+      cluster("Confirmed", 0, "user_confirmed"),
+    ]);
+    render(<SpeakerIdentityPanel />);
+    const button = await screen.findByTestId("speaker-quick-link");
+    const before = backend.listCalls().length;
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(button);
+      await act(async () => {
+        handlers.get("diarization-span-revision")?.({
+          payload: {
+            identity: { batch: { batch_id: "local", index: 0, len: 2 } },
+          },
+        });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(screen.getByTestId("speaker-link-undo")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(backend.listCalls()).toHaveLength(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refreshes an incomplete batch once if the terminal event is missing", async () => {
     const { handlers } = captureListeners();
     const backend = installBackend([anonCluster()]);
@@ -790,6 +1088,28 @@ describe("SpeakerIdentityPanel", () => {
     await waitFor(() => expect(backend.listCalls().length).toBe(before + 1));
     await act(async () => emit(2));
     expect(backend.listCalls().length).toBe(before + 1);
+  });
+
+  it.each([
+    "en",
+    "pt",
+  ] as const)("starts each reconnect action's accessible name with its visible %s label", (language) => {
+    const copy = i18n.getFixedT(
+      language,
+      "translation",
+      "speakerIdentity.reconnect",
+    );
+    const values = { speaker: "Speaker 2", name: "Confirmed" };
+    for (const [visible, accessible] of [
+      ["sameAs", "link"],
+      ["hide", "hideLabel"],
+      ["undo", "undoLabel"],
+      ["separate", "separateLabel"],
+    ] as const) {
+      expect(copy(accessible, values).startsWith(copy(visible, values))).toBe(
+        true,
+      );
+    }
   });
 
   it("includes Portuguese and English copy for every reconnect label and error", () => {

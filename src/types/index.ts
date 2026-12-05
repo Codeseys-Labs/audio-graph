@@ -3603,6 +3603,10 @@ export interface AudioGraphStore {
   asrPartial: AsrPartialEvent | null;
   asrSpanRevisions: AsrSpanRevisionEvent[];
   diarizationSpanRevisions: DiarizationSpanRevisionEvent[];
+  observedSpeakerRestarts: {
+    sessionId: string;
+    rows: ReadonlySet<string>;
+  } | null;
   hiddenSpeakerRestarts: {
     sessionId: string;
     sources: ReadonlyMap<string, number>;

@@ -111,8 +111,9 @@ describe("Review pane isolation from Live (issue #140)", () => {
       "after",
     );
     expect(marker.nextElementSibling).toHaveTextContent("Confirmed");
-    expect(screen.queryByTestId("speaker-restart-notice")).toBeNull();
-    expect(screen.queryByTestId("speaker-quick-link")).toBeNull();
+    expect(marker.textContent).toBe(
+      "The speech connection restarted here. Speakers after this point have new numbers.",
+    );
   });
 
   it("renders the reviewed transcript with persisted speaker attribution, not Live content", async () => {

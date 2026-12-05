@@ -114,13 +114,13 @@ function LiveTranscript() {
   } = useTranscriptView();
   const isReview = reviewSessionId !== null;
   const liveId = useAudioGraphStore((s) =>
-    isReview ? null : s.pipelineStatus.session?.id,
+    isReview ? null : (s.loadedSessionId ?? s.pipelineStatus.session.id),
   );
-  const sessionKey = reviewSessionId ?? liveId;
-  const priorMarkers = useRef<{
-    sessionKey: typeof sessionKey;
-    rows: Set<string>;
-  } | null>(null);
+  const previousMarkers = useAudioGraphStore((s) =>
+    liveId !== null && s.observedSpeakerRestarts?.sessionId === liveId
+      ? s.observedSpeakerRestarts.rows
+      : undefined,
+  );
   // Materialize the speaker-timeline ledger (seed 8145): the backend resolves
   // speaker attribution in its own provider-neutral `SpeakerTimeline`, so JOIN
   // the same revision stream onto the rendered transcript here. Segments the
@@ -144,14 +144,22 @@ function LiveTranscript() {
     return speakerTranscriptView(
       ordered,
       diarizationSpanRevisions,
-      !isReview && priorMarkers.current?.sessionKey === sessionKey
-        ? priorMarkers.current?.rows
-        : undefined,
+      previousMarkers,
     );
-  }, [isReview, sessionKey, rawSegments, diarizationSpanRevisions]);
+  }, [previousMarkers, rawSegments, diarizationSpanRevisions]);
   useLayoutEffect(() => {
-    priorMarkers.current = { sessionKey, rows: restartRows };
-  }, [sessionKey, restartRows]);
+    if (
+      liveId === null ||
+      (restartRows.size === (previousMarkers?.size ?? 0) &&
+        [...restartRows].every((id) => previousMarkers?.has(id)))
+    )
+      return;
+    useAudioGraphStore.setState({
+      observedSpeakerRestarts: restartRows.size
+        ? { sessionId: liveId, rows: restartRows }
+        : null,
+    });
+  }, [liveId, previousMarkers, restartRows]);
   const exportTranscript = useAudioGraphStore((s) => s.exportTranscript);
   const getSessionId = useAudioGraphStore((s) => s.getSessionId);
   // Capture + transcription pipeline flags (same source of truth as ControlBar
@@ -743,7 +751,11 @@ function LiveTranscript() {
                     data-testid="speaker-restart-marker"
                     className="my-(--space-3) border-t border-(--edge) pt-(--space-3) text-xs text-text-secondary"
                   >
-                    {t("speakerIdentity.reconnect.marker")}
+                    {t(
+                      isReview
+                        ? "speakerIdentity.reconnect.reviewMarker"
+                        : "speakerIdentity.reconnect.marker",
+                    )}
                   </p>
                 )}
                 <div

@@ -80,6 +80,7 @@ function resetStore(
   overrides: Partial<ReturnType<typeof useAudioGraphStore.getState>> = {},
 ) {
   useAudioGraphStore.setState({
+    observedSpeakerRestarts: null,
     samplePreviewActive: false,
     transcriptSegments: [],
     diarizationSpanRevisions: [],
@@ -242,6 +243,41 @@ describe("LiveTranscript", () => {
     act(() =>
       useAudioGraphStore.setState({ transcriptSegments: rows.slice(3) }),
     );
+    expect(screen.queryByTestId("speaker-restart-marker")).toBeNull();
+  });
+
+  it("remembers an observed restart across remounts until the live session changes", () => {
+    const rows = makeSegments(2);
+    const spans = rows.map((row, index) => ({
+      ...diarizationSpan(row.id, "n", "Anonymous"),
+      connection_number: index,
+    }));
+    resetStore({ transcriptSegments: rows, diarizationSpanRevisions: spans });
+    const view = render(<LiveTranscript />);
+    expect(screen.getByTestId("speaker-restart-marker")).toHaveTextContent(
+      "open Speakers",
+    );
+    act(() =>
+      useAudioGraphStore.setState({ transcriptSegments: rows.slice(1) }),
+    );
+    view.unmount();
+    render(<LiveTranscript />);
+    expect(
+      screen.getByTestId("speaker-restart-marker").nextElementSibling,
+    ).toHaveAttribute("data-segment-id", rows[1].id);
+    // Even reusing that row's id in another session cannot inherit the boundary.
+    act(() => {
+      const store = useAudioGraphStore.getState();
+      store.setPipelineStatus({
+        ...store.pipelineStatus,
+        revision: store.pipelineStatus.revision + 1,
+        session: { id: "next", epoch: store.pipelineStatus.session.epoch + 1 },
+      });
+      useAudioGraphStore.setState({
+        transcriptSegments: rows.slice(1),
+        diarizationSpanRevisions: spans.slice(1),
+      });
+    });
     expect(screen.queryByTestId("speaker-restart-marker")).toBeNull();
   });
 

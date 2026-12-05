@@ -38,7 +38,10 @@ const STATE_LABEL_KEYS = {
 } as const;
 
 type SpeakerLink = { member: ClusterRef; speaker: string; name: string };
-type LinkEdit = SpeakerLink & { kind: "link" | "separate" };
+type LinkedGroup = SpeakerLink & { additionalMembers: ClusterRef[] };
+type LinkEdit =
+  | (LinkedGroup & { kind: "link" })
+  | (SpeakerLink & { kind: "separate" | "undo" });
 
 function earlierNames(
   speaker: SessionSpeakerCluster,
@@ -90,6 +93,11 @@ function errorKey(error: unknown, fallback: "generic" | "list") {
       return code;
     case "speaker session has changed":
       return "speaker_session_changed";
+    case "invalid or reserved speaker name":
+      return "invalidName";
+    case "unknown speaker cluster":
+    case "unknown surviving speaker cluster":
+      return "speaker_cluster_unknown";
     case "set your display name first":
       return "self";
     default:
@@ -105,12 +113,14 @@ function SpeakerIdentityPanel() {
 
   const hidden = useAudioGraphStore((s) => s.hiddenSpeakerRestarts);
   const panel = useRef<HTMLElement>(null);
-  const [undo, setUndo] = useState<SpeakerLink | null>(null);
+  const [undo, setUndo] = useState<LinkedGroup | null>(null);
   const focusAfter = useRef<{ trigger: Element | null; target: string } | null>(
     null,
   );
   const activeSession = useRef<string | null>(null);
   const editNotification = useRef<(() => void) | null>(null);
+
+  const refreshOwed = useRef(false);
 
   // `null` = not loaded yet (or no session); `[]` = loaded, no clusters.
   const [clusters, setClusters] = useState<SessionSpeakerCluster[] | null>(
@@ -224,11 +234,15 @@ function SpeakerIdentityPanel() {
         if (cancelled) return;
         const batch = payload.identity?.batch;
         if (!batch) {
-          if (!editNotification.current) requestRefresh();
+          if (editNotification.current) refreshOwed.current = true;
+          else requestRefresh();
           return;
         }
         if (completed.has(batch.batch_id)) return;
-        if (editNotification.current) receivedDuringEdit.add(batch.batch_id);
+        if (editNotification.current) {
+          receivedDuringEdit.add(batch.batch_id);
+          refreshOwed.current = true;
+        }
         clearTimeout(incomplete.get(batch.batch_id));
         if (batch.index === batch.len - 1) finish(batch.batch_id);
         else
@@ -272,8 +286,11 @@ function SpeakerIdentityPanel() {
         editNotification.current = resolve;
       });
       let fallback: ReturnType<typeof setTimeout> | undefined;
-      clearTimeout(timer.current);
-      timer.current = undefined;
+      if (timer.current !== undefined) {
+        refreshOwed.current = true;
+        clearTimeout(timer.current);
+        timer.current = undefined;
+      }
       setPendingKey(key);
       try {
         await action();
@@ -286,6 +303,9 @@ function SpeakerIdentityPanel() {
           }),
         ]);
         if (activeSession.current !== sessionId) return;
+        // This read covers all revisions observed so far. A revision received
+        // while the list is in flight needs a fresh snapshot after it returns.
+        refreshOwed.current = false;
         await refresh();
         if (activeSession.current !== sessionId) return;
         setUndo(edit?.kind === "link" ? edit : null);
@@ -306,17 +326,26 @@ function SpeakerIdentityPanel() {
           return next;
         });
       } catch (error) {
-        if (sessionId === activeSession.current)
+        refreshOwed.current = true;
+        if (sessionId === activeSession.current) {
+          if (edit?.kind === "undo") {
+            setUndo(null);
+            setStatusMessage(null);
+          }
           setMutationError(
             t(`speakerIdentity.reconnect.errors.${errorKey(error, "generic")}`),
           );
+        }
       } finally {
         clearTimeout(fallback);
         editNotification.current = null;
         setPendingKey(null);
+        if (refreshOwed.current && activeSession.current !== null)
+          requestRefresh();
+        refreshOwed.current = false;
       }
     },
-    [refresh, sessionId, t, undo],
+    [refresh, requestRefresh, sessionId, t, undo],
   );
 
   const busy = pendingKey !== null;
@@ -325,12 +354,7 @@ function SpeakerIdentityPanel() {
     const intent = focusAfter.current;
     if (!intent || busy) return;
     const active = document.activeElement;
-    if (
-      active &&
-      active !== document.body &&
-      active !== intent.trigger &&
-      active !== panel.current
-    ) {
+    if (active && active !== document.body && active !== intent.trigger) {
       focusAfter.current = null;
       return;
     }
@@ -338,8 +362,10 @@ function SpeakerIdentityPanel() {
     if (target) {
       target.focus();
       focusAfter.current = null;
-    } else {
-      panel.current?.focus();
+    } else if (panel.current) {
+      // Retry when the target appears only if focus is still where we put it.
+      panel.current.focus();
+      intent.trigger = panel.current;
     }
   });
 
@@ -364,6 +390,7 @@ function SpeakerIdentityPanel() {
   ) => {
     const edit = {
       member: speaker.cluster,
+      additionalMembers: speaker.merged_speakers.map((m) => m.cluster),
       speaker: speaker.label,
       name: target.label,
       kind: "link",
@@ -389,13 +416,23 @@ function SpeakerIdentityPanel() {
       reconnect ? edit : undefined,
     );
   };
-  const separate = (member: SpeakerLink) => {
+  const separate = (member: SpeakerLink, undoMembers?: ClusterRef[]) => {
     if (!sessionId) return;
     void runMutation(
       clusterKey(member.member),
-      () => separateSpeakerCluster({ sessionId, cluster: member.member }),
-      t("speakerIdentity.reconnect.separated", member),
-      { ...member, kind: "separate" },
+      async () => {
+        await separateSpeakerCluster({ sessionId, cluster: member.member });
+        for (const cluster of undoMembers ?? []) {
+          await separateSpeakerCluster({ sessionId, cluster });
+        }
+      },
+      undoMembers?.length
+        ? t("speakerIdentity.reconnect.groupSeparated", {
+            ...member,
+            count: undoMembers.length,
+          })
+        : t("speakerIdentity.reconnect.separated", member),
+      { ...member, kind: undoMembers ? "undo" : "separate" },
     );
   };
 
@@ -461,11 +498,10 @@ function SpeakerIdentityPanel() {
               useAudioGraphStore.setState({
                 hiddenSpeakerRestarts: { sessionId, sources },
               });
-              panel.current
-                ?.querySelector<HTMLElement>(
-                  '[data-testid="speaker-quick-link"]',
-                )
-                ?.focus();
+              const next = panel.current?.querySelector<HTMLElement>(
+                '[data-testid="speaker-quick-link"]:enabled',
+              );
+              (next ?? panel.current)?.focus();
             }}
           >
             {t("speakerIdentity.reconnect.hide")}
@@ -490,7 +526,7 @@ function SpeakerIdentityPanel() {
             disabled={busy}
             data-testid="speaker-link-undo"
             aria-label={t("speakerIdentity.reconnect.undoLabel", undo)}
-            onClick={() => separate(undo)}
+            onClick={() => separate(undo, undo.additionalMembers)}
           >
             {t("speakerIdentity.reconnect.undo")}
           </Button>
@@ -696,36 +732,35 @@ function SpeakerIdentityPanel() {
                     </Button>
                   )}
                 </div>
-                {canUnbind &&
-                  cluster.merged_speakers
-                    .filter((m) => m.cluster.provider === "deepgram")
-                    .map((member) => {
-                      const item = {
-                        member: member.cluster,
-                        speaker: member.original_label,
-                        name: cluster.label,
-                      };
-                      return (
-                        <div
-                          className="flex items-center gap-(--space-3)"
-                          key={clusterKey(member.cluster)}
+                {cluster.merged_speakers
+                  .filter((m) => m.cluster.provider === "deepgram")
+                  .map((member) => {
+                    const item = {
+                      member: member.cluster,
+                      speaker: member.original_label,
+                      name: cluster.label,
+                    };
+                    return (
+                      <div
+                        className="flex items-center gap-(--space-3)"
+                        key={clusterKey(member.cluster)}
+                      >
+                        <span>{member.original_label}</span>
+                        <Button
+                          size="sm"
+                          disabled={busy}
+                          data-testid="speaker-member-separate"
+                          aria-label={t(
+                            "speakerIdentity.reconnect.separateLabel",
+                            item,
+                          )}
+                          onClick={() => separate(item)}
                         >
-                          <span>{member.original_label}</span>
-                          <Button
-                            size="sm"
-                            disabled={busy}
-                            data-testid="speaker-member-separate"
-                            aria-label={t(
-                              "speakerIdentity.reconnect.separateLabel",
-                              item,
-                            )}
-                            onClick={() => separate(item)}
-                          >
-                            {t("speakerIdentity.reconnect.separate")}
-                          </Button>
-                        </div>
-                      );
-                    })}
+                          {t("speakerIdentity.reconnect.separate")}
+                        </Button>
+                      </div>
+                    );
+                  })}
               </li>
             );
           })}
