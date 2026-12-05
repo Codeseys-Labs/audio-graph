@@ -257,9 +257,12 @@ def inspect_saved(run, log=None, read_only=False, out=None):
     results = {"flat_rows": flat_rows, "canonical_spans": len(latest), "first_final_spans": len(starts),
       "first_final_arrival_backward_starts": sum(b < a for a, b in zip(starts, starts[1:]))}
     if out is not None:
-        # Exclusive creation: an existing file is never replaced.
-        with out.open("x", encoding="utf-8") as f:
-            f.write(json.dumps(results, indent=2))
+        # Exclusive creation: a file that appeared since the check above is not replaced.
+        try:
+            with out.open("x", encoding="utf-8") as f:
+                f.write(json.dumps(results, indent=2))
+        except FileExistsError:
+            require(False, "out_exists")
     elif not read_only:
         (run / "evidence" / "fixture-inspection.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results

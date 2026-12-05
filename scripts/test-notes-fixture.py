@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("notes-fixture.py")
 spec = importlib.util.spec_from_file_location("notes_fixture", SCRIPT)
@@ -285,6 +286,22 @@ class InspectTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), kept)
             self.assertEqual(snapshot(run), before)
             self.assertFalse((SCRIPT.parent / "report.json").exists())
+
+    def test_a_file_that_appears_during_the_inspection_is_not_replaced(self):
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp)
+            out = Path(tmp) / "report.json"
+            counted = fixture.log_counts
+
+            # Written after the destination passed its check, before the report is.
+            def late_writer(log):
+                out.write_text("kept", encoding="utf-8")
+                return counted(log)
+
+            with mock.patch.object(fixture, "log_counts", late_writer):
+                with self.assertRaisesRegex(ValueError, "^out_exists$"):
+                    fixture.inspect_saved(run, out=out)
+            self.assertEqual(out.read_text(encoding="utf-8"), "kept")
 
     def test_only_a_log_in_the_run_data_root_is_read(self):
         with TemporaryDirectory() as tmp:
