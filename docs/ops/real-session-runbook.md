@@ -263,7 +263,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
-9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s. The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means the process was already gone before teardown; null means attribution is unknown, not that teardown was proven to end it. `run.player` exports the closed playback lifecycle records.
+9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A process that exits within the wait although the close request was not accepted is `exited_without_close_request`, never `graceful`. `run.player` exports the closed playback lifecycle records.
 
 **Relaunch phase**
 
@@ -561,7 +561,9 @@ cleanup() {
         return {phase, attempted: (phase === "live" ? run.wdio_live : run.wdio_relaunch) !== null,
           result: row?.result ?? null, elapsedMs: row?.elapsedMs ?? null, closeRequested: row?.closeRequested ?? null,
           exitedOnOwnWithinWait: row?.exitedOnOwnWithinWait ?? null, forceRequested: row?.forceRequested ?? null,
-          processGoneBeforeWdioTeardown: row?.processGoneBeforeWdioTeardown ?? null,
+          // A shell cleanup of graceful, forced or still_running ran after WebdriverIO
+          // returned and found the app alive: teardown did not end it, and it was not gone before.
+          processGoneBeforeWdioTeardown: row?.processGoneBeforeWdioTeardown ?? (["forced", "graceful", "still_running"].includes(cleanup) ? false : null),
           wdioTeardownEnded: row?.wdioTeardownEnded ?? (["forced", "graceful", "still_running"].includes(cleanup) ? false : null),
           endedBy: cleanup === "forced" ? "kit" : row?.endedBy ?? "unknown", cleanup};
       });
@@ -1678,18 +1680,22 @@ $p = Get-Process -Id $ids[0]
 $null = $p.Handle
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $requested = $p.CloseMainWindow()
-$own = $requested -and $p.WaitForExit(30000)
-$result = if ($own) { 'graceful' } else { 'timeout' }
+# Wait even when the request was not accepted (no visible main window): the
+# app keeps its 30 s, and a "timeout" always means a wait really happened.
+$own = $p.WaitForExit(30000)
+$exitMs = if ($own) { $sw.ElapsedMilliseconds } else { $null }
+$result = if ($own -and $requested) { 'graceful' } elseif ($own) { 'exited_without_close_request' } else { 'timeout' }
 $endedBy = if ($own) { 'app' } else { 'unknown' }
 $forceRequested = $false
 if (-not $own -and -not $p.HasExited) {
   try {
     $p.Kill()
     $forceRequested = $true
-    if ($p.WaitForExit(15000)) { $endedBy = 'kit' }
+    if ($p.WaitForExit(15000)) { $endedBy = 'kit'; $exitMs = $sw.ElapsedMilliseconds }
   } catch { }
 }
-@{result=$result; closeRequested=$requested; elapsedMs=$(if ($requested -and $p.HasExited) { $sw.ElapsedMilliseconds } else { $null }); exitedOnOwnWithinWait=$own; forceRequested=$forceRequested; endedBy=$endedBy; processGoneBeforeWdioTeardown=$p.HasExited; wdioTeardownEnded=$(if ($p.HasExited) { $false } else { $null })} | ConvertTo-Json -Compress
+if ($null -eq $exitMs -and $p.HasExited) { $exitMs = $sw.ElapsedMilliseconds }
+@{result=$result; closeRequested=$requested; elapsedMs=$exitMs; exitedOnOwnWithinWait=$own; forceRequested=$forceRequested; endedBy=$endedBy; processGoneBeforeWdioTeardown=$p.HasExited; wdioTeardownEnded=$(if ($p.HasExited) { $false } else { $null })} | ConvertTo-Json -Compress
 `;
   const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf-8", timeout: 60000 });
   const unavailable = { result: "error", closeRequested: null, elapsedMs: null, exitedOnOwnWithinWait: null, forceRequested: null, endedBy: "unknown", processGoneBeforeWdioTeardown: null, wdioTeardownEnded: null };

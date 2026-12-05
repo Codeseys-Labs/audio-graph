@@ -64,7 +64,7 @@ console.log(JSON.stringify({failure, stop, rows, launched}));
 // Execute the exact PowerShell decision logic against a synthetic process
 // object. No real process is queried, closed or killed by this test.
 const powershellAvailable = spawnSync("powershell", ["-NoProfile", "-Command", "exit 0"]).status === 0;
-for (const scenario of ["self_exit", "timeout", "unconfirmed"]) {
+for (const scenario of ["self_exit", "timeout", "unconfirmed", "not_accepted_exit", "not_accepted_timeout"]) {
     test(`close attribution: ${scenario}`, { skip: !powershellAvailable }, (t) => {
         const result = runScript(t, `
 import { spawnSync as run } from "node:child_process";
@@ -73,10 +73,10 @@ $env:RS_APP = 'fixture'
 function Get-CimInstance { @{ExecutablePath='fixture';ProcessId=1} }
 function Get-Process {
   $p = [PSCustomObject]@{Handle=1;HasExited=$false}
-  $p | Add-Member ScriptMethod CloseMainWindow { return $true }
+  $p | Add-Member ScriptMethod CloseMainWindow { return ('${scenario}' -notlike 'not_accepted*') }
   $p | Add-Member ScriptMethod WaitForExit {
     param($ms)
-    if ('${scenario}' -eq 'self_exit' -or ($ms -eq 15000 -and '${scenario}' -eq 'timeout')) { $this.HasExited = $true; return $true }
+    if ('${scenario}' -in 'self_exit','not_accepted_exit' -or ($ms -eq 15000 -and '${scenario}' -in 'timeout','not_accepted_timeout')) { $this.HasExited = $true; return $true }
     return $false
   }
   $p | Add-Member ScriptMethod Kill { if ('${scenario}' -eq 'unconfirmed') { throw 'fixture' } }
@@ -87,14 +87,19 @@ function spawnSync(cmd, args, opts) { return run(cmd, [...args.slice(0,-1), fake
 ${close}
 console.log(JSON.stringify(closeAppNormally()));
 `);
-        assert.equal(result.result, scenario === "self_exit" ? "graceful" : "timeout");
-        assert.equal(result.exitedOnOwnWithinWait, scenario === "self_exit");
-        assert.equal(result.endedBy, { self_exit: "app", timeout: "kit", unconfirmed: "unknown" }[scenario]);
-        assert.equal(result.forceRequested, scenario === "timeout");
+        // A request that is not accepted still gets the 30 s wait: an exit inside
+        // it is the app's own (and is not called graceful), and only a real
+        // timeout leads to the kit's kill.
+        const own = ["self_exit", "not_accepted_exit"].includes(scenario);
+        const killed = ["timeout", "not_accepted_timeout"].includes(scenario);
+        assert.equal(result.result, { self_exit: "graceful", not_accepted_exit: "exited_without_close_request" }[scenario] ?? "timeout");
+        assert.equal(result.exitedOnOwnWithinWait, own);
+        assert.equal(result.endedBy, own ? "app" : killed ? "kit" : "unknown");
+        assert.equal(result.forceRequested, killed);
         assert.equal(result.wdioTeardownEnded, scenario === "unconfirmed" ? null : false);
         assert.equal(result.processGoneBeforeWdioTeardown, scenario !== "unconfirmed");
         assert.equal(result.elapsedMs === null, scenario === "unconfirmed");
-        assert.equal(result.closeRequested, true);
+        assert.equal(result.closeRequested, !scenario.startsWith("not_accepted"));
     });
 }
 
@@ -148,6 +153,21 @@ test("summary lifecycle reducer preserves early exit and explicit phase attribut
         elapsedMs: 31000, closeRequested: true, exitedOnOwnWithinWait: false, forceRequested: true,
         processGoneBeforeWdioTeardown: true, wdioTeardownEnded: false, endedBy: "kit", cleanup: "none" });
     assert.equal(result.phase_closes[1].attempted, false);
+    assert.equal(result.phase_closes[1].wdioTeardownEnded, null);
+    assert.equal(result.phase_closes[1].processGoneBeforeWdioTeardown, null);
+    for (const cleanup of ["graceful", "forced", "still_running"]) {
+        writeFileSync(join(dir, "metrics.jsonl"), "");
+        writeFileSync(join(dir, "phases.jsonl"), JSON.stringify({ phase: "live", app_close: cleanup }));
+        writeFileSync(file, JSON.stringify({ wdio_live: 0, wdio_relaunch: null }));
+        const rerun = spawnSync("bun", ["-e", code, dir], { encoding: "utf8" });
+        assert.equal(rerun.status, 0, rerun.stderr);
+        const live = JSON.parse(readFileSync(file, "utf8")).phase_closes[0];
+        // The app outlived WebdriverIO: teardown did not end it, and it was not gone before.
+        assert.equal(live.wdioTeardownEnded, false);
+        assert.equal(live.processGoneBeforeWdioTeardown, false);
+        assert.equal(live.result, null);
+        assert.equal(live.endedBy, cleanup === "forced" ? "kit" : "unknown");
+    }
     assert.equal(result.phase_closes[1].endedBy, "unknown");
     assert.equal(result.phase_closes[1].elapsedMs, null);
 });
