@@ -1406,7 +1406,7 @@ fn run_route(
         .map(|body| serde_json::from_str(body).expect("JSON request body"))
         .collect();
     RouteObservation {
-        outcome: attempt.outcome,
+        outcome: attempt.outcome.map_err(String::from),
         requests,
     }
 }

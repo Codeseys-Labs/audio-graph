@@ -24,6 +24,7 @@ pub mod executor;
 pub(crate) mod http_diag;
 pub mod mistralrs_engine;
 pub mod openrouter;
+pub mod projection_job_log;
 pub mod route;
 pub mod sse;
 pub mod stream_contract;

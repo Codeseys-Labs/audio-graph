@@ -303,8 +303,14 @@ pub(crate) mod test_probe {
                 let _ = self.0.send(std::time::Instant::now());
                 super::ProjectionPatchAttempt {
                     prompt_staleness: None,
-                    outcome: Err("measurement complete".into()),
+                    outcome: Err(
+                        crate::llm::projection_job_log::ProjectionGenerationError::before_call(
+                            crate::llm::projection_job_log::ProjectionGenerationCause::ExecutorUnavailable,
+                            "measurement complete",
+                        ),
+                    ),
                     attempted_route: None,
+                    usage: Default::default(),
                 }
             }
         }
