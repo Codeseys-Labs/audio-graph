@@ -177,7 +177,7 @@ pub(super) fn settle_stop_projection(
     if !progress.contains(&StopCoverage::Pending) {
         return;
     }
-    tauri::async_runtime::spawn(async move {
+    spawn_projection_timer(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             // A later Start or rotation invalidates the token before we can

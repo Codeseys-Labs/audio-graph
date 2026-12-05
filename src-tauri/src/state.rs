@@ -711,6 +711,7 @@ pub(crate) use projection_apply::{PendingProjectionApply, ProjectionApplyCommand
 /// materializers, event writer, and rotation guard.
 #[derive(Clone)]
 pub struct ProjectionRuntimeHandle {
+    pub(crate) session_lifecycle: Arc<tokio::sync::Mutex<()>>,
     session_id: Arc<RwLock<String>>,
     app_settings: Arc<RwLock<crate::settings::AppSettings>>,
     rotation_in_progress: Arc<AtomicBool>,
@@ -776,6 +777,7 @@ impl ProjectionRuntimeHandle {
     pub(crate) fn in_memory_for_tests(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         Self {
+            session_lifecycle: Arc::default(),
             session_id: Arc::new(RwLock::new(session_id.clone())),
             app_settings: Arc::default(),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
@@ -1236,6 +1238,7 @@ impl AppState {
 
     pub fn projection_runtime_handle(&self) -> ProjectionRuntimeHandle {
         ProjectionRuntimeHandle {
+            session_lifecycle: self.session_lifecycle.clone(),
             session_id: self.session_id.clone(),
             app_settings: self.app_settings.clone(),
             rotation_in_progress: self.rotation_in_progress.clone(),
