@@ -371,6 +371,48 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(screen.queryByText(notice)).toBeNull();
   });
 
+  it.each([
+    "clean",
+    "in flight",
+  ] as const)("recovers a missed Running snapshot when the previous read is %s", async (firstAnswer) => {
+    const applyStatus = useAudioGraphStore.getState().setPipelineStatus;
+    const idle = snapshot({ session: { id: SESSION_B.id, epoch: 0 } });
+    applyStatus(idle);
+    seedJustStoppedB([SESSION_B]);
+    const first = deferred<unknown>();
+    mockedInvoke.mockReturnValueOnce(first.promise).mockResolvedValue({
+      nodes: [],
+      edges: [],
+      transcript_coverage: "behind_transcript",
+    });
+    render(<ResidentProjectionNotice kind="graph" sessionId={SESSION_B.id} />);
+    if (firstAnswer === "clean") {
+      await act(async () => first.resolve(null));
+    }
+    act(() => {
+      for (let i = 0; i < 3; i++) applyStatus({ ...idle });
+    });
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(mockedInvoke).toHaveBeenCalledTimes(1);
+
+    // The final revision arrives without the intervening Running snapshot.
+    await act(async () => {
+      applyStatus({ ...idle, revision: idle.revision + 2 });
+    });
+    const notice = i18n.t("sessions.review.projectionBehindTranscript");
+    expect(screen.getByRole("status")).toHaveTextContent(notice);
+    if (firstAnswer === "in flight") {
+      await act(async () => first.resolve(null));
+    }
+    await act(async () => {
+      for (let i = 3; i <= 5; i++) {
+        applyStatus({ ...idle, revision: idle.revision + i });
+      }
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(notice);
+    expect(mockedInvoke).toHaveBeenCalledTimes(2);
+  });
+
   it("discards a late saved notice when the next session becomes resident", async () => {
     seedJustStoppedB([SESSION_A, SESSION_B]);
     const oldRead = deferred<unknown>();

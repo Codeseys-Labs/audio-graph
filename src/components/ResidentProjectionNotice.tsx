@@ -31,22 +31,33 @@ export function ResidentProjectionNotice({
   const [statuses, setStatuses] = useState<ReviewProjectionStatus[]>();
   useLayoutEffect(() => {
     let generation = 0;
+    let hasNotice = false;
     function refresh(readable: boolean) {
       const request = ++generation;
+      hasNotice = false;
       setStatuses(undefined);
       if (readable) {
         void readResidentProjectionStatuses(kind, sessionId)
           .catch(() => undefined)
           .then((result) => {
-            if (request === generation) setStatuses(result);
+            if (request !== generation) return;
+            hasNotice = Boolean(result?.length);
+            setStatuses(result);
           });
       }
     }
-    // Observe both edges even if React batches the running and idle snapshots
-    // into one render. Only settlement or a new resident slot needs another read.
+    // A newer idle snapshot can be the first evidence that Stop settled
+    // when the running event was lost. A suppressed read looks clean.
     const unsubscribe = useAudioGraphStore.subscribe((state, previous) => {
       const slot = settledResident(state, sessionId);
-      if (slot !== settledResident(previous, sessionId)) refresh(slot !== null);
+      const newerRevision =
+        state.pipelineStatus.revision > previous.pipelineStatus.revision;
+      if (
+        slot !== settledResident(previous, sessionId) ||
+        (slot && !hasNotice && newerRevision)
+      ) {
+        refresh(slot !== null);
+      }
     });
     refresh(settledResident(useAudioGraphStore.getState(), sessionId) !== null);
     return () => {
