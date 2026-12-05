@@ -3956,14 +3956,90 @@ fn arm_projection_holdback_clock(
             .holdback_wait_limit_ms(),
     );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    tauri::async_runtime::spawn(run_projection_holdback_clock(
+    spawn_projection_timer(run_projection_holdback_clock(
         dispatch,
         token,
         deadline,
         current_unix_millis,
+        || {},
         std::future::ready(()),
     ));
     true
+}
+
+/// Projection clocks normally use Tauri's executor, including clocks armed by
+/// native worker threads. Isolated clock tests keep their tasks on a private
+/// paused executor instead and join them before discarding the fixture.
+fn spawn_projection_timer(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    #[cfg(test)]
+    let future = match holdback_test_runtime::try_spawn(future) {
+        Ok(()) => return,
+        Err(future) => future,
+    };
+    tauri::async_runtime::spawn(future);
+}
+
+#[cfg(test)]
+mod holdback_test_runtime {
+    use super::*;
+
+    struct Scope {
+        runtime: tokio::runtime::Handle,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    // Only installed inside an isolated libtest subprocess (one test).
+    static SCOPE: Mutex<Option<Scope>> = Mutex::new(None);
+
+    pub(super) struct Control;
+
+    impl Control {
+        pub(super) fn install() -> Self {
+            let mut scope = SCOPE.lock().unwrap();
+            assert!(scope.is_none());
+            *scope = Some(Scope {
+                runtime: tokio::runtime::Handle::current(),
+                tasks: Vec::new(),
+            });
+            Self
+        }
+
+        pub(super) fn tracked_count(&self) -> usize {
+            SCOPE.lock().unwrap().as_ref().unwrap().tasks.len()
+        }
+
+        pub(super) async fn join_all(&self) {
+            loop {
+                let tasks = std::mem::take(&mut SCOPE.lock().unwrap().as_mut().unwrap().tasks);
+                if tasks.is_empty() {
+                    return;
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            }
+        }
+    }
+
+    impl Drop for Control {
+        fn drop(&mut self) {
+            for task in SCOPE.lock().unwrap().take().unwrap().tasks {
+                task.abort();
+            }
+        }
+    }
+
+    pub(super) fn try_spawn<F>(future: F) -> Result<(), F>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut scope = SCOPE.lock().unwrap();
+        let Some(scope) = scope.as_mut() else {
+            return Err(future);
+        };
+        scope.tasks.push(scope.runtime.spawn(future));
+        Ok(())
+    }
 }
 
 async fn run_projection_holdback_clock(
@@ -3971,9 +4047,11 @@ async fn run_projection_holdback_clock(
     token: Arc<()>,
     deadline: tokio::time::Instant,
     receipt_clock: impl FnOnce() -> u64,
+    on_wake: impl FnOnce(),
     before_dispatch: impl std::future::Future<Output = ()>,
 ) {
     tokio::time::sleep_until(deadline).await;
+    on_wake();
     // Match capture verification and Stop: lifecycle -> ledger -> scheduler.
     // Release the ledger and scheduler before worker-registry admission, but
     // retain the lifecycle guard until both decisions have been dispatched.
@@ -13164,12 +13242,65 @@ mod tests_status {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HoldbackStopOrdering {
+        Transcription,
+        Capture,
+        CaptureHeldPrefix,
+        CaptureFirst,
+    }
+
     #[test]
-    fn holdback_wakeup_crossing_stop_covers_both_lanes() {
+    fn holdback_wakeup_crossing_stop_transcription_covers_both_lanes() {
+        assert_holdback_wakeup_crossing_stop(HoldbackStopOrdering::Transcription);
+    }
+
+    #[test]
+    fn holdback_wakeup_crossing_capture_stop_covers_both_lanes() {
+        assert_holdback_wakeup_crossing_stop(HoldbackStopOrdering::Capture);
+    }
+
+    #[test]
+    fn holdback_wakeup_prefix_outlives_capture_stop_grace() {
+        assert_holdback_wakeup_crossing_stop(HoldbackStopOrdering::CaptureHeldPrefix);
+    }
+
+    #[test]
+    fn holdback_wakeup_after_capture_stop_takes_lock_records_nothing() {
+        assert_holdback_wakeup_crossing_stop(HoldbackStopOrdering::CaptureFirst);
+    }
+
+    async fn poll_once<F: std::future::Future>(
+        mut future: std::pin::Pin<&mut F>,
+    ) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match future.as_mut().poll(cx) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
+    fn assert_holdback_wakeup_crossing_stop(order: HoldbackStopOrdering) {
+        use crate::projection_scheduler::StopCoverage;
         crate::user_data::in_private_test_process(|| {
-            let app = AppState::new();
-            app.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
-            let (generator, _) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (release_prefix, prefix_gate) = std::sync::mpsc::channel();
+            let (prefix_entered, prefix_started) = std::sync::mpsc::channel();
+            let prefix_gate = Mutex::new(prefix_gate);
+            let (generator, calls) = FnProjectionPatchGenerator::new(move |job, _, _, seq, now| {
+                if order == HoldbackStopOrdering::CaptureHeldPrefix
+                    && job.basis.covered_span_count() == 1
+                {
+                    prefix_entered.send(()).unwrap();
+                    prefix_gate
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("release the prefix only after capture Stop returns");
+                }
                 Ok(ProjectionPatchOutcome {
                     patch: test_projection_patch(&job, seq, now),
                     tokens_used: 1,
@@ -13177,28 +13308,102 @@ mod tests_status {
                     speaker_diagnostics: Default::default(),
                 })
             });
-            let (dispatch, _) = projection_dispatch_for_app(&app, generator);
+            let (dispatch, _) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                crate::commands::publish_capture_state(&state.status, &manager, |_| false);
+                manager.newest_capture_id()
+            };
+            state.status.publish(|status| {
+                status.begin_transcription(capture);
+            });
+            let target = state.status.read(|status| status.transcription()).unwrap();
+
+            // The first final matures at the chosen receipt time while the
+            // second remains young. Any re-arm is scoped to the test executor,
+            // even if a native worker completes before Stop acquires the lock.
+            let due = current_unix_millis();
             let mut first = projection_asr_payload("a", 1, "", true);
-            first.received_at_ms = 1000;
-            seed_projection_source(&app, first);
+            first.received_at_ms = due - 4000;
+            seed_projection_source(&state, first);
             let mut tail = projection_asr_payload("b", 1, "", true);
             tail.start_time = 2.0;
             tail.end_time = 3.0;
-            tail.received_at_ms = 2000;
-            seed_projection_source(&app, tail);
-            let (due, token) = {
-                let ledger = app.transcript_ledger.lock().unwrap();
-                let mut lanes = app.projection_schedulers.lock().unwrap();
-                lanes.observe_ledger(&ledger, 4999);
-                lanes.arm_holdback_clock().unwrap()
+            tail.received_at_ms = due - 1;
+            seed_projection_source(&state, tail);
+            let token = {
+                let ledger = state.transcript_ledger.lock().unwrap();
+                let mut lanes = state.projection_schedulers.lock().unwrap();
+                let observation = lanes.observe_ledger(&ledger, due - 1);
+                assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+                assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+                let (clock_due, token) = lanes.arm_holdback_clock().unwrap();
+                assert_eq!(clock_due, due);
+                token
             };
-            assert_eq!(due, 5000);
+
+            let capture_first = order == HoldbackStopOrdering::CaptureFirst;
+            let transcription = order == HoldbackStopOrdering::Transcription;
+            let reset = if !transcription && !capture_first {
+                let rx = state.pipeline_rx.clone();
+                Some(std::thread::spawn(move || {
+                    let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                        rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                    else {
+                        panic!("expected reset")
+                    };
+                    completion.send(Ok(())).unwrap();
+                }))
+            } else {
+                None
+            };
+
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
                 .start_paused(true)
                 .build()
                 .unwrap();
             runtime.block_on(async {
+                let timers = super::holdback_test_runtime::Control::install();
+                let stop = async {
+                    let reply = if transcription {
+                        crate::commands::stop_transcribe_impl(&state, target).await
+                    } else {
+                        crate::commands::stop_capture_impl(
+                            crate::commands::StopTarget::Tray(capture),
+                            &state,
+                        )
+                        .await
+                    };
+                    assert_eq!(
+                        reply.unwrap().outcome,
+                        crate::commands::StopOutcome::Stopped
+                    );
+                };
+                tokio::pin!(stop);
+
+                // For the reverse ordering, production capture Stop owns
+                // lifecycle but has not yet raised its projection fence: hold
+                // the actual pipeline reset receipt, not a simulated Stop.
+                let reset_receipt = if capture_first {
+                    assert!(poll_once(stop.as_mut()).await.is_none());
+                    let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                        state
+                            .pipeline_rx
+                            .recv_timeout(Duration::from_secs(30))
+                            .unwrap()
+                    else {
+                        panic!("expected reset")
+                    };
+                    assert!(!state.projection_lane_stopping.load(Ordering::SeqCst));
+                    Some(completion)
+                } else {
+                    None
+                };
+
+                let (woke_tx, woke_rx) = tokio::sync::oneshot::channel();
                 let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
                 let (release_tx, release_rx) = tokio::sync::oneshot::channel();
                 let wakeup = tokio::spawn(super::run_projection_holdback_clock(
@@ -13206,78 +13411,131 @@ mod tests_status {
                     token,
                     tokio::time::Instant::now() + Duration::from_millis(1),
                     move || due,
+                    move || {
+                        woke_tx.send(()).unwrap();
+                    },
                     async {
                         observed_tx.send(()).unwrap();
                         release_rx.await.unwrap();
                     },
                 ));
-                observed_rx.await.unwrap();
-                // Both lanes own the mature prefix, but neither worker has
-                // entered the drain registry yet.
-                assert!(app.projection_job_workers.lock().unwrap().is_empty());
-                {
-                    let lanes = app.projection_schedulers.lock().unwrap();
-                    for lane in [lanes.notes(), lanes.graph()] {
-                        assert_eq!(lane.in_flight_job().unwrap().basis.covered_span_count(), 1);
+                // A pending native reset prevents Tokio auto-advance. Move
+                // the paused timer explicitly past its chosen deadline.
+                tokio::time::advance(Duration::from_millis(2)).await;
+                woke_rx.await.unwrap();
+
+                let mut stop_completed;
+                let no_early_work = if capture_first {
+                    // The wakeup has reached the lock (or in the mutant the
+                    // observation gate). Stop's reset has not been acknowledged.
+                    let clean = {
+                        let lanes = state.projection_schedulers.lock().unwrap();
+                        [lanes.notes(), lanes.graph()].iter().all(|lane| {
+                            lane.in_flight_job().is_none() && lane.metrics().jobs_started == 0
+                        })
+                    };
+                    let clean = clean
+                        && state.projection_job_workers.lock().unwrap().is_empty()
+                        && calls.load(Ordering::SeqCst) == 0;
+                    reset_receipt.unwrap().send(Ok(())).unwrap();
+                    stop.as_mut().await;
+                    stop_completed = true;
+                    clean
+                } else {
+                    observed_rx.await.unwrap();
+                    assert!(state.projection_job_workers.lock().unwrap().is_empty());
+                    {
+                        let lanes = state.projection_schedulers.lock().unwrap();
+                        for lane in [lanes.notes(), lanes.graph()] {
+                            assert_eq!(lane.in_flight_job().unwrap().basis.covered_span_count(), 1);
+                        }
                     }
+                    // Poll the actual command once. If it entered teardown,
+                    // let all of production Stop run before releasing the
+                    // observation gate. Otherwise it is waiting for the clock
+                    // to finish admission. These are observable command
+                    // effects; the test does not take the lifecycle lock.
+                    stop_completed = poll_once(stop.as_mut()).await.is_some();
+                    let entered = if transcription {
+                        !state.is_transcribing.load(Ordering::SeqCst)
+                    } else {
+                        state.capture_manager.lock().unwrap().owned_capture_count() == 0
+                    };
+                    if entered && !stop_completed {
+                        stop.as_mut().await;
+                        stop_completed = true;
+                    }
+                    true
+                };
+
+                // In Stop-first, a correct clock returns without hitting the
+                // gate, so its receiver may already have been dropped.
+                let _ = release_tx.send(());
+                wakeup.await.unwrap();
+                if !stop_completed {
+                    // Stop has not reached its pass/observer yet. At least
+                    // the clock re-armed for the young tail is on our executor.
+                    assert!(timers.tracked_count() > 0);
+                    if order == HoldbackStopOrdering::CaptureHeldPrefix {
+                        for _ in 0..2 {
+                            prefix_started
+                                .recv_timeout(Duration::from_secs(30))
+                                .unwrap();
+                        }
+                    }
+                    stop.as_mut().await;
                 }
 
-                let join_registered = || {
-                    loop {
-                        let jobs = std::mem::take(&mut *app.projection_job_workers.lock().unwrap());
-                        if jobs.is_empty() {
-                            break;
-                        }
-                        for (_, _, worker) in jobs {
-                            worker.join().unwrap();
-                        }
+                let held_prefix_at_stop = if order == HoldbackStopOrdering::CaptureHeldPrefix {
+                    let lanes = state.projection_schedulers.lock().unwrap();
+                    let pending = lanes.snapshot_queue().stop_coverage
+                        == Some([StopCoverage::Pending; 2])
+                        && [lanes.notes(), lanes.graph()].iter().all(|lane| {
+                            lane.in_flight_job()
+                                .is_some_and(|job| job.basis.covered_span_count() == 1)
+                        });
+                    drop(lanes);
+                    let registered = state.projection_job_workers.lock().unwrap().len() == 2;
+                    // The native jobs could not finish during capture Stop's
+                    // real 200 ms grace; they now must chain the full basis.
+                    for _ in 0..2 {
+                        release_prefix.send(()).unwrap();
                     }
+                    pending && registered
+                } else {
+                    true
                 };
-                // Model Stop's admission fence, complete drain, and final
-                // pass, with no speech workers or outstanding producers.
-                let stop = async {
-                    let _visit = app.session_lifecycle.lock().await;
-                    app.projection_lane_stopping.store(true, Ordering::SeqCst);
-                    join_registered();
-                    let (token, decisions) = {
-                        let ledger = app.transcript_ledger.lock().unwrap();
-                        let mut lanes = app.projection_schedulers.lock().unwrap();
-                        lanes.begin_stop_pass(
-                            &ledger,
-                            due,
-                            std::time::Instant::now() + Duration::from_secs(60),
-                        )
-                    };
-                    super::dispatch_projection_observation(dispatch.clone(), decisions, None);
-                    token
-                };
-                tokio::pin!(stop);
-                // Force one poll of Stop while the callback is suspended.
-                // Before the fix this runs through begin_stop_pass. After
-                // the fix it must wait for the callback's worker admission.
-                let stopped = tokio::select! {
-                    biased;
-                    token = &mut stop => Some(token),
-                    _ = std::future::ready(()) => None,
-                };
-                release_tx.send(()).unwrap();
-                wakeup.await.unwrap();
-                let stop_token = match stopped {
-                    Some(token) => token,
-                    None => stop.await,
-                };
-                join_registered();
-                let coverage = app
+
+                // Join actual workers and the actual Stop observer before
+                // checking coverage. Their follow-ups can register new jobs.
+                loop {
+                    let jobs = std::mem::take(&mut *state.projection_job_workers.lock().unwrap());
+                    if jobs.is_empty() {
+                        break;
+                    }
+                    for (_, _, worker) in jobs {
+                        worker.join().unwrap();
+                    }
+                }
+                timers.join_all().await;
+                assert_eq!(timers.tracked_count(), 0);
+                let coverage = state
                     .projection_schedulers
                     .lock()
                     .unwrap()
-                    .stop_progress(&stop_token, std::time::Instant::now());
-                assert_eq!(
-                    coverage,
-                    Some([crate::projection_scheduler::StopCoverage::Covered; 2])
+                    .snapshot_queue()
+                    .stop_coverage;
+                assert_eq!(coverage, Some([StopCoverage::Covered; 2]));
+                assert!(
+                    no_early_work,
+                    "clock recorded or dispatched work while Stop owned lifecycle"
                 );
-                let patches = load_projection_events(&app.current_session_id()).unwrap();
-                let target = app
+                assert!(
+                    held_prefix_at_stop,
+                    "capture Stop must retain registered prefix jobs"
+                );
+                let patches = load_projection_events(&state.current_session_id()).unwrap();
+                let basis = state
                     .transcript_ledger
                     .lock()
                     .unwrap()
@@ -13286,11 +13544,18 @@ mod tests_status {
                     assert!(
                         patches
                             .iter()
-                            .any(|patch| patch.kind == kind && patch.basis == target)
+                            .any(|patch| patch.kind == kind && patch.basis == basis)
                     );
                 }
+                if capture_first {
+                    assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    assert_eq!(patches.len(), 2);
+                }
             });
-            drain_app_writers(&app);
+            if let Some(reset) = reset {
+                reset.join().unwrap();
+            }
+            drain_app_writers(&state);
         });
     }
 
