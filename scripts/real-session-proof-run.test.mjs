@@ -161,6 +161,16 @@ if (scenario.joins) {
     // The steps after the forced reconnect are tested on their own.
     relinkThroughInterface = async () => {};
 }
+// Reads of the player's count that fail, in ms since that player was started.
+if (scenario.readFails) {
+    const read = readProgress;
+    readProgress = () => {
+        const age = clock - children.at(-1).born;
+        return age >= scenario.readFails[0] && age < scenario.readFails[1] ? null : read();
+    };
+}
+// The steps after the forced reconnect, replaced by a record of what they were given.
+if (scenario.seeRelink) relinkThroughInterface = async (name, forcedAt, step, sessionId) => record("fixtureRelink", { session: sessionId });
 // A rename that takes its time before the reconnect is forced.
 if (scenario.renameTakesMs) renameForReconnect = async () => { await delay(scenario.renameTakesMs); return { result: "done", name: "E1 Host", by: "run_label" }; };
 if (scenario.renameTakesMs) relinkThroughInterface = async () => {};
@@ -175,17 +185,20 @@ process.exit(0);
 
 const healthy = { startsAfterMs: 500 };
 function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = true, captureMin = 3, forceAtMin = 0, reconnectAccepted = true,
-    ...extra } = {}) {
+    snapshot, ...extra } = {}) {
     const dir = dirFor(t);
     mkdirSync(join(dir, "evidence"));
     mkdirSync(join(dir, "private"));
+    // The app's scheduler snapshot in the run's data root, as the Stop pass left it.
+    mkdirSync(join(dir, "data", "projections"), { recursive: true });
+    if (snapshot !== undefined) writeFileSync(join(dir, "data", "projections", "fixture.scheduler_queue.json"), snapshot);
     writeFileSync(join(dir, "private", "endpoint.json"), JSON.stringify({ id: "fixture", specific }));
     // A count left behind by an earlier player.
     writeFileSync(join(dir, "private", "player-progress.json"), JSON.stringify({ frames: 999_999_999, playing_s: 1 }));
     const file = join(dir, "live.ts");
     writeFileSync(file, `${harness}\n${driver.replace(imports, "")}\n${harnessRun}`);
     const result = bun([file, JSON.stringify({ players, firstRowAfterMs, reconnectAccepted, ...extra })], {
-        RS_RUN: dir, RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
+        RS_RUN: dir, RS_DATA: join(dir, "data"), RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
         RS_PLAYER_STOP: join(dir, "private", "player-stop"), RS_CAPTURE_MIN: String(captureMin),
         RS_NAME_AT_MIN: "1.5", RS_SAMPLE_S: captureMin > 3 ? "20" : "15", RS_FORCE_RECONNECT_AT_MIN: String(forceAtMin),
     });
@@ -307,6 +320,79 @@ test("a last write read by the first poll at the 3 s mark is not advancing", (t)
     // Writes at 1, 2 and 3 s, the last one 2.1 s of playing time.
     assert.deepEqual(run.all("playerNotAdvancing").map((row) => row.frames), [2100 * 48, 2100 * 48]);
     assert.ok(run.spawns[0].inputClosedAtMs >= 8000);
+});
+
+// The boundary case of #663: writes at 1, 2 and 3 s, and the read at the 3 s
+// mark fails. The count kept from before the mark must not serve as the
+// baseline, or the last write would then pass for a player that has stopped.
+test("a failed read at the 3 s mark does not let an earlier count stand in for it", (t) => {
+    const run = runLive(t, { players: [{ startsAfterMs: 1000, freezeAfterMs: 2000 }], readFails: [3000, 3250] });
+    failedBeforeStart(run, [[1, "input_closed"], [2, "input_closed"]]);
+    assert.deepEqual(run.all("playerNotAdvancing").map((row) => row.frames), [2100 * 48, 2100 * 48]);
+});
+
+test("a healthy player passes although the read at the 3 s mark fails", (t) => {
+    const run = runLive(t, { readFails: [3000, 3250] });
+    assert.equal(run.failure, null);
+    assert.equal(run.startClicks, 1);
+    assert.equal(run.spawns.length, 1);
+    // The baseline is the next read; a rise after it takes up to another second.
+    assert.ok(run.startClickedAtMs > 3250 && run.startClickedAtMs < 5000, String(run.startClickedAtMs));
+});
+
+// ── What the app's Stop pass said about each lane ──────────────────────────
+const queue = (stopCoverage) => JSON.stringify({ notes_pending_basis: null, notes_in_flight: { id: "synthetic-private-CANARY" },
+    graph_pending_basis: null, graph_in_flight: null, ...(stopCoverage === undefined ? {} : { stop_coverage: stopCoverage }) });
+
+for (const [name, snapshot, expected] of [
+    ["both lanes covered", queue(["covered", "covered"]), ["read", "covered", "covered"]],
+    ["each lane apart", queue(["job_failed", "deadline_exceeded"]), ["read", "job_failed", "deadline_exceeded"]],
+    ["a lane still pending or superseded", queue(["pending", "superseded"]), ["read", "pending", "superseded"]],
+    ["a word the kit does not know", queue(["synthetic-private-CANARY", "covered"]), ["read", "unknown", "covered"]],
+    ["no Stop pass", queue(undefined), ["no_stop_pass", null, null]],
+    ["no snapshot", undefined, ["no_snapshot", null, null]],
+    ["a snapshot that is not JSON", "{ synthetic-private-CANARY", ["unreadable", null, null]],
+    ["another shape", queue(["covered"]), ["unreadable", null, null]],
+]) {
+    test(`Stop coverage per lane: ${name}`, (t) => {
+        const run = runLive(t, { snapshot });
+        assert.equal(run.failure, null);
+        const rows = run.all("stopCoverage");
+        assert.deepEqual(rows.map((r) => [r.result, r.notes, r.graph]), [expected]);
+        // Read after the last sample after Stop, when the pass has had its time.
+        const order = run.metrics.map((row) => row.stage ?? row.kind);
+        assert.ok(order.indexOf("stopCoverage") > order.indexOf("post-stop+120s"), order.join(" "));
+        assert.doesNotMatch(JSON.stringify(run.metrics), /CANARY/);
+        const summary = run.summary();
+        assert.deepEqual(summary.stopCoverage, { result: expected[0], notes: expected[1], graph: expected[2] });
+        assert.equal(summary.redactedStrings, 0);
+    });
+}
+
+test("a live phase that never reached Stop has no Stop coverage", (t) => {
+    const run = runLive(t, { firstRowAfterMs: null, snapshot: queue(["covered", "covered"]) });
+    assert.equal(run.all("stopCoverage").length, 0);
+    assert.equal(run.summary().stopCoverage, null);
+});
+
+test("the steps after the reconnect are given the session", (t) => {
+    const run = runLive(t, { forceAtMin: 1, seeRelink: true });
+    assert.deepEqual(run.all("fixtureRelink").map((r) => r.session), ["fixture"]);
+});
+
+// The words and the file the driver reads are the app's.
+test("the Stop coverage snapshot in the source is the one the driver reads", () => {
+    const source = (path) => text(`../src-tauri/src/${path}`);
+    const enumeration = source("projection_scheduler/stop_coverage.rs").match(/#\[serde\(rename_all = "snake_case"\)\]\npub enum StopCoverage \{([^}]*)\}/);
+    const variants = [...enumeration[1].matchAll(/^\s*([A-Z][A-Za-z]*),/gm)].map((m) => m[1].replace(/(?<=[a-z])(?=[A-Z])/g, "_").toLowerCase());
+    const known = driver.match(/\[([^\]]*)\]\.includes\(v\) \? \(v as string\) : "unknown"\)/)[1].match(/[a-z_]+/g);
+    assert.deepEqual([...variants].sort(), [...known].sort());
+    const scheduler = source("projection_scheduler.rs");
+    assert.match(scheduler, /pub struct SchedulerQueueState \{[\s\S]*?pub stop_coverage: Option<\[StopCoverage; 2\]>,/);
+    assert.match(source("user_data.rs"), /Ok\(projections_dir\(\)\?\.join\(format!\("\{session_id\}\.scheduler_queue\.json"\)\)\)/);
+    assert.match(source("user_data.rs"), /ensure_dir\(data_root\(\)\?\.join\("projections"\)\)/);
+    // Notes first, then graph.
+    assert.match(source("projection_scheduler/stop_coverage.rs"), /ProjectionKind::Notes => 0,\n\s*ProjectionKind::Graph => 1,/);
 });
 
 test("a count that stops for 30 s during the capture fails the phase", (t) => {
@@ -560,10 +646,10 @@ const line = (message, level = "INFO") => `[${stamp} ${level.padEnd(5)} fixture]
 function scan(t, lines) {
     const dir = dirFor(t);
     const script = join(dir, "logscan.ts");
-    const log = join(dir, "fixture.log");
     writeFileSync(script, scanner);
-    writeFileSync(log, lines.join("\n"));
-    return bun([script, log, String(new Date(stamp.replace(" ", "T")).getTime())]);
+    mkdirSync(join(dir, "logs"));
+    writeFileSync(join(dir, "logs", "audio-graph.log"), lines.join("\n"));
+    return bun([script, dir, String(new Date(stamp.replace(" ", "T")).getTime())]);
 }
 const flowZero = { capture_committed: 0, capture_receiving: 0, pipeline_started: 0, pipeline_first_chunk: 0,
     capture_recoverable_error: 0, capture_stream_ended: 0 };

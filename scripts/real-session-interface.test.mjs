@@ -52,6 +52,21 @@ const readState = () => state;
 const writeState = (patch) => Object.assign(state, patch);
 const required = () => ${JSON.stringify(checkout)};
 const assertPlayerAlive = () => {};
+const playerPause = async (ms) => { clock += ms; };
+// The late re-link is set by the scenario alone, never by this machine.
+delete process.env.RS_RELINK_MIN_S;
+delete process.env.RS_RELINK_MAX_S;
+Object.assign(process.env, scenario.env ?? {});
+// The in-page note reducer is tested on its own; here it is only recognized.
+const collectNotesEvidence = "note-reducer";
+const noteReads = [];
+// The speaker's anonymous label reaches a note at noteShowsAtMs after the start.
+function noteCount(args) {
+    noteReads.push({ atMs: clock - 1000, key: args.linked, countOnly: args.countOnly, links: app.links });
+    if (scenario.exportRefused) throw new Error("export refused");
+    const showing = clock - 1000 >= (scenario.noteShowsAtMs ?? Infinity) ? 2 : 0;
+    return { evidence: { notesShowingLinkedLabel: app.links > 0 ? scenario.notesAfterLink ?? showing : showing } };
+}
 async function waitFor(pred, timeoutMs, stepMs = 500) {
     const began = clock;
     while (clock - began < timeoutMs) {
@@ -86,13 +101,17 @@ function rows() {
     for (const [id, from, label] of scenario.arriving ?? []) {
         if (app.links + app.undos >= from) list.push('<div data-segment-id="' + id + '"><span class="ag-label">' + label + '</span></div>');
     }
+    // Rows of the new speaker that arrive with time: [id, ms after the start].
+    for (const [id, atMs] of scenario.timed ?? []) {
+        if (clock - 1000 >= atMs) list.push('<div data-segment-id="' + id + '"><span class="ag-label">' + after + '</span></div>');
+    }
     return list.join("");
 }
 const quickButton = (name, does = "link") =>
     '<button data-testid="speaker-quick-link" data-do="' + does + '" aria-label="' + esc(name) + '">Same as</button>';
 function card(c, quick) {
     const renaming = app.renaming && c === app.first;
-    const gone = scenario.linkGoneAtClick && app.reread;
+    const gone = (scenario.linkGoneAtClick && app.reread) || clock - 1000 >= (scenario.linkGoneAfterMs ?? Infinity);
     return '<li data-cluster-key="' + key(c) + '" tabindex="-1" aria-label="' + c.label + '">' +
         (renaming ? '<input aria-label="New name"><button data-do="save">Save name</button>'
             : scenario.noRenameButton ? "" : '<button data-do="rename">Rename</button>') +
@@ -191,9 +210,10 @@ const browser = {
         render();
         return fn(...args);
     },
-    tauri: { execute: async () => (scenario.noSpeakers ? [] : [app.first, app.second].map((c) => ({
-        cluster: { provider: "deepgram", timeline_id: "timeline", speaker_id: c.speaker_id },
-        label: c.label, span_count: c.spans, state: c.state }))) },
+    tauri: { execute: async (fn, args) => fn === collectNotesEvidence ? noteCount(args)
+        : (scenario.noSpeakers ? [] : [app.first, app.second].map((c) => ({
+            cluster: { provider: "deepgram", timeline_id: "timeline", speaker_id: c.speaker_id },
+            label: c.label, span_count: c.spans, state: c.state }))) },
 };
 `;
 const harnessRun = `
@@ -201,11 +221,11 @@ const out = {};
 if (scenario.run === "rename") out.renamed = await renameForReconnect("fixture");
 if (scenario.run === "relink") {
     if (scenario.name !== null) Object.assign(app.first, { label: scenario.name, state: "user_confirmed" });
-    await interfaceStep("notice", (step) => relinkThroughInterface(scenario.name, clock, step));
+    await interfaceStep("notice", (step) => relinkThroughInterface(scenario.name, clock, step, "fixture"));
 }
 if (scenario.run === "review") await interfaceStep("review", () => reviewRestart(scenario.name));
 if (scenario.run === "pure") out.value = eval(scenario.expression);
-console.log(JSON.stringify({ ...out, records, app, state, spentMs: clock - 1000 }));
+console.log(JSON.stringify({ ...out, records, app, state, noteReads, spentMs: clock - 1000 }));
 process.exit(0);
 `;
 function run(t, scenario) {
@@ -399,6 +419,115 @@ test("a panel that cannot be opened ends the steps at once", (t) => {
     assert.deepEqual(result.records, [{ kind: "reconnectLink", result: "panel_unavailable" }]);
     assert.equal(result.spentMs, 0);
     assert.equal(graded(t, result), "not_testable");
+});
+
+// ── The late re-link (#257) ────────────────────────────────────────────────
+// The stand-in's restart, and so its notice, is 3 s after the forced reconnect.
+const lateEnv = (minS, maxS) => ({ RS_RELINK_MIN_S: String(minS), ...(maxS === undefined ? {} : { RS_RELINK_MAX_S: String(maxS) }) });
+const late = (t, scenario = {}) => relink(t, { env: lateEnv(60, 300), ...scenario });
+const sequence = (result) => result.records.map((r) => r.kind).filter((kind) => kind !== "reconnectLateLinkAfter");
+
+test("the late re-link is off unless set: no wait, no extra read, no extra record", (t) => {
+    const result = relink(t);
+    assert.deepEqual(result.records.map((r) => r.kind), ["reconnectNotice", "reconnectLink", "reconnectUndo", "reconnectRelink"]);
+    assert.deepEqual(result.noteReads, []);
+    assert.ok(result.spentMs < 10000, String(result.spentMs));
+});
+
+test("a note that shows the label early still waits for the minimum since the notice", (t) => {
+    const result = late(t, { noteShowsAtMs: 0, notesAfterLink: 1, timed: [["e", 40000]] });
+    const row = only(result, "reconnectLateLink");
+    assert.deepEqual([row.reason, row.minS, row.maxS, row.notesAtLink, row.linked], ["note_shows_label", 60, 300, 2, true]);
+    // 60 s after the notice, to the click.
+    assert.ok(row.sinceNoticeMs >= 60000 && row.sinceNoticeMs < 61000, String(row.sinceNoticeMs));
+    assert.ok(row.waitedMs >= 59000 && row.waitedMs <= 60000, String(row.waitedMs));
+    // Rows are read after the wait: the one that arrived during it counts, here and in what the link tracks.
+    assert.equal(row.rowsAtLink, 3);
+    assert.equal(only(result, "reconnectLink").trackedRows, 3);
+    // The same sequence, only later.
+    assert.deepEqual(sequence(result), ["reconnectNotice", "reconnectLateLink", "reconnectLink", "reconnectUndo", "reconnectRelink"]);
+    assert.deepEqual([result.app.links, result.app.undos, result.app.linked], [2, 1, true]);
+    assert.equal(graded(t, result), "pass");
+    // Every read is of the speaker about to be linked, through the count-only path.
+    assert.ok(result.noteReads.every((r) => r.key === "deepgram:timeline:1" && r.countOnly === true));
+    assert.doesNotMatch(JSON.stringify(result.records), /E1 |Speaker \d|timeline|"[a-e]"/);
+});
+
+test("the notes are counted again 30 s after the link that stays", (t) => {
+    const result = late(t, { noteShowsAtMs: 0, notesAfterLink: 1 });
+    const after = only(result, "reconnectLateLinkAfter");
+    assert.equal(after.notes, 1);
+    assert.ok(after.sinceLinkMs >= 30000 && after.sinceLinkMs < 31000, String(after.sinceLinkMs));
+    const last = result.noteReads.at(-1);
+    assert.equal(last.links, 2, "read after the second link");
+    assert.deepEqual(result.records.map((r) => r.kind).slice(-2), ["reconnectRelink", "reconnectLateLinkAfter"]);
+});
+
+test("past the minimum it waits until a note shows the label", (t) => {
+    const result = late(t, { noteShowsAtMs: 95000 });
+    const row = only(result, "reconnectLateLink");
+    assert.equal(row.reason, "note_shows_label");
+    // The notice is at 3 s; the first read at or after 95 s sees it, reads being 10 s apart.
+    assert.ok(row.sinceNoticeMs >= 92000 && row.sinceNoticeMs < 102000, String(row.sinceNoticeMs));
+    assert.equal(result.noteReads.filter((r) => r.links === 0).length, Math.round(row.waitedMs / 10000) + 1);
+});
+
+test("with no note showing the label it links at the maximum wait anyway", (t) => {
+    const result = late(t, { env: lateEnv(60, 125) });
+    const row = only(result, "reconnectLateLink");
+    assert.deepEqual([row.reason, row.notesAtLink, row.linked], ["max_wait", 0, true]);
+    assert.ok(row.sinceNoticeMs >= 125000 && row.sinceNoticeMs < 126000, String(row.sinceNoticeMs));
+    assert.equal(only(result, "reconnectRelink").result, "done");
+    assert.equal(graded(t, result), "pass");
+});
+
+test("the maximum wait is 300 s when only the minimum is set", (t) => {
+    const row = only(late(t, { env: lateEnv(60) }), "reconnectLateLink");
+    assert.deepEqual([row.maxS, row.reason], [300, "max_wait"]);
+    assert.ok(row.sinceNoticeMs >= 300000 && row.sinceNoticeMs < 301000, String(row.sinceNoticeMs));
+});
+
+test("an export that cannot be read is not the same as no note", (t) => {
+    const result = late(t, { env: lateEnv(10, 40), exportRefused: true });
+    const row = only(result, "reconnectLateLink");
+    assert.deepEqual([row.reason, row.notesAtLink, row.linked], ["notes_unreadable", null, true]);
+    assert.equal(only(result, "reconnectLateLinkAfter").notes, null);
+    assert.equal(only(result, "reconnectRelink").result, "done");
+});
+
+test("without a notice there is nothing to wait from, and it links at once", (t) => {
+    const result = late(t, { noNotice: true, noteShowsAtMs: 0 });
+    const row = only(result, "reconnectLateLink");
+    assert.deepEqual([row.reason, row.waitedMs, row.sinceNoticeMs], ["no_notice", 0, null]);
+    // The notice wait itself ran its 120 s; none was added.
+    assert.ok(result.noteReads[0].atMs < 121000, String(result.noteReads[0].atMs));
+});
+
+test("a quick link that left during the wait is recorded as gone, with no count after", (t) => {
+    const result = late(t, { noteShowsAtMs: 0, linkGoneAfterMs: 30000 });
+    assert.deepEqual([only(result, "reconnectLateLink").linked, only(result, "reconnectLink").result], [false, "link_gone"]);
+    assert.equal(result.records.filter((r) => r.kind === "reconnectLateLinkAfter").length, 0);
+    assert.deepEqual([result.app.links, result.state.linkedCluster ?? null], [0, null]);
+});
+
+test("a link with no Undo is still counted 30 s later", (t) => {
+    const result = late(t, { noteShowsAtMs: 0, noUndo: true, notesAfterLink: 4 });
+    assert.equal(only(result, "reconnectLink").result, "undo_missing");
+    assert.equal(only(result, "reconnectLateLinkAfter").notes, 4);
+});
+
+test("the summary reports the late re-link beside check i and never grades it", (t) => {
+    const sample = { kind: "sample", phase: "live", stage: "post-stop+120s", notesSpeakerRefs: { notesShowingLinkedLabel: 2 } };
+    const row = { kind: "reconnectLateLink", phase: "live", minS: 60, maxS: 300, reason: "max_wait", waitedMs: 5, notesAtLink: 0,
+        rowsAtLink: 0, sinceNoticeMs: 6, linked: true };
+    const after = { kind: "reconnectLateLinkAfter", phase: "live", notes: 7, sinceLinkMs: 30001 };
+    const { i } = checkI(t, {}, "reconnect", [sample, row, after]);
+    const { kind: _, phase: __, ...fields } = row;
+    assert.deepEqual(i.lateLink, { ...fields, after: { notes: 7, sinceLinkMs: 30001 } });
+    // "At the end of the run" is the count the +120 s sample already carries.
+    assert.deepEqual(i.notesShowingLinkedLabel, { stopPlus120: 2, reload: null });
+    assert.equal(i.result, "pass");
+    assert.equal(checkI(t).i.lateLink, null);
 });
 
 // ── Review after the relaunch ──────────────────────────────────────────────

@@ -1,0 +1,275 @@
+// Offline tests for the run kit's reading of a run's own logs, the holdback and
+// Stop codes it counts there, and the late re-link's options in run.sh. The
+// kit's own code is extracted from the runbook and run on synthetic logs.
+// Nothing is played, recorded or launched.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const text = (path) => readFileSync(new URL(path, import.meta.url), "utf8").replaceAll("\r\n", "\n");
+const runbook = text("../docs/ops/real-session-runbook.md");
+const block = (name) => runbook.match(new RegExp(`<!-- kit: ${name.replaceAll(".", "\\.")} -->\\n\`{3}\\w+\\n([\\s\\S]*?)\\n\`{3}\\n`))[1];
+const scanner = block("logscan.ts");
+const summarizer = block("summarize.ts");
+const runSh = block("run.sh");
+const canary = "synthetic-private-CANARY";
+
+function dirFor(t) {
+    const dir = mkdtempSync(join(tmpdir(), "ag-own-logs-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+}
+function bun(args, env) {
+    const output = spawnSync("bun", args, { encoding: "utf8", timeout: 60000, env: { ...process.env, ...env } });
+    assert.equal(output.status, 0, output.error?.message ?? output.stderr);
+    return JSON.parse(output.stdout);
+}
+
+const stamp = "2026-01-01 00:00:00.000";
+const since = new Date(stamp.replace(" ", "T")).getTime();
+const line = (message, level = "INFO", target = "audio_graph_lib::speech") => `[${stamp} ${level.padEnd(5)} ${target}] ${message}`;
+/** Write `lines` as the app's log under `<data>/logs/` and scan that data root. */
+function scan(t, lines, { folder = true, name = "audio-graph.log", from = since, env } = {}) {
+    const dir = dirFor(t);
+    const script = join(dir, "logscan.ts");
+    writeFileSync(script, scanner);
+    const data = join(dir, "data");
+    mkdirSync(folder ? join(data, "logs") : data, { recursive: true });
+    if (folder && lines !== null) writeFileSync(join(data, "logs", name), lines.join("\n"));
+    return bun([script, data, String(from)], env);
+}
+
+// ── The run's own logs ─────────────────────────────────────────────────────
+test("the log in the run's data root is the one counted", (t) => {
+    const report = scan(t, [line("synthetic heartbeat"), line("synthetic warning", "WARN")]);
+    assert.deepEqual(report.levels, { INFO: 1, WARN: 1 });
+});
+
+test("a data root without logs is a closed reason, whatever the real folder holds", (t) => {
+    // A log where the app used to write, under this process's own APPDATA.
+    const appData = dirFor(t);
+    mkdirSync(join(appData, "audio-graph", "logs"), { recursive: true });
+    writeFileSync(join(appData, "audio-graph", "logs", "audio-graph.log"), line("synthetic heartbeat", "ERROR"));
+    const env = { APPDATA: appData };
+    assert.deepEqual(scan(t, null, { folder: false, env }), { unavailable: "no_run_logs_folder" });
+    assert.deepEqual(scan(t, null, { env }), { unavailable: "no_run_log_file" });
+    // A file of another name in the folder is not the app's log.
+    assert.deepEqual(scan(t, [line("synthetic heartbeat")], { name: "other.log", env }), { unavailable: "no_run_log_file" });
+});
+
+test("a log that is empty or starts before the phase counts nothing", (t) => {
+    assert.deepEqual(scan(t, [""]), { unavailable: "no_log_lines" });
+    assert.deepEqual(scan(t, [line(canary)], { from: since + 60000 }), { unavailable: "log_starts_before_phase" });
+});
+
+test("no kit script names the real logs folder", () => {
+    for (const name of ["run.sh", "audio.py", "wdio.conf.ts", "session.e2e.ts", "logscan.ts", "summarize.ts"]) {
+        assert.doesNotMatch(block(name), /audio-graph[\\/]+logs|[\\/]logs[\\/]+audio-graph|^LOG=/m, name);
+    }
+    // What the run still reads beside the settings is names, sizes and times of the
+    // files directly in those two folders, which leaves their logs folder out.
+    assert.equal((runSh.match(/\$APPDATAU/g) ?? []).length, 2);
+    assert.match(runSh, /find "\$APPDATAU\/com\.rsac\.audiograph" "\$APPDATAU\/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\\n'/);
+});
+
+// Git's own bash, which runs run.sh. A bare "bash" can be another system's.
+const gitBash = process.platform === "win32"
+    ? join(spawnSync("git", ["--exec-path"], { encoding: "utf8" }).stdout?.trim() ?? "", "../../../bin/bash.exe")
+    : "bash";
+function bash(script, args = [], env = {}) {
+    // Only what the case sets: a run's own variables on this machine stay out.
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(RS_|E1_)/.test(key)));
+    return spawnSync(gitBash, ["-c", `set -eu\n${script}`, "run.sh", ...args], { encoding: "utf8", timeout: 60000, env: { ...inherited, ...env } });
+}
+
+test("run.sh scans the run's data root after each phase", (t) => {
+    const ev = dirFor(t).replaceAll("\\", "/");
+    const calls = runSh.match(/^bun "\$KITW\\\\logscan\.ts" .*$/gm);
+    assert.equal(calls.length, 2);
+    const result = bash(`bun() { printf '%s|' "$@"; }\nnote() { :; }\nKITW=kit DATAW=run-data RUN_START_MS=11 RELAUNCH_START_MS=22 EV='${ev}'\n${calls.join("\n")}`);
+    assert.equal(result.status, 0, result.stderr);
+    const args = (name) => readFileSync(join(ev, name), "utf8").split("|").slice(1, 3);
+    assert.deepEqual(args("log-live.json"), ["run-data", "11"]);
+    assert.deepEqual(args("log-relaunch.json"), ["run-data", "22"]);
+});
+
+// ── The summary without a log ──────────────────────────────────────────────
+/** Metrics of a run in which checks g and h pass when both logs are clean. */
+function metrics(close = "graceful") {
+    const row = { status: "complete", hasDuration: true, segments: 3 };
+    const store = { notes: { notes: 1 }, materializedGraph: { nodes: 2, edges: 1 } };
+    const lenses = (phase) => ["transcript", "notes", "graph", "timeline"].map((lens) => ({ phase, kind: "lens", lens, state: "loaded", notices: [],
+        access: lens === "transcript" ? { firstSavedMounted: true, saved: 3 } : undefined,
+        graphNodes: lens === "graph" ? 2 : undefined, graphEdges: lens === "graph" ? 1 : undefined }));
+    return [
+        { phase: "live", kind: "firstTranscript", msFromStart: 5 },
+        { phase: "live", kind: "sample", stage: "post-stop+120s", sessions: { row }, saved: { segments: 3 }, ...store },
+        ...lenses("live"), { phase: "live", kind: "appClose", result: close },
+        { phase: "relaunch", kind: "relaunchRow", sessions: { row }, ...store },
+        ...lenses("relaunch"), { phase: "relaunch", kind: "appClose", result: "graceful" },
+    ];
+}
+const cleanLines = ["AudioPipeline: created a resampler: 48000Hz", "close.exit_requested", "shutdown.begin", "shutdown.exit"].map((m) => line(m));
+function summarize(t, logs, rows = metrics()) {
+    const dir = dirFor(t);
+    const script = join(dir, "summarize.ts");
+    writeFileSync(script, summarizer);
+    mkdirSync(join(dir, "evidence"));
+    writeFileSync(join(dir, "evidence", "metrics.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n"));
+    for (const [launch, report] of Object.entries(logs)) {
+        if (report !== null) writeFileSync(join(dir, "evidence", `log-${launch}.json`), JSON.stringify(report));
+    }
+    return bun([script, dir]);
+}
+
+test("without the run's log the checks that read it are not testable, and say why", (t) => {
+    const clean = scan(t, cleanLines);
+    const scanned = summarize(t, { live: clean, relaunch: clean });
+    assert.deepEqual(scanned.logScan, { live: "scanned", relaunch: "scanned" });
+    assert.deepEqual([scanned.checks.g.result, scanned.checks.h.result, scanned.audioReachedPipeline], ["pass", "pass", true]);
+
+    const none = { unavailable: "no_run_logs_folder" };
+    const summary = summarize(t, { live: none, relaunch: none });
+    assert.deepEqual(summary.logScan, { live: "no_run_logs_folder", relaunch: "no_run_logs_folder" });
+    assert.deepEqual([summary.checks.g.result, summary.checks.h.result], ["not_testable", "not_testable"]);
+    assert.deepEqual([summary.exit.live.result, summary.exit.relaunch.result], ["not_testable", "not_testable"]);
+    assert.deepEqual([summary.audioReachedPipeline, summary.coverageLatency, summary.staleness.log], [null, null, null]);
+    assert.deepEqual([summary.checks.h.logLive, summary.checks.h.logRelaunch], [null, null]);
+
+    // One launch without its log is that launch's alone; a crashed scan leaves no file.
+    const half = summarize(t, { live: clean, relaunch: { unavailable: "log_starts_before_phase" } });
+    assert.deepEqual(half.logScan, { live: "scanned", relaunch: "log_starts_before_phase" });
+    assert.deepEqual([half.checks.g.result, half.checks.h.result], ["not_testable", "pass"]);
+    assert.deepEqual(summarize(t, { live: null, relaunch: clean }).logScan, { live: "no_scan", relaunch: "scanned" });
+
+    // An observed failure needs no log.
+    const timedOut = summarize(t, { live: none, relaunch: none }, metrics("timeout"));
+    assert.deepEqual([timedOut.checks.g.result, timedOut.checks.g.exitFailures.live], ["fail", ["close_timed_out"]]);
+    // A reason that is not a closed word is not repeated.
+    assert.equal(summarize(t, { live: { unavailable: canary }, relaunch: clean }).logScan.live, "no_scan");
+});
+
+// The folder and file name are the app's.
+test("the log's folder and name in the source are the ones the scan reads", () => {
+    const logging = text("../src-tauri/src/logging/mod.rs");
+    assert.equal(logging.match(/const LOG_FILE_NAME: &str = "([^"]+)";/)[1], scanner.match(/^const LOG_NAME = "([^"]+)";/m)[1]);
+    assert.match(logging, new RegExp(`\\.join\\("${scanner.match(/^const LOG_FOLDER = "([^"]+)";/m)[1]}"\\)`));
+    // The inspection looks for the same names, archived ones included.
+    assert.match(text("./notes-fixture.py"), /folder = run \/ "data" \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
+});
+
+// ── Holdback and Stop codes ────────────────────────────────────────────────
+const listed = scanner.match(/^const PROJECTION_CODES = \[\n([\s\S]*?)\n\];/m)[1].match(/[a-z_]+\.[a-z_]+/g);
+const asked = ["projection_stop.waiting_for_transcript_tail", "projection_stop.transcript_tail_unconfirmed",
+    "projection_capture.coverage_unverified", "projection_observation.clock_spawn_failed", "projection_dispatch.stopped"];
+
+test("each holdback and Stop code is counted by its own name", (t) => {
+    const lines = listed.flatMap((code, i) => Array(i + 1).fill(line(code, "WARN")));
+    const report = scan(t, [...lines, line("synthetic heartbeat"),
+        // Not the code, whole: counted nowhere as a known one.
+        line(`${asked[0]} ${canary}`), line(`note: ${asked[1]}`), line("projection_stop.synthetic_new_code", "WARN")]);
+    assert.deepEqual(report.projectionStop.codes, Object.fromEntries(listed.map((code, i) => [code, i + 1])));
+    for (const code of asked) assert.ok(code in report.projectionStop.codes, code);
+    // The trailing-text line and the new code are unknown; the prefixed one is neither.
+    assert.equal(report.projectionStop.unknown, 2);
+    // At WARN a known code is listed under its own name, not as unlisted.
+    assert.equal(report.problems[`WARN audio_graph_lib::speech ${asked[0]}`], listed.indexOf(asked[0]) + 1);
+    assert.equal(report.problems["WARN audio_graph_lib::speech unlisted"], 1);
+    assert.doesNotMatch(JSON.stringify(report), /CANARY/);
+});
+
+test("a log without them counts zero of each", (t) => {
+    const report = scan(t, [line("synthetic heartbeat")]);
+    assert.deepEqual(report.projectionStop, { codes: Object.fromEntries(listed.map((code) => [code, 0])), unknown: 0 });
+});
+
+test("a failed job is filed under the lane its line names", (t) => {
+    const failed = [line("Projection job generation failed lane=notes", "WARN"),
+        line("Projection job apply failed lane=graph error_code=patch_apply_failed", "WARN"),
+        // The older form still counts.
+        line("Projection job apply failed kind=Notes error_code=save_notes_failed", "WARN"),
+        line(`Projection job generation failed lane=${canary}`, "WARN")];
+    const report = scan(t, [...failed, line("Deepgram test hook: forced reconnect"), failed[0]]);
+    assert.deepEqual(report.projectionProblemsBefore, {
+        "projection_generation_failed kind=Notes error_code=none": 1,
+        "projection_apply_failed kind=Graph error_code=patch_apply_failed": 1,
+        "projection_apply_failed kind=Notes error_code=save_notes_failed": 1,
+        "projection_generation_failed kind=unknown error_code=none": 1,
+    });
+    assert.deepEqual(report.projectionProblemsAfter, { "projection_generation_failed kind=Notes error_code=none": 1 });
+    assert.equal(report.problems["WARN audio_graph_lib::speech projection_generation_failed kind=Notes"], 2);
+    assert.doesNotMatch(JSON.stringify(report), /CANARY/);
+});
+
+function rustSources(dir) {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) return rustSources(path);
+        return entry.name.endsWith(".rs") ? [readFileSync(path, "utf8").replaceAll("\r\n", "\n")] : [];
+    });
+}
+
+test("every holdback and Stop code in the source is known to the scan", () => {
+    const sources = rustSources(fileURLToPath(new URL("../src-tauri/src/", import.meta.url)));
+    const found = new Set(sources.flatMap((source) =>
+        [...source.matchAll(/"(projection_(?:stop|capture|observation|dispatch)\.[a-z_]+)"/g)].map((m) => m[1])));
+    assert.deepEqual([...found].sort(), [...listed].sort());
+    // The one the runbook says a saved level of INFO hides.
+    assert.ok(sources.some((source) => source.includes('log::debug!("projection_dispatch.stopped")')));
+});
+
+test("the failed-job lines in the source still name the lane as the scan reads it", () => {
+    const speech = text("../src-tauri/src/speech/mod.rs");
+    assert.match(speech, /"Projection job apply failed lane=\{\} error_code=\{error_code\}",\s*projection_kind_key\(&job\.kind\)/);
+    assert.match(speech, /"Projection job generation failed lane=\{\}",\s*projection_kind_key\(&job\.kind\)/);
+    assert.match(speech, /fn projection_kind_key\(kind: &ProjectionKind\) -> &'static str \{\s*match kind \{\s*ProjectionKind::Notes => "notes",\s*ProjectionKind::Graph => "graph",/);
+});
+
+// ── The late re-link's options ─────────────────────────────────────────────
+const options = runSh.match(/^for v in \$\(compgen -v[\s\S]*?needs RS_RELINK_MIN_S"\nfi\n/m)[0];
+const check = (mode, env) => {
+    const result = bash(`die() { echo "$*" >&2; exit 1; }\nMODE=$1\n${options}echo "$RS_RELINK_MIN_S/$RS_RELINK_MAX_S"`, [mode], env);
+    return result.status === 0 ? result.stdout.trim() : "refused";
+};
+
+test("the late re-link is off by default and takes whole seconds in a reconnect mode", () => {
+    for (const mode of ["smoke", "long", "reconnect", "reconnect-smoke"]) assert.equal(check(mode, {}), "/", mode);
+    assert.equal(check("reconnect", { RS_RELINK_MIN_S: "60" }), "60/300");
+    assert.equal(check("reconnect-smoke", { RS_RELINK_MIN_S: "1", RS_RELINK_MAX_S: "600" }), "1/600");
+    assert.equal(check("reconnect", { RS_RELINK_MIN_S: "90", RS_RELINK_MAX_S: "90" }), "90/90");
+});
+
+for (const [name, mode, env] of [
+    ["another mode", "long", { RS_RELINK_MIN_S: "60" }],
+    ["preflight", "preflight", { RS_RELINK_MIN_S: "60" }],
+    ["zero", "reconnect", { RS_RELINK_MIN_S: "0" }],
+    ["not a number", "reconnect", { RS_RELINK_MIN_S: "1m" }],
+    ["an expression", "reconnect", { RS_RELINK_MIN_S: "60+60" }],
+    ["a minimum above the default maximum", "reconnect", { RS_RELINK_MIN_S: "301" }],
+    ["a maximum below the minimum", "reconnect", { RS_RELINK_MIN_S: "90", RS_RELINK_MAX_S: "60" }],
+    ["a maximum past ten minutes", "reconnect", { RS_RELINK_MIN_S: "60", RS_RELINK_MAX_S: "601" }],
+    ["a maximum alone", "reconnect", { RS_RELINK_MAX_S: "60" }],
+    ["a misspelled option", "reconnect", { RS_RELINK_MIN: "60" }],
+]) {
+    test(`late re-link options are refused: ${name}`, () => {
+        assert.equal(check(mode, env), "refused");
+    });
+}
+
+test("run.sh hands both times to the driver, empty when unset", (t) => {
+    const ev = dirFor(t).replaceAll("\\", "/");
+    const runPhase = runSh.match(/^run_phase\(\) \{\n[\s\S]*?^\}\n/m)[0];
+    const passed = (setup) => {
+        const result = bash(`env() { printf '%s\\n' "$@"; }\ncygpath() { echo "\${!#}"; }\n` +
+            `RUNW=r DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
+            `FORCE_RECONNECT_AT_MIN=0 DRV=v EV='${ev}'\n${setup}\n${runPhase}run_phase live`);
+        assert.equal(result.status, 0, result.stderr);
+        return readFileSync(join(ev, "wdio-live.log"), "utf8").split("\n").filter((l) => l.startsWith("RS_RELINK_"));
+    };
+    assert.deepEqual(passed("RS_RELINK_MIN_S=60 RS_RELINK_MAX_S=300"), ["RS_RELINK_MIN_S=60", "RS_RELINK_MAX_S=300"]);
+    assert.deepEqual(passed("RS_RELINK_MIN_S= RS_RELINK_MAX_S="), ["RS_RELINK_MIN_S=", "RS_RELINK_MAX_S="]);
+});

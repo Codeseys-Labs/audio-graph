@@ -186,9 +186,48 @@ def read_events(run, state):
     return [e for e in latest.values() if e["is_final"]]
 
 
-def inspect_saved(run, log):
+def live_launch_logs(run, log):
+    """The log files the live launch may have left: only those in the run's own data root."""
+    folder = run / "data" / "logs"
+    require(folder.is_dir(), "no_run_logs_folder")
+    folder = folder.resolve()
+    # The relaunch archives the live launch's log, so its name is not fixed.
+    candidates = sorted(folder.glob("audio-graph*.log"))
+    if log is not None:
+        require(log.resolve().parent == folder, "log_outside_run_data_root")
+        candidates = [log.resolve()]
+    require(bool(candidates), "no_run_log_file")
+    return candidates
+
+
+def log_counts(log):
+    level_counts = Counter()
+    markers = 0
+    with log.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$", line.rstrip("\r\n"))
+            if not m:
+                continue
+            level, target, msg = m.groups()
+            level_counts[level] += 1
+            markers += msg == "Deepgram test hook: forced reconnect"
+    return dict(level_counts), markers
+
+
+def report_path(run, out):
+    """A new file for a report, under the temp folder and outside the run folder."""
+    out = outside(out)
+    require(out != run and run not in out.parents, "out_inside_run")
+    require(not out.exists(), "out_exists")
+    return out
+
+
+def inspect_saved(run, log=None, read_only=False, out=None):
     """Only counts from the retained test root and the live launch's log."""
     run = outside(run)
+    # Refused before anything is read, so a bad destination costs nothing.
+    if out is not None:
+        out = report_path(run, out)
     state = json.loads((run / "private" / "state.json").read_text(encoding="utf-8"))
     sid = state["sessionId"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid), "invalid_session_identity")
@@ -209,21 +248,20 @@ def inspect_saved(run, log):
     flat = run / "data" / "transcripts" / (sid + ".jsonl")
     with flat.open("rb") as f:
         flat_rows = sum(bool(line.strip()) for line in f)
-    level_counts = Counter()
-    markers = 0
-    with log.open(encoding="utf-8", errors="replace") as f:
-        for line in f:
-            m = re.match(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$", line.rstrip("\r\n"))
-            if not m:
-                continue
-            level, target, msg = m.groups()
-            level_counts[level] += 1
-            markers += msg == "Deepgram test hook: forced reconnect"
     expected = json.loads((run / "evidence" / "log-live.json").read_text(encoding="utf-8"))
-    require(markers == expected["forcedReconnects"] == 1 and dict(level_counts) == expected["levels"], "live_log_identity_mismatch")
+    require("unavailable" not in expected, "live_log_not_scanned")
+    matching = [c for c in live_launch_logs(run, log)
+                if (lambda levels, markers: markers == expected["forcedReconnects"] == 1 and levels == expected["levels"])(*log_counts(c))]
+    require(bool(matching), "live_log_identity_mismatch")
+    require(len(matching) == 1, "live_log_ambiguous")
     results = {"flat_rows": flat_rows, "canonical_spans": len(latest), "first_final_spans": len(starts),
       "first_final_arrival_backward_starts": sum(b < a for a, b in zip(starts, starts[1:]))}
-    (run / "evidence" / "fixture-inspection.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    if out is not None:
+        # Exclusive creation: an existing file is never replaced.
+        with out.open("x", encoding="utf-8") as f:
+            f.write(json.dumps(results, indent=2))
+    elif not read_only:
+        (run / "evidence" / "fixture-inspection.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results
 
 
@@ -400,16 +438,20 @@ def main():
     parser.add_argument("mode", choices=("schedule", "build", "verify", "coverage", "instrument", "inspect"))
     parser.add_argument("--kit", type=Path)
     parser.add_argument("--run", type=Path)
-    parser.add_argument("--log", type=Path)
-    parser.add_argument("--read-only", action="store_true", help="coverage: compare retained counts without writing evidence")
+    parser.add_argument("--log", type=Path, help="inspect: the live launch's log, which must be in the run's data/logs folder (default: found there)")
+    parser.add_argument("--read-only", action="store_true",
+        help="coverage: compare retained counts without writing evidence; inspect: write nothing, print the counts only")
+    parser.add_argument("--out", type=Path,
+        help="inspect: write the counts to this new file, under the temp folder and outside the run folder, and nothing into the run folder")
     args = parser.parse_args()
-    require(not args.read_only or args.mode == "coverage", "read_only_coverage_only")
+    require(not args.read_only or args.mode in ("coverage", "inspect"), "read_only_not_for_this_mode")
+    require(args.out is None or args.mode == "inspect", "out_inspect_only")
     if args.mode == "schedule":
         counts, speaking = validate_slots(schedule())
         result = {"commitment_counts": counts, "slots": len(schedule()), "slot_seconds": speaking}
     elif args.mode == "inspect":
-        require(args.run is not None and args.log is not None, "run_and_log_required")
-        result = inspect_saved(args.run, args.log)
+        require(args.run is not None, "run_required")
+        result = inspect_saved(args.run, args.log, args.read_only, args.out)
     else:
         require(args.kit is not None, "kit_required")
         if args.mode == "coverage":
