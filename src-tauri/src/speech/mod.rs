@@ -801,7 +801,7 @@ pub(crate) fn emit_and_dispatch_speaker_relabel_batch(
             .into_iter()
             .find(|s| cluster.matches_origin(s) && s.identity.is_none())
             .and_then(|s| s.speaker_label)
-            .unwrap_or_else(|| cluster.speaker_id.clone()))
+            .unwrap_or_else(|| cluster.fallback_label().to_owned()))
     })?;
     // A legacy session (or provider) can share a display label across origins. Never
     // broaden such a correction to the other cluster merely because graph keys are names.
@@ -8279,6 +8279,7 @@ fn promote_pending_interim(
 /// Flux lifecycle messages can be the only source of transcript text. Track
 /// an observed turn for messages without provider identity or audio offsets.
 struct FluxTurnClock {
+    capture_start: f64,
     minimum_time: f64,
     origin: Instant,
     connection: uuid::Uuid,
@@ -8290,17 +8291,17 @@ struct FluxSpan {
     turn_index: Option<u64>,
     start: f64,
 }
-impl Default for FluxTurnClock {
-    fn default() -> Self {
+impl FluxTurnClock {
+    fn new(capture_start: f64) -> Self {
         Self {
-            minimum_time: 0.0,
+            capture_start,
+            minimum_time: capture_start,
             origin: Instant::now(),
             connection: uuid::Uuid::new_v4(),
             active: HashMap::new(),
         }
     }
-}
-impl FluxTurnClock {
+
     fn disconnect(&mut self) {
         self.active.clear();
         self.connection = uuid::Uuid::new_v4();
@@ -8320,7 +8321,7 @@ impl FluxTurnClock {
         if matches!(turn.kind, events::TurnEventKind::TurnResumed) && turn.text.is_none() {
             return None;
         }
-        let now = self.origin.elapsed().as_secs_f64().max(self.minimum_time);
+        let now = (self.capture_start + self.origin.elapsed().as_secs_f64()).max(self.minimum_time);
         // A provider index identifies a turn only within this connection. Late
         // index/offset metadata cannot change the ID of an already published span.
         if matches!(turn.kind, events::TurnEventKind::SpeechStarted)
@@ -8451,9 +8452,6 @@ fn run_deepgram_event_receiver(
     let graph_update_count = Arc::new(AtomicU64::new(0));
 
     let mut saved_speech_final: Option<TurnEventInput> = None;
-    let mut flux = FluxTurnClock::default();
-    let mut offset = 0.0_f64;
-    let mut previous_end = 0.0_f64;
 
     let ctx = shared_to_transcript_context(
         shared,
@@ -8461,7 +8459,7 @@ fn run_deepgram_event_receiver(
         config.llm_allow_cloud_fallbacks,
         "deepgram",
     );
-    let initial = {
+    let (initial, capture_start) = {
         let transcript = ctx
             .transcript_ledger
             .lock()
@@ -8470,8 +8468,22 @@ fn run_deepgram_event_receiver(
             .speaker_timeline
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        DeepgramSpeakerLabels::for_session(&transcript, &speakers, max_speakers)
+        // A new capture starts after the last speech in this session. Its provider
+        // offsets and its PCM frame counter both start over.
+        let last_end = transcript
+            .latest_spans
+            .iter()
+            .map(|s| s.end_time)
+            .chain(speakers.latest_spans.iter().map(|s| s.end_time))
+            .fold(0.0_f64, f64::max);
+        (
+            DeepgramSpeakerLabels::for_session(&transcript, &speakers, max_speakers),
+            last_end,
+        )
     };
+    let mut flux = FluxTurnClock::new(capture_start);
+    let mut offset = capture_start;
+    let mut previous_end = capture_start;
     let capacity_exhausted = || {
         emit_terminal_streaming_asr_error(
             &ctx,
@@ -9062,8 +9074,9 @@ fn run_deepgram_event_receiver(
                 // Deepgram timestamps refer to the mono 16 kHz PCM stream.
                 // A rounded provider end can overshoot the exact sample clock.
                 offset = previous_end.max(
-                    audio_frames as f64
-                        / f64::from(crate::audio::pipeline::PROCESSED_AUDIO_SAMPLE_RATE_HZ),
+                    capture_start
+                        + audio_frames as f64
+                            / f64::from(crate::audio::pipeline::PROCESSED_AUDIO_SAMPLE_RATE_HZ),
                 );
                 flux.minimum_time = offset;
                 reconnect_status.reconnected(&ctx.pipeline_status, asr_count);
@@ -13892,7 +13905,7 @@ mod tests_status {
     #[test]
     fn standalone_flux_revisions_keep_the_turn_identity_until_reconnect() {
         use super::{FluxTurnClock, TurnEventInput};
-        let mut clock = FluxTurnClock::default();
+        let mut clock = FluxTurnClock::new(5.0);
         let mut revisions = std::collections::HashMap::new();
         let mut turn = TurnEventInput {
             provider: "deepgram",
@@ -13922,6 +13935,7 @@ mod tests_status {
         turn.kind = events::TurnEventKind::SpeechStarted;
         let next = clock.revision(&turn, &mut revisions).unwrap();
         assert_ne!(next.span_id, start.span_id);
+        assert!(next.start_time >= 5.0);
         assert_eq!(next.revision_number, 1);
     }
 
@@ -14449,6 +14463,12 @@ mod tests_status {
         // A stopped receiver has exited. Start a new receiver on the same
         // session with the same provider clock and speaker as the first one.
         let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(restart_final.clone()).unwrap();
+        // This replacement is four seconds into the second capture.
+        tx.send(DeepgramEvent::Reconnected {
+            audio_frames: 64_000,
+        })
+        .unwrap();
         tx.send(restart_final).unwrap();
         drop(tx);
         super::run_deepgram_event_receiver(
@@ -14468,6 +14488,22 @@ mod tests_status {
         assert_eq!(restarted.speaker_label.as_deref(), Some("Speaker 2"));
         assert!(restarted.identity.is_none());
         drop(timeline);
+        let after_restart = load_transcript_events(&session).unwrap();
+        let first_new_final = after_restart[events.len()..]
+            .iter()
+            .find(|event| event.is_final)
+            .unwrap();
+        let previous_end = finals
+            .iter()
+            .map(|event| event.end_time)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            first_new_final.start_time >= previous_end,
+            "restarted final started at {} before previous end {}",
+            first_new_final.start_time,
+            previous_end
+        );
+        assert_eq!(after_restart.last().unwrap().start_time, previous_end + 4.0);
         drain_app_writers(&app);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();

@@ -200,9 +200,8 @@ function winningSpeakerSpans<T extends AttributionCandidate>(
   return winners;
 }
 
-/** A replayed edit on hundreds of old turns must not displace the winning
- * attribution for a row still in the live transcript. Break remaining ties
- * by the order of accepted updates. */
+/** Keep the winning attribution for each retained transcript row, giving the
+ * most recent rows priority when their winners fill the window. */
 export function limitLiveSpeakerWindow(
   revisions: DiarizationSpanRevisionEvent[],
   rows: TranscriptSegment[],
@@ -211,22 +210,25 @@ export function limitLiveSpeakerWindow(
   let excess = revisions.length - limit;
   if (excess <= 0) return revisions;
   if (rows.length === 0) return revisions.slice(-limit);
-  const winners = new Set(
-    winningSpeakerSpans(revisions, new Set(rows.map((row) => row.id))).values(),
+  const byRow = winningSpeakerSpans(
+    revisions,
+    new Set(rows.map((row) => row.id)),
   );
+  const keep = new Set<DiarizationSpanRevisionEvent>();
   const incoming = revisions[revisions.length - 1];
-  // Ordinary incoming speech can precede its transcript row. Historical
-  // edits already identify their affected turns in the batch revisions.
-  if (!incoming.identity?.batch) winners.add(incoming);
-  return revisions
-    .filter((span) => {
-      if (excess > 0 && !winners.has(span)) {
-        excess--;
-        return false;
-      }
-      return true;
-    })
-    .slice(-limit);
+  // Ordinary speech can precede its transcript row.
+  if (!incoming.identity?.batch) keep.add(incoming);
+  for (let i = rows.length - 1; i >= 0 && keep.size < limit; i--) {
+    const winner = byRow.get(rows[i].id);
+    if (winner) keep.add(winner);
+  }
+  return revisions.filter((span) => {
+    if (excess > 0 && !keep.has(span)) {
+      excess--;
+      return false;
+    }
+    return true;
+  });
 }
 
 /**

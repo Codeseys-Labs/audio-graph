@@ -15,6 +15,10 @@ pub struct ClusterRef {
 }
 
 impl ClusterRef {
+    pub(crate) fn fallback_label(&self) -> &str {
+        anonymous_id_label(&self.provider, &self.speaker_id)
+    }
+
     pub fn origin(span: &DiarizationSpanRevision) -> Option<Self> {
         Some(Self {
             speaker_id: span.speaker_id.clone()?,
@@ -132,11 +136,12 @@ impl<'a> SessionIdentityLedger<'a> {
                     });
             binding.span_count += 1;
             if binding.identity.map(|s| s.binding_revision) <= stamp.map(|s| s.binding_revision) {
-                binding.label = span
-                    .speaker_label
-                    .as_deref()
-                    .or(span.speaker_id.as_deref())
-                    .unwrap_or_default();
+                binding.label = span.speaker_label.as_deref().unwrap_or_else(|| {
+                    anonymous_id_label(
+                        &span.provider,
+                        span.speaker_id.as_deref().unwrap_or_default(),
+                    )
+                });
                 binding.identity = stamp;
                 binding.state = stamp.map_or(BindingState::Anonymous, |s| s.state);
             }
@@ -237,6 +242,15 @@ pub fn forward_local_label<'a>(
         .map(|(label, _)| label)
 }
 
+fn anonymous_id_label<'a>(provider: &str, speaker_id: &'a str) -> &'a str {
+    if provider == "deepgram"
+        && let Some((base, _)) = connection_suffix(speaker_id)
+    {
+        return base;
+    }
+    speaker_id
+}
+
 /// Only a provider-qualified lane can identify a replacement connection.
 pub(crate) fn connection_suffix(id: &str) -> Option<(&str, u64)> {
     let (base, number) = id.rsplit_once(":connection-")?;
@@ -321,6 +335,7 @@ pub(crate) fn session_speaker_clusters(
         .into_values()
         .map(|binding| {
             let mut members = origins.remove(&binding.cluster).unwrap_or_default();
+            // Spans are never deleted, so a surviving cluster always has spans of its own.
             let own = members.remove(&binding.cluster).map(|(span, _)| span);
             SessionSpeakerCluster {
                 source_id: own.and_then(|span| span.source_id.clone()),
@@ -330,7 +345,7 @@ pub(crate) fn session_speaker_clusters(
                     .map(|(cluster, (span, span_count))| MergedSpeaker {
                         original_label: timeline
                             .anonymous_label(&cluster)
-                            .unwrap_or(&cluster.speaker_id)
+                            .unwrap_or_else(|| cluster.fallback_label())
                             .to_owned(),
                         cluster,
                         connection_number: speaker_connection(span),
@@ -445,7 +460,7 @@ pub fn manual_batch(
                 RelabelKind::Split,
                 timeline
                     .anonymous_label(cluster)
-                    .unwrap_or(&cluster.speaker_id)
+                    .unwrap_or_else(|| cluster.fallback_label())
                     .to_owned(),
             )
         }
@@ -529,6 +544,45 @@ pub(crate) mod tests {
         let (speaker_id, label) = local_cluster_key(source, 0);
         serde_json::from_value(serde_json::json!({"span_id":id,"provider":"local_clustering","timeline_id":source,"source_id":source,"speaker_id":speaker_id,"speaker_label":label,"start_time":0.0,"end_time":1.0,"is_final":false,"stability":"provisional","revision_number":1,"basis_asr_span_ids":[format!("asr:{id}")],"basis_transcript_segment_ids":[format!("seg:{id}")],"received_at_ms":1})).unwrap()
     }
+    #[test]
+    fn missing_anonymous_label_omits_deepgram_connection_on_merge_and_split() {
+        let target = span("target", "other");
+        let surviving = ClusterRef::origin(&target).unwrap();
+        let mut row = span("member", "input");
+        row.provider = "deepgram".into();
+        row.timeline_id.push_str(":connection-2");
+        row.speaker_id = Some("Speaker 7:connection-2".into());
+        row.speaker_label = None;
+        let member = ClusterRef::origin(&row).unwrap();
+        let mut live = SpeakerTimeline::replay("s", [target, row]).unwrap();
+        assert!(live.anonymous_label(&member).is_none());
+        assert_eq!(
+            SessionIdentityLedger::from_timeline(&live).clusters[&member].label,
+            "Speaker 7"
+        );
+        let merge = manual_batch(
+            &live,
+            &member,
+            ManualEdit::Merge(surviving),
+            10,
+            || unreachable!(),
+        )
+        .unwrap();
+        live.apply_batch(&merge).unwrap();
+        let groups = session_speaker_clusters(&live, &Default::default());
+        assert_eq!(groups[0].merged_speakers[0].original_label, "Speaker 7");
+        let split =
+            manual_batch(&live, &member, ManualEdit::Separate, 11, || unreachable!()).unwrap();
+        assert_eq!(
+            split.revisions[0].speaker_label.as_deref(),
+            Some("Speaker 7")
+        );
+        assert_eq!(
+            ClusterRef::origin(&split.revisions[0]).as_ref(),
+            Some(&member)
+        );
+    }
+
     #[test]
     fn connection_metadata_is_an_ipc_view_of_the_exact_provider_lane() {
         let mut row = span("row", "lane:connection-8");

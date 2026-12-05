@@ -1684,6 +1684,69 @@ describe("AudioGraphStore", () => {
     ).toBe("1");
   });
 
+  it("evicts the earliest retained row when speaker attribution precedes the next transcript row", () => {
+    const store = useAudioGraphStore.getState();
+    const addRow = (id: number) =>
+      store.addAsrSpanRevision(
+        asrSpanRevision(1, {
+          span_id: String(id),
+          transcript_segment_id: String(id),
+          is_final: true,
+          stability: "final",
+          speaker_label: "Speaker 1",
+          start_time: id,
+          end_time: id + 1,
+        }),
+      );
+    for (let id = 0; id < 500; id++) {
+      addRow(id);
+      store.addDiarizationSpanRevision(speakerRevision(id, 1, "Speaker 1"));
+    }
+    store.addDiarizationSpanRevision(speakerRevision(499, 2, "Recent name"));
+    for (let id = 0; id < 499; id++) {
+      store.addDiarizationSpanRevision({
+        ...speakerRevision(id, 2, "Earlier name"),
+        identity: {
+          schema_version: 1,
+          cluster_ref: {
+            provider: "deepgram",
+            timeline_id: "lane",
+            speaker_id: "1",
+          },
+          state: "user_confirmed",
+          label_source: "user",
+          binding_id: "binding",
+          binding_revision: 1,
+          evidence: [],
+          batch: {
+            batch_id: "edit",
+            kind: "merge",
+            scope: "entity",
+            index: id,
+            len: 499,
+          },
+        },
+      });
+    }
+    expect(
+      useAudioGraphStore.getState().diarizationSpanRevisions[0].span_id,
+    ).toBe("499");
+    store.addDiarizationSpanRevision(speakerRevision(500, 1, "Incoming"));
+    addRow(500);
+    const { transcriptSegments, diarizationSpanRevisions } =
+      useAudioGraphStore.getState();
+    const joined = joinSpeakerTimelineToTranscript(
+      transcriptSegments,
+      diarizationSpanRevisions,
+    );
+    expect(joined.at(-2)?.speaker_label).toBe("Recent name");
+    expect(joined.at(-1)?.speaker_label).toBe("Incoming");
+    expect(diarizationSpanRevisions.map((span) => span.span_id)).not.toContain(
+      "0",
+    );
+    expect(diarizationSpanRevisions).toHaveLength(500);
+  });
+
   it("keeps the attribution for a retained row during a 600-span edit", () => {
     const row = {
       id: "600",
