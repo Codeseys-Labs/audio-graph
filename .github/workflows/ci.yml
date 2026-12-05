@@ -176,6 +176,34 @@ jobs:
       - name: Production build
         run: bun run build
 
+  # ── Real-session kit — offline tests on Windows (#682) ─────────────
+  # The kit is extracted from docs/ops/real-session-runbook.md, and several of
+  # its tests read product source to notice a moved log code or selector. So
+  # this job has no path filter and no `if:`: a documentation-only change can
+  # break the kit too. Windows, because the player's input-pipe watcher, the
+  # close helper and run.sh under Git Bash are only exercised there. It opens no
+  # audio device, launches no app and needs no Rust toolchain.
+  real-session-kit:
+    name: Real-session kit tests (Windows)
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      # The kit's floor (see the runbook).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.10"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      # The interface tests use jsdom.
+      - run: bun install --frozen-lockfile
+      # Fails when no test file is found, when no test ran, and on any skip.
+      - name: Kit offline tests
+        run: bun run test:kit
+
   # ── Security audit (independent, fast, doesn't gate on Rust build) ─
   security-audit:
     name: cargo audit
@@ -1353,6 +1381,7 @@ jobs:
     needs:
       - lints
       - frontend
+      - real-session-kit
       - security-audit
       - rust-linux
       - rust-cloud-smoke
@@ -1368,6 +1397,7 @@ jobs:
           contains(needs.*.result, 'failure') ||
           needs.lints.result == 'skipped' ||
           needs.frontend.result == 'skipped' ||
+          needs.real-session-kit.result == 'skipped' ||
           needs.security-audit.result == 'skipped' ||
           needs.rust-linux.result == 'skipped' ||
           needs.rust-cloud-smoke.result == 'skipped' ||

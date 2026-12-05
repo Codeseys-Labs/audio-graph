@@ -42,6 +42,7 @@
         "test:flake": "node scripts/vitest-flake-check.mjs",
         "test:focused": "node scripts/run-vitest-local.mjs",
         "test:coverage": "vitest run --coverage",
+        "test:kit": "node scripts/run-kit-tests.mjs",
         "test:watch": "vitest",
         "test:ui": "vitest --ui"
     },
