@@ -3956,40 +3956,67 @@ fn arm_projection_holdback_clock(
             .holdback_wait_limit_ms(),
     );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep_until(deadline).await;
-        let observation = {
-            let ledger = dispatch
-                .transcript_ledger
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut lanes = dispatch
-                .projection_schedulers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            lanes
-                .fire_holdback_clock(&token, &ledger, current_unix_millis())
-                .map(|observation| {
-                    log_attempt_budget_exhausted(
-                        &observation.notes,
-                        lanes.notes().metrics().attempts_exhausted,
-                    );
-                    log_attempt_budget_exhausted(
-                        &observation.graph,
-                        lanes.graph().metrics().attempts_exhausted,
-                    );
-                    let clock = lanes.arm_holdback_clock();
-                    (observation, clock)
-                })
-        };
-        if let Some((observation, clock)) = observation {
-            dispatch_projection_observation(dispatch, observation, clock);
-        }
-    });
+    tauri::async_runtime::spawn(run_projection_holdback_clock(
+        dispatch,
+        token,
+        deadline,
+        current_unix_millis,
+        std::future::ready(()),
+    ));
     true
+}
+
+async fn run_projection_holdback_clock(
+    dispatch: ProjectionDispatchContext,
+    token: Arc<()>,
+    deadline: tokio::time::Instant,
+    receipt_clock: impl FnOnce() -> u64,
+    before_dispatch: impl std::future::Future<Output = ()>,
+) {
+    tokio::time::sleep_until(deadline).await;
+    // Match capture verification and Stop: lifecycle -> ledger -> scheduler.
+    // Release the ledger and scheduler before worker-registry admission, but
+    // retain the lifecycle guard until both decisions have been dispatched.
+    // Stop can then invalidate the clock or drain the registered jobs, never
+    // observe an unregistered prefix occupying either lane. Speech and job
+    // workers only arm the async clock; they never wait for this lock.
+    let _visit = dispatch
+        .projection_runtime
+        .session_lifecycle
+        .clone()
+        .lock_owned()
+        .await;
+    let observation = {
+        let ledger = dispatch
+            .transcript_ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut lanes = dispatch
+            .projection_schedulers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        lanes
+            .fire_holdback_clock(&token, &ledger, receipt_clock())
+            .map(|observation| {
+                log_attempt_budget_exhausted(
+                    &observation.notes,
+                    lanes.notes().metrics().attempts_exhausted,
+                );
+                log_attempt_budget_exhausted(
+                    &observation.graph,
+                    lanes.graph().metrics().attempts_exhausted,
+                );
+                let clock = lanes.arm_holdback_clock();
+                (observation, clock)
+            })
+    };
+    if let Some((observation, clock)) = observation {
+        before_dispatch.await;
+        dispatch_projection_observation(dispatch, observation, clock);
+    }
 }
 
 /// The clock thread's fire action (audio-graph-bf5d): re-observe the ledger
@@ -13135,6 +13162,136 @@ mod tests_status {
             assert_eq!(lane.metrics().stale_discards, 0);
             assert!(lane.in_flight_job().is_none());
         }
+    }
+
+    #[test]
+    fn holdback_wakeup_crossing_stop_covers_both_lanes() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            app.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (generator, _) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, _) = projection_dispatch_for_app(&app, generator);
+            let mut first = projection_asr_payload("a", 1, "", true);
+            first.received_at_ms = 1000;
+            seed_projection_source(&app, first);
+            let mut tail = projection_asr_payload("b", 1, "", true);
+            tail.start_time = 2.0;
+            tail.end_time = 3.0;
+            tail.received_at_ms = 2000;
+            seed_projection_source(&app, tail);
+            let (due, token) = {
+                let ledger = app.transcript_ledger.lock().unwrap();
+                let mut lanes = app.projection_schedulers.lock().unwrap();
+                lanes.observe_ledger(&ledger, 4999);
+                lanes.arm_holdback_clock().unwrap()
+            };
+            assert_eq!(due, 5000);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let wakeup = tokio::spawn(super::run_projection_holdback_clock(
+                    dispatch.clone(),
+                    token,
+                    tokio::time::Instant::now() + Duration::from_millis(1),
+                    move || due,
+                    async {
+                        observed_tx.send(()).unwrap();
+                        release_rx.await.unwrap();
+                    },
+                ));
+                observed_rx.await.unwrap();
+                // Both lanes own the mature prefix, but neither worker has
+                // entered the drain registry yet.
+                assert!(app.projection_job_workers.lock().unwrap().is_empty());
+                {
+                    let lanes = app.projection_schedulers.lock().unwrap();
+                    for lane in [lanes.notes(), lanes.graph()] {
+                        assert_eq!(lane.in_flight_job().unwrap().basis.covered_span_count(), 1);
+                    }
+                }
+
+                let join_registered = || {
+                    loop {
+                        let jobs = std::mem::take(&mut *app.projection_job_workers.lock().unwrap());
+                        if jobs.is_empty() {
+                            break;
+                        }
+                        for (_, _, worker) in jobs {
+                            worker.join().unwrap();
+                        }
+                    }
+                };
+                // Model Stop's admission fence, complete drain, and final
+                // pass, with no speech workers or outstanding producers.
+                let stop = async {
+                    let _visit = app.session_lifecycle.lock().await;
+                    app.projection_lane_stopping.store(true, Ordering::SeqCst);
+                    join_registered();
+                    let (token, decisions) = {
+                        let ledger = app.transcript_ledger.lock().unwrap();
+                        let mut lanes = app.projection_schedulers.lock().unwrap();
+                        lanes.begin_stop_pass(
+                            &ledger,
+                            due,
+                            std::time::Instant::now() + Duration::from_secs(60),
+                        )
+                    };
+                    super::dispatch_projection_observation(dispatch.clone(), decisions, None);
+                    token
+                };
+                tokio::pin!(stop);
+                // Force one poll of Stop while the callback is suspended.
+                // Before the fix this runs through begin_stop_pass. After
+                // the fix it must wait for the callback's worker admission.
+                let stopped = tokio::select! {
+                    biased;
+                    token = &mut stop => Some(token),
+                    _ = std::future::ready(()) => None,
+                };
+                release_tx.send(()).unwrap();
+                wakeup.await.unwrap();
+                let stop_token = match stopped {
+                    Some(token) => token,
+                    None => stop.await,
+                };
+                join_registered();
+                let coverage = app
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .stop_progress(&stop_token, std::time::Instant::now());
+                assert_eq!(
+                    coverage,
+                    Some([crate::projection_scheduler::StopCoverage::Covered; 2])
+                );
+                let patches = load_projection_events(&app.current_session_id()).unwrap();
+                let target = app
+                    .transcript_ledger
+                    .lock()
+                    .unwrap()
+                    .current_projection_basis();
+                for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+                    assert!(
+                        patches
+                            .iter()
+                            .any(|patch| patch.kind == kind && patch.basis == target)
+                    );
+                }
+            });
+            drain_app_writers(&app);
+        });
     }
 
     #[test]
