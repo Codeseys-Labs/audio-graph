@@ -195,7 +195,9 @@ ambiguous matches; it never emits words, ids or transcript text. `coverage`
 checks the fixture and dialogue byte hashes, fits an affine mapping from
 transcript time to fixture position using uniquely matched authored slots on
 both connections, and refuses a boundary outside its commitment-free band or
-with insufficient margin for the fitted residual. It reports the boundary
+with insufficient margin for the fitted residual. The margin is required
+towards fixture speech only: the capture start needs none towards the start of
+the fixture, and Stop needs none towards its end. It reports the boundary
 margins and three separate commitment counts in run label order to
 `evidence/fixture-corpus.json`, and writes precisely the existing count-only input
 `<run>/private/corpus-coverage.json` (`before` and `after` arrays). The `after`
