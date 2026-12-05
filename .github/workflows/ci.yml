@@ -1259,8 +1259,10 @@ jobs:
       # Blacksmith runner (no user systemd/D-Bus session: "Failed to connect to
       # bus: No medium found"). Linux instead uses the dbus-run-session PipeWire
       # null-sink + .monitor shim below, which is what rsac actually enumerates
-      # (docs/research/ci-virtual-audio-devices-2026-06-27.md). v1 == v1.0.4 ==
-      # d08c889.
+      # (docs/research/ci-virtual-audio-devices-2026-06-27.md). Pinned by commit;
+      # the trailing comment names the release. v1.0.5 changes no macOS file
+      # relative to v1.0.4. The 2df3 durability workflow pins this helper
+      # separately and is checked by scripts/check-2df3-labsn-action.mjs.
       - uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
         if: matrix.os == 'macos'
 
