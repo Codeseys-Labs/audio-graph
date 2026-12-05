@@ -118,11 +118,18 @@ function LiveTranscript() {
   // timeline does not attribute keep their inline speaker fields (and object
   // identity), so this is a no-op until diarization spans actually arrive.
   // Under Review the ledger is the session's persisted diarization log.
-  const segments = useMemo(
-    () =>
-      joinSpeakerTimelineToTranscript(rawSegments, diarizationSpanRevisions),
-    [rawSegments, diarizationSpanRevisions],
-  );
+  const segments = useMemo(() => {
+    // Keep the event store in delivery order. Window, seek and export use
+    // the same display order as the Rust transcript readers.
+    const ordered = [...rawSegments].sort((a, b) => {
+      const byTime = a.start_time - b.start_time || a.end_time - b.end_time;
+      if (byTime) return byTime;
+      const left = a.transcript_segment_id ?? a.id;
+      const right = b.transcript_segment_id ?? b.id;
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
+    return joinSpeakerTimelineToTranscript(ordered, diarizationSpanRevisions);
+  }, [rawSegments, diarizationSpanRevisions]);
   const exportTranscript = useAudioGraphStore((s) => s.exportTranscript);
   const getSessionId = useAudioGraphStore((s) => s.getSessionId);
   // Capture + transcription pipeline flags (same source of truth as ControlBar

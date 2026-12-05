@@ -160,7 +160,9 @@ export interface ProcessInfo {
 
 // Transcript types
 export interface TranscriptSegment {
-  id: string; // UUID
+  id: string; // row identity (span ID for event-derived rows)
+  /** Persisted display ID when the live row uses a different span ID. */
+  transcript_segment_id?: string;
   source_id: SourceId;
   speaker_id: string | null;
   speaker_label: string | null;

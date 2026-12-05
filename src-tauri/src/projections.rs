@@ -1689,10 +1689,12 @@ impl TranscriptLiveIndex {
 pub fn derive_legacy_transcript_segments(
     ledger: &TranscriptLedger,
 ) -> Vec<crate::state::TranscriptSegment> {
-    ledger
-        .latest_spans
-        .iter()
-        .map(|event| crate::state::TranscriptSegment {
+    ledger.latest_spans.iter().map(Into::into).collect()
+}
+
+impl From<&TranscriptEvent> for crate::state::TranscriptSegment {
+    fn from(event: &TranscriptEvent) -> Self {
+        Self {
             id: event
                 .transcript_segment_id
                 .clone()
@@ -1704,8 +1706,8 @@ pub fn derive_legacy_transcript_segments(
             start_time: event.start_time,
             end_time: event.end_time,
             confidence: event.confidence,
-        })
-        .collect()
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

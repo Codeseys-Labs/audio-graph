@@ -7911,16 +7911,9 @@ struct PendingInterimSpan {
     retained_at: std::time::Instant,
 }
 
-/// Margin added to a pending interim's `end_time` before a later final's
-/// `start` (for a DIFFERENT span) is treated as proof the pending span will
-/// never get its own final (audio-graph-e70e "past-the-range" promotion
-/// trigger). Deepgram emits `Transcript` events in temporal order, so a
-/// final's `start` strictly past another pending span's end is decisive on
-/// its own; the margin only absorbs provider timestamp jitter between
-/// events. It is not load-bearing for correctness — a late genuine final for
-/// an already-promoted span still supersedes it via revision numbers (see
-/// `promote_pending_interim`), it just wouldn't be as prompt without this
-/// margin's cushion against jitter.
+/// Promote a pending interim when another final starts more than this many
+/// seconds beyond its end. The margin tolerates provider timestamp jitter.
+/// A genuine final can still arrive later and supersede the promotion.
 const PAST_RANGE_PROMOTION_MARGIN_SECS: f64 = 0.05;
 
 /// Upper bound on how long a pending interim can sit with no update (no
@@ -7936,14 +7929,9 @@ const PAST_RANGE_PROMOTION_MARGIN_SECS: f64 = 0.05;
 ///
 /// Chosen relative to `COALESCE_MAX_AGE_MS` (3.5s, the extraction-batch age
 /// bound below) with headroom so this trigger does not race normal
-/// coalescing. An early promotion is safe even when a genuine final was
-/// still coming: `promote_pending_interim`'s revision bookkeeping is
-/// specifically designed so that late final correctly SUPERSEDES the
-/// promoted entry (see its doc comment and
-/// `deepgram_late_final_after_promotion_supersedes_not_duplicates`), so the
-/// only cost of promoting slightly early is a redundant flat
-/// `transcript_buffer` row -- already accepted by design, not a new
-/// correctness gap.
+/// coalescing. A late final advances the promoted span's revision. Both
+/// publications remain in the append history. Transcript readers show the
+/// winning revision (see `deepgram_late_finals_both_sides_of_reconnect`).
 const PENDING_INTERIM_MAX_AGE_SECS: f64 = 5.0;
 
 /// Pending span_ids whose retained interim is now provably in the past
@@ -8613,13 +8601,8 @@ fn run_deepgram_event_receiver(
                 // its own TranscriptSegment(s) for this exact span_id.
                 pending_interims_by_span.remove(&span_id);
 
-                // audio-graph-e70e "past-the-range" promotion trigger: this
-                // final's `start` is proof that any OTHER still-pending span
-                // whose retained interim ended well before it will never get
-                // its own final (Deepgram emits `Transcript` events in
-                // temporal order) — promote those now instead of waiting for
-                // session end. See `past_range_pending_span_ids` /
-                // `promote_pending_interim`.
+                // Release older pending spans before publishing this final.
+                // Their own finals can still arrive later on this socket.
                 for stale_span_id in
                     past_range_pending_span_ids(&pending_interims_by_span, &span_id, start)
                 {
@@ -13935,6 +13918,124 @@ mod tests_status {
             1
         );
         drain_app_writers(&app);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn deepgram_late_finals_one_socket() {
+        check_late_transcript(false);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn deepgram_late_finals_both_sides_of_reconnect() {
+        check_late_transcript(true);
+    }
+
+    fn check_late_transcript(reconnect: bool) {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("late-final");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let wire = runtime.block_on(crate::asr::deepgram::late_transcript_fixture(reconnect));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for event in wire {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        super::run_deepgram_event_receiver(
+            rx,
+            moonshine_shared_for_app(&app, super::shared_test_app_handle()),
+            moonshine_speech_config(dir.clone()),
+            Arc::new(RwLock::new(Some("fixture".into()))),
+            0,
+            false,
+        );
+        drain_app_writers(&app);
+        let session = app.current_session_id();
+        let events = load_transcript_events(&session).unwrap();
+        let finals: Vec<_> = events.iter().filter(|e| e.is_final).collect();
+        let mut arrival = vec![16.25, 13.23, 17., 26.25, 23.23];
+        assert_eq!(
+            finals[1].raw_event_ref.as_deref(),
+            Some("deepgram.results.interim-promoted")
+        );
+        assert!(
+            finals[3..5]
+                .iter()
+                .all(|event| event.raw_event_ref.as_deref() == Some("deepgram.results.final"))
+        );
+        let mut expected = vec![
+            (13.23, 16.25),
+            (16.25, 16.5),
+            (17., 17.25),
+            (23.23, 23.48),
+            (26.25, 26.5),
+        ];
+        if reconnect {
+            arrival.extend([28. + 23.23, 54.25, 28. + 23.23]);
+            expected.extend([(28. + 23.23, 28. + 23.48), (54.25, 54.5)]);
+            assert_eq!(
+                finals[5].raw_event_ref.as_deref(),
+                Some("deepgram.results.interim-promoted")
+            );
+            assert_eq!(finals[5].span_id, finals[7].span_id);
+            assert_ne!(finals[4].span_id, finals[7].span_id);
+        }
+        assert_eq!(
+            finals.iter().map(|e| e.start_time).collect::<Vec<_>>(),
+            arrival
+        );
+        assert_eq!(
+            app.status
+                .snapshot()
+                .transcript_saving()
+                .transcript_finals_refused,
+            0
+        );
+        let basis = app.transcript_ledger.lock().unwrap().current_basis();
+        // Compare the actual decimal written to the append stream. Serde's
+        // compatibility float decoder can round an offset one ULP differently.
+        #[derive(serde::Deserialize)]
+        struct FlatRow<'a> {
+            #[serde(borrow)]
+            start_time: &'a serde_json::value::RawValue,
+        }
+        let flat_starts: Vec<f64> =
+            std::fs::read_to_string(crate::user_data::transcript_path(&session).unwrap())
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    let row: FlatRow<'_> = serde_json::from_str(line).unwrap();
+                    row.start_time.get().parse().unwrap()
+                })
+                .collect();
+        assert_eq!(flat_starts, arrival);
+        let live = crate::commands::live_transcript_segments(&app, |_| true).unwrap();
+        let saved = runtime
+            .block_on(crate::commands::load_session_transcript(session))
+            .unwrap();
+        let intervals = |rows: &[crate::state::TranscriptSegment]| {
+            rows.iter()
+                .map(|r| (r.start_time, r.end_time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(intervals(&saved), expected, "saved timeline");
+        assert_eq!(intervals(&live), expected, "live timeline");
+        assert_eq!(
+            live.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            saved.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+        assert_eq!(app.transcript_ledger.lock().unwrap().current_basis(), basis);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
