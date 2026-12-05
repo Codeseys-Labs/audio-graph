@@ -826,9 +826,31 @@ struct Usage {
     completion_tokens: Option<u32>,
     #[serde(default)]
     total_tokens: Option<u32>,
+    /// The OpenAI-compatible prompt breakdown; only its cached part is read,
+    /// for the projection job's token line.
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
 }
 
 impl Usage {
+    fn report(&self) -> crate::llm::route::ReportedTokenUsage {
+        crate::llm::route::ReportedTokenUsage {
+            input: self.prompt_tokens,
+            output: self.completion_tokens,
+            total: self.total_tokens,
+            cached_input: self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens),
+        }
+    }
+
     /// Lower this OpenRouter usage block into the provider-neutral
     /// [`StreamUsage`] triple so blocking callers see the same shape the
     /// streaming path reports.
@@ -1844,6 +1866,7 @@ impl OpenRouterClient {
         };
 
         let latency_ms = u64::try_from(started.elapsed().as_millis()).ok();
+        let reported_usage = completion.usage.as_ref().map(Usage::report);
         let usage = completion
             .usage
             .map(Usage::into_stream_usage)
@@ -1909,6 +1932,7 @@ impl OpenRouterClient {
             served_model: telemetry.served_model.clone(),
             served_upstream_provider: telemetry.selected_provider.clone(),
             constrained_decoding: form.achieved_grade(constrained_decoding_ceiling),
+            usage: reported_usage,
         };
         // Rendered as `""`, never fabricated — the caller's own JSON parse /
         // validator rejects an empty string on its own merits, and

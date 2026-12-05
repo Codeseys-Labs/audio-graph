@@ -754,6 +754,19 @@ pub struct WireOutcome {
     /// request downgraded to JSON mode records `Unconstrained`, not the route's
     /// declared grade.
     pub constrained_decoding: ConstrainedDecodingGrade,
+    /// The response's usage block, when it carried one. Read by the
+    /// projection job's token line only; never persisted.
+    pub usage: Option<ReportedTokenUsage>,
+}
+
+/// The token counts one response's usage block reported. A count the block
+/// did not carry is `None`, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportedTokenUsage {
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+    pub total: Option<u32>,
+    pub cached_input: Option<u32>,
 }
 
 impl WireOutcome {
@@ -767,6 +780,7 @@ impl WireOutcome {
             served_model: None,
             served_upstream_provider: None,
             constrained_decoding,
+            usage: None,
         }
     }
 }

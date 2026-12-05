@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Closed causes and per-job token counts for Notes and Graph projection jobs in the app log (#614, #613). `Projection job generation failed` now carries `error_code=<cause> phase= provider_code= status_class=`; `Projection job apply failed` adds `apply_cause=` and `operation=` after the unchanged `error_code=`; a new INFO line `projection.job_tokens lane= outcome= calls= repair_calls= usage_reports= input_tokens= output_tokens= total_tokens= cached_input_tokens=` ends every job that reached generation, with `unknown` for a count the provider did not report. Log only: no saved format, scheduling, prompt or retry changes. The closed sets are in the real-session runbook ("Projection job log fields").
 - Open a completed session's transcript, speaker labels, and speaker timeline from the Sessions browser while capture is running (#140). Review reads a query-backed snapshot (`load_session`) in a separate store, refreshes on open and window focus, and never writes the live session's state; Notes, Timeline, and Graph stay gated until they migrate.
 - rsac 0.5.0 `hotplug-recovery` auto-recovery for `SystemDefault` capture on
   Windows and Linux (withheld on macOS per rsac ADR-0021): a default-device

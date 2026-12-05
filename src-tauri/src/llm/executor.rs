@@ -31,11 +31,15 @@ use crate::projections::{ProjectionJob, ProjectionKind, ProjectionPatch, Transcr
 use crate::settings::LlmProvider;
 
 use super::http_diag::{SchemaRejection, diagnostic};
+use super::projection_job_log::{
+    ProjectionCallPhase, ProjectionGenerationCause as Cause, ProjectionGenerationError,
+    ProjectionJobUsage,
+};
 use super::route::{
     AttemptedRouteIdentity, AuthorizedRoute, BlockingBackend, ConstrainedDecodingGrade,
-    ModelIdentitySource, RequestOutputForm, RouteRecord, TerminalStatus, WireOutcome,
-    authorize_route_dispatch, owned_model_id_for_place, retry_class_for_terminal_status,
-    route_for_api_endpoint, route_for_openrouter_policy,
+    ModelIdentitySource, ReportedTokenUsage, RequestOutputForm, RouteRecord, TerminalStatus,
+    WireOutcome, authorize_route_dispatch, owned_model_id_for_place,
+    retry_class_for_terminal_status, route_for_api_endpoint, route_for_openrouter_policy,
 };
 use audio_graph_ipc_contract::model_id::ModelPlacement;
 
@@ -204,6 +208,9 @@ enum LlmJob {
         /// The route the job dialled, written before the dial. The caller
         /// reads it when the worker ends without a reply.
         attempted_route: Arc<Mutex<Option<AttemptedRouteIdentity>>>,
+        /// The job's calls and token counts, written as each call ends. The
+        /// caller reads it when the worker ends without a reply.
+        usage: Arc<Mutex<ProjectionJobUsage>>,
         response_tx: mpsc::Sender<LlmJobResult>,
     },
 }
@@ -274,8 +281,12 @@ pub struct ProjectionPatchOutcome {
 pub struct ProjectionPatchAttempt {
     /// Typed pre-prompt refusal; keep the existing string outcome contract.
     pub prompt_staleness: Option<crate::projections::ProjectionBasisStaleness>,
-    pub outcome: Result<ProjectionPatchOutcome, String>,
+    /// On failure, the closed cause beside the error text the path returned.
+    pub outcome: Result<ProjectionPatchOutcome, ProjectionGenerationError>,
     pub attempted_route: Option<AttemptedRouteIdentity>,
+    /// The model calls this attempt made and the token counts reported for
+    /// them, for the job's token line (#613). Log only; never persisted.
+    pub usage: ProjectionJobUsage,
 }
 
 /// The app's backend slots. A settings save replaces the two HTTP clients
@@ -642,6 +653,7 @@ impl LlmExecutor {
     ) -> ProjectionPatchAttempt {
         let (response_tx, response_rx) = mpsc::channel();
         let attempted_route = Arc::new(Mutex::new(None));
+        let usage = Arc::new(Mutex::new(ProjectionJobUsage::default()));
         let backends = self.backends.admit(&provider);
         self.enqueue(
             LlmPriority::Background,
@@ -654,6 +666,7 @@ impl LlmExecutor {
                 provider,
                 backends,
                 attempted_route: attempted_route.clone(),
+                usage: usage.clone(),
                 response_tx,
             },
         );
@@ -663,24 +676,35 @@ impl LlmExecutor {
             // The two mismatch arms never reached a route.
             Ok(LlmJobResult::Extraction(_)) => ProjectionPatchAttempt {
                 prompt_staleness: None,
-                outcome: Err(
-                    "LLM executor returned extraction result for projection request".to_string(),
-                ),
+                outcome: Err(ProjectionGenerationError::before_call(
+                    Cause::ExecutorMismatch,
+                    "LLM executor returned extraction result for projection request",
+                )),
                 attempted_route: None,
+                usage: ProjectionJobUsage::default(),
             },
             Ok(LlmJobResult::Chat(_)) => ProjectionPatchAttempt {
                 prompt_staleness: None,
-                outcome: Err("LLM executor returned chat result for projection request".to_string()),
+                outcome: Err(ProjectionGenerationError::before_call(
+                    Cause::ExecutorMismatch,
+                    "LLM executor returned chat result for projection request",
+                )),
                 attempted_route: None,
+                usage: ProjectionJobUsage::default(),
             },
             // The stamp is written before a dial and only then, so a job that
             // was dispatched before its worker ended still names its route,
             // and one that never started names none. A panic under the stamp's
-            // lock leaves the stamp whole.
+            // lock leaves the stamp whole. The usage tally is written as each
+            // call ends, so it holds the calls made before the worker ended.
             Ok(LlmJobResult::WorkerEnded) | Err(_) => ProjectionPatchAttempt {
                 prompt_staleness: None,
-                outcome: Err(no_worker_reply().to_string()),
+                outcome: Err(ProjectionGenerationError::before_call(
+                    Cause::ExecutorUnavailable,
+                    no_worker_reply().to_string(),
+                )),
                 attempted_route: *attempted_route.lock().unwrap_or_else(|e| e.into_inner()),
+                usage: *usage.lock().unwrap_or_else(|e| e.into_inner()),
             },
         }
     }
@@ -854,6 +878,7 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
             provider,
             backends,
             attempted_route,
+            usage,
             response_tx,
         } => {
             let mut budgets = speaker_repairs.lock().unwrap_or_else(|e| e.into_inner());
@@ -867,6 +892,7 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
                 sequence,
                 created_at_ms,
                 &attempted_route,
+                &usage,
                 budget,
             );
             if budget.failed_repairs == 0 {
@@ -1014,16 +1040,45 @@ fn route_refusal(error: AppError) -> RuntimeDiagnostic {
 /// `route.aws_bedrock` used to be dispatched at `projection_api` / `chat_api`
 /// while `api_config_from_runtime_settings` returns `None` for it, so the user saw
 /// "API LLM client is not configured" — a diagnostic about the wrong client.
-fn no_blocking_route_error(route: &AuthorizedRoute) -> String {
-    format!(
-        "{} has no blocking route; this provider serves streaming chat only",
-        route.id()
+fn no_blocking_route_error(route: &AuthorizedRoute) -> ProjectionGenerationError {
+    ProjectionGenerationError::before_call(
+        Cause::RouteRefused,
+        format!(
+            "{} has no blocking route; this provider serves streaming chat only",
+            route.id()
+        ),
     )
 }
 
 /// Terminal for a model reply that never became a valid patch, on any route.
 fn unusable_reply() -> String {
     executor_failure(Code::InvalidResponse).to_string()
+}
+
+/// A job's client refused before its call: replaced by a settings save, or
+/// its slot poisoned.
+fn client_refused(refused: SendRefused) -> ProjectionGenerationError {
+    ProjectionGenerationError::before_call(
+        Cause::ClientRefused,
+        executor_failure(refused.report()).to_string(),
+    )
+}
+
+/// A job's client points outside the route it was authorized for.
+fn route_refused(error: String) -> ProjectionGenerationError {
+    ProjectionGenerationError::before_call(Cause::RouteRefused, error)
+}
+
+/// The wire outcome of a local engine's completed answer. The engine counts
+/// the whole call; it reports no split between prompt and completion.
+fn local_wire(grade: ConstrainedDecodingGrade, tokens_used: u32) -> WireOutcome {
+    WireOutcome {
+        usage: Some(ReportedTokenUsage {
+            total: Some(tokens_used),
+            ..ReportedTokenUsage::default()
+        }),
+        ..WireOutcome::plain(TerminalStatus::Completed, grade)
+    }
 }
 
 /// Terminal for a job no worker answered: the worker thread never started, or
@@ -1119,11 +1174,13 @@ fn run_projection_patch(
     sequence: u64,
     created_at_ms: u64,
     attempted_route: &Mutex<Option<AttemptedRouteIdentity>>,
+    usage: &Mutex<ProjectionJobUsage>,
     speaker_repair_budget: &mut SpeakerRepairBudget,
 ) -> ProjectionPatchAttempt {
-    // Held for the whole dispatch: the caller reads the stamp only after this
-    // job is answered or its worker has ended.
+    // Held for the whole dispatch: the caller reads the stamp and the usage
+    // tally only after this job is answered or its worker has ended.
     let mut attempted_route = attempted_route.lock().unwrap_or_else(|e| e.into_inner());
+    let mut usage = usage.lock().unwrap_or_else(|e| e.into_inner());
     let mut prompt_staleness = None;
     let outcome = run_projection_patch_dispatch(
         handles,
@@ -1136,11 +1193,13 @@ fn run_projection_patch(
         &mut attempted_route,
         speaker_repair_budget,
         &mut prompt_staleness,
+        &mut usage,
     );
     ProjectionPatchAttempt {
         prompt_staleness,
         outcome,
         attempted_route: *attempted_route,
+        usage: *usage,
     }
 }
 
@@ -1156,9 +1215,11 @@ fn run_projection_patch_dispatch(
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     speaker_repair_budget: &mut SpeakerRepairBudget,
     prompt_staleness: &mut Option<crate::projections::ProjectionBasisStaleness>,
-) -> Result<ProjectionPatchOutcome, String> {
-    let route = authorize_and_budget_route_dispatch(handles, provider)
-        .map_err(|error| error.to_string())?;
+    usage: &mut ProjectionJobUsage,
+) -> Result<ProjectionPatchOutcome, ProjectionGenerationError> {
+    let route = authorize_and_budget_route_dispatch(handles, provider).map_err(|error| {
+        ProjectionGenerationError::before_call(Cause::RouteRefused, error.to_string())
+    })?;
     // Live-notes snapshot wiring (seed audio-graph-253c part 2): `notes` is
     // whatever the caller cloned under `AppState`'s
     // `materialized_projection_state` lock at job-spawn time
@@ -1173,10 +1234,16 @@ fn run_projection_patch_dispatch(
     // license the model to mint ids as if none existed, which is the same
     // overwrite-storm failure mode this seed exists to fix.
     let messages = projection_patch_prompt_messages(job, ledger, snapshot).map_err(|e| {
-        if let crate::projection_llm::ProjectionPatchDraftError::StaleBasis { staleness } = &e {
+        let cause = if let crate::projection_llm::ProjectionPatchDraftError::StaleBasis {
+            staleness,
+        } = &e
+        {
             *prompt_staleness = Some(staleness.clone());
-        }
-        e.to_string()
+            Cause::StaleBasis
+        } else {
+            Cause::PromptBuildFailed
+        };
+        ProjectionGenerationError::before_call(cause, e.to_string())
     })?;
     let cache_context = ProjectionCacheContext {
         session_id: job.session_id.clone(),
@@ -1194,6 +1261,7 @@ fn run_projection_patch_dispatch(
         sequence,
         created_at_ms,
         speaker_repair_budget,
+        usage,
     )
 }
 
@@ -1218,7 +1286,7 @@ fn projection_on_route(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     match route.descriptor().blocking_backend {
         Some(BlockingBackend::NativeLlama) => {
             projection_native(handles, route, messages, attempted_route)
@@ -1271,9 +1339,12 @@ impl SpeakerRepairBudget {
 /// structurally cannot reach a second provider — that is the removal ADR-0038
 /// requires, expressed as the absence of a second candidate rather than as a rule.
 ///
+/// Every call `run` makes is counted in `usage` as it ends, with the token
+/// counts its answer reported (#613), and every failure carries its closed
+/// cause and the step it came from (#614).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_projection_patch_on_route(
-    mut run: impl FnMut(&[ChatMessage]) -> Result<ProjectionBackendOutput, String>,
+    mut run: impl FnMut(&[ChatMessage]) -> Result<ProjectionBackendOutput, ProjectionGenerationError>,
     messages: &[ChatMessage],
     job: &ProjectionJob,
     ledger: &TranscriptLedger,
@@ -1281,9 +1352,21 @@ pub(crate) fn run_projection_patch_on_route(
     sequence: u64,
     created_at_ms: u64,
     speaker_repair_budget: &mut SpeakerRepairBudget,
-) -> Result<ProjectionPatchOutcome, String> {
-    let output = run(messages)?;
-    ensure_usable_completion(&output)?;
+    usage: &mut ProjectionJobUsage,
+) -> Result<ProjectionPatchOutcome, ProjectionGenerationError> {
+    let mut call = |phase: ProjectionCallPhase, messages: &[ChatMessage]| match run(messages) {
+        Ok(output) => {
+            usage.record_answer(phase, output.wire.usage);
+            Ok(output)
+        }
+        Err(error) => {
+            usage.record_failure(phase, error.cause());
+            Err(error.in_phase(phase))
+        }
+    };
+    let output = call(ProjectionCallPhase::Draft, messages)?;
+    ensure_usable_completion(&output)
+        .map_err(|error| error.in_phase(ProjectionCallPhase::Draft))?;
 
     let notes = job.kind == ProjectionKind::Notes;
     let first_policy = if notes && speaker_repair_budget.suspended() {
@@ -1327,21 +1410,30 @@ pub(crate) fn run_projection_patch_on_route(
             &output.raw_json,
             &first_error,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            ProjectionGenerationError::before_call(Cause::RepairPromptFailed, e.to_string())
+                .in_phase(ProjectionCallPhase::Repair)
+        })?;
         repair_called = true;
-        let repair_output = run(&repair_messages)?;
+        let repair_output = call(ProjectionCallPhase::Repair, &repair_messages)?;
         tokens_used = tokens_used.saturating_add(repair_output.tokens_used);
-        ensure_usable_completion(&repair_output)?;
+        ensure_usable_completion(&repair_output)
+            .map_err(|error| error.in_phase(ProjectionCallPhase::Repair))?;
         // Draft diagnostics are for prompting only. They may contain a
         // model-selected id or parser text and must stop at this boundary.
-        build(&repair_output, SpeakerFaultPolicy::Clamp, true).map_err(|_| unusable_reply())
+        build(&repair_output, SpeakerFaultPolicy::Clamp, true).map_err(|_| {
+            ProjectionGenerationError::before_call(Cause::RepairExhausted, unusable_reply())
+                .in_phase(ProjectionCallPhase::Repair)
+        })
     })();
 
     if !speaker_fault {
         return repair.map(|patch| projection_outcome(patch, tokens_used));
     }
-    let mut first =
-        build(&output, SpeakerFaultPolicy::Clamp, false).map_err(|_| unusable_reply())?;
+    let mut first = build(&output, SpeakerFaultPolicy::Clamp, false).map_err(|_| {
+        ProjectionGenerationError::before_call(Cause::DraftUnusable, unusable_reply())
+            .in_phase(ProjectionCallPhase::Draft)
+    })?;
     first.speaker_diagnostics.first_draft_kept = 1;
     let mut selected = match repair {
         Ok(repair)
@@ -1373,8 +1465,10 @@ pub(crate) fn run_projection_patch_on_route(
 /// in this runtime, and the stalled-lane behaviour is `audio-graph-3b48`'s. This
 /// function ships the classification and the no-larger-budget guarantee; it does
 /// not invent a resting state.
-fn ensure_usable_completion(output: &ProjectionBackendOutput) -> Result<(), String> {
-    if output.wire.terminal_status == TerminalStatus::Completed {
+fn ensure_usable_completion(
+    output: &ProjectionBackendOutput,
+) -> Result<(), ProjectionGenerationError> {
+    let Some(cause) = Cause::for_terminal_status(output.wire.terminal_status) else {
         log::debug!(
             "Projection patch route output: route={}, provider={}, model_source={:?}, \
              constrained_decoding={:?}",
@@ -1384,17 +1478,20 @@ fn ensure_usable_completion(output: &ProjectionBackendOutput) -> Result<(), Stri
             output.wire.constrained_decoding
         );
         return Ok(());
-    }
+    };
     let record = output.route_record();
-    Err(format!(
-        "projection route attempt is not a usable completion: route={} terminal_status={} \
-         retry_class={}",
-        record.route_id,
-        output.wire.terminal_status.as_str(),
-        record
-            .retry_class
-            .map(|class| format!("{class:?}"))
-            .unwrap_or_else(|| "none".to_string())
+    Err(ProjectionGenerationError::before_call(
+        cause,
+        format!(
+            "projection route attempt is not a usable completion: route={} terminal_status={} \
+             retry_class={}",
+            record.route_id,
+            output.wire.terminal_status.as_str(),
+            record
+                .retry_class
+                .map(|class| format!("{class:?}"))
+                .unwrap_or_else(|| "none".to_string())
+        ),
     ))
 }
 
@@ -1516,13 +1613,18 @@ fn projection_api(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = handles
         .api_client
         .get()
-        .map_err(|refused| executor_failure(refused.report()).to_string())?
-        .ok_or_else(|| "API LLM client is not configured".to_string())?;
-    let live = api_route_for_client(route, client)?;
+        .map_err(client_refused)?
+        .ok_or_else(|| {
+            ProjectionGenerationError::before_call(
+                Cause::ClientUnavailable,
+                "API LLM client is not configured",
+            )
+        })?;
+    let live = api_route_for_client(route, client).map_err(route_refused)?;
     // Stamped from the job's client endpoint once a transport attempt passed
     // admission, and whatever the attempt's outcome, so a failure still names
     // the route actually dialled rather than the (possibly stale)
@@ -1560,7 +1662,7 @@ fn projection_api_dial(
     client: &ApiClient,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let requested_model = client.config().model.clone();
 
     // Route-driven, not host-substring-driven: an endpoint whose row declares
@@ -1576,7 +1678,9 @@ fn projection_api_dial(
         }
         _ if client.prefers_vllm_structured_outputs() => {
             Some(RequestOutputForm::VllmStructuredOutputs {
-                schema: projection_patch_draft_json_schema()?,
+                schema: projection_patch_draft_json_schema().map_err(|error| {
+                    ProjectionGenerationError::before_call(Cause::RequestBuildFailed, error)
+                })?,
             })
         }
         _ => None,
@@ -1628,13 +1732,18 @@ fn projection_openrouter(
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = handles
         .openrouter_client
         .get()
-        .map_err(|refused| executor_failure(refused.report()).to_string())?
-        .ok_or_else(|| "OpenRouter client is not configured".to_string())?;
-    let live = openrouter_route_for_client(route, client)?;
+        .map_err(client_refused)?
+        .ok_or_else(|| {
+            ProjectionGenerationError::before_call(
+                Cause::ClientUnavailable,
+                "OpenRouter client is not configured",
+            )
+        })?;
+    let live = openrouter_route_for_client(route, client).map_err(route_refused)?;
     // OpenRouter has no loopback deployment, so unlike the API route above no
     // endpoint string is needed to know this is remote. Stamped as there:
     // once a transport attempt passed admission, on return or unwind.
@@ -1652,7 +1761,7 @@ fn projection_openrouter_dial(
     client: &OpenRouterClient,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let requested_model = client.config().model.clone();
     // Stable-prefix prompt caching (ADR-0025 §2d / seed audio-graph-d77e): mark
     // the cache breakpoint on the stable prefix and route this session's turns to
@@ -1770,7 +1879,7 @@ fn projection_native(
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     // No live client to diverge from a snapshot here — the route is the
     // identity, known before any fallible call. Folded, not overwritten (see
     // `stamp_attempted_route`) — always a no-op fold since this route is
@@ -1780,11 +1889,16 @@ fn projection_native(
         attempted_route,
         AttemptedRouteIdentity::for_route(route.descriptor(), None),
     );
-    let guard = handles.llm_engine.lock().map_err(|e| e.to_string())?;
-    let engine = guard
-        .as_ref()
-        .ok_or_else(|| "Native LLM is not loaded".to_string())?;
-    let outcome = engine.chat(messages, "").map_err(|e| e.to_string())?;
+    let guard = handles
+        .llm_engine
+        .lock()
+        .map_err(|e| ProjectionGenerationError::before_call(Cause::ClientRefused, e.to_string()))?;
+    let engine = guard.as_ref().ok_or_else(|| {
+        ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
+    })?;
+    let outcome = engine
+        .chat(messages, "")
+        .map_err(|e| ProjectionGenerationError::local_engine(e.to_string()))?;
     Ok(ProjectionBackendOutput {
         raw_json: outcome.text,
         route_id: route.id(),
@@ -1796,10 +1910,7 @@ fn projection_native(
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used: outcome.tokens_used,
-        wire: WireOutcome::plain(
-            TerminalStatus::Completed,
-            ConstrainedDecodingGrade::Unconstrained,
-        ),
+        wire: local_wire(ConstrainedDecodingGrade::Unconstrained, outcome.tokens_used),
         completion_budget_clamped: route.completion_budget_clamped(),
     })
 }
@@ -1809,7 +1920,7 @@ fn projection_mistralrs(
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
-) -> Result<ProjectionBackendOutput, String> {
+) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     // Folded, not overwritten (see `stamp_attempted_route`) — always a no-op
     // fold since this route is fixed for the whole job, but kept consistent
     // with the other three backend functions rather than a special-cased
@@ -1819,9 +1930,12 @@ fn projection_mistralrs(
         AttemptedRouteIdentity::for_route(route.descriptor(), None),
     );
     let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
-    let engine = guard
-        .as_ref()
-        .ok_or_else(|| "mistral.rs LLM is not loaded".to_string())?;
+    let engine = guard.as_ref().ok_or_else(|| {
+        ProjectionGenerationError::before_call(
+            Cause::ClientUnavailable,
+            "mistral.rs LLM is not loaded",
+        )
+    })?;
     let (raw_json, tokens_used, grade) = match engine.projection_patch_draft_with_usage(messages) {
         Ok((raw_json, tokens_used)) => (
             raw_json,
@@ -1836,7 +1950,7 @@ fn projection_mistralrs(
             );
             let (raw_json, tokens_used) = engine
                 .chat_with_history_usage(messages, "")
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ProjectionGenerationError::local_engine(e.to_string()))?;
             (
                 raw_json,
                 tokens_used,
@@ -1853,7 +1967,7 @@ fn projection_mistralrs(
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used,
-        wire: WireOutcome::plain(TerminalStatus::Completed, grade),
+        wire: local_wire(grade, tokens_used),
         completion_budget_clamped: route.completion_budget_clamped(),
     })
 }
@@ -2073,6 +2187,7 @@ fn chat_mistralrs(
 mod tests {
     use super::*;
     use crate::llm::http_diag::canary::assert_absent;
+    use crate::llm::projection_job_log::ProjectionGenerationFailure;
     use crate::projections::{
         ProjectionKind, ProjectionOperation, ProjectionPriority, TranscriptEvent,
         TranscriptEventStability,
@@ -2217,10 +2332,16 @@ mod tests {
         let staleness = attempt.prompt_staleness.expect("typed prompt refusal");
         assert_eq!(staleness.code(), "non_tail_span_inserted");
         assert!(attempt.attempted_route.is_none());
+        let error = attempt.outcome.unwrap_err();
         assert_eq!(
-            attempt.outcome.unwrap_err(),
+            error,
             "projection job basis is stale: non_tail_span_inserted"
         );
+        assert_eq!(
+            error.failure,
+            ProjectionGenerationFailure::new(Cause::StaleBasis)
+        );
+        assert_eq!(attempt.usage.calls, 0);
     }
 
     /// A completed route output stamped with a fixed test route id. The recorder
@@ -2367,6 +2488,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect("repaired projection patch");
 
@@ -2447,6 +2569,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect_err("repair remains invalid");
         let logs = render(&capture.finish());
@@ -2523,6 +2646,7 @@ mod tests {
             9,
             456,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect("repaired schema-constrained output");
 
@@ -2584,6 +2708,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect_err("a truncated draft is not a usable completion");
 
@@ -2623,6 +2748,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect_err("a refusal is not a usable completion");
         assert_eq!(*calls.lock().unwrap_or_else(|e| e.into_inner()), 1);
@@ -2648,7 +2774,10 @@ mod tests {
                 let calls = calls.clone();
                 move |_messages| {
                     *calls.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-                    Err("OpenRouter client is not configured".to_string())
+                    Err(ProjectionGenerationError::before_call(
+                        Cause::ClientUnavailable,
+                        "OpenRouter client is not configured",
+                    ))
                 }
             },
             &[],
@@ -2658,6 +2787,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect_err("the single authorized route fails");
 
@@ -2738,6 +2868,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect("same-route repair succeeds");
 
@@ -2783,7 +2914,10 @@ mod tests {
                 if seen == 1 {
                     Ok(projection_output(invalid_first.clone(), 5))
                 } else {
-                    Err("OpenRouter HTTP error: status=502 (repair failed)".to_string())
+                    Err(ProjectionGenerationError::before_call(
+                        Cause::ProviderCallFailed,
+                        "OpenRouter HTTP error: status=502 (repair failed)",
+                    ))
                 }
             },
             &projection_patch_prompt_messages(&job, &ledger, None).expect("initial prompt"),
@@ -2793,6 +2927,7 @@ mod tests {
             4,
             123,
             &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
         )
         .expect_err("the repair fails on the same route");
 
@@ -3320,6 +3455,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &Mutex::default(),
                 &mut SpeakerRepairBudget::default(),
             )
         })
@@ -3390,6 +3526,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &Mutex::default(),
                 &mut SpeakerRepairBudget::default(),
             )
         })
@@ -3458,6 +3595,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &Mutex::default(),
                 &mut SpeakerRepairBudget::default(),
             )
         })
@@ -3518,6 +3656,7 @@ mod tests {
                 1,
                 100,
                 &stamp,
+                &Mutex::default(),
                 &mut SpeakerRepairBudget::default(),
             )
         })
@@ -3615,6 +3754,7 @@ mod tests {
                     1,
                     100,
                     &stamp,
+                    &Mutex::default(),
                     &mut SpeakerRepairBudget::default(),
                 )
             })
@@ -3751,6 +3891,7 @@ mod tests {
             1,
             100,
             &Mutex::new(None),
+            &Mutex::default(),
             &mut SpeakerRepairBudget::default(),
         );
         let err = attempt
@@ -4095,7 +4236,10 @@ mod tests {
                 1,
                 100,
             );
-            let _ = done.send((chat.map(|_| ()), patch.outcome.map(|_| ())));
+            let _ = done.send((
+                chat.map(|_| ()),
+                patch.outcome.map(|_| ()).map_err(String::from),
+            ));
         });
         let (chat, patch) = outcome
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -4140,8 +4284,12 @@ mod tests {
             LlmJob::ProjectionPatch { response_tx, .. } => {
                 let _ = response_tx.send(LlmJobResult::ProjectionPatch(ProjectionPatchAttempt {
                     prompt_staleness: None,
-                    outcome: Err("served".to_string()),
+                    outcome: Err(ProjectionGenerationError::before_call(
+                        Cause::ProviderCallFailed,
+                        "served",
+                    )),
                     attempted_route: None,
+                    usage: ProjectionJobUsage::default(),
                 }));
             }
         })
@@ -4242,6 +4390,7 @@ mod tests {
                     )
                     .outcome
                     .map(|_| ())
+                    .map_err(String::from)
             }
         });
         let deadline = std::time::Instant::now() + wait;
@@ -4954,10 +5103,12 @@ mod tests {
             100,
         );
 
-        assert_eq!(
-            attempt.outcome.expect_err("the repair is refused"),
-            "runtime/policy_blocked"
-        );
+        let error = attempt.outcome.expect_err("the repair is refused");
+        assert_eq!(error, "runtime/policy_blocked");
+        // #614: refused before the repair was sent, so only the draft counts.
+        assert_eq!(error.failure.cause, Cause::ClientRefused);
+        assert_eq!(error.failure.phase, Some(ProjectionCallPhase::Repair));
+        assert_eq!((attempt.usage.calls, attempt.usage.repair_calls), (1, 0));
         // The draft was dialled, so the attempt still names its route.
         assert!(attempt.attempted_route.is_some());
         // Both clients are taken out here, on this thread, for the reason the
@@ -5203,6 +5354,7 @@ mod tests {
                     provider,
                     backends,
                     attempted_route,
+                    usage,
                     response_tx,
                 } = job
                 else {
@@ -5219,6 +5371,7 @@ mod tests {
                     sequence,
                     created_at_ms,
                     &attempted_route,
+                    &usage,
                     &mut SpeakerRepairBudget::default(),
                 );
                 // Still owned here when the unwind starts, as in a real job.
@@ -5309,6 +5462,7 @@ mod tests {
                     provider,
                     backends,
                     attempted_route,
+                    usage,
                     response_tx,
                 } = job
                 else {
@@ -5325,6 +5479,7 @@ mod tests {
                     sequence,
                     created_at_ms,
                     &attempted_route,
+                    &usage,
                     &mut SpeakerRepairBudget::default(),
                 );
                 unreachable!("the dial unwound");
@@ -5361,5 +5516,449 @@ mod tests {
             ))
         );
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ----- #614 closed generation causes, #613 calls and token counts -------
+
+    fn invalid_graph_draft() -> String {
+        serde_json::json!({
+            "operations": [{
+                "type": "upsert_note",
+                "id": "note:wrong-kind",
+                "title": "Wrong kind",
+                "body": "A note operation in a graph patch."
+            }]
+        })
+        .to_string()
+    }
+
+    fn valid_graph_draft() -> String {
+        serde_json::json!({
+            "operations": [{
+                "type": "upsert_graph_node",
+                "id": "person:alice",
+                "name": "Alice",
+                "entity_type": "person",
+                "description": "Met Bob.",
+                "evidence": {"claim_class": "grounded_inference", "span_id": "span-1"}
+            }],
+            "confidence": 0.9
+        })
+        .to_string()
+    }
+
+    fn reported(input: u32, output: u32, total: u32, cached: Option<u32>) -> ReportedTokenUsage {
+        ReportedTokenUsage {
+            input: Some(input),
+            output: Some(output),
+            total: Some(total),
+            cached_input: cached,
+        }
+    }
+
+    fn with_usage(
+        mut output: ProjectionBackendOutput,
+        usage: ReportedTokenUsage,
+    ) -> ProjectionBackendOutput {
+        output.wire.usage = Some(usage);
+        output
+    }
+
+    /// Run a Graph job whose calls answer in turn from `answers`.
+    fn run_graph_job_answering(
+        answers: Vec<Result<ProjectionBackendOutput, ProjectionGenerationError>>,
+    ) -> (
+        Result<ProjectionPatchOutcome, ProjectionGenerationError>,
+        ProjectionJobUsage,
+    ) {
+        let (job, ledger) = projection_test_job(ProjectionKind::Graph);
+        let mut answers = answers.into_iter();
+        let mut usage = ProjectionJobUsage::default();
+        let outcome = run_projection_patch_on_route(
+            |_messages| answers.next().expect("no call beyond the answers"),
+            &projection_patch_prompt_messages(&job, &ledger, None).expect("initial prompt"),
+            &job,
+            &ledger,
+            None.into(),
+            1,
+            100,
+            &mut SpeakerRepairBudget::default(),
+            &mut usage,
+        );
+        (outcome, usage)
+    }
+
+    fn failure(
+        cause: Cause,
+        phase: ProjectionCallPhase,
+        provider_code: Option<&'static str>,
+        status_class: Option<audio_graph_ipc_contract::runtime_diagnostic::RuntimeStatusClass>,
+    ) -> ProjectionGenerationFailure {
+        ProjectionGenerationFailure {
+            cause,
+            phase: Some(phase),
+            provider_code,
+            status_class,
+        }
+    }
+
+    fn http_failure(status: u16) -> ProjectionGenerationError {
+        ProjectionGenerationError::provider(&RuntimeDiagnostic::Runtime(
+            audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic::from_http_status(
+                status,
+                true,
+                RuntimeDiagnosticContext::new(RuntimeOperation::LanguageModelInference),
+            ),
+        ))
+    }
+
+    #[test]
+    fn each_unfinished_completion_is_named_by_its_terminal_status() {
+        for (status, cause) in [
+            (TerminalStatus::Truncated, Cause::CompletionTruncated),
+            (TerminalStatus::Refused, Cause::CompletionRefused),
+            (TerminalStatus::Failed, Cause::CompletionFailed),
+            (
+                TerminalStatus::TransportLost,
+                Cause::CompletionTransportLost,
+            ),
+        ] {
+            let mut output = with_usage(
+                projection_output(valid_graph_draft(), 9),
+                reported(6, 3, 9, None),
+            );
+            output.wire.terminal_status = status;
+            let (outcome, usage) = run_graph_job_answering(vec![Ok(output)]);
+            let error = outcome.expect_err("an unfinished completion is not a patch");
+            assert_eq!(
+                error.failure,
+                failure(cause, ProjectionCallPhase::Draft, None, None),
+                "{status:?}"
+            );
+            // The answer was paid for: its counts are kept.
+            assert_eq!(
+                usage.to_string(),
+                "calls=1 repair_calls=0 usage_reports=1 input_tokens=6 output_tokens=3 \
+                 total_tokens=9 cached_input_tokens=unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn a_draft_call_that_fails_is_a_provider_failure_at_the_draft() {
+        let (outcome, usage) = run_graph_job_answering(vec![Err(http_failure(429))]);
+        let error = outcome.expect_err("the call failed");
+        assert_eq!(error, "runtime/rate_limited");
+        assert_eq!(
+            error.failure.to_string(),
+            "error_code=provider_call_failed phase=draft provider_code=rate_limited \
+             status_class=client_error"
+        );
+        assert_eq!(
+            (usage.calls, usage.repair_calls, usage.usage_reports),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_failed_repair_call_is_named_at_the_repair_step() {
+        let (outcome, usage) = run_graph_job_answering(vec![
+            Ok(with_usage(
+                projection_output(invalid_graph_draft(), 12),
+                reported(10, 2, 12, Some(4)),
+            )),
+            Err(http_failure(502)),
+        ]);
+        let error = outcome.expect_err("the repair failed");
+        assert_eq!(
+            error.failure,
+            failure(
+                Cause::ProviderCallFailed,
+                ProjectionCallPhase::Repair,
+                Some("provider_unavailable"),
+                Some(audio_graph_ipc_contract::runtime_diagnostic::RuntimeStatusClass::ServerError),
+            )
+        );
+        // Two calls; only the draft answered, so only its counts are known.
+        assert_eq!(
+            usage.to_string(),
+            "calls=2 repair_calls=1 usage_reports=1 input_tokens=10 output_tokens=2 \
+             total_tokens=12 cached_input_tokens=4"
+        );
+    }
+
+    #[test]
+    fn a_repair_that_still_does_not_validate_is_repair_exhausted() {
+        let (outcome, usage) = run_graph_job_answering(vec![
+            Ok(projection_output(invalid_graph_draft(), 5)),
+            Ok(projection_output(invalid_graph_draft(), 5)),
+        ]);
+        let error = outcome.expect_err("the repair is still invalid");
+        assert_eq!(error, "runtime/invalid_response");
+        assert_eq!(
+            error.failure,
+            failure(
+                Cause::RepairExhausted,
+                ProjectionCallPhase::Repair,
+                None,
+                None
+            )
+        );
+        // Neither answer carried a usage block: every count is unknown.
+        assert_eq!(
+            usage.to_string(),
+            "calls=2 repair_calls=1 usage_reports=0 input_tokens=unknown \
+             output_tokens=unknown total_tokens=unknown cached_input_tokens=unknown"
+        );
+    }
+
+    #[test]
+    fn a_truncated_repair_is_named_at_the_repair_step() {
+        let mut truncated = projection_output(valid_graph_draft(), 5);
+        truncated.wire.terminal_status = TerminalStatus::Truncated;
+        let (outcome, _) = run_graph_job_answering(vec![
+            Ok(projection_output(invalid_graph_draft(), 5)),
+            Ok(truncated),
+        ]);
+        assert_eq!(
+            outcome.expect_err("a truncated repair").failure,
+            failure(
+                Cause::CompletionTruncated,
+                ProjectionCallPhase::Repair,
+                None,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn a_job_with_one_repair_sums_both_calls() {
+        let (outcome, usage) = run_graph_job_answering(vec![
+            Ok(with_usage(
+                projection_output(invalid_graph_draft(), 120),
+                reported(100, 20, 120, Some(64)),
+            )),
+            Ok(with_usage(
+                projection_output(valid_graph_draft(), 180),
+                reported(150, 30, 180, Some(0)),
+            )),
+        ]);
+        let outcome = outcome.expect("the repair validates");
+        assert_eq!(outcome.tokens_used, 300, "the existing total is unchanged");
+        assert_eq!(
+            usage.to_string(),
+            "calls=2 repair_calls=1 usage_reports=2 input_tokens=250 output_tokens=50 \
+             total_tokens=300 cached_input_tokens=64"
+        );
+    }
+
+    #[test]
+    fn a_job_with_no_client_made_no_call() {
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let usage = Mutex::default();
+        let attempt = run_projection_patch(
+            &empty_handles(),
+            &LlmProvider::Api {
+                endpoint: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                model: "test".into(),
+            },
+            &job,
+            &ledger,
+            None.into(),
+            1,
+            100,
+            &Mutex::new(None),
+            &usage,
+            &mut SpeakerRepairBudget::default(),
+        );
+        let error = attempt.outcome.expect_err("no client");
+        assert_eq!(error, "API LLM client is not configured");
+        assert_eq!(
+            error.failure,
+            failure(
+                Cause::ClientUnavailable,
+                ProjectionCallPhase::Draft,
+                None,
+                None
+            )
+        );
+        assert_eq!(attempt.usage, ProjectionJobUsage::default());
+        assert_eq!(*usage.lock().unwrap(), ProjectionJobUsage::default());
+    }
+
+    #[test]
+    fn a_provider_without_a_blocking_route_is_route_refused() {
+        let (job, ledger) = projection_test_job(ProjectionKind::Graph);
+        let attempt = run_projection_patch(
+            &empty_handles(),
+            &LlmProvider::AwsBedrock {
+                region: "us-east-1".into(),
+                model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".into(),
+                credential_source: Default::default(),
+            },
+            &job,
+            &ledger,
+            None.into(),
+            1,
+            100,
+            &Mutex::new(None),
+            &Mutex::default(),
+            &mut SpeakerRepairBudget::default(),
+        );
+        let error = attempt.outcome.expect_err("no blocking route");
+        assert_eq!(error.failure.cause, Cause::RouteRefused);
+        assert_eq!(attempt.usage.calls, 0);
+    }
+
+    #[test]
+    fn executor_replies_without_a_patch_are_named() {
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let mismatched = LlmExecutor::with_runner(
+            empty_shared(),
+            Arc::new(|job| {
+                if let LlmJob::ProjectionPatch { response_tx, .. } = job {
+                    let _ = response_tx.send(LlmJobResult::Chat(Ok(ChatOutcome {
+                        text: String::new(),
+                        tokens_used: 0,
+                    })));
+                }
+            }),
+        );
+        let attempt = mismatched.generate_projection_patch(
+            job.clone(),
+            ledger.clone(),
+            None::<crate::projections::MaterializedNotes>,
+            LlmProvider::LocalLlama,
+            1,
+            100,
+        );
+        assert_eq!(
+            attempt.outcome.expect_err("a chat reply").failure,
+            ProjectionGenerationFailure::new(Cause::ExecutorMismatch)
+        );
+
+        let unanswered =
+            LlmExecutor::with_runner(empty_shared(), Arc::new(|job: LlmJob| drop(job)));
+        let attempt = unanswered.generate_projection_patch(
+            job,
+            ledger,
+            None::<crate::projections::MaterializedNotes>,
+            LlmProvider::LocalLlama,
+            1,
+            100,
+        );
+        assert_eq!(
+            attempt.outcome.expect_err("no reply").failure,
+            ProjectionGenerationFailure::new(Cause::ExecutorUnavailable)
+        );
+    }
+
+    /// The real client path: the counts come from the provider's usage
+    /// blocks, the draft and its repair are both counted, and a count the
+    /// repair's block omits is unknown.
+    #[test]
+    fn an_http_job_logs_the_counts_its_provider_reported() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let answer = |content: String, usage: serde_json::Value| {
+            serde_json::json!({
+                "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
+                "usage": usage
+            })
+            .to_string()
+        };
+        let (base, _) = rt.block_on(spawn_counting_mock(vec![
+            answer(
+                invalid_graph_draft(),
+                serde_json::json!({
+                    "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                    "prompt_tokens_details": { "cached_tokens": 80 }
+                }),
+            ),
+            answer(
+                valid_graph_draft(),
+                serde_json::json!({
+                    "prompt_tokens": 150, "completion_tokens": 30, "total_tokens": 180
+                }),
+            ),
+        ]));
+        let (job, ledger) = projection_test_job(ProjectionKind::Graph);
+        let handles = handles_with_only_api_client(&base);
+        let provider = LlmProvider::Api {
+            endpoint: base.clone(),
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        let attempt = std::thread::spawn(move || {
+            run_projection_patch(
+                &handles,
+                &provider,
+                &job,
+                &ledger,
+                None.into(),
+                1,
+                100,
+                &Mutex::new(None),
+                &Mutex::default(),
+                &mut SpeakerRepairBudget::default(),
+            )
+        })
+        .join()
+        .expect("worker thread panic");
+        let outcome = attempt.outcome.expect("the repair validates");
+        assert_eq!(outcome.tokens_used, 300);
+        assert_eq!(
+            attempt.usage.to_string(),
+            "calls=2 repair_calls=1 usage_reports=2 input_tokens=250 output_tokens=50 \
+             total_tokens=300 cached_input_tokens=unknown"
+        );
+    }
+
+    #[test]
+    fn an_http_status_failure_logs_its_closed_code_and_class() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, _) = rt.block_on(spawn_capturing_mock_with(
+            vec![(
+                429,
+                "{\"error\":{\"message\":\"quota-text-canary\"}}".to_string(),
+            )],
+            |_| {},
+        ));
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let handles = handles_with_only_api_client(&base);
+        let provider = LlmProvider::Api {
+            endpoint: base.clone(),
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        let attempt = std::thread::spawn(move || {
+            run_projection_patch(
+                &handles,
+                &provider,
+                &job,
+                &ledger,
+                None.into(),
+                1,
+                100,
+                &Mutex::new(None),
+                &Mutex::default(),
+                &mut SpeakerRepairBudget::default(),
+            )
+        })
+        .join()
+        .expect("worker thread panic");
+        let error = attempt.outcome.expect_err("a 429");
+        let line = format!("{} {}", error.failure, attempt.usage);
+        assert_eq!(
+            line,
+            "error_code=provider_call_failed phase=draft provider_code=rate_limited \
+             status_class=client_error calls=1 repair_calls=0 usage_reports=0 \
+             input_tokens=unknown output_tokens=unknown total_tokens=unknown \
+             cached_input_tokens=unknown"
+        );
+        assert_absent(
+            &line,
+            &["quota-text-canary", "127.0.0.1", "sk-route-removal-probe"],
+        );
     }
 }

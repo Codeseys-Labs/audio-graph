@@ -225,7 +225,35 @@ struct ChoiceMessage {
 #[derive(Deserialize)]
 struct Usage {
     #[serde(default)]
-    total_tokens: u32,
+    total_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// The OpenAI-compatible breakdown of the prompt count. Only the cached part
+/// is read.
+#[derive(Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+impl Usage {
+    fn report(&self) -> crate::llm::route::ReportedTokenUsage {
+        crate::llm::route::ReportedTokenUsage {
+            input: self.prompt_tokens,
+            output: self.completion_tokens,
+            total: self.total_tokens,
+            cached_input: self
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.cached_tokens),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +546,12 @@ impl ApiClient {
 
         // A missing `usage` block (or a provider that omits `total_tokens`)
         // reports 0 — never fabricated.
-        let total_tokens = completion.usage.map(|u| u.total_tokens).unwrap_or(0);
+        let total_tokens = completion
+            .usage
+            .as_ref()
+            .and_then(|u| u.total_tokens)
+            .unwrap_or(0);
+        let usage = completion.usage.as_ref().map(Usage::report);
         // A local model's id is cut to its display name; either way the id is
         // sanitized through the same three guards the OpenRouter telemetry
         // path uses. Neither a local server's model path nor a key a hostile
@@ -541,6 +574,7 @@ impl ApiClient {
             // the upstream.
             served_upstream_provider: None,
             constrained_decoding: form.achieved_grade(constrained_decoding_ceiling),
+            usage,
         };
         Ok((choice.message.content, total_tokens, wire))
     }
