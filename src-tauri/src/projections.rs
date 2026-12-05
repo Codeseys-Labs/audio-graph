@@ -1424,6 +1424,9 @@ impl TranscriptLedger {
         // inside `resolve_covered_events` always shows up here first,
         // because `resolve_covered_events` drops the whole prefix rather
         // than return unverified content.
+        // Measurement limit: covered_span_count_mismatch is ambiguous: it
+        // also absorbs an insertion or a revision that lands in the compacted
+        // prefix. Report it as its own kind, not as either cause.
         if covered_events.len() != basis.covered_span_count() {
             return BasisCurrency::Revised(ProjectionBasisStaleness::CoveredSpanCountMismatch {
                 current_count: covered_events.len(),
@@ -5737,6 +5740,106 @@ mod tests {
             BasisCurrency::Revised(non_tail.clone())
         );
         assert_eq!(inserted_ledger.validate_basis(&prefix_basis), Err(non_tail));
+    }
+
+    #[test]
+    fn round2_compacted_prefix_insertion_measurement_limit_is_pinned() {
+        let events = (1..=8).map(|i| {
+            let mut event =
+                TranscriptEvent::from(asr_payload(&format!("covered-{i}"), 2, "synthetic"));
+            event.start_time = i as f64;
+            event.end_time = i as f64 + 0.5;
+            event.received_at_ms = 1000 + 100 * i;
+            event
+        });
+        let ledger = TranscriptLedger::replay("test", events).unwrap();
+        let basis = ledger.current_projection_basis();
+        assert_eq!(basis.covered_prefix.as_ref().unwrap().span_count, 2);
+        assert_eq!(basis.span_revisions.len(), 6);
+        for (start, expected) in [
+            (
+                1.25,
+                ProjectionBasisStaleness::CoveredSpanCountMismatch {
+                    current_count: 6,
+                    basis_count: 8,
+                },
+            ),
+            (
+                2.25,
+                ProjectionBasisStaleness::NonTailSpanInserted {
+                    span_id: "inserted".into(),
+                    current_revision: 2,
+                    late_by_ms: Some(LateInsertionTiming {
+                        speech_ms: 750,
+                        arrival_ms: 1700,
+                    }),
+                },
+            ),
+            (
+                3.25,
+                ProjectionBasisStaleness::NonTailSpanInserted {
+                    span_id: "inserted".into(),
+                    current_revision: 2,
+                    late_by_ms: Some(LateInsertionTiming {
+                        speech_ms: 750,
+                        arrival_ms: 1600,
+                    }),
+                },
+            ),
+            (
+                7.25,
+                ProjectionBasisStaleness::NonTailSpanInserted {
+                    span_id: "inserted".into(),
+                    current_revision: 2,
+                    late_by_ms: Some(LateInsertionTiming {
+                        speech_ms: 750,
+                        arrival_ms: 1200,
+                    }),
+                },
+            ),
+        ] {
+            let mut grown = ledger.clone();
+            let mut inserted = TranscriptEvent::from(asr_payload("inserted", 2, "synthetic"));
+            inserted.start_time = start;
+            inserted.end_time = start + 0.5;
+            inserted.received_at_ms = 3000;
+            grown.apply_event(inserted).unwrap();
+            assert_eq!(
+                grown.classify_basis_currency(&basis, None),
+                BasisCurrency::Revised(expected),
+                "insertion at {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn round2_late_insertion_timing_uses_first_following_covered_result() {
+        let mut first = TranscriptEvent::from(asr_payload("covered-first", 2, "synthetic"));
+        first.start_time = 5.0;
+        first.end_time = 6.0;
+        first.received_at_ms = 1000;
+        let mut last = TranscriptEvent::from(asr_payload("covered-last", 2, "synthetic"));
+        last.start_time = 8.0;
+        last.end_time = 9.0;
+        last.received_at_ms = 1300;
+        let mut ledger = TranscriptLedger::replay("test", [first, last]).unwrap();
+        let basis = ledger.current_projection_basis();
+        let mut inserted = TranscriptEvent::from(asr_payload("inserted", 2, "synthetic"));
+        inserted.start_time = 2.25;
+        inserted.end_time = 3.0;
+        inserted.received_at_ms = 1420;
+        ledger.apply_event(inserted).unwrap();
+        assert_eq!(
+            ledger.classify_basis_currency(&basis, None),
+            BasisCurrency::Revised(ProjectionBasisStaleness::NonTailSpanInserted {
+                span_id: "inserted".into(),
+                current_revision: 2,
+                late_by_ms: Some(LateInsertionTiming {
+                    speech_ms: 2750,
+                    arrival_ms: 420
+                }),
+            })
+        );
     }
 
     /// audio-graph-cfa1 (post-adversarial-review fix): before this fix,

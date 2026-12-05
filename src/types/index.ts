@@ -2817,6 +2817,14 @@ export interface ProjectionSchedulerMetrics {
   coalesced_updates: number;
   coalesced_span_count: number;
   stale_discards: number;
+  /**
+   * Sum = stale_discards + explicit refusals whose scheduler recheck was not
+   * Revised (excluding superseded completions, which neither count nor log).
+   * covered_span_count_mismatch is ambiguous: it also absorbs an insertion
+   * or a revision in the compacted prefix. Report it separately from either.
+   * phase=scheduler_completion_recheck can be logged for an already applied
+   * and saved patch; the repair still runs, so generation is paid twice.
+   */
   stale_discards_by_code?: Partial<Record<ProjectionStalenessCode, number>>;
   repair_jobs_started: number;
   follow_up_jobs_started: number;

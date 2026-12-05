@@ -535,6 +535,9 @@ function SchedulerCard({
 }: SchedulerCardProps) {
   const { t } = useTranslation();
   const state = schedulerState(scheduler);
+  const staleByCause = Object.entries(
+    scheduler.metrics.stale_discards_by_code ?? {},
+  );
   const badgeTone =
     state === "attention"
       ? "warning"
@@ -616,11 +619,6 @@ function SchedulerCard({
           label={t("projectionDiagnostics.stale")}
           value={formatCount(scheduler.metrics.stale_discards)}
         />
-        {Object.entries(scheduler.metrics.stale_discards_by_code ?? {}).map(
-          ([code, count]) => (
-            <Metric key={code} label={code} value={formatCount(count ?? 0)} />
-          ),
-        )}
         <Metric
           label={t("projectionDiagnostics.generationFailures")}
           value={formatCount(scheduler.metrics.generation_failures)}
@@ -660,6 +658,27 @@ function SchedulerCard({
           />
         )}
       </dl>
+      {staleByCause.length > 0 && (
+        <section
+          className="mt-(--space-4)"
+          aria-label={t("projectionDiagnostics.staleByCause")}
+        >
+          <h5 className="m-0 mb-(--space-3) text-xs font-semibold text-text-primary">
+            {t("projectionDiagnostics.staleByCause")}
+          </h5>
+          <dl className="grid grid-cols-3 gap-x-(--space-4) gap-y-(--space-3) m-0">
+            {staleByCause.map(([code, count]) => (
+              <Metric
+                key={code}
+                label={t(`projectionDiagnostics.staleCode.${code}`, {
+                  defaultValue: code,
+                })}
+                value={formatCount(count ?? 0)}
+              />
+            ))}
+          </dl>
+        </section>
+      )}
     </article>
   );
 }

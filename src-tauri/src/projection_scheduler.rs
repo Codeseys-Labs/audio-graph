@@ -46,7 +46,14 @@ pub struct ProjectionSchedulerMetrics {
     pub coalesced_span_count: u64,
     pub stale_discards: u64,
     /// Per-lane counts, populated exclusively from closed staleness codes.
-    /// Includes explicit stale refusals outside the Revised recheck total.
+    /// The sum equals stale_discards plus explicit refusals whose scheduler
+    /// recheck was not Revised (excluding superseded completions, which
+    /// neither count nor log a discard).
+    /// covered_span_count_mismatch is ambiguous: it also absorbs an insertion
+    /// or a revision that lands in the compacted prefix. Report it as its own
+    /// kind, not as either cause.
+    /// phase=scheduler_completion_recheck can be logged for a patch already
+    /// applied and saved; the repair still runs, so generation is paid twice.
     #[serde(default)]
     pub stale_discards_by_code: std::collections::BTreeMap<String, u64>,
     pub repair_jobs_started: u64,
@@ -271,6 +278,14 @@ pub(crate) fn stale_discard_reason(
     decision: &ProjectionSchedulerDecision,
     explicit: Option<(StaleDiscardPhase, &ProjectionBasisStaleness)>,
 ) -> Option<(StaleDiscardPhase, ProjectionBasisStaleness)> {
+    // Superseded work is outside the current lane's counts. Suppress the
+    // discard line as well so the log and the per-code map agree.
+    if matches!(
+        decision,
+        ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+    ) {
+        return None;
+    }
     let rechecked = match decision {
         ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. }
         | ProjectionSchedulerDecision::FailedStaleAndStartedRepair { staleness, .. }

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import { useAudioGraphStore } from "../store";
 import type {
   ProjectionPatch,
@@ -10,7 +11,6 @@ import type {
   ProjectionSchedulerTelemetry,
 } from "../types";
 import ProjectionRuntimeStatusPanel from "./ProjectionRuntimeStatusPanel";
-import "../i18n";
 
 const mockedInvoke = vi.mocked(invoke);
 
@@ -329,10 +329,10 @@ describe("ProjectionRuntimeStatusPanel", () => {
               coalesced_updates: 1,
               coalesced_span_count: 4,
               stale_discards: 3,
-              stale_discards_by_code: {
-                non_tail_span_inserted: 2,
-                stale_span_revision: 1,
-              },
+              stale_discards_by_code: Object.assign(
+                { non_tail_span_inserted: 2, stale_span_revision: 1 },
+                { future_staleness_code: 1 },
+              ),
               repair_jobs_started: 1,
               follow_up_jobs_started: 1,
               accepted_patches: 2,
@@ -364,14 +364,40 @@ describe("ProjectionRuntimeStatusPanel", () => {
     expect(within(notes).getAllByText("2").length).toBeGreaterThanOrEqual(2);
     expect(within(notes).getByText("Stale")).toBeInTheDocument();
     expect(within(notes).getByText("3")).toBeInTheDocument();
+    const causes = within(notes).getByRole("region", {
+      name: "Stale by cause",
+    });
+    expect(within(causes).getByText("Non-tail insertion")).toBeInTheDocument();
+    expect(within(causes).getByText("Revised span")).toBeInTheDocument();
     expect(
-      within(notes).getByText("non_tail_span_inserted"),
+      within(causes).getByText("future_staleness_code"),
     ).toBeInTheDocument();
-    expect(within(notes).getByText("stale_span_revision")).toBeInTheDocument();
     const graph = screen.getByRole("article", { name: /graph queue/i });
     expect(
-      within(graph).queryByText("non_tail_span_inserted"),
+      within(graph).queryByRole("region", { name: "Stale by cause" }),
     ).not.toBeInTheDocument();
+
+    try {
+      await act(async () => {
+        await i18n.changeLanguage("pt");
+      });
+      const translated = screen.getByRole("region", {
+        name: "Obsoletos por causa",
+      });
+      expect(
+        within(translated).getByText("Inserção fora do fim"),
+      ).toBeInTheDocument();
+      expect(
+        within(translated).getByText("Trecho revisado"),
+      ).toBeInTheDocument();
+      expect(
+        within(translated).getByText("future_staleness_code"),
+      ).toBeInTheDocument();
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage("en");
+      });
+    }
   });
 
   it("shows the graph lane's oldest-pending-since lag while it has a pending basis (ADR-0045 decision 4)", async () => {

@@ -12798,6 +12798,15 @@ mod tests_status {
 
     #[test]
     fn live_stale_apply_discard_logs_info_and_repairs_without_persisting_refused_patch() {
+        assert_live_stale_apply_discard(false);
+    }
+
+    #[test]
+    fn round2_live_stale_apply_refused_repair_logs_warn_once() {
+        assert_live_stale_apply_discard(true);
+    }
+
+    fn assert_live_stale_apply_discard(refuse_repair: bool) {
         use crate::projections::TranscriptEvent;
         use crate::test_log_capture::ThreadLogCapture;
         let _lock = crate::sessions::TEST_HOME_LOCK
@@ -12831,6 +12840,7 @@ mod tests_status {
             .unwrap()
             .client();
         let once = std::sync::Once::new();
+        let stopping = app.projection_lane_stopping.clone();
         let (generator, _calls) = FnProjectionPatchGenerator::new(move |job, _, _, seq, now| {
             once.call_once(|| {
                 let mut inserted =
@@ -12842,6 +12852,11 @@ mod tests_status {
                 client
                     .append_live(&TranscriptEvent::from(inserted), ledger.clone())
                     .unwrap();
+                // The original attempt still owns its slot and reaches the
+                // apply gate. The follow-up's admission must be refused.
+                if refuse_repair {
+                    stopping.store(true, Ordering::SeqCst);
+                }
             });
             Ok(ProjectionPatchOutcome {
                 patch: test_projection_patch(&job, seq, now),
@@ -12859,29 +12874,50 @@ mod tests_status {
         let logs = capture.finish();
         let discards: Vec<_> = logs
             .iter()
-            .filter(|line| line.message.contains("error_code=stale_basis"))
+            .filter(|line| line.message.starts_with("Projection stale discard"))
             .collect();
         assert_eq!(discards.len(), 1);
-        assert_eq!(discards[0].level, log::Level::Info);
+        assert_eq!(
+            discards[0].level,
+            if refuse_repair {
+                log::Level::Warn
+            } else {
+                log::Level::Info
+            }
+        );
         assert_eq!(
             discards[0].message,
             "Projection stale discard lane=notes phase=apply error_code=stale_basis staleness_code=non_tail_span_inserted late_by_speech_ms=2750 late_by_arrival_ms=420"
         );
         assert!(!logs.iter().any(|line| line.message.contains("PRIVATE_")));
-        assert!(
-            !logs
-                .iter()
-                .any(|line| line.level == log::Level::Warn && line.message.contains("stale"))
-        );
-        wait_until("repair accepted", || sink.patch_count() == 1);
+        if refuse_repair {
+            assert_eq!(sink.patch_count(), 0);
+            assert!(app.projection_job_workers.lock().unwrap().is_empty());
+        } else {
+            assert!(
+                !logs
+                    .iter()
+                    .any(|line| line.level == log::Level::Warn && line.message.contains("stale"))
+            );
+            wait_until("repair accepted", || sink.patch_count() == 1);
+        }
         drain_app_writers(&app);
         let persisted = load_projection_events(&app.current_session_id()).unwrap();
-        assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted[0].basis.covered_span_count(), 2);
+        if refuse_repair {
+            assert!(persisted.is_empty());
+        } else {
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(persisted[0].basis.covered_span_count(), 2);
+        }
         let schedulers = app.projection_schedulers.lock().unwrap();
         let metrics = schedulers.notes().metrics();
         assert_eq!(metrics.stale_discards, 1);
         assert_eq!(metrics.repair_jobs_started, 1);
+        assert_eq!(
+            metrics.stale_discards_by_code.values().sum::<u64>(),
+            discards.len() as u64
+        );
+        assert!(schedulers.notes().in_flight_job().is_none());
         assert_eq!(
             metrics.stale_discards_by_code.get("non_tail_span_inserted"),
             Some(&1)
@@ -12893,6 +12929,192 @@ mod tests_status {
                 .stale_discards_by_code
                 .is_empty()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_explicit_prompt_and_completion_recheck_each_count_and_log_once() {
+        use crate::projections::BasisCurrency;
+        use crate::test_log_capture::ThreadLogCapture;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-stale-count-log-phases");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let mut covered = projection_asr_payload("covered", 1, "synthetic", true);
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        covered.received_at_ms = 1000;
+        seed_projection_source(&app, covered);
+        let observation = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, 1001)
+        };
+        let ProjectionSchedulerDecision::StartJob { job: notes } = observation.notes else {
+            panic!("notes must start");
+        };
+        let ProjectionSchedulerDecision::StartJob { job: graph } = observation.graph else {
+            panic!("graph must start");
+        };
+        let mut tail = projection_asr_payload("tail", 1, "synthetic", true);
+        tail.start_time = 7.0;
+        tail.end_time = 8.0;
+        tail.received_at_ms = 1200;
+        seed_projection_source(&app, tail);
+        let BasisCurrency::AppendOnlyStale(append) = app
+            .transcript_ledger
+            .lock()
+            .unwrap()
+            .classify_basis_currency(&notes.basis, None)
+        else {
+            panic!("notes must be append-only stale");
+        };
+        // Keep this test deterministic: the real admission path refuses new
+        // workers, while the scheduler still records its existing decisions.
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let (generator, calls) = FnProjectionPatchGenerator::new(|_, _, _, _, _| {
+            panic!("stopping must refuse dispatch")
+        });
+        let (dispatch, _) = projection_dispatch_for_app(&app, generator);
+        let capture = ThreadLogCapture::start();
+        super::finish_projection_scheduler_job_with_staleness(
+            dispatch.clone(),
+            &notes,
+            super::ProjectionJobCompletion::Failed,
+            Some((super::StaleDiscardPhase::BeforePrompt, &append)),
+        );
+        let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);
+        inserted.start_time = 2.25;
+        inserted.end_time = 3.0;
+        inserted.received_at_ms = 1420;
+        seed_projection_source(&app, inserted);
+        super::finish_projection_scheduler_job(
+            dispatch,
+            &graph,
+            super::ProjectionJobCompletion::Completed,
+        );
+        let logs = capture.finish();
+        let discards: Vec<_> = logs
+            .iter()
+            .filter(|line| line.message.starts_with("Projection stale discard"))
+            .collect();
+        assert_eq!(discards.len(), 2);
+        assert_eq!(
+            discards[0].message,
+            "Projection stale discard lane=notes phase=before_prompt error_code=stale_basis staleness_code=missing_current_span"
+        );
+        assert_eq!(
+            discards[1].message,
+            "Projection stale discard lane=graph phase=scheduler_completion_recheck error_code=stale_basis staleness_code=non_tail_span_inserted late_by_speech_ms=2750 late_by_arrival_ms=420"
+        );
+        assert!(discards.iter().all(|line| line.level == log::Level::Warn));
+        {
+            let schedulers = app.projection_schedulers.lock().unwrap();
+            let notes = schedulers.notes().metrics();
+            let graph = schedulers.graph().metrics();
+            assert_eq!(notes.stale_discards, 0);
+            assert_eq!(graph.stale_discards, 1);
+            assert_eq!(
+                notes.stale_discards_by_code.get("missing_current_span"),
+                Some(&1)
+            );
+            assert_eq!(
+                graph.stale_discards_by_code.get("non_tail_span_inserted"),
+                Some(&1)
+            );
+            assert_eq!(
+                notes.stale_discards_by_code.values().sum::<u64>()
+                    + graph.stale_discards_by_code.values().sum::<u64>(),
+                discards.len() as u64
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round2_superseded_explicit_stale_completion_neither_counts_nor_logs() {
+        use crate::projections::BasisCurrency;
+        use crate::test_log_capture::ThreadLogCapture;
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("superseded-stale-discard-log");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let mut covered = projection_asr_payload("covered", 1, "synthetic", true);
+        covered.start_time = 5.0;
+        covered.end_time = 6.0;
+        seed_projection_source(&app, covered);
+        let ProjectionSchedulerDecision::StartJob { job: old } = ({
+            let ledger = app.transcript_ledger.lock().unwrap();
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, 10)
+                .notes
+        }) else {
+            panic!("original job must start");
+        };
+        let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);
+        inserted.start_time = 2.0;
+        inserted.end_time = 3.0;
+        seed_projection_source(&app, inserted);
+        let (replacement, reason) = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            let BasisCurrency::Revised(reason) = ledger.classify_basis_currency(&old.basis, None)
+            else {
+                panic!("original job must be stale");
+            };
+            let mut schedulers = app.projection_schedulers.lock().unwrap();
+            schedulers.abandon_in_flight(&old.kind, &old.id, &old.session_id);
+            let ProjectionSchedulerDecision::StartJob { job } =
+                schedulers.observe_ledger(&ledger, 20).notes
+            else {
+                panic!("replacement must start");
+            };
+            (job, reason)
+        };
+        let (generator, calls) = FnProjectionPatchGenerator::new(|_, _, _, _, _| {
+            panic!("superseded completion must not dispatch")
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+
+        // Simulate the explicit refusal returned by the gate just before the
+        // old completion reaches the real runtime scheduler callback.
+        let capture = ThreadLogCapture::start();
+        super::finish_projection_scheduler_job_with_staleness(
+            dispatch,
+            &old,
+            super::ProjectionJobCompletion::Completed,
+            Some((super::StaleDiscardPhase::Apply, &reason)),
+        );
+        let logs = capture.finish();
+        let discards = logs
+            .iter()
+            .filter(|line| line.message.starts_with("Projection stale discard"))
+            .count();
+        {
+            let schedulers = app.projection_schedulers.lock().unwrap();
+            let metrics = schedulers.notes().metrics();
+            assert_eq!(metrics.superseded_completions_ignored, 1);
+            assert_eq!(metrics.stale_discards, 0);
+            assert_eq!(metrics.stale_discards_by_code.values().sum::<u64>(), 0);
+            assert_eq!(discards, 0);
+            assert!(schedulers.owns_in_flight(
+                &replacement.kind,
+                &replacement.id,
+                &replacement.session_id
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(sink.patch_count(), 0);
+        drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
