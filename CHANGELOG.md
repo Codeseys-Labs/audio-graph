@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With `AUDIOGRAPH_DATA_DIR` set to an absolute directory, log files (`audio-graph.log` and archived `audio-graph-<YYYYMMDD-HHMMSS>.log`) are written, archived, and purged under `<AUDIOGRAPH_DATA_DIR>/logs/` instead of `<config>/audio-graph/logs/`, leaving credentials, settings, and models in their default roots (#636, #686).
 - New Notes follow speaker renames, merges, and unbinds when a generated
   attribution cites a transcript turn. Unmarked words remain literal (#257).
 - Keep older and trashed sessions in the index beyond 100 registrations and make the full index searchable in Sessions (#637).

@@ -1182,7 +1182,8 @@ returns [`AnalyticsInfo`](../src-tauri/src/analytics/mod.rs:379)
 
 `file_logging` controls a process-wide **tee logger** that mirrors every
 `log::*` record to stderr and, when enabled, to a rotating file under
-`<config_dir>/audio-graph/logs/` ([`logging/mod.rs:46-65`](../src-tauri/src/logging/mod.rs:46),
+`<config_dir>/audio-graph/logs/` — or `$AUDIOGRAPH_DATA_DIR/logs/` when
+`AUDIOGRAPH_DATA_DIR` is set — ([`logging/mod.rs:46-65`](../src-tauri/src/logging/mod.rs:46),
 [`logs_dir`](../src-tauri/src/logging/mod.rs:176)). It defaults ON: a `None`
 value means "use the default (enabled)", and `init()` starts file logging in
 Archive mode so startup is always captured before the user's persisted choice is
