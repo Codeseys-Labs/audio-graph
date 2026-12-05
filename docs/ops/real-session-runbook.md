@@ -116,9 +116,16 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
 ```
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE` and `RS_AUDIO_SOURCE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
 
-A phase counts as finished when the driver wrote its `done` record. The spec closes the app itself, so WebdriverIO's own teardown can fail after a finished phase; `run.sh` then prints a note and does not fail the run on it. A run that cannot get its audio stops before it touches the output device or launches the app, prints `run not started: <reason>`, and records `"started": false` with a closed `failure_reason` in `evidence/run.json`: `audio_source_unavailable` (the feed or the episode could not be fetched, or the feed no longer lists the pinned episode) or `audio_too_short` (a fresh cut is shorter than 34 minutes). Such a run has no `summary.json`; it is not a failed check. A run that started records `"started": true` and `failure_reason: "none"`, and `audio_source` says whether the audio was `downloaded` or `cached`.
+The podcast remains the default. For check c, `RS_AUDIO_SOURCE=notes_fixture`
+selects prepared two-voice rehearsal audio from `<kit>/audio/notes-fixture.mp3`
+in `reconnect` mode. Keep its speaker and commitment timing metadata private.
+The run records the fixture SHA-256 and grades commitment counts against the
+observed capture and rename windows. This mode exercises the same live capture
+and provider route with synthesized speech.
+
+A phase counts as finished when the driver writes its `done` record. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
 The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
@@ -131,7 +138,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
    |---|---|---|
    | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
    | `download\` | the feed and the full episode while it is cut | deleted at the end |
-   | `private\` | the output endpoint snapshot (device id), the session id, the player PID | never |
+   | `private\` | the endpoint snapshot, session and cluster identities, player PID, run-local comparison key and digest, optional corpus counts | never |
    | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
    | `evidence\summary.json` | the check table | **yes, this is the export** |
    | `evidence\log-*.json` | counts from the app log | through `summary.json` |
@@ -149,7 +156,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
 ## 6. What the driver does
 
-`session.e2e.ts` runs twice. Every IPC result and every piece of page text is reduced inside the WebView to numbers, booleans and enumerated labels before it crosses to the driver. `record()` then replaces any string that does not match an allow-listed shape (timestamps, lower-case ids and codes, enum names, `Speaker N`, the two run labels, the route chip's provider names) with `<redacted>` and counts it in `summary.json` as `redactedStrings`. Device names, endpoint ids, session ids, toast, alert, status and error text never reach `metrics.jsonl`.
+`session.e2e.ts` runs twice. It reduces content-bearing IPC results and page text inside the WebView before returning counts, flags and closed labels to the driver. The session and rename target identities and the run-local keyed display digest stay in the private state. `record()` replaces strings outside its allow-list with `<redacted>` and counts those records in `summary.json` as `redactedStrings`. Device names, endpoint ids, session ids, transcript, note, toast, alert, status and error text are excluded from `metrics.jsonl`.
 
 **Live phase**
 
@@ -157,16 +164,16 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
 3. Calls `list_audio_sources`; requires exactly one source whose type is exactly `SystemDefault` and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row.
 4. Starts `ffplay` on the cut audio, waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
-5. Every 15 s (smoke) or 20 s (long), takes a sample: transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, the session's speaker clusters, notes counts (and whether any note names a run label, a `Speaker N`, or a renamed cluster's anonymous label), materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
+5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
-7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready"; a timeout is recorded as such. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript.
+7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s. With capture stopped the app exits normally, which runs its exit-time session finalization.
 
 **Relaunch phase**
 
 1. Starts the same binary on the same data root, waits for the shell, installs the observer.
-2. Reads the stored session's index row, notes and materialized graph counts. Its cluster read returns an error, because speaker clusters are listed only for the active session; that is expected.
+2. Reads the stored session's index row, notes and materialized graph counts, then repeats the note display probe and records whether the private digest agrees. The active-cluster IPC is scoped to the active session. Check c derives reload identities from the verified speaker history in the export of the stored session.
 3. Reviews the four lenses as in step 8, then closes the app the same way.
 
 Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `evidence/wdio/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
@@ -179,7 +186,7 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 |---|---|
 | a. Live transcript, saved | A transcript row appears within 180 s of Start. At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
-| c. Speaker identification | Two eligible clusters appeared (otherwise not testable); both renames read "Renamed to <name>" and read back with that label and `user_confirmed`; the first sample after the rename shows both names on transcript chips; the live graph and the materialized graph each carry both names; the relaunched Transcript lens shows both names; no question notification uses a renamed cluster's anonymous label after the rename; no note cites a renamed cluster's anonymous label 120 s after Stop. Exercised: **Rename** only. Not exercised: **This is me** (needs a display name in Settings and a microphone source), **Same as…**, **Not this person** |
+| c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, both graph views, and the relaunched Transcript lens show both names. Sample the saved lens after revealing earlier rows. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below. Exercised through **Rename**. |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
 | e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
@@ -187,6 +194,16 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. Reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
 
 **Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
+
+### Check c note display and corpus
+
+The Notes check implements [§12.50](../designs/note-speaker-references.md#12-acceptance-tests). In each phase it selects active notes whose stored provenance is `projection_patch_v2` or `projection_patch_repair_v2`. It uses the `export_session_bundle` display for notes with references and the contract's unchanged title and active blocks (or legacy body) for notes without references. It counts every §5.6 match in those displayed fields whose anonymous label belongs to a currently user-confirmed cluster. A reference counts for a renamed cluster only when its validated range, exact cluster and production label-map entry agree with the rendered export. Plain mentions of run names have no bearing on the count. The fresh process compares HMAC-SHA-256 digests of the ordered title and body pairs with line endings normalized, using a key generated for this run. Only the equality flag is part of the evidence.
+
+`checks.c.notesSpeakerRefs` reports the number of active v2 notes and notes without references, prohibited matches, resolved references by rename slot, and resolver and writer diagnostics. A prohibited match inside a verified unresolved reference is reported as such. If the matching snapshot has exactly one nonzero resolver failure class, the report names it. Other matches retain an unattributed count. The aggregate movement diagnostics describe repair and clamp behavior; the stored reader data omits literal-range and per-occurrence clamp provenance. Exact attribution of those matches needs a phase-scoped, content-free count by occurrence cause from the production path. Several aggregate counters can be nonzero for unrelated jobs or anchors.
+
+The probe reads the eight §7.1 integers in `speaker_resolve_stats` alongside `speaker_labels` from `load_session_notes_artifacts_cmd`. The `speaker_revision` from that resolver call must match the verified export's replay length. The log scanner reads `references_stored`, `speaker_repairs`, `clamped_atoms`, `numbered_labels_accepted`, `first_draft_kept` and `offer_collisions` from the Notes movement line. It reads the closed `speaker_ref_repair_suspended` message from the executor. Repairs and first draft kept each take values of 0 or 1 per job. Writer counters cover the live phase, including jobs that leave no active note. Older kit records and absent or incomplete diagnostics yield missing evidence. An observed violation takes precedence.
+
+For a qualifying long run, verify two commitments by each speaker before and two after their rename within the captured audio. The pinned podcast has prior two-speaker and rename evidence. Commitment coverage by speaker and window remains unverified. An operator can review the pinned cut offline and check the counts against the recorded capture bounds and each rename's click-to-acknowledgement window in `checks.c.notesSpeakerRefs.corpus`. These times are relative to player launch. Count only commitments clearly on the relevant side of the rename window, using the speaker assigned to each run label. Save only counts to `<run>/private/corpus-coverage.json` as `{"before":[2,2],"after":[2,2]}` with actual counts in E1 Host, E1 Guest order, then recreate the summary. Missing or insufficient commitments leave the Notes result `not_testable` unless a violation was observed. The fixture counts are an operator observation and do not require an additional provider call.
 
 A check whose evidence is missing (no +120 s sample, no relaunch record for g, no log scan for h) reads `not_testable`, never `pass`. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
@@ -273,10 +290,13 @@ inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
 [[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
-  [[ "$v" == RS_MUTE ]] || die "$v is set; the run derives every path itself, unset it"
+  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE ]] || die "$v is set; the run derives every path itself, unset it"
 done
 RS_MUTE=${RS_MUTE:-1}
 [[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
+RS_AUDIO_SOURCE=${RS_AUDIO_SOURCE:-podcast}
+[[ "$RS_AUDIO_SOURCE" == podcast || ( "$RS_AUDIO_SOURCE" == notes_fixture && "$MODE" == reconnect ) ]] \
+  || die "RS_AUDIO_SOURCE must be podcast or notes_fixture in reconnect mode"
 
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # Native tools (bun, python) get Windows paths; not every bash converts /c/... for them.
@@ -330,7 +350,7 @@ RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
 note "run directory $RUNW"
 
-STARTED=false AUDIO_SOURCE=none SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
+STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -378,8 +398,8 @@ cleanup() {
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
-    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
   if [[ -f "$EV/metrics.jsonl" ]]; then
@@ -418,7 +438,16 @@ NEED_S=$((CAPTURE_MIN * 60 + 120))
 AUDIO="$KIT/audio/podcast-first-34min.mp3"
 audio_seconds() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$(cygpath -w "$1")" 2>/dev/null | cut -d. -f1; }
 long_enough() { local d; d=$(audio_seconds "$1"); [[ -n "$d" ]] && (( d >= NEED_S )); }
-if [[ -f "$AUDIO" ]] && long_enough "$AUDIO"; then
+if [[ "$RS_AUDIO_SOURCE" == notes_fixture ]]; then
+  AUDIO="$KIT/audio/notes-fixture.mp3"
+  [[ ! -L "$KIT/audio" && -f "$AUDIO" && ! -L "$AUDIO" ]] \
+    || not_started audio_source_unavailable "the prepared two-voice fixture is absent or linked"
+  long_enough "$AUDIO" || not_started audio_too_short "the prepared fixture is shorter than $NEED_S s"
+  fixture_hash=$(sha256sum -- "$AUDIO" | cut -d' ' -f1)
+  [[ "$fixture_hash" =~ ^[0-9a-f]{64}$ ]] || not_started audio_source_unavailable "could not hash the prepared fixture"
+  AUDIO_FIXTURE_HASH="\"$fixture_hash\""
+  AUDIO_SOURCE=notes_fixture
+elif [[ -f "$AUDIO" ]] && long_enough "$AUDIO"; then
   AUDIO_SOURCE=cached
 else
   curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 -o "$(cygpath -w "$RUN/download/feed.xml")" "$FEED_URL" 2>> "$EV/download.log" \
@@ -675,13 +704,13 @@ export const config: WebdriverIO.Config = {
  * e2e/real-session-<stamp>/ directory, runs it twice (RS_PHASE=live, then
  * RS_PHASE=relaunch on the same data root) and deletes it afterwards.
  *
- * Content rule: every IPC result and every piece of page text is reduced
- * inside the WebView to numbers, booleans and enumerated labels before it is
- * returned. `record()` then drops any string that does not match an
- * allow-listed shape. No transcript, note, node, notice or error text reaches
- * metrics.jsonl. The driver calls no settings or credential command.
+ * Content-bearing fields are reduced inside the WebView. Session and rename
+ * target identities and the keyed display digest go only to private state.
+ * No transcript, note, node, notice or error text reaches metrics.jsonl.
+ * The driver calls no settings or credential command.
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -736,7 +765,7 @@ function record(kind: string, data: Record<string, unknown> = {}): void {
   appendFileSync(METRICS, `${JSON.stringify(line)}\n`);
 }
 
-// Session id and player pid are not content, but they stay out of metrics.
+// Private phase handoff. Its fields stay out of metrics.
 function readState(): Record<string, unknown> {
   try {
     return JSON.parse(readFileSync(STATE, "utf-8"));
@@ -752,7 +781,6 @@ function writeState(patch: Record<string, unknown>): void {
 interface ProbeArgs {
   sessionId: string | null;
   labels: string[];
-  renamedAnon: string[];
   checkSaved: boolean;
 }
 /** One sample: every IPC read and the DOM, reduced inside the WebView. */
@@ -854,17 +882,12 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
       const na = await call("load_session_notes_artifacts_cmd", { sessionId: a.sessionId });
       if (na.error) out.notes = { error: na.error };
       else {
-        const notes: { title?: string; body?: string }[] = na.v.notes?.notes ?? [];
-        const text = (n: { title?: string; body?: string }) => `${n.title ?? ""}\n${n.body ?? ""}`;
         out.notes = {
-          notes: notes.length,
+          notes: na.v.notes?.notes?.length ?? 0,
           lastSequence: na.v.notes?.last_sequence ?? null,
           projectionEvents: na.v.projection_events?.length ?? 0,
           basisUnavailable: Boolean(na.v.basis_unavailable),
           coverage: typeof na.v.notes?.transcript_coverage === "string" ? na.v.notes.transcript_coverage : null,
-          mentionsLabel: a.labels.map((l) => notes.some((n) => text(n).includes(l))),
-          mentionsAnon: notes.filter((n) => /\bSpeaker \d+\b/.test(text(n))).length,
-          mentionsRenamedAnon: notes.filter((n) => a.renamedAnon.some((l) => new RegExp(`\\b${l}\\b`).test(text(n)))).length,
         };
       }
       const mg = await call("load_session_graph_artifact_cmd", { sessionId: a.sessionId });
@@ -915,6 +938,191 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
     };
     return out;
   }, args)) as Record<string, unknown>;
+}
+
+interface ClusterRef { provider: string; timeline_id: string; speaker_id: string }
+interface RenameTarget { slot: number; cluster: ClusterRef }
+interface NotesProbeArgs { sessionId: string; labels: string[]; targets: RenameTarget[]; key: number[] }
+
+// This function is serialized by WebdriverIO. All content and join keys stay in the page.
+async function collectNotesEvidence({ core }: { core: { invoke: (...args: any[]) => Promise<any> } }, a: NotesProbeArgs) {
+  const args = { sessionId: a.sessionId };
+  const unavailable = { complete: false };
+  let bundle;
+  try {
+    bundle = await core.invoke("export_session_bundle", args);
+  } catch {
+    return { evidence: unavailable, digest: null };
+  }
+  if (bundle?.session_id !== a.sessionId || !Array.isArray(bundle.diarization_events)) {
+    return { evidence: unavailable, digest: null };
+  }
+  const artifact = await core.invoke("load_session_notes_artifacts_cmd", args).catch(() => null);
+  const sameNotes = artifact != null && !artifact.basis_unavailable &&
+    artifact.notes?.last_sequence === bundle.notes?.last_sequence;
+  const labels = sameNotes ? artifact.speaker_labels ?? {} : null;
+  const clusterKey = (c: ClusterRef) => JSON.stringify([c.provider, c.timeline_id, c.speaker_id]);
+  const anonymous = new Map<string, string>();
+  const latest = new Map<string, (typeof bundle.diarization_events)[number]>();
+  for (const event of bundle.diarization_events) {
+    latest.set(event.span_id, event); // Verified export history is in accepted revision order.
+    const label = event.speaker_label?.trim();
+    if (event.speaker_id != null && event.identity == null && label && !anonymous.has(clusterKey(event))) {
+      anonymous.set(clusterKey(event), label);
+    }
+  }
+  // The fixture performs Rename only. A resolved reference must belong to the
+  // recorded cluster, even when another cluster happens to have the same name.
+  const confirmed = new Map<string, Set<string>>();
+  const prohibited = new Set<string>();
+  const numbered = /(?<![A-Za-z0-9_])speaker[ \t]+[0-9]+(?![A-Za-z0-9_])/gi;
+  const labelKey = (s: string) => s.toLowerCase().replace(/[ \t]+/g, " ");
+  for (const event of latest.values()) {
+    if (event.speaker_id == null || event.identity?.state !== "user_confirmed") continue;
+    const origin = clusterKey(event);
+    const cluster = clusterKey(event.identity.cluster_ref);
+    if (!confirmed.has(cluster)) confirmed.set(cluster, new Set());
+    const name = event.speaker_label?.trim();
+    if (event.identity.person_ref != null && name) confirmed.get(cluster)!.add(name);
+    const label = anonymous.get(origin);
+    if (label && [...label.matchAll(numbered)].some((m) => m[0] === label)) prohibited.add(labelKey(label));
+  }
+  const targetKeys = a.labels.map((_, i) => {
+    const target = a.targets.find((t) => t.slot === i);
+    return target ? clusterKey(target.cluster) : null;
+  });
+  const namedReferences: (number | null)[] = targetKeys.map((key) => key === null ? null : 0);
+  type Ref = { start: number; end: number; fallback: string; k: string; anchor: { origin: ClusterRef } };
+  type Field = { text: string; refs: Ref[] };
+  // Verify ranges and reconcile the reader's label map with the exact export
+  // display before crediting a reference. Grade the export's text below.
+  const evidenceForField = ({ text, refs }: Field) => {
+    const chars = Array.from(text);
+    let end = 0;
+    let rendered = "";
+    const uses: { slot: number; unresolved: boolean; start: number; end: number }[] = [];
+    for (const r of refs) {
+      if (r.start < end || r.end <= r.start || r.end > chars.length || r.fallback.includes("\n") ||
+          r.fallback !== chars.slice(r.start, r.end).join("")) return { rendered: text, uses: [] };
+      rendered += chars.slice(end, r.start).join("");
+      const name = labels && Object.hasOwn(labels, r.k) ? labels[r.k] : null;
+      const shown = name ?? r.fallback;
+      const origin = clusterKey(r.anchor.origin);
+      const slot = targetKeys.indexOf(origin);
+      uses.push({
+        slot: slot >= 0 && name === a.labels[slot] && confirmed.get(origin)?.has(name) ? slot : -1,
+        unresolved: labels !== null && name === null,
+        start: rendered.length,
+        end: rendered.length + shown.length,
+      });
+      rendered += shown;
+      end = r.end;
+    }
+    return { rendered: rendered + chars.slice(end).join(""), uses };
+  };
+  const active = (bundle.notes?.notes ?? []).filter((n: any) => n.valid_until_ms == null &&
+    ["projection_patch_v2", "projection_patch_repair_v2"].includes(n.provenance?.prompt_id));
+  const byId = new Map<string, { title: string; body: string }>();
+  for (const display of bundle.notes_display ?? []) byId.set(display.id, display);
+  const displayPairs: [string, string][] = [];
+  let complete = !bundle.basis_unavailable && !bundle.projection_recovery && !bundle.transcript_recovery;
+  let joinsComplete = sameNotes;
+  let notesWithNoReference = 0;
+  let prohibitedMatches = 0;
+  let unresolvedReferenceMatches = 0;
+  for (const note of active) {
+    const title: Field = { text: note.title, refs: note.title_speaker_refs ?? [] };
+    const body: Field[] = note.blocks?.length
+      ? note.blocks.filter((b: any) => b.valid_until_ms == null).map((b: any) => ({ text: b.text, refs: b.speaker_refs ?? [] }))
+      : [{ text: note.body, refs: [] }];
+    const hasRefs = title.refs.length > 0 || body.some((b) => b.refs.length > 0);
+    if (!hasRefs) notesWithNoReference += 1;
+    // With no display references, §7.7 defines the projection as the unchanged
+    // title and active blocks, or the legacy body if there are no blocks.
+    const display = byId.get(note.id) ?? (hasRefs ? null : { title: title.text, body: body.map((b) => b.text).join("\n\n") });
+    if (typeof display?.title !== "string" || typeof display.body !== "string") {
+      complete = false;
+      continue;
+    }
+    displayPairs.push([display.title, display.body]);
+    const renderedTitle = evidenceForField(title);
+    const renderedBody = { rendered: "", uses: [] as typeof renderedTitle.uses };
+    for (const [i, field] of body.entries()) {
+      if (i > 0) renderedBody.rendered += "\n\n";
+      const offset = renderedBody.rendered.length;
+      const part = evidenceForField(field);
+      renderedBody.uses.push(...part.uses.map((r) => ({ ...r, start: offset + r.start, end: offset + r.end })));
+      renderedBody.rendered += part.rendered;
+    }
+    for (const field of ["title", "body"] as const) {
+      const rendered = field === "title" ? renderedTitle : renderedBody;
+      const aligned = display[field] === rendered.rendered;
+      if (!aligned) joinsComplete = false;
+      if (aligned) {
+        for (const r of rendered.uses) {
+          if (r.slot >= 0) namedReferences[r.slot] = (namedReferences[r.slot] ?? 0) + 1;
+        }
+      }
+      for (const match of display[field].matchAll(numbered)) {
+        if (!prohibited.has(labelKey(match[0]))) continue;
+        prohibitedMatches += 1;
+        if (aligned && rendered.uses.some((r) => r.unresolved && r.start <= match.index && r.end >= match.index + match[0].length)) {
+          unresolvedReferenceMatches += 1;
+        }
+      }
+    }
+  }
+  // Reduce optional resolver input to §7.1 integers. An absent map of
+  // diagnostics is unknown; it is different from a measured zero.
+  const resolverKeys = ["spans_visited", "anchors_resolved", "resolved", "no_winner", "moved", "divided", "unconfirmed", "bad_label"];
+  const stats = joinsComplete && complete && artifact.speaker_revision === bundle.diarization_events.length
+    ? artifact.speaker_resolve_stats : null;
+  const resolver = stats && resolverKeys.every((k) => Number.isSafeInteger(stats[k]) && stats[k] >= 0)
+    ? Object.fromEntries(resolverKeys.map((k) => [k, stats[k]]))
+    : null;
+  let digest = null;
+  if (complete && a.key.length === 32) {
+    try {
+      const key = await window.crypto.subtle.importKey("raw", new Uint8Array(a.key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const display = displayPairs.map((pair) => pair.map((s) => s.replace(/\r\n?/g, "\n")));
+      const signed = await window.crypto.subtle.sign("HMAC", key, new TextEncoder().encode(JSON.stringify(display)));
+      digest = Array.from(new Uint8Array(signed), (b) => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      // Preserve the observed counts if the private comparison is unavailable.
+    }
+  }
+  return {
+    evidence: {
+      complete,
+      activeV2Notes: active.length,
+      notesWithNoReference,
+      prohibitedMatches: latest.size > 0 ? prohibitedMatches : null,
+      unresolvedReferenceMatches: latest.size > 0 ? unresolvedReferenceMatches : null,
+      namedReferences: namedReferences.map((n) => n === 0 &&
+        (!complete || (notesWithNoReference !== active.length && (!joinsComplete || latest.size === 0))) ? null : n),
+      resolver,
+    },
+    digest,
+  };
+}
+
+async function notesEvidence(sessionId: string) {
+  const state = readState();
+  const key = typeof state.notesKey === "string" && /^[0-9a-f]{64}$/.test(state.notesKey)
+    ? Array.from(Buffer.from(state.notesKey, "hex")) : [];
+  const targets = Array.isArray(state.renameTargets) ? state.renameTargets as RenameTarget[] : [];
+  try {
+    const { evidence, digest } = await browser.tauri.execute(collectNotesEvidence, { sessionId, labels: LABELS, targets, key });
+    const observed = typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+    if (PHASE === "live") {
+      writeState({ notesDigest: observed });
+      return evidence;
+    }
+    const prior = typeof state.notesDigest === "string" && /^[0-9a-f]{64}$/.test(state.notesDigest) ? state.notesDigest : null;
+    return { ...evidence, displayMatchesStop: observed === null || prior === null ? null : observed === prior };
+  } catch {
+    return { complete: false };
+  }
 }
 
 /** Count every notification node the page adds, by severity and kind. */
@@ -1054,8 +1262,9 @@ async function reviewLenses(sessionId: string): Promise<void> {
       s = await lensState(lens);
     }
     const loadMs = Date.now() - began;
+    const extra = lens === "transcript" && s.state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
+    if (extra.access) s = await lensState(lens);
     const state = s.state === "loading" ? "timeout" : s.state;
-    const extra = lens === "transcript" && state === "loaded" ? { access: await firstSegmentAccess(sessionId) } : {};
     record("lens", { lens, ...s, state, loadMs, ...extra });
   }
 }
@@ -1098,21 +1307,30 @@ async function stopPlayer(): Promise<string> {
 }
 
 interface Cluster { speaker: string; label: string; spans: number; state: string }
+interface SpeakerCluster { cluster: ClusterRef; label: string; span_count: number; state: string }
 
-async function nameSpeakers(sessionId: string, clusters: Cluster[]): Promise<string[]> {
-  const top = clusters.filter((c) => c.state === "anonymous" && c.spans >= 2).sort((x, y) => y.spans - x.spans).slice(0, 2);
+async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: number): Promise<void> {
   const panel = 'section[aria-label="Speaker identity"]';
   const pinned = await (await $(panel)).isDisplayed().catch(() => false);
   record("nameStart", { pinned, clusters });
-  if (!pinned) return [];
-  // The panel keys rows by "provider:timeline:speaker"; find each row in-page by its speaker id suffix.
+  if (!pinned) return;
+  const top = await browser.tauri.execute(async ({ core }, sid: string) => {
+    const current = await core.invoke("list_session_speaker_clusters", { sessionId: sid }) as SpeakerCluster[];
+    return current.filter((c) => c.state === "anonymous" && c.span_count >= 2)
+      .sort((x, y) => y.span_count - x.span_count).slice(0, 2).map((c) => ({
+        cluster: c.cluster,
+        anon: /^Speaker \d+$/.test(c.label) ? c.label : null,
+      }));
+  }, sessionId).catch(() => []) as { cluster: ClusterRef; anon: string | null }[];
+  const targets: RenameTarget[] = [];
   for (const [i, c] of top.entries()) {
-    const index = (await browser.execute((sel: string, speaker: string) => {
-      const rows = Array.from(document.querySelectorAll(`${sel} li[data-cluster-key]`)) as { getAttribute(n: string): string }[];
-      return rows.findIndex((r) => r.getAttribute("data-cluster-key").endsWith(`:${speaker}`));
-    }, panel, c.speaker)) as unknown as number;
+    const index = (await browser.execute((sel: string, cluster: ClusterRef) => {
+      const rows = Array.from(document.querySelectorAll(sel + " li[data-cluster-key]")) as { getAttribute(n: string): string }[];
+      const key = [cluster.provider, cluster.timeline_id, cluster.speaker_id].join(":");
+      return rows.findIndex((r) => r.getAttribute("data-cluster-key") === key);
+    }, panel, c.cluster)) as unknown as number;
     if (index < 0) {
-      record("nameResult", { speaker: c.speaker, result: "row_missing" });
+      record("nameResult", { label: LABELS[i], outcome: "row_missing", verified: false });
       continue;
     }
     const li = (await $$(`${panel} li[data-cluster-key]`))[index];
@@ -1121,6 +1339,7 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[]): Promise<str
     const input = await li.$("input");
     await input.clearValue();
     await input.setValue(LABELS[i]);
+    const renameClickAt = Date.now();
     await (await li.$("button=Save name")).click();
     let outcome = "none";
     await waitFor(async () => {
@@ -1130,24 +1349,33 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[]): Promise<str
         if (status === null) return "none";
         return status === `Renamed to ${label}` ? "renamed" : "other_status";
       }, panel, LABELS[i])) as unknown as string;
-      return outcome !== "none";
+      return outcome === "renamed" || outcome === "alert";
     }, 30000);
-    const after = ((await probe({ sessionId, labels: LABELS, renamedAnon: [], checkSaved: false })).clusters ?? []) as Cluster[];
-    const now = Array.isArray(after) ? after.find((x) => x.speaker === c.speaker) : undefined;
+    const renameStatusAt = Date.now();
+    const verified = await browser.tauri.execute(async ({ core }, args: { sessionId: string; cluster: ClusterRef; label: string }) => {
+      const rows = await core.invoke("list_session_speaker_clusters", { sessionId: args.sessionId }) as SpeakerCluster[];
+      return rows.some((c) => c.cluster.provider === args.cluster.provider &&
+        c.cluster.timeline_id === args.cluster.timeline_id && c.cluster.speaker_id === args.cluster.speaker_id &&
+        c.label === args.label && c.state === "user_confirmed");
+    }, { sessionId, cluster: c.cluster, label: LABELS[i] }).catch(() => null);
+    if (outcome === "renamed" && verified === true) {
+      targets.push({ slot: i, cluster: c.cluster });
+      writeState({ renameTargets: targets });
+    }
     record("nameResult", {
-      speaker: c.speaker,
       label: LABELS[i],
       ms: Date.now() - began,
       outcome,
-      verified: now?.label === LABELS[i] && now?.state === "user_confirmed",
+      verified,
+      audioRenameFromS: (renameClickAt - playbackAt) / 1000,
+      audioRenameToS: (renameStatusAt - playbackAt) / 1000,
     });
     await browser.pause(2000);
   }
-  const renamed = top.map((c) => c.speaker);
+  const renamed = top.flatMap((c) => c.anon === null ? [] : [c.anon]);
   await browser.execute((r: string[]) => {
     if (window.__rs) window.__rs.renamed = r;
   }, renamed);
-  return renamed;
 }
 
 describe(`real session (${PHASE})`, () => {
@@ -1193,8 +1421,9 @@ describe(`real session (${PHASE})`, () => {
       if (selection.checked !== 1 || !selection.systemChecked) throw new Error("SystemDefault must be the only selected source");
 
       // Play, then Start.
+      const playbackAt = Date.now();
       player = spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
-      writeState({ playerPid: player.pid });
+      writeState({ playerPid: player.pid, notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [] });
       await browser.pause(3000);
       const start = await $('button[aria-label="Start"]');
       await start.waitForEnabled({ timeout: 30000 });
@@ -1208,18 +1437,17 @@ describe(`real session (${PHASE})`, () => {
           return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length };
         })) as unknown as { liveState: string; mountedSegments: number };
       const toLive = await waitFor(async () => (await dom()).liveState === "live", 60000, 250);
-      record("live", { msFromStart: toLive });
+      record("live", { msFromStart: toLive, audioCaptureFromS: (startAt - playbackAt) / 1000 });
       if (toLive === null) throw new Error("never reached Live session");
       const sessionId = (await browser.tauri.execute(({ core }) => core.invoke("get_session_id"))) as string;
       writeState({ sessionId });
       const firstMs = await waitFor(async () => ((await dom()).mountedSegments ?? 0) > 0, 180000, 250);
       record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt });
 
-      let renamedAnon: string[] = [];
       let named = false;
       let reconnectRequested = false;
       while (Date.now() - startAt < CAPTURE_MIN * 60000) {
-        const s = await probe({ sessionId, labels: LABELS, renamedAnon, checkSaved: false });
+        const s = await probe({ sessionId, labels: LABELS, checkSaved: false });
         record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s });
         if (player && player.exitCode !== null) record("note", { player: "exited_early" });
         const minutes = (Date.now() - startAt) / 60000;
@@ -1240,7 +1468,7 @@ describe(`real session (${PHASE})`, () => {
         // Wait for a second speaker until 30 s before Stop; giving up earlier made short runs untestable.
         if (!named && minutes >= NAME_AT_MIN && (eligible >= 2 || minutes >= Math.max(NAME_AT_MIN, CAPTURE_MIN - 0.5))) {
           named = true;
-          if (eligible >= 2) renamedAnon = await nameSpeakers(sessionId, clusters);
+          if (eligible >= 2) await nameSpeakers(sessionId, clusters, playbackAt);
           else record("nameStart", { notTestable: "fewer_than_two_clusters", eligible });
         }
         await browser.pause(SAMPLE_S * 1000);
@@ -1250,12 +1478,13 @@ describe(`real session (${PHASE})`, () => {
       const stopAt = Date.now();
       await (await $('button[aria-label="Stop"]')).click();
       const toReady = await waitFor(async () => (await dom()).liveState === "ready", 60000, 250);
-      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000 });
+      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000 });
       record("playerStop", { result: await stopPlayer() });
       for (const waitS of [5, 15, 30, 60, 120]) {
         await browser.pause(Math.max(0, waitS * 1000 - (Date.now() - stopAt)));
-        const s = await probe({ sessionId, labels: LABELS, renamedAnon, checkSaved: true });
-        record("sample", { stage: `post-stop+${waitS}s`, ...s });
+        const s = await probe({ sessionId, labels: LABELS, checkSaved: true });
+        const notesSpeakerRefs = waitS === 120 ? await notesEvidence(sessionId) : undefined;
+        record("sample", { stage: `post-stop+${waitS}s`, ...s, notesSpeakerRefs });
       }
       await reviewLenses(sessionId);
       record("done");
@@ -1265,8 +1494,9 @@ describe(`real session (${PHASE})`, () => {
       const sessionId = readState().sessionId;
       if (typeof sessionId !== "string") throw new Error("no session id from the live phase");
       await shellReady();
-      const s = await probe({ sessionId, labels: LABELS, renamedAnon: [], checkSaved: false });
-      record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph });
+      const s = await probe({ sessionId, labels: LABELS, checkSaved: false });
+      const notesSpeakerRefs = await notesEvidence(sessionId);
+      record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph, notesSpeakerRefs });
       await reviewLenses(sessionId);
       record("done");
     });
@@ -1309,6 +1539,13 @@ let reconnectAttempts = 0;
 let forcedReconnects = 0;
 let receiverDisconnects = 0;
 let networkUnreachable = 0;
+const writerKeys = ["references_stored", "speaker_repairs", "clamped_atoms",
+  "numbered_labels_accepted", "first_draft_kept", "offer_collisions"] as const;
+const writerTotals = Object.fromEntries(writerKeys.map((k) => [k, 0]));
+let notesMovementLines = 0;
+let jobsWithDiagnostics = 0;
+let repairsSuspended = false;
+const movement = /^Projection job movement counts (?:job_id=[^ ]+ )?kind=Notes no_op_filtered=\d+ notes_outline_entries=\d+(.*)$/;
 for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const m = raw.match(LINE);
   if (!m) continue;
@@ -1319,6 +1556,20 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   if (msg === "Deepgram test hook: forced reconnect") forcedReconnects += 1;
   if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
   if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
+  if (/(^|::)llm::executor$/.test(target) && msg === "speaker_ref_repair_suspended") repairsSuspended = true;
+  if (/(^|::)speech$/.test(target)) {
+    const row = msg.match(movement);
+    if (row) {
+      notesMovementLines += 1;
+      const entries = row[1].trim().split(" ");
+      const values = writerKeys.map((k, i) => entries[i]?.match(new RegExp("^" + k + "=(\\d+)$"))?.[1]);
+      if (entries.length === writerKeys.length && values.every((v) => v !== undefined && Number.isSafeInteger(Number(v))) &&
+          Number(values[1]) <= 1 && Number(values[4]) <= 1) {
+        jobsWithDiagnostics += 1;
+        writerKeys.forEach((k, i) => { writerTotals[k] += Number(values[i]); });
+      }
+    }
+  }
   if (level !== "WARN" && level !== "ERROR") continue;
   const template = TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
   const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
@@ -1330,7 +1581,12 @@ if (firstMs === null || firstMs < Number(since) - 5000) {
   console.error("log starts before this phase; it is not this run's log");
   process.exit(2);
 }
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable }, null, 2));
+const notesWriter = {
+  notesMovementLines, jobsWithDiagnostics,
+  totals: jobsWithDiagnostics > 0 ? writerTotals : null,
+  repairsSuspended: repairsSuspended ? true : jobsWithDiagnostics > 0 && jobsWithDiagnostics === notesMovementLines ? false : null,
+};
+console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -1369,6 +1625,12 @@ const grew = (f: (r: Rec) => number | undefined) =>
 const verdict = (ok: boolean | null) => (ok === null ? "not_testable" : ok ? "pass" : "fail");
 // A check that reads the +120 s sample, the relaunch or the log has no evidence without them.
 const needs = (ok: boolean, ...evidence: unknown[]) => (evidence.every((x) => x !== null && x !== undefined) ? ok : null);
+const allObserved = (checks: (boolean | null)[]) =>
+  checks.includes(false) ? false : checks.includes(null) ? null : true;
+const count = (n: unknown): number | null => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : null;
+const flag = (v: unknown): boolean | null => typeof v === "boolean" ? v : null;
+const numberFields = (row: Rec | null | undefined, fields: readonly string[]): Record<string, number> | null =>
+  row && fields.every((k) => count(row[k]) !== null) ? Object.fromEntries(fields.map((k) => [k, row[k]])) : null;
 
 // a. Live transcript, saved
 const first = one(live, "firstTranscript")?.msFromStart ?? null;
@@ -1400,11 +1662,83 @@ const afterName = nameAt === null ? [] : liveSamples.filter((r) => r.t > nameAt 
 const firstAfter = afterName[0];
 const toastsAt = (r: Rec | undefined) => r?.dom?.observedToasts ?? {};
 // The observer starts counting renamed clusters' anonymous labels only after the rename.
-const qAnonAfter = Object.entries(toastsAt(last))
+const qAnonAfter = last?.dom?.observedToasts == null ? null : Object.entries(toastsAt(last))
   .filter(([k]) => k.endsWith(":question_renamed_anon"))
   .reduce((s, [, v]) => s + (v as number), 0);
 const relaunchTranscript = lens(relaunch, "transcript");
-const namedChips = (chips: Record<string, number> | undefined) => (chips ? ["E1 Host", "E1 Guest"].every((l) => (chips[l] ?? 0) > 0) : null);
+const runLabels = ["E1 Host", "E1 Guest"];
+const namedChips = (chips: Record<string, number> | undefined) => (chips ? runLabels.every((l) => (chips[l] ?? 0) > 0) : null);
+const renameOk = allObserved(runLabels.map((label) => {
+  const row = names.find((n) => n.label === label);
+  if (!row) return null;
+  return allObserved([typeof row.outcome === "string" ? row.outcome === "renamed" : null, flag(row.verified)]);
+}));
+const notesResolverFields = ["spans_visited", "anchors_resolved", "resolved", "no_winner", "moved", "divided", "unconfirmed", "bad_label"];
+function notesPhase(row: Rec | undefined) {
+  const resolver = numberFields(row?.resolver, notesResolverFields);
+  const prohibitedMatches = count(row?.prohibitedMatches);
+  const unresolved = count(row?.unresolvedReferenceMatches);
+  const resolverFailures = ["no_winner", "moved", "divided", "unconfirmed", "bad_label"].filter((k) => (resolver?.[k] ?? 0) > 0);
+  return {
+    complete: flag(row?.complete),
+    activeV2Notes: count(row?.activeV2Notes),
+    notesWithNoReference: count(row?.notesWithNoReference),
+    prohibitedMatches,
+    namedReferences: runLabels.map((_, i) => count(row?.namedReferences?.[i])),
+    resolver,
+    prohibitedMatchCauses: prohibitedMatches !== null && prohibitedMatches > 0 ? {
+      unresolvedReference: unresolved,
+      otherOrUnattributed: unresolved === null ? null : prohibitedMatches - unresolved,
+      resolverClass: unresolved !== null && unresolved > 0 && resolverFailures.length === 1 ? resolverFailures[0] : null,
+    } : null,
+  };
+}
+const stopNotes = notesPhase(post(120)?.notesSpeakerRefs);
+const reloadNotes = notesPhase(one(relaunch, "relaunchRow")?.notesSpeakerRefs);
+const displayMatchesReload = flag(one(relaunch, "relaunchRow")?.notesSpeakerRefs?.displayMatchesStop);
+const logLive = json("log-live.json");
+const writerLog = logLive?.notesWriter;
+const writerFields = ["references_stored", "speaker_repairs", "clamped_atoms",
+  "numbered_labels_accepted", "first_draft_kept", "offer_collisions"];
+const writer = {
+  notesMovementLines: count(writerLog?.notesMovementLines),
+  jobsWithDiagnostics: count(writerLog?.jobsWithDiagnostics),
+  totals: numberFields(writerLog?.totals, writerFields),
+  repairsSuspended: flag(writerLog?.repairsSuspended),
+};
+const writerComplete = writer.totals !== null && writer.repairsSuspended !== null &&
+  (writer.jobsWithDiagnostics ?? 0) > 0 && writer.jobsWithDiagnostics === writer.notesMovementLines;
+const runInfo = json("run.json");
+const audioCaptureFromS = one(live, "live")?.audioCaptureFromS ?? null;
+const audioCaptureToS = one(live, "stop")?.audioCaptureToS ?? null;
+const audioRenameWindows = runLabels.map((label) => {
+  const row = names.find((n) => n.label === label);
+  return Number.isFinite(row?.audioRenameFromS) && Number.isFinite(row?.audioRenameToS)
+    ? { fromS: row!.audioRenameFromS, toS: row!.audioRenameToS } : null;
+});
+let coverage: Rec | null = null;
+try {
+  coverage = JSON.parse(readFileSync(join(run, "private", "corpus-coverage.json"), "utf-8"));
+} catch {
+  // Counts are optional input when recreating a summary or resuming an old run.
+}
+const commitments = runLabels.map((_, i) => ({ before: count(coverage?.before?.[i]), after: count(coverage?.after?.[i]) }));
+const corpusQualified = ["long", "reconnect"].includes(runInfo?.mode) &&
+  audioRenameWindows.every((r) => r !== null && Number.isFinite(audioCaptureFromS) && Number.isFinite(audioCaptureToS) &&
+    audioCaptureFromS <= r.fromS && r.fromS <= r.toS && r.toS <= audioCaptureToS) &&
+  commitments.every((row) => (row.before ?? 0) >= 2 && (row.after ?? 0) >= 2);
+function notesPhaseOk(phase: ReturnType<typeof notesPhase>) {
+  const eligible = (phase.activeV2Notes ?? 0) > 0 || writerComplete;
+  return allObserved([
+    phase.complete === true && phase.notesWithNoReference !== null && phase.resolver !== null && eligible ? true : null,
+    phase.prohibitedMatches === null || (phase.prohibitedMatches === 0 && phase.complete !== true) ? null : phase.prohibitedMatches === 0,
+    ...phase.namedReferences.map((n) => n === null || (n === 0 && (!eligible || !corpusQualified)) ? null : n > 0),
+  ]);
+}
+const notesOk = allObserved([
+  notesPhaseOk(stopNotes), notesPhaseOk(reloadNotes), displayMatchesReload,
+  writerComplete && corpusQualified ? true : null,
+]);
 const c = {
   notTestable: one(live, "nameStart")?.notTestable ?? null,
   renames: names.map((r) => ({ label: r.label, outcome: r.outcome, verified: r.verified, ms: r.ms })),
@@ -1413,21 +1747,20 @@ const c = {
   materializedGraphNamed: last?.materializedGraph?.labelNodes ?? null,
   reloadChipsNamed: namedChips(relaunchTranscript?.chips),
   questionToastsWithRenamedAnonLabel: qAnonAfter,
-  notesNamingLabels: last?.notes?.mentionsLabel ?? null,
-  notesCitingRenamedAnonLabel: last?.notes?.mentionsRenamedAnon ?? null,
+  notesSpeakerRefs: {
+    result: verdict(notesOk),
+    stopPlus120: stopNotes, reload: reloadNotes, displayMatchesReload, writer,
+    corpus: { audioCaptureFromS, audioCaptureToS, audioRenameWindows, commitments, qualified: corpusQualified },
+  },
   clustersAfterRelaunch: one(relaunch, "relaunchRow")?.clusters ?? null,
 };
-const cOk =
-  c.notTestable !== null
-    ? null
-    : names.length === 2 &&
-      names.every((r) => r.outcome === "renamed" && r.verified) &&
-      c.chipsNamedAfter === true &&
-      c.reloadChipsNamed === true &&
-      (c.liveGraphNamed ?? []).every(Boolean) &&
-      (c.materializedGraphNamed ?? []).every(Boolean) &&
-      qAnonAfter === 0 &&
-      c.notesCitingRenamedAnonLabel === 0;
+const graphNamesOk = (v: unknown) => Array.isArray(v) && v.length === runLabels.length ? allObserved(v.map(flag)) : null;
+const cOk = allObserved([
+  renameOk,
+  renameOk === true ? allObserved([c.chipsNamedAfter, c.reloadChipsNamed,
+    graphNamesOk(c.liveGraphNamed), graphNamesOk(c.materializedGraphNamed), qAnonAfter === null ? null : qAnonAfter === 0]) : null,
+  notesOk,
+]);
 
 // d, e. Notes and graph
 const d = { notes: last?.notes?.notes ?? null, lastSequence: last?.notes?.lastSequence ?? null, keptGrowing: grew((r) => r.notes?.notes) };
@@ -1501,8 +1834,6 @@ const gOk =
   Object.values(sameAfterRelaunch ?? {}).every(Boolean);
 
 // h. Errors and stuck state
-const logLive = json("log-live.json");
-const runInfo = json("run.json");
 const forcedReconnect = one(live, "forcedReconnect");
 const stages = last?.stages ?? {};
 const errorToasts = Object.entries(toastsAt(last)).filter(([k]) => k.startsWith("error:")).reduce((s, [, v]) => s + (v as number), 0);
