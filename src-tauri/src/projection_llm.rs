@@ -1560,9 +1560,35 @@ pub fn trusted_projection_patch_from_model_json<'a>(
         BTreeSet::new()
     };
     let operation_count = draft.operations.len();
+    let mut omitted_new_notes = BTreeSet::new();
+    draft.operations.retain(|op| match op {
+        ProjectionOperation::UpsertNote {
+            id, title, body, ..
+        } if title.trim().is_empty() || body.trim().is_empty() => {
+            omitted_new_notes.insert(id.clone());
+            false
+        }
+        _ => true,
+    });
+    // An omitted upsert leaves no section behind only when nothing else gives
+    // its id one: no kept upsert of the same id, and no note already stored.
+    for op in &draft.operations {
+        if let ProjectionOperation::UpsertNote { id, .. } = op {
+            omitted_new_notes.remove(id);
+        }
+    }
+    if let Some(notes) = snapshot.notes {
+        for note in &notes.notes {
+            omitted_new_notes.remove(&note.id);
+        }
+    }
+    // A move that names such a section would fail the whole patch at apply
+    // (`MissingNoteForReorder` or `MissingNoteAfter`) and take every valid
+    // sibling with it. Drop the move; keep the rest.
     draft.operations.retain(|op| {
-        !matches!(op, ProjectionOperation::UpsertNote { title, body, .. }
-            if title.trim().is_empty() || body.trim().is_empty())
+        !matches!(op, ProjectionOperation::ReorderNote { id, after_id }
+            if omitted_new_notes.contains(id)
+                || after_id.as_ref().is_some_and(|after| omitted_new_notes.contains(after)))
     });
     let omitted_blank_upserts = draft.operations.len() != operation_count;
     let (operations, no_op_filtered_count) =

@@ -1668,6 +1668,64 @@ fn blank_speaker_fields_preserve_existing_sections_when_repair_fails() {
     }
 }
 
+/// Found by review of #656: when a new section is omitted because its title
+/// or body compiles blank, a move in the same draft that names it has to go
+/// too. Otherwise the move fails at apply (`MissingNoteAfter`) and every valid
+/// sibling operation is lost with it.
+#[test]
+fn a_move_that_names_an_omitted_new_section_is_dropped_and_siblings_apply() {
+    for field in ["title", "body"] {
+        let fixture = single();
+        let mut blank = model_note("new-blank", "Placeholder title", "Placeholder body");
+        blank[field] = serde_json::json!("{{l: }}");
+        let move_after_blank = serde_json::json!({
+            "type": "reorder_note",
+            "id": "note-existing",
+            "after_id": "new-blank",
+        });
+        let raw = model_draft(vec![
+            blank,
+            move_after_blank,
+            model_note("sibling", "Other", "Preserve this"),
+        ]);
+        let kept = run_route(
+            RouteMode::JsonObject,
+            field,
+            &fixture,
+            completed(raw, 11),
+            Some(unusable_completion("{\"operations\":[".into(), 13)),
+        )
+        .outcome
+        .expect("keep valid sibling");
+        assert_eq!(upsert_ids(&kept.patch), ["sibling"]);
+        assert!(
+            !kept
+                .patch
+                .operations
+                .iter()
+                .any(|op| matches!(op, ProjectionOperation::ReorderNote { .. })),
+            "the move that named the omitted section must be dropped"
+        );
+        let mut notes = stored_notes(
+            "note-existing",
+            "Original title",
+            "Original body",
+            NoteSpeakerRefs::default(),
+        );
+        notes
+            .apply_patch(&kept.patch, None)
+            .expect("the kept operations apply");
+        assert!(
+            notes
+                .notes
+                .iter()
+                .any(|note| note.id == "sibling" && note.body == "Preserve this")
+        );
+        assert!(notes.notes.iter().any(|note| note.id == "note-existing"));
+        assert!(!notes.notes.iter().any(|note| note.id == "new-blank"));
+    }
+}
+
 #[test]
 fn speaker_repair_can_split_a_section_and_preserve_an_existing_delete() {
     let fixture = single();
