@@ -97,6 +97,7 @@ const browser = {
         const source = String(fn);
         if (source.includes("list_audio_sources")) return { sources: 1, systemSources: 1, sourceType: "Device", rowIndex: 0 };
         if (source.includes("get_session_id")) return "fixture";
+        if (source.includes("force_deepgram_reconnect")) return scenario.reconnectAccepted;
         throw new Error("unexpected command");
     } },
     pause: async (ms) => delay(ms),
@@ -133,7 +134,7 @@ process.exit(0);
 `;
 
 const healthy = { startsAfterMs: 500 };
-function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = true, captureMin = 3 } = {}) {
+function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = true, captureMin = 3, forceAtMin = 0, reconnectAccepted = true } = {}) {
     const dir = dirFor(t);
     mkdirSync(join(dir, "evidence"));
     mkdirSync(join(dir, "private"));
@@ -142,10 +143,10 @@ function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = tr
     writeFileSync(join(dir, "private", "player-progress.json"), JSON.stringify({ frames: 999_999_999, playing_s: 1 }));
     const file = join(dir, "live.ts");
     writeFileSync(file, `${harness}\n${driver.replace(imports, "")}\n${harnessRun}`);
-    const result = bun([file, JSON.stringify({ players, firstRowAfterMs })], {
+    const result = bun([file, JSON.stringify({ players, firstRowAfterMs, reconnectAccepted })], {
         RS_RUN: dir, RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
         RS_PLAYER_STOP: join(dir, "private", "player-stop"), RS_CAPTURE_MIN: String(captureMin),
-        RS_NAME_AT_MIN: "1.5", RS_SAMPLE_S: captureMin > 3 ? "20" : "15", RS_FORCE_RECONNECT_AT_MIN: "0",
+        RS_NAME_AT_MIN: "1.5", RS_SAMPLE_S: captureMin > 3 ? "20" : "15", RS_FORCE_RECONNECT_AT_MIN: String(forceAtMin),
     });
     const metrics = readFileSync(join(dir, "evidence", "metrics.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
     const all = (kind) => metrics.filter((row) => row.kind === kind);
@@ -323,6 +324,19 @@ test("a late first transcript inside the window is not a failure", (t) => {
     assert.ok(run.all("firstTranscript")[0].msFromStart >= 175000);
     assert.equal(run.all("done").length, 1);
 });
+
+// The stand-in page has no speaker panel, so every interface step fails.
+for (const [name, reconnectAccepted, steps] of [["accepted", true, ["rename", "notice"]], ["refused", false, ["rename"]]]) {
+    test(`failed interface steps never cost the capture, reconnect ${name}`, (t) => {
+        const run = runLive(t, { forceAtMin: 1, reconnectAccepted });
+        assert.equal(run.failure, null);
+        assert.equal(run.stopClicks, 1);
+        assert.equal(run.all("done").length, 1);
+        assert.deepEqual(run.all("reconnectRename").map((r) => [r.renameBeforeReconnect, r.testName]), [["control_missing", null]]);
+        assert.deepEqual(run.all("forcedReconnect").map((r) => r.accepted), [reconnectAccepted]);
+        assert.deepEqual(run.all("reconnectInterfaceError").map((r) => r.step), steps);
+    });
+}
 
 // ── The player helper's progress file ──────────────────────────────────────
 const fixture = fileURLToPath(new URL("./fixtures/real-session-audio.py", import.meta.url));
