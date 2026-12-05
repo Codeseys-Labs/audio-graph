@@ -114,9 +114,19 @@ bash "$KIT/run.sh" preflight      # checks only, creates nothing
 bash "$KIT/run.sh" smoke          # 3-minute capture, about 10 minutes end to end
 bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to end
 bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
+bash "$KIT/run.sh" reconnect-smoke # dry run of reconnect, about 20 minutes end to end
 ```
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE` and `RS_OUTPUT_ENDPOINT`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+| Mode | Capture | Names speakers from | Samples every | Forced reconnect |
+|---|---|---|---|---|
+| `smoke` | 3 min | 1.5 min | 15 s | none |
+| `long` | 25 min | 8 min | 20 s | none |
+| `reconnect` | 25 min | 8 min | 20 s | 12 min |
+| `reconnect-smoke` | 11 min | 1.5 min | 15 s | 3.5 min |
+
+`reconnect-smoke` is a dry run of the mechanics of `reconnect`: the same driver steps, check i, exit grading and relaunch, so a fault in them shows up before a 25-minute run is spent on it. It is not a rehearsal. On the rehearsal audio its capture ends long before the bands the fixture's `coverage` step needs, so check c's Notes part stays `not_testable`, and `coverage` refuses the run (`run_not_full_reconnect`). It captures 11 minutes because the interface waits must all fit after the drop: the drop comes at the first sample from 3.5 min (up to 15 s later), and the waits can add up to 370 s (notice and marker 120, quick link 120, its click 10, the link 30, Undo 30, then 30 for the second link's button and 30 for the link). That ends by about 9.9 min, before the naming step's last chance 30 s before Stop (10.5 min). A 10-minute capture would not hold it.
+
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE` and `RS_OUTPUT_ENDPOINT`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The two reconnect modes need a test build and a Deepgram streaming route. Each requests one socket drop at the first live sample at or after its minute in the table.
 
 ### Optional non-default render endpoint
 
@@ -221,9 +231,9 @@ set it once, in the exact form of "Optional non-default render endpoint".
 ```bash
 export RS_OUTPUT_ENDPOINT='=<full-friendly-name>'
 
-# 1. Smoke: the kit and the app work end to end.
+# 1. Dry run: the kit, the app and the reconnect mechanics work end to end.
 bash "$KIT/run.sh" preflight
-bash "$KIT/run.sh" smoke
+bash "$KIT/run.sh" reconnect-smoke
 
 # 2. Build and verify the rehearsal audio (offline, below).
 python scripts/notes-fixture.py build --kit "$(cygpath -w "$KIT")"
@@ -246,8 +256,9 @@ bun "$(cygpath -w "$KIT")\\summarize.ts" "$(cygpath -w "$RUN")" > "$RUN/evidence
    `checks.h` and `checks.i` each read `pass` (section 7). Before step 5, check
    c's Notes part reads `not_testable`, whatever the run did.
 
-Step 4's path differs for every run. The smoke of step 1 has its own run
-directory; it is not the one to grade here.
+Step 4's path differs for every run. The dry run of step 1 has its own run
+directory; it is not the one to grade here. If its check i or either launch's
+close did not pass, look at why before step 3.
 
 #### The rehearsal audio
 
@@ -341,18 +352,18 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
-4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
-5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
-6. From 1.5 min (smoke) or 8 min (long), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
+4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one it reads from the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
+5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
+6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
-**Reconnect run only: the restart notice and one re-link**
+**Reconnect modes only: the restart notice and one re-link**
 
 These steps happen at the forced reconnect, inside step 5, and again in the relaunch phase. Check i (section 7) grades them. They use the controls a person would use. No suggestion is confirmed or dismissed. Records hold counts, booleans, milliseconds and closed words; no speaker name or transcript text.
 
-1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
+1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
 2. **Notice and marker.** Up to 120 s for the restart notice in the page and a restart marker in the live transcript. `reconnectNotice` records whether each was seen, the milliseconds from the forced reconnect, and the marker count.
 3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. Before the click the driver notes the ids of that speaker's rows after the marker (`trackedRows` is their number; the ids stay in its memory). The button is found in that speaker's card by its accessible name and clicked in one page call; if there is not exactly one enabled match for 10 s, the result is `link_gone` and the steps end. It then waits up to 30 s for **Undo** and for the tracked rows to show the name. Recorded: `trackedPresent` and `trackedNamed` (tracked rows still in the page, and those showing the name), `undoPresent`, focus (`undo`, `body` or `other`), whether the speaker's label is `anonymous` or `named`, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
 4. **Undo.** Clicks **Undo** and waits up to 30 s. Recorded: whether Undo is gone (`undoGone`), whether the linked speaker's own card is back (`cardBack`), speaker cards before and after, focus (`card`, `panel`, `body` or `other`), and the same two tracked-row counts.
@@ -382,12 +393,12 @@ After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_te
 | e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
 | f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
 | g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts. Each launch must also have closed cleanly: by its exit codes, and with the driver seeing the process go by itself ("Exit" below) |
-| h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. Reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
-| i. Restart notice and one re-link | Reconnect mode only; other modes read `not_applicable`. The notice and the marker are seen within 120 s. The rows judged are the linked speaker's rows after the marker, tracked from before the click: the link gives every one still in the page the name, a row before the marker keeps the name, and **Undo** is offered. Undo takes the name off the tracked rows, removes its own control and brings the speaker's card back; the second link is `done` and puts the name back. After the relaunch the transcript has a marker with the review text and at least one row after it with the name. Focus after link and Undo is reported, never graded. `not_measured`: no speaker to name before the restart (whatever the notice did: the app then has none to show), or the notice and marker seen and `no_quick_link`. `not_testable`: no tracked row, or none left in the page at a step, with nothing else failing; `panel_unavailable`; `link_gone` |
+| h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. A reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
+| i. Restart notice and one re-link | The two reconnect modes only; other modes read `not_applicable`. The notice and the marker are seen within 120 s. The rows judged are the linked speaker's rows after the marker, tracked from before the click: the link gives every one still in the page the name, a row before the marker keeps the name, and **Undo** is offered. Undo takes the name off the tracked rows, removes its own control and brings the speaker's card back; the second link is `done` and puts the name back. After the relaunch the transcript has a marker with the review text and at least one row after it with the name. Focus after link and Undo is reported, never graded. `not_measured`: no speaker to name before the restart (whatever the notice did: the app then has none to show), or the notice and marker seen and `no_quick_link`. `not_testable`: no tracked row, or none left in the page at a step, with nothing else failing; `panel_unavailable`; `link_gone` |
 
-A full rehearsal of the speaker work ([#667](https://github.com/Codeseys-Labs/audio-graph/issues/667)) is a `reconnect` run on the rehearsal audio with every check from a to h passing and check i passing: "8 of 8 plus i". Section 4, "A full rehearsal, in order", has the commands, the fixture `coverage` step included. `not_measured` is not a pass; run it again with audio in which two speakers talk on both sides of the restart.
+A full rehearsal of the speaker work ([#667](https://github.com/Codeseys-Labs/audio-graph/issues/667)) is a `reconnect` run on the rehearsal audio with every check from a to h passing and check i passing: "8 of 8 plus i". Section 4, "A full rehearsal, in order", has the commands, the fixture `coverage` step included. A `reconnect-smoke` run is never one. `not_measured` is not a pass; run it again with audio in which two speakers talk on both sides of the restart.
 
-**Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass.
+**Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass. The same holds for `reconnect-smoke`; its check i and exit checks are graded as in `reconnect`.
 
 ### Check c note display and corpus
 
@@ -415,7 +426,9 @@ A check whose evidence is missing (no +120 s sample, no relaunch record or exit 
 
 Null means not measured, never zero: no jobs, no discards to take a share of, no runtime read, no log scan or no INFO lines, and no late insertion for the gap statistics. A run with no transcript has no staleness rate.
 
-**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow` and the `Projection stale discard` lines described above; both are numbers and closed words only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+**Projection coverage latency.** `coverageLatency` comes from the live launch's `projection.coverage_latency lane=<notes|graph> key=<integer> ...` lines, one per accepted projection patch (the app change is [#683](https://github.com/Codeseys-Labs/audio-graph/pull/683)). For each lane it holds `lines` and, for every key found, the count, minimum, median, 90th percentile (nearest rank) and maximum. The kit does not list the keys, so an added or renamed field appears under its own name. `malformed` counts lines with the marker but another lane, or anything that is not one `key=<non-negative integer>` per key after the lane; nothing from such a line is read. `coverageLatency` is null when the log has no such line (an app build without it, or no INFO lines), and a lane is null when it has no well-formed line. It is reported and never graded.
+
+**The app log.** The app writes `%APPDATA%\audio-graph\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it at the next launch. The run never copies it. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase. After the run, check that `%APPDATA%\audio-graph\logs\` gained exactly one archived log per launch (two per run: the live launch archives the log that was active before the run, and the relaunch archives the live phase's log). More means another copy launched during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
 
 ### Exit
 
@@ -517,6 +530,7 @@ The extractor in section 3 writes each block below to the kit directory under th
 #   bash "$KIT/run.sh" smoke       3-minute capture
 #   bash "$KIT/run.sh" long        25-minute capture
 #   bash "$KIT/run.sh" reconnect   long capture with a forced Deepgram reconnect
+#   bash "$KIT/run.sh" reconnect-smoke   11-minute dry run of reconnect
 # Optional: RS_MUTE=0 keeps the output unmuted (volume 5 %) during the run.
 set -Eeuo pipefail
 
@@ -527,7 +541,9 @@ case "$MODE" in
   smoke) CAPTURE_MIN=3 NAME_AT_MIN=1.5 SAMPLE_S=15 ;;
   long) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 ;;
   reconnect) CAPTURE_MIN=25 NAME_AT_MIN=8 SAMPLE_S=20 FORCE_RECONNECT_AT_MIN=12 ;;
-  *) echo "usage: bash run.sh preflight|smoke|long|reconnect" >&2; exit 64 ;;
+  # A dry run of reconnect: long enough for every interface wait to run out.
+  reconnect-smoke) CAPTURE_MIN=11 NAME_AT_MIN=1.5 SAMPLE_S=15 FORCE_RECONNECT_AT_MIN=3.5 ;;
+  *) echo "usage: bash run.sh preflight|smoke|long|reconnect|reconnect-smoke" >&2; exit 64 ;;
 esac
 # The show's public podcast feed, read the way a podcast app reads it: no
 # cookies, no sign-in, no credentials. The episode is pinned by its feed guid
@@ -554,8 +570,8 @@ done
 RS_MUTE=${RS_MUTE:-1}
 [[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
 RS_AUDIO_SOURCE=${RS_AUDIO_SOURCE:-podcast}
-[[ "$RS_AUDIO_SOURCE" == podcast || ( "$RS_AUDIO_SOURCE" == notes_fixture && "$MODE" == reconnect ) ]] \
-  || die "RS_AUDIO_SOURCE must be podcast or notes_fixture in reconnect mode"
+[[ "$RS_AUDIO_SOURCE" == podcast || ( "$RS_AUDIO_SOURCE" == notes_fixture && ( "$MODE" == reconnect || "$MODE" == reconnect-smoke ) ) ]] \
+  || die "RS_AUDIO_SOURCE must be podcast, or notes_fixture in a reconnect mode"
 
 KIT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # Native tools (bun, python) get Windows paths; not every bash converts /c/... for them.
@@ -2028,17 +2044,18 @@ function watchPlayer(p: ChildProcess) {
  * single non-zero count does not show that audio is moving.
  */
 async function playerAdvancing(launchedAt: number) {
-  let previous: number | null = null; let frames: number | null = null;
+  let baseline: number | null = null; let frames: number | null = null;
   for (;;) {
     assertPlayerAlive();
     frames = readProgress()?.frames ?? frames;
     const waited = Date.now() - launchedAt;
-    // Only an increase seen from the 3 s mark on counts: a player that
-    // advanced and then froze has none.
-    if (waited >= 3000 && previous !== null && previous > 0 && frames !== null && frames > previous) {
-      return { advancing: true, frames };
+    // The baseline is read at or after the 3 s mark, and only a later, higher
+    // count passes. A baseline from before the mark would let the last write of
+    // a player that then froze pass.
+    if (waited >= 3000 && frames !== null && frames > 0) {
+      if (baseline !== null && frames > baseline) return { advancing: true, frames };
+      baseline ??= frames;
     }
-    previous = frames;
     if (waited >= 8000) return { advancing: false, frames };
     await playerPause(250);
   }
@@ -2723,7 +2740,8 @@ describe(`real session (${PHASE})`, () => {
 /**
  * Count the app log in place (#605): levels, WARN/ERROR by target and known
  * message template, closed codes, ASR reconnects, whether audio reached the
- * pipeline, and stale projection discards (#665). Message bodies are never
+ * pipeline, stale projection discards (#665) and the numbers of the
+ * projection coverage-latency lines. Message bodies are never
  * printed; a WARN or ERROR whose message matches no template counts as
  * "unlisted" under its target.
  *   bun logscan.ts <log path> <run start, epoch ms>
@@ -2821,18 +2839,43 @@ const lateBySpeech: number[] = [];
 const lateByArrival: number[] = [];
 const GAP_BOUNDS_MS = [0, 1000, 2000, 3000, 4000, 6000, 8000];
 /** Nearest-rank statistics. With no values, every statistic is null: not measured. */
-function gapStats(values: number[]) {
+function rankStats(values: number[]) {
   const sorted = [...values].sort((x, y) => x - y);
   const rank = (p: number) => sorted.length ? sorted[Math.ceil((p * sorted.length) / 100) - 1] : null;
-  return {
-    count: sorted.length,
-    min: sorted[0] ?? null,
-    median: rank(50),
-    p90: rank(90),
-    max: sorted.at(-1) ?? null,
-    atOrBelow: sorted.length ? Object.fromEntries(GAP_BOUNDS_MS.map((ms) => [`ms${ms}`, sorted.filter((v) => v <= ms).length])) : null,
-  };
+  return { count: sorted.length, min: sorted[0] ?? null, median: rank(50), p90: rank(90), max: sorted.at(-1) ?? null };
 }
+const gapStats = (values: number[]) => ({
+  ...rankStats(values),
+  atOrBelow: values.length ? Object.fromEntries(GAP_BOUNDS_MS.map((ms) => [`ms${ms}`, values.filter((v) => v <= ms).length])) : null,
+});
+// One line per accepted projection patch: the lane, then `key=integer` pairs.
+// The keys are not listed here, so a field the app adds or renames is counted.
+const LATENCY_MARK = "projection.coverage_latency ";
+const LATENCY_PAIR = /^([a-z][a-z0-9_]{0,39})=(\d{1,15})$/;
+const latency = { notes: { lines: 0, keys: new Map<string, number[]>() }, graph: { lines: 0, keys: new Map<string, number[]>() } };
+let latencyLines = 0;
+let latencyMalformed = 0;
+function countLatency(msg: string) {
+  latencyLines += 1;
+  const [first, ...rest] = msg.slice(LATENCY_MARK.length).split(" ");
+  const lane = first === "lane=notes" ? latency.notes : first === "lane=graph" ? latency.graph : null;
+  const pairs = rest.map((entry) => entry.match(LATENCY_PAIR));
+  // A line counts whole or not at all: no value is taken from a malformed one.
+  if (!lane || pairs.some((p) => p === null || p[1] === "lane") || new Set(pairs.map((p) => p?.[1])).size !== pairs.length) {
+    latencyMalformed += 1;
+    return;
+  }
+  lane.lines += 1;
+  for (const pair of pairs as RegExpMatchArray[]) {
+    const values = lane.keys.get(pair[1]) ?? [];
+    values.push(Number(pair[2]));
+    lane.keys.set(pair[1], values);
+  }
+}
+const latencyLane = ({ lines, keys }: { lines: number; keys: Map<string, number[]> }) => lines === 0 ? null : {
+  lines,
+  keys: Object.fromEntries([...keys].sort(([x], [y]) => x.localeCompare(y)).map(([key, values]) => [key, rankStats(values)])),
+};
 const levels: Record<string, number> = {};
 const problems: Record<string, number> = {};
 const codes: Record<string, number> = {};
@@ -2874,6 +2917,7 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   }
   if (!m) continue;
   const [, day, time, level, target, msg] = m;
+  if (msg.startsWith(LATENCY_MARK)) countLatency(msg);
   const atMs = new Date(`${day}T${time}`).getTime();
   firstMs ??= atMs;
   bump(levels, level);
@@ -2968,9 +3012,12 @@ const staleDiscards = {
   lateByArrivalMs: gapStats(lateByArrival),
   lateBySpeechMs: gapStats(lateBySpeech),
 };
+// Null means no such line, as from an app build without it: not measured, never zero.
+const coverageLatency = latencyLines === 0 ? null
+  : { malformed: latencyMalformed, notes: latencyLane(latency.notes), graph: latencyLane(latency.graph) };
 console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
-  projectionProblemsBefore, projectionProblemsAfter, exit, captureFlow, staleDiscards }, null, 2));
+  projectionProblemsBefore, projectionProblemsAfter, exit, captureFlow, staleDiscards, coverageLatency }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -3160,6 +3207,9 @@ const writer = {
 const writerComplete = writer.totals !== null && writer.repairsSuspended !== null &&
   (writer.jobsWithDiagnostics ?? 0) > 0 && writer.jobsWithDiagnostics === writer.notesMovementLines;
 const runInfo = json("run.json");
+// Both reconnect modes force the drop and drive the interface steps. Only
+// `reconnect` is a full run: nothing else may qualify the fixture's counts.
+const reconnectRun = (mode: unknown) => mode === "reconnect" || mode === "reconnect-smoke";
 const audioCaptureFromS = one(live, "live")?.audioCaptureFromS ?? null;
 const audioCaptureToS = one(live, "stop")?.audioCaptureToS ?? null;
 const audioRenameWindows = runLabels.map((label) => {
@@ -3359,7 +3409,7 @@ const h = {
   maxAlertsInSamples: maxAlerts,
   logLive,
   logRelaunch,
-  forcedReconnect: runInfo?.mode === "reconnect"
+  forcedReconnect: reconnectRun(runInfo?.mode)
     ? { accepted: forcedReconnect?.accepted ?? false, observed: logLive?.forcedReconnects ?? null }
     : null,
   refusedFinals: logLive?.codes?.["code=transcript_final_refused"] ?? 0,
@@ -3379,7 +3429,7 @@ function interfaceVerdict(
   mode: unknown,
   { rename, notice, link, undo, relink, review }: Record<string, Rec | undefined>,
 ): string {
-  if (mode !== "reconnect") return "not_applicable";
+  if (!reconnectRun(mode)) return "not_applicable";
   // No speaker to name before the restart: the panel has no earlier speaker to
   // offer, so it shows no notice, and nothing here is measured.
   if (link?.result === "no_test_name" && rename?.renameBeforeReconnect === "no_speaker") return "not_measured";
@@ -3443,6 +3493,8 @@ console.log(
       audioReachedPipeline,
       playback,
       staleness,
+      // The live launch's projection coverage latency. Reported, never graded.
+      coverageLatency: logLive?.coverageLatency ?? null,
       exit,
       checks: {
         a: {
@@ -3464,7 +3516,7 @@ console.log(
           exitFailures: { live: exit.live.failures, relaunch: exit.relaunch.failures },
         },
         h: { result: verdict(needs(hOk, post(120), logLive)), ...h },
-        i: runInfo?.mode === "reconnect"
+        i: reconnectRun(runInfo?.mode)
           ? { result: interfaceVerdict(runInfo.mode, steps), ...i }
           : { result: "not_applicable" },
       },

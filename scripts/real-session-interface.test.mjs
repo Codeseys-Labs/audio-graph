@@ -504,6 +504,66 @@ test("check i is not applicable outside the reconnect profile", (t) => {
     for (const mode of ["long", "smoke"]) assert.deepEqual(checkI(t, {}, mode).i, { result: "not_applicable" });
 });
 
+test("a reconnect-smoke run has check i like a reconnect run", (t) => {
+    assert.equal(checkI(t, {}, "reconnect-smoke").i.result, "pass");
+    assert.equal(checkI(t, changed("reconnectUndo", { trackedNamed: 1 }), "reconnect-smoke").i.result, "fail");
+});
+
+// ── The modes run.sh takes ─────────────────────────────────────────────────
+// Git's own bash, which runs run.sh. A bare "bash" can be another system's.
+const gitBash = process.platform === "win32"
+    ? join(spawnSync("git", ["--exec-path"], { encoding: "utf8" }).stdout?.trim() ?? "", "../../../bin/bash.exe")
+    : "bash";
+const runSh = block("run.sh");
+const modeCase = runSh.match(/^MODE=\$\{1:-\}\n[\s\S]*?^esac\n/m)[0];
+const sourceRule = runSh.match(/^RS_AUDIO_SOURCE=\$\{[\s\S]*?\|\| die "[^"\n]*"\n/m)[0];
+/** Run only run.sh's mode selection; nothing after it is executed. */
+const select = (mode, script = "", env = {}) => spawnSync(gitBash, ["-c",
+    `set -eu\ndie() { echo "$*" >&2; exit 1; }\n${modeCase}${script}`, "run.sh", mode],
+    { encoding: "utf8", env: { ...process.env, ...env } });
+const values = (mode) => {
+    const result = select(mode, 'echo "$CAPTURE_MIN $NAME_AT_MIN $SAMPLE_S $FORCE_RECONNECT_AT_MIN"');
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split(" ").map(Number);
+};
+
+test("each mode sets its capture, naming, sampling and reconnect values", () => {
+    assert.deepEqual(values("smoke"), [3, 1.5, 15, 0]);
+    assert.deepEqual(values("long"), [25, 8, 20, 0]);
+    assert.deepEqual(values("reconnect"), [25, 8, 20, 12]);
+    assert.deepEqual(values("reconnect-smoke"), [11, 1.5, 15, 3.5]);
+});
+
+test("an unknown mode is refused", () => {
+    for (const mode of ["reconnect-smok", "reconnect-smoke-2", ""]) {
+        const result = select(mode, "echo accepted");
+        assert.equal(result.status, 64, `${mode}: ${result.stdout}${result.stderr}`);
+        assert.match(result.stderr, /preflight\|smoke\|long\|reconnect\|reconnect-smoke/);
+    }
+});
+
+test("the rehearsal audio is accepted in the reconnect modes only", () => {
+    const status = (mode) => select(mode, sourceRule, { RS_AUDIO_SOURCE: "notes_fixture" }).status;
+    assert.deepEqual(["reconnect", "reconnect-smoke", "smoke", "long"].map(status), [0, 0, 1, 1]);
+});
+
+test("reconnect-smoke holds every interface wait before the naming step's last chance", () => {
+    const [captureMin, nameAtMin, sampleS, forceAtMin] = values("reconnect-smoke");
+    const relinkSteps = steps.slice(steps.indexOf("async function relinkThroughInterface"), steps.indexOf("/** Run one interface step."));
+    const press = Number(steps.match(/async function pressOnCard\([^)]*timeoutMs = (\d+)\)/)[1]);
+    // In source order. A press with no argument takes pressOnCard's default.
+    const waits = [...relinkSteps.matchAll(/forcedAt \+ (\d+) - Date\.now\(\)|, (\d{5,6}), (?:500|1000)\)|pressOnCard\(chosen\.key, chosen\.accessible(?:, (\d+))?\)/g)]
+        .map((m) => Number(m[1] ?? m[2] ?? m[3] ?? press));
+    assert.deepEqual(waits, [120000, 120000, press, 30000, 30000, 30000, 30000]);
+    const total = waits.reduce((a, b) => a + b, 0) / 1000;
+    assert.equal(total, 370);
+    const latestEnd = forceAtMin * 60 + sampleS + total;
+    assert.ok(nameAtMin < forceAtMin);
+    assert.ok(latestEnd <= captureMin * 60 - 30, `${latestEnd} s`);
+    // One minute less would not hold them.
+    assert.ok(latestEnd > (captureMin - 1) * 60 - 30, `${latestEnd} s`);
+});
+
 // ── The product's markup, which the stand-in page follows ──────────────────
 const panel = text("../src/components/SpeakerIdentityPanel.tsx");
 const transcript = text("../src/components/LiveTranscript.tsx");

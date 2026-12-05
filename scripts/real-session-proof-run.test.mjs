@@ -83,9 +83,24 @@ async function delay(ms) {
 }
 const app = { startClicks: 0, stopClicks: 0, startedAt: null, startClickedAtMs: null };
 const rows = () => app.startedAt !== null && scenario.firstRowAfterMs !== null && clock - app.startedAt >= scenario.firstRowAfterMs ? 1 : 0;
+// The speaker clusters of a scenario that names speakers: speaker n joins at
+// joins[n] ms after Start, and a name once saved stays confirmed.
+const names = new Map(), panel = { typed: null, saves: 0 };
+const clusterKey = (id) => "deepgram:timeline:" + id;
+const joined = () => Object.entries(scenario.joins ?? {})
+    .filter(([, atMs]) => app.startedAt !== null && clock - app.startedAt >= atMs)
+    .map(([id]) => ({ id, spans: 10 - Number(id), label: names.get(id) ?? "Speaker " + id,
+        state: names.has(id) ? "user_confirmed" : "anonymous" }));
 const browser = {
-    execute: async (fn) => {
+    execute: async (fn, ...args) => {
         const source = String(fn);
+        if (scenario.joins && source.includes("speaker-quick-link")) return { cards: joined().length };
+        if (scenario.joins && source.includes("button.focus()")) {
+            const [, key, button] = args;
+            const found = joined().find((c) => clusterKey(c.id) === key);
+            if (found && button === "Save name") { names.set(found.id, panel.typed); panel.saves++; }
+            return Boolean(found);
+        }
         if (source.includes("planned: ")) return { configured: true, route: "A → B" };
         if (source.includes("controlIdle")) {
             return { liveState: app.stopClicks || app.startedAt === null ? "ready" : "live", mountedSegments: rows(), controlIdle: true };
@@ -97,12 +112,21 @@ const browser = {
         const source = String(fn);
         if (source.includes("list_audio_sources")) return { sources: 1, systemSources: 1, sourceType: "Device", rowIndex: 0 };
         if (source.includes("get_session_id")) return "fixture";
+        if (scenario.joins && source.includes("list_session_speaker_clusters")) {
+            return joined().map((c) => ({ cluster: { provider: "deepgram", timeline_id: "timeline", speaker_id: c.id },
+                label: c.label, span_count: c.spans, state: c.state }));
+        }
         if (source.includes("force_deepgram_reconnect")) return scenario.reconnectAccepted;
         throw new Error("unexpected command");
     } },
     pause: async (ms) => delay(ms),
 };
 async function $(selector) {
+    if (scenario.joins && selector.endsWith("li[data-cluster-key] input")) {
+        return { isExisting: async () => true, clearValue: async () => {}, setValue: async (value) => { panel.typed = value; } };
+    }
+    if (scenario.joins && selector === 'section[aria-label="Speaker identity"]') return { isDisplayed: async () => true };
+    if (scenario.joins && selector.includes("Close speakers panel")) return { isExisting: async () => false };
     if (selector.includes("Start")) return { waitForEnabled: async () => {}, click: async () => {
         app.startClicks++; app.startedAt = clock; app.startClickedAtMs = clock - began;
     } };
@@ -124,11 +148,18 @@ nameSpeakers = async () => {};
 notesEvidence = async () => ({ complete: false });
 reviewLenses = async () => {};
 closeAppNormally = () => ({ result: "graceful" });
-if (scenario.secondSpeakerAtMs !== undefined) {
-    const speaker = (n) => ({ speaker: "k" + n, label: "Speaker " + n, spans: 5, state: "anonymous" });
+if (scenario.joins) {
     probe = async () => ({ transcript: { segments: rows() },
-        clusters: app.startedAt !== null && clock - app.startedAt >= scenario.secondSpeakerAtMs ? [speaker(1), speaker(2)] : [speaker(1)] });
-    nameSpeakers = async (_, clusters) => record("fixtureNaming", { clusters: clusters.length });
+        clusters: joined().map((c) => ({ speaker: c.id, label: c.label, spans: c.spans, state: c.state })) });
+    // As the run's naming step: the two largest anonymous clusters take the run's labels.
+    nameSpeakers = async () => {
+        const top = joined().filter((c) => c.state === "anonymous").slice(0, 2);
+        top.forEach((c, slot) => names.set(c.id, LABELS[slot]));
+        writeState({ renameTargets: top.map((c, slot) => ({ slot, cluster: { speaker_id: c.id } })) });
+        record("fixtureNaming", { speakers: top.map((c) => Number(c.id)) });
+    };
+    // The steps after the forced reconnect are tested on their own.
+    relinkThroughInterface = async () => {};
 }
 // A rename that takes its time before the reconnect is forced.
 if (scenario.renameTakesMs) renameForReconnect = async () => { await delay(scenario.renameTakesMs); return { result: "done", name: "E1 Host", by: "run_label" }; };
@@ -137,7 +168,7 @@ let failure = null;
 try { await live(); } catch (e) { failure = e.message; }
 const liveEndedMs = clock - began;
 await cleanup();
-console.log(JSON.stringify({ failure, liveEndedMs, ...app, spawns: children.map((c) => ({ atMs: c.born - began,
+console.log(JSON.stringify({ failure, liveEndedMs, ...app, panelSaves: panel.saves, spawns: children.map((c) => ({ atMs: c.born - began,
     command: c.command, args: c.args, staleAtSpawn: c.staleAtSpawn, inputClosedAtMs: c.inputClosedAt, killed: c.killed })) }));
 process.exit(0);
 `;
@@ -268,6 +299,16 @@ for (const [name, freezeAfterMs] of [["briefly", 1500], ["until just before the 
     });
 }
 
+// The last write lands after the last poll before 3 s and is first read by the
+// poll at the mark: higher than the count before it, with nothing after.
+test("a last write read by the first poll at the 3 s mark is not advancing", (t) => {
+    const run = runLive(t, { players: [{ startsAfterMs: 1000, freezeAfterMs: 2000 }] });
+    failedBeforeStart(run, [[1, "input_closed"], [2, "input_closed"]]);
+    // Writes at 1, 2 and 3 s, the last one 2.1 s of playing time.
+    assert.deepEqual(run.all("playerNotAdvancing").map((row) => row.frames), [2100 * 48, 2100 * 48]);
+    assert.ok(run.spawns[0].inputClosedAtMs >= 8000);
+});
+
 test("a count that stops for 30 s during the capture fails the phase", (t) => {
     const run = runLive(t, { players: [{ startsAfterMs: 500, freezeAfterMs: 60000 }], captureMin: 25 });
     assert.equal(run.failure, "player_stalled");
@@ -366,18 +407,46 @@ test("the reconnect is recorded when it was forced, after the rename", (t) => {
     assert.ok(forced.sinceStartS >= 100 && forced.sinceStartS < 117, String(forced.sinceStartS));
 });
 
-for (const [name, secondSpeakerAtMs, expected] of [
-    ["both speakers are there at the reconnect minute", 50000, ["fixtureNaming", "reconnectRename"]],
-    ["the second speaker comes after the reconnect", 100000, ["reconnectRename", "fixtureNaming"]],
-]) {
-    test(`the ordinary naming step is not starved by the reconnect rename: ${name}`, (t) => {
-        const run = runLive(t, { forceAtMin: 1, secondSpeakerAtMs });
-        assert.equal(run.failure, null);
-        const order = run.metrics.map((row) => row.kind).filter((kind) => ["fixtureNaming", "reconnectRename"].includes(kind));
-        assert.deepEqual(order, expected);
-        assert.equal(run.all("fixtureNaming")[0].clusters, 2);
-    });
-}
+const naming = (run) => ({
+    rename: run.all("reconnectRename").map((r) => [r.renameBeforeReconnect, r.testName]),
+    ordinary: run.all("fixtureNaming").map((r) => r.speakers),
+    order: run.metrics.map((row) => row.kind).filter((kind) => ["fixtureNaming", "reconnectRename"].includes(kind)),
+});
+
+test("with both speakers there, the ordinary naming runs first and the reconnect rename reuses its name", (t) => {
+    // The second speaker is there before the reconnect minute and before the naming minute.
+    const run = runLive(t, { forceAtMin: 1, joins: { 1: 0, 2: 50000 } });
+    assert.equal(run.failure, null);
+    const { rename, ordinary, order } = naming(run);
+    // "done" by the run's own label: the confirmed name, with nothing renamed again.
+    assert.deepEqual(rename, [["done", "run_label"]]);
+    assert.equal(run.panelSaves, 0);
+    assert.deepEqual(ordinary, [[1, 2]]);
+    assert.deepEqual(order, ["fixtureNaming", "reconnectRename"]);
+});
+
+test("with one speaker at the reconnect, it is renamed there and the ordinary naming takes two others later", (t) => {
+    // After the drop the second voice joins, and the first again under a new id.
+    const run = runLive(t, { forceAtMin: 1, joins: { 1: 0, 2: 100000, 3: 100000 } });
+    assert.equal(run.failure, null);
+    const { rename, ordinary, order } = naming(run);
+    assert.deepEqual(rename, [["done", "kit_name"]]);
+    assert.equal(run.panelSaves, 1);
+    // The kit's own name stays confirmed, so it is not one of the two.
+    assert.deepEqual(ordinary, [[2, 3]]);
+    assert.deepEqual(order, ["reconnectRename", "fixtureNaming"]);
+});
+
+test("with one speaker at the reconnect and one more later, the ordinary naming has only one left", (t) => {
+    const run = runLive(t, { forceAtMin: 1, joins: { 1: 0, 2: 100000 } });
+    assert.equal(run.failure, null);
+    assert.deepEqual(naming(run).rename, [["done", "kit_name"]]);
+    assert.deepEqual(naming(run).ordinary, []);
+    assert.deepEqual(run.all("nameStart").map((r) => [r.notTestable, r.eligible]), [["fewer_than_two_clusters", 1]]);
+    // It waited for a second one until 30 s before Stop (150 s of 180).
+    const waitedS = run.all("nameStart")[0].t - run.all("live")[0].t;
+    assert.ok(waitedS >= 149, String(waitedS));
+});
 
 // The relaunch phase's own block, with its reads stubbed: only the wiring is under test.
 const relaunchRun = `
@@ -626,6 +695,78 @@ test("summary: an empty or unread run has no staleness rate", (t) => {
             generatedTwicePercent: null, beforePromptDiscards: null, loggedDiscards: null, discardsByCode: null,
             codeSharePercent: { non_tail_span_inserted: null, stale_span_revision: null, covered_span_count_mismatch: null } });
     }
+});
+
+// ── Projection coverage latency ────────────────────────────────────────────
+const latency = (lane, newest, oldest, covered, extra = "") => line(
+    `projection.coverage_latency lane=${lane} newest_final_age_ms=${newest} oldest_final_age_ms=${oldest} covered_count=${covered}${extra}`);
+// Nearest rank over 100..1000 in steps of 100, given out of order.
+const notesLines = [500, 100, 900, 300, 700, 200, 1000, 400, 800, 600].map((ms) => latency("notes", ms, ms * 10, 2));
+
+test("the log scan reports coverage latency per lane and per key", (t) => {
+    const { coverageLatency } = scan(t, [...notesLines, latency("graph", 0, 50, 7)]);
+    assert.equal(coverageLatency.malformed, 0);
+    assert.equal(coverageLatency.notes.lines, 10);
+    assert.deepEqual(coverageLatency.notes.keys, {
+        covered_count: { count: 10, min: 2, median: 2, p90: 2, max: 2 },
+        newest_final_age_ms: { count: 10, min: 100, median: 500, p90: 900, max: 1000 },
+        oldest_final_age_ms: { count: 10, min: 1000, median: 5000, p90: 9000, max: 10000 },
+    });
+    assert.deepEqual(coverageLatency.graph, { lines: 1, keys: {
+        covered_count: { count: 1, min: 7, median: 7, p90: 7, max: 7 },
+        newest_final_age_ms: { count: 1, min: 0, median: 0, p90: 0, max: 0 },
+        oldest_final_age_ms: { count: 1, min: 50, median: 50, p90: 50, max: 50 },
+    } });
+});
+
+test("a coverage latency key the kit has never seen is reported under its name", (t) => {
+    const { coverageLatency } = scan(t, [latency("graph", 1, 2, 3, " queued_ms=40"), latency("graph", 1, 2, 3),
+        line("projection.coverage_latency lane=graph constructor=5")]);
+    assert.equal(coverageLatency.malformed, 0);
+    assert.equal(coverageLatency.graph.lines, 3);
+    assert.deepEqual(coverageLatency.graph.keys.queued_ms, { count: 1, min: 40, median: 40, p90: 40, max: 40 });
+    assert.equal(coverageLatency.graph.keys.constructor.max, 5);
+    assert.equal(coverageLatency.graph.keys.covered_count.count, 2);
+    assert.equal(coverageLatency.notes, null);
+});
+
+test("a malformed coverage latency line is a count and nothing else", (t) => {
+    const bad = [
+        latency("notes", 1, 2, 3, " note=synthetic-private-CANARY"),
+        latency("notes", 1, 2, 3, " synthetic_private_CANARY"),
+        latency("notes", -1, 2, 3),
+        latency("notes", "1.5", 2, 3),
+        latency("notes", 1, 2, 3, " covered_count=4"),
+        latency("notes", 1, 2, 3, " lane=4"),
+        latency("notes", 1, 2, 3, " CANARY=4"),
+        latency("other", 1, 2, 3),
+        line("projection.coverage_latency newest_final_age_ms=1 lane=notes"),
+    ];
+    const { coverageLatency } = scan(t, bad);
+    assert.deepEqual(coverageLatency, { malformed: bad.length, notes: null, graph: null });
+    const mixed = scan(t, [...bad, latency("notes", 8, 9, 1)]).coverageLatency;
+    assert.deepEqual([mixed.malformed, mixed.notes.lines, mixed.notes.keys.newest_final_age_ms.max], [bad.length, 1, 8]);
+    assert.doesNotMatch(JSON.stringify(mixed), /CANARY/);
+});
+
+test("without a coverage latency line the reading is null, not zero", (t) => {
+    // The marker inside another message is not the app's line.
+    const scanned = scan(t, [line("synthetic heartbeat"), line("quoted: projection.coverage_latency lane=notes covered_count=1")]);
+    assert.equal(scanned.coverageLatency, null);
+    assert.equal(summarize(t, [], scanned).coverageLatency, null);
+    assert.equal(summarize(t, [], null).coverageLatency, null);
+});
+
+test("summary: the live launch's coverage latency, never graded", (t) => {
+    const metrics = [{ kind: "sample", phase: "live", stage: "post-stop+120s" }];
+    const without = summarize(t, metrics, scan(t, [line("synthetic heartbeat")]));
+    const slow = scan(t, [latency("notes", 999999999, 999999999, 0), line("projection.coverage_latency lane=graph x")]);
+    const summary = summarize(t, metrics, slow);
+    assert.deepEqual(summary.coverageLatency, slow.coverageLatency);
+    assert.equal(summary.coverageLatency.notes.keys.newest_final_age_ms.max, 999999999);
+    assert.equal(summary.coverageLatency.malformed, 1);
+    const results = (s) => Object.entries(s.checks).map(([key, check]) => [key, check.result]);
+    assert.deepEqual(results(summary), results(without));
 });
 
 // ── Drift from the product source ──────────────────────────────────────────

@@ -247,7 +247,7 @@ function summaryFixture({ kit, ev, dir }, patch = {}) {
     if (patch.reconnect) records.push(live("forcedReconnect", { accepted: true }));
     if (patch.noReload) records.splice(6, 1);
     writeFileSync(join(ev, "metrics.jsonl"), records.map(JSON.stringify).join("\n"));
-    json(ev, "run.json", { mode: patch.reconnect ? "reconnect" : "long" });
+    json(ev, "run.json", { mode: patch.mode ?? (patch.reconnect ? "reconnect" : "long") });
     if (!patch.noCoverage) json(join(dir, "private"), "corpus-coverage.json", { before: [2, 2], after: [2, 3], extra: canary });
     const lines = patch.log ?? [movement("Notes")];
     const writer = scan(kit, ev, patch.reconnect ? [...lines, forced, reconnecting] : lines);
@@ -288,6 +288,16 @@ for (const [name, patch, expectedC, expectedNotes] of [
         }
     });
 }
+
+test("a reconnect-smoke run is graded as a reconnect run but never qualifies the corpus", (t) => {
+    const { checks } = summaryFixture(extractedKit(t), { reconnect: true, mode: "reconnect-smoke" });
+    // The same records qualify in a full run (the table above); counts are present.
+    assert.equal(checks.c.notesSpeakerRefs.corpus.qualified, false);
+    assert.deepEqual(checks.c.notesSpeakerRefs.corpus.commitments, [{ before: 2, after: 2 }, { before: 2, after: 3 }]);
+    assert.equal(checks.c.notesSpeakerRefs.result, "not_testable");
+    assert.deepEqual(checks.h.forcedReconnect, { accepted: true, observed: 1 });
+    assert.equal(checks.h.result, "pass");
+});
 
 test("logscan captures only numeric Notes diagnostics and the closed suspension message", (t) => {
     const { checks, writer } = summaryFixture(extractedKit(t), { log: [

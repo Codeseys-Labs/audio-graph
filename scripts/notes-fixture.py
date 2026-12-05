@@ -313,6 +313,8 @@ def coverage(kit, run, read_only=False):
     run = outside(run)
     meta = json.loads((kit / "audio" / "notes-fixture-metadata.json").read_text(encoding="utf-8"))
     summary = json.loads((run / "evidence" / "summary.json").read_text(encoding="utf-8"))
+    # Only a full run reaches the fixture's bands; `reconnect-smoke` is a dry run.
+    require(summary["run"].get("mode") == "reconnect", "run_not_full_reconnect")
     require(summary["run"]["audio_fixture_sha256"] == meta["sha256"], "run_fixture_hash_mismatch")
     rows = [json.loads(line) for line in (run / "evidence" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     c = summary["checks"]["c"]["notesSpeakerRefs"]["corpus"]
