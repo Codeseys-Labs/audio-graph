@@ -132,3 +132,37 @@ fails.
   take no cancellation signal today.
 - Tuning when an interim is promoted, until the codes show whether it matters.
 - The near-tail tolerance described above.
+
+## Addendum: a third outcome at the gate (2026-12-05)
+
+Added after the reviews of pull request 1 (#671). The decision above is
+unchanged; this fills a gap in point 3.
+
+The measurement has a known limit. A basis longer than six finals keeps its
+last six spans and stores the rest as a digest. A late result, or a replaced
+interim, that lands in that compacted part is refused with the code
+`covered_span_count_mismatch`, which does not say which of the two it was. A
+test in #671 pins this.
+
+So the session is read in three kinds, not two:
+
+- `non_tail_span_inserted`: a late result. Counts toward the holdback.
+- `stale_span_revision`: a replaced interim. Counts against it.
+- `covered_span_count_mismatch`: its own kind. It is never added to either
+  of the other two.
+
+Point 3 then reads:
+
+- Pull request 2 goes ahead if insertions are the largest kind and outnumber
+  replaced interims.
+- Pull request 2 is not written if replaced interims are the largest kind.
+- If the ambiguous kind is the largest, neither choice is made from this
+  session. The measurement is first made exact for that kind (for
+  measurement only, the classifier retries the digest without the results
+  that arrived after the newest covered one, and the outcome stays a
+  refusal), and one more session is read.
+
+The offline replay tool does not carry the typed refusal made before a
+prompt is built: its generator returns a plain error, so that one case is
+logged there as a generation failure, as before. The live path, which the
+gate reads, does carry it.
