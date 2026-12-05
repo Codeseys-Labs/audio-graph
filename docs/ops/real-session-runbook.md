@@ -511,8 +511,8 @@ bun run verify:fast
 
 `test:kit` runs `scripts/real-session-*.test.mjs` with Node and
 `scripts/test-notes-fixture.py` with Python. It fails when it finds no test file,
-when a file declares no test or no test ran, and, on Windows, when any test is
-skipped.
+when any file runs no test and, on Windows, when any test or suite is skipped or
+marked todo.
 
 They run the kit's own code against a stand-in app, player, device and log; they
 play and record nothing. Several read `src-tauri/src` and fail when a log line,

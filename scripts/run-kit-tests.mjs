@@ -2,70 +2,63 @@
 // command for a developer and for CI: `bun run test:kit`. They play and record
 // nothing and launch no app.
 //
-// Running nothing must not pass. `node --test` exits 0 for a pattern that
-// matches no file, and counts a file that declares no test as one passing test.
-// The files are therefore listed here, and both summaries are read back. Every
-// test runs on Windows, so a skip there means a tool is missing and fails too.
+// Running nothing must not pass. A pattern that matches no file is a clean run
+// for `node --test`, a file that declares no test or only an empty suite does
+// not change that, and a skipped suite is missing from the skip total. So the
+// files are listed here and every result is counted against its file. Every test
+// runs on Windows, so a skip there means a tool is missing and fails too.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { readdirSync } from "node:fs";
+import { basename, join } from "node:path";
+import { run } from "node:test";
+import { spec } from "node:test/reporters";
 import { fileURLToPath } from "node:url";
 
 const scripts = fileURLToPath(new URL("./", import.meta.url));
 const root = join(scripts, "..");
 const noSkips = process.platform === "win32";
-const failures = [];
+const failures = new Set();
 
-function nodeTests() {
+async function nodeTests() {
   const files = readdirSync(scripts)
     .filter((name) => /^real-session-.*\.test\.mjs$/.test(name))
     .sort()
-    .map((name) => relative(root, join(scripts, name)));
-  if (files.length === 0) return failures.push("node_no_test_files");
+    .map((name) => join(scripts, name));
+  if (files.length === 0) return failures.add("node_no_test_files");
 
-  const dir = mkdtempSync(join(tmpdir(), "ag-kit-tests-"));
-  const tap = join(dir, "summary.tap");
-  try {
-    const run = spawnSync(
-      process.execPath,
-      [
-        "--test",
-        "--test-reporter=spec",
-        "--test-reporter-destination=stdout",
-        "--test-reporter=tap",
-        `--test-reporter-destination=${tap}`,
-        ...files,
-      ],
-      { cwd: root, stdio: "inherit" },
-    );
-    if (run.status !== 0) failures.push("node_tests_failed");
-
-    let report = "";
-    try {
-      report = readFileSync(tap, "utf8");
-    } catch {
-      return failures.push("node_summary_missing");
+  // Tests that ran, by file name.
+  const ran = new Map(files.map((file) => [basename(file), 0]));
+  const count = { passed: 0, failed: 0, skipped: 0, todo: 0 };
+  let skippedSuites = 0;
+  const record = (outcome) => (event) => {
+    const suite = event.details?.type === "suite";
+    const skipped = event.skip !== undefined;
+    const todo = event.todo !== undefined;
+    if (outcome === "failed" && !todo) failures.add("node_tests_failed");
+    if (suite) {
+      if (skipped || todo) skippedSuites += 1;
+      return;
     }
-    const count = (name) =>
-      Number(report.match(new RegExp(`^# ${name} (\\d+)`, "m"))?.[1] ?? 0);
-    const [tests, passed, skipped, todo] = [
-      "tests",
-      "pass",
-      "skipped",
-      "todo",
-    ].map(count);
-    console.log(
-      `kit node: files=${files.length} tests=${tests} passed=${passed} failed=${count("fail")} cancelled=${count("cancelled")} skipped=${skipped} todo=${todo}`,
-    );
-    if (passed === 0) failures.push("node_no_test_ran");
-    // A top-level entry named after a file is that file declaring no test.
-    if (/^ok \d+ - .*\.test\.mjs$/m.test(report))
-      failures.push("node_file_without_tests");
-    if (noSkips && skipped + todo > 0) failures.push("node_tests_skipped");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    // Node reports a file that declares nothing as one test named after it.
+    const file = event.file && basename(event.file);
+    if (event.nesting === 0 && basename(event.name) === file) return;
+    count[skipped ? "skipped" : todo ? "todo" : outcome] += 1;
+    if (!skipped && ran.has(file)) ran.set(file, ran.get(file) + 1);
+  };
+  const stream = run({ files, cwd: root, concurrency: true });
+  stream.on("test:pass", record("passed"));
+  stream.on("test:fail", record("failed"));
+  for await (const chunk of stream.compose(spec)) process.stdout.write(chunk);
+
+  console.log(
+    `kit node: files=${files.length} passed=${count.passed} failed=${count.failed} skipped=${count.skipped} todo=${count.todo} skipped_suites=${skippedSuites}`,
+  );
+  if (count.passed === 0) failures.add("node_no_test_ran");
+  const idle = [...ran].filter(([, tests]) => tests === 0);
+  for (const [file] of idle) console.error(`no test ran in ${file}`);
+  if (idle.length > 0) failures.add("node_file_without_tests");
+  if (noSkips && count.skipped + count.todo + skippedSuites > 0)
+    failures.add("node_tests_skipped");
 }
 
 function pythonTests() {
@@ -79,30 +72,30 @@ function pythonTests() {
         "import sys; sys.exit(sys.version_info < (3, 10))",
       ]).status === 0,
   );
-  if (!python) return failures.push("python_unavailable");
+  if (!python) return failures.add("python_unavailable");
 
-  const run = spawnSync(python, ["-B", join("scripts", "test-notes-fixture.py")], {
+  const result = spawnSync(python, ["-B", join(scripts, "test-notes-fixture.py")], {
     cwd: root,
     encoding: "utf8",
   });
-  process.stdout.write(run.stdout ?? "");
-  process.stderr.write(run.stderr ?? "");
-  if (run.status !== 0) failures.push("python_tests_failed");
+  process.stdout.write(result.stdout ?? "");
+  process.stderr.write(result.stderr ?? "");
+  if (result.status !== 0) failures.add("python_tests_failed");
 
   // unittest's own summary: "Ran N tests in …", then "OK (skipped=K)".
-  const tests = Number(run.stderr?.match(/^Ran (\d+) tests? in /m)?.[1] ?? 0);
+  const tests = Number(result.stderr?.match(/^Ran (\d+) tests? in /m)?.[1] ?? 0);
   const skipped = Number(
-    run.stderr?.match(/^(?:OK|FAILED) \(.*?\bskipped=(\d+)/m)?.[1] ?? 0,
+    result.stderr?.match(/^(?:OK|FAILED) \(.*?\bskipped=(\d+)/m)?.[1] ?? 0,
   );
   console.log(`kit python: tests=${tests} skipped=${skipped}`);
-  if (tests - skipped <= 0) failures.push("python_no_test_ran");
-  if (noSkips && skipped > 0) failures.push("python_tests_skipped");
+  if (tests - skipped <= 0) failures.add("python_no_test_ran");
+  if (noSkips && skipped > 0) failures.add("python_tests_skipped");
 }
 
-nodeTests();
+await nodeTests();
 pythonTests();
 
-if (failures.length > 0) {
-  console.error(`kit tests failed: ${failures.join(", ")}`);
+if (failures.size > 0) {
+  console.error(`kit tests failed: ${[...failures].join(", ")}`);
   process.exit(1);
 }
