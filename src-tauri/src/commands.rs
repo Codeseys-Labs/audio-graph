@@ -3179,8 +3179,15 @@ async fn end_capture(
             transcribing = status.transcription().is_some();
             status.end_transcription();
         });
+        let earlier_stop_settlement = ending == CaptureEnding::UserStop
+            && state
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_active_stop_settlement();
         let settle_projections = ending == CaptureEnding::UserStop
-            && (transcribing
+            && (earlier_stop_settlement
+                || transcribing
                 || state
                     .capture_projection_dispatch
                     .lock()
@@ -3368,13 +3375,20 @@ async fn end_capture(
                 .unwrap_or_else(|p| p.into_inner());
             manager.finish_ending(id);
             publish_capture_state(&state.status, &manager, |status| {
-                *status.stages_mut() = events::Stages::all(StageStatus::Idle);
+                let stages = status.stages_mut();
+                let prior_projection_stages =
+                    (stages.entity_extraction.clone(), stages.graph.clone());
+                *stages = events::Stages::all(StageStatus::Idle);
+                if earlier_stop_settlement {
+                    // The earlier pass's status observer owns these two stages.
+                    (stages.entity_extraction, stages.graph) = prior_projection_stages;
+                }
                 status.clear_backpressure();
                 true
             });
         }
         if settle_projections {
-            speech::finish_capture_projections(state, id);
+            speech::finish_capture_projections(state, id, false);
         }
         if let Err(error) = append_capture_lifecycle_movement(
             state,
@@ -4274,7 +4288,7 @@ pub(crate) async fn stop_transcribe_impl(
         stages.graph = StageStatus::Idle;
     });
 
-    speech::finish_capture_projections(state, target.capture);
+    speech::finish_capture_projections(state, target.capture, true);
     log::info!("Stopped transcription");
     Ok(CommandReply::new(StopOutcome::Stopped, state))
 }
@@ -27878,6 +27892,46 @@ mod tests {
         state
     }
 
+    #[test]
+    fn holdback_non_user_capture_end_clears_settlement_and_stages() {
+        crate::user_data::in_private_test_process(|| {
+            let state = stopped_capture_fixture(crate::state::AudioSourceType::SystemDefault);
+            let token = state
+                .projection_schedulers
+                .lock()
+                .unwrap()
+                .reserve_stop_settlement();
+            state.status.publish(|status| {
+                let stages = status.stages_mut();
+                stages.entity_extraction = StageStatus::Running { processed_count: 0 };
+                stages.graph = StageStatus::Running { processed_count: 0 };
+            });
+            let id = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                let newest = manager.newest_capture_id();
+                manager.stop_committed_through(newest).unwrap()
+            };
+            tauri::async_runtime::block_on(end_capture(&state, id, CaptureEnding::SourceLost))
+                .unwrap();
+            assert!(
+                !state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .owns_stop_settlement(&token)
+            );
+            assert!(matches!(
+                state.status.snapshot().stages().entity_extraction,
+                StageStatus::Idle
+            ));
+            assert!(matches!(
+                state.status.snapshot().stages().graph,
+                StageStatus::Idle
+            ));
+            drain_test_writers(&state);
+        });
+    }
+
     // The isolated child either reaches the late wait or (on the old path)
     // returns to the test. Keep the real I/O blocked until the first of those.
     fn release_on_late(
@@ -32477,7 +32531,7 @@ mod tests {
         }
         if !fork {
             first_job
-                .recv_timeout(std::time::Duration::from_secs(3))
+                .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap();
         }
         stop_shown_transcription(&state).await.unwrap();
@@ -33198,7 +33252,7 @@ mod tests {
         // Silent verified restart, not the next ASR observation, starts the
         // owed Graph job. The injected generator never calls a provider.
         first_job
-            .recv_timeout(std::time::Duration::from_secs(3))
+            .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
         {
             let ledger = state.transcript_ledger.lock().unwrap();

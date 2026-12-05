@@ -3955,8 +3955,9 @@ fn arm_projection_holdback_clock(
             .unwrap_or_else(|p| p.into_inner())
             .holdback_wait_limit_ms(),
     );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        tokio::time::sleep_until(deadline).await;
         let observation = {
             let ledger = dispatch
                 .transcript_ledger
@@ -11647,7 +11648,7 @@ mod tests_status {
     }
 
     fn wait_until(label: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if done() {
                 return;
@@ -13227,6 +13228,260 @@ mod tests_status {
             let replay = repo.replay_projection_state(&session).unwrap();
             assert_eq!(replay.validation.invalid_patch_count, 0);
             assert_eq!(replay, repo.replay_projection_state(&session).unwrap());
+        });
+    }
+
+    #[test]
+    fn holdback_stop_deadline_settles_current_basis_with_unconfirmed_lease() {
+        assert_unconfirmed_stop_settles_current_basis(true);
+    }
+
+    #[test]
+    fn holdback_capture_stop_uses_spent_producer_budget() {
+        assert_unconfirmed_stop_settles_current_basis(false);
+    }
+
+    fn assert_unconfirmed_stop_settles_current_basis(use_fake_deadline: bool) {
+        use super::stop_projection::{
+            StopProducerDrain, poll_stop_producer_drain, settle_stop_projection,
+        };
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = crate::events::CaptureId::default();
+            let lease = state.transcript_producers.register(capture);
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            let mut tail = projection_asr_payload("b", 1, "", true);
+            tail.start_time = 2.0;
+            tail.end_time = 3.0;
+            tail.received_at_ms = now;
+            seed_projection_source(&state, tail);
+            state.projection_lane_stopping.store(true, Ordering::SeqCst);
+            {
+                let _visit = state.session_lifecycle.blocking_lock();
+                state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .cancel_coverage_check();
+                if use_fake_deadline {
+                    let dispatch = state
+                        .capture_projection_dispatch
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap();
+                    let token = state
+                        .projection_schedulers
+                        .lock()
+                        .unwrap()
+                        .reserve_stop_settlement();
+                    state.status.publish(|status| {
+                        let stages = status.stages_mut();
+                        stages.entity_extraction = StageStatus::Running { processed_count: 0 };
+                        stages.graph = StageStatus::Running { processed_count: 0 };
+                    });
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let drained = state
+                        .transcript_producers
+                        .wait_for_drain(Some(capture), Duration::ZERO);
+                    assert!(!drained);
+                    assert_eq!(
+                        poll_stop_producer_drain(
+                            &state.projection_schedulers,
+                            &token,
+                            deadline,
+                            deadline - Duration::from_millis(1),
+                            drained
+                        ),
+                        StopProducerDrain::Waiting
+                    );
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    let logs = crate::test_log_capture::ThreadLogCapture::start();
+                    assert_eq!(
+                        poll_stop_producer_drain(
+                            &state.projection_schedulers,
+                            &token,
+                            deadline,
+                            deadline,
+                            drained
+                        ),
+                        StopProducerDrain::DeadlineExceeded
+                    );
+                    settle_stop_projection(
+                        dispatch,
+                        state.current_session_id(),
+                        state.session_lifecycle.clone(),
+                        state.status.clone(),
+                        Some(&token),
+                    );
+                    assert_eq!(
+                        logs.finish()
+                            .iter()
+                            .filter(|r| r.message == "projection_stop.transcript_tail_unconfirmed")
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        !state
+                            .projection_schedulers
+                            .lock()
+                            .unwrap()
+                            .owns_stop_settlement(&token)
+                    );
+                } else {
+                    // Capture Stop has already run its bounded producer wait.
+                    // Its settlement must admit now, not reserve another wait.
+                    super::finish_capture_projections(&state, capture, false);
+                }
+                let lanes = state.projection_schedulers.lock().unwrap();
+                assert_eq!(lanes.notes().metrics().jobs_started, 1);
+                assert_eq!(lanes.graph().metrics().jobs_started, 1);
+            }
+            wait_until("unconfirmed-tail Stop patches", || sink.patch_count() == 2);
+            wait_until("unconfirmed-tail Stop stages idle", || {
+                let status = state.status.snapshot();
+                matches!(status.stages().entity_extraction, StageStatus::Idle)
+                    && matches!(status.stages().graph, StageStatus::Idle)
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(
+                !state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+            let patches = load_projection_events(&state.current_session_id()).unwrap();
+            assert_eq!(patches.len(), 2);
+            assert!(patches.iter().all(|p| p.basis.covered_span_count() == 2));
+            drop(lease);
+            drain_app_writers(&state);
+        });
+    }
+
+    #[test]
+    fn holdback_capture_stop_uses_short_grace_for_prior_transcription_stop() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocked = Mutex::new(blocked);
+            let (generator, calls) = FnProjectionPatchGenerator::new(move |job, _, _, seq, now| {
+                entered.send(()).unwrap();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                crate::commands::publish_capture_state(&state.status, &manager, |_| false);
+                manager.newest_capture_id()
+            };
+            state.status.publish(|status| {
+                status.begin_transcription(capture);
+            });
+            let target = state.status.read(|status| status.transcription()).unwrap();
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            {
+                let ledger = state.transcript_ledger.lock().unwrap();
+                let mut lanes = state.projection_schedulers.lock().unwrap();
+                assert_eq!(
+                    lanes.observe_ledger(&ledger, now).notes,
+                    ProjectionSchedulerDecision::Idle
+                );
+                assert!(lanes.arm_holdback_clock().is_some());
+            }
+            tauri::async_runtime::block_on(crate::commands::stop_transcribe_impl(&state, target))
+                .unwrap();
+            for _ in 0..2 {
+                started.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            assert!(state.capture_projection_dispatch.lock().unwrap().is_none());
+            assert!(
+                state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .has_active_stop_settlement()
+            );
+
+            let rx = state.pipeline_rx.clone();
+            let reset = std::thread::spawn(move || {
+                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("reset")
+                };
+                completion.send(Ok(())).unwrap();
+            });
+            let (finished, result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let done = tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+                        crate::commands::StopTarget::Tray(capture),
+                        &state,
+                    ))
+                    .is_ok();
+                    finished.send(done).unwrap();
+                });
+                // Release on both success and failure so the mutant doesn't
+                // strand workers or wait for the full real 20 s timeout.
+                let returned = result.recv_timeout(Duration::from_secs(10));
+                let still_running = matches!(
+                    state.status.snapshot().stages().entity_extraction,
+                    StageStatus::Running { .. }
+                ) && matches!(
+                    state.status.snapshot().stages().graph,
+                    StageStatus::Running { .. }
+                );
+                for _ in 0..2 {
+                    release.send(()).unwrap();
+                }
+                worker.join().unwrap();
+                assert_eq!(
+                    returned,
+                    Ok(true),
+                    "capture Stop must return before prior pass exits"
+                );
+                assert!(still_running, "prior Stop owns the stage status");
+            });
+            reset.join().unwrap();
+            wait_until("prior Stop patches", || sink.patch_count() == 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            drain_app_writers(&state);
+            assert_eq!(
+                load_projection_events(&state.current_session_id())
+                    .unwrap()
+                    .len(),
+                2
+            );
         });
     }
 

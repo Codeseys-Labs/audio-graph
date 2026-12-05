@@ -170,13 +170,22 @@ fn stop_captures_and_close_movement(h: &ShutdownHandles) -> Outcome {
     // Capture ends here, so, as on every other end, the projection coverage
     // check is cancelled first: verification installs and dispatches nothing
     // from now on.
-    {
+    let cancelled_settlement = {
         let mut schedulers = h
             .projection_schedulers
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let active = schedulers.has_active_stop_settlement();
         schedulers.cancel_coverage_check();
         schedulers.cancel_stop_settlement();
+        active
+    };
+    if cancelled_settlement {
+        h.status.publish(|status| {
+            let stages = status.stages_mut();
+            stages.entity_extraction = crate::events::StageStatus::Idle;
+            stages.graph = crate::events::StageStatus::Idle;
+        });
     }
     let capture_was_published = h
         .status
@@ -907,8 +916,32 @@ mod shutdown_tests {
                 .owns_coverage_check(&session_id, &check)
         );
 
+        // Quit must cancel a deferred Stop settlement without waiting for
+        // a producer's potentially confirmation-pending receipt.
+        let settlement = schedulers.lock().unwrap().reserve_stop_settlement();
+        app.status.publish(|status| {
+            let stages = status.stages_mut();
+            stages.entity_extraction = crate::events::StageStatus::Running { processed_count: 0 };
+            stages.graph = crate::events::StageStatus::Running { processed_count: 0 };
+        });
+        let capture = app.capture_manager.lock().unwrap().newest_capture_id();
+        let lease = app.transcript_producers.register(capture);
         let handles = ShutdownHandles::new(&app);
         stop_captures_and_close_movement(&handles);
+        assert!(!schedulers.lock().unwrap().owns_stop_settlement(&settlement));
+        assert!(matches!(
+            app.status.snapshot().stages().entity_extraction,
+            crate::events::StageStatus::Idle
+        ));
+        assert!(matches!(
+            app.status.snapshot().stages().graph,
+            crate::events::StageStatus::Idle
+        ));
+        assert!(
+            !app.transcript_producers
+                .wait_for_drain(Some(capture), Duration::ZERO)
+        );
+        drop(lease);
 
         // Shutdown ends the capture, so the coverage check is cancelled:
         // verification installs and dispatches nothing during the quit.

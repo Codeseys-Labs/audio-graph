@@ -618,7 +618,12 @@ impl ProjectionScheduler {
         self.last_completed_basis = basis;
     }
 
-    fn already_completed(&self, basis: &ProjectionBasis, ledger: &TranscriptLedger) -> bool {
+    fn already_completed(
+        &self,
+        basis: &ProjectionBasis,
+        ledger: &TranscriptLedger,
+        now_ms: u64,
+    ) -> bool {
         let Some(completed) = &self.last_completed_basis else {
             return false;
         };
@@ -627,6 +632,21 @@ impl ProjectionScheduler {
         }
         if completed.covered_span_count() <= basis.covered_span_count() {
             return false;
+        }
+        // Membership alone is proof of "nothing new yet" only while a
+        // younger final really blocks the prefix. A retracted final or
+        // other Revised full basis needs repair even if it is smaller.
+        if self.bypass_holdback
+            || !self.resume_gaps.is_empty()
+            || ledger
+                .held_projection_basis(now_ms, self.holdback_ms)
+                .1
+                .is_none()
+        {
+            return matches!(
+                ledger.classify_basis_currency(completed, None),
+                BasisCurrency::Current | BasisCurrency::AppendOnlyStale(_)
+            );
         }
         let candidate = basis.resolve_covered_events(&ledger.latest_spans);
         if candidate.len() != basis.covered_span_count() {
@@ -688,7 +708,7 @@ impl ProjectionScheduler {
             };
         }
 
-        if self.already_completed(&basis, ledger) {
+        if self.already_completed(&basis, ledger, now_ms) {
             return ProjectionSchedulerDecision::Idle;
         }
         if self.last_failed_basis.as_ref().is_some_and(|failed| {
@@ -855,7 +875,7 @@ impl ProjectionScheduler {
                 self.pending_basis = None;
                 let current_basis = self.eligible_basis(ledger, now_ms);
                 if current_basis.span_revisions.is_empty()
-                    || self.already_completed(&current_basis, ledger)
+                    || self.already_completed(&current_basis, ledger, now_ms)
                 {
                     self.held_repair = !ledger.current_projection_basis().span_revisions.is_empty();
                     // Keep queue onset until a successful repair (M4).
@@ -963,7 +983,7 @@ impl ProjectionScheduler {
                     .or_default() += 1;
                 let current_basis = self.eligible_basis(ledger, now_ms);
                 if current_basis.span_revisions.is_empty()
-                    || self.already_completed(&current_basis, ledger)
+                    || self.already_completed(&current_basis, ledger, now_ms)
                 {
                     self.held_repair = !ledger.current_projection_basis().span_revisions.is_empty();
                     // Keep queue onset until a successful repair (M4).
@@ -1428,6 +1448,16 @@ impl ProjectionSchedulers {
         self.stop_settlement
             .as_ref()
             .is_some_and(|active| std::sync::Arc::ptr_eq(active, token))
+    }
+
+    /// The dispatch slot is consumed when Stop takes ownership, not when
+    /// its producer wait or full-basis pass finishes.
+    pub(crate) fn has_active_stop_settlement(&self) -> bool {
+        self.stop_settlement.is_some()
+            || self
+                .stop_pass
+                .as_ref()
+                .is_some_and(|pass| pass.status.contains(&StopCoverage::Pending))
     }
 
     pub(crate) fn cancel_stop_settlement(&mut self) {
@@ -2211,6 +2241,99 @@ mod tests {
             assert_eq!(lanes.notes().metrics().jobs_started, 2);
             assert_eq!(lanes.graph().metrics().jobs_started, 2);
         }
+    }
+
+    #[test]
+    fn holdback_nonfinal_revision_requires_repair_even_without_young_finals() {
+        for stop_first in [false, true] {
+            let mut ledger = TranscriptLedger::replay(
+                "s",
+                [event("a", 1, ""), event("b", 2, ""), event("c", 3, "")],
+            )
+            .unwrap();
+            let mut lanes = ProjectionSchedulers::new("s");
+            let initial = lanes.observe_ledger(&ledger, 5000);
+            complete_test_jobs(&mut lanes, initial, &ledger, 5001);
+            let mut revised = ledger.latest_spans[2].clone();
+            revised.revision_number += 1;
+            revised.is_final = false;
+            revised.end_of_turn = false;
+            revised.stability = TranscriptEventStability::Partial;
+            ledger.apply_event(revised).unwrap();
+            let mut stop_token = None;
+            let observation = if stop_first {
+                let (token, observation) = lanes.begin_stop_pass(
+                    &ledger,
+                    6000,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                );
+                stop_token = Some(token);
+                observation
+            } else {
+                lanes.observe_ledger(&ledger, 6000)
+            };
+            for decision in [&observation.notes, &observation.graph] {
+                let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                    panic!("retraction needs repair")
+                };
+                assert_eq!(job.basis.covered_span_count(), 2);
+            }
+            complete_test_jobs(&mut lanes, observation, &ledger, 6001);
+            if let Some(token) = stop_token {
+                assert_eq!(
+                    lanes.stop_progress(&token, std::time::Instant::now()),
+                    Some([StopCoverage::Covered; 2])
+                );
+            } else {
+                let (token, _) = lanes.begin_stop_pass(
+                    &ledger,
+                    6002,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                );
+                assert_eq!(
+                    lanes.stop_progress(&token, std::time::Instant::now()),
+                    Some([StopCoverage::Covered; 2])
+                );
+            }
+            assert!(lanes.arm_holdback_clock().is_none());
+        }
+    }
+
+    #[test]
+    fn holdback_covered_identity_includes_revision_before_young_tail() {
+        let mut ledger = TranscriptLedger::replay(
+            "s",
+            [
+                event("a", 1, ""),
+                event("b", 2, ""),
+                event("c", 3, ""),
+                event("d", 4, ""),
+            ],
+        )
+        .unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        let initial = lanes.observe_ledger(&ledger, 5000);
+        complete_test_jobs(&mut lanes, initial, &ledger, 5001);
+        let mut old_revision = ledger.latest_spans[1].clone();
+        old_revision.revision_number += 1;
+        old_revision.received_at_ms = 1000;
+        ledger.apply_event(old_revision).unwrap();
+        let mut young_revision = ledger.latest_spans[3].clone();
+        young_revision.revision_number += 1;
+        young_revision.received_at_ms = 6000;
+        ledger.apply_event(young_revision).unwrap();
+        let observation = lanes.observe_ledger(&ledger, 6000);
+        let expected = ledger
+            .held_projection_basis(6000, PROJECTION_FINAL_HOLDBACK_MS)
+            .0;
+        assert_eq!(expected.covered_span_count(), 3);
+        for decision in [&observation.notes, &observation.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("changed revision needs repair")
+            };
+            assert_eq!(job.basis, expected);
+        }
+        assert_eq!(lanes.arm_holdback_clock().unwrap().0, 10000);
     }
 
     #[test]

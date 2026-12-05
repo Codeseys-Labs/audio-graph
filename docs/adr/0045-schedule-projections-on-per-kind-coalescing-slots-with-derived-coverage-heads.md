@@ -154,8 +154,11 @@ A held-back final alone is neither an attempt nor an error.
 Both Stop Transcription and capture Stop bypass this delay for their
 full-transcript pass once the last producer lease has drained. If a
 producer still owns the final durable tail, a fenced settlement task
-waits for that lease without requiring more speech. Verified capture
-startup re-observes even during silence; capture-resume repair bypasses
+waits for that lease for at most three seconds, matching capture Stop's
+producer drain budget. If the receipt remains unconfirmed, report the tail with a closed code
+and settle the current full durable basis without altering writer recovery.
+Capture Stop uses its already-spent producer drain budget.
+Verified capture startup re-observes even during silence; capture-resume repair bypasses
 the holdback. Historical replay remains unchanged and reads
 accepted patches as before. The prompt accepts a proven append-only tail,
 but resolves only its own basis's covered events. The apply classifier,

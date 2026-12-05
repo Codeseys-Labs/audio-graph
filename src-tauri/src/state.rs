@@ -2671,7 +2671,31 @@ mod rotation_tests {
             assert_eq!(schedulers.graph().metrics().jobs_started, 1);
         }
 
+        let settlement = app
+            .projection_schedulers
+            .lock()
+            .unwrap()
+            .reserve_stop_settlement();
+        app.status.publish(|status| {
+            let stages = status.stages_mut();
+            stages.entity_extraction = crate::events::StageStatus::Running { processed_count: 0 };
+            stages.graph = crate::events::StageStatus::Running { processed_count: 0 };
+        });
         app.rotate_session("rotated-session-schedulers");
+        assert!(
+            !app.projection_schedulers
+                .lock()
+                .unwrap()
+                .owns_stop_settlement(&settlement)
+        );
+        assert!(matches!(
+            app.status.snapshot().stages().entity_extraction,
+            crate::events::StageStatus::Idle
+        ));
+        assert!(matches!(
+            app.status.snapshot().stages().graph,
+            crate::events::StageStatus::Idle
+        ));
 
         {
             let ledger = app.transcript_ledger.lock().unwrap();
