@@ -124,6 +124,15 @@ nameSpeakers = async () => {};
 notesEvidence = async () => ({ complete: false });
 reviewLenses = async () => {};
 closeAppNormally = () => ({ result: "graceful" });
+if (scenario.secondSpeakerAtMs !== undefined) {
+    const speaker = (n) => ({ speaker: "k" + n, label: "Speaker " + n, spans: 5, state: "anonymous" });
+    probe = async () => ({ transcript: { segments: rows() },
+        clusters: app.startedAt !== null && clock - app.startedAt >= scenario.secondSpeakerAtMs ? [speaker(1), speaker(2)] : [speaker(1)] });
+    nameSpeakers = async (_, clusters) => record("fixtureNaming", { clusters: clusters.length });
+}
+// A rename that takes its time before the reconnect is forced.
+if (scenario.renameTakesMs) renameForReconnect = async () => { await delay(scenario.renameTakesMs); return { result: "done", name: "E1 Host", by: "run_label" }; };
+if (scenario.renameTakesMs) relinkThroughInterface = async () => {};
 let failure = null;
 try { await live(); } catch (e) { failure = e.message; }
 const liveEndedMs = clock - began;
@@ -134,7 +143,8 @@ process.exit(0);
 `;
 
 const healthy = { startsAfterMs: 500 };
-function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = true, captureMin = 3, forceAtMin = 0, reconnectAccepted = true } = {}) {
+function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = true, captureMin = 3, forceAtMin = 0, reconnectAccepted = true,
+    ...extra } = {}) {
     const dir = dirFor(t);
     mkdirSync(join(dir, "evidence"));
     mkdirSync(join(dir, "private"));
@@ -143,7 +153,7 @@ function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = tr
     writeFileSync(join(dir, "private", "player-progress.json"), JSON.stringify({ frames: 999_999_999, playing_s: 1 }));
     const file = join(dir, "live.ts");
     writeFileSync(file, `${harness}\n${driver.replace(imports, "")}\n${harnessRun}`);
-    const result = bun([file, JSON.stringify({ players, firstRowAfterMs, reconnectAccepted })], {
+    const result = bun([file, JSON.stringify({ players, firstRowAfterMs, reconnectAccepted, ...extra })], {
         RS_RUN: dir, RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
         RS_PLAYER_STOP: join(dir, "private", "player-stop"), RS_CAPTURE_MIN: String(captureMin),
         RS_NAME_AT_MIN: "1.5", RS_SAMPLE_S: captureMin > 3 ? "20" : "15", RS_FORCE_RECONNECT_AT_MIN: String(forceAtMin),
@@ -239,12 +249,22 @@ test("a player that cannot be removed gets no second one", (t) => {
     assert.equal(run.all("playerStop")[0].result, "still_running");
 });
 
-for (const [name, startsAfterMs, earliest, latest] of [["quick", 200, 3000, 3500], ["slow", 6000, 7000, 7600]]) {
+// The helper publishes about once a second; the first increase from 3 s on is the one used.
+for (const [name, startsAfterMs, earliest, latest] of [["quick", 200, 3000, 4500], ["slow", 6000, 7000, 7600]]) {
     test(`Start waits for rising progress: ${name} player`, (t) => {
         const run = runLive(t, { players: [{ startsAfterMs }] });
         assert.equal(run.failure, null);
         assert.equal(run.spawns.length, 1);
         assert.ok(run.startClickedAtMs >= earliest && run.startClickedAtMs < latest, String(run.startClickedAtMs));
+    });
+}
+
+for (const [name, freezeAfterMs] of [["briefly", 1500], ["until just before the 3 s mark", 2200]]) {
+    test(`progress that rises ${name} and then stops is not advancing`, (t) => {
+        const run = runLive(t, { players: [{ startsAfterMs: 500, freezeAfterMs }] });
+        failedBeforeStart(run, [[1, "input_closed"], [2, "input_closed"]]);
+        assert.ok(run.all("playerNotAdvancing").every((row) => row.frames > 4800), "the count did rise");
+        assert.ok(run.spawns[0].inputClosedAtMs >= 8000);
     });
 }
 
@@ -335,6 +355,57 @@ for (const [name, reconnectAccepted, steps] of [["accepted", true, ["rename", "n
         assert.deepEqual(run.all("reconnectRename").map((r) => [r.renameBeforeReconnect, r.testName]), [["control_missing", null]]);
         assert.deepEqual(run.all("forcedReconnect").map((r) => r.accepted), [reconnectAccepted]);
         assert.deepEqual(run.all("reconnectInterfaceError").map((r) => r.step), steps);
+    });
+}
+
+test("the reconnect is recorded when it was forced, after the rename", (t) => {
+    const run = runLive(t, { forceAtMin: 1, renameTakesMs: 40000 });
+    assert.equal(run.failure, null);
+    const [forced] = run.all("forcedReconnect");
+    // The loop turn at about one minute, then 40 s of renaming.
+    assert.ok(forced.sinceStartS >= 100 && forced.sinceStartS < 117, String(forced.sinceStartS));
+});
+
+for (const [name, secondSpeakerAtMs, expected] of [
+    ["both speakers are there at the reconnect minute", 50000, ["fixtureNaming", "reconnectRename"]],
+    ["the second speaker comes after the reconnect", 100000, ["reconnectRename", "fixtureNaming"]],
+]) {
+    test(`the ordinary naming step is not starved by the reconnect rename: ${name}`, (t) => {
+        const run = runLive(t, { forceAtMin: 1, secondSpeakerAtMs });
+        assert.equal(run.failure, null);
+        const order = run.metrics.map((row) => row.kind).filter((kind) => ["fixtureNaming", "reconnectRename"].includes(kind));
+        assert.deepEqual(order, expected);
+        assert.equal(run.all("fixtureNaming")[0].clusters, 2);
+    });
+}
+
+// The relaunch phase's own block, with its reads stubbed: only the wiring is under test.
+const relaunchRun = `
+shellReady = async () => {};
+probe = async () => ({});
+notesEvidence = async () => ({ complete: false });
+reviewLenses = async (_, onTranscript) => { if (onTranscript) await onTranscript(); };
+reviewRestart = async (name) => record("fixtureReview", { named: name === "E1 Host" });
+closeSpeakersDrawer = async () => {};
+closeAppNormally = () => ({ result: "graceful" });
+await live();
+process.exit(console.log("{}") ?? 0);
+`;
+for (const [name, forceAtMin, reviews] of [["a reconnect run reads the restart marker", "12", 1], ["another run does not", "0", 0]]) {
+    test(`relaunch: ${name} in review`, (t) => {
+        const dir = dirFor(t);
+        mkdirSync(join(dir, "evidence"));
+        mkdirSync(join(dir, "private"));
+        writeFileSync(join(dir, "private", "state.json"), JSON.stringify({ sessionId: "fixture", reconnectName: "E1 Host" }));
+        const file = join(dir, "relaunch.ts");
+        writeFileSync(file, `${harness}\n${driver.replace(imports, "")}\n${relaunchRun}`);
+        bun([file, JSON.stringify({ players: [{}] })], {
+            RS_RUN: dir, RS_PHASE: "relaunch", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
+            RS_FORCE_RECONNECT_AT_MIN: forceAtMin,
+        });
+        const metrics = readFileSync(join(dir, "evidence", "metrics.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+        assert.deepEqual(metrics.filter((row) => row.kind === "fixtureReview").map((row) => row.named), Array(reviews).fill(true));
+        assert.equal(metrics.filter((row) => row.kind === "done").length, 1);
     });
 }
 

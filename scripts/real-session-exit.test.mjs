@@ -93,9 +93,6 @@ for (const [name, lines, failures] of [
     ["an abandoned save", closing("shutdown.graph_save.late", "shutdown.graph_save.abandoned"), ["late_save_abandoned"]],
     ["another step's late failure", closing("shutdown.finalize.late_failed"), ["late_save_failed"]],
     ["rows left unwritten", closing("shutdown.transcript_rows_unwritten count=3"), ["transcript_rows_unwritten"]],
-    ["a failed transcript writer", closing("shutdown.transcript_writer.failed"), ["writer_step_failed"]],
-    ["a failed transcript event writer", closing("shutdown.transcript_event_writer.failed"), ["writer_step_failed"]],
-    ["a failed projection event writer", closing("shutdown.projection_event_writer.failed"), ["writer_step_failed"]],
     ["a close that logged nothing", [line("synthetic heartbeat")], ["exit_codes_missing"]],
 ]) {
     test(`the reload check fails on ${name}`, (t) => {
@@ -107,14 +104,27 @@ for (const [name, lines, failures] of [
     });
 }
 
+const SAVES = ["finalize", "graph_save", "projection_event_writer", "transcript_event_writer", "transcript_writer"];
+for (const step of SAVES) {
+    for (const launch of ["live", "relaunch"]) {
+        test(`the reload check fails on a failed ${step} on the ${launch} launch`, (t) => {
+            const failed = closing(`shutdown.${step}.failed`);
+            const { exit, checks } = summarize(t, { live: clean, relaunch: clean, [launch]: failed });
+            assert.equal(checks.g.result, "fail");
+            assert.deepEqual(checks.g.exitFailures, { live: [], relaunch: [], [launch]: ["save_step_failed"] });
+            assert.equal(exit[launch].result, "fail");
+        });
+    }
+}
+
 test("what is only reported does not fail the reload check", (t) => {
     const { exit, checks } = both(t, closing("shutdown.capture.timeout", "shutdown.graph_save.late", "shutdown.graph_save.late_done",
-        "shutdown.transcript_writer.absent", "shutdown.graph_save.failed", "shutdown.finalize.failed", "shutdown.watchdog_unavailable",
+        "shutdown.transcript_writer.absent", "shutdown.autosave_join.failed", "shutdown.card_summary.failed", "shutdown.watchdog_unavailable",
         "capture_stop.transcript_tail_unconfirmed", "shutdown.transcript_rows_unwritten count=0"));
     assert.equal(checks.g.result, "pass");
     assert.deepEqual(exit.live.failures, []);
     assert.deepEqual(exit.live.timeoutSteps, ["capture"]);
-    assert.deepEqual(exit.live.failedSteps, ["finalize", "graph_save"]);
+    assert.deepEqual(exit.live.failedSteps, ["autosave_join", "card_summary"]);
     assert.deepEqual(exit.live.absentSteps, ["transcript_writer"]);
     assert.deepEqual(exit.live.lateCodes, { graph_save: { late: 1, late_done: 1 } });
     assert.equal(exit.live.watchdogUnavailable, 1);
@@ -136,10 +146,56 @@ test("the two launches are read apart", (t) => {
     assert.equal(checks.g.result, "fail");
 });
 
+// The app was asked to close and never reached the end of its exit.
+const hung = (...codes) => [line("synthetic heartbeat"), ...codes.map((code, i) => line(code, 1000 + i))];
+for (const [name, lines, driver, failures, result] of [
+    ["only a hide while capturing, and the driver's close timing out", hung("close.hidden_capturing"), "timeout",
+        ["close_timed_out", "exit_not_reached"], "fail"],
+    ["only the exit request", hung("close.exit_requested"), "graceful", ["exit_not_reached"], "fail"],
+    ["only a failed hide", hung("close.hide_failed"), "graceful", ["exit_not_reached"], "fail"],
+    // The kit's list is behind the app: the log says neither that the exit ran nor that it did not.
+    ["only an unknown code", hung("shutdown.synthetic_new"), "graceful", [], "not_testable"],
+    ["only an unknown code and the driver's close timing out", hung("shutdown.synthetic_new"), "timeout", ["close_timed_out"], "fail"],
+]) {
+    test(`an exit that did not finish: ${name}`, (t) => {
+        const { exit, checks } = both(t, lines, reload({ live: driver }));
+        assert.deepEqual(exit.live.failures, failures);
+        assert.equal(exit.live.result, result);
+        assert.equal(checks.g.result, result);
+        assert.equal(exit.relaunch.result, "pass");
+    });
+}
+
+// The whole check: whatever the log holds, and whichever launch it was.
+for (const [name, lines] of [["a complete exit", clean], ["no log scan", null], ["no INFO lines", [line("synthetic warning", 0, "WARN")]]]) {
+    for (const launch of ["live", "relaunch"]) {
+        test(`a close the driver timed out on fails the reload check: ${name}, ${launch} launch`, (t) => {
+            const metrics = reload({ [launch]: "timeout" });
+            // The relaunch then finds the session as the kill left it.
+            metrics.find((row) => row.kind === "relaunchRow").sessions = { row: { status: "crashed", hasDuration: true, segments: 3 } };
+            const { exit, checks } = summarize(t, { live: clean, relaunch: clean, [launch]: lines }, metrics);
+            assert.equal(checks.g.result, "fail");
+            assert.deepEqual(exit[launch].failures, ["close_timed_out"]);
+            assert.equal(exit[launch].result, "fail");
+        });
+    }
+}
+
+for (const driverClose of ["none", "not_unique", "error", null]) {
+    test(`a complete log with driver close ${driverClose} is not a pass`, (t) => {
+        const metrics = reload().filter((row) => driverClose !== null || row.kind !== "appClose" || row.phase !== "live");
+        if (driverClose !== null) metrics.find((row) => row.kind === "appClose").result = driverClose;
+        const { exit, checks } = both(t, clean, metrics);
+        assert.equal(exit.live.result, "not_testable");
+        assert.deepEqual(exit.live.failures, []);
+        assert.notEqual(checks.g.result, "pass");
+    });
+}
+
 for (const driverClose of ["timeout", "none"]) {
     test(`a close with no line, driver close ${driverClose}`, (t) => {
         const { exit, checks } = both(t, [line("synthetic heartbeat")], reload({ live: driverClose }));
-        assert.deepEqual(exit.live.failures, driverClose === "timeout" ? ["exit_codes_missing"] : []);
+        assert.deepEqual(exit.live.failures, driverClose === "timeout" ? ["close_timed_out", "exit_codes_missing"] : []);
         assert.equal(exit.live.result, driverClose === "timeout" ? "fail" : "not_testable");
         assert.notEqual(checks.g.result, "pass");
     });
@@ -190,6 +246,16 @@ for (const [name, failure, rows, expected] of [
     });
 }
 
+test("known close codes at WARN are not listed as problems; ERROR and unknown ones are", (t) => {
+    const slow = ["shutdown.graph_save.timeout", "shutdown.graph_save.late", "shutdown.transcript_writer.absent",
+        "capture_stop.transcript_tail_unconfirmed", "shutdown.transcript_rows_unwritten count=0"];
+    const { problems, levels, exit } = scan(t, [...slow.map((code, i) => line(code, i, "WARN")),
+        line("shutdown.graph_save.failed", 10, "ERROR"), line("shutdown.synthetic_new", 11, "WARN"), line("synthetic warning", 12, "WARN")]);
+    assert.deepEqual(problems, { "ERROR fixture unlisted": 1, "WARN fixture unlisted": 2 });
+    assert.deepEqual([levels.WARN, levels.ERROR], [7, 1]);
+    assert.equal(Object.keys(exit.codes).length, slow.length + 1);
+});
+
 // ── Drift from the product source ──────────────────────────────────────────
 function withoutTests(path, marker) {
     const source = text(path);
@@ -212,7 +278,10 @@ test("every step name and close code in the source is known to the kit", (t) => 
     // The late ones are format strings, logged for the steps save_step registers.
     assert.deepEqual(outcomes.filter((o) => !["done", "timeout", "failed", "absent"].includes(o)), ["abandoned", "late", "late_done", "late_failed"]);
     const saves = found(lib, /save_step\(\s*"([a-z_]+)"/g);
-    assert.deepEqual(saves, ["finalize", "graph_save", "projection_event_writer", "transcript_event_writer", "transcript_writer"]);
+    assert.deepEqual(saves, SAVES);
+    // The graded list is this list: a new save step stops here until it is decided.
+    const graded = JSON.parse(summarizer.match(/const SAVE_STEPS = (\[[^\]]*\]);/)[1]);
+    assert.deepEqual([...graded].sort(), saves);
     const codes = [
         ...literals.filter((code) => !code.includes("{name}")).map((code) => code.replace(/\{[a-z_]*\}/g, "7")),
         ...steps.flatMap((step) => outcomes.map((outcome) => `shutdown.${step}.${outcome}`)),

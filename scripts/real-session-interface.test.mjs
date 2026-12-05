@@ -49,6 +49,7 @@ const records = [];
 const record = (kind, data = {}) => records.push({ kind, ...data });
 const state = { renameTargets: scenario.renameTargets ?? [] };
 const readState = () => state;
+const writeState = (patch) => Object.assign(state, patch);
 const required = () => ${JSON.stringify(checkout)};
 const assertPlayerAlive = () => {};
 async function waitFor(pred, timeoutMs, stepMs = 500) {
@@ -63,7 +64,7 @@ const app = {
     first: { speaker_id: "0", label: scenario.firstLabel ?? "Speaker 1", state: scenario.firstState ?? "anonymous", spans: 9 },
     second: { speaker_id: "1", label: "Speaker 2", state: "anonymous", spans: 4 },
     linked: false, undo: false, renaming: false, status: "", alert: false, drawer: false, focus: null,
-    revealed: false, links: 0, undos: 0, saves: 0, closes: 0,
+    revealed: false, links: 0, undos: 0, saves: 0, closes: 0, wrongClicks: 0, reread: false, typed: "",
 };
 const restartedAt = clock + (scenario.restartAfterMs ?? 3000);
 const restarted = () => clock >= restartedAt;
@@ -76,25 +77,36 @@ function rows() {
     const list = ['<div data-segment-id="a"><span class="ag-label">' + named + '</span></div>',
         '<div data-segment-id="b"><span class="ag-label">' + (app.links && scenario.linkTakesOldRow ? "Speaker 9" : named) + '</span></div>'];
     if (restarted() && !scenario.noMarker) list.push('<p data-testid="speaker-restart-marker">restart</p>');
-    if (restarted() && !scenario.noRowsAfter && !scenario.oneSpeaker) {
+    const gone = scenario.rowsLeaveAfter !== undefined && app.links + app.undos >= scenario.rowsLeaveAfter;
+    if (restarted() && !scenario.noRowsAfter && !scenario.oneSpeaker && !gone) {
         list.push('<div data-segment-id="c"><span class="ag-label">' + after + '</span></div>',
             '<div data-segment-id="d"><span class="ag-label">' + after + '</span></div>');
     }
+    // Rows that arrive during the steps. They are not the tracked ones.
+    for (const [id, from, label] of scenario.arriving ?? []) {
+        if (app.links + app.undos >= from) list.push('<div data-segment-id="' + id + '"><span class="ag-label">' + label + '</span></div>');
+    }
     return list.join("");
 }
+const quickButton = (name, does = "link") =>
+    '<button data-testid="speaker-quick-link" data-do="' + does + '" aria-label="' + esc(name) + '">Same as</button>';
 function card(c, quick) {
     const renaming = app.renaming && c === app.first;
+    const gone = scenario.linkGoneAtClick && app.reread;
     return '<li data-cluster-key="' + key(c) + '" tabindex="-1" aria-label="' + c.label + '">' +
         (renaming ? '<input aria-label="New name"><button data-do="save">Save name</button>'
             : scenario.noRenameButton ? "" : '<button data-do="rename">Rename</button>') +
-        (quick ? '<button data-testid="speaker-quick-link" data-do="link" aria-label="' + esc(quick) + '">Same as</button>' : "") +
+        (quick && !gone ? quickButton(quick) + (scenario.twinButton && app.reread ? quickButton(quick, "wrong") : "") : "") +
         "</li>";
 }
+// A speaker the panel adds above the others when it reads its list again.
+const newcomer = () => '<li data-cluster-key="deepgram:timeline:7" tabindex="-1" aria-label="Speaker 7">' +
+    '<button data-do="wrong">Rename</button>' + quickButton("Same as " + app.first.label + ": link Speaker 7", "wrong") + "</li>";
 function render() {
     const pinned = !scenario.drawer;
     const open = pinned || app.drawer;
     const offer = restarted() && !scenario.oneSpeaker && !app.linked && app.first.state === "user_confirmed";
-    const cards = (scenario.noSpeakers ? "" : card(app.first, null)) +
+    const cards = (scenario.rereadAtClick && app.reread ? newcomer() : "") + (scenario.noSpeakers ? "" : card(app.first, null)) +
         (restarted() && !scenario.oneSpeaker && !app.linked
             ? card(app.second, offer ? "Same as " + app.first.label + ": link " + app.second.label : null) : "");
     const panel = '<section aria-label="Speaker identity" tabindex="-1">' +
@@ -110,7 +122,7 @@ function render() {
             (earlierHidden ? '<div data-testid="transcript-window-notice"><button data-do="earlier">Show 3 earlier segments</button></div>' : "") +
             '<div role="log">' + (reviewRows ?? shownReview.rows) + "</div></div>"
         : (open ? panel : "") +
-            (pinned ? "" : '<div class="shell-drawer-trigger shell-drawer-trigger--aside"><button aria-label="Speakers" data-do="open"></button></div>') +
+            (pinned || scenario.noTrigger ? "" : '<div class="shell-drawer-trigger shell-drawer-trigger--aside"><button aria-label="Speakers" data-do="open"></button></div>') +
             (app.drawer ? '<button aria-label="Close speakers panel" data-do="close"></button>' : "") +
             '<div role="log">' + rows() + "</div>";
     if (app.focus) document.querySelector(app.focus)?.focus();
@@ -119,9 +131,10 @@ function act(what) {
     if (what === "open") app.drawer = true;
     if (what === "close") { app.drawer = false; app.closes++; }
     if (what === "rename") app.renaming = true;
+    if (what === "wrong") app.wrongClicks++;
     if (what === "save") {
         app.saves++;
-        const value = document.querySelector("input").value;
+        const value = app.typed;
         app.renaming = false;
         if (scenario.renameRefused) app.alert = true;
         else Object.assign(app.first, { label: value, state: "user_confirmed" });
@@ -147,16 +160,11 @@ function wrap(find) {
         isDisplayed: async () => Boolean(element()),
         waitForEnabled: async () => {},
         clearValue: async () => { element().value = ""; },
-        setValue: async (value) => { const input = element(); input.value = value; const kept = value; document.querySelector("input").value = kept; app.typed = kept; },
+        setValue: async (value) => { element().value = value; app.typed = value; },
         click: async () => {
             const target = element();
             if (!target) throw new Error("no element");
-            const what = target.getAttribute("data-do");
-            if (what === "save") { app.saves++; app.renaming = false;
-                if (scenario.renameRefused) app.alert = true;
-                else Object.assign(app.first, { label: app.typed, state: "user_confirmed" });
-                return; }
-            act(what);
+            act(target.getAttribute("data-do"));
         },
         $: async (inner) => wrap(() => query(find(), inner)[0] ?? null),
     };
@@ -167,13 +175,19 @@ function query(root, selector) {
     if (byText) return [...root.querySelectorAll("button")].filter((b) => b.textContent === byText[1]);
     return [...root.querySelectorAll(selector)];
 }
+// A click made in the page itself, as the driver's one-call clicks are.
+document.addEventListener("click", (event) => act(event.target.getAttribute("data-do")));
+// The list is read again between two driver calls: before any click by position
+// or in the page, it may differ from what the last read showed.
+const reread = () => { if (restarted()) app.reread = true; };
 const $ = async (selector) => wrap(() => query(document, selector)[0] ?? null);
-const $$ = async (selector) => { render(); return query(document, selector).map((_, i) => wrap(() => query(document, selector)[i])); };
+const $$ = async (selector) => { reread(); render(); return query(document, selector).map((_, i) => wrap(() => query(document, selector)[i])); };
 let reads = 0;
 const browser = {
     execute: async (fn, ...args) => {
         reads++;
         if (scenario.pageFailsFrom && app.links >= scenario.pageFailsFrom) throw new Error("page gone");
+        if (String(fn).includes(".click()")) reread();
         render();
         return fn(...args);
     },
@@ -191,7 +205,7 @@ if (scenario.run === "relink") {
 }
 if (scenario.run === "review") await interfaceStep("review", () => reviewRestart(scenario.name));
 if (scenario.run === "pure") out.value = eval(scenario.expression);
-console.log(JSON.stringify({ ...out, records, app, spentMs: clock - 1000 }));
+console.log(JSON.stringify({ ...out, records, app, state, spentMs: clock - 1000 }));
 process.exit(0);
 `;
 function run(t, scenario) {
@@ -224,14 +238,14 @@ test("a restart marker is not a transcript row", (t) => {
 
 test("the quick link chosen is the one whose speaker has the most rows", (t) => {
     const links = [
-        { index: 0, speaker: "Speaker 2", accessible: "Same as E1 Host: link Speaker 2" },
-        { index: 1, speaker: "Speaker 3", accessible: "Same as E1 Host: link Speaker 3" },
-        { index: 2, speaker: "Speaker 3", accessible: "Same as E1 Guest: link Speaker 3" },
-        { index: 3, speaker: "Speaker 4", accessible: "Same as E1 Hostess: link Speaker 4" },
+        { key: "k0", speaker: "Speaker 2", accessible: "Same as E1 Host: link Speaker 2" },
+        { key: "k1", speaker: "Speaker 3", accessible: "Same as E1 Host: link Speaker 3" },
+        { key: "k2", speaker: "Speaker 3", accessible: "Same as E1 Guest: link Speaker 3" },
+        { key: "k3", speaker: "Speaker 4", accessible: "Same as E1 Hostess: link Speaker 4" },
     ];
     const after = [row("a", "Speaker 3"), row("b", "Speaker 3"), row("c", "Speaker 2"), row("d", "Speaker 4"), row("e", "Speaker 4"), row("f", "Speaker 4")];
     const call = (name) => run(t, { run: "pure", expression: `pickQuickLink(${JSON.stringify(links)}, ${JSON.stringify(after)}, ${JSON.stringify(name)})` }).value;
-    assert.deepEqual([call("E1 Host").index, call("E1 Host").rows], [1, 2]);
+    assert.deepEqual([call("E1 Host").key, call("E1 Host").rows], ["k1", 2]);
     assert.equal(call("Kit Speaker A"), null);
 });
 
@@ -269,13 +283,16 @@ const relink = (t, scenario = {}) => run(t, { run: "relink", name: "E1 Host", ..
 test("link, undo and link again, with what the page showed each time", (t) => {
     const result = relink(t);
     assert.deepEqual(only(result, "reconnectNotice"), { noticeSeen: true, noticeMs: 3000, markerSeen: true, markerMs: 3000, markers: 1 });
-    assert.deepEqual(only(result, "reconnectLink"), { result: "done", labelCategory: "anonymous", speakerRows: 2, rowsBefore: 0,
-        rowsAfter: 2, undoPresent: true, focusAfterLink: "undo", beforeMarkerKept: true });
-    assert.deepEqual(only(result, "reconnectUndo"), { undoGone: true, cardsBefore: 1, cardsAfter: 2, focusAfterUndo: "card", rowsAfter: 0 });
-    assert.deepEqual(only(result, "reconnectRelink"), { result: "done", rowsAfter: 2 });
+    assert.deepEqual(only(result, "reconnectLink"), { result: "done", labelCategory: "anonymous", trackedRows: 2,
+        trackedPresent: 2, trackedNamed: 2, undoPresent: true, focusAfterLink: "undo", beforeMarkerKept: true });
+    assert.deepEqual(only(result, "reconnectUndo"), { undoGone: true, cardBack: true, cardsBefore: 1, cardsAfter: 2,
+        focusAfterUndo: "card", trackedPresent: 2, trackedNamed: 0 });
+    assert.deepEqual(only(result, "reconnectRelink"), { result: "done", trackedPresent: 2, trackedNamed: 2 });
+    // Kept for check c's Notes read, in private state only.
+    assert.equal(result.state.linkedCluster, "deepgram:timeline:1");
     assert.deepEqual([result.app.links, result.app.undos, result.app.linked], [2, 1, true]);
     // No speaker label reaches a record.
-    assert.doesNotMatch(JSON.stringify(result.records), /E1 |Speaker \d/);
+    assert.doesNotMatch(JSON.stringify(result.records), /E1 |Speaker \d|timeline|"[a-d]"/);
 });
 
 test("the drawer is used and closed again when the panel is not pinned", (t) => {
@@ -300,12 +317,13 @@ test("a notice or marker that never comes is recorded as not seen", (t) => {
 
 test("a link that changes no row, or takes the earlier row's name away, is recorded", (t) => {
     const unchanged = only(relink(t, { linkChangesNothing: true }), "reconnectLink");
-    assert.deepEqual([unchanged.rowsBefore, unchanged.rowsAfter], [0, 0]);
+    assert.deepEqual([unchanged.trackedPresent, unchanged.trackedNamed], [2, 0]);
     assert.equal(only(relink(t, { linkTakesOldRow: true }), "reconnectLink").beforeMarkerKept, false);
 });
 
 test("an Undo that reverts nothing leaves the rows named", (t) => {
-    assert.equal(only(relink(t, { undoChangesNothing: true }), "reconnectUndo").rowsAfter, 2);
+    const undo = only(relink(t, { undoChangesNothing: true }), "reconnectUndo");
+    assert.deepEqual([undo.trackedNamed, undo.cardBack], [2, false]);
 });
 
 test("no Undo ends the steps there", (t) => {
@@ -325,6 +343,62 @@ test("a page error is recorded by step and goes no further", (t) => {
     const result = relink(t, { pageFailsFrom: 1, drawer: true });
     assert.deepEqual(only(result, "reconnectInterfaceError"), { step: "link" });
     assert.deepEqual([result.app.drawer, result.app.closes], [false, 1]);
+});
+
+// The steps' own records, graded by the summary with a good review.
+const graded = (t, result) => checkI(t, {
+    reconnectNotice: null, reconnectLink: null, reconnectUndo: null, reconnectRelink: null,
+}, "reconnect", result.records.map((r) => ({ ...r, phase: "live" }))).i.result;
+
+test("rows that arrive during the steps change no verdict", (t) => {
+    // A named row from the other connection's speaker after Undo: counts over
+    // the whole transcript would read as Undo not reverting.
+    const result = relink(t, { arriving: [["e", 1, "Speaker 2"], ["f", 2, "E1 Host"], ["g", 2, "E1 Host"], ["h", 2, "E1 Host"]] });
+    assert.equal(only(result, "reconnectUndo").trackedNamed, 0);
+    assert.equal(graded(t, result), "pass");
+});
+
+test("a new named row does not stand in for the rows the link was about", (t) => {
+    const result = relink(t, { linkChangesNothing: true, arriving: [["e", 1, "E1 Host"]] });
+    assert.deepEqual([only(result, "reconnectLink").trackedPresent, only(result, "reconnectLink").trackedNamed], [2, 0]);
+    assert.equal(graded(t, result), "fail");
+});
+
+for (const [name, rowsLeaveAfter] of [["the link", 1], ["Undo", 2], ["the second link", 3]]) {
+    test(`tracked rows that left the page by ${name} are not measured`, (t) => {
+        const result = relink(t, { rowsLeaveAfter, arriving: [["e", 1, "E1 Host"]] });
+        const step = only(result, ["reconnectLink", "reconnectUndo", "reconnectRelink"][rowsLeaveAfter - 1]);
+        assert.deepEqual([step.trackedPresent, step.trackedNamed], [0, 0]);
+        assert.equal(graded(t, result), "not_testable");
+    });
+}
+
+test("a link with no row of that speaker yet is not measured", (t) => {
+    const result = relink(t, { noRowsAfter: true });
+    assert.equal(only(result, "reconnectLink").trackedRows, 0);
+    assert.equal(graded(t, result), "not_testable");
+});
+
+test("the speaker's own button is clicked after the panel re-reads its list", (t) => {
+    const result = relink(t, { rereadAtClick: true });
+    assert.deepEqual([result.app.wrongClicks, result.app.links], [0, 2]);
+    assert.equal(only(result, "reconnectRelink").result, "done");
+});
+
+for (const [name, scenario] of [["left the page", { linkGoneAtClick: true }], ["reads the same as another", { twinButton: true }]]) {
+    test(`a quick link that ${name} before the click is not clicked`, (t) => {
+        const result = relink(t, scenario);
+        assert.deepEqual(only(result, "reconnectLink"), { result: "link_gone" });
+        assert.deepEqual([result.app.wrongClicks, result.app.links, result.state.linkedCluster ?? null], [0, 0, null]);
+        assert.equal(graded(t, result), "not_testable");
+    });
+}
+
+test("a panel that cannot be opened ends the steps at once", (t) => {
+    const result = relink(t, { drawer: true, noTrigger: true });
+    assert.deepEqual(result.records, [{ kind: "reconnectLink", result: "panel_unavailable" }]);
+    assert.equal(result.spentMs, 0);
+    assert.equal(graded(t, result), "not_testable");
 });
 
 // ── Review after the relaunch ──────────────────────────────────────────────
@@ -351,9 +425,11 @@ test("review: earlier rows are shown until a marker is in the page", (t) => {
 const good = {
     reconnectRename: { renameBeforeReconnect: "done", testName: "run_label" },
     reconnectNotice: { noticeSeen: true, noticeMs: 900, markerSeen: true, markerMs: 800, markers: 1 },
-    reconnectLink: { result: "done", rowsBefore: 0, rowsAfter: 2, undoPresent: true, focusAfterLink: "body", beforeMarkerKept: true },
-    reconnectUndo: { undoGone: true, cardsBefore: 1, cardsAfter: 2, focusAfterUndo: "other", rowsAfter: 0 },
-    reconnectRelink: { result: "done", rowsAfter: 2 },
+    reconnectLink: { result: "done", trackedRows: 2, trackedPresent: 2, trackedNamed: 2, undoPresent: true, focusAfterLink: "body",
+        beforeMarkerKept: true },
+    reconnectUndo: { undoGone: true, cardBack: true, cardsBefore: 1, cardsAfter: 2, focusAfterUndo: "other", trackedPresent: 2,
+        trackedNamed: 0 },
+    reconnectRelink: { result: "done", trackedPresent: 2, trackedNamed: 2 },
     reconnectReview: { markers: 1, namedAfterMarker: 2, presses: 0, textEqual: true, quickLinks: 0, notices: 0 },
 };
 function checkI(t, patch = {}, mode = "reconnect", extra = []) {
@@ -381,19 +457,32 @@ test("check i passes when everything held, whatever the focus did", (t) => {
 for (const [name, patch, expected] of [
     ["the notice was missing", changed("reconnectNotice", { noticeSeen: false }), "fail"],
     ["the marker was missing", changed("reconnectNotice", { markerSeen: false }), "fail"],
-    ["the link changed no row", changed("reconnectLink", { rowsAfter: 0 }), "fail"],
+    ["the link changed no tracked row", changed("reconnectLink", { trackedNamed: 0 }), "fail"],
+    ["the link changed only some tracked rows", changed("reconnectLink", { trackedNamed: 1 }), "fail"],
     ["the earlier row lost the name", changed("reconnectLink", { beforeMarkerKept: false }), "fail"],
     ["no earlier row could be read", changed("reconnectLink", { beforeMarkerKept: null }), "not_testable"],
     ["no Undo was offered", { ...changed("reconnectLink", { undoPresent: false }), reconnectUndo: null, reconnectRelink: null }, "fail"],
-    // One row kept the name: the second link still adds one, so only Undo's rule sees it.
-    ["Undo did not revert", changed("reconnectUndo", { rowsAfter: 1 }), "fail"],
-    ["the second link did not put it back", changed("reconnectRelink", { rowsAfter: 0 }), "fail"],
+    // One row kept the name: only Undo's rows rule sees it.
+    ["Undo did not revert", changed("reconnectUndo", { trackedNamed: 1 }), "fail"],
+    ["the Undo control stayed", changed("reconnectUndo", { undoGone: false }), "fail"],
+    ["the separated speaker's card did not come back", changed("reconnectUndo", { cardBack: false }), "fail"],
+    ["Undo did nothing to the control or the cards", changed("reconnectUndo", { undoGone: false, cardsAfter: 1, cardBack: false }), "fail"],
+    ["the second link did not put it back", changed("reconnectRelink", { trackedNamed: 0 }), "fail"],
+    ["the second link offered no Undo", changed("reconnectRelink", { result: "undo_missing" }), "fail"],
+    ["the second link was not offered", changed("reconnectRelink", { result: "no_quick_link" }), "fail"],
+    ["Undo was never recorded", { reconnectUndo: null, reconnectRelink: null }, "not_testable"],
     ["the review marker text was not equal", changed("reconnectReview", { textEqual: false }), "fail"],
     ["review had no marker", changed("reconnectReview", { markers: 0 }), "fail"],
     ["no named row after the marker in review", changed("reconnectReview", { namedAfterMarker: 0 }), "fail"],
     ["review was not read", { reconnectReview: null }, "not_testable"],
     ["no quick link appeared", { reconnectLink: { result: "no_quick_link" }, reconnectUndo: null, reconnectRelink: null }, "not_measured"],
     ["there was no speaker to name", { reconnectRename: { renameBeforeReconnect: "no_speaker" }, reconnectLink: { result: "no_test_name" } }, "not_measured"],
+    // The app has no earlier speaker to offer, so it can show no notice.
+    ["there was no speaker to name and so no notice", { reconnectRename: { renameBeforeReconnect: "no_speaker" },
+        reconnectNotice: { noticeSeen: false, noticeMs: null, markerSeen: false, markerMs: null, markers: 0 },
+        reconnectLink: { result: "no_test_name" }, reconnectUndo: null, reconnectRelink: null }, "not_measured"],
+    ["the rename was refused and there was no notice", { reconnectRename: { renameBeforeReconnect: "refused" },
+        ...changed("reconnectNotice", { noticeSeen: false }), reconnectLink: { result: "no_test_name" } }, "fail"],
     ["the rename was refused", { reconnectRename: { renameBeforeReconnect: "refused" }, reconnectLink: { result: "no_test_name" } }, "not_testable"],
     ["no quick link and no notice", { ...changed("reconnectNotice", { noticeSeen: false }), reconnectLink: { result: "no_quick_link" } }, "fail"],
     ["the steps never ran", { reconnectNotice: null, reconnectLink: null }, "not_testable"],
@@ -403,6 +492,13 @@ for (const [name, patch, expected] of [
         assert.equal(checkI(t, patch).i.result, expected);
     });
 }
+
+test("notes showing the linked speaker's old label are counted and never graded", (t) => {
+    const sample = { kind: "sample", phase: "live", stage: "post-stop+120s", notesSpeakerRefs: { notesShowingLinkedLabel: 3 } };
+    const { i } = checkI(t, {}, "reconnect", [sample]);
+    assert.deepEqual(i.notesShowingLinkedLabel, { stopPlus120: 3, reload: null });
+    assert.equal(i.result, "pass");
+});
 
 test("check i is not applicable outside the reconnect profile", (t) => {
     for (const mode of ["long", "smoke"]) assert.deepEqual(checkI(t, {}, mode).i, { result: "not_applicable" });
