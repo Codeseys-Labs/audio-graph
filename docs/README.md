@@ -13,6 +13,10 @@ Entry point for all AudioGraph documentation. See the main [`README`](../README.
 - [`adr/0056-pause-credential-v2-with-a-dated-default.md`](adr/0056-pause-credential-v2-with-a-dated-default.md) — accepted ADR: credential v2 is paused, with a dated default of removal.
 - [`designs/provider-architecture.md`](designs/provider-architecture.md) — implemented provider-abstraction design across product modes and pipeline stages.
 - [`designs/provider-refactor.md`](designs/provider-refactor.md) — refactor plan toward that target.
+- [`designs/unified-provider-contract-2026-12-05.md`](designs/unified-provider-contract-2026-12-05.md) — technical specification for unified Rust-native provider contracts across STT, LLM, TTS, System-One, and semantic Embeddings (local and cloud).
+- [`designs/diarization-speaker-separation-pipeline-2026-12-05.md`](designs/diarization-speaker-separation-pipeline-2026-12-05.md) — technical specification for diarization-assisted pipeline configuration and topology-first speaker separation.
+- [`designs/local-hardware-accelerated-inference-2026-12-05.md`](designs/local-hardware-accelerated-inference-2026-12-05.md) — technical specification for local hardware-accelerated inference (`HardwareProbe`, `VramBudget`, dynamic `ggml`/shared `ort`, cross-platform GPU/CPU).
+- [`designs/architecture-critique-and-rust-native-roadmap-2026-12-05.md`](designs/architecture-critique-and-rust-native-roadmap-2026-12-05.md) — whole-application architecture critique, workspace modularization plan, and Rust-native dependency reduction roadmap.
 - [`designs/session-management.md`](designs/session-management.md) — session lifecycle, persistence, recovery.
 - [`MODEL_MANAGEMENT_DESIGN.md`](MODEL_MANAGEMENT_DESIGN.md) — model download, caching, and in-app management.
 - [`SETTINGS_DESIGN.md`](SETTINGS_DESIGN.md) — Settings page architecture and credential storage.
