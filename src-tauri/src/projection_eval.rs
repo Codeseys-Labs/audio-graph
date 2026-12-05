@@ -5,7 +5,10 @@
 //! and future CLI/CI hooks can provide a local patch generator instead of making
 //! paid provider calls.
 
-use crate::projection_scheduler::{ProjectionSchedulerDecision, ProjectionSchedulers};
+use crate::projection_scheduler::{
+    ProjectionSchedulerDecision, ProjectionSchedulers, StaleDiscardPhase, log_stale_discard,
+    stale_discard_reason,
+};
 use crate::projections::{
     DiarizationSpanRevision, MaterializedProjectionState, ProjectionApplyError, ProjectionJob,
     ProjectionKind, ProjectionPatch, SpeakerTimeline, TranscriptEvent, TranscriptLedger,
@@ -466,7 +469,8 @@ fn complete_kind<G>(
                     );
                     metrics.applied_patch_count += 1;
                     schedulers.record_apply_result(&kind, outcome.apply_latency_ms, true);
-                    complete_scheduler_kind(&job, schedulers, ledger, now_ms);
+                    let decision = complete_scheduler_kind(&job, schedulers, ledger, now_ms);
+                    log_offline_stale_discard(&kind, &decision, None);
                 }
                 Err(error) => {
                     record_latency(
@@ -481,28 +485,33 @@ fn complete_kind<G>(
                     );
                     metrics.apply_failure_count += 1;
                     schedulers.record_apply_result(&kind, outcome.apply_latency_ms, false);
-                    let stale_apply = matches!(error, ProjectionApplyError::StaleBasis { .. });
-                    log::debug!(
-                        "Offline projection replay apply failed job_id={} kind={kind:?} stale_apply={stale_apply}: {error:?}",
-                        job.id
-                    );
-                    if stale_apply {
-                        complete_scheduler_kind(&job, schedulers, ledger, now_ms);
+                    if let ProjectionApplyError::StaleBasis { staleness } = &error {
+                        let decision = complete_scheduler_kind(&job, schedulers, ledger, now_ms);
+                        schedulers.record_explicit_stale_discard(&kind, staleness, &decision);
+                        log_offline_stale_discard(
+                            &kind,
+                            &decision,
+                            Some((StaleDiscardPhase::Apply, staleness)),
+                        );
                     } else {
-                        fail_scheduler_kind(&job, schedulers, ledger, now_ms);
+                        log::warn!(
+                            "Offline projection replay apply failed error_code=patch_apply_failed"
+                        );
+                        let decision = fail_scheduler_kind(&job, schedulers, ledger, now_ms);
+                        log_offline_stale_discard(&kind, &decision, None);
                     }
                 }
             }
         }
-        Err(error) => {
+        Err(_) => {
             record_latency(&job, ledger, now_ms, 0, 0, 0, false, latency);
             metrics.generation_failure_count += 1;
             schedulers.record_generation_result(&kind, 0, 0, false);
-            log::debug!(
-                "Offline projection replay generation failed job_id={} kind={kind:?}: {error}",
-                job.id
+            log::warn!(
+                "Offline projection replay generation failed error_code=projection_generation_failed"
             );
-            fail_scheduler_kind(&job, schedulers, ledger, now_ms);
+            let decision = fail_scheduler_kind(&job, schedulers, ledger, now_ms);
+            log_offline_stale_discard(&kind, &decision, None);
         }
     }
 }
@@ -618,6 +627,28 @@ fn basis_latest_received_at_ms(job: &ProjectionJob, ledger: &TranscriptLedger) -
         .iter()
         .map(|event| event.received_at_ms)
         .max()
+}
+
+// Unlike the live runtime, the replay advances queued jobs explicitly via
+// fixture steps. A repair/follow-up decision here is the admission point.
+fn log_offline_stale_discard(
+    kind: &ProjectionKind,
+    decision: &ProjectionSchedulerDecision,
+    explicit: Option<(
+        StaleDiscardPhase,
+        &crate::projections::ProjectionBasisStaleness,
+    )>,
+) {
+    if let Some((phase, staleness)) = stale_discard_reason(decision, explicit) {
+        let handled = matches!(
+            decision,
+            ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { .. }
+                | ProjectionSchedulerDecision::FailedStaleAndStartedRepair { .. }
+                | ProjectionSchedulerDecision::CompletedAndStartedFollowUp { .. }
+                | ProjectionSchedulerDecision::FailedAndStartedFollowUp { .. }
+        );
+        log_stale_discard(kind, phase, &staleness, handled);
+    }
 }
 
 fn complete_scheduler_kind(
