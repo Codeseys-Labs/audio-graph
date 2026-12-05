@@ -120,17 +120,19 @@ bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconn
 
 ### Optional non-default render endpoint
 
-Unset `RS_OUTPUT_ENDPOINT` for the original system-default/ffplay path. To isolate playback and capture on a second virtual output device that is not the system default, set the variable to one or more nonempty, semicolon-separated friendly-name fragments (case-insensitive; all fragments must match). Supply the actual value only in the environment. For example:
+Unset `RS_OUTPUT_ENDPOINT` for the original system-default/ffplay path. To isolate playback and capture on a second virtual output device that is not the system default, use the recommended exact form below. The leading `=` requires the whole friendly name to match, case-insensitively. The fragment form accepts one or more nonempty semicolon-separated fragments, all of which must occur in the name. If the intended device is disabled, a unique fragment match can select another active device. Supply the actual value only in the environment.
 
 ```bash
-export RS_OUTPUT_ENDPOINT='fragment-one;fragment-two'
+export RS_OUTPUT_ENDPOINT='=<full-friendly-name>'
 bash "$KIT/run.sh" preflight
 bash "$KIT/run.sh" smoke
 ```
 
-Preflight and snapshot must each resolve exactly one active render endpoint, not the default, with an exact-id SoundCard render and loopback device. No default-device switch or per-app routing preference is set. The selected endpoint id stays in the private snapshot. The tone and loopback use that exact id; for the podcast, ffmpeg decodes the cut to run-local 48 kHz stereo PCM and a kit-local SoundCard player opens the same endpoint directly. `ffplay` remains the system-default player; it is not used for the explicit route because it does not provide a reliable Windows endpoint-id selector. The temporary PCM is deleted with `download/`. The app must expose one supported `Device` output source whose id exactly matches the snapshot, and its checkbox must be the only one selected. There is no fallback to system-default capture. If validation, tone, capture, or restore fails, stop rather than switching devices.
+Preflight and snapshot must each resolve exactly one active render endpoint, not the default, with an exact-id SoundCard render and loopback device. No default-device switch or per-app routing preference is set. The selected endpoint id stays in the private snapshot. The tone and loopback use that exact id; ffmpeg streams 48 kHz stereo PCM through a pipe to the kit-local SoundCard player on the same endpoint. No decoded file is created, even if the run is killed. `ffplay` remains the system-default player; it is not used for the explicit route because it does not provide a reliable Windows endpoint-id selector. The app must expose one supported `Device` output source whose id exactly matches the snapshot, and its checkbox must be the only one selected. There is no fallback to system-default capture. If validation, tone, capture, or restore fails, stop rather than switching devices.
 
-`audio-before.json`, `audio-lowered.json`, `default-after-live.json` and `audio-restore.json` hold only numeric/boolean state and default identity equality. In explicit mode `default-monitor.json` samples the default endpoint id and state approximately every 0.5 seconds until restore and contains only a count and equality flags; monitor mismatch or failure fails the run wrapper. This does not assert that an arbitrarily short external change between samples was observed. `run.json` records `specific_output`, monitor status and surviving targeted-player count. The actual name and id are never written to public evidence.
+`audio-before.json`, `audio-lowered.json`, `default-after-live.json` and `audio-restore.json` hold only numeric/boolean state and default identity equality. In default mode, lowering the selected endpoint changes the default itself, so `default_state_unchanged` is expected to be false in `audio-lowered.json` and `default-after-live.json` when volume or mute differs from the snapshot. In explicit mode the monitor samples only the multimedia role’s default render device, approximately every 0.5 seconds until restore. It cannot observe changes between samples, to the communications default or to per-application device preferences. The kit’s only device writes are volume and mute on the selected endpoint. A default mismatch fails the wrapper independently of the selected endpoint’s restore. The monitor stops when it loses the shell’s pipe or reaches its two-hour lifetime. The targeted player stops when it loses its driver’s pipe. Each helper allows two seconds to leave a blocked I/O call before terminating its own process. Cleanup gives the monitor a ten-second deadline. `run.json` records `specific_output`, `default_guard_status` for the explicit default check, monitor status and surviving targeted-player count. The actual name and id are never written to public evidence.
+
+In a fresh process there is no live transcript. Both `relaunchRow.saved.lastSegmentSaved` and `relaunchRow.saved.sameOrderWithLive` therefore read false. The saved order can still be compared across processes using the recorded digest.
 
 The podcast remains the default. For check c, `RS_AUDIO_SOURCE=notes_fixture`
 selects prepared two-voice rehearsal audio from `<kit>/audio/notes-fixture.mp3`
@@ -367,9 +369,10 @@ inside "$RUN/data" "$CHECKOUT" && die "data root is inside the checkout"
 DRV="$CHECKOUT/e2e/real-session-$STAMP"
 RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
+PLAYER_STOP=$(cygpath -w "$RUN/private/player-stop")
 note "run directory $RUNW"
 
-STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= MONITOR_PID= MONITOR_STATUS= DRV_FILES=()
+STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DEFAULT_STATUS= MONITOR_PID= MONITOR_STATUS= DRV_FILES=()
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -397,13 +400,21 @@ stop_player() {
   if [[ "$SPECIFIC_OUTPUT" == true ]]; then
     # The targeted player cooperatively stops between PCM blocks. Only a
     # Python process with this run's unique stop-file and helper may be forced.
-    touch "$RUN/private/player-stop"
-    local stopw; stopw=$(cygpath -w "$RUN/private/player-stop")
-    ps1 "\$owned = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$stopw') }); foreach (\$p in \$owned) { Wait-Process -Id \$p.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$stopw') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; Wait-Process -Id \$_.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }" || true
+    touch "$PLAYER_STOP"
+    ps1 "\$owned = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') }); foreach (\$p in \$owned) { Wait-Process -Id \$p.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; Wait-Process -Id \$_.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }" || true
     return
   fi
   pid=$(sed -n 's/.*"playerPid":\([0-9]*\).*/\1/p' "$RUN/private/state.json" 2>/dev/null | tail -1)
   [[ -n "$pid" ]] && ps1 "\$p = Get-Process -Id $pid -ErrorAction SilentlyContinue; if (\$p -and \$p.ProcessName -eq 'ffplay') { Stop-Process -Id $pid -Force; Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue }" || true
+}
+
+wait_monitor() {
+  local pid=$1 deadline=$((SECONDS + 10))
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; return $?; fi
+    sleep 0.1
+  done
+  return 124
 }
 
 cleanup() {
@@ -415,17 +426,21 @@ cleanup() {
   app_close=$(stop_owned_app)
   player_left=$(ps1 '@(Get-Process ffplay -ErrorAction SilentlyContinue).Count')
   if [[ "$SPECIFIC_OUTPUT" == true ]]; then
-    local stopw; stopw=$(cygpath -w "$RUN/private/player-stop")
-    targeted_left=$(ps1 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$stopw') }).Count")
+    targeted_left=$(ps1 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') }).Count")
   fi
   if [[ -f "$RUN/private/endpoint.json" ]]; then
     "$PY" "$KITW\\audio.py" restore "$(cygpath -w "$RUN/private/endpoint.json")" > "$EV/audio-restore.json"
     RESTORE_STATUS=$?
+    if [[ "$SPECIFIC_OUTPUT" == true && "$RESTORE_STATUS" == 0 ]]; then
+      DEFAULT_STATUS=${DEFAULT_STATUS:-0}
+      "$PY" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["default_state_unchanged"] is True else 4)' < "$EV/audio-restore.json" || DEFAULT_STATUS=$?
+    fi
+    [[ "${DEFAULT_STATUS:-0}" == 0 ]] || note "default endpoint changed or could not be verified"
     [[ "$RESTORE_STATUS" == 0 ]] || note "AUDIO NOT RESTORED (exit $RESTORE_STATUS); restore the output device by hand"
   fi
   if [[ -n "$MONITOR_PID" ]]; then
     touch "$RUN/private/monitor-stop"
-    wait "$MONITOR_PID"
+    wait_monitor "$MONITOR_PID"
     MONITOR_STATUS=$?
     [[ "$MONITOR_STATUS" == 0 ]] || note "default endpoint monitor failed or observed a change"
   fi
@@ -435,8 +450,8 @@ cleanup() {
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
-    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$SPECIFIC_OUTPUT" "${MONITOR_STATUS:-null}" "${targeted_left:-null}" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$SPECIFIC_OUTPUT" "${MONITOR_STATUS:-null}" "${DEFAULT_STATUS:-null}" "${targeted_left:-null}" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
   if [[ -f "$EV/metrics.jsonl" ]]; then
@@ -458,7 +473,7 @@ cleanup() {
     [[ "$w" == 0 ]] || note "$p phase finished, but WebdriverIO exited $w (teardown after the app closed); see wdio-$p.log"
   done
   [[ -f "$EV/summary.json" || ! -f "$EV/metrics.jsonl" ]] || { note "summary.json was not written"; exit 1; }
-  for s in "${RESTORE_STATUS:-0}" "${MONITOR_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
+  for s in "${RESTORE_STATUS:-0}" "${MONITOR_STATUS:-0}" "${DEFAULT_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
   [[ "$targeted_left" == null || "$targeted_left" == 0 ]] || exit 1
   exit 0
 }
@@ -508,13 +523,11 @@ else
   AUDIO_SOURCE=downloaded
 fi
 if [[ "$SPECIFIC_OUTPUT" == true ]]; then
-  # Decode once to run-local PCM. SoundCard opens the exact WASAPI render
-  # endpoint directly; ffplay has no reliable per-endpoint Windows switch.
-  PCM="$RUN/download/playback.wav"
-  ffmpeg -v error -n -i "$(cygpath -w "$AUDIO")" -ac 2 -ar 48000 -c:a pcm_s16le "$(cygpath -w "$PCM")" 2>> "$EV/download.log" \
-    || not_started audio_source_unavailable "could not decode the run-local PCM"
-  long_enough "$PCM" || not_started audio_too_short "decoded PCM is too short"
-  AUDIO="$PCM"
+  # Verify the decoded duration before launch without retaining any PCM.
+  decoded_us=$(ffmpeg -nostdin -v error -i "$(cygpath -w "$AUDIO")" -map 0:a:0 -ac 2 -ar 48000 -c:a pcm_s16le \
+    -progress pipe:1 -f null - 2>> "$EV/download.log" | awk -F= '$1=="out_time_us" { us=$2 } END { printf "%.0f\n",us+0 }') \
+    || not_started audio_source_unavailable "could not decode the audio"
+  [[ "$decoded_us" =~ ^[0-9]+$ ]] && (( decoded_us >= NEED_S * 1000000 )) || not_started audio_too_short "decoded PCM is too short"
 fi
 
 # ── Driver files: a new directory in the checkout, never an existing one ───
@@ -529,12 +542,13 @@ done
 SNAPW=$(cygpath -w "$RUN/private/endpoint.json")
 "$PY" "$KITW\\audio.py" snapshot "$SNAPW" > "$EV/audio-before.json" || die "could not read the output endpoint"
 if [[ "$SPECIFIC_OUTPUT" == true ]]; then
-  "$PY" "$KITW\\audio.py" monitor "$SNAPW" "$(cygpath -w "$RUN/private/monitor-stop")" > "$EV/default-monitor.json" &
+  # Bash owns the write end. Coprocess descriptors are closed in other children.
+  coproc { exec "$PY" "$KITW\\audio.py" monitor "$SNAPW" "$(cygpath -w "$RUN/private/monitor-stop")" > "$EV/default-monitor.json"; }
   MONITOR_PID=$!
 fi
 "$PY" "$KITW\\audio.py" lower "$SNAPW" "$RS_MUTE" > "$EV/audio-lowered.json" || die "could not lower the output endpoint"
 if [[ "$SPECIFIC_OUTPUT" == true ]]; then
-  "$PY" "$KITW\\audio.py" tone "$SNAPW" > "$EV/tone.json" &
+  "$PY" "$KITW\\audio.py" tone "$SNAPW" &
 else
   ffplay -v quiet -nodisp -autoexit -f lavfi -i "sine=frequency=440:duration=6" &
 fi
@@ -558,7 +572,7 @@ run_phase() {
   set +e
   env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
     RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
-    RS_PYTHON="$(cygpath -w "$PY")" RS_AUDIO_PY="$KITW\\audio.py" \
+    RS_PYTHON="$(cygpath -w "$PY")" RS_AUDIO_PY="$KITW\\audio.py" RS_PLAYER_STOP="$PLAYER_STOP" \
     RS_FORCE_RECONNECT_AT_MIN="$FORCE_RECONNECT_AT_MIN" \
     bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
   status=$?
@@ -568,7 +582,11 @@ run_phase() {
 STARTED=true
 WDIO_LIVE=$(run_phase live)
 echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
-"$PY" "$KITW\\audio.py" same "$SNAPW" > "$EV/default-after-live.json" || note "the default output device or its guarded state changed during the run"
+"$PY" "$KITW\\audio.py" same "$SNAPW" > "$EV/default-after-live.json" || {
+  same_status=$?
+  [[ "$SPECIFIC_OUTPUT" == true ]] && DEFAULT_STATUS=$same_status
+  note "the default output device or its guarded state changed during the run"
+}
 bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
 
 # ── Phase 2: relaunch on the same data root, read the stored session ───────
@@ -591,7 +609,7 @@ bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-r
   audio.py loopback SECONDS   record default-output loopback, print its level
   audio.py loopback FILE SECONDS  record the selected output's loopback
   audio.py tone FILE          play a six-second tone on the selected output
-  audio.py play FILE WAV STOP  play PCM on that output until STOP exists
+  audio.py play FILE AUDIO STOP  stream decoded audio until STOP or owner-pipe EOF
   audio.py monitor FILE STOP  sample the default endpoint without writing to it
   audio.py enclosure FEED GUID  print the https audio enclosure URL of feed item GUID
 
@@ -631,10 +649,16 @@ def selected_endpoint():
     match = os.environ.get("RS_OUTPUT_ENDPOINT")
     if match is None:
         return default, default, False
-    parts = [p.strip().casefold() for p in match.split(";")]
-    if any(not p for p in parts):
-        fail("invalid_endpoint_match")
-    devices = [d for d in active_render() if all(p in (d.FriendlyName or "").casefold() for p in parts)]
+    if match.startswith("="):
+        name = match[1:].casefold()
+        if not name.strip():
+            fail("invalid_endpoint_match")
+        devices = [d for d in active_render() if (d.FriendlyName or "").casefold() == name]
+    else:
+        parts = [p.strip().casefold() for p in match.split(";")]
+        if any(not p for p in parts):
+            fail("invalid_endpoint_match")
+        devices = [d for d in active_render() if all(p in (d.FriendlyName or "").casefold() for p in parts)]
     if len(devices) != 1:
         fail("endpoint_match_not_unique")
     if devices[0].id == default.id:
@@ -656,7 +680,7 @@ def default_readback(snap):
     now = state(default)
     same = default.id == snap["default_id"]
     return {
-        "default_id_unchanged": same,
+        "default_is_saved": default.id == snap["id"], "default_id_unchanged": same,
         "default_muted": now["muted"], "default_scalar": now["scalar"],
         "default_state_unchanged": same and now == snap["default_state"],
     }
@@ -668,10 +692,16 @@ def apply(dev, scalar, muted, snap, restoring=False):
     vol.SetMute(1 if muted else 0, None)
     now = state(dev)
     ok = now["muted"] == muted and abs(now["scalar"] - scalar) <= 0.005
-    default = default_readback(snap)
-    if snap["specific"]:
+    try:
+        default = default_readback(snap)
+    except Exception:
+        if not restoring:
+            raise
+        # Missing default readback cannot invalidate a successful selected-device restore.
+        default = {"default_is_saved": None, "default_id_unchanged": None, "default_state_unchanged": None}
+    if snap["specific"] and not restoring:
         ok = ok and default["default_id_unchanged"] and default["default_state_unchanged"]
-    print(json.dumps({"ok": ok, **now, "default_is_saved": AudioUtilities.GetSpeakers().id == dev.id, **default}))
+    print(json.dumps({"ok": ok, **now, **default}))
     sys.exit(0 if ok else 2)
 
 
@@ -686,7 +716,33 @@ def soundcard_endpoint(snap, loopback=False):
     return matches[0]
 
 
-def monitor(snap, stop):
+def owner_gone(max_seconds=None):
+    import threading
+
+    gone = threading.Event()
+
+    def watch():
+        try:
+            os.read(0, 1)  # The owner holds stdin open and never writes to it.
+        finally:
+            gone.set()
+
+    def enforce():
+        gone.wait(max_seconds)
+        gone.set()
+        # Allow a normal block boundary and decoder cleanup. A device call
+        # stuck in native I/O cannot keep this dedicated CLI process alive.
+        time.sleep(2)
+        os._exit(4)
+
+    threading.Thread(target=watch, daemon=True).start()
+    threading.Thread(target=enforce, daemon=True).start()
+    return gone
+
+
+def monitor(path, stop):
+    gone = owner_gone(max_seconds=2 * 60 * 60)
+    snap, _ = saved_endpoint(path)
     checks = 0
     id_ok = state_ok = True
     while True:
@@ -696,25 +752,33 @@ def monitor(snap, stop):
         state_ok = state_ok and current["default_state_unchanged"]
         if os.path.exists(stop):
             break
-        time.sleep(0.5)
+        if gone.wait(0.5):
+            fail("monitor_lifetime_ended", 4)
     print(json.dumps({"checks": checks, "default_id_unchanged": id_ok, "default_state_unchanged": state_ok}))
     sys.exit(0 if id_ok and state_ok else 4)
 
 
-def play(snap, wav_path, stop):
-    import wave
+def play(path, audio_path, stop):
+    gone = owner_gone()
+    import subprocess
     import numpy as np
 
+    snap, _ = saved_endpoint(path)
     speaker = soundcard_endpoint(snap)
-    with wave.open(wav_path, "rb") as wav:
-        if (wav.getsampwidth(), wav.getnchannels(), wav.getframerate()) != (2, 2, 48000):
-            fail("unexpected_pcm_format")
-        with speaker.player(samplerate=48000, channels=2, blocksize=4800) as player:
-            while not os.path.exists(stop):
-                raw = wav.readframes(4800)
-                if not raw:
-                    break
-                player.play(np.frombuffer(raw, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768)
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", audio_path, "-map", "0:a:0",
+               "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
+        try:
+            with speaker.player(samplerate=48000, channels=2, blocksize=4800) as player:
+                while not gone.is_set() and not os.path.exists(stop):
+                    raw = decoder.stdout.read(4800 * 4)
+                    if not raw:
+                        if decoder.wait() != 0:
+                            fail("pcm_decode_failed", 2)
+                        break
+                    player.play(np.frombuffer(raw, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768)
+        finally:
+            decoder.kill()
 
 
 def main(argv):
@@ -751,8 +815,7 @@ def main(argv):
         snap, dev = saved_endpoint(argv[2])
         apply(dev, snap["scalar"], snap["muted"], snap, restoring=True)
     elif cmd == "monitor" and len(argv) == 4:
-        snap, _ = saved_endpoint(argv[2])
-        monitor(snap, argv[3])
+        monitor(argv[2], argv[3])
     elif cmd == "tone" and len(argv) == 3:
         import numpy as np
         snap, _ = saved_endpoint(argv[2])
@@ -760,8 +823,7 @@ def main(argv):
         tone = (0.125 * np.sin(2 * np.pi * 440 * np.arange(48000 * 6) / 48000)).astype(np.float32)
         speaker.play(np.column_stack((tone, tone)), samplerate=48000, channels=2, blocksize=4800)
     elif cmd == "play" and len(argv) == 5:
-        snap, _ = saved_endpoint(argv[2])
-        play(snap, argv[3], argv[4])
+        play(argv[2], argv[3], argv[4])
     elif cmd == "enclosure" and len(argv) == 4:
         import xml.etree.ElementTree as ET
 
@@ -1517,13 +1579,14 @@ async function shellReady(): Promise<void> {
 // ── Phase: live ─────────────────────────────────────────────────────────────
 let player: ChildProcess | null = null;
 let specificPlayer = false;
+let playerStopPath: string;
 async function stopPlayer(): Promise<string> {
   if (!player) return "none";
   const p = player;
   player = null;
   if (p.exitCode !== null || p.signalCode !== null) return "already_exited";
   const exited = once(p, "exit");
-  if (specificPlayer) writeFileSync(join(RUN, "private", "player-stop"), "");
+  if (specificPlayer) writeFileSync(playerStopPath, "");
   else p.kill();
   await Promise.race([exited, browser.pause(15000)]);
   return p.exitCode !== null || p.signalCode !== null ? "stopped" : "still_running";
@@ -1629,6 +1692,7 @@ describe(`real session (${PHASE})`, () => {
       const endpoint = JSON.parse(readFileSync(join(RUN, "private", "endpoint.json"), "utf-8")) as { id: string; specific: boolean };
       specificPlayer = endpoint.specific === true;
       if (specificPlayer) {
+        playerStopPath = required("RS_PLAYER_STOP");
         for (const group of await $$('button[aria-expanded="false"]')) {
           if ((await group.getText()).trim().startsWith("Output Devices")) await group.click();
         }
@@ -1660,7 +1724,7 @@ describe(`real session (${PHASE})`, () => {
       // Play, then Start.
       const playbackAt = Date.now();
       player = specificPlayer
-        ? spawn(required("RS_PYTHON"), [required("RS_AUDIO_PY"), "play", join(RUN, "private", "endpoint.json"), required("RS_AUDIO"), join(RUN, "private", "player-stop")], { stdio: "ignore" })
+        ? spawn(required("RS_PYTHON"), [required("RS_AUDIO_PY"), "play", join(RUN, "private", "endpoint.json"), required("RS_AUDIO"), playerStopPath], { stdio: ["pipe", "ignore", "ignore"] })
         : spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
       writeState({ playerPid: player.pid, notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [] });
       await browser.pause(3000);
