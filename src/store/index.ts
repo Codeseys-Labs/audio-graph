@@ -136,7 +136,10 @@ import {
   normalizeRuntimeDiagnostic,
   parseRuntimeDiagnosticAppError,
 } from "../utils/runtimeDiagnostic";
-import { compactSpeakerRevisions } from "../utils/speakerTimeline";
+import {
+  compactSpeakerRevisions,
+  limitLiveSpeakerWindow,
+} from "../utils/speakerTimeline";
 import { createAnswerDraftsSlice } from "./answerDrafts";
 import {
   captureEndedSince,
@@ -2385,7 +2388,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         : existing;
       return {
         ...exitSamplePreviewState(state.samplePreviewActive),
-        diarizationSpanRevisions: [...others.slice(-499), revision],
+        diarizationSpanRevisions: limitLiveSpeakerWindow(
+          [...others, revision],
+          state.transcriptSegments,
+        ),
       };
     }),
   addTurnEvent: (event: TurnLifecycleEvent) =>

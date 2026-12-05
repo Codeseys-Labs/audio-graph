@@ -19,6 +19,7 @@ import type {
   ProjectionPatch,
 } from "../types";
 import { SAFE_INTERNAL_RUNTIME_DIAGNOSTIC } from "../utils/runtimeDiagnostic";
+import { joinSpeakerTimelineToTranscript } from "../utils/speakerTimeline";
 import {
   captureToggle,
   isPipelineStatus,
@@ -32,6 +33,23 @@ import { useAudioGraphStore } from "./index";
  */
 function sentCommands(mock: typeof invoke = invoke): string[] {
   return vi.mocked(mock).mock.calls.map(([cmd]) => cmd);
+}
+
+function speakerRevision(id: number, number: number, label: string) {
+  return {
+    span_id: String(id),
+    provider: "deepgram",
+    timeline_id: "lane",
+    speaker_label: label,
+    start_time: id,
+    end_time: id + 1,
+    is_final: true,
+    stability: "final" as const,
+    revision_number: number,
+    received_at_ms: number,
+    basis_asr_span_ids: [String(id)],
+    basis_transcript_segment_ids: [],
+  };
 }
 
 const RATE_LIMITED_DIAGNOSTIC = {
@@ -1638,33 +1656,19 @@ describe("AudioGraphStore", () => {
 
   it("keeps the first named row after a long merge and rejects stale revisions", () => {
     const add = useAudioGraphStore.getState().addDiarizationSpanRevision;
-    const revision = (id: number, number: number, label: string) => ({
-      span_id: String(id),
-      provider: "deepgram",
-      timeline_id: "lane",
-      speaker_label: label,
-      start_time: id,
-      end_time: id + 1,
-      is_final: true,
-      stability: "final" as const,
-      revision_number: number,
-      received_at_ms: number,
-      basis_asr_span_ids: [String(id)],
-      basis_transcript_segment_ids: [],
-    });
-    add(revision(0, 1, "Speaker 0"));
-    add(revision(0, 2, "Earlier name"));
+    add(speakerRevision(0, 1, "Speaker 0"));
+    add(speakerRevision(0, 2, "Earlier name"));
     for (let id = 1; id < 500; id++) {
-      add(revision(id, 1, id < 250 ? "Speaker 1" : "Speaker 2"));
+      add(speakerRevision(id, 1, id < 250 ? "Speaker 1" : "Speaker 2"));
     }
     // Naming the first cluster revises 249 spans. Merging the second
     // into it revises all 499 spans, without touching the earlier row.
-    for (let id = 1; id < 250; id++) add(revision(id, 2, "Confirmed"));
+    for (let id = 1; id < 250; id++) add(speakerRevision(id, 2, "Confirmed"));
     for (let id = 1; id < 500; id++) {
-      add(revision(id, id < 250 ? 3 : 2, "Confirmed"));
+      add(speakerRevision(id, id < 250 ? 3 : 2, "Confirmed"));
     }
-    add(revision(0, 1, "Stale"));
-    add(revision(0, 2, "Conflicting"));
+    add(speakerRevision(0, 1, "Stale"));
+    add(speakerRevision(0, 2, "Conflicting"));
     const rows = useAudioGraphStore.getState().diarizationSpanRevisions;
     expect(rows).toHaveLength(500);
     expect(rows[0]).toMatchObject({
@@ -1674,10 +1678,59 @@ describe("AudioGraphStore", () => {
     expect(
       rows.slice(1).every((row) => row.speaker_label === "Confirmed"),
     ).toBe(true);
-    add(revision(500, 1, "Speaker 2"));
+    add(speakerRevision(500, 1, "Speaker 2"));
     expect(
       useAudioGraphStore.getState().diarizationSpanRevisions[0].span_id,
     ).toBe("1");
+  });
+
+  it("keeps the attribution for a retained row during a 600-span edit", () => {
+    const row = {
+      id: "600",
+      source_id: "lane",
+      speaker_label: "Speaker 2",
+      speaker_id: "2",
+      text: "",
+      start_time: 600,
+      end_time: 601,
+      confidence: 1,
+    };
+    useAudioGraphStore.setState({
+      transcriptSegments: [row],
+      diarizationSpanRevisions: [],
+    });
+    const add = useAudioGraphStore.getState().addDiarizationSpanRevision;
+    add(speakerRevision(600, 2, "Recent name"));
+    for (let id = 0; id < 600; id++) {
+      add({
+        ...speakerRevision(id, 2, "Earlier name"),
+        identity: {
+          schema_version: 1,
+          cluster_ref: {
+            provider: "deepgram",
+            timeline_id: "lane",
+            speaker_id: "1",
+          },
+          state: "user_confirmed",
+          label_source: "user",
+          binding_id: "binding",
+          binding_revision: 1,
+          evidence: [],
+          batch: {
+            batch_id: "edit",
+            kind: "merge",
+            scope: "entity",
+            index: id,
+            len: 600,
+          },
+        },
+      });
+    }
+    const revisions = useAudioGraphStore.getState().diarizationSpanRevisions;
+    expect(revisions).toHaveLength(500);
+    expect(
+      joinSpeakerTimelineToTranscript([row], revisions)[0].speaker_label,
+    ).toBe("Recent name");
   });
 
   it("resets diarizationSpanRevisions when a loaded session has no speaker log", async () => {
