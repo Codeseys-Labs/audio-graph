@@ -242,6 +242,26 @@ describe("App — SHELL-R7 shell layout tiers (useShellLayout rail/aside drawers
     delete window.matchMedia;
   });
 
+  it.each([
+    1400, 1100,
+  ])("mounts speaker edits only in Capture at %ipx", async (width) => {
+    installMatchMedia(width);
+    render(<App />);
+    await waitForStartupProbeToSettle();
+    const open = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Speakers" }));
+    if (width === 1100) open();
+    expect(screen.getByTestId("speaker-identity-stub")).toBeInTheDocument();
+    if (width === 1100)
+      fireEvent.click(
+        screen.getByRole("button", { name: "Close speakers panel" }),
+      );
+    fireEvent.click(screen.getByRole("tab", { name: /review/i }));
+    if (width === 1100) open();
+    expect(screen.getByTestId("speakers-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("speaker-identity-stub")).toBeNull();
+  });
+
   it("pins the rail and aside inline at the wide tier (>=1280px) with no drawer triggers", async () => {
     installMatchMedia(1400);
     render(<App />);

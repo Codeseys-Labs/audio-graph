@@ -1636,6 +1636,34 @@
     "talkTime": "{{duration}} · {{count}} segments"
   },
   "speakerIdentity": {
+    "reconnect": {
+      "marker": "The speech connection restarted here. Speakers after this point have new numbers. To link them to names you already confirmed, open Speakers.",
+      "reviewMarker": "The speech connection restarted here. Speakers after this point have new numbers.",
+      "title": "Speaker names were not carried over",
+      "body": "The speech connection restarted, so later speech is listed under new speaker numbers. If one of them is someone you already named, link them below.",
+      "hide": "Hide",
+      "hideLabel": "Hide the speaker names notice",
+      "sameAs": "Same as {{name}}",
+      "link": "Same as {{name}}: link {{speaker}}",
+      "linked": "{{speaker}} is now linked to {{name}}.",
+      "undo": "Undo",
+      "undoLabel": "Undo the link between {{speaker}} and {{name}}",
+      "separate": "Separate",
+      "separateLabel": "Separate {{speaker}} from {{name}}",
+      "separated": "{{speaker}} is separate from {{name}} again.",
+      "groupSeparated_one": "{{speaker}} and {{count}} linked speaker are separate from {{name}} again.",
+      "groupSeparated_other": "{{speaker}} and {{count}} linked speakers are separate from {{name}} again.",
+      "errors": {
+        "invalidName": "That name cannot be used. Choose another.",
+        "speaker_session_changed": "This is no longer the current session. Speaker links can be changed only in the current session.",
+        "speaker_cluster_unknown": "That speaker is no longer in this session.",
+        "speaker_not_linked": "That speaker is not linked to a name.",
+        "speaker_edit_not_saved": "The change could not be saved, so nothing was changed. Try again.",
+        "generic": "Could not change this speaker. Try again.",
+        "list": "Could not load the speakers.",
+        "self": "Set your display name first."
+      }
+    },
     "title": "Speaker identity",
     "label": "Speaker identity",
     "empty": "No speaker clusters in this session yet",

@@ -70,6 +70,9 @@ export interface MaterializedSpeakerSpan {
 
 /** Resolved attribution applied to (or available for) a transcript segment. */
 export interface SpeakerAttribution {
+  provider: string;
+  source_id: string | null;
+  connection_number: number;
   speaker_id: string | null;
   speaker_label: string | null;
   /** `span_id` of the winning diarization span that produced this attribution. */
@@ -241,6 +244,9 @@ export function speakerAttributionIndex(
   const winners = winningSpeakerSpans(timeline);
   for (const [id, span] of winners) {
     index.set(id, {
+      provider: span.provider,
+      source_id: span.source_id,
+      connection_number: span.connection_number,
       speaker_id: span.speaker_id,
       speaker_label: span.speaker_label,
       diarization_span_id: span.span_id,
@@ -248,27 +254,6 @@ export function speakerAttributionIndex(
     });
   }
   return index;
-}
-
-/**
- * Resolve the winning speaker attribution for a single transcript segment from
- * a prebuilt attribution index. A segment is matched by its own id (which is the
- * ASR span id) or by its explicit `transcript_segment_id` when present. Returns
- * `null` when the timeline does not attribute this segment.
- */
-function resolveSegmentAttribution(
-  segment: TranscriptSegment,
-  index: Map<string, SpeakerAttribution>,
-  extraKeys: string[] = [],
-): SpeakerAttribution | null {
-  const keys = [segment.id, ...extraKeys].filter((id): id is string =>
-    Boolean(id),
-  );
-  for (const key of keys) {
-    const attribution = index.get(key);
-    if (attribution) return attribution;
-  }
-  return null;
 }
 
 /**
@@ -288,15 +273,44 @@ export function joinSpeakerTimelineToTranscript(
   segments: TranscriptSegment[],
   revisions: DiarizationSpanRevisionEvent[],
 ): TranscriptSegment[] {
-  if (revisions.length === 0) return segments;
-  const timeline = materializeSpeakerTimeline(revisions);
-  if (timeline.length === 0) return segments;
-  const index = speakerAttributionIndex(timeline);
-  if (index.size === 0) return segments;
+  return speakerTranscriptView(segments, revisions).segments;
+}
 
+/** The caller supplies transcript display order. Always use the original span's
+ * connection, including after a merge changes its displayed speaker. */
+export function speakerTranscriptView(
+  segments: TranscriptSegment[],
+  revisions: DiarizationSpanRevisionEvent[],
+  previousMarkers?: ReadonlySet<string>,
+) {
+  const restartRows = new Set<string>();
+  if (revisions.length === 0) return { segments, restartRows };
+  const index = speakerAttributionIndex(materializeSpeakerTimeline(revisions));
+  const connections = new Map<string, number>();
   let changed = false;
   const joined = segments.map((segment) => {
-    const attribution = resolveSegmentAttribution(segment, index);
+    const attribution =
+      index.get(segment.id) ??
+      (segment.transcript_segment_id
+        ? index.get(segment.transcript_segment_id)
+        : undefined);
+    if (attribution?.provider === "deepgram") {
+      const source = attribution.source_id ?? segment.source_id;
+      const previous = connections.get(source);
+      // The preceding row can age out of the live store one update before
+      // its marker does. Keep that observed boundary on its original row.
+      if (
+        attribution.connection_number > 0 &&
+        (previous === undefined
+          ? previousMarkers?.has(segment.id)
+          : attribution.connection_number > previous)
+      )
+        restartRows.add(segment.id);
+      connections.set(
+        source,
+        Math.max(previous ?? 0, attribution.connection_number),
+      );
+    }
     if (!attribution) return segment;
     if (
       attribution.speaker_id === segment.speaker_id &&
@@ -311,5 +325,5 @@ export function joinSpeakerTimelineToTranscript(
       speaker_label: attribution.speaker_label,
     };
   });
-  return changed ? joined : segments;
+  return { segments: changed ? joined : segments, restartRows };
 }
