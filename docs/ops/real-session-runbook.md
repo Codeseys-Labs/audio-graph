@@ -10,7 +10,7 @@ The run drives the real compiled app through its own UI with the embedded Webdri
 - Reports, issues and commits carry no transcript text, no audio and no key material: counts, durations, closed error codes, provider names and pass or fail only. The one file meant to leave the machine is `evidence/summary.json` (section 7).
 - Every path the run writes is derived from one fresh directory under `%TEMP%`, outside the checkout. The only exception is the driver directory inside the checkout (section 5), which the run creates new and removes.
 - The podcast audio comes from the show's public podcast feed, as a podcast app gets it: no YouTube, no browser cookies, no sign-in, no credentials. The first 34 minutes are kept in the kit's `audio\` directory (under `%TEMP%`, outside the checkout) and reused by every run of that kit; the full episode is deleted as soon as it is cut. The audio is never placed in the repository and goes when the kit is deleted.
-- The output device is put back exactly as it was, on the same endpoint, when the run ends.
+- The selected output device is put back exactly as it was, on the same endpoint, when the run ends. With an explicit non-default output, the Windows default endpoint is never changed, lowered or muted by the kit; its id and state are sampled read-only.
 
 ### What the run promises about settings and credentials
 
@@ -116,7 +116,23 @@ bash "$KIT/run.sh" long           # 25-minute capture, about 40 minutes end to e
 bash "$KIT/run.sh" reconnect      # long capture with one forced Deepgram reconnect
 ```
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE` and `RS_AUDIO_SOURCE`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE` and `RS_OUTPUT_ENDPOINT`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The `reconnect` mode needs a test build and a Deepgram streaming route. It requests one socket drop at the first live sample at or after minute 12.
+
+### Optional non-default render endpoint
+
+Unset `RS_OUTPUT_ENDPOINT` for the original system-default/ffplay path. To isolate playback and capture on a second virtual output device that is not the system default, use the recommended exact form below. The leading `=` requires the whole friendly name to match, case-insensitively. The fragment form accepts one or more nonempty semicolon-separated fragments, all of which must occur in the name. If the intended device is disabled, a unique fragment match can select another active device. Supply the actual value only in the environment.
+
+```bash
+export RS_OUTPUT_ENDPOINT='=<full-friendly-name>'
+bash "$KIT/run.sh" preflight
+bash "$KIT/run.sh" smoke
+```
+
+Preflight and snapshot must each resolve exactly one active render endpoint, not the default, with an exact-id SoundCard render and loopback device. No default-device switch or per-app routing preference is set. The selected endpoint id stays in the private snapshot. The tone and loopback use that exact id; ffmpeg streams 48 kHz stereo PCM through a pipe to the kit-local SoundCard player on the same endpoint. No decoded file is created, even if the run is killed. `ffplay` remains the system-default player; it is not used for the explicit route because it does not provide a reliable Windows endpoint-id selector. The app must expose one supported `Device` output source whose id exactly matches the snapshot, and its checkbox must be the only one selected. There is no fallback to system-default capture. If validation, tone, capture, or restore fails, stop rather than switching devices.
+
+`audio-before.json`, `audio-lowered.json`, `default-after-live.json` and `audio-restore.json` hold only numeric/boolean state and default identity equality. In default mode, lowering the selected endpoint changes the default itself, so `default_state_unchanged` is expected to be false in `audio-lowered.json` and `default-after-live.json` when volume or mute differs from the snapshot. In explicit mode the monitor samples only the multimedia role’s default render device, approximately every 0.5 seconds until restore. It cannot observe changes between samples, to the communications default or to per-application device preferences. The kit’s only device writes are volume and mute on the selected endpoint. A default mismatch fails the wrapper independently of the selected endpoint’s restore. The monitor stops when it loses the shell’s pipe or reaches its two-hour lifetime. The targeted player stops when it loses its driver’s pipe. Each helper allows two seconds to leave a blocked I/O call before terminating its own process. Cleanup gives the monitor a ten-second deadline. `run.json` records `specific_output`, `default_guard_status` for the explicit default check, monitor status and surviving targeted-player count. The actual name and id are never written to public evidence.
+
+In a fresh process there is no live transcript. Both `relaunchRow.saved.lastSegmentSaved` and `relaunchRow.saved.sameOrderWithLive` therefore read false. The saved order can still be compared across processes using the recorded digest.
 
 The podcast remains the default. For check c, `RS_AUDIO_SOURCE=notes_fixture`
 selects prepared two-voice rehearsal audio from `<kit>/audio/notes-fixture.mp3`
@@ -149,10 +165,10 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 3. **Before anything changes.** Records the real-root fingerprint and the settings-file metadata, then installs the cleanup handler (step 9) for exit, Ctrl+C and termination.
 4. **Audio.** Reuses `<kit>\audio\podcast-first-34min.mp3` if it exists and is at least the capture length plus 2 minutes long. Otherwise it fetches the feed `https://api.substack.com/feed/podcast/69345.rss` with `curl` (https only, redirects followed only to https, no cookies) into `download\`, finds the item whose guid is `substack:post:176425744` (the Dwarkesh Patel episode with Andrej Karpathy, two speakers), downloads its `audio/` enclosure, cuts the first 34 minutes to a partial file in the kit, checks that it holds the full 34 minutes (whatever the mode, since later long runs reuse it), and only then moves it into place. Any failure here ends the run as not started (section 4). E1 played the YouTube copy of the same episode, so later runs hear the same conversation but not byte-identical audio.
 5. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
-6. **Output device.** Saves the default output endpoint's id, mute bit and volume to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
+6. **Output device.** Saves the selected output endpoint's id, mute bit and volume, and the default endpoint state to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback from that endpoint, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
 7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the app log in place (section 7).
 8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
-9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player by its recorded PID, only if that PID is an `ffplay` process, and waits for it; closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute) and reads it back, warning loudly if that fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
+9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player and waits for it (default: recorded PID of an `ffplay` process; explicit: private stop file, then only an owned helper process matching that run); closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute), reads it back, and ends the optional default-state monitor, warning loudly if either fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
 
 ## 6. What the driver does
 
@@ -162,9 +178,9 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
 1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
-3. Calls `list_audio_sources`; requires exactly one source whose type is exactly `SystemDefault` and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row.
-4. Starts `ffplay` on the cut audio, waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
-5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts).
+3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
+4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit), waits 3 s, clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s).
+5. Every 15 s (smoke) or 20 s (long), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states, projection scheduler counters, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
 6. From 1.5 min (smoke) or 8 min (long), as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
 7. At the capture length, clicks **Stop** and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
@@ -290,7 +306,7 @@ inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
 [[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
-  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE ]] || die "$v is set; the run derives every path itself, unset it"
+  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE || "$v" == RS_OUTPUT_ENDPOINT ]] || die "$v is set; the run derives every path itself, unset it"
 done
 RS_MUTE=${RS_MUTE:-1}
 [[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
@@ -313,6 +329,11 @@ done
 PY="$KIT/venv/Scripts/python.exe"
 [[ -x "$PY" ]] || die "kit venv missing; see the runbook's kit step"
 "$PY" -c "import pycaw.pycaw, soundcard, numpy" || die "kit venv lacks pycaw, soundcard or numpy"
+SPECIFIC_OUTPUT=false
+if [[ -n "${RS_OUTPUT_ENDPOINT+x}" ]]; then
+  SPECIFIC_OUTPUT=true
+  "$PY" "$KITW\\audio.py" validate || die "specific render endpoint validation failed"
+fi
 APP="$CHECKOUT/src-tauri/target/release/audio-graph.exe"
 [[ -f "$APP" ]] || die "build the app first (runbook section 2)"
 APPW=$(cygpath -w -l "$APP")
@@ -348,9 +369,10 @@ inside "$RUN/data" "$CHECKOUT" && die "data root is inside the checkout"
 DRV="$CHECKOUT/e2e/real-session-$STAMP"
 RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
+PLAYER_STOP=$(cygpath -w "$RUN/private/player-stop")
 note "run directory $RUNW"
 
-STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DRV_FILES=()
+STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DEFAULT_STATUS= MONITOR_PID= MONITOR_STATUS= DRV_FILES=()
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -375,22 +397,52 @@ stop_owned_app() {
 phase_done() { grep -q "\"kind\":\"done\",\"phase\":\"$1\"" "$EV/metrics.jsonl" 2>/dev/null; }
 stop_player() {
   local pid
+  if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+    # The targeted player cooperatively stops between PCM blocks. Only a
+    # Python process with this run's unique stop-file and helper may be forced.
+    touch "$PLAYER_STOP"
+    ps1 "\$owned = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') }); foreach (\$p in \$owned) { Wait-Process -Id \$p.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force; Wait-Process -Id \$_.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }" || true
+    return
+  fi
   pid=$(sed -n 's/.*"playerPid":\([0-9]*\).*/\1/p' "$RUN/private/state.json" 2>/dev/null | tail -1)
   [[ -n "$pid" ]] && ps1 "\$p = Get-Process -Id $pid -ErrorAction SilentlyContinue; if (\$p -and \$p.ProcessName -eq 'ffplay') { Stop-Process -Id $pid -Force; Wait-Process -Id $pid -Timeout 15 -ErrorAction SilentlyContinue }" || true
 }
 
+wait_monitor() {
+  local pid=$1 deadline=$((SECONDS + 10))
+  while (( SECONDS < deadline )); do
+    if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; return $?; fi
+    sleep 0.1
+  done
+  return 124
+}
+
 cleanup() {
-  local status=$? app_close player_left
+  local status=$? app_close player_left targeted_left=null
   set +e
   trap - EXIT INT TERM
   [[ -n "$TONE_PID" ]] && { kill "$TONE_PID" 2>/dev/null; wait "$TONE_PID" 2>/dev/null; }
   stop_player
   app_close=$(stop_owned_app)
   player_left=$(ps1 '@(Get-Process ffplay -ErrorAction SilentlyContinue).Count')
+  if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+    targeted_left=$(ps1 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$KITW\\audio.py') -and \$_.CommandLine.Contains('$PLAYER_STOP') }).Count")
+  fi
   if [[ -f "$RUN/private/endpoint.json" ]]; then
     "$PY" "$KITW\\audio.py" restore "$(cygpath -w "$RUN/private/endpoint.json")" > "$EV/audio-restore.json"
     RESTORE_STATUS=$?
+    if [[ "$SPECIFIC_OUTPUT" == true && "$RESTORE_STATUS" == 0 ]]; then
+      DEFAULT_STATUS=${DEFAULT_STATUS:-0}
+      "$PY" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["default_state_unchanged"] is True else 4)' < "$EV/audio-restore.json" || DEFAULT_STATUS=$?
+    fi
+    [[ "${DEFAULT_STATUS:-0}" == 0 ]] || note "default endpoint changed or could not be verified"
     [[ "$RESTORE_STATUS" == 0 ]] || note "AUDIO NOT RESTORED (exit $RESTORE_STATUS); restore the output device by hand"
+  fi
+  if [[ -n "$MONITOR_PID" ]]; then
+    touch "$RUN/private/monitor-stop"
+    wait_monitor "$MONITOR_PID"
+    MONITOR_STATUS=$?
+    [[ "$MONITOR_STATUS" == 0 ]] || note "default endpoint monitor failed or observed a change"
   fi
   [[ -n "${PARTIAL:-}" ]] && rm -f -- "$PARTIAL"
   for f in "${DRV_FILES[@]}"; do rm -f -- "$f"; done
@@ -398,8 +450,8 @@ cleanup() {
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
-    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+    "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$SPECIFIC_OUTPUT" "${MONITOR_STATUS:-null}" "${DEFAULT_STATUS:-null}" "${targeted_left:-null}" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
     "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
     > "$EV/run.json"
   if [[ -f "$EV/metrics.jsonl" ]]; then
@@ -421,7 +473,8 @@ cleanup() {
     [[ "$w" == 0 ]] || note "$p phase finished, but WebdriverIO exited $w (teardown after the app closed); see wdio-$p.log"
   done
   [[ -f "$EV/summary.json" || ! -f "$EV/metrics.jsonl" ]] || { note "summary.json was not written"; exit 1; }
-  for s in "${RESTORE_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
+  for s in "${RESTORE_STATUS:-0}" "${MONITOR_STATUS:-0}" "${DEFAULT_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
+  [[ "$targeted_left" == null || "$targeted_left" == 0 ]] || exit 1
   exit 0
 }
 FP_BEFORE=$(fingerprint)
@@ -469,6 +522,13 @@ else
   rm -f -- "$RUN/download/episode.mp3"
   AUDIO_SOURCE=downloaded
 fi
+if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+  # Verify the decoded duration before launch without retaining any PCM.
+  decoded_us=$(ffmpeg -nostdin -v error -i "$(cygpath -w "$AUDIO")" -map 0:a:0 -ac 2 -ar 48000 -c:a pcm_s16le \
+    -progress pipe:1 -f null - 2>> "$EV/download.log" | awk -F= '$1=="out_time_us" { us=$2 } END { printf "%.0f\n",us+0 }') \
+    || not_started audio_source_unavailable "could not decode the audio"
+  [[ "$decoded_us" =~ ^[0-9]+$ ]] && (( decoded_us >= NEED_S * 1000000 )) || not_started audio_too_short "decoded PCM is too short"
+fi
 
 # ── Driver files: a new directory in the checkout, never an existing one ───
 mkdir "$DRV" || die "$DRV already exists"
@@ -481,12 +541,26 @@ done
 # ── Audio: snapshot, lower, prove loopback still hears it ──────────────────
 SNAPW=$(cygpath -w "$RUN/private/endpoint.json")
 "$PY" "$KITW\\audio.py" snapshot "$SNAPW" > "$EV/audio-before.json" || die "could not read the output endpoint"
+if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+  # Bash owns the write end. Coprocess descriptors are closed in other children.
+  coproc { exec "$PY" "$KITW\\audio.py" monitor "$SNAPW" "$(cygpath -w "$RUN/private/monitor-stop")" > "$EV/default-monitor.json"; }
+  MONITOR_PID=$!
+fi
 "$PY" "$KITW\\audio.py" lower "$SNAPW" "$RS_MUTE" > "$EV/audio-lowered.json" || die "could not lower the output endpoint"
-ffplay -v quiet -nodisp -autoexit -f lavfi -i "sine=frequency=440:duration=6" &
+if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+  "$PY" "$KITW\\audio.py" tone "$SNAPW" &
+else
+  ffplay -v quiet -nodisp -autoexit -f lavfi -i "sine=frequency=440:duration=6" &
+fi
 TONE_PID=$!
 sleep 1.5
-"$PY" "$KITW\\audio.py" loopback 3 > "$EV/loopback.json" || die "loopback recording failed"
-wait "$TONE_PID" || true
+if [[ "$SPECIFIC_OUTPUT" == true ]]; then
+  "$PY" "$KITW\\audio.py" loopback "$SNAPW" 3 > "$EV/loopback.json" || die "selected endpoint loopback recording failed"
+  wait "$TONE_PID" || die "selected endpoint tone playback failed"
+else
+  "$PY" "$KITW\\audio.py" loopback 3 > "$EV/loopback.json" || die "loopback recording failed"
+  wait "$TONE_PID" || true
+fi
 TONE_PID=
 RMS=$(sed -n 's/.*"rms": \([0-9.]*\).*/\1/p' "$EV/loopback.json")
 awk -v r="$RMS" 'BEGIN { exit !(r >= 0.005) }' \
@@ -498,6 +572,7 @@ run_phase() {
   set +e
   env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
     RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
+    RS_PYTHON="$(cygpath -w "$PY")" RS_AUDIO_PY="$KITW\\audio.py" RS_PLAYER_STOP="$PLAYER_STOP" \
     RS_FORCE_RECONNECT_AT_MIN="$FORCE_RECONNECT_AT_MIN" \
     bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
   status=$?
@@ -507,7 +582,11 @@ run_phase() {
 STARTED=true
 WDIO_LIVE=$(run_phase live)
 echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
-"$PY" "$KITW\\audio.py" same "$SNAPW" > /dev/null || note "the default output device changed during the run"
+"$PY" "$KITW\\audio.py" same "$SNAPW" > "$EV/default-after-live.json" || {
+  same_status=$?
+  [[ "$SPECIFIC_OUTPUT" == true ]] && DEFAULT_STATUS=$same_status
+  note "the default output device or its guarded state changed during the run"
+}
 bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
 
 # ── Phase 2: relaunch on the same data root, read the stored session ───────
@@ -520,13 +599,18 @@ bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-r
 
 <!-- kit: audio.py -->
 ```python
-"""Default-output endpoint helper for the real-session run (#605).
+"""Render-endpoint helper for the real-session run (#605).
 
-  audio.py snapshot FILE      save the default endpoint's id, mute bit and volume
+  audio.py validate           resolve the optional endpoint, without writing
+  audio.py snapshot FILE      save the selected endpoint and default state privately
   audio.py same FILE          exit 0 if the default endpoint is still the saved one
   audio.py lower FILE MUTE    on the saved endpoint: volume 5 %, then mute if MUTE=1
   audio.py restore FILE       on the saved endpoint: saved volume first, then saved mute
   audio.py loopback SECONDS   record default-output loopback, print its level
+  audio.py loopback FILE SECONDS  record the selected output's loopback
+  audio.py tone FILE          play a six-second tone on the selected output
+  audio.py play FILE AUDIO STOP  stream decoded audio until STOP or owner-pipe EOF
+  audio.py monitor FILE STOP  sample the default endpoint without writing to it
   audio.py enclosure FEED GUID  print the https audio enclosure URL of feed item GUID
 
 Prints only booleans and numbers. The endpoint id stays in FILE. Exit codes:
@@ -536,8 +620,10 @@ changed, 5 FILE already exists, 64 usage.
 import json
 import os
 import sys
+import time
 import warnings
 
+from pycaw.constants import DEVICE_STATE, EDataFlow
 from pycaw.pycaw import AudioUtilities
 
 # pycaw warns on every endpoint property it cannot read; those lines carry device pointers, not results.
@@ -549,51 +635,195 @@ def state(dev):
     return {"muted": bool(vol.GetMute()), "scalar": round(float(vol.GetMasterVolumeLevelScalar()), 4)}
 
 
+def fail(reason, status=3):
+    print(json.dumps({"ok": False, "reason": reason}))
+    sys.exit(status)
+
+
+def active_render():
+    return AudioUtilities.GetAllDevices(EDataFlow.eRender.value, DEVICE_STATE.ACTIVE.value)
+
+
+def selected_endpoint():
+    default = AudioUtilities.GetSpeakers()
+    match = os.environ.get("RS_OUTPUT_ENDPOINT")
+    if match is None:
+        return default, default, False
+    if match.startswith("="):
+        name = match[1:].casefold()
+        if not name.strip():
+            fail("invalid_endpoint_match")
+        devices = [d for d in active_render() if (d.FriendlyName or "").casefold() == name]
+    else:
+        parts = [p.strip().casefold() for p in match.split(";")]
+        if any(not p for p in parts):
+            fail("invalid_endpoint_match")
+        devices = [d for d in active_render() if all(p in (d.FriendlyName or "").casefold() for p in parts)]
+    if len(devices) != 1:
+        fail("endpoint_match_not_unique")
+    if devices[0].id == default.id:
+        fail("selected_endpoint_is_default")
+    return devices[0], default, True
+
+
 def saved_endpoint(path):
     with open(path, encoding="utf-8") as f:
         snap = json.load(f)
-    for dev in AudioUtilities.GetAllDevices():
+    for dev in active_render():
         if dev.id == snap["id"]:
             return snap, dev
-    print(json.dumps({"ok": False, "reason": "saved_endpoint_missing"}))
-    sys.exit(3)
+    fail("saved_endpoint_missing")
 
 
-def apply(dev, scalar, muted):
+def default_readback(snap):
+    default = AudioUtilities.GetSpeakers()
+    now = state(default)
+    same = default.id == snap["default_id"]
+    return {
+        "default_is_saved": default.id == snap["id"], "default_id_unchanged": same,
+        "default_muted": now["muted"], "default_scalar": now["scalar"],
+        "default_state_unchanged": same and now == snap["default_state"],
+    }
+
+
+def apply(dev, scalar, muted, snap, restoring=False):
     vol = dev.EndpointVolume
     vol.SetMasterVolumeLevelScalar(scalar, None)
     vol.SetMute(1 if muted else 0, None)
     now = state(dev)
     ok = now["muted"] == muted and abs(now["scalar"] - scalar) <= 0.005
-    print(json.dumps({"ok": ok, **now, "default_is_saved": AudioUtilities.GetSpeakers().id == dev.id}))
+    try:
+        default = default_readback(snap)
+    except Exception:
+        if not restoring:
+            raise
+        # Missing default readback cannot invalidate a successful selected-device restore.
+        default = {"default_is_saved": None, "default_id_unchanged": None, "default_state_unchanged": None}
+    if snap["specific"] and not restoring:
+        ok = ok and default["default_id_unchanged"] and default["default_state_unchanged"]
+    print(json.dumps({"ok": ok, **now, **default}))
     sys.exit(0 if ok else 2)
+
+
+def soundcard_endpoint(snap, loopback=False):
+    import soundcard as sc
+
+    warnings.filterwarnings("ignore")
+    devices = sc.all_microphones(include_loopback=True) if loopback else sc.all_speakers()
+    matches = [d for d in devices if d.id == snap["id"] and (not loopback or d.isloopback)]
+    if len(matches) != 1:
+        fail("soundcard_endpoint_missing")
+    return matches[0]
+
+
+def owner_gone(max_seconds=None):
+    import threading
+
+    gone = threading.Event()
+
+    def watch():
+        try:
+            os.read(0, 1)  # The owner holds stdin open and never writes to it.
+        finally:
+            gone.set()
+
+    def enforce():
+        gone.wait(max_seconds)
+        gone.set()
+        # Allow a normal block boundary and decoder cleanup. A device call
+        # stuck in native I/O cannot keep this dedicated CLI process alive.
+        time.sleep(2)
+        os._exit(4)
+
+    threading.Thread(target=watch, daemon=True).start()
+    threading.Thread(target=enforce, daemon=True).start()
+    return gone
+
+
+def monitor(path, stop):
+    gone = owner_gone(max_seconds=2 * 60 * 60)
+    snap, _ = saved_endpoint(path)
+    checks = 0
+    id_ok = state_ok = True
+    while True:
+        current = default_readback(snap)
+        checks += 1
+        id_ok = id_ok and current["default_id_unchanged"]
+        state_ok = state_ok and current["default_state_unchanged"]
+        if os.path.exists(stop):
+            break
+        if gone.wait(0.5):
+            fail("monitor_lifetime_ended", 4)
+    print(json.dumps({"checks": checks, "default_id_unchanged": id_ok, "default_state_unchanged": state_ok}))
+    sys.exit(0 if id_ok and state_ok else 4)
+
+
+def play(path, audio_path, stop):
+    gone = owner_gone()
+    import subprocess
+    import numpy as np
+
+    snap, _ = saved_endpoint(path)
+    speaker = soundcard_endpoint(snap)
+    command = ["ffmpeg", "-nostdin", "-v", "error", "-i", audio_path, "-map", "0:a:0",
+               "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as decoder:
+        try:
+            with speaker.player(samplerate=48000, channels=2, blocksize=4800) as player:
+                while not gone.is_set() and not os.path.exists(stop):
+                    raw = decoder.stdout.read(4800 * 4)
+                    if not raw:
+                        if decoder.wait() != 0:
+                            fail("pcm_decode_failed", 2)
+                        break
+                    player.play(np.frombuffer(raw, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768)
+        finally:
+            decoder.kill()
 
 
 def main(argv):
     if len(argv) < 2:
         sys.exit(64)
     cmd = argv[1]
-    if cmd == "snapshot" and len(argv) == 3:
+    if cmd == "validate" and len(argv) == 2:
+        dev, default, specific = selected_endpoint()
+        if specific:
+            soundcard_endpoint({"id": dev.id})
+            soundcard_endpoint({"id": dev.id}, loopback=True)
+        print(json.dumps({"ok": True, "specific": specific}))
+    elif cmd == "snapshot" and len(argv) == 3:
         if os.path.exists(argv[2]):
             sys.exit(5)
-        dev = AudioUtilities.GetSpeakers()
-        snap = {"id": dev.id, **state(dev)}
+        dev, default, specific = selected_endpoint()
+        snap = {"id": dev.id, **state(dev), "specific": specific, "default_id": default.id, "default_state": state(default)}
         with open(argv[2], "x", encoding="utf-8") as f:
             json.dump(snap, f)
-        print(json.dumps({"ok": True, "muted": snap["muted"], "scalar": snap["scalar"]}))
+        print(json.dumps({"ok": True, "specific": specific, "muted": snap["muted"], "scalar": snap["scalar"], **default_readback(snap)}))
     elif cmd == "same" and len(argv) == 3:
         snap, dev = saved_endpoint(argv[2])
-        same = AudioUtilities.GetSpeakers().id == dev.id
-        print(json.dumps({"ok": same}))
+        default = default_readback(snap)
+        same = default["default_id_unchanged"] and (not snap["specific"] or default["default_state_unchanged"])
+        print(json.dumps({"ok": same, **default}))
         sys.exit(0 if same else 4)
     elif cmd == "lower" and len(argv) == 4 and argv[3] in ("0", "1"):
         snap, dev = saved_endpoint(argv[2])
-        if AudioUtilities.GetSpeakers().id != dev.id:
+        default = default_readback(snap)
+        if not default["default_id_unchanged"] or (snap["specific"] and (not default["default_state_unchanged"] or AudioUtilities.GetSpeakers().id == dev.id)):
             sys.exit(4)
-        apply(dev, 0.05, argv[3] == "1")
+        apply(dev, 0.05, argv[3] == "1", snap)
     elif cmd == "restore" and len(argv) == 3:
         snap, dev = saved_endpoint(argv[2])
-        apply(dev, snap["scalar"], snap["muted"])
+        apply(dev, snap["scalar"], snap["muted"], snap, restoring=True)
+    elif cmd == "monitor" and len(argv) == 4:
+        monitor(argv[2], argv[3])
+    elif cmd == "tone" and len(argv) == 3:
+        import numpy as np
+        snap, _ = saved_endpoint(argv[2])
+        speaker = soundcard_endpoint(snap)
+        tone = (0.125 * np.sin(2 * np.pi * 440 * np.arange(48000 * 6) / 48000)).astype(np.float32)
+        speaker.play(np.column_stack((tone, tone)), samplerate=48000, channels=2, blocksize=4800)
+    elif cmd == "play" and len(argv) == 5:
+        play(argv[2], argv[3], argv[4])
     elif cmd == "enclosure" and len(argv) == 4:
         import xml.etree.ElementTree as ET
 
@@ -605,16 +835,20 @@ def main(argv):
                     print(url)
                     return
         sys.exit(3)
-    elif cmd == "loopback" and len(argv) == 3:
+    elif cmd == "loopback" and len(argv) in (3, 4):
         import numpy as np
         import soundcard as sc
 
         # soundcard re-enables its own warnings on import; its discontinuity notes are not results.
         warnings.filterwarnings("ignore")
-        speaker = sc.default_speaker()
-        mic = sc.get_microphone(speaker.id, include_loopback=True)
+        if len(argv) == 4:
+            snap, _ = saved_endpoint(argv[2])
+            mic = soundcard_endpoint(snap, loopback=True)
+        else:
+            speaker = sc.default_speaker()
+            mic = sc.get_microphone(speaker.id, include_loopback=True)
         with mic.recorder(samplerate=48000) as rec:
-            data = rec.record(numframes=int(48000 * float(argv[2])))
+            data = rec.record(numframes=int(48000 * float(argv[-1])))
         print(json.dumps({
             "rms": round(float(np.sqrt(np.mean(np.square(data)))), 5),
             "peak": round(float(np.max(np.abs(data))), 4),
@@ -624,7 +858,10 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    try:
+        main(sys.argv)
+    except Exception:
+        fail("audio_operation_failed", 2)
 ```
 
 <!-- kit: wdio.conf.ts -->
@@ -785,7 +1022,7 @@ interface ProbeArgs {
 }
 /** One sample: every IPC read and the DOM, reduced inside the WebView. */
 async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
-  return (await browser.tauri.execute(async ({ core }, a: ProbeArgs) => {
+  const observed = (await browser.tauri.execute(async ({ core }, a: ProbeArgs) => {
     const anon = /^Speaker \d+$/;
     const cat = (l: unknown) =>
       typeof l !== "string" ? "none" : anon.test(l) || a.labels.includes(l) ? l : "other";
@@ -804,6 +1041,37 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
       }
     };
     const out: Record<string, unknown> = {};
+    // Diagnostic-only chronology (the grader still uses backwardStarts).
+    type Row = { id: string; start_time: number; end_time: number; speaker_id?: string; speaker_label?: string };
+    const order = (rows: Row[]) => {
+      let backwardStarts = 0, equalStarts = 0;
+      const ids = new Set<string>();
+      for (let i = 0; i < rows.length; i++) {
+        if (i && rows[i].start_time < rows[i - 1].start_time) backwardStarts++;
+        if (i && rows[i].start_time === rows[i - 1].start_time) equalStarts++;
+        ids.add(rows[i].id);
+      }
+      return { segments: rows.length, backwardStarts, equalStarts, duplicateSegmentIds: rows.length - ids.size,
+        firstStart: rows.length ? Math.min(...rows.map((r) => r.start_time)) : null,
+        lastEnd: rows.length ? Math.max(...rows.map((r) => r.end_time)) : null };
+    };
+    const sockets = (rows: Row[]) => {
+      const first = rows.filter((r) => r.speaker_id && !/:connection-\d+$/.test(r.speaker_id));
+      const replacement = rows.filter((r) => /:connection-\d+$/.test(r.speaker_id ?? ""));
+      const unclassified = rows.filter((r) => !r.speaker_id);
+      const describe = (rs: Row[]) => {
+        const bySpeaker: Record<string, { segments: number; seconds: number }> = {};
+        for (const r of rs) {
+          const label = cat(r.speaker_label ?? r.speaker_id);
+          bySpeaker[label] ??= { segments: 0, seconds: 0 };
+          bySpeaker[label].segments++;
+          bySpeaker[label].seconds += Math.max(0, r.end_time - r.start_time);
+        }
+        for (const v of Object.values(bySpeaker)) v.seconds = Math.round(v.seconds * 1000) / 1000;
+        return { ...order(rs), bySpeaker };
+      };
+      return { first: describe(first), replacement: describe(replacement), unclassified: describe(unclassified) };
+    };
     const tr = await call("get_transcript", {});
     if (tr.error) out.transcript = { error: tr.error };
     else {
@@ -821,16 +1089,23 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
         previousStart = s.start_time;
       }
       for (const v of Object.values(by)) v.seconds = Math.round(v.seconds);
-      out.transcript = { segments: tr.v.length, speakers: Object.keys(by).length, bySpeaker: by, lastEnd, backwardStarts };
-      if (a.checkSaved && a.sessionId) {
-        const saved = await call("load_session_transcript", { sessionId: a.sessionId });
-        out.saved = saved.error
-          ? { error: saved.error }
-          : {
-              segments: saved.v.length,
-              lastEnd: saved.v.reduce((max: number, s: { end_time: number }) => Math.max(max, s.end_time), 0),
-              lastSegmentSaved: tr.v.length > 0 && saved.v.some((s: { id: string }) => s.id === tr.v[tr.v.length - 1].id),
-            };
+      out.transcript = { segments: tr.v.length, speakers: Object.keys(by).length, bySpeaker: by, lastEnd, backwardStarts,
+        chronology: order(tr.v), sockets: sockets(tr.v) };
+    }
+    if (a.checkSaved && a.sessionId) {
+      const saved = await call("load_session_transcript", { sessionId: a.sessionId });
+      if (saved.error) out.saved = { error: saved.error };
+      else {
+        const rows = saved.v as Row[];
+        const live = tr.error ? [] : tr.v as Row[];
+        out.saved = { ...order(rows), lastEnd: rows.reduce((max, s) => Math.max(max, s.end_time), 0), sockets: sockets(rows),
+          lastSegmentSaved: live.length > 0 && rows.some((s) => s.id === live[live.length - 1].id),
+          sameOrderWithLive: live.length > 0 && live.length === rows.length && live.every((s, i) =>
+            s.id === rows[i].id && s.start_time === rows[i].start_time && s.end_time === rows[i].end_time) };
+        // This digest stays private. It includes only row identities and times.
+        const bytes = new TextEncoder().encode(JSON.stringify(rows.map((s) => [s.id, s.start_time, s.end_time])));
+        const digest = await window.crypto.subtle.digest("SHA-256", bytes);
+        out.savedOrderDigest = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
       }
     }
     const g = await call("get_graph_snapshot");
@@ -857,6 +1132,7 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
         stages[k] = { type: /^[A-Z][A-Za-z]+$/.test(p.v[k]?.type ?? "") ? p.v[k].type : "other", count: p.v[k]?.processed_count ?? null };
       }
       stages.transcript_not_saving = typeof p.v.transcript_not_saving === "string" ? p.v.transcript_not_saving : null;
+      stages.transcript_finals_refused = p.v.transcript_finals_refused ?? 0; // omitted by IPC when zero
       out.stages = stages;
     }
     const rt = await call("get_projection_runtime_status_cmd");
@@ -938,6 +1214,13 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
     };
     return out;
   }, args)) as Record<string, unknown>;
+  const digest = observed.savedOrderDigest;
+  delete observed.savedOrderDigest;
+  if (typeof digest === "string") {
+    if (PHASE === "live") writeState({ savedOrderDigest: digest });
+    else observed.sameSavedOrderAsStop = digest === readState().savedOrderDigest;
+  }
+  return observed;
 }
 
 interface ClusterRef { provider: string; timeline_id: string; speaker_id: string }
@@ -1295,13 +1578,16 @@ async function shellReady(): Promise<void> {
 
 // ── Phase: live ─────────────────────────────────────────────────────────────
 let player: ChildProcess | null = null;
+let specificPlayer = false;
+let playerStopPath: string;
 async function stopPlayer(): Promise<string> {
   if (!player) return "none";
   const p = player;
   player = null;
   if (p.exitCode !== null || p.signalCode !== null) return "already_exited";
   const exited = once(p, "exit");
-  p.kill();
+  if (specificPlayer) writeFileSync(playerStopPath, "");
+  else p.kill();
   await Promise.race([exited, browser.pause(15000)]);
   return p.exitCode !== null || p.signalCode !== null ? "stopped" : "still_running";
 }
@@ -1401,16 +1687,31 @@ describe(`real session (${PHASE})`, () => {
       record("route", route);
       if (!route.configured) throw new Error("no configured route on the strip");
 
-      // Exactly one selected source, and it is SystemDefault.
-      const pick = (await browser.tauri.execute(async ({ core }) => {
-        const sources = (await core.invoke("list_audio_sources")) as { name: string; source_type?: { type?: string } }[];
-        const system = sources.filter((s) => s.source_type?.type === "SystemDefault");
-        const rows = Array.from(document.querySelectorAll('[role="checkbox"]')) as { textContent: string | null }[];
-        const matches = system.length === 1 ? rows.map((r, i) => ((r.textContent ?? "").includes(system[0].name) ? i : -1)).filter((i) => i >= 0) : [];
-        return { sources: sources.length, systemSources: system.length, rowIndex: matches.length === 1 ? matches[0] : -1 };
-      })) as { sources: number; systemSources: number; rowIndex: number };
+      // In the optional route, bind the app's Device source to the exact
+      // privately resolved render endpoint id, not a second name match.
+      const endpoint = JSON.parse(readFileSync(join(RUN, "private", "endpoint.json"), "utf-8")) as { id: string; specific: boolean };
+      specificPlayer = endpoint.specific === true;
+      if (specificPlayer) {
+        playerStopPath = required("RS_PLAYER_STOP");
+        for (const group of await $$('button[aria-expanded="false"]')) {
+          if ((await group.getText()).trim().startsWith("Output Devices")) await group.click();
+        }
+      }
+      const pick = (await browser.tauri.execute(async ({ core }, target: string | null) => {
+        const sources = (await core.invoke("list_audio_sources")) as { name: string; source_type?: { type?: string; device_id?: string }; device_kind?: string; capabilities?: { capture_supported?: boolean } }[];
+        const system = sources.filter((s) => target === null ? s.source_type?.type === "SystemDefault" :
+          s.source_type?.type === "Device" && s.source_type.device_id?.toLowerCase() === target.toLowerCase() &&
+          s.device_kind === "Output" && s.capabilities?.capture_supported === true);
+        const rows = Array.from(document.querySelectorAll('[role="checkbox"]')) as { textContent: string | null; querySelectorAll(selector: string): ArrayLike<{ textContent: string | null }> }[];
+        const matches = system.length === 1 ? rows.map((r, i) => {
+          const matched = target === null ? (r.textContent ?? "").includes(system[0].name) :
+            Array.from(r.querySelectorAll("span")).some((span) => span.textContent === system[0].name);
+          return matched ? i : -1;
+        }).filter((i) => i >= 0) : [];
+        return { sources: sources.length, systemSources: system.length, sourceType: target === null ? "SystemDefault" : "Device", rowIndex: matches.length === 1 ? matches[0] : -1 };
+      }, specificPlayer ? endpoint.id : null)) as { sources: number; systemSources: number; sourceType: string; rowIndex: number };
       record("sources", pick);
-      if (pick.rowIndex < 0) throw new Error("expected exactly one SystemDefault source and one matching row");
+      if (pick.rowIndex < 0) throw new Error("expected exactly one supported capture source and one matching row");
       const rows = await $$('[role="checkbox"]');
       if ((await rows[pick.rowIndex].getAttribute("aria-checked")) !== "true") await rows[pick.rowIndex].click();
       const selection = (await browser.execute((i: number) => {
@@ -1418,13 +1719,16 @@ describe(`real session (${PHASE})`, () => {
         return { checked: rs.filter((r) => r.getAttribute("aria-checked") === "true").length, systemChecked: rs[i]?.getAttribute("aria-checked") === "true" };
       }, pick.rowIndex)) as unknown as { checked: number; systemChecked: boolean };
       record("selection", selection);
-      if (selection.checked !== 1 || !selection.systemChecked) throw new Error("SystemDefault must be the only selected source");
+      if (selection.checked !== 1 || !selection.systemChecked) throw new Error("the matched source must be the only selected source");
 
       // Play, then Start.
       const playbackAt = Date.now();
-      player = spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
+      player = specificPlayer
+        ? spawn(required("RS_PYTHON"), [required("RS_AUDIO_PY"), "play", join(RUN, "private", "endpoint.json"), required("RS_AUDIO"), playerStopPath], { stdio: ["pipe", "ignore", "ignore"] })
+        : spawn("ffplay", ["-nodisp", "-autoexit", "-loglevel", "error", required("RS_AUDIO")], { stdio: "ignore" });
       writeState({ playerPid: player.pid, notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [] });
       await browser.pause(3000);
+      if (specificPlayer && player.exitCode !== null) throw new Error("targeted player exited before Start");
       const start = await $('button[aria-label="Start"]');
       await start.waitForEnabled({ timeout: 30000 });
       const startAt = Date.now();
@@ -1494,9 +1798,10 @@ describe(`real session (${PHASE})`, () => {
       const sessionId = readState().sessionId;
       if (typeof sessionId !== "string") throw new Error("no session id from the live phase");
       await shellReady();
-      const s = await probe({ sessionId, labels: LABELS, checkSaved: false });
+      const s = await probe({ sessionId, labels: LABELS, checkSaved: true });
       const notesSpeakerRefs = await notesEvidence(sessionId);
-      record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph, notesSpeakerRefs });
+      record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph, notesSpeakerRefs,
+        saved: s.saved, sameSavedOrderAsStop: s.sameSavedOrderAsStop });
       await reviewLenses(sessionId);
       record("done");
     });
@@ -1537,6 +1842,13 @@ const codes: Record<string, number> = {};
 let firstMs: number | null = null;
 let reconnectAttempts = 0;
 let forcedReconnects = 0;
+let forcedReconnectMs: number | null = null;
+let forcedReconnectLevel: string | null = null;
+let dropDisconnectLevel: string | null = null;
+let firstReplacementResultMs: number | null = null;
+let firstReplacementFinalMs: number | null = null;
+const projectionProblemsBefore: Record<string, number> = {};
+const projectionProblemsAfter: Record<string, number> = {};
 let receiverDisconnects = 0;
 let networkUnreachable = 0;
 const writerKeys = ["references_stored", "speaker_repairs", "clamped_atoms",
@@ -1550,10 +1862,24 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const m = raw.match(LINE);
   if (!m) continue;
   const [, day, time, level, target, msg] = m;
-  firstMs ??= new Date(`${day}T${time}`).getTime();
+  const atMs = new Date(`${day}T${time}`).getTime();
+  firstMs ??= atMs;
   bump(levels, level);
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
-  if (msg === "Deepgram test hook: forced reconnect") forcedReconnects += 1;
+  if (msg === "Deepgram test hook: forced reconnect") {
+    forcedReconnects += 1;
+    forcedReconnectMs ??= atMs;
+    forcedReconnectLevel ??= level;
+  }
+  if (forcedReconnectMs !== null) {
+    if (msg.startsWith("Deepgram session: disconnected")) dropDisconnectLevel ??= level;
+    const interim = msg.startsWith("Deepgram: interim transcript metadata provider=deepgram ");
+    const final = msg.startsWith("Deepgram event receiver: emitted transcript metadata provider=deepgram ");
+    if ((interim || final) && /\bspan_id=\S+:connection-1\s/.test(msg)) {
+      firstReplacementResultMs ??= atMs - forcedReconnectMs;
+      if (final) firstReplacementFinalMs ??= atMs - forcedReconnectMs;
+    }
+  }
   if (/event receiver: disconnected; waiting for reconnect or stop/.test(msg)) receiverDisconnects += 1;
   if (/\bnetwork_unreachable\b/.test(msg)) networkUnreachable += 1;
   if (/(^|::)llm::executor$/.test(target) && msg === "speaker_ref_repair_suspended") repairsSuspended = true;
@@ -1574,6 +1900,11 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   const template = TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
   const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
   bump(problems, `${level} ${target} ${template}${kind ? ` kind=${kind}` : ""}`);
+  if (template === "projection_apply_failed" || template === "projection_generation_failed") {
+    const closedCode = msg.match(/\berror_code=([a-z][a-z0-9_]{1,63})\b/)?.[1] ?? "none";
+    bump(forcedReconnectMs === null ? projectionProblemsBefore : projectionProblemsAfter,
+      `${template} kind=${kind ?? "unknown"} error_code=${closedCode}`);
+  }
   for (const c of msg.matchAll(/\b(error_code|reason)=([a-z][a-z0-9_]{1,63})\b/g)) bump(codes, `${c[1]}=${c[2]}`);
   if (msg === "transcript commit refused code=transcript_final_refused") bump(codes, "code=transcript_final_refused");
 }
@@ -1586,7 +1917,9 @@ const notesWriter = {
   totals: jobsWithDiagnostics > 0 ? writerTotals : null,
   repairsSuspended: repairsSuspended ? true : jobsWithDiagnostics > 0 && jobsWithDiagnostics === notesMovementLines ? false : null,
 };
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter }, null, 2));
+console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
+  forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
+  projectionProblemsBefore, projectionProblemsAfter }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
