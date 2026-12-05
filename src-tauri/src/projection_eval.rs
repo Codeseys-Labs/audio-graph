@@ -276,7 +276,7 @@ where
     let session_id = session_id.into();
     let mut ledger = TranscriptLedger::new(&session_id);
     let mut speaker_timeline = SpeakerTimeline::new(&session_id);
-    let mut schedulers = ProjectionSchedulers::new(&session_id);
+    let mut schedulers = ProjectionSchedulers::for_offline_fixture(&session_id);
     let mut materialized = MaterializedProjectionState::new(&session_id);
     let mut metrics = OfflineProjectionReplayMetrics::default();
     let mut latency = OfflineProjectionLatencyBreakdown::default();

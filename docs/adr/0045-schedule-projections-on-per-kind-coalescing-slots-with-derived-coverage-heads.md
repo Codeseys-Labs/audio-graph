@@ -141,3 +141,27 @@ Decision memo: `docs/agentic-runs/2026-08-20-audio-graph-3b48/decision-memo.md`
 (code-reality and constraint artifacts in the same directory). Seed:
 `audio-graph-3b48`; consumers: `audio-graph-fbca`, `audio-graph-44c1`.
 Retry-counter handoff: ADR-0035/ADR-0036. Surface split: ADR-0030.
+
+## Automatic live projection holdback (#665)
+
+Transcript events are committed and displayed immediately. Automatic Notes
+and Graph jobs select only the longest prefix of eligible finals in the same
+speech order as the acceptance gate, aged at least 4,000 ms from each
+current revision's receipt time. A zero or future receipt time is treated as unknown and old enough. A young final blocks every final behind it.
+The next deadline re-observes the ledger through a Stop-aware timer on the existing async executor, even during silence.
+A held-back final alone is neither an attempt nor an error.
+
+Both Stop Transcription and capture Stop bypass this delay for their
+full-transcript pass once the last producer lease has drained. If a
+producer still owns the final durable tail, a fenced settlement task
+waits for that lease for at most three seconds, matching capture Stop's
+producer drain budget. If the receipt remains unconfirmed, report the tail with a closed code
+and settle the current full durable basis without altering writer recovery.
+Capture Stop uses its already-spent producer drain budget.
+Verified capture startup re-observes even during silence; capture-resume repair bypasses
+the holdback. Historical replay remains unchanged and reads
+accepted patches as before. The prompt accepts a proven append-only tail,
+but resolves only its own basis's covered events. The apply classifier,
+basis representation and hash, and durable event format are unchanged.
+Archived offline evaluation fixtures continue to reproduce their explicit
+scheduling steps; they are not live-clock simulations.

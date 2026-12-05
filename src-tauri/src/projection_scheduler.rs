@@ -11,6 +11,10 @@ use crate::projections::{
     ProjectionPatch, ProjectionPriority, TranscriptLedger,
 };
 
+/// Measurement #665: all 65 arrival gaps were 614-3,026 ms (median 1,447,
+/// p90 2,470); 64 fit 3,000 ms and all 65 fit 4,000 ms.
+pub const PROJECTION_FINAL_HOLDBACK_MS: u64 = 4_000;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProjectionSchedulerConfig {
     /// Current first-token latency estimate for the selected LLM/model.
@@ -378,7 +382,11 @@ pub struct ProjectionScheduler {
     resume_gaps: Vec<String>,
     repair_job: Option<(String, Vec<String>)>,
     pending_basis: Option<ProjectionBasis>,
+    holdback_ms: u64,
+    bypass_holdback: bool,
+    held_repair: bool,
     last_completed_basis: Option<ProjectionBasis>,
+    completed_revisions: std::collections::BTreeSet<(String, u64)>,
     last_failed_basis: Option<ProjectionBasis>,
     // Invariant: meaningful only while `last_failed_basis` is `Some`. Set to
     // 1 on the first failure for a (new) basis, incremented on each
@@ -450,7 +458,11 @@ impl ProjectionScheduler {
             resume_gaps: Vec::new(),
             repair_job: None,
             pending_basis: None,
+            holdback_ms: PROJECTION_FINAL_HOLDBACK_MS,
+            bypass_holdback: false,
+            held_repair: false,
             last_completed_basis: None,
+            completed_revisions: Default::default(),
             last_failed_basis: None,
             failed_attempts: 0,
             deferred_retry_at_ms: None,
@@ -574,12 +586,89 @@ impl ProjectionScheduler {
         }
     }
 
+    fn eligible_basis(&self, ledger: &TranscriptLedger, now_ms: u64) -> ProjectionBasis {
+        if self.bypass_holdback || !self.resume_gaps.is_empty() {
+            ledger.current_projection_basis()
+        } else {
+            ledger.held_projection_basis(now_ms, self.holdback_ms).0
+        }
+    }
+
+    fn set_completed_basis(&mut self, basis: Option<ProjectionBasis>, ledger: &TranscriptLedger) {
+        if self.last_completed_basis != basis {
+            self.completed_revisions.clear();
+        }
+        if let Some(basis) = &basis {
+            // Verbatim tail identities are known even if its compacted prefix
+            // can no longer be reconstructed. Cache proven prefix identities
+            // before any later revision invalidates its digest.
+            self.completed_revisions.extend(
+                basis
+                    .span_revisions
+                    .iter()
+                    .map(|span| (span.span_id.clone(), span.revision_number)),
+            );
+            self.completed_revisions.extend(
+                basis
+                    .resolve_covered_events(&ledger.latest_spans)
+                    .into_iter()
+                    .map(|event| (event.span_id, event.revision_number)),
+            );
+        }
+        self.last_completed_basis = basis;
+    }
+
+    fn already_completed(
+        &self,
+        basis: &ProjectionBasis,
+        ledger: &TranscriptLedger,
+        now_ms: u64,
+    ) -> bool {
+        let Some(completed) = &self.last_completed_basis else {
+            return false;
+        };
+        if completed == basis {
+            return true;
+        }
+        if completed.covered_span_count() <= basis.covered_span_count() {
+            return false;
+        }
+        // Membership alone is proof of "nothing new yet" only while a
+        // younger final really blocks the prefix. A retracted final or
+        // other Revised full basis needs repair even if it is smaller.
+        if self.bypass_holdback
+            || !self.resume_gaps.is_empty()
+            || ledger
+                .held_projection_basis(now_ms, self.holdback_ms)
+                .1
+                .is_none()
+        {
+            return matches!(
+                ledger.classify_basis_currency(completed, None),
+                BasisCurrency::Current | BasisCurrency::AppendOnlyStale(_)
+            );
+        }
+        let candidate = basis.resolve_covered_events(&ledger.latest_spans);
+        if candidate.len() != basis.covered_span_count() {
+            return false;
+        }
+        let proven: std::collections::BTreeSet<_> = completed
+            .resolve_covered_events(&ledger.latest_spans)
+            .into_iter()
+            .map(|event| (event.span_id, event.revision_number))
+            .collect();
+        candidate.into_iter().all(|event| {
+            let identity = (event.span_id, event.revision_number);
+            self.completed_revisions.contains(&identity) || proven.contains(&identity)
+        })
+    }
+
     pub fn observe_ledger(
         &mut self,
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulerDecision {
-        let basis = ledger.current_projection_basis();
+        let basis = self.eligible_basis(ledger, now_ms);
         if basis.span_revisions.is_empty() {
             return ProjectionSchedulerDecision::Idle;
         }
@@ -589,6 +678,12 @@ impl ProjectionScheduler {
         }
 
         if let Some(in_flight) = self.in_flight.as_ref() {
+            if self.pending_basis.is_none()
+                && basis == in_flight.basis
+                && ledger.current_projection_basis() != basis
+            {
+                return ProjectionSchedulerDecision::Idle;
+            }
             let in_flight_age_ms = now_ms.saturating_sub(in_flight.queued_at_ms);
             let queued_span_count = basis.covered_span_count();
             let reason = self.coalescing_reason(in_flight_age_ms, queued_span_count);
@@ -613,6 +708,18 @@ impl ProjectionScheduler {
             };
         }
 
+        if self.already_completed(&basis, ledger, now_ms) {
+            return ProjectionSchedulerDecision::Idle;
+        }
+        if self.last_failed_basis.as_ref().is_some_and(|failed| {
+            failed.covered_span_count() > basis.covered_span_count()
+                && matches!(
+                    ledger.classify_basis_currency(failed, None),
+                    BasisCurrency::Current | BasisCurrency::AppendOnlyStale(_)
+                )
+        }) {
+            return ProjectionSchedulerDecision::Idle;
+        }
         self.observe_idle_basis(basis, now_ms)
     }
 
@@ -671,7 +778,13 @@ impl ProjectionScheduler {
             };
         }
 
-        let job = self.start_job(basis, ProjectionPriority::Realtime, now_ms);
+        let priority = if std::mem::take(&mut self.held_repair) {
+            self.metrics.repair_jobs_started += 1;
+            ProjectionPriority::Replay
+        } else {
+            ProjectionPriority::Realtime
+        };
+        let job = self.start_job(basis, priority, now_ms);
         ProjectionSchedulerDecision::StartJob { job }
     }
 
@@ -695,7 +808,7 @@ impl ProjectionScheduler {
             BasisCurrency::Current => {
                 self.record_job_lag(&completed, now_ms);
                 self.metrics.completed_jobs += 1;
-                self.last_completed_basis = Some(completed.basis);
+                self.set_completed_basis(Some(completed.basis), ledger);
                 // A successful completion clears the failure/pending state
                 // this lane accumulated getting here: `failed_attempts` is
                 // only meaningful while `last_failed_basis` is `Some`, so
@@ -704,10 +817,13 @@ impl ProjectionScheduler {
                 self.failed_attempts = 0;
                 self.last_failed_basis = None;
                 self.pending_since_ms = None;
-                let current_basis = ledger.current_projection_basis();
+                let current_basis = self.eligible_basis(ledger, now_ms);
                 self.pending_basis = None;
                 if current_basis.span_revisions.is_empty()
-                    || self.last_completed_basis.as_ref() == Some(&current_basis)
+                    || self.last_completed_basis.as_ref().is_some_and(|completed| {
+                        completed == &current_basis
+                            || completed.covered_span_count() > current_basis.covered_span_count()
+                    })
                 {
                     ProjectionSchedulerDecision::CompletedCurrent {
                         completed_job_id: completed.id,
@@ -724,19 +840,25 @@ impl ProjectionScheduler {
             BasisCurrency::AppendOnlyStale(_) => {
                 self.record_job_lag(&completed, now_ms);
                 self.metrics.completed_jobs += 1;
-                self.last_completed_basis = Some(completed.basis);
+                self.set_completed_basis(Some(completed.basis), ledger);
                 // Same success-clears-failure-state reasoning as the
                 // `Current` arm above.
                 self.failed_attempts = 0;
                 self.last_failed_basis = None;
                 self.pending_since_ms = None;
                 self.pending_basis = None;
+                let current_basis = self.eligible_basis(ledger, now_ms);
+                if self.last_completed_basis.as_ref().is_some_and(|completed| {
+                    completed == &current_basis
+                        || completed.covered_span_count() > current_basis.covered_span_count()
+                }) || current_basis.span_revisions.is_empty()
+                {
+                    return ProjectionSchedulerDecision::CompletedCurrent {
+                        completed_job_id: completed.id,
+                    };
+                }
                 self.metrics.follow_up_jobs_started += 1;
-                let job = self.start_job(
-                    ledger.current_projection_basis(),
-                    ProjectionPriority::Background,
-                    now_ms,
-                );
+                let job = self.start_job(current_basis, ProjectionPriority::Background, now_ms);
                 ProjectionSchedulerDecision::CompletedAndStartedFollowUp {
                     completed_job_id: completed.id,
                     job,
@@ -751,8 +873,12 @@ impl ProjectionScheduler {
                     .entry(staleness.code().into())
                     .or_default() += 1;
                 self.pending_basis = None;
-                let current_basis = ledger.current_projection_basis();
-                if current_basis.span_revisions.is_empty() {
+                let current_basis = self.eligible_basis(ledger, now_ms);
+                if current_basis.span_revisions.is_empty()
+                    || self.already_completed(&current_basis, ledger, now_ms)
+                {
+                    self.held_repair = !ledger.current_projection_basis().span_revisions.is_empty();
+                    // Keep queue onset until a successful repair (M4).
                     ProjectionSchedulerDecision::DiscardedStaleNoCurrentBasis {
                         discarded_job_id: completed.id,
                         staleness,
@@ -794,7 +920,17 @@ impl ProjectionScheduler {
             .repair_job
             .take()
             .is_some_and(|(id, _)| id == failed.id);
-        match ledger.classify_basis_currency(&failed.basis, None) {
+        let eligible_basis = self.eligible_basis(ledger, now_ms);
+        let currency = ledger.classify_basis_currency(&failed.basis, None);
+        let currency = match currency {
+            BasisCurrency::AppendOnlyStale(_)
+                if eligible_basis.covered_span_count() <= failed.basis.covered_span_count() =>
+            {
+                BasisCurrency::Current
+            }
+            other => other,
+        };
+        match currency {
             BasisCurrency::Current => {
                 if self.last_failed_basis.as_ref() == Some(&failed.basis) {
                     self.failed_attempts = self.failed_attempts.saturating_add(1);
@@ -832,11 +968,7 @@ impl ProjectionScheduler {
             }
             BasisCurrency::AppendOnlyStale(_) => {
                 self.metrics.follow_up_jobs_started += 1;
-                let job = self.start_job(
-                    ledger.current_projection_basis(),
-                    ProjectionPriority::Background,
-                    now_ms,
-                );
+                let job = self.start_job(eligible_basis, ProjectionPriority::Background, now_ms);
                 ProjectionSchedulerDecision::FailedAndStartedFollowUp {
                     failed_job_id: failed.id,
                     job,
@@ -849,8 +981,12 @@ impl ProjectionScheduler {
                     .stale_discards_by_code
                     .entry(staleness.code().into())
                     .or_default() += 1;
-                let current_basis = ledger.current_projection_basis();
-                if current_basis.span_revisions.is_empty() {
+                let current_basis = self.eligible_basis(ledger, now_ms);
+                if current_basis.span_revisions.is_empty()
+                    || self.already_completed(&current_basis, ledger, now_ms)
+                {
+                    self.held_repair = !ledger.current_projection_basis().span_revisions.is_empty();
+                    // Keep queue onset until a successful repair (M4).
                     ProjectionSchedulerDecision::FailedStaleNoCurrentBasis {
                         failed_job_id: failed.id,
                         staleness,
@@ -971,6 +1107,7 @@ impl ProjectionScheduler {
         now_ms: u64,
     ) -> ProjectionJob {
         self.repair_job = None;
+        self.held_repair = false;
         self.next_job_index += 1;
         let job = ProjectionJob {
             id: self.current_job_id(),
@@ -1238,7 +1375,11 @@ pub struct ProjectionSchedulers {
     notes: ProjectionScheduler,
     graph: ProjectionScheduler,
     coverage_check: Option<std::sync::Arc<()>>,
+    holdback_clock: Option<(u64, std::sync::Arc<()>)>,
+    holdback_due_ms: Option<u64>,
+    stop_settlement: Option<std::sync::Arc<()>>,
     observed_while_checking: Option<ProjectionBasis>,
+    resume_stop_basis: Option<ProjectionBasis>,
 }
 
 impl ProjectionSchedulers {
@@ -1249,8 +1390,107 @@ impl ProjectionSchedulers {
             notes: ProjectionScheduler::new(session_id.clone(), ProjectionKind::Notes),
             graph: ProjectionScheduler::new(session_id, ProjectionKind::Graph),
             coverage_check: None,
+            holdback_clock: None,
+            holdback_due_ms: None,
+            stop_settlement: None,
             observed_while_checking: None,
+            resume_stop_basis: None,
         }
+    }
+
+    /// Archived offline evaluation fixtures specify explicit scheduling steps
+    /// rather than a capture clock. Preserve those schedules.
+    pub(crate) fn for_offline_fixture(session_id: impl Into<String>) -> Self {
+        let mut lanes = Self::new(session_id);
+        lanes.notes.holdback_ms = 0;
+        lanes.graph.holdback_ms = 0;
+        lanes
+    }
+
+    fn holdback_deadline(&self, ledger: &TranscriptLedger, now_ms: u64) -> Option<u64> {
+        if self.stop_pass.is_some()
+            || self.coverage_check.is_some()
+            || self.stop_settlement.is_some()
+        {
+            return None;
+        }
+        [&self.notes, &self.graph]
+            .into_iter()
+            .filter(|lane| !lane.bypass_holdback && lane.resume_gaps.is_empty())
+            .filter_map(|lane| ledger.held_projection_basis(now_ms, lane.holdback_ms).1)
+            .min()
+    }
+
+    /// A clock can be superseded by an earlier deadline; only the current
+    /// capture's exact token may re-observe the ledger.
+    pub(crate) fn arm_holdback_clock(&mut self) -> Option<(u64, std::sync::Arc<()>)> {
+        let due = self.holdback_due_ms?;
+        if self
+            .holdback_clock
+            .as_ref()
+            .is_some_and(|(active, _)| *active <= due)
+        {
+            return None;
+        }
+        let token = std::sync::Arc::new(());
+        self.holdback_clock = Some((due, token.clone()));
+        Some((due, token))
+    }
+
+    /// Bound monotonic timer waits even if wall time steps back after reservation.
+    pub(crate) fn reserve_stop_settlement(&mut self) -> std::sync::Arc<()> {
+        let token = std::sync::Arc::new(());
+        self.stop_settlement = Some(token.clone());
+        token
+    }
+
+    pub(crate) fn owns_stop_settlement(&self, token: &std::sync::Arc<()>) -> bool {
+        self.stop_settlement
+            .as_ref()
+            .is_some_and(|active| std::sync::Arc::ptr_eq(active, token))
+    }
+
+    /// The dispatch slot is consumed when Stop takes ownership, not when
+    /// its producer wait or full-basis pass finishes.
+    pub(crate) fn has_active_stop_settlement(&self) -> bool {
+        self.stop_settlement.is_some()
+            || self
+                .stop_pass
+                .as_ref()
+                .is_some_and(|pass| pass.status.contains(&StopCoverage::Pending))
+    }
+
+    pub(crate) fn cancel_stop_settlement(&mut self) {
+        self.stop_settlement = None;
+    }
+
+    pub(crate) fn holdback_wait_limit_ms(&self) -> u64 {
+        self.notes.holdback_ms.max(self.graph.holdback_ms)
+    }
+
+    pub(crate) fn waiting_for_held_repair(&self, kind: &ProjectionKind) -> bool {
+        let lane = match kind {
+            ProjectionKind::Notes => &self.notes,
+            ProjectionKind::Graph => &self.graph,
+        };
+        lane.held_repair && self.holdback_clock.is_some()
+    }
+
+    pub(crate) fn fire_holdback_clock(
+        &mut self,
+        token: &std::sync::Arc<()>,
+        ledger: &TranscriptLedger,
+        now_ms: u64,
+    ) -> Option<ProjectionSchedulersObservation> {
+        if !self
+            .holdback_clock
+            .as_ref()
+            .is_some_and(|(_, active)| std::sync::Arc::ptr_eq(active, token))
+        {
+            return None;
+        }
+        self.holdback_clock = None;
+        Some(self.observe_ledger(ledger, now_ms))
     }
 
     /// Whether a capture's coverage check is outstanding.
@@ -1278,6 +1518,15 @@ impl ProjectionSchedulers {
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulersObservation {
+        self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
+        if self.stop_settlement.is_some() {
+            // The last producer still owns an unconfirmed tail. The Stop
+            // settlement task, not another live observation, owns admission.
+            return ProjectionSchedulersObservation {
+                notes: ProjectionSchedulerDecision::Idle,
+                graph: ProjectionSchedulerDecision::Idle,
+            };
+        }
         if self.coverage_check.is_some() {
             self.observed_while_checking = Some(ledger.current_projection_basis());
             return ProjectionSchedulersObservation {
@@ -1298,8 +1547,18 @@ impl ProjectionSchedulers {
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulerDecision {
-        self.notes
-            .complete_in_flight(expected_job_id, expected_session_id, ledger, now_ms)
+        let decision =
+            self.notes
+                .complete_in_flight(expected_job_id, expected_session_id, ledger, now_ms);
+        if !matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) && self.holdback_clock.is_none()
+            && self.holdback_due_ms.is_none()
+        {
+            self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
+        }
+        decision
     }
 
     pub fn complete_graph_in_flight(
@@ -1309,8 +1568,18 @@ impl ProjectionSchedulers {
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulerDecision {
-        self.graph
-            .complete_in_flight(expected_job_id, expected_session_id, ledger, now_ms)
+        let decision =
+            self.graph
+                .complete_in_flight(expected_job_id, expected_session_id, ledger, now_ms);
+        if !matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) && self.holdback_clock.is_none()
+            && self.holdback_due_ms.is_none()
+        {
+            self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
+        }
+        decision
     }
 
     pub fn fail_notes_in_flight(
@@ -1320,8 +1589,18 @@ impl ProjectionSchedulers {
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulerDecision {
-        self.notes
-            .fail_in_flight(expected_job_id, expected_session_id, ledger, now_ms)
+        let decision =
+            self.notes
+                .fail_in_flight(expected_job_id, expected_session_id, ledger, now_ms);
+        if !matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) && self.holdback_clock.is_none()
+            && self.holdback_due_ms.is_none()
+        {
+            self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
+        }
+        decision
     }
 
     pub fn fail_graph_in_flight(
@@ -1331,8 +1610,18 @@ impl ProjectionSchedulers {
         ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulerDecision {
-        self.graph
-            .fail_in_flight(expected_job_id, expected_session_id, ledger, now_ms)
+        let decision =
+            self.graph
+                .fail_in_flight(expected_job_id, expected_session_id, ledger, now_ms);
+        if !matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) && self.holdback_clock.is_none()
+            && self.holdback_due_ms.is_none()
+        {
+            self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
+        }
+        decision
     }
 
     /// Attribute an explicit refusal to the original gate rather than
@@ -1564,9 +1853,17 @@ impl ProjectionSchedulers {
     pub(crate) fn begin_coverage_check(&mut self) -> std::sync::Arc<()> {
         // A silent resume still owes any tail that the previous Stop was settling.
         // A new transcript observation can replace it during the coverage read.
-        self.observed_while_checking = self.pending_stop_basis();
+        self.cancel_stop_settlement();
+        self.resume_stop_basis = self.pending_stop_basis();
+        self.observed_while_checking = None;
         self.supersede_stop_pass();
         self.stop_pass = None;
+        self.holdback_clock = None;
+        self.holdback_due_ms = None;
+        self.notes.bypass_holdback = false;
+        self.graph.bypass_holdback = false;
+        self.notes.held_repair = false;
+        self.graph.held_repair = false;
         self.clear_orphaned_deferred_retries();
         self.notes.resume_gaps.clear();
         self.graph.resume_gaps.clear();
@@ -1584,8 +1881,11 @@ impl ProjectionSchedulers {
     }
 
     pub(crate) fn cancel_coverage_check(&mut self) {
+        self.holdback_clock = None;
+        self.holdback_due_ms = None;
         self.coverage_check = None;
         self.observed_while_checking = None;
+        self.resume_stop_basis = None;
     }
 
     /// The capture starts only after old workers drain. While the check is
@@ -1596,13 +1896,22 @@ impl ProjectionSchedulers {
         [notes_gaps, graph_gaps]: [Vec<String>; 2],
         verified: bool,
         resume_basis: Option<ProjectionBasis>,
+        ledger: &TranscriptLedger,
         now_ms: u64,
     ) -> ProjectionSchedulersObservation {
         self.coverage_check = None;
+        self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
         let observed = self.observed_while_checking.take();
+        // Failed history verification is an explicit fault, not a silent
+        // holdback. Preserve the existing no-implicit-repair policy unless
+        // a new live observation arrived during verification.
+        if !verified && observed.is_none() {
+            self.holdback_due_ms = None;
+        }
+        let resume_stop_basis = self.resume_stop_basis.take();
         let finish =
             |lane: &mut ProjectionScheduler, head: Option<ProjectionBasis>, gaps: Vec<String>| {
-                lane.last_completed_basis = head;
+                lane.set_completed_basis(head, ledger);
                 lane.resume_gaps = gaps;
                 if !verified {
                     lane.last_failed_basis = None;
@@ -1621,12 +1930,17 @@ impl ProjectionSchedulers {
                 {
                     return lane.take_resume_repair_at_basis(basis.clone(), now_ms);
                 }
-                if let Some(basis) = &observed
+                if let Some(basis) = &resume_stop_basis
                     && !basis.span_revisions.is_empty()
+                    && lane.last_completed_basis.as_ref() != Some(basis)
                 {
-                    return lane.observe_idle_basis(basis.clone(), now_ms);
+                    return lane.observe_idle_basis(ledger.current_projection_basis(), now_ms);
                 }
-                ProjectionSchedulerDecision::Idle
+                if verified || observed.is_some() {
+                    lane.observe_ledger(ledger, now_ms)
+                } else {
+                    ProjectionSchedulerDecision::Idle
+                }
             };
         ProjectionSchedulersObservation {
             notes: finish(&mut self.notes, heads.0, notes_gaps),
@@ -1781,8 +2095,495 @@ mod tests {
             raw_event_ref: None,
             capture_latency_ms: None,
             asr_latency_ms: None,
-            received_at_ms: 1_700_000_000_000 + revision_number,
+            received_at_ms: 0,
         }
+    }
+
+    fn complete_test_jobs(
+        lanes: &mut ProjectionSchedulers,
+        observation: ProjectionSchedulersObservation,
+        ledger: &TranscriptLedger,
+        now_ms: u64,
+    ) {
+        for decision in [observation.notes, observation.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("expected job")
+            };
+            match job.kind {
+                ProjectionKind::Notes => {
+                    lanes.complete_notes_in_flight(&job.id, &job.session_id, ledger, now_ms)
+                }
+                ProjectionKind::Graph => {
+                    lanes.complete_graph_in_flight(&job.id, &job.session_id, ledger, now_ms)
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn holdback_silent_restart_reobserves_overdue_and_rearms_young_finals() {
+        for now in [4000, 6000] {
+            let mut final_row = event("a", 1, "");
+            final_row.received_at_ms = 1000;
+            let ledger = TranscriptLedger::replay("s", [final_row]).unwrap();
+            let mut lanes = ProjectionSchedulers::new("s");
+            assert_eq!(
+                lanes.observe_ledger(&ledger, 1000).notes,
+                ProjectionSchedulerDecision::Idle
+            );
+            let (_, old_token) = lanes.arm_holdback_clock().unwrap();
+            lanes.cancel_coverage_check();
+            lanes.begin_coverage_check();
+            let observation = lanes.finish_coverage_check(
+                (None, None),
+                [vec![], vec![]],
+                true,
+                None,
+                &ledger,
+                now,
+            );
+            assert!(
+                lanes
+                    .fire_holdback_clock(&old_token, &ledger, now)
+                    .is_none()
+            );
+            if now < 5000 {
+                assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+                assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+                let (due, token) = lanes.arm_holdback_clock().unwrap();
+                assert_eq!(due, 5000);
+                let observation = lanes.fire_holdback_clock(&token, &ledger, due).unwrap();
+                complete_test_jobs(&mut lanes, observation, &ledger, due);
+            } else {
+                complete_test_jobs(&mut lanes, observation, &ledger, now);
+            }
+            assert_eq!(lanes.notes().metrics().jobs_started, 1);
+            assert_eq!(lanes.graph().metrics().jobs_started, 1);
+        }
+    }
+
+    #[test]
+    fn holdback_stop_then_start_resets_bypass_for_both_lanes() {
+        let mut row = event("a", 1, "");
+        row.received_at_ms = 1000;
+        let mut ledger = TranscriptLedger::replay("s", [row]).unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        let (_, observation) = lanes.begin_stop_pass(
+            &ledger,
+            1000,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        complete_test_jobs(&mut lanes, observation, &ledger, 1001);
+        let head = ledger.current_projection_basis();
+        lanes.begin_coverage_check();
+        let observation = lanes.finish_coverage_check(
+            (Some(head.clone()), Some(head)),
+            [vec![], vec![]],
+            true,
+            None,
+            &ledger,
+            5000,
+        );
+        assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+        assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+        let mut row = event("b", 2, "");
+        row.received_at_ms = 5001;
+        ledger.apply_event(row).unwrap();
+        let observation = lanes.observe_ledger(&ledger, 5001);
+        assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+        assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+        assert_eq!(lanes.arm_holdback_clock().unwrap().0, 9001);
+    }
+
+    #[test]
+    fn holdback_future_receipt_is_unknown_and_old_enough() {
+        let mut row = event("a", 1, "");
+        row.received_at_ms = 10000;
+        let ledger = TranscriptLedger::replay("s", [row]).unwrap();
+        let (basis, due) = ledger.held_projection_basis(1000, PROJECTION_FINAL_HOLDBACK_MS);
+        assert_eq!(basis, ledger.current_projection_basis());
+        assert_eq!(due, None);
+    }
+
+    #[test]
+    fn holdback_does_not_repeat_completed_prefix_after_revision() {
+        // Also exercise a compacted prior head where the changed row is
+        // inside the opaque prefix; the in-memory verified identities prove
+        // the unchanged ready rows without reconstructing an invalid digest.
+        for count in [3, 9] {
+            let mut ledger = TranscriptLedger::new("s");
+            for i in 0..count {
+                let mut row = event(&format!("a-{i}"), 1, "");
+                row.start_time = i as f64;
+                row.end_time = i as f64 + 0.5;
+                ledger.apply_event(row).unwrap();
+            }
+            let mut lanes = ProjectionSchedulers::new("s");
+            let observation = lanes.observe_ledger(&ledger, 5000);
+            complete_test_jobs(&mut lanes, observation, &ledger, 5001);
+            let mut revision = ledger.latest_spans[1].clone();
+            revision.revision_number += 1;
+            revision.received_at_ms = 6000;
+            ledger.apply_event(revision).unwrap();
+            let observation = lanes.observe_ledger(&ledger, 6000);
+            assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+            assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+            let (due, token) = lanes.arm_holdback_clock().unwrap();
+            assert_eq!(due, 10000);
+            let observation = lanes.fire_holdback_clock(&token, &ledger, due).unwrap();
+            for decision in [&observation.notes, &observation.graph] {
+                let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                    panic!("repair")
+                };
+                assert_eq!(job.basis, ledger.current_projection_basis());
+            }
+            complete_test_jobs(&mut lanes, observation, &ledger, due);
+            assert_eq!(lanes.notes().metrics().jobs_started, 2);
+            assert_eq!(lanes.graph().metrics().jobs_started, 2);
+        }
+    }
+
+    #[test]
+    fn holdback_nonfinal_revision_requires_repair_even_without_young_finals() {
+        for stop_first in [false, true] {
+            let mut ledger = TranscriptLedger::replay(
+                "s",
+                [event("a", 1, ""), event("b", 2, ""), event("c", 3, "")],
+            )
+            .unwrap();
+            let mut lanes = ProjectionSchedulers::new("s");
+            let initial = lanes.observe_ledger(&ledger, 5000);
+            complete_test_jobs(&mut lanes, initial, &ledger, 5001);
+            let mut revised = ledger.latest_spans[2].clone();
+            revised.revision_number += 1;
+            revised.is_final = false;
+            revised.end_of_turn = false;
+            revised.stability = TranscriptEventStability::Partial;
+            ledger.apply_event(revised).unwrap();
+            let mut stop_token = None;
+            let observation = if stop_first {
+                let (token, observation) = lanes.begin_stop_pass(
+                    &ledger,
+                    6000,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                );
+                stop_token = Some(token);
+                observation
+            } else {
+                lanes.observe_ledger(&ledger, 6000)
+            };
+            for decision in [&observation.notes, &observation.graph] {
+                let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                    panic!("retraction needs repair")
+                };
+                assert_eq!(job.basis.covered_span_count(), 2);
+            }
+            complete_test_jobs(&mut lanes, observation, &ledger, 6001);
+            if let Some(token) = stop_token {
+                assert_eq!(
+                    lanes.stop_progress(&token, std::time::Instant::now()),
+                    Some([StopCoverage::Covered; 2])
+                );
+            } else {
+                let (token, _) = lanes.begin_stop_pass(
+                    &ledger,
+                    6002,
+                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                );
+                assert_eq!(
+                    lanes.stop_progress(&token, std::time::Instant::now()),
+                    Some([StopCoverage::Covered; 2])
+                );
+            }
+            assert!(lanes.arm_holdback_clock().is_none());
+        }
+    }
+
+    #[test]
+    fn holdback_covered_identity_includes_revision_before_young_tail() {
+        let mut ledger = TranscriptLedger::replay(
+            "s",
+            [
+                event("a", 1, ""),
+                event("b", 2, ""),
+                event("c", 3, ""),
+                event("d", 4, ""),
+            ],
+        )
+        .unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        let initial = lanes.observe_ledger(&ledger, 5000);
+        complete_test_jobs(&mut lanes, initial, &ledger, 5001);
+        let mut old_revision = ledger.latest_spans[1].clone();
+        old_revision.revision_number += 1;
+        old_revision.received_at_ms = 1000;
+        ledger.apply_event(old_revision).unwrap();
+        let mut young_revision = ledger.latest_spans[3].clone();
+        young_revision.revision_number += 1;
+        young_revision.received_at_ms = 6000;
+        ledger.apply_event(young_revision).unwrap();
+        let observation = lanes.observe_ledger(&ledger, 6000);
+        let expected = ledger
+            .held_projection_basis(6000, PROJECTION_FINAL_HOLDBACK_MS)
+            .0;
+        assert_eq!(expected.covered_span_count(), 3);
+        for decision in [&observation.notes, &observation.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("changed revision needs repair")
+            };
+            assert_eq!(job.basis, expected);
+        }
+        assert_eq!(lanes.arm_holdback_clock().unwrap().0, 10000);
+    }
+
+    #[test]
+    fn holdback_stale_completion_and_failure_wait_for_new_work() {
+        for failed in [false, true] {
+            let mut ledger = TranscriptLedger::replay("s", [event("a", 1, "")]).unwrap();
+            let mut lanes = ProjectionSchedulers::new("s");
+            let observation = lanes.observe_ledger(&ledger, 5000);
+            complete_test_jobs(&mut lanes, observation, &ledger, 5001);
+            ledger.apply_event(event("b", 2, "")).unwrap();
+            let observation = lanes.observe_ledger(&ledger, 5002);
+            let mut revision = event("b", 3, "");
+            revision.start_time = 2.0;
+            revision.end_time = 3.0;
+            revision.received_at_ms = 6000;
+            ledger.apply_event(revision).unwrap();
+            lanes.observe_ledger(&ledger, 6000);
+            for decision in [observation.notes, observation.graph] {
+                let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                    panic!("expected initial follow-up")
+                };
+                let decision = match (job.kind, failed) {
+                    (ProjectionKind::Notes, false) => {
+                        lanes.complete_notes_in_flight(&job.id, &job.session_id, &ledger, 6001)
+                    }
+                    (ProjectionKind::Graph, false) => {
+                        lanes.complete_graph_in_flight(&job.id, &job.session_id, &ledger, 6001)
+                    }
+                    (ProjectionKind::Notes, true) => {
+                        lanes.fail_notes_in_flight(&job.id, &job.session_id, &ledger, 6001)
+                    }
+                    (ProjectionKind::Graph, true) => {
+                        lanes.fail_graph_in_flight(&job.id, &job.session_id, &ledger, 6001)
+                    }
+                };
+                assert!(matches!(
+                    decision,
+                    ProjectionSchedulerDecision::DiscardedStaleNoCurrentBasis { .. }
+                        | ProjectionSchedulerDecision::FailedStaleNoCurrentBasis { .. }
+                ));
+            }
+            for lane in [lanes.notes(), lanes.graph()] {
+                assert!(lane.in_flight_job().is_none());
+                assert_eq!(lane.telemetry_at(6001).oldest_pending_since_ms, Some(5002));
+            }
+            let (due, token) = lanes.arm_holdback_clock().unwrap();
+            assert_eq!(due, 10000);
+            let observation = lanes.fire_holdback_clock(&token, &ledger, due).unwrap();
+            complete_test_jobs(&mut lanes, observation, &ledger, due);
+            for lane in [lanes.notes(), lanes.graph()] {
+                assert_eq!(lane.metrics().jobs_started, 3);
+                assert_eq!(lane.metrics().repair_jobs_started, 1);
+                assert_eq!(lane.telemetry_at(due).oldest_pending_since_ms, None);
+            }
+        }
+    }
+
+    #[test]
+    fn holdback_absorbs_late_insertion_and_wakes_once_without_input() {
+        let mut later = event("b", 1, "");
+        later.start_time = 2.0;
+        later.end_time = 3.0;
+        later.received_at_ms = 1000;
+        let mut earlier = event("a", 1, "");
+        earlier.received_at_ms = 3000;
+        let mut ledger = TranscriptLedger::replay("s", [later]).unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        assert_eq!(
+            lanes.observe_ledger(&ledger, 1000).notes,
+            ProjectionSchedulerDecision::Idle
+        );
+        for telemetry in [
+            lanes.notes().telemetry_at(1000),
+            lanes.graph().telemetry_at(1000),
+        ] {
+            assert_eq!(telemetry.in_flight_job_id, None);
+            assert_eq!(telemetry.pending_span_count, 0);
+            assert_eq!(telemetry.oldest_pending_since_ms, None);
+            assert_eq!(telemetry.failed_attempts, 0);
+            assert_eq!(telemetry.metrics.failed_jobs, 0);
+        }
+        let (due, token) = lanes.arm_holdback_clock().unwrap();
+        assert_eq!(due, 5000);
+        ledger.apply_event(earlier).unwrap();
+        assert_eq!(
+            lanes.observe_ledger(&ledger, 3000).graph,
+            ProjectionSchedulerDecision::Idle
+        );
+        let early = lanes.fire_holdback_clock(&token, &ledger, 4999).unwrap();
+        assert_eq!(early.notes, ProjectionSchedulerDecision::Idle);
+        let (_, token) = lanes.arm_holdback_clock().unwrap();
+        let observation = lanes.fire_holdback_clock(&token, &ledger, 5000).unwrap();
+        assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+        assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+        let (due, token) = lanes.arm_holdback_clock().unwrap();
+        assert_eq!(due, 7000);
+        let early = lanes.fire_holdback_clock(&token, &ledger, 6999).unwrap();
+        assert_eq!(early.graph, ProjectionSchedulerDecision::Idle);
+        let (_, token) = lanes.arm_holdback_clock().unwrap();
+        let observation = lanes.fire_holdback_clock(&token, &ledger, 7000).unwrap();
+        for decision in [observation.notes, observation.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("expected job")
+            };
+            assert_eq!(job.basis, ledger.current_projection_basis());
+            match job.kind {
+                ProjectionKind::Notes => {
+                    lanes.complete_notes_in_flight(&job.id, &job.session_id, &ledger, 7001)
+                }
+                ProjectionKind::Graph => {
+                    lanes.complete_graph_in_flight(&job.id, &job.session_id, &ledger, 7001)
+                }
+            };
+        }
+        assert!(lanes.fire_holdback_clock(&token, &ledger, 7000).is_none());
+        for lane in [lanes.notes(), lanes.graph()] {
+            assert_eq!(lane.metrics().jobs_started, 1);
+            assert_eq!(lane.metrics().stale_discards, 0);
+        }
+    }
+
+    #[test]
+    fn holdback_prefix_uses_current_revision_and_canonical_tie_order() {
+        let mut a = event("a", 1, "");
+        a.received_at_ms = 1000;
+        let mut b = event("b", 1, "");
+        b.received_at_ms = 1000;
+        let mut ledger = TranscriptLedger::replay("s", [b, a.clone()]).unwrap();
+        a.revision_number = 2;
+        a.received_at_ms = 4000;
+        ledger.apply_event(a).unwrap();
+        let (basis, deadline) = ledger.held_projection_basis(5000, PROJECTION_FINAL_HOLDBACK_MS);
+        assert_eq!(basis.covered_span_count(), 0);
+        assert_eq!(deadline, Some(8000));
+        assert_eq!(
+            ledger
+                .held_projection_basis(8000, PROJECTION_FINAL_HOLDBACK_MS)
+                .0,
+            ledger.current_projection_basis()
+        );
+    }
+
+    #[test]
+    fn holdback_resume_repair_bypasses_young_and_missing_receipts() {
+        let mut a = event("a", 1, "");
+        let mut serialized = serde_json::to_value(&a).unwrap();
+        serialized.as_object_mut().unwrap().remove("received_at_ms");
+        a = serde_json::from_value(serialized).unwrap();
+        assert_eq!(a.received_at_ms, 0);
+        let mut b = event("b", 2, "");
+        b.received_at_ms = 1000;
+        let ledger = TranscriptLedger::replay("s", [a, b]).unwrap();
+        assert_eq!(
+            ledger
+                .held_projection_basis(1000, PROJECTION_FINAL_HOLDBACK_MS)
+                .0
+                .covered_span_count(),
+            1
+        );
+        let mut lanes = ProjectionSchedulers::new("s");
+        lanes
+            .attach_capture("s", (None, None), &["a".into()], &["b".into()])
+            .unwrap();
+        let observation = lanes.take_capture_repairs(&ledger, 1000);
+        for decision in [observation.notes, observation.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("repair")
+            };
+            assert_eq!(job.basis, ledger.current_projection_basis());
+            match job.kind {
+                ProjectionKind::Notes => {
+                    lanes.complete_notes_in_flight(&job.id, &job.session_id, &ledger, 1001)
+                }
+                ProjectionKind::Graph => {
+                    lanes.complete_graph_in_flight(&job.id, &job.session_id, &ledger, 1001)
+                }
+            };
+        }
+        let observation = lanes.observe_ledger(&ledger, 1001);
+        assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+        assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+    }
+
+    #[test]
+    fn holdback_does_not_retry_a_failed_resume_on_a_smaller_prefix() {
+        let a = event("a", 1, "");
+        let mut b = event("b", 2, "");
+        b.received_at_ms = 1000;
+        let ledger = TranscriptLedger::replay("s", [a, b]).unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        lanes
+            .attach_capture("s", (None, None), &["gap".into()], &[])
+            .unwrap();
+        let ProjectionSchedulerDecision::StartJob { job } =
+            lanes.take_capture_repairs(&ledger, 1000).notes
+        else {
+            panic!("resume repair")
+        };
+        assert_eq!(job.basis.covered_span_count(), 2);
+        assert!(matches!(
+            lanes.fail_notes_in_flight(&job.id, &job.session_id, &ledger, 1001),
+            ProjectionSchedulerDecision::FailedCurrent {
+                deferred_retry_at_ms: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            lanes.observe_ledger(&ledger, 1002).notes,
+            ProjectionSchedulerDecision::Idle
+        );
+        assert_eq!(lanes.notes().metrics().jobs_started, 1);
+        assert!(matches!(
+            lanes.observe_ledger(&ledger, 5000).notes,
+            ProjectionSchedulerDecision::AttemptBudgetExhausted { .. }
+        ));
+    }
+
+    #[test]
+    fn holdback_stop_admits_full_basis_without_waiting() {
+        let mut a = event("a", 1, "");
+        a.received_at_ms = 1000;
+        let ledger = TranscriptLedger::replay("s", [a]).unwrap();
+        let mut lanes = ProjectionSchedulers::new("s");
+        assert_eq!(
+            lanes.observe_ledger(&ledger, 1000).notes,
+            ProjectionSchedulerDecision::Idle
+        );
+        let (_, decisions) = lanes.begin_stop_pass(
+            &ledger,
+            1000,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+        );
+        for decision in [decisions.notes, decisions.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("expected stop job")
+            };
+            assert_eq!(job.basis, ledger.current_projection_basis());
+            assert!(lanes.admit_stop_job(&job));
+            match job.kind {
+                ProjectionKind::Notes => {
+                    lanes.complete_notes_in_flight(&job.id, &job.session_id, &ledger, 1001)
+                }
+                ProjectionKind::Graph => {
+                    lanes.complete_graph_in_flight(&job.id, &job.session_id, &ledger, 1001)
+                }
+            };
+        }
+        assert!(lanes.notes().in_flight_job().is_none());
+        assert!(lanes.graph().in_flight_job().is_none());
+        assert!(lanes.arm_holdback_clock().is_none());
     }
 
     #[test]

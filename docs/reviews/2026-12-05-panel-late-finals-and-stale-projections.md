@@ -166,3 +166,18 @@ The offline replay tool does not carry the typed refusal made before a
 prompt is built: its generator returns a plain error, so that one case is
 logged there as a generation failure, as before. The live path, which the
 gate reads, does carry it.
+
+## Addendum: the gate's outcome (2026-12-05)
+
+The 25-minute, two-voice measurement with pull request #671 recorded 65
+discards; all 65 were non-tail insertions, none were revision replacements
+or ambiguous count mismatches. Notes repaired 43 of 249 jobs (17.3%);
+Graph repaired 22 of 266 (8.3%). All handled discards were INFO. The
+arrival gaps ranged from 614 to 3,026 ms (median 1,447, p90 2,470).
+64 of 65 fell within 3,000 ms and 65 of 65 within 4,000 ms.
+
+Insertions are the only kind, so pull request 2 goes ahead. Keep the
+holdback at 4,000 ms: it covers every observed gap, whereas 3,000 ms
+would leave one uncovered. One session cannot bound other providers or
+networks. The 80% reduction test in the proof-run criteria remains the
+judge, not this measurement.

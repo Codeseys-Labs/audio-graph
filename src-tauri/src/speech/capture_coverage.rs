@@ -30,7 +30,7 @@ pub(crate) fn spawn_capture_verification(
             .allows_session_cloud_content_transfer(),
         data_movement_sink: Arc::new(FileProjectionDataMovementSink),
     };
-    #[cfg(all(test, not(debug_assertions)))]
+    #[cfg(test)]
     let dispatch = test_probe::with_timing_generator(dispatch);
     launch(state, check, dispatch);
 }
@@ -90,7 +90,7 @@ pub(super) fn launch(
         // session swap. A new visit to the same session gets a different token.
         let _lifecycle = lifecycle.blocking_lock();
         let _epoch = publication.read().unwrap_or_else(|p| p.into_inner());
-        let decisions = {
+        let (decisions, clock) = {
             let ledger = dispatch
                 .transcript_ledger
                 .lock()
@@ -137,15 +137,18 @@ pub(super) fn launch(
                 view.notes.transcript_coverage = behind[0].then_some(BehindTranscript);
                 view.graph.transcript_coverage = behind[1].then_some(BehindTranscript);
             }
-            lanes.finish_coverage_check(
+            let decisions = lanes.finish_coverage_check(
                 heads,
                 gaps.into_lanes(),
                 ok,
                 resume_basis,
+                &ledger,
                 current_unix_millis(),
-            )
+            );
+            let clock = lanes.arm_holdback_clock();
+            (decisions, clock)
         };
-        dispatch_projection_observation(dispatch, decisions);
+        dispatch_projection_observation(dispatch, decisions, clock);
     });
 }
 
@@ -272,21 +275,18 @@ pub(crate) mod test_probe {
         }
     }
 
-    #[cfg(not(debug_assertions))]
     thread_local! {
         static TIMING: RefCell<Option<mpsc::Sender<std::time::Instant>>> = const { RefCell::new(None) };
     }
 
     // Replace only the model invocation. Start, verification, policy dispatch and
     // entry into the live projection job worker all run on their normal path.
-    #[cfg(not(debug_assertions))]
     pub(crate) fn measure_first_job() -> mpsc::Receiver<std::time::Instant> {
         let (sender, receiver) = mpsc::channel();
         TIMING.replace(Some(sender));
         receiver
     }
 
-    #[cfg(not(debug_assertions))]
     pub(super) fn with_timing_generator(
         mut dispatch: super::ProjectionDispatchContext,
     ) -> super::ProjectionDispatchContext {

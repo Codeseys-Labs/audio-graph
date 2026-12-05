@@ -66,6 +66,7 @@ pub struct TranscriptEvent {
     pub capture_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_latency_ms: Option<u64>,
+    #[serde(default)]
     pub received_at_ms: u64,
 }
 
@@ -1307,6 +1308,34 @@ impl TranscriptLedger {
             .cloned()
             .collect();
         ProjectionBasis::from_transcript_events(&eligible)
+    }
+
+    /// Longest canonical speech-order prefix whose current revisions have
+    /// aged past the holdback, plus the next deadline. Zero or future receipts
+    /// are unknown and count as mature.
+    pub(crate) fn held_projection_basis(
+        &self,
+        now_ms: u64,
+        holdback_ms: u64,
+    ) -> (ProjectionBasis, Option<u64>) {
+        let mut ready = Vec::new();
+        let mut deadline = None;
+        for event in ordered_for_window(&self.latest_spans)
+            .into_iter()
+            .filter(|event| projection_event_is_eligible(event))
+        {
+            let due = event.received_at_ms.saturating_add(holdback_ms);
+            if holdback_ms != 0
+                && event.received_at_ms != 0
+                && event.received_at_ms <= now_ms
+                && now_ms < due
+            {
+                deadline = Some(due);
+                break;
+            }
+            ready.push(event.clone());
+        }
+        (ProjectionBasis::from_transcript_events(&ready), deadline)
     }
 
     pub fn validate_basis(&self, basis: &ProjectionBasis) -> Result<(), ProjectionBasisStaleness> {

@@ -3572,7 +3572,7 @@ fn observe_projection_schedulers_for_asr_revision(
         return;
     }
 
-    let observation = {
+    let (observation, clock) = {
         let ledger = match transcript_ledger.lock() {
             Ok(ledger) => ledger,
             Err(poisoned) => {
@@ -3598,10 +3598,11 @@ fn observe_projection_schedulers_for_asr_revision(
             &observation.graph,
             schedulers.graph().metrics().attempts_exhausted,
         );
-        observation
+        let clock = projection_dispatch.and_then(|_| schedulers.arm_holdback_clock());
+        (observation, clock)
     };
     if let Some(dispatch) = projection_dispatch {
-        dispatch_projection_observation(dispatch.clone(), observation);
+        dispatch_projection_observation(dispatch.clone(), observation, clock);
     }
 }
 
@@ -3643,15 +3644,17 @@ fn start_capture_projection_repairs(dispatch: ProjectionDispatchContext) {
             .unwrap_or_else(|p| p.into_inner());
         lanes.take_capture_repairs(&ledger, current_unix_millis())
     };
-    dispatch_projection_observation(dispatch, observation);
+    dispatch_projection_observation(dispatch, observation, None);
 }
 
 fn dispatch_projection_observation(
     dispatch: ProjectionDispatchContext,
     observation: ProjectionSchedulersObservation,
+    clock: Option<(u64, Arc<()>)>,
 ) {
     dispatch_projection_decision(dispatch.clone(), observation.notes);
-    dispatch_projection_decision(dispatch, observation.graph);
+    dispatch_projection_decision(dispatch.clone(), observation.graph);
+    arm_projection_holdback_clock(dispatch, clock);
 }
 
 fn dispatch_projection_decision(
@@ -3866,87 +3869,127 @@ fn spawn_deferred_lane_observation(
     deferred_retry_at_ms: u64,
 ) {
     let registry_id = format!("projection-retry:{failed_job_id}");
+    let callback_dispatch = dispatch.clone();
+    let callback_kind = kind.clone();
+    let callback_id = failed_job_id.clone();
+    if !spawn_projection_observation_clock(
+        &dispatch,
+        kind.clone(),
+        registry_id,
+        deferred_retry_at_ms,
+        move || trigger_deferred_projection_retry(&callback_dispatch, &callback_kind, &callback_id),
+    ) && dispatch.projection_lane_stopping.load(Ordering::SeqCst)
+    {
+        abandon_discarded_deferred_retry(&dispatch, &kind, &failed_job_id, deferred_retry_at_ms);
+    }
+}
+
+/// Deferred retries use a registered, Stop-aware native clock worker.
+fn spawn_projection_observation_clock(
+    dispatch: &ProjectionDispatchContext,
+    kind: ProjectionKind,
+    registry_id: String,
+    due_ms: u64,
+    callback: impl FnOnce() + Send + 'static,
+) -> bool {
+    let thread_name = format!("projection-retry-{}", projection_kind_key(&kind));
     let registry = dispatch.projection_job_workers.clone();
     let stopping = dispatch.projection_lane_stopping.clone();
-    let thread_name = format!("projection-retry-{}", projection_kind_key(&kind));
     let thread_kind = kind.clone();
     let thread_registry_id = registry_id.clone();
     let thread_registry = registry.clone();
     let (registered_tx, registered_rx) = std::sync::mpsc::channel::<()>();
     let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
     if stopping.load(Ordering::SeqCst) {
-        drop(guard);
-        abandon_discarded_deferred_retry(&dispatch, &kind, &failed_job_id, deferred_retry_at_ms);
-        return;
+        return false;
     }
     match std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
             let _ = registered_rx.recv();
-            // Self-deregisters on every exit path below (due-and-fired,
-            // stopping-observed, or an unexpected panic) — mirrors
-            // `run_projection_job`'s `ProjectionJobRegistrationGuard` usage.
             let _registration_guard = ProjectionJobRegistrationGuard {
                 registry: thread_registry,
-                kind: thread_kind.clone(),
+                kind: thread_kind,
                 job_id: thread_registry_id,
             };
-            loop {
-                if stopping.load(Ordering::SeqCst) {
-                    log::debug!(
-                        "projection_lane_stopping set; deferred retry clock exiting without firing failed_job_id={failed_job_id}"
-                    );
+            while !stopping.load(Ordering::SeqCst) {
+                let remaining = due_ms.saturating_sub(current_unix_millis());
+                if remaining == 0 {
+                    if !stopping.load(Ordering::SeqCst) {
+                        callback();
+                    }
                     return;
                 }
-                if current_unix_millis() >= deferred_retry_at_ms {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(std::time::Duration::from_millis(remaining.min(250)));
             }
-            // Re-check immediately before firing: closes the race where Stop
-            // begins during the final poll window, after the deadline check
-            // above passed but before this thread acts on it.
-            if stopping.load(Ordering::SeqCst) {
-                log::debug!(
-                    "projection_lane_stopping set at the due time; deferred retry clock exiting without firing failed_job_id={failed_job_id}"
-                );
-                return;
-            }
-            trigger_deferred_projection_retry(&dispatch, &thread_kind, &failed_job_id);
         }) {
         Ok(handle) => {
             guard.push((kind, registry_id, handle));
             let _ = registered_tx.send(());
+            true
         }
         Err(_) => {
-            // Review note (adr0045/bf5d-deferred-retry): unlike
-            // `spawn_projection_job`'s `Err` arm (which calls
-            // `finish_projection_scheduler_job(Failed)` to keep scheduler
-            // state truthful), this arm does NOT clear the scheduler's
-            // already-armed `deferred_retry_at_ms` — there is deliberately no
-            // scheduler-mutating fallback here. The failure mode is
-            // liveness-only, identical to the stop/restart-without-rotation
-            // gap documented at `state.projection_lane_stopping`'s Start-path
-            // reset in `commands.rs`: the deferral stays live with no clock
-            // to fire it, and the lane reverts to event-driven-only for that
-            // basis until a new final ASR revision supersedes it via
-            // `start_job`. Not corrective (no phantom in-flight job, no
-            // double-dispatch risk) — just silent. Deliberately not adding a
-            // scheduler-clearing fallback here: doing so would need a new
-            // mutating entry point into `ProjectionSchedulers` reachable
-            // from OUTSIDE the `observe_ledger`/`fail_in_flight` dispatch
-            // tail, for a trigger (thread spawn failure, i.e. OOM or a
-            // thread-limit) that is already exceedingly rare, and getting
-            // its match-by-kind-and-basis race-safety wrong would risk
-            // clearing a deferral a NEWER failure had legitimately re-armed
-            // concurrently. Thread-spawn exhaustion severe enough to hit
-            // this arm is a whole-process concern well beyond one retry
-            // clock in practice.
-            log::error!(
-                "Failed to spawn deferred projection retry clock thread"
-            );
+            log::error!("projection_observation.clock_spawn_failed");
+            false
         }
     }
+}
+
+fn arm_projection_holdback_clock(
+    dispatch: ProjectionDispatchContext,
+    arm: Option<(u64, Arc<()>)>,
+) -> bool {
+    let Some((due_ms, token)) = arm else {
+        return false;
+    };
+    if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+        return false;
+    }
+    // Use the existing Tauri async timer executor: no per-deadline OS thread
+    // can fail to spawn. A monotonic wait is capped at the configured age,
+    // then we re-observe on the receipt clock even if wall time moved back.
+    let wait_ms = due_ms.saturating_sub(current_unix_millis()).min(
+        dispatch
+            .projection_schedulers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .holdback_wait_limit_ms(),
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        let observation = {
+            let ledger = dispatch
+                .transcript_ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut lanes = dispatch
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            lanes
+                .fire_holdback_clock(&token, &ledger, current_unix_millis())
+                .map(|observation| {
+                    log_attempt_budget_exhausted(
+                        &observation.notes,
+                        lanes.notes().metrics().attempts_exhausted,
+                    );
+                    log_attempt_budget_exhausted(
+                        &observation.graph,
+                        lanes.graph().metrics().attempts_exhausted,
+                    );
+                    let clock = lanes.arm_holdback_clock();
+                    (observation, clock)
+                })
+        };
+        if let Some((observation, clock)) = observation {
+            dispatch_projection_observation(dispatch, observation, clock);
+        }
+    });
+    true
 }
 
 /// The clock thread's fire action (audio-graph-bf5d): re-observe the ledger
@@ -3962,7 +4005,7 @@ fn trigger_deferred_projection_retry(
     kind: &ProjectionKind,
     failed_job_id: &str,
 ) {
-    let observation = {
+    let (observation, clock) = {
         let ledger = match dispatch.transcript_ledger.lock() {
             Ok(ledger) => ledger,
             Err(poisoned) => {
@@ -4005,9 +4048,10 @@ fn trigger_deferred_projection_retry(
             &observation.graph,
             schedulers.graph().metrics().attempts_exhausted,
         );
-        observation
+        let clock = schedulers.arm_holdback_clock();
+        (observation, clock)
     };
-    dispatch_projection_observation(dispatch.clone(), observation);
+    dispatch_projection_observation(dispatch.clone(), observation, clock);
 }
 
 /// Which backend identity a projection data-movement event should record
@@ -4432,6 +4476,20 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                             staleness.code()
                         );
                     }
+                    let covered = job.basis.resolve_covered_events(&ledger.latest_spans);
+                    let now_ms = current_unix_millis();
+                    let ages = covered
+                        .iter()
+                        .filter(|event| event.received_at_ms != 0 && event.received_at_ms <= now_ms)
+                        .map(|event| now_ms.saturating_sub(event.received_at_ms));
+                    if let Some(youngest) = ages.min() {
+                        log::info!(
+                            "projection.coverage_latency lane={} newest_final_age_ms={} covered_count={}",
+                            projection_kind_key(&job.kind),
+                            youngest,
+                            covered.len()
+                        );
+                    }
                     // Ticket W3 (audio-graph-a6b5): populate the additive,
                     // event-payload-only field from the classification the
                     // apply gate already computed and returned above —
@@ -4674,7 +4732,7 @@ fn finish_projection_scheduler_job_with_staleness(
         &crate::projections::ProjectionBasisStaleness,
     )>,
 ) {
-    let decision = {
+    let (decision, clock, held_repair) = {
         let ledger = dispatch
             .transcript_ledger
             .lock()
@@ -4706,10 +4764,25 @@ fn finish_projection_scheduler_job_with_staleness(
         if let Some((_, staleness)) = explicit {
             schedulers.record_explicit_stale_discard(&job.kind, staleness, &decision);
         }
-        decision
+        let clock = if matches!(
+            decision,
+            ProjectionSchedulerDecision::IgnoredSupersededCompletion { .. }
+        ) {
+            None
+        } else {
+            schedulers.arm_holdback_clock()
+        };
+        let held_repair = schedulers.waiting_for_held_repair(&job.kind);
+        (decision, clock, held_repair)
     };
     let stale_discard = stale_discard_reason(&decision, explicit);
-    let handled = dispatch_projection_decision(dispatch, decision);
+    let handled = dispatch_projection_decision(dispatch.clone(), decision);
+    let existing_clock = clock.is_none();
+    let spawned = arm_projection_holdback_clock(dispatch.clone(), clock);
+    let handled = handled
+        || (held_repair
+            && (existing_clock || spawned)
+            && !dispatch.projection_lane_stopping.load(Ordering::SeqCst));
     if let Some((phase, staleness)) = stale_discard {
         log_stale_discard(&job.kind, phase, &staleness, handled);
     }
@@ -11575,7 +11648,7 @@ mod tests_status {
     }
 
     fn wait_until(label: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if done() {
                 return;
@@ -12882,7 +12955,7 @@ mod tests_status {
             raw_event_ref: Some(format!("projection-test[{revision_number}]")),
             capture_latency_ms: None,
             asr_latency_ms: None,
-            received_at_ms: 1_700_000_000_000 + revision_number,
+            received_at_ms: 0,
         }
     }
 
@@ -12898,7 +12971,7 @@ mod tests_status {
         covered.received_at_ms = 1000;
         let mut ledger = TranscriptLedger::replay("test-session", [covered]).unwrap();
         let mut scheduler = ProjectionScheduler::new("test-session", ProjectionKind::Notes);
-        let ProjectionSchedulerDecision::StartJob { job } = scheduler.observe_ledger(&ledger, 1001)
+        let ProjectionSchedulerDecision::StartJob { job } = scheduler.observe_ledger(&ledger, 5000)
         else {
             panic!("expected start");
         };
@@ -12913,7 +12986,7 @@ mod tests_status {
         inserted.end_time = 3.0;
         inserted.received_at_ms = 1420;
         ledger.apply_event(inserted).unwrap();
-        let decision = scheduler.complete_in_flight(&job.id, &job.session_id, &ledger, 1500);
+        let decision = scheduler.complete_in_flight(&job.id, &job.session_id, &ledger, 5500);
         let ProjectionSchedulerDecision::DiscardedStaleAndStartedRepair { staleness, .. } =
             &decision
         else {
@@ -12946,6 +13019,550 @@ mod tests_status {
     }
 
     #[test]
+    fn holdback_late_insertion_and_replaced_final_refuse_both_lanes_without_saving() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for replace in [false, true] {
+            let dir = unique_tempdir("projection-holdback-refusal");
+            let _guard = DataDirGuard::set(&dir);
+            let app = AppState::new();
+            let now = current_unix_millis();
+            let mut first = projection_asr_payload("b", 1, "", true);
+            first.start_time = 5.0;
+            first.end_time = 6.0;
+            first.received_at_ms = now - 4000;
+            if replace {
+                first.raw_event_ref = Some("deepgram.results.interim-promoted:run0".into());
+            }
+            seed_projection_source(&app, first.clone());
+            let observation = {
+                let ledger = app.transcript_ledger.lock().unwrap();
+                app.projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .observe_ledger(&ledger, now)
+            };
+            let ProjectionSchedulerDecision::StartJob { job: notes } = observation.notes else {
+                panic!("notes")
+            };
+            let ProjectionSchedulerDecision::StartJob { job: graph } = observation.graph else {
+                panic!("graph")
+            };
+            let mut correction = if replace {
+                projection_asr_payload("b", 2, "", true)
+            } else {
+                projection_asr_payload("a", 1, "", true)
+            };
+            correction.start_time = if replace { 5.0 } else { 2.0 };
+            correction.end_time = correction.start_time + 1.0;
+            correction.received_at_ms = now;
+            seed_projection_source(&app, correction);
+            let (generator, _) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+            // Do not dispatch a repair in this fixture; the acceptance gate
+            // must still run for the original, owned jobs on both lanes.
+            app.projection_lane_stopping.store(true, Ordering::SeqCst);
+            run_projection_job(dispatch.clone(), notes);
+            run_projection_job(dispatch, graph);
+            assert_eq!(sink.patch_count(), 0);
+            drain_app_writers(&app);
+            assert!(
+                load_projection_events(&app.current_session_id())
+                    .unwrap()
+                    .is_empty()
+            );
+            let lanes = app.projection_schedulers.lock().unwrap();
+            let code = if replace {
+                "stale_span_revision"
+            } else {
+                "non_tail_span_inserted"
+            };
+            for lane in [lanes.notes(), lanes.graph()] {
+                assert_eq!(lane.metrics().stale_discards_by_code.get(code), Some(&1));
+                assert_eq!(lane.metrics().accepted_patches, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn holdback_live_dispatch_wakes_silent_lanes_without_another_final() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-holdback-wake");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let mut row = projection_asr_payload("a", 1, "", true);
+        row.received_at_ms = 1000;
+        seed_projection_source(&app, row);
+        let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+            Ok(ProjectionPatchOutcome {
+                patch: test_projection_patch(&job, seq, now),
+                tokens_used: 1,
+                no_op_filtered_count: 0,
+                speaker_diagnostics: Default::default(),
+            })
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+        let (observation, clock) = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            let mut lanes = app.projection_schedulers.lock().unwrap();
+            let observation = lanes.observe_ledger(&ledger, 4999);
+            assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+            assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+            let clock = lanes.arm_holdback_clock();
+            (observation, clock)
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // The fake deadline (5000) is already due on the runtime clock.
+        // No additional transcript input, nor a real holdback sleep.
+        super::dispatch_projection_observation(dispatch, observation, clock);
+        wait_until("silent mature basis published", || sink.patch_count() == 2);
+        drain_app_writers(&app);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let lanes = app.projection_schedulers.lock().unwrap();
+        for lane in [lanes.notes(), lanes.graph()] {
+            assert_eq!(lane.metrics().jobs_started, 1);
+            assert_eq!(lane.metrics().failed_jobs, 0);
+            assert_eq!(lane.metrics().stale_discards, 0);
+            assert!(lane.in_flight_job().is_none());
+        }
+    }
+
+    #[test]
+    fn holdback_stop_transcription_settles_held_tail_then_capture_stop_reopens_cleanly() {
+        assert_holdback_stop_transcription(false);
+    }
+
+    #[test]
+    fn holdback_stop_transcription_waits_for_late_producer_before_settling() {
+        assert_holdback_stop_transcription(true);
+    }
+
+    fn assert_holdback_stop_transcription(late_tail: bool) {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                crate::commands::publish_capture_state(&state.status, &manager, |_| false);
+                manager.newest_capture_id()
+            };
+            state.status.publish(|status| {
+                status.begin_transcription(capture);
+            });
+            let target = state.status.read(|status| status.transcription()).unwrap();
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            {
+                let ledger = state.transcript_ledger.lock().unwrap();
+                let mut lanes = state.projection_schedulers.lock().unwrap();
+                let observation = lanes.observe_ledger(&ledger, now);
+                assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+                assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+                assert!(lanes.arm_holdback_clock().is_some());
+            }
+            // A nested producer is still responsible for the final durable row.
+            // Stop must not pin a basis until the producer releases its lease.
+            let lease = late_tail.then(|| state.transcript_producers.register(capture));
+            tauri::async_runtime::block_on(crate::commands::stop_transcribe_impl(&state, target))
+                .unwrap();
+            if late_tail {
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let mut tail = projection_asr_payload("b", 1, "", true);
+                tail.start_time = 2.0;
+                tail.end_time = 3.0;
+                tail.received_at_ms = current_unix_millis();
+                seed_projection_source(&state, tail);
+            }
+            drop(lease);
+            wait_until("stopped transcription patches", || sink.patch_count() == 2);
+            let rx = state.pipeline_rx.clone();
+            let reset = std::thread::spawn(move || {
+                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("reset")
+                };
+                completion.send(Ok(())).unwrap();
+            });
+            tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+                crate::commands::StopTarget::Tray(capture),
+                &state,
+            ))
+            .unwrap();
+            reset.join().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            drain_app_writers(&state);
+            let session = state.current_session_id();
+            let patches = load_projection_events(&session).unwrap();
+            assert_eq!(patches.len(), 2);
+            assert!(
+                patches
+                    .iter()
+                    .all(|patch| patch.basis.covered_span_count() == if late_tail { 2 } else { 1 })
+            );
+            use crate::persistence::{FileMemoryRepository, LocalMemoryRepository};
+            let repo = FileMemoryRepository::user_data();
+            let replay = repo.replay_projection_state(&session).unwrap();
+            assert_eq!(replay.validation.invalid_patch_count, 0);
+            assert_eq!(replay, repo.replay_projection_state(&session).unwrap());
+        });
+    }
+
+    #[test]
+    fn holdback_stop_deadline_settles_current_basis_with_unconfirmed_lease() {
+        assert_unconfirmed_stop_settles_current_basis(true);
+    }
+
+    #[test]
+    fn holdback_capture_stop_uses_spent_producer_budget() {
+        assert_unconfirmed_stop_settles_current_basis(false);
+    }
+
+    fn assert_unconfirmed_stop_settles_current_basis(use_fake_deadline: bool) {
+        use super::stop_projection::{
+            StopProducerDrain, poll_stop_producer_drain, settle_stop_projection,
+        };
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = crate::events::CaptureId::default();
+            let lease = state.transcript_producers.register(capture);
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            let mut tail = projection_asr_payload("b", 1, "", true);
+            tail.start_time = 2.0;
+            tail.end_time = 3.0;
+            tail.received_at_ms = now;
+            seed_projection_source(&state, tail);
+            state.projection_lane_stopping.store(true, Ordering::SeqCst);
+            {
+                let _visit = state.session_lifecycle.blocking_lock();
+                state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .cancel_coverage_check();
+                if use_fake_deadline {
+                    let dispatch = state
+                        .capture_projection_dispatch
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap();
+                    let token = state
+                        .projection_schedulers
+                        .lock()
+                        .unwrap()
+                        .reserve_stop_settlement();
+                    state.status.publish(|status| {
+                        let stages = status.stages_mut();
+                        stages.entity_extraction = StageStatus::Running { processed_count: 0 };
+                        stages.graph = StageStatus::Running { processed_count: 0 };
+                    });
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    let drained = state
+                        .transcript_producers
+                        .wait_for_drain(Some(capture), Duration::ZERO);
+                    assert!(!drained);
+                    assert_eq!(
+                        poll_stop_producer_drain(
+                            &state.projection_schedulers,
+                            &token,
+                            deadline,
+                            deadline - Duration::from_millis(1),
+                            drained
+                        ),
+                        StopProducerDrain::Waiting
+                    );
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                    let logs = crate::test_log_capture::ThreadLogCapture::start();
+                    assert_eq!(
+                        poll_stop_producer_drain(
+                            &state.projection_schedulers,
+                            &token,
+                            deadline,
+                            deadline,
+                            drained
+                        ),
+                        StopProducerDrain::DeadlineExceeded
+                    );
+                    settle_stop_projection(
+                        dispatch,
+                        state.current_session_id(),
+                        state.session_lifecycle.clone(),
+                        state.status.clone(),
+                        Some(&token),
+                    );
+                    assert_eq!(
+                        logs.finish()
+                            .iter()
+                            .filter(|r| r.message == "projection_stop.transcript_tail_unconfirmed")
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        !state
+                            .projection_schedulers
+                            .lock()
+                            .unwrap()
+                            .owns_stop_settlement(&token)
+                    );
+                } else {
+                    // Capture Stop has already run its bounded producer wait.
+                    // Its settlement must admit now, not reserve another wait.
+                    super::finish_capture_projections(&state, capture, false);
+                }
+                let lanes = state.projection_schedulers.lock().unwrap();
+                assert_eq!(lanes.notes().metrics().jobs_started, 1);
+                assert_eq!(lanes.graph().metrics().jobs_started, 1);
+            }
+            wait_until("unconfirmed-tail Stop patches", || sink.patch_count() == 2);
+            wait_until("unconfirmed-tail Stop stages idle", || {
+                let status = state.status.snapshot();
+                matches!(status.stages().entity_extraction, StageStatus::Idle)
+                    && matches!(status.stages().graph, StageStatus::Idle)
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(
+                !state
+                    .transcript_producers
+                    .wait_for_drain(Some(capture), Duration::ZERO)
+            );
+            let patches = load_projection_events(&state.current_session_id()).unwrap();
+            assert_eq!(patches.len(), 2);
+            assert!(patches.iter().all(|p| p.basis.covered_span_count() == 2));
+            drop(lease);
+            drain_app_writers(&state);
+        });
+    }
+
+    #[test]
+    fn holdback_capture_stop_uses_short_grace_for_prior_transcription_stop() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (entered, started) = std::sync::mpsc::channel();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocked = Mutex::new(blocked);
+            let (generator, calls) = FnProjectionPatchGenerator::new(move |job, _, _, seq, now| {
+                entered.send(()).unwrap();
+                blocked
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                crate::commands::publish_capture_state(&state.status, &manager, |_| false);
+                manager.newest_capture_id()
+            };
+            state.status.publish(|status| {
+                status.begin_transcription(capture);
+            });
+            let target = state.status.read(|status| status.transcription()).unwrap();
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            {
+                let ledger = state.transcript_ledger.lock().unwrap();
+                let mut lanes = state.projection_schedulers.lock().unwrap();
+                assert_eq!(
+                    lanes.observe_ledger(&ledger, now).notes,
+                    ProjectionSchedulerDecision::Idle
+                );
+                assert!(lanes.arm_holdback_clock().is_some());
+            }
+            tauri::async_runtime::block_on(crate::commands::stop_transcribe_impl(&state, target))
+                .unwrap();
+            for _ in 0..2 {
+                started.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            assert!(state.capture_projection_dispatch.lock().unwrap().is_none());
+            assert!(
+                state
+                    .projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .has_active_stop_settlement()
+            );
+
+            let rx = state.pipeline_rx.clone();
+            let reset = std::thread::spawn(move || {
+                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("reset")
+                };
+                completion.send(Ok(())).unwrap();
+            });
+            let (finished, result) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let done = tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+                        crate::commands::StopTarget::Tray(capture),
+                        &state,
+                    ))
+                    .is_ok();
+                    finished.send(done).unwrap();
+                });
+                // Release on both success and failure so the mutant doesn't
+                // strand workers or wait for the full real 20 s timeout.
+                let returned = result.recv_timeout(Duration::from_secs(10));
+                let still_running = matches!(
+                    state.status.snapshot().stages().entity_extraction,
+                    StageStatus::Running { .. }
+                ) && matches!(
+                    state.status.snapshot().stages().graph,
+                    StageStatus::Running { .. }
+                );
+                for _ in 0..2 {
+                    release.send(()).unwrap();
+                }
+                worker.join().unwrap();
+                assert_eq!(
+                    returned,
+                    Ok(true),
+                    "capture Stop must return before prior pass exits"
+                );
+                assert!(still_running, "prior Stop owns the stage status");
+            });
+            reset.join().unwrap();
+            wait_until("prior Stop patches", || sink.patch_count() == 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            drain_app_writers(&state);
+            assert_eq!(
+                load_projection_events(&state.current_session_id())
+                    .unwrap()
+                    .len(),
+                2
+            );
+        });
+    }
+
+    #[test]
+    fn holdback_stop_persists_full_basis_and_replays_twice() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("projection-holdback-stop");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let now = current_unix_millis();
+        let mut first = projection_asr_payload("a", 1, "", true);
+        first.received_at_ms = now;
+        seed_projection_source(&app, first);
+        let mut second = projection_asr_payload("b", 1, "", true);
+        second.start_time = 2.0;
+        second.end_time = 3.0;
+        second.received_at_ms = now;
+        seed_projection_source(&app, second);
+        let (token, decisions) = {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            let mut lanes = app.projection_schedulers.lock().unwrap();
+            assert_eq!(
+                lanes.observe_ledger(&ledger, now).notes,
+                ProjectionSchedulerDecision::Idle
+            );
+            lanes.begin_stop_pass(
+                &ledger,
+                now,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        let (generator, _) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+            Ok(ProjectionPatchOutcome {
+                patch: test_projection_patch(&job, seq, now),
+                tokens_used: 1,
+                no_op_filtered_count: 0,
+                speaker_diagnostics: Default::default(),
+            })
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+        for decision in [decisions.notes, decisions.graph] {
+            let ProjectionSchedulerDecision::StartJob { job } = decision else {
+                panic!("stop job")
+            };
+            assert_eq!(job.basis.covered_span_count(), 2);
+            assert!(
+                app.projection_schedulers
+                    .lock()
+                    .unwrap()
+                    .admit_stop_job(&job)
+            );
+            run_projection_job(dispatch.clone(), job);
+        }
+        assert_eq!(sink.patch_count(), 2);
+        {
+            let mut lanes = app.projection_schedulers.lock().unwrap();
+            assert_eq!(
+                lanes.stop_progress(&token, std::time::Instant::now()),
+                Some([crate::projection_scheduler::StopCoverage::Covered; 2])
+            );
+            assert!(lanes.notes().in_flight_job().is_none());
+            assert!(lanes.graph().in_flight_job().is_none());
+        }
+        drain_app_writers(&app);
+        let session = app.current_session_id();
+        let patches = load_projection_events(&session).unwrap();
+        assert_eq!(patches.len(), 2);
+        use crate::persistence::{FileMemoryRepository, LocalMemoryRepository};
+        let replay = || {
+            FileMemoryRepository::user_data()
+                .replay_projection_state(&session)
+                .unwrap()
+        };
+        let first = replay();
+        assert_eq!(first.validation.invalid_patch_count, 0);
+        assert_eq!(first, replay());
+    }
+
+    #[test]
     fn live_stale_apply_discard_logs_info_and_repairs_without_persisting_refused_patch() {
         assert_live_stale_apply_discard(false);
     }
@@ -12975,7 +13592,7 @@ mod tests_status {
             app.projection_schedulers
                 .lock()
                 .unwrap()
-                .observe_ledger(&ledger, 1001)
+                .observe_ledger(&ledger, 5000)
                 .notes
         }) else {
             panic!("notes job must start");
@@ -13101,7 +13718,7 @@ mod tests_status {
             app.projection_schedulers
                 .lock()
                 .unwrap()
-                .observe_ledger(&ledger, 1001)
+                .observe_ledger(&ledger, 5000)
         };
         let ProjectionSchedulerDecision::StartJob { job: notes } = observation.notes else {
             panic!("notes must start");
@@ -17482,6 +18099,16 @@ mod tests_status {
             priority: ProjectionPriority::Realtime,
             queued_at_ms: 1,
         };
+        // Verification now also schedules an uncovered ordinary lane during
+        // silence. Seed Graph's accepted head to isolate the Notes-only gap.
+        let graph_job = ProjectionJob {
+            kind: ProjectionKind::Graph,
+            ..job.clone()
+        };
+        let graph_patch = test_projection_patch(&graph_job, 1, super::current_unix_millis());
+        app.projection_runtime_handle()
+            .apply_runtime_projection_patch(&session, &basis, graph_patch)
+            .unwrap();
         let patch = test_projection_patch(&job, 1, super::current_unix_millis());
         app.projection_runtime_handle()
             .apply_runtime_projection_patch(&session, &basis, patch)
@@ -17553,7 +18180,7 @@ mod tests_status {
         let state = repo.replay_projection_state(&session).unwrap().state;
         assert!(state.notes.projection_recovery.is_none());
         assert_eq!(state.notes.last_sequence, 2);
-        assert_eq!(state.graph.last_sequence, 0);
+        assert_eq!(state.graph.last_sequence, 1);
         let (_, gaps) = repo.projection_capture_coverage(&session).unwrap();
         assert!(gaps.for_kind(&ProjectionKind::Notes).is_empty());
         drain_app_writers(&app);

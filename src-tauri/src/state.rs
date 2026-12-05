@@ -2658,7 +2658,7 @@ mod rotation_tests {
                 ))
                 .expect("seed transcript event");
             let mut schedulers = app.projection_schedulers.lock().unwrap();
-            let observation = schedulers.observe_ledger(&ledger, 1);
+            let observation = schedulers.observe_ledger(&ledger, 1_700_000_010_000);
             assert!(matches!(
                 observation.notes,
                 crate::projection_scheduler::ProjectionSchedulerDecision::StartJob { .. }
@@ -2671,7 +2671,31 @@ mod rotation_tests {
             assert_eq!(schedulers.graph().metrics().jobs_started, 1);
         }
 
+        let settlement = app
+            .projection_schedulers
+            .lock()
+            .unwrap()
+            .reserve_stop_settlement();
+        app.status.publish(|status| {
+            let stages = status.stages_mut();
+            stages.entity_extraction = crate::events::StageStatus::Running { processed_count: 0 };
+            stages.graph = crate::events::StageStatus::Running { processed_count: 0 };
+        });
         app.rotate_session("rotated-session-schedulers");
+        assert!(
+            !app.projection_schedulers
+                .lock()
+                .unwrap()
+                .owns_stop_settlement(&settlement)
+        );
+        assert!(matches!(
+            app.status.snapshot().stages().entity_extraction,
+            crate::events::StageStatus::Idle
+        ));
+        assert!(matches!(
+            app.status.snapshot().stages().graph,
+            crate::events::StageStatus::Idle
+        ));
 
         {
             let ledger = app.transcript_ledger.lock().unwrap();
