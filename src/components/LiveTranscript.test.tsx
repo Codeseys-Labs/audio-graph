@@ -517,6 +517,17 @@ describe("LiveTranscript", () => {
       expect(mountedSegmentIds(saved.container)).toEqual(["1", "2"]);
     });
 
+    it("breaks simultaneous turn ties by source before the persisted ID", () => {
+      // Two sources speak over the same interval. The Rust readers order by
+      // start, end, source, then id; an id-only tie-break would put "a"
+      // (source "system") ahead of "b" (source "mic").
+      const saved = cleanupAndRender([
+        segment({ id: "a", text: "a", source_id: "system" }),
+        segment({ id: "b", text: "b", source_id: "mic" }),
+      ]);
+      expect(mountedSegmentIds(saved.container)).toEqual(["b", "a"]);
+    });
+
     it("shows no notice when everything fits in the window", () => {
       resetStore({ transcriptSegments: makeSegments(200) });
       render(<LiveTranscript />);

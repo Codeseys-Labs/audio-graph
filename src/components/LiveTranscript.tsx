@@ -124,6 +124,10 @@ function LiveTranscript() {
     const ordered = [...rawSegments].sort((a, b) => {
       const byTime = a.start_time - b.start_time || a.end_time - b.end_time;
       if (byTime) return byTime;
+      // Same order as the Rust readers: start, end, source, then id.
+      if (a.source_id !== b.source_id) {
+        return a.source_id < b.source_id ? -1 : 1;
+      }
       const left = a.transcript_segment_id ?? a.id;
       const right = b.transcript_segment_id ?? b.id;
       return left < right ? -1 : left > right ? 1 : 0;
