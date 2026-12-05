@@ -91,6 +91,30 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clock_fit_insufficient"):
             fixture.fit_clock([(0, 3), (100, 99.8)])
 
+    def test_outer_bands_guard_only_the_edge_that_has_speech_beyond_it(self):
+        # Numbers of the 2026-12-05 fixture run that was refused: capture began
+        # 3.2 s into the fixture and one sentence cut by Stop left a 3.4 s residual.
+        clock = {"slope": .967, "intercept_s": 3.2, "max_residual_s": 3.4}
+        opening, closing = fixture.EMPTY[0], (fixture.WINDOWS[-1][1], fixture.TOTAL)
+        with self.assertRaisesRegex(ValueError, "boundary_margin_insufficient"):
+            fixture.fit_boundary(0.0, 0.0, opening, clock)
+        start = fixture.fit_boundary(0.0, 0.0, opening, clock, speech_before=False)
+        self.assertAlmostEqual(start["margin_from_start_s"], 3.2)
+        # The edge towards the first commitment window still needs its margin.
+        with self.assertRaisesRegex(ValueError, "boundary_margin_insufficient"):
+            fixture.fit_boundary(25.0, 0.0, opening, clock, speech_before=False)
+        # Stop near the end of the fixture is fine; Stop just after the last window is not.
+        late_stop = (fixture.TOTAL - 1 - clock["intercept_s"]) / clock["slope"]
+        self.assertAlmostEqual(fixture.fit_boundary(late_stop, 0.0, closing, clock, speech_after=False)["margin_to_end_s"], 1.0)
+        with self.assertRaisesRegex(ValueError, "boundary_margin_insufficient"):
+            fixture.fit_boundary(late_stop, 0.0, closing, clock)
+        early_stop = (closing[0] + 2 - clock["intercept_s"]) / clock["slope"]
+        with self.assertRaisesRegex(ValueError, "boundary_margin_insufficient"):
+            fixture.fit_boundary(early_stop, 0.0, closing, clock, speech_after=False)
+        # A position outside the band is refused whichever edges are guarded.
+        with self.assertRaisesRegex(ValueError, "boundary_outside_empty_band"):
+            fixture.fit_boundary(-10.0, 0.0, opening, clock, speech_before=False)
+
     def test_verify_distinguishes_dialogue_and_fixture_mismatch(self):
         with TemporaryDirectory() as tmp:
             kit = Path(tmp)

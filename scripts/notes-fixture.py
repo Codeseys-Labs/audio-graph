@@ -294,13 +294,16 @@ def fit_fixture_clock(events, authored, slots):
     return {"all": fit_clock(all_points), **{key: fit_clock(points) for key, points in socket_points.items()}}
 
 
-def fit_boundary(recorded_s, capture_start_s, band, clock):
+def fit_boundary(recorded_s, capture_start_s, band, clock, speech_before=True, speech_after=True):
     pos = clock["intercept_s"] + clock["slope"] * (recorded_s-capture_start_s)
     left, right = pos-band[0], band[1]-pos
     require(math.isfinite(pos) and min(left, right) >= 0, "boundary_outside_empty_band")
     # A fit whose observed residual reaches a band edge is not strong enough
     # to qualify a commitment count, even if the point estimate is inside.
-    require(min(left, right) >= clock["max_residual_s"], "boundary_margin_insufficient")
+    # Only an edge with fixture speech beyond it can move a count: the band
+    # that opens the fixture has nothing before it, the closing one nothing after.
+    guarded = [margin for margin, speech in ((left, speech_before), (right, speech_after)) if speech]
+    require(min(guarded) >= clock["max_residual_s"], "boundary_margin_insufficient")
     return {"fixture_position_s": pos, "margin_from_start_s": left, "margin_to_end_s": right,
             "recorded_minus_fitted_s": recorded_s-pos}
 
@@ -326,9 +329,10 @@ def coverage(kit, run, read_only=False):
     mapping, scores = role_matches(original, authored, [t["cluster"]["speaker_id"] for t in targets], cutoff)
     clocks = fit_fixture_clock(events, authored, slots)
     clock = clocks["all"]
-    boundaries = {"capture_start": fit_boundary(start, start, EMPTY[0], clock),
+    require(EMPTY[0][0] == 0, "opening_band_not_at_fixture_start")
+    boundaries = {"capture_start": fit_boundary(start, start, EMPTY[0], clock, speech_before=False),
         "drop": fit_boundary(drop, start, EMPTY[2], clock),
-        "stop": fit_boundary(end, start, (WINDOWS[-1][1], TOTAL), clock)}
+        "stop": fit_boundary(end, start, (WINDOWS[-1][1], TOTAL), clock, speech_after=False)}
     for i, rename in enumerate(c["audioRenameWindows"]):
         boundaries[f"rename_{i+1}_from"] = fit_boundary(rename["fromS"], start, EMPTY[1], clock)
         boundaries[f"rename_{i+1}_to"] = fit_boundary(rename["toS"], start, EMPTY[1], clock)
