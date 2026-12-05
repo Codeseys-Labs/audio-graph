@@ -545,7 +545,7 @@ impl fmt::Display for ProjectionPatchDraftError {
             }
             Self::InvalidJson { error } => write!(f, "invalid projection patch JSON: {error}"),
             Self::StaleBasis { staleness } => {
-                write!(f, "projection job basis is stale: {staleness:?}")
+                write!(f, "projection job basis is stale: {}", staleness.code())
             }
             Self::MissingBasisSpan {
                 span_id,

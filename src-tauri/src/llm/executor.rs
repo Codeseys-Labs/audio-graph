@@ -272,6 +272,8 @@ pub struct ProjectionPatchOutcome {
 /// correct, not stale.
 #[derive(Debug, Clone)]
 pub struct ProjectionPatchAttempt {
+    /// Typed pre-prompt refusal; keep the existing string outcome contract.
+    pub prompt_staleness: Option<crate::projections::ProjectionBasisStaleness>,
     pub outcome: Result<ProjectionPatchOutcome, String>,
     pub attempted_route: Option<AttemptedRouteIdentity>,
 }
@@ -660,12 +662,14 @@ impl LlmExecutor {
             Ok(LlmJobResult::ProjectionPatch(attempt)) => attempt,
             // The two mismatch arms never reached a route.
             Ok(LlmJobResult::Extraction(_)) => ProjectionPatchAttempt {
+                prompt_staleness: None,
                 outcome: Err(
                     "LLM executor returned extraction result for projection request".to_string(),
                 ),
                 attempted_route: None,
             },
             Ok(LlmJobResult::Chat(_)) => ProjectionPatchAttempt {
+                prompt_staleness: None,
                 outcome: Err("LLM executor returned chat result for projection request".to_string()),
                 attempted_route: None,
             },
@@ -674,6 +678,7 @@ impl LlmExecutor {
             // and one that never started names none. A panic under the stamp's
             // lock leaves the stamp whole.
             Ok(LlmJobResult::WorkerEnded) | Err(_) => ProjectionPatchAttempt {
+                prompt_staleness: None,
                 outcome: Err(no_worker_reply().to_string()),
                 attempted_route: *attempted_route.lock().unwrap_or_else(|e| e.into_inner()),
             },
@@ -1119,6 +1124,7 @@ fn run_projection_patch(
     // Held for the whole dispatch: the caller reads the stamp only after this
     // job is answered or its worker has ended.
     let mut attempted_route = attempted_route.lock().unwrap_or_else(|e| e.into_inner());
+    let mut prompt_staleness = None;
     let outcome = run_projection_patch_dispatch(
         handles,
         provider,
@@ -1129,8 +1135,10 @@ fn run_projection_patch(
         created_at_ms,
         &mut attempted_route,
         speaker_repair_budget,
+        &mut prompt_staleness,
     );
     ProjectionPatchAttempt {
+        prompt_staleness,
         outcome,
         attempted_route: *attempted_route,
     }
@@ -1147,6 +1155,7 @@ fn run_projection_patch_dispatch(
     created_at_ms: u64,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     speaker_repair_budget: &mut SpeakerRepairBudget,
+    prompt_staleness: &mut Option<crate::projections::ProjectionBasisStaleness>,
 ) -> Result<ProjectionPatchOutcome, String> {
     let route = authorize_and_budget_route_dispatch(handles, provider)
         .map_err(|error| error.to_string())?;
@@ -1163,8 +1172,12 @@ fn run_projection_patch_dispatch(
     // snapshot is indistinguishable from a real empty session and would
     // license the model to mint ids as if none existed, which is the same
     // overwrite-storm failure mode this seed exists to fix.
-    let messages =
-        projection_patch_prompt_messages(job, ledger, snapshot).map_err(|e| e.to_string())?;
+    let messages = projection_patch_prompt_messages(job, ledger, snapshot).map_err(|e| {
+        if let crate::projection_llm::ProjectionPatchDraftError::StaleBasis { staleness } = &e {
+            *prompt_staleness = Some(staleness.clone());
+        }
+        e.to_string()
+    })?;
     let cache_context = ProjectionCacheContext {
         session_id: job.session_id.clone(),
         cache_breakpoint_message_index:
@@ -2172,6 +2185,42 @@ mod tests {
             queued_at_ms: 10,
         };
         (job, ledger)
+    }
+
+    #[test]
+    fn executor_preserves_typed_stale_refusal_before_prompt_without_dialing() {
+        let (job, mut ledger) = projection_test_job(ProjectionKind::Notes);
+        let mut tail = projection_test_event("tail", "synthetic");
+        tail.start_time = 3.0;
+        tail.end_time = 4.0;
+        ledger.apply_event(tail).unwrap();
+        let executor = LlmExecutor::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        // No configured client: if the pre-prompt gate isn't reached before
+        // a dial, this would fail for backend unavailability instead.
+        let attempt = executor.generate_projection_patch(
+            job,
+            ledger,
+            None,
+            LlmProvider::Api {
+                endpoint: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                model: "test".into(),
+            },
+            1,
+            20,
+        );
+        let staleness = attempt.prompt_staleness.expect("typed prompt refusal");
+        assert_eq!(staleness.code(), "missing_current_span");
+        assert!(attempt.attempted_route.is_none());
+        assert_eq!(
+            attempt.outcome.unwrap_err(),
+            "projection job basis is stale: missing_current_span"
+        );
     }
 
     /// A completed route output stamped with a fixed test route id. The recorder
@@ -4090,6 +4139,7 @@ mod tests {
             }
             LlmJob::ProjectionPatch { response_tx, .. } => {
                 let _ = response_tx.send(LlmJobResult::ProjectionPatch(ProjectionPatchAttempt {
+                    prompt_staleness: None,
                     outcome: Err("served".to_string()),
                     attempted_route: None,
                 }));
