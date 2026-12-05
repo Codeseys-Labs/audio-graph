@@ -90,7 +90,7 @@ pub(super) fn launch(
         // session swap. A new visit to the same session gets a different token.
         let _lifecycle = lifecycle.blocking_lock();
         let _epoch = publication.read().unwrap_or_else(|p| p.into_inner());
-        let decisions = {
+        let (decisions, clock) = {
             let ledger = dispatch
                 .transcript_ledger
                 .lock()
@@ -137,15 +137,18 @@ pub(super) fn launch(
                 view.notes.transcript_coverage = behind[0].then_some(BehindTranscript);
                 view.graph.transcript_coverage = behind[1].then_some(BehindTranscript);
             }
-            lanes.finish_coverage_check(
+            let decisions = lanes.finish_coverage_check(
                 heads,
                 gaps.into_lanes(),
                 ok,
                 resume_basis,
+                &ledger,
                 current_unix_millis(),
-            )
+            );
+            let clock = lanes.arm_holdback_clock();
+            (decisions, clock)
         };
-        dispatch_projection_observation(dispatch, decisions);
+        dispatch_projection_observation(dispatch, decisions, clock);
     });
 }
 

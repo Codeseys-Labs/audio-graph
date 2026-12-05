@@ -60,7 +60,7 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
             )
     };
     let lanes = dispatch.projection_schedulers.clone();
-    dispatch_projection_observation(dispatch, decisions);
+    dispatch_projection_observation(dispatch, decisions, None);
     let (mut progress, snapshot) = {
         let mut lanes = lanes.lock().unwrap_or_else(|p| p.into_inner());
         let Some(progress) = lanes.stop_progress(&token, Instant::now()) else {

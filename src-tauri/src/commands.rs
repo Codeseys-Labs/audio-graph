@@ -21223,7 +21223,7 @@ mod tests {
                 .projection_schedulers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match schedulers.observe_ledger(&ledger, 10).graph {
+            match schedulers.observe_ledger(&ledger, 1_700_000_010_010).graph {
                 crate::projection_scheduler::ProjectionSchedulerDecision::StartJob { job } => {
                     job.id
                 }
@@ -21695,7 +21695,7 @@ mod tests {
                 .projection_schedulers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let observation = schedulers.observe_ledger(&ledger, 10);
+            let observation = schedulers.observe_ledger(&ledger, 1_700_000_010_010);
             assert!(matches!(
                 observation.notes,
                 crate::projection_scheduler::ProjectionSchedulerDecision::StartJob { .. }
@@ -31961,7 +31961,7 @@ mod tests {
                 .projection_schedulers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match schedulers.observe_ledger(&ledger, 10).graph {
+            match schedulers.observe_ledger(&ledger, 1_700_000_010_010).graph {
                 crate::projection_scheduler::ProjectionSchedulerDecision::StartJob { job } => {
                     job.id
                 }
@@ -32117,10 +32117,10 @@ mod tests {
                 .apply_event(projection_status_test_event("first"))
                 .unwrap();
             let mut lanes = state.projection_schedulers.lock().unwrap();
-            let old = projection_start_job(lanes.observe_ledger(&ledger, 1).notes);
+            let old = projection_start_job(lanes.observe_ledger(&ledger, 1_700_000_010_001).notes);
             assert!(lanes.owns_in_flight(&old.kind, &old.id, &session));
             lanes.reset(&session);
-            let new = projection_start_job(lanes.observe_ledger(&ledger, 2).notes);
+            let new = projection_start_job(lanes.observe_ledger(&ledger, 1_700_000_010_002).notes);
             (old, new)
         };
         let runtime = state.projection_runtime_handle();
@@ -32438,14 +32438,14 @@ mod tests {
             let repairs = lanes.take_capture_repairs(&ledger, 1);
             assert!(matches!((repairs.notes, repairs.graph), (Idle, Idle)));
             if fork {
-                let next = lanes.observe_ledger(&ledger, 2);
+                let next = lanes.observe_ledger(&ledger, 1_700_000_010_002);
                 assert!(
                     matches!((next.notes, next.graph), (StartJob { .. }, StartJob { .. })),
                     "last capture's unverified completion must not suppress owed work"
                 );
             } else {
                 assert!(
-                    matches!(lanes.observe_ledger(&ledger, 2).notes, Idle),
+                    matches!(lanes.observe_ledger(&ledger, 1_700_000_010_002).notes, Idle),
                     "large verified notes log reseeds its completed basis"
                 );
             }
@@ -32951,7 +32951,7 @@ mod tests {
                 .projection_schedulers
                 .lock()
                 .unwrap()
-                .observe_ledger(&ledger, 1);
+                .observe_ledger(&ledger, 1_700_000_010_001);
             projection_start_job(obs.notes);
             projection_start_job(obs.graph);
         }
@@ -32975,7 +32975,7 @@ mod tests {
             .projection_schedulers
             .lock()
             .unwrap()
-            .observe_ledger(&ledger, 1);
+            .observe_ledger(&ledger, 1_700_000_010_001);
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let (finished, results) = std::sync::mpsc::channel();
         for decision in [observation.notes, observation.graph] {
@@ -33015,7 +33015,7 @@ mod tests {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if let Ok(mut lanes) = state.projection_schedulers.try_lock() {
-                lanes.observe_ledger(&ledger, 2);
+                lanes.observe_ledger(&ledger, 1_700_000_010_002);
                 break;
             }
             assert!(
@@ -33071,7 +33071,7 @@ mod tests {
                 .projection_schedulers
                 .lock()
                 .unwrap()
-                .observe_ledger(&ledger, 1);
+                .observe_ledger(&ledger, 1_700_000_010_001);
             (
                 projection_start_job(observation.notes),
                 projection_start_job(observation.graph),
@@ -33166,7 +33166,7 @@ mod tests {
         assert!(!state.projection_lane_stopping.load(Ordering::SeqCst));
         let ledger = state.transcript_ledger.lock().unwrap();
         let mut lanes = state.projection_schedulers.lock().unwrap();
-        let observed = lanes.observe_ledger(&ledger, 3);
+        let observed = lanes.observe_ledger(&ledger, 1_700_000_010_003);
         assert!(matches!(observed.notes, Idle));
         let retry = projection_start_job(observed.graph);
         assert_eq!(retry.session_id, session);

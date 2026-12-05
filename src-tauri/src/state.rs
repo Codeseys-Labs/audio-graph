@@ -2658,7 +2658,7 @@ mod rotation_tests {
                 ))
                 .expect("seed transcript event");
             let mut schedulers = app.projection_schedulers.lock().unwrap();
-            let observation = schedulers.observe_ledger(&ledger, 1);
+            let observation = schedulers.observe_ledger(&ledger, 1_700_000_010_000);
             assert!(matches!(
                 observation.notes,
                 crate::projection_scheduler::ProjectionSchedulerDecision::StartJob { .. }

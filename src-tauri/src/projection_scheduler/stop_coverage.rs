@@ -29,8 +29,12 @@ impl ProjectionSchedulers {
         deadline: std::time::Instant,
     ) -> (Arc<()>, ProjectionSchedulersObservation) {
         self.cancel_coverage_check();
+        self.holdback_clock = None;
         let basis = ledger.current_projection_basis();
+        self.notes.bypass_holdback = true;
+        self.graph.bypass_holdback = true;
         let decisions = self.observe_ledger(ledger, now_ms);
+        self.holdback_due_ms = None;
         let lanes = [&self.notes, &self.graph];
         let token = Arc::new(());
         self.stop_pass = Some(StopPass {

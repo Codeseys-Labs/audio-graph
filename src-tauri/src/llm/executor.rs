@@ -2191,8 +2191,8 @@ mod tests {
     fn executor_preserves_typed_stale_refusal_before_prompt_without_dialing() {
         let (job, mut ledger) = projection_test_job(ProjectionKind::Notes);
         let mut tail = projection_test_event("tail", "synthetic");
-        tail.start_time = 3.0;
-        tail.end_time = 4.0;
+        tail.start_time = 0.0;
+        tail.end_time = 0.5;
         ledger.apply_event(tail).unwrap();
         let executor = LlmExecutor::new(
             Arc::new(Mutex::new(None)),
@@ -2215,11 +2215,11 @@ mod tests {
             20,
         );
         let staleness = attempt.prompt_staleness.expect("typed prompt refusal");
-        assert_eq!(staleness.code(), "missing_current_span");
+        assert_eq!(staleness.code(), "non_tail_span_inserted");
         assert!(attempt.attempted_route.is_none());
         assert_eq!(
             attempt.outcome.unwrap_err(),
-            "projection job basis is stale: missing_current_span"
+            "projection job basis is stale: non_tail_span_inserted"
         );
     }
 

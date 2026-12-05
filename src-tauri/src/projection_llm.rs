@@ -1821,9 +1821,11 @@ pub fn projection_patch_prompt_messages<'a>(
     context_snapshot: impl Into<ProjectionContext<'a>>,
 ) -> Result<Vec<ChatMessage>, ProjectionPatchDraftError> {
     let snapshot = context_snapshot.into();
-    ledger
-        .validate_basis(&job.basis)
-        .map_err(|staleness| ProjectionPatchDraftError::StaleBasis { staleness })?;
+    if let crate::projections::BasisCurrency::Revised(staleness) =
+        ledger.classify_basis_currency(&job.basis, None)
+    {
+        return Err(ProjectionPatchDraftError::StaleBasis { staleness });
+    }
 
     let (events, pinned_facts) = prompt_events_and_facts(job, ledger, snapshot.speakers)?;
     // ADR-0025 §2c (seed audio-graph-18ee): feed a rolling summary of older
@@ -3842,6 +3844,41 @@ mod tests {
                 .content
                 .contains("\"speaker_label\": \"Speaker 1 [73797374656d]\"")
         );
+    }
+
+    #[test]
+    fn holdback_prompt_contains_only_basis_spans_for_both_lanes() {
+        let mut ledger = TranscriptLedger::new("s");
+        let mut first = event("a", 1, "");
+        first.received_at_ms = 1000;
+        ledger.apply_event(first).unwrap();
+        let mut tail = event("b", 2, "");
+        tail.received_at_ms = 4999;
+        ledger.apply_event(tail).unwrap();
+        let basis = ledger
+            .held_projection_basis(
+                5000,
+                crate::projection_scheduler::PROJECTION_FINAL_HOLDBACK_MS,
+            )
+            .0;
+        let mut prefix = ledger.clone();
+        prefix.latest_spans.pop();
+        for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+            let job = ProjectionJob {
+                id: String::new(),
+                session_id: "s".into(),
+                kind,
+                basis: basis.clone(),
+                priority: ProjectionPriority::Realtime,
+                queued_at_ms: 5000,
+            };
+            let actual = projection_patch_prompt_messages(&job, &ledger, None).unwrap();
+            let expected = projection_patch_prompt_messages(&job, &prefix, None).unwrap();
+            assert_eq!(
+                actual.iter().map(|m| &m.content).collect::<Vec<_>>(),
+                expected.iter().map(|m| &m.content).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

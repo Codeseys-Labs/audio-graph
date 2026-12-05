@@ -141,3 +141,21 @@ Decision memo: `docs/agentic-runs/2026-08-20-audio-graph-3b48/decision-memo.md`
 (code-reality and constraint artifacts in the same directory). Seed:
 `audio-graph-3b48`; consumers: `audio-graph-fbca`, `audio-graph-44c1`.
 Retry-counter handoff: ADR-0035/ADR-0036. Surface split: ADR-0030.
+
+## Automatic live projection holdback (#665)
+
+Transcript events are committed and displayed immediately. Automatic Notes
+and Graph jobs select only the longest prefix of eligible finals in the same
+speech order as the acceptance gate, aged at least 4,000 ms from each
+current revision's receipt time. A young final blocks every final behind it.
+The next deadline re-observes the ledger through the same registered,
+Stop-aware clock mechanism used for deferred retries, even during silence.
+A held-back final alone is neither an attempt nor an error.
+
+Stop bypasses this delay for its full-transcript pass; capture-resume
+repair also bypasses it. Historical replay remains unchanged and reads
+accepted patches as before. The prompt accepts a proven append-only tail,
+but resolves only its own basis's covered events. The apply classifier,
+basis representation and hash, and durable event format are unchanged.
+Archived offline evaluation fixtures continue to reproduce their explicit
+scheduling steps; they are not live-clock simulations.
