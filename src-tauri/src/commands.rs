@@ -27973,28 +27973,164 @@ mod tests {
         });
     }
 
+    fn hold_graph_through_finalization(
+        state: &AppState,
+        extra: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let graph = state.knowledge_graph.clone();
+        let session = state.current_session_id();
+        let (started, ready) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _graph = graph.lock().unwrap();
+            started.send(()).unwrap();
+            let bound = std::time::Instant::now() + Duration::from_secs(15);
+            while !crate::sessions::load_index()
+                .iter()
+                .any(|s| s.id == session && s.status == "complete")
+            {
+                assert!(
+                    std::time::Instant::now() < bound,
+                    "finalization was blocked by graph save"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(extra);
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        holder
+    }
+
+    fn graph_shutdown_fixture() -> (AppState, std::path::PathBuf) {
+        let state = AppState::new();
+        let session = state.current_session_id();
+        crate::sessions::register_session(&session).unwrap();
+        state.knowledge_graph.lock().unwrap().add_entity(
+            &crate::graph::entities::ExtractedEntity {
+                name: "0".into(),
+                entity_type: "0".into(),
+                description: None,
+            },
+            0.,
+            "",
+        );
+        (state, crate::user_data::graph_path(&session).unwrap())
+    }
+
+    #[test]
+    fn shutdown_saves_graph_after_panicked_autosave_join() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            *state.graph_autosave_thread.lock().unwrap() =
+                Some(std::thread::spawn(|| panic!("fixture")));
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.autosave_join.failed"));
+            assert!(path.is_file());
+            assert!(logs.contains("shutdown.graph_save.done"));
+        });
+    }
+
+    #[test]
+    fn shutdown_saves_graph_after_timed_out_autosave_join() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let (release, waiting) = std::sync::mpsc::channel();
+            *state.graph_autosave_thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                let _ = waiting.recv_timeout(Duration::from_secs(30));
+            }));
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            release.send(()).unwrap();
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.autosave_join.timeout"));
+            assert!(path.is_file());
+            assert!(logs.contains("shutdown.graph_save.done"));
+        });
+    }
+
+    #[test]
+    fn shutdown_keeps_late_graph_save_alive_through_finalization() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            // This save outlasts even the unarmed fallback.
+            let holder = hold_graph_through_finalization(&state, Duration::from_millis(1600));
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            crate::shutdown::main_window_close(
+                &state.is_capturing,
+                || true,
+                || true,
+                || crate::graceful_shutdown(&handles),
+                &handles.exit_deadline,
+            );
+            let saved_at_return = path.is_file();
+            holder.join().unwrap();
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(saved_at_return);
+            assert!(logs.contains("shutdown.graph_save.timeout"));
+            assert!(logs.contains("shutdown.graph_save.late_done"));
+            let entry = crate::sessions::load_index()
+                .into_iter()
+                .find(|s| s.id == state.current_session_id())
+                .unwrap();
+            assert_eq!((entry.status.as_str(), entry.entity_count), ("complete", 1));
+        });
+    }
+
+    #[test]
+    fn shutdown_reports_a_late_graph_write_failure() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            std::fs::create_dir_all(&path).unwrap();
+            let holder = hold_graph_through_finalization(&state, Duration::ZERO);
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            holder.join().unwrap();
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.graph_save.late_failed"));
+        });
+    }
+
+    #[test]
+    fn shutdown_abandons_stalled_graph_only_without_a_watchdog() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, _) = graph_shutdown_fixture();
+            let graph = state.knowledge_graph.clone();
+            let (release, waiting) = std::sync::mpsc::channel();
+            let (started, ready) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let _graph = graph.lock().unwrap();
+                started.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(15)).is_ok()
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let _ = release.send(());
+            assert!(
+                holder.join().unwrap(),
+                "cleanup exceeded test safety timeout"
+            );
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.graph_save.abandoned"));
+        });
+    }
+
     #[test]
     fn shutdown_finishes_final_save_after_slow_autosave() {
         crate::user_data::in_private_test_process(|| {
-            let state = AppState::new();
-            crate::sessions::register_session(&state.current_session_id()).unwrap();
-            let path = crate::user_data::graph_path(&state.current_session_id()).unwrap();
-            state.knowledge_graph.lock().unwrap().add_entity(
-                &crate::graph::entities::ExtractedEntity {
-                    name: "0".into(),
-                    entity_type: "0".into(),
-                    description: None,
-                },
-                0.,
-                "",
-            );
+            let (state, path) = graph_shutdown_fixture();
             *state.graph_autosave_thread.lock().unwrap() = Some(std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(1500));
             }));
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
             let logs = crate::test_log_capture::render(&capture.finish());
-            assert!(logs.contains("shutdown.autosave_join.done"));
+            assert!(
+                logs.contains("shutdown.autosave_join.done")
+                    || logs.contains("shutdown.autosave_join.timeout")
+            );
             assert!(path.is_file());
             assert!(logs.contains("shutdown.graph_save.done"));
         });
@@ -28060,7 +28196,7 @@ mod tests {
         };
         let index = index.to_str().unwrap().parse::<usize>().unwrap();
         let state = stopped_capture_fixture(sources[index].clone());
-        let deadline = crate::shutdown::ExitDeadline::new(crate::CLOSE_BUDGET);
+        let shutdown = Arc::new(crate::ShutdownHandles::new(&state));
         let hidden = std::cell::Cell::new(false);
         crate::shutdown::main_window_close(
             &state.is_capturing,
@@ -28070,7 +28206,7 @@ mod tests {
                 true
             },
             || panic!("capturing close requested exit"),
-            &deadline,
+            &shutdown.exit_deadline,
         );
         assert!(hidden.get());
         let path = crate::user_data::transcript_path(&state.current_session_id()).unwrap();
@@ -28111,9 +28247,6 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, ["0", "1", "2", "3", "4"]);
-        // Prevent one real final save from ever acquiring its graph lock.
-        // The other targets exercise the ordinary, unstalled path.
-        let _held = (index == 0).then(|| state.knowledge_graph.lock().unwrap());
         crate::shutdown::tests::signal_close();
         crate::shutdown::main_window_close(
             &state.is_capturing,
@@ -28121,17 +28254,14 @@ mod tests {
             || true,
             || {
                 let capture = crate::test_log_capture::ThreadLogCapture::start();
-                crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+                crate::graceful_shutdown(&shutdown);
                 let logs = crate::test_log_capture::render(&capture.finish());
-                if index == 0 {
-                    assert!(logs.contains("shutdown.graph_save.timeout"));
-                }
                 assert!(logs.contains("shutdown.exit"));
                 assert!(state.transcript_writer.lock().unwrap().is_none());
                 assert!(state.projection_event_writer.lock().unwrap().is_none());
                 crate::shutdown::exit_immediately(EXIT_OBSERVED);
             },
-            &deadline,
+            &shutdown.exit_deadline,
         );
         panic!("exit callback did not terminate process");
     }

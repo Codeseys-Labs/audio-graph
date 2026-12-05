@@ -3710,6 +3710,7 @@ fn run_autosave_tick(
     session_id: &Arc<RwLock<String>>,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
+    periodic_stop: Option<&AtomicBool>,
 ) -> bool {
     // Snapshot session_id ONCE at tick entry. Every subsequent write in this
     // tick uses `current_sid` — never re-reads `session_id` — so the file path
@@ -3761,8 +3762,14 @@ fn run_autosave_tick(
     // ── Refresh session index stats ────────────────────────────────
     // Pass the tick-start-cached `current_sid`, NOT a fresh read of
     // session_id, so the stats update matches the file we just wrote above.
-    if crate::sessions::update_stats(&current_sid, segment_count, speaker_count, entity_count)
-        .is_err()
+    if crate::sessions::update_stats_if(
+        &current_sid,
+        segment_count,
+        speaker_count,
+        entity_count,
+        || periodic_stop.is_none_or(|stop| !stop.load(Ordering::SeqCst)),
+    )
+    .is_err()
     {
         log::warn!("autosave.stats_write_failed");
         return false;
@@ -3772,11 +3779,9 @@ fn run_autosave_tick(
 
 /// Run one final autosave tick synchronously at graceful shutdown.
 ///
-/// Called from the `RunEvent::Exit` handler AFTER the autosave thread has been
-/// signalled to stop and joined, so there is no concurrent writer for the same
-/// session file. The shutdown coordinator bounds the wait for this graph save + stats
-/// refresh (the same work as one loop tick) so a clean File→Quit doesn't lose
-/// up to ~30s of derived-graph state to the next-missed autosave tick.
+/// Called after signalling the periodic autosave and attempting its bounded
+/// join. Both snapshots write under the graph mutex. Only the final snapshot
+/// commits stats after shutdown; the periodic check runs under the index lock.
 ///
 /// A no-op (returns without touching disk) if the graphs directory cannot be
 /// resolved — mirrors [`spawn_graph_autosave`] returning `None`.
@@ -3793,7 +3798,7 @@ pub fn autosave_final_save(
         log::warn!("autosave.graph_directory_failed");
         return false;
     }
-    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer)
+    run_autosave_tick(&dir, session_id, knowledge_graph, transcript_buffer, None)
 }
 
 /// Spawn a background thread that auto-saves the knowledge graph every 30 seconds
@@ -3814,8 +3819,8 @@ pub fn autosave_final_save(
 /// [`AUTOSAVE_POLL_INTERVAL`] and exits promptly when set, so the graceful-
 /// shutdown path (`RunEvent::Exit`) can signal it and join this thread within a
 /// bounded budget instead of waiting out a full 30s `sleep`. The Exit handler
-/// performs the single final save itself via [`autosave_final_save`] AFTER this
-/// thread has exited, so there is no double-writer race on the session file.
+/// performs the final save via [`autosave_final_save`]. A periodic tick already
+/// in flight serializes its file write under the same graph lock.
 ///
 /// Returns the thread handle (or `None` if the graphs directory cannot be resolved).
 pub fn spawn_graph_autosave(
@@ -3840,9 +3845,7 @@ pub fn spawn_graph_autosave(
                 std::thread::sleep(AUTOSAVE_POLL_INTERVAL);
 
                 // Graceful-shutdown stop signal. Exit WITHOUT saving here — the
-                // Exit handler owns the single final save (via
-                // `autosave_final_save`) once this thread has joined, so we
-                // never race the final writer for the same session file.
+                // Exit owns the final save. Do not begin another periodic tick.
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
                     log::info!("Graph auto-save: stop signalled, exiting");
                     break;
@@ -3865,7 +3868,13 @@ pub fn spawn_graph_autosave(
                     continue;
                 }
 
-                run_autosave_tick(&dir, &session_id, &knowledge_graph, &transcript_buffer);
+                run_autosave_tick(
+                    &dir,
+                    &session_id,
+                    &knowledge_graph,
+                    &transcript_buffer,
+                    Some(&stop),
+                );
             }
         })
         .ok()?;
@@ -7310,6 +7319,66 @@ mod autosave_shutdown_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_periodic_tick_cannot_overwrite_the_final_graph_counts() {
+        crate::user_data::in_private_test_process(|| {
+            let state = crate::state::AppState::new();
+            let session = state.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            let add_node = |name: &str| {
+                state.knowledge_graph.lock().unwrap().add_entity(
+                    &ExtractedEntity {
+                        name: name.into(),
+                        entity_type: "0".into(),
+                        description: None,
+                    },
+                    0.,
+                    "",
+                );
+            };
+            add_node("0");
+            let dir = graphs_dir().unwrap();
+            ensure_dir(&dir).unwrap();
+            let (ready, paused) = std::sync::mpsc::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            let periodic = {
+                let graph = state.knowledge_graph.clone();
+                let session = state.session_id.clone();
+                let buffer = state.transcript_buffer.clone();
+                let stop = state.autosave_stop.clone();
+                std::thread::spawn(move || {
+                    crate::sessions::BEFORE_STATS_INDEX_LOCK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            ready.send(()).unwrap();
+                            release.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }))
+                    });
+                    assert!(!stop.load(Ordering::SeqCst));
+                    run_autosave_tick(&dir, &session, &graph, &buffer, Some(&stop))
+                })
+            };
+            paused.recv_timeout(Duration::from_secs(15)).unwrap();
+            state.autosave_stop.store(true, Ordering::SeqCst);
+            add_node("1");
+            assert!(autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let count = || {
+                crate::sessions::load_index()
+                    .into_iter()
+                    .find(|s| s.id == session)
+                    .unwrap()
+                    .entity_count
+            };
+            assert_eq!(count(), 2);
+            resume.send(()).unwrap();
+            assert!(periodic.join().unwrap());
+            assert_eq!(count(), 2);
+        });
     }
 
     #[test]

@@ -99,7 +99,7 @@ mod source_separation_fixtures;
 #[cfg(test)]
 pub(crate) mod test_log_capture;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -113,13 +113,22 @@ const STEP_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_BUDGET: Duration = Duration::from_secs(20);
 const WRITER_JOIN: Duration = Duration::from_secs(3);
 const WAIT_MARGIN: Duration = Duration::from_millis(100);
-const GRAPH_BUDGET: Duration = Duration::from_secs(4);
+// One pass: pre-exit analytics 1.1 + capture 1 + status 0.5 + producers 1.1
+// + three writers 9.3 + join/save 1.5/2.5 + finalize 1 + cards 0.5 = 18.5 s.
+// Terminal analytics overlaps the pass. Normally 1.5 s remains for framework
+// teardown. A late graph save may use all remaining time under the 20 s watchdog.
+const AUTOSAVE_JOIN_BUDGET: Duration = Duration::from_millis(1500);
+const GRAPH_SAVE_BUDGET: Duration = Duration::from_millis(2500);
+const LATE_SAVE_FALLBACK: Duration = Duration::from_secs(1);
+const DISPLAY_STEP_BUDGET: Duration = Duration::from_millis(500);
 
 /// Cheap `Arc` clones of the shared [`AppState`] fields the graceful-shutdown
 /// teardown needs. Captured before `app_state` is moved into `.manage(...)` and
 /// owned by the `move` `RunEvent` closure so teardown can run without a live
 /// `State<'_, AppState>` handle at Exit.
 struct ShutdownHandles {
+    exit_deadline: Arc<shutdown::ExitDeadline>,
+    display_transcript_write_misses: Arc<AtomicU64>,
     session_id: Arc<RwLock<String>>,
     autosave_stop: Arc<AtomicBool>,
     graph_autosave_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -138,6 +147,8 @@ struct ShutdownHandles {
 impl ShutdownHandles {
     fn new(state: &AppState) -> Self {
         Self {
+            exit_deadline: Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET)),
+            display_transcript_write_misses: state.display_transcript_write_misses.clone(),
             session_id: state.session_id.clone(),
             autosave_stop: state.autosave_stop.clone(),
             graph_autosave_thread: state.graph_autosave_thread.clone(),
@@ -230,7 +241,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         Outcome::analytics(crate::analytics::flush_on_exit())
     });
     step("capture", STEP_BUDGET, stop_captures_and_close_movement);
-    step("status", STEP_BUDGET, |h| {
+    step("status", DISPLAY_STEP_BUDGET, |h| {
         h.status.publish(|status| {
             status.end_transcription();
             *status.realtime_mut() = crate::events::RealtimeModes::default();
@@ -269,36 +280,30 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             None => Outcome::Absent,
         },
     );
-    let graph_deadline = std::time::Instant::now() + GRAPH_BUDGET;
-    let autosave = step("autosave_join", GRAPH_BUDGET, |h| {
-        match take_writer(&h.graph_autosave_thread) {
+    step(
+        "autosave_join",
+        AUTOSAVE_JOIN_BUDGET,
+        |h| match take_writer(&h.graph_autosave_thread) {
             Some(handle) => match handle.join() {
                 Ok(()) => Outcome::Done,
                 Err(_) => Outcome::Failed,
             },
             None => Outcome::Done,
-        }
-    });
-    if autosave == Outcome::Done {
-        step(
-            "graph_save",
-            graph_deadline.saturating_duration_since(std::time::Instant::now()),
-            |h| {
-                if crate::persistence::autosave_final_save(
-                    &h.session_id,
-                    &h.knowledge_graph,
-                    &h.transcript_buffer,
-                ) {
-                    Outcome::Done
-                } else {
-                    Outcome::Failed
-                }
-            },
+        },
+    );
+    // Both graph writers serialize on the graph mutex. A late or panicked
+    // periodic worker must never suppress the final snapshot.
+    let (saved, completion) = std::sync::mpsc::channel();
+    let h = handles.clone();
+    let graph = run_step("graph_save", GRAPH_SAVE_BUDGET, move || {
+        let ok = crate::persistence::autosave_final_save(
+            &h.session_id,
+            &h.knowledge_graph,
+            &h.transcript_buffer,
         );
-    } else {
-        // A detached autosave can still be writing this same file.
-        log::warn!("shutdown.graph_save.skipped");
-    }
+        let _ = saved.send(ok);
+        if ok { Outcome::Done } else { Outcome::Failed }
+    });
     step("finalize", STEP_BUDGET, |h| {
         let session = h
             .session_id
@@ -311,7 +316,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Outcome::Failed
         }
     });
-    step("card_summary", STEP_BUDGET, |h| {
+    step("card_summary", DISPLAY_STEP_BUDGET, |h| {
         let current_sid = h
             .session_id
             .read()
@@ -324,6 +329,32 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         }
     });
     analytics.finish();
+    if graph == Outcome::Timeout {
+        log::warn!("shutdown.graph_save.late");
+        // Wait for the SAME save, including any in-progress atomic rename or
+        // index update. With a watchdog only that watchdog may cut it short.
+        use std::sync::mpsc::RecvTimeoutError;
+        let result = if handles.exit_deadline.is_armed() {
+            completion
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            completion.recv_timeout(LATE_SAVE_FALLBACK)
+        };
+        match result {
+            Ok(true) => log::info!("shutdown.graph_save.late_done"),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                log::error!("shutdown.graph_save.late_failed")
+            }
+            Err(RecvTimeoutError::Timeout) => log::warn!("shutdown.graph_save.abandoned"),
+        }
+    }
+    let missing = handles
+        .display_transcript_write_misses
+        .load(Ordering::SeqCst);
+    if missing > 0 {
+        log::warn!("shutdown.transcript_rows_unwritten count={missing}");
+    }
     log::info!("shutdown.exit");
 }
 
@@ -478,7 +509,7 @@ pub fn run() {
 
     let shutdown = Arc::new(ShutdownHandles::new(&app_state));
     let capturing = app_state.is_capturing.clone();
-    let exit_deadline = Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET));
+    let exit_deadline = shutdown.exit_deadline.clone();
     let close_deadline = exit_deadline.clone();
 
     let builder = tauri::Builder::default()

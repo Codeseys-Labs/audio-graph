@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) struct ExitDeadline {
-    armed: std::sync::Once,
+    armed: std::sync::OnceLock<bool>,
     close_requested: AtomicBool,
     budget: Duration,
 }
@@ -12,13 +12,17 @@ pub(super) struct ExitDeadline {
 impl ExitDeadline {
     pub(super) fn new(budget: Duration) -> Self {
         Self {
-            armed: std::sync::Once::new(),
+            armed: std::sync::OnceLock::new(),
             close_requested: AtomicBool::new(false),
             budget,
         }
     }
     pub(super) fn arm(&self) {
-        self.armed.call_once(|| arm_exit_deadline(self.budget));
+        self.armed.get_or_init(|| arm_exit_deadline(self.budget));
+    }
+
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed.get() == Some(&true)
     }
 }
 
@@ -137,7 +141,7 @@ pub(super) fn run_step(
 /// Covers the interval between the accepted window close and Tauri's final
 /// process cleanup, including stalls outside our Exit callback. A healthy
 /// process exits of its own accord while this detached thread is sleeping.
-pub(super) fn arm_exit_deadline(budget: Duration) {
+fn arm_exit_deadline(budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     if thread::Builder::new()
         .name("close-deadline".into())
@@ -148,7 +152,7 @@ pub(super) fn arm_exit_deadline(budget: Duration) {
         .is_err()
     {
         log::error!("shutdown.watchdog_unavailable");
-        return;
+        return false;
     }
     // Diagnostics get a short head start. Neither logging nor launching this
     // second thread can delay the independent terminal deadline above.
@@ -159,6 +163,7 @@ pub(super) fn arm_exit_deadline(budget: Duration) {
             thread::sleep(delay.saturating_sub(Duration::from_millis(50)));
             log::error!("shutdown.exit.deadline");
         });
+    true
 }
 
 // The event loop may already be inside ordinary process cleanup. Calling
@@ -194,7 +199,7 @@ pub(crate) mod tests {
         let deadline = ExitDeadline::new(Duration::from_secs(300));
         // Isolate the ordering test from the terminal OS action. A separate child
         // exercises arming an actual watchdog through the same accepted close.
-        deadline.armed.call_once(|| {});
+        deadline.armed.set(false).unwrap();
         for _ in 0..2 {
             main_window_close(
                 &AtomicBool::new(true),
@@ -293,6 +298,14 @@ pub(crate) mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        std::fs::remove_dir_all(root).unwrap();
+        // Exit and file assertions have already succeeded. A Windows scanner can
+        // briefly retain a handle in this private fixture after the child exits.
+        for _ in 0..2 {
+            if std::fs::remove_dir_all(&root).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
