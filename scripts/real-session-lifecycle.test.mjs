@@ -163,7 +163,7 @@ test("after hook stops the player, tries capture recovery, and always records ap
     assert.match(hook, /finally \{[\s\S]*?captureStoppedBeforeClose = await stopCaptureBeforeClose\(\);[\s\S]*?record\("appClose", \{ \.\.\.closeAppNormally\(\), captureStoppedBeforeClose \}\);/);
 });
 
-for (const scenario of ["not_started", "already_ready", "stop_retry", "failed_stop", "already_clicked"]) {
+for (const scenario of ["not_started", "already_ready", "stop_retry", "failed_stop", "already_clicked", "pending_start"]) {
     test(`failed capture cleanup: ${scenario}`, (t) => {
         const result = runScript(t, `
 import { type ChildProcess } from "node:child_process";
@@ -176,24 +176,34 @@ async function $(selector) {
     if (selector !== 'button[aria-label="Stop"]') throw Error("unexpected control");
     lookups++;
     return {
-        isExisting: async () => true,
+        // A pending Start shows no Stop control for the first two looks.
+        isExisting: async () => scenario !== "pending_start" || lookups > 2,
         isEnabled: async () => true,
-        click: async () => { clicks++; if (scenario === "failed_stop" || clicks === 1) throw Error("fixture"); },
+        click: async () => { clicks++; if (scenario === "failed_stop" || (scenario !== "pending_start" && clicks === 1)) throw Error("fixture"); },
     };
 }
 const browser = {execute: async () => {
     probes++;
-    return {liveState: scenario === "stop_retry" && clicks >= 2 ? "ready" : "live"};
+    // While a Start is pending the strip already reads Ready, but the control is busy.
+    if (scenario === "pending_start") return {liveState: "ready", controlIdle: clicks >= 1};
+    return {liveState: scenario === "stop_retry" && clicks >= 2 ? "ready" : "live", controlIdle: true};
 }};
 ${player}
 startClicked = scenario !== "not_started";
 stopClicked = scenario === "already_clicked";
 captureReady = scenario === "already_ready";
 playerFailure = "player_exited_early";
-const stopped = await stopCaptureBeforeClose(scenario === "stop_retry" ? 1500 : 20);
+const stopped = await stopCaptureBeforeClose(["stop_retry", "pending_start"].includes(scenario) ? 3000 : 20);
 console.log(JSON.stringify({stopped, clicks, lookups, probes}));
 `);
-        assert.equal(result.stopped, {not_started: null, already_ready: true, stop_retry: true, failed_stop: false, already_clicked: false}[scenario]);
+        assert.equal(result.stopped, {not_started: null, already_ready: true, stop_retry: true, failed_stop: false, already_clicked: false, pending_start: true}[scenario]);
+        if (scenario === "pending_start") {
+            // Ready with a busy control is not "stopped": it keeps looking, clicks Stop once it exists, then succeeds.
+            assert.equal(result.clicks, 1);
+            assert.equal(result.lookups, 3);
+            assert.equal(result.probes, 3);
+            return;
+        }
         if (scenario === "stop_retry") {
             assert.equal(result.clicks, 2);
             assert.equal(result.probes, 2);

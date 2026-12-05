@@ -1802,10 +1802,16 @@ const captureDom = async () =>
   (await browser.execute(() => {
     const text = (document.querySelector(".workspace-switcher__state")?.textContent ?? "").trim();
     const states: Record<string, string> = { Ready: "ready", "Live session": "live", "Loaded session": "loaded" };
-    return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length };
-  })) as unknown as { liveState: string; mountedSegments: number };
+    // The one toggle reads Start and is not busy only when no start or stop is pending.
+    const start = document.querySelector('button[aria-label="Start"]');
+    return { liveState: states[text] ?? (text ? "other" : "absent"), mountedSegments: document.querySelectorAll("[data-segment-id]").length,
+      controlIdle: !!start && start.getAttribute("aria-busy") !== "true" };
+  })) as unknown as { liveState: string; mountedSegments: number; controlIdle: boolean };
 
-/** Failure cleanup must not call the player-aware waitFor or playerPause. */
+/** Failure cleanup must not call the player-aware waitFor or playerPause.
+ * The strip can read Ready while a Start is still pending or a cancelled one is
+ * still stopping, so Ready alone is not "stopped" here: the control must be idle too.
+ */
 async function stopCaptureBeforeClose(timeoutMs = 60000): Promise<boolean | null> {
   if (!startClicked) return null;
   if (captureReady) return true;
@@ -1821,7 +1827,8 @@ async function stopCaptureBeforeClose(timeoutMs = 60000): Promise<boolean | null
       } catch { /* The control may not be usable after a failed Start. */ }
     }
     try {
-      if ((await captureDom()).liveState === "ready") return true;
+      const dom = await captureDom();
+      if (dom.liveState === "ready" && dom.controlIdle) return true;
     } catch { /* A lost session may not supply a usable Ready observation. */ }
     await delay(Math.min(250, Math.max(0, deadline - Date.now())));
   }
