@@ -172,10 +172,11 @@ impl log::Log for AppLogger {
 
 static LOGGER: OnceLock<AppLogger> = OnceLock::new();
 
-/// Directory that holds log files: `<config_dir>/audio-graph/logs`.
+/// Directory that holds log files: `<$AUDIOGRAPH_DATA_DIR>/logs` when the
+/// data-root override is set, otherwise `<config_dir>/audio-graph/logs`.
 pub fn logs_dir() -> Result<PathBuf, String> {
-    let dir = crate::credentials::config_dir()?.join("logs");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create logs dir: {e}"))?;
+    let dir = crate::storage_roots::logs_root()?;
+    fs::create_dir_all(&dir).map_err(|_| "logging/create_logs_dir_failed".to_string())?;
     Ok(dir)
 }
 
@@ -421,5 +422,185 @@ mod tests {
         // aren't silently swallowing logs.
         apply_log_level("info");
         assert_eq!(log::max_level(), LevelFilter::Info);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn init_writes_logs_under_data_override_without_creating_default_dir() {
+        crate::user_data::in_private_test_process(|| {
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::remove_var("RUST_LOG") };
+
+            let override_dir =
+                PathBuf::from(std::env::var_os(crate::storage_roots::DATA_DIR_ENV).unwrap());
+            let default_cred = crate::storage_roots::credential_root().unwrap();
+            let default_logs = default_cred.join("logs");
+            assert!(!default_cred.exists());
+            assert!(!default_logs.exists());
+
+            init();
+            log::info!("logging.override_startup_probe");
+            log::logger().flush();
+
+            let expected_dir = override_dir.join("logs");
+            let expected_file = expected_dir.join(LOG_FILE_NAME);
+            assert_eq!(log_file_path().unwrap(), expected_file);
+            let contents = fs::read_to_string(&expected_file).unwrap();
+            assert!(contents.contains("logging.override_startup_probe"));
+            assert!(!default_logs.exists());
+            assert!(!default_cred.exists());
+
+            let info = log_info(true, LogFileMode::Archive, "info").unwrap();
+            assert_eq!(info.dir, expected_dir.display().to_string());
+            assert_eq!(
+                info.active_path.as_deref(),
+                Some(expected_file.display().to_string().as_str())
+            );
+            assert_eq!(info.files.len(), 1);
+            assert_eq!(info.files[0].name, LOG_FILE_NAME);
+            assert!(info.files[0].is_active);
+        });
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn archive_and_purge_act_only_on_override_logs_dir() {
+        crate::user_data::in_private_test_process(|| {
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::remove_var("RUST_LOG") };
+
+            let override_dir =
+                PathBuf::from(std::env::var_os(crate::storage_roots::DATA_DIR_ENV).unwrap());
+            let override_logs = override_dir.join("logs");
+            fs::create_dir_all(&override_logs).unwrap();
+            fs::write(override_logs.join(LOG_FILE_NAME), b"previous-launch\n").unwrap();
+
+            // Plant decoy logs in the default logs folder; neither archive nor
+            // purge may touch them while AUDIOGRAPH_DATA_DIR is set.
+            let default_logs = crate::storage_roots::credential_root()
+                .unwrap()
+                .join("logs");
+            fs::create_dir_all(&default_logs).unwrap();
+            let decoy_active = default_logs.join(LOG_FILE_NAME);
+            let decoy_archived = default_logs.join("audio-graph-20260101-000000.log");
+            fs::write(&decoy_active, b"default-active-untouched\n").unwrap();
+            fs::write(&decoy_archived, b"default-archived-untouched\n").unwrap();
+
+            init();
+            log::info!("logging.current_launch_probe");
+            log::logger().flush();
+
+            let active_contents = fs::read_to_string(override_logs.join(LOG_FILE_NAME)).unwrap();
+            assert!(active_contents.contains("logging.current_launch_probe"));
+            assert!(!active_contents.contains("previous-launch"));
+
+            let archived_files: Vec<PathBuf> = fs::read_dir(&override_logs)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name().and_then(|n| n.to_str()) != Some(LOG_FILE_NAME)
+                        && path.extension().and_then(|e| e.to_str()) == Some("log")
+                })
+                .collect();
+            assert_eq!(archived_files.len(), 1);
+            assert_eq!(
+                fs::read_to_string(&archived_files[0]).unwrap(),
+                "previous-launch\n"
+            );
+
+            assert_eq!(
+                fs::read_to_string(&decoy_active).unwrap(),
+                "default-active-untouched\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&decoy_archived).unwrap(),
+                "default-archived-untouched\n"
+            );
+            assert_eq!(fs::read_dir(&default_logs).unwrap().count(), 2);
+
+            let removed = purge_logs().unwrap();
+            assert_eq!(removed, 1);
+            assert!(override_logs.join(LOG_FILE_NAME).exists());
+            assert!(!archived_files[0].exists());
+            assert_eq!(
+                fs::read_to_string(&decoy_active).unwrap(),
+                "default-active-untouched\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&decoy_archived).unwrap(),
+                "default-archived-untouched\n"
+            );
+            assert_eq!(fs::read_dir(&default_logs).unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn init_writes_logs_to_default_dir_when_override_unset() {
+        crate::user_data::in_private_test_process(|| {
+            let override_dir =
+                PathBuf::from(std::env::var_os(crate::storage_roots::DATA_DIR_ENV).unwrap());
+            // SAFETY: this private child process runs this one test.
+            unsafe {
+                std::env::remove_var("RUST_LOG");
+                std::env::remove_var(crate::storage_roots::DATA_DIR_ENV);
+            }
+
+            let default_logs = crate::storage_roots::credential_root()
+                .unwrap()
+                .join("logs");
+
+            init();
+            log::info!("logging.default_startup_probe");
+            log::logger().flush();
+
+            let expected_file = default_logs.join(LOG_FILE_NAME);
+            assert_eq!(log_file_path().unwrap(), expected_file);
+            assert!(
+                fs::read_to_string(&expected_file)
+                    .unwrap()
+                    .contains("logging.default_startup_probe")
+            );
+            assert!(!override_dir.join("logs").exists());
+        });
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn invalid_data_override_errors_without_creating_default_logs_dir() {
+        crate::user_data::in_private_test_process(|| {
+            let default_cred = crate::storage_roots::credential_root().unwrap();
+            let default_logs = default_cred.join("logs");
+            let relative = format!("audio-graph-rel-logs-{}", uuid::Uuid::new_v4());
+
+            for (index, (value, code)) in [
+                ("", "storage_root/data_dir_empty"),
+                (relative.as_str(), "storage_root/data_dir_relative"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: this private child process runs this one test.
+                unsafe { std::env::set_var(crate::storage_roots::DATA_DIR_ENV, value) };
+                if index == 0 {
+                    init();
+                }
+                assert_eq!(logs_dir().unwrap_err(), code);
+                assert_eq!(log_file_path().unwrap_err(), code);
+                assert_eq!(
+                    configure_file_logging(true, LogFileMode::Archive).unwrap_err(),
+                    code
+                );
+                assert_eq!(
+                    log_info(true, LogFileMode::Archive, "info").unwrap_err(),
+                    code
+                );
+                assert_eq!(purge_logs().unwrap_err(), code);
+                assert!(!default_logs.exists());
+                assert!(!default_cred.exists());
+                assert!(!std::path::Path::new(&relative).exists());
+            }
+        });
     }
 }

@@ -1224,14 +1224,17 @@ AudioGraph has four roots. `storage_roots.rs` resolves all of them:
 |---|---|---|
 | Settings | `<config>/com.rsac.audiograph/config.yaml` (legacy import: `<data>/com.rsac.audiograph/settings.json`) | `settings/mod.rs` |
 | Models | `<data>/com.rsac.audiograph/models/`; `models/` under the working directory if the OS reports no per-user data folder | `models/mod.rs` |
-| Credentials and logs | OS keychain by default; `<config>/audio-graph/credentials.yaml` only for legacy import or explicit file/fallback mode; logs in `<config>/audio-graph/logs/` | `credentials/mod.rs`, `logging/mod.rs` |
+| Credentials | OS keychain by default; `<config>/audio-graph/credentials.yaml` only for legacy import or explicit file/fallback mode | `credentials/mod.rs` |
+| Logs | `$AUDIOGRAPH_DATA_DIR/logs/` when `AUDIOGRAPH_DATA_DIR` is set, otherwise `<config>/audio-graph/logs/` | `logging/mod.rs` |
 | Session artifacts | `$AUDIOGRAPH_DATA_DIR` when set, otherwise `~/.audiograph/` | `user_data.rs`, `sessions/`, `persistence/` |
 
 `<config>` and `<data>` are `dirs::config_dir()` and `dirs::data_dir()`, as in
 Tauri's `app_config_dir()` and `app_data_dir()`. `AUDIOGRAPH_DATA_DIR` must be
 an absolute path. An empty or relative value is an error
 (`storage_root/data_dir_empty`, `storage_root/data_dir_relative`): nothing is
-saved and capture does not start. It moves the session artifacts only.
+saved and capture does not start. It moves the session artifacts and app logs
+(`$AUDIOGRAPH_DATA_DIR/logs/`) only; credentials, settings, and models stay in
+their default roots.
 
 In a test build all four roots are under a temporary folder owned by the test
 process, on every platform, and a test that aims a credential store or a data

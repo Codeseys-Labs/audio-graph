@@ -1,9 +1,10 @@
-//! The four folders AudioGraph keeps on disk, resolved in one place.
+//! The storage roots AudioGraph keeps on disk, resolved in one place.
 //!
 //! | Root | Where | Holds |
 //! |---|---|---|
 //! | data | `$AUDIOGRAPH_DATA_DIR`, else `<home>/.audiograph` | session artifacts |
-//! | credentials | `<config>/audio-graph` | credential files, `logs/` |
+//! | credentials | `<config>/audio-graph` | credential files |
+//! | logs | `$AUDIOGRAPH_DATA_DIR/logs`, else `<config>/audio-graph/logs` | `audio-graph.log`, archived logs |
 //! | settings | `<config>/<app identifier>` | `config.yaml` |
 //! | app data | `<data>/<app identifier>` | `models/`, legacy `settings.json` |
 //!
@@ -18,7 +19,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// Moves the data root. The other three roots are not affected by it.
+/// Moves the data root and log root. Credentials, settings and app data are not affected by it.
 pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
 
 /// Why a root could not be resolved. Carries no path.
@@ -99,6 +100,16 @@ fn credential_root_in(config: Option<PathBuf>) -> Result<PathBuf, StorageRootErr
         .ok_or(StorageRootError::ConfigUnavailable)
 }
 
+fn logs_root_in(
+    data_override: Result<Option<PathBuf>, StorageRootError>,
+    config: Option<PathBuf>,
+) -> Result<PathBuf, StorageRootError> {
+    match data_override? {
+        Some(dir) => Ok(dir.join("logs")),
+        None => Ok(credential_root_in(config)?.join("logs")),
+    }
+}
+
 // The next two are Tauri's desktop `app_config_dir` and `app_data_dir`. A test
 // below compares them with Tauri's own answer on the platform it runs on.
 
@@ -166,9 +177,18 @@ pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
     Ok(path)
 }
 
-/// Credential files and logs.
+/// Credential files.
 pub(crate) fn credential_root() -> Result<PathBuf, StorageRootError> {
     let path = credential_root_in(base::config())?;
+    #[cfg(test)]
+    test_root::assert_owned(&path);
+    Ok(path)
+}
+
+/// Log files: `<$AUDIOGRAPH_DATA_DIR>/logs` when an override is set, else
+/// `<config>/audio-graph/logs`.
+pub(crate) fn logs_root() -> Result<PathBuf, StorageRootError> {
+    let path = logs_root_in(data_override(), base::config())?;
     #[cfg(test)]
     test_root::assert_owned(&path);
     Ok(path)
@@ -511,6 +531,61 @@ mod tests {
         }
     }
 
+    /// The log root resolves under the process temporary folder in a test build,
+    /// both with `AUDIOGRAPH_DATA_DIR` set and without it, while credentials,
+    /// settings and app data stay in their own temporary roots.
+    #[test]
+    #[allow(unsafe_code)]
+    fn log_root_is_temporary_in_a_test_build() {
+        crate::user_data::in_private_test_process(|| {
+            use tauri::Manager;
+            let app = app_named(IDENTIFIER);
+            let handle = app.handle();
+            let override_dir = PathBuf::from(std::env::var_os(DATA_DIR_ENV).unwrap());
+            let default_cred = credential_root().unwrap();
+            let default_logs = default_cred.join("logs");
+
+            let override_logs = logs_root().unwrap();
+            assert_eq!(override_logs, override_dir.join("logs"));
+            assert_ne!(override_logs, default_logs);
+            test_root::assert_temporary(&override_logs);
+            assert!(default_cred.starts_with(test_root::process_root()));
+            assert!(
+                settings_root(handle)
+                    .unwrap()
+                    .starts_with(test_root::process_root())
+            );
+            assert!(
+                app_data_root(handle)
+                    .unwrap()
+                    .starts_with(test_root::process_root())
+            );
+            assert_eq!(crate::logging::logs_dir().unwrap(), override_logs);
+            assert!(!default_logs.exists());
+
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::remove_var(DATA_DIR_ENV) };
+            let fallback_logs = logs_root().unwrap();
+            assert_eq!(fallback_logs, default_logs);
+            assert!(fallback_logs.starts_with(test_root::process_root()));
+            test_root::assert_temporary(&fallback_logs);
+            assert_eq!(crate::logging::logs_dir().unwrap(), fallback_logs);
+
+            for real in [
+                data_root_in(os_base::home()).ok(),
+                credential_root_in(os_base::config()).ok(),
+                app.path().app_config_dir().ok(),
+                app.path().app_data_dir().ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert!(!override_logs.starts_with(&real));
+                assert!(!fallback_logs.starts_with(&real));
+            }
+        });
+    }
+
     /// Every folder lookup the app's own roots need lives in this file. The
     /// other names below read a folder that belongs to another program.
     #[test]
@@ -715,6 +790,81 @@ mod tests {
             String::from(StorageRootError::DataDirRelative),
             "storage_root/data_dir_relative"
         );
+    }
+
+    #[test]
+    fn logs_root_uses_data_override_or_default_and_refuses_invalid_override() {
+        let absolute = std::env::temp_dir().join("reed");
+        let config = Some(PathBuf::from("H/config"));
+
+        // Override set: resolves to <override>/logs regardless of config base.
+        assert_eq!(
+            logs_root_in(
+                parse_data_override(Some(absolute.clone().into())),
+                config.clone()
+            ),
+            Ok(absolute.join("logs"))
+        );
+        assert_eq!(
+            logs_root_in(parse_data_override(Some(absolute.clone().into())), None),
+            Ok(absolute.join("logs"))
+        );
+
+        // Override not set: resolves to <config>/audio-graph/logs.
+        assert_eq!(
+            logs_root_in(parse_data_override(None), config.clone()),
+            Ok(PathBuf::from("H/config/audio-graph/logs"))
+        );
+        assert_eq!(
+            logs_root_in(parse_data_override(None), None),
+            Err(StorageRootError::ConfigUnavailable)
+        );
+        assert_eq!(
+            logs_root_in(Ok(None), os_base::config()).ok(),
+            dirs::config_dir().map(|base| base.join("audio-graph").join("logs"))
+        );
+
+        // Empty or relative override: closed error, never a fallback.
+        assert_eq!(
+            logs_root_in(parse_data_override(Some("".into())), config.clone()),
+            Err(StorageRootError::DataDirEmpty)
+        );
+        for relative in [" ", ".", "..", "reed", "./reed", "reed/sedge", "~/reed"] {
+            assert_eq!(
+                logs_root_in(parse_data_override(Some(relative.into())), config.clone()),
+                Err(StorageRootError::DataDirRelative)
+            );
+        }
+        #[cfg(windows)]
+        for relative in ["C:reed", "\\reed", "/reed"] {
+            assert_eq!(
+                logs_root_in(parse_data_override(Some(relative.into())), config.clone()),
+                Err(StorageRootError::DataDirRelative)
+            );
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn logs_root_env_override_set_unset_empty_and_relative() {
+        crate::user_data::in_private_test_process(|| {
+            let override_dir = PathBuf::from(std::env::var_os(DATA_DIR_ENV).unwrap());
+            let default_logs = credential_root().unwrap().join("logs");
+
+            assert_eq!(logs_root(), Ok(override_dir.join("logs")));
+
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::remove_var(DATA_DIR_ENV) };
+            assert_eq!(logs_root(), Ok(default_logs));
+
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::set_var(DATA_DIR_ENV, "") };
+            assert_eq!(logs_root(), Err(StorageRootError::DataDirEmpty));
+
+            // SAFETY: this private child process runs this one test.
+            unsafe { std::env::set_var(DATA_DIR_ENV, "relative-logs-dir") };
+            assert_eq!(logs_root(), Err(StorageRootError::DataDirRelative));
+        });
     }
 
     #[test]
