@@ -190,13 +190,17 @@ def live_launch_logs(run, log):
     """The log files the live launch may have left: only those in the run's own data root."""
     folder = run / "data" / "logs"
     require(folder.is_dir(), "no_run_logs_folder")
+    # Neither the folder nor a log in it may be a link that leads somewhere else.
+    require(folder.resolve() == run.resolve() / "data" / "logs", "log_outside_run_data_root")
     folder = folder.resolve()
     # The relaunch archives the live launch's log, so its name is not fixed.
     candidates = sorted(folder.glob("audio-graph*.log"))
     if log is not None:
-        require(log.resolve().parent == folder, "log_outside_run_data_root")
-        candidates = [log.resolve()]
+        candidates = [log]
     require(bool(candidates), "no_run_log_file")
+    # Every one, found or named, must lie in the folder before any is opened.
+    candidates = [candidate.resolve() for candidate in candidates]
+    require(all(candidate.parent == folder for candidate in candidates), "log_outside_run_data_root")
     return candidates
 
 

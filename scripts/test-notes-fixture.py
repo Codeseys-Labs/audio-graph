@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -245,6 +246,22 @@ def snapshot(folder):
             for p in sorted(folder.rglob("*"))}
 
 
+def link_folder(target, link):
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def link_file(target, link):
+    """Without the right to link a file, a junction to its folder leads out too."""
+    try:
+        os.symlink(target, link)
+    except OSError:
+        link_folder(target.parent, link)
+
+
 class InspectTests(unittest.TestCase):
     def test_read_only_writes_nothing_into_the_run(self):
         with TemporaryDirectory() as tmp:
@@ -285,6 +302,10 @@ class InspectTests(unittest.TestCase):
                         fixture.inspect_saved(run, out=target)
             self.assertEqual(out.read_bytes(), kept)
             self.assertEqual(snapshot(run), before)
+            # Refused before anything is read: a run that could not be inspected says the same.
+            (run / "private" / "state.json").unlink()
+            with self.assertRaisesRegex(ValueError, "^out_exists$"):
+                fixture.inspect_saved(run, out=out)
             self.assertFalse((SCRIPT.parent / "report.json").exists())
 
     def test_a_file_that_appears_during_the_inspection_is_not_replaced(self):
@@ -315,6 +336,28 @@ class InspectTests(unittest.TestCase):
                 elsewhere.write_bytes(archived.read_bytes())
                 with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
                     fixture.inspect_saved(run, elsewhere, read_only=True)
+
+    def test_a_found_log_that_links_out_of_the_run_is_not_read(self):
+        with TemporaryDirectory() as tmp:
+            elsewhere = Path(tmp) / "elsewhere"
+            elsewhere.mkdir()
+            outside_log = elsewhere / "audio-graph.log"
+            outside_log.write_text("\n".join(LIVE_LOG) + "\n", encoding="utf-8")
+            # The only log that matches the live scan is the one outside.
+            run = saved_run(tmp, {"audio-graph.log": RELAUNCH_LOG})
+            link_file(outside_log, run / "data" / "logs" / "audio-graph-20260101-000000.log")
+            with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
+                fixture.inspect_saved(run, read_only=True)
+
+    def test_a_logs_folder_that_links_out_of_the_run_is_not_read(self):
+        with TemporaryDirectory() as tmp:
+            elsewhere = Path(tmp) / "elsewhere"
+            elsewhere.mkdir()
+            (elsewhere / "audio-graph.log").write_text("\n".join(LIVE_LOG) + "\n", encoding="utf-8")
+            run = saved_run(tmp, False)
+            link_folder(elsewhere, run / "data" / "logs")
+            with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
+                fixture.inspect_saved(run, read_only=True)
 
     def test_a_run_without_its_own_logs_has_a_closed_reason(self):
         cases = ((False, LIVE_SCAN, "no_run_logs_folder"), ({}, LIVE_SCAN, "no_run_log_file"),
