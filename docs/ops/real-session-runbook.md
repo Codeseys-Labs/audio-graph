@@ -141,6 +141,65 @@ The run records the fixture SHA-256 and grades commitment counts against the
 observed capture and rename windows. This mode exercises the same live capture
 and provider route with synthesized speech.
 
+### Rebuilding the local Notes rehearsal
+
+On Windows, `scripts/notes-fixture.py` builds the prepared rehearsal from
+`scripts/notes-fixture-dialogue.txt`. It needs Python 3.10+, Windows PowerShell
+with the local .NET `System.Speech` synthesizer and enabled English voices of
+two different genders, plus ffmpeg and ffprobe. No network speech service or
+account is used. The synthesizer writes WAV clips directly to disk, never to
+an output endpoint. The generator places alternating clips into fixed 13-second
+slots on a 30-second grid, then encodes 2,040 seconds of audio as MP3. Fixed
+slots give the same schedule; encoded bytes may vary with installed engine
+and encoder versions. It refuses overlong clips, missing or unbalanced voices,
+commitments outside the three specified windows, and forbidden labels.
+Discussion and first-person commitment slots are separate.
+
+From an already extracted kit, use the Windows path to that kit:
+
+```bash
+python scripts/notes-fixture.py build --kit "$(cygpath -w "$KIT")"
+python scripts/notes-fixture.py verify --kit "$(cygpath -w "$KIT")"
+python -B scripts/test-notes-fixture.py
+python scripts/notes-fixture.py instrument --kit "$(cygpath -w "$KIT")"
+export RS_OUTPUT_ENDPOINT='fragment-one;fragment-two'
+bash "$KIT/run.sh" preflight
+RS_AUDIO_SOURCE=notes_fixture bash "$KIT/run.sh" reconnect
+```
+
+The build writes `<kit>/audio/notes-fixture.mp3` and
+`<kit>/audio/notes-fixture-metadata.json`, both private. It reports only the
+hash, duration, scheduled commitment counts, and clip-duration shares. The
+optional fixture diagnostic instrumentation applies to the extracted kit only:
+it waits up to five minutes for an owned app to exit after requesting close,
+records elapsed milliseconds, and retains the last twelve log records reduced
+to closed message templates and targets. It does not change the summarizer or
+pass criteria. Do not reapply instrumentation to the same extracted kit.
+
+After the capture, derive the run-local coverage file using the actual
+capture/rename windows and a distinct role-to-confirmed-cluster match from
+pre-rename saved speaker spans. The private comparison counts unique four-word
+phrases of the authored dialogue per role, excludes shared phrases and refuses
+ambiguous matches; it never emits words, ids or transcript text. `coverage`
+checks the fixture hash, reports the three separate commitment counts in run
+label order to `evidence/fixture-corpus.json`, and writes precisely the existing count-only input
+`<run>/private/corpus-coverage.json` (`before` and `after` arrays). The `after`
+array includes both post-rename groups; the existing grader is unchanged.
+
+```bash
+python scripts/notes-fixture.py coverage --kit "$(cygpath -w "$KIT")" --run "$(cygpath -w "$RUN")"
+bun "$(cygpath -w "$KIT")\summarize.ts" "$(cygpath -w "$RUN")" > "$RUN/evidence/summary.json"
+```
+
+Keep the generated audio, metadata, and run-local coverage private; do not
+commit any of them. Preserve the graded evidence until independent regrading.
+
+For fixture shutdown and chronology diagnostics, `inspect --run <run> --log
+<live-launch-log>` accepts the live launch's archived log in place, verifies its
+level counts and forced-drop marker against the kit's live log extract, and
+writes only `evidence/fixture-inspection.json`: flat and canonical row counts,
+first-final arrival-order decreases, and the three closed shutdown INFO counts.
+
 A phase counts as finished when the driver writes its `done` record. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
 The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
