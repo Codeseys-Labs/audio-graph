@@ -10,10 +10,8 @@
  * span carries `basis_asr_span_ids` / `basis_transcript_segment_ids` — the link
  * back to the transcript spans/segments it attributes.
  *
- * The frontend stores the raw `diarizationSpanRevisions` event stream but, until
- * this module, never materialized them onto the rendered transcript, so the UI
- * speaker attribution could lag (or contradict) the backend ledger. This module
- * provides the missing JOIN:
+ * The live store compacts revisions by span. The same JOIN handles those
+ * winners and a saved history of revisions:
  *
  *   1. `materializeSpeakerTimeline(revisions)` replays the event stream into the
  *      same `latest_spans` shape the backend `SpeakerTimeline` exposes —
@@ -30,12 +28,28 @@
  */
 import type { DiarizationSpanRevisionEvent, TranscriptSegment } from "../types";
 
+/** Restore every distinct historical span, ordered by its last accepted update. */
+export function compactSpeakerRevisions(
+  revisions: Iterable<DiarizationSpanRevisionEvent>,
+): DiarizationSpanRevisionEvent[] {
+  const winners = new Map<string, DiarizationSpanRevisionEvent>();
+  for (const revision of revisions) {
+    const current = winners.get(revision.span_id);
+    if (current && current.revision_number >= revision.revision_number)
+      continue;
+    winners.delete(revision.span_id);
+    winners.set(revision.span_id, revision);
+  }
+  return [...winners.values()];
+}
+
 /**
  * A materialized speaker-timeline span — the winning revision for a given
  * `span_id`, mirroring one entry of the backend
  * `SpeakerTimeline::latest_spans`.
  */
 export interface MaterializedSpeakerSpan {
+  connection_number: number;
   span_id: string;
   provider: string;
   timeline_id: string;
@@ -67,6 +81,7 @@ function toMaterializedSpan(
   revision: DiarizationSpanRevisionEvent,
 ): MaterializedSpeakerSpan {
   return {
+    connection_number: revision.connection_number ?? 0,
     span_id: revision.span_id,
     provider: revision.provider,
     timeline_id: revision.timeline_id,
@@ -94,8 +109,8 @@ function millis(seconds: number): number {
 }
 
 function compareSpans(
-  a: MaterializedSpeakerSpan,
-  b: MaterializedSpeakerSpan,
+  a: Pick<MaterializedSpeakerSpan, "span_id" | "start_time" | "end_time">,
+  b: Pick<MaterializedSpeakerSpan, "span_id" | "start_time" | "end_time">,
 ): number {
   return (
     millis(a.start_time) - millis(b.start_time) ||
@@ -146,6 +161,70 @@ export function materializeSpeakerTimeline(
   return [...latestBySpan.values()].sort(compareSpans);
 }
 
+type AttributionCandidate = Pick<
+  MaterializedSpeakerSpan,
+  | "span_id"
+  | "start_time"
+  | "end_time"
+  | "revision_number"
+  | "received_at_ms"
+  | "basis_asr_span_ids"
+  | "basis_transcript_segment_ids"
+>;
+
+function compareAttribution(a: AttributionCandidate, b: AttributionCandidate) {
+  return (
+    b.revision_number - a.revision_number ||
+    b.received_at_ms - a.received_at_ms ||
+    compareSpans(a, b)
+  );
+}
+
+function winningSpeakerSpans<T extends AttributionCandidate>(
+  spans: T[],
+  rowIds?: Set<string>,
+): Map<string, T> {
+  const winners = new Map<string, T>();
+  for (const span of spans) {
+    for (const id of [
+      ...span.basis_transcript_segment_ids,
+      ...span.basis_asr_span_ids,
+    ]) {
+      if (rowIds && !rowIds.has(id)) continue;
+      const current = winners.get(id);
+      if (!current || compareAttribution(span, current) < 0) {
+        winners.set(id, span);
+      }
+    }
+  }
+  return winners;
+}
+
+/** Keep every retained transcript row's winning span and the 32 most recently accepted spans.
+ * Above 500 spans, drop unprotected spans oldest first until 500 remain or all are protected. */
+export function limitLiveSpeakerWindow(
+  revisions: DiarizationSpanRevisionEvent[],
+  rows: TranscriptSegment[],
+) {
+  const limit = 500;
+  let excess = revisions.length - limit;
+  if (excess <= 0) return revisions;
+  if (rows.length === 0) return revisions.slice(-limit);
+  const winners = winningSpeakerSpans(
+    revisions,
+    new Set(rows.map((row) => row.id)),
+  );
+  const keep = new Set(winners.values());
+  for (const span of revisions.slice(-32)) keep.add(span);
+  return revisions.filter((span) => {
+    if (excess > 0 && !keep.has(span)) {
+      excess--;
+      return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Build a lookup from a transcript span/segment id to its winning speaker
  * attribution. A diarization span attributes the transcript spans listed in its
@@ -159,24 +238,7 @@ export function speakerAttributionIndex(
   timeline: MaterializedSpeakerSpan[],
 ): Map<string, SpeakerAttribution> {
   const index = new Map<string, SpeakerAttribution>();
-  const winners = new Map<string, MaterializedSpeakerSpan>();
-  for (const span of timeline) {
-    const basisIds = new Set<string>([
-      ...span.basis_transcript_segment_ids,
-      ...span.basis_asr_span_ids,
-    ]);
-    for (const id of basisIds) {
-      const current = winners.get(id);
-      if (
-        !current ||
-        span.revision_number > current.revision_number ||
-        (span.revision_number === current.revision_number &&
-          span.received_at_ms > current.received_at_ms)
-      ) {
-        winners.set(id, span);
-      }
-    }
-  }
+  const winners = winningSpeakerSpans(timeline);
   for (const [id, span] of winners) {
     index.set(id, {
       speaker_id: span.speaker_id,

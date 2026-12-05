@@ -68,13 +68,7 @@ pub(crate) fn self_candidates(
                 mic.entry(source).or_default().push(interval);
                 // Deepgram replacements carry a connection-qualified timeline
                 // while their capture source and dominance denominator stay fixed.
-                let matches_source = s.timeline_id == source
-                    || (s.provider == "deepgram"
-                        && s.timeline_id
-                            .strip_prefix(source)
-                            .and_then(|suffix| suffix.strip_prefix(":connection-"))
-                            .and_then(|generation| generation.parse::<u64>().ok())
-                            .is_some_and(|generation| generation > 0));
+                let matches_source = s.timeline_id == source || super::speaker_connection(s) > 0;
                 if s.identity.is_none()
                     && matches_source
                     && let Some(c) = super::ClusterRef::origin(s)
