@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedLog {
+    pub at: std::time::Instant,
     pub level: log::Level,
     pub target: String,
     pub message: String,
@@ -30,6 +31,7 @@ impl log::Log for TestLogger {
             return;
         }
         let captured = CapturedLog {
+            at: std::time::Instant::now(),
             level: record.level(),
             target: record.target().to_owned(),
             message: record.args().to_string(),

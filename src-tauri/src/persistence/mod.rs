@@ -2625,14 +2625,25 @@ impl Drop for TranscriptProducer {
 fn join_writer(
     name: &'static str,
     handle: Option<std::thread::JoinHandle<bool>>,
-    timeout: std::time::Duration,
+    timeout: Option<std::time::Duration>,
 ) -> Result<bool, crate::shutdown::Outcome> {
     use crate::shutdown::Outcome;
     let Some(handle) = handle else {
         return Ok(true);
     };
-    let (send, receive) = mpsc::channel();
     let started = std::time::Instant::now();
+    // The exit coordinator owns both waits. Its worker must retain the join
+    // through the final flush even if the first-pass budget expires.
+    let Some(timeout) = timeout else {
+        let result = handle.join().map_err(|_| Outcome::Failed);
+        log::info!(
+            "{name}.shutdown_join elapsed_ms={} joined={}",
+            started.elapsed().as_millis(),
+            result.is_ok()
+        );
+        return result;
+    };
+    let (send, receive) = mpsc::channel();
     std::thread::Builder::new()
         .name(format!("{name}-join"))
         .spawn(move || {
@@ -2673,6 +2684,11 @@ pub struct TranscriptWriter {
     shutdown_requested: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static START_WRITER_AFTER: std::cell::Cell<Option<mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
+}
+
 impl TranscriptWriter {
     /// Spawn a new transcript writer thread for the given session.
     ///
@@ -2691,10 +2707,16 @@ impl TranscriptWriter {
         let shutdown_flag = shutdown_requested.clone();
         let thread_path = file_path.clone();
 
+        #[cfg(test)]
+        let start_after = START_WRITER_AFTER.take();
         let handle = std::thread::Builder::new()
             .name("transcript-writer".to_string())
             .spawn(move || {
                 let mut writer = BufWriter::new(file);
+                #[cfg(test)]
+                if let Some(release) = start_after {
+                    release.recv().unwrap();
+                }
                 let mut rows_ok = true;
 
                 // `io::handle_write_error` owns the "first ENOSPC emits, rest
@@ -2805,12 +2827,12 @@ impl TranscriptWriter {
     /// leaked — the JoinHandle inside it prevents the writer thread from
     /// becoming a true zombie, just an unobserved one.
     pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
-        self.shutdown_result(timeout).is_ok()
+        self.shutdown_result(Some(timeout)).is_ok()
     }
 
     pub(crate) fn shutdown_result(
         mut self,
-        timeout: std::time::Duration,
+        timeout: Option<std::time::Duration>,
     ) -> Result<bool, crate::shutdown::Outcome> {
         self.shutdown();
         join_writer("transcript_writer", self.handle.take(), timeout)
@@ -3194,12 +3216,12 @@ impl TranscriptEventWriter {
     }
 
     pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
-        self.shutdown_result(timeout).is_ok()
+        self.shutdown_result(Some(timeout)).is_ok()
     }
 
     pub(crate) fn shutdown_result(
         mut self,
-        timeout: std::time::Duration,
+        timeout: Option<std::time::Duration>,
     ) -> Result<bool, crate::shutdown::Outcome> {
         self.shutdown();
         join_writer("transcript_event_writer", self.handle.take(), timeout)
@@ -3356,12 +3378,12 @@ impl ProjectionEventWriter {
     }
 
     pub fn shutdown_with_timeout(self, timeout: std::time::Duration) -> bool {
-        self.shutdown_result(timeout).is_ok()
+        self.shutdown_result(Some(timeout)).is_ok()
     }
 
     pub(crate) fn shutdown_result(
         mut self,
-        timeout: std::time::Duration,
+        timeout: Option<std::time::Duration>,
     ) -> Result<bool, crate::shutdown::Outcome> {
         self.shutdown();
         join_writer("projection_event_writer", self.handle.take(), timeout)
@@ -4055,7 +4077,7 @@ mod shutdown_tests {
             Outcome::writer(join_writer(
                 "test",
                 Some(handle),
-                std::time::Duration::from_secs(10)
+                Some(std::time::Duration::from_secs(10))
             )),
             Outcome::Failed
         );
@@ -4064,7 +4086,7 @@ mod shutdown_tests {
             Outcome::writer(join_writer(
                 "test",
                 Some(panic),
-                std::time::Duration::from_secs(10)
+                Some(std::time::Duration::from_secs(10))
             )),
             Outcome::Failed
         );
