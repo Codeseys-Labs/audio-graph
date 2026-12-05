@@ -765,6 +765,30 @@ describe("LiveTranscript", () => {
       expect(mountedSegmentIds(container)).toHaveLength(201);
     });
 
+    it("keeps the expanded window when the oldest arrival sorts last and is evicted", () => {
+      const rows = makeSegments(500);
+      rows[0] = { ...rows[0], start_time: 900, end_time: 901 };
+      resetStore({ transcriptSegments: rows });
+      const { container } = render(<LiveTranscript />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show 200 earlier segments" }),
+      );
+      const before = mountedSegmentIds(container);
+      expect(before).toHaveLength(400);
+      expect(before.at(-1)).toBe("seg-0");
+      act(() => {
+        useAudioGraphStore
+          .getState()
+          .addTranscriptSegment(
+            segment({ id: "500", start_time: 500, end_time: 501 }),
+          );
+      });
+      expect(mountedSegmentIds(container)).toEqual([
+        ...before.slice(0, -1),
+        "500",
+      ]);
+    });
+
     it("keeps a mounted segment in place when the store evicts the oldest at its 500 cap", () => {
       resetStore({ transcriptSegments: makeSegments(500) });
       const { container } = render(<LiveTranscript />);

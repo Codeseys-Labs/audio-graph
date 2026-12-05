@@ -338,7 +338,7 @@ describe("SeekTimeline", () => {
     expect(block.getAttribute("aria-label")).toContain("we ship");
   });
 
-  it("caps to the LAST 200 blocks — the same window LiveTranscript mounts", () => {
+  it("caps the Timeline to its last 200 blocks", () => {
     const many: TimelineEntry[] = Array.from({ length: 205 }, (_, i) =>
       entry({ span_id: `s-${i}`, start_ms: i * 10, end_ms: i * 10 + 5 }),
     );
@@ -346,8 +346,6 @@ describe("SeekTimeline", () => {
     render(<SeekTimeline />);
     const blocks = screen.getAllByTestId("seek-timeline-block");
     expect(blocks).toHaveLength(200);
-    // LiveTranscript renders segments.slice(-200); the strip must show the
-    // same tail window so every rendered block has a mounted seek target.
     // Entries 0-4 (dropped) must not render; entries 5 and 204 must.
     const spanIds = new Set(blocks.map((b) => b.dataset.spanId));
     expect(spanIds.has("s-0")).toBe(false);

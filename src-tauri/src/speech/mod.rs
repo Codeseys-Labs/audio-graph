@@ -4827,12 +4827,11 @@ fn publish_accepted_final(
     let channel = asr_payload.channel.clone();
     let raw_event_ref = asr_payload.raw_event_ref.clone();
     // 1. Store in transcript buffer (ring-buffered at 500 items).
-    if let Ok(mut buffer) = ctx.transcript_buffer.write() {
-        buffer.push_back(segment.clone());
-        if buffer.len() > 500 {
-            buffer.pop_front();
-        }
-    }
+    ctx.projection_runtime.publish_transcript_row(
+        &ctx.transcript_buffer,
+        segment.clone(),
+        asr_payload.clone().into(),
+    );
     // 2. Persist transcript segment.
     //
     // A miss here is deliberately NOT logged per-event: the ledger write
@@ -7168,12 +7167,11 @@ pub(crate) fn run_speech_processor_diarization_only(
                         },
                     );
 
-                    if let Ok(mut buffer) = shared.transcript_buffer.write() {
-                        buffer.push_back(final_segment.clone());
-                        if buffer.len() > 500 {
-                            buffer.pop_front();
-                        }
-                    }
+                    shared.projection_runtime.publish_transcript_row(
+                        &shared.transcript_buffer,
+                        final_segment.clone(),
+                        revision.clone().into(),
+                    );
                     // Persist transcript segment asynchronously. This is a second,
                     // independent display-write site (local diarization-in-place ASR),
                     // not routed through `emit_transcript_and_extract_with_meta`'s shared
@@ -15462,6 +15460,97 @@ mod tests_status {
         assert_eq!(loaded[0].text, payload.text);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn replacement_at_the_published_window_limit_retains_unrelated_finals() {
+        let runtime = crate::state::ProjectionRuntimeHandle::in_memory_for_tests("fixture");
+        let rows = RwLock::new(VecDeque::new());
+        let publish = |i: usize, revision| {
+            let mut payload = projection_asr_payload(&i.to_string(), revision, "0", true);
+            payload.transcript_segment_id = Some(format!("{i}-{revision}"));
+            let event: crate::projections::TranscriptEvent = payload.into();
+            runtime.publish_transcript_row(&rows, TranscriptSegment::from(&event), event);
+        };
+        for i in 0..500 {
+            publish(i, 1);
+        }
+        publish(7, 3);
+        publish(7, 2);
+        let visible = runtime.published_finals.snapshot();
+        assert_eq!(visible.len(), 500);
+        assert!(visible.iter().any(|event| event.span_id == "0"));
+        assert_eq!(
+            visible
+                .iter()
+                .find(|event| event.span_id == "7")
+                .unwrap()
+                .revision_number,
+            3
+        );
+        publish(500, 1);
+        let visible = runtime.published_finals.snapshot();
+        assert_eq!(visible.len(), 500);
+        assert!(visible.iter().all(|event| event.span_id != "0"));
+        assert_eq!(rows.read().unwrap().len(), 500);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+    )]
+    fn published_final_remains_visible_until_the_replacement_is_published() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("published-final-replacement");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        app.projection_lane_stopping.store(true, Ordering::SeqCst);
+        let ctx = super::shared_to_transcript_context(
+            moonshine_shared_for_app(&app, super::shared_test_app_handle()),
+            LlmProvider::default(),
+            false,
+            "soniox",
+        );
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut receipts = super::ProviderReceipts::new(&ctx, &counter, &counter);
+        let read = || {
+            crate::commands::live_transcript_segments(&app, |_| true)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        let mut first = projection_asr_payload("1", 1, "1", true);
+        first.transcript_segment_id = Some("10".into());
+        receipts.submit(&ctx, first, 1, None);
+        receipts.publish();
+        assert_eq!(read(), ["10"]);
+
+        let mut next = projection_asr_payload("1", 2, "2", true);
+        next.transcript_segment_id = Some("20".into());
+        receipts.submit(&ctx, next, 2, None);
+        let pending = receipts.pending.pop().unwrap();
+        let receipt = pending.receipt.unwrap().wait().unwrap();
+        assert_eq!(
+            app.transcript_ledger.lock().unwrap().latest_spans[0].revision_number,
+            2
+        );
+        let during = read();
+        assert!(pending.publication.observe(Ok(receipt), false));
+        let after = read();
+        let disk = load_transcript_events(&app.current_session_id()).unwrap();
+        drain_app_writers(&app);
+        assert_eq!(during, ["10"]);
+        assert_eq!(after, ["20"]);
+        assert_eq!(
+            disk.iter()
+                .map(|event| event.revision_number)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 
     #[test]

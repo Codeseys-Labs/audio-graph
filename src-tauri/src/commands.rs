@@ -4318,7 +4318,7 @@ pub async fn get_transcript(
 /// segment's ingestion-time speaker; these resolve through the live speaker
 /// timeline, so a speaker the user named reads by name (lazy speaker
 /// identification §5.3). The publication guard keeps a rotation from
-/// replacing the ledger and timeline between the copy and the join.
+/// replacing the published rows and speaker timeline between the copy and the join.
 pub(crate) fn live_transcript_segments(
     state: &AppState,
     keep: impl Fn(&TranscriptSegment) -> bool,
@@ -4327,54 +4327,23 @@ pub(crate) fn live_transcript_segments(
         .transcript_publication
         .read()
         .unwrap_or_else(|p| p.into_inner());
-    // The ring bounds this read to published rows. A promoted interim and a
-    // later final can both be in it, with distinct display IDs for one span.
-    let ledger = state
-        .transcript_ledger
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let mut segments: Vec<_> = {
-        let ring = state
-            .transcript_buffer
-            .read()
-            .map_err(|_| "transcript_buffer_unavailable")?;
-        let published: HashSet<_> = ring
-            .iter()
-            .map(|row| {
-                (
-                    row.source_id.as_str(),
-                    row.id.as_str(),
-                    row.start_time.to_bits(),
-                    row.end_time.to_bits(),
-                )
-            })
-            .collect();
-        ledger
-            .latest_spans
-            .iter()
-            .filter(|event| {
-                event.is_final
-                    && published.contains(&(
-                        event.source_id.as_str(),
-                        event
-                            .transcript_segment_id
-                            .as_deref()
-                            .unwrap_or(&event.span_id),
-                        event.start_time.to_bits(),
-                        event.end_time.to_bits(),
-                    ))
-            })
-            .map(TranscriptSegment::from)
-            .filter(keep)
-            .collect()
-    };
-    let speakers = state
-        .speaker_timeline
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if ledger.session_id == speakers.session_id {
-        crate::timeline::resolve_segment_speakers(&mut segments, &ledger.latest_spans, &speakers);
-    }
+    // A commit receipt can advance the durable ledger before the receiver
+    // publishes its final. Read only revisions that reached publication.
+    let mut events = state.published_finals.snapshot();
+    // Canonical replay uses span identity for otherwise indistinguishable rows.
+    events.sort_by(|a, b| a.span_id.cmp(&b.span_id));
+    crate::timeline::resolve_event_speakers(
+        &mut events,
+        &state
+            .speaker_timeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    let mut segments: Vec<_> = events
+        .iter()
+        .map(TranscriptSegment::from)
+        .filter(keep)
+        .collect();
     sort_transcript_view(&mut segments);
     Ok(segments)
 }
