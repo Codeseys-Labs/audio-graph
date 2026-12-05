@@ -98,7 +98,7 @@ Saved segments, notes, graph nodes and graph links are equal at both reads (278 
 
 ## What this run does not show
 
-- **One run.** Zero stale discards in one 25-minute rehearsal is a measurement, not a bound. A final that arrives more than four seconds late can still make a patch stale, when it lands inside the basis of a job that is running, or of one already done, which then needs a repair job. None did here, and the largest gap in the measurement run was 3,026 ms.
+- **One run.** Zero stale discards in one 25-minute rehearsal is a measurement, not a bound. A final that arrives more than four seconds late can still make a patch stale when it lands inside the basis of a job that is running: that patch is discarded and a repair job follows. If the job has already finished, the next ordinary job takes the late final in and nothing is discarded. No final did the first here, and the largest gap in the measurement run was 3,026 ms.
 - **Synthesized speech.** Two synthesized voices read a fixed dialogue. The run says nothing about natural conversation or diarization in general. The podcast was not run on this build.
 - **No long silence.** The wake-up without new speech is shown across gaps of about 11 s, not across a minute.
 - **One tracked row, one linked speaker.** Check `i` followed one row from after the drop through link, Undo and re-link, all within about 1.2 s, and counted the named rows after the marker in the reopened session. It did not check every row, it linked one of the two voices, and it did not test a link made late in a session.
