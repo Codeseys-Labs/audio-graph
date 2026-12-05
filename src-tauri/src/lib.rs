@@ -170,10 +170,14 @@ fn stop_captures_and_close_movement(h: &ShutdownHandles) -> Outcome {
     // Capture ends here, so, as on every other end, the projection coverage
     // check is cancelled first: verification installs and dispatches nothing
     // from now on.
-    h.projection_schedulers
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cancel_coverage_check();
+    {
+        let mut schedulers = h
+            .projection_schedulers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        schedulers.cancel_coverage_check();
+        schedulers.cancel_stop_settlement();
+    }
     let capture_was_published = h
         .status
         .read(|status| status.capture_state().phase == crate::events::CapturePhase::Running);

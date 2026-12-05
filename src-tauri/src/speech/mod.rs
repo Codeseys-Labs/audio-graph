@@ -3884,7 +3884,7 @@ fn spawn_deferred_lane_observation(
     }
 }
 
-/// Both retries and holdback use the same registered, Stop-aware clock worker.
+/// Deferred retries use a registered, Stop-aware native clock worker.
 fn spawn_projection_observation_clock(
     dispatch: &ProjectionDispatchContext,
     kind: ProjectionKind,
@@ -3892,11 +3892,7 @@ fn spawn_projection_observation_clock(
     due_ms: u64,
     callback: impl FnOnce() + Send + 'static,
 ) -> bool {
-    let thread_name = if registry_id.starts_with("projection-retry:") {
-        format!("projection-retry-{}", projection_kind_key(&kind))
-    } else {
-        "projection-holdback-clock".into()
-    };
+    let thread_name = format!("projection-retry-{}", projection_kind_key(&kind));
     let registry = dispatch.projection_job_workers.clone();
     let stopping = dispatch.projection_lane_stopping.clone();
     let thread_kind = kind.clone();
@@ -3946,63 +3942,53 @@ fn arm_projection_holdback_clock(
     let Some((due_ms, token)) = arm else {
         return false;
     };
-    let callback_dispatch = dispatch.clone();
-    // Process-local registration identity; never persisted or emitted.
-    static NEXT_CLOCK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let registry_id = format!(
-        "projection-holdback:{}",
-        NEXT_CLOCK_ID.fetch_add(1, Ordering::Relaxed)
-    );
-    let spawned_token = token.clone();
-    let spawned = spawn_projection_observation_clock(
-        &dispatch,
-        ProjectionKind::Notes,
-        registry_id,
-        due_ms,
-        move || {
-            let observation = {
-                let ledger = callback_dispatch
-                    .transcript_ledger
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let mut lanes = callback_dispatch
-                    .projection_schedulers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if callback_dispatch
-                    .projection_lane_stopping
-                    .load(Ordering::SeqCst)
-                {
-                    return;
-                }
-                lanes
-                    .fire_holdback_clock(&token, &ledger, current_unix_millis())
-                    .map(|observation| {
-                        log_attempt_budget_exhausted(
-                            &observation.notes,
-                            lanes.notes().metrics().attempts_exhausted,
-                        );
-                        log_attempt_budget_exhausted(
-                            &observation.graph,
-                            lanes.graph().metrics().attempts_exhausted,
-                        );
-                        let clock = lanes.arm_holdback_clock();
-                        (observation, clock)
-                    })
-            };
-            if let Some((observation, clock)) = observation {
-                dispatch_projection_observation(callback_dispatch, observation, clock);
-            }
-        },
-    );
-    if !spawned {
+    if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+        return false;
+    }
+    // Use the existing Tauri async timer executor: no per-deadline OS thread
+    // can fail to spawn. A monotonic wait is capped at the configured age,
+    // then we re-observe on the receipt clock even if wall time moved back.
+    let wait_ms = due_ms.saturating_sub(current_unix_millis()).min(
         dispatch
             .projection_schedulers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .abandon_holdback_clock(&spawned_token);
-    }
-    spawned
+            .holdback_wait_limit_ms(),
+    );
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        let observation = {
+            let ledger = dispatch
+                .transcript_ledger
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut lanes = dispatch
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            lanes
+                .fire_holdback_clock(&token, &ledger, current_unix_millis())
+                .map(|observation| {
+                    log_attempt_budget_exhausted(
+                        &observation.notes,
+                        lanes.notes().metrics().attempts_exhausted,
+                    );
+                    log_attempt_budget_exhausted(
+                        &observation.graph,
+                        lanes.graph().metrics().attempts_exhausted,
+                    );
+                    let clock = lanes.arm_holdback_clock();
+                    (observation, clock)
+                })
+        };
+        if let Some((observation, clock)) = observation {
+            dispatch_projection_observation(dispatch, observation, clock);
+        }
+    });
+    true
 }
 
 /// The clock thread's fire action (audio-graph-bf5d): re-observe the ledger
@@ -4493,14 +4479,13 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     let now_ms = current_unix_millis();
                     let ages = covered
                         .iter()
-                        .filter(|event| event.received_at_ms != 0)
+                        .filter(|event| event.received_at_ms != 0 && event.received_at_ms <= now_ms)
                         .map(|event| now_ms.saturating_sub(event.received_at_ms));
-                    if let (Some(youngest), Some(oldest)) = (ages.clone().min(), ages.max()) {
+                    if let Some(youngest) = ages.min() {
                         log::info!(
-                            "projection.coverage_latency lane={} newest_final_age_ms={} oldest_final_age_ms={} covered_count={}",
+                            "projection.coverage_latency lane={} newest_final_age_ms={} covered_count={}",
                             projection_kind_key(&job.kind),
                             youngest,
-                            oldest,
                             covered.len()
                         );
                     }
@@ -13152,6 +13137,100 @@ mod tests_status {
     }
 
     #[test]
+    fn holdback_stop_transcription_settles_held_tail_then_capture_stop_reopens_cleanly() {
+        assert_holdback_stop_transcription(false);
+    }
+
+    #[test]
+    fn holdback_stop_transcription_waits_for_late_producer_before_settling() {
+        assert_holdback_stop_transcription(true);
+    }
+
+    fn assert_holdback_stop_transcription(late_tail: bool) {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            state.app_settings.write().unwrap().llm_provider = LlmProvider::LocalLlama;
+            let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+                Ok(ProjectionPatchOutcome {
+                    patch: test_projection_patch(&job, seq, now),
+                    tokens_used: 1,
+                    no_op_filtered_count: 0,
+                    speaker_diagnostics: Default::default(),
+                })
+            });
+            let (dispatch, sink) = projection_dispatch_for_app(&state, generator);
+            attach_projection_test_capture(&state, &dispatch);
+            let capture = {
+                let mut manager = state.capture_manager.lock().unwrap();
+                manager.insert_synthetic_handle("system", false);
+                crate::commands::publish_capture_state(&state.status, &manager, |_| false);
+                manager.newest_capture_id()
+            };
+            state.status.publish(|status| {
+                status.begin_transcription(capture);
+            });
+            let target = state.status.read(|status| status.transcription()).unwrap();
+            let now = current_unix_millis();
+            let mut row = projection_asr_payload("a", 1, "", true);
+            row.received_at_ms = now;
+            seed_projection_source(&state, row);
+            {
+                let ledger = state.transcript_ledger.lock().unwrap();
+                let mut lanes = state.projection_schedulers.lock().unwrap();
+                let observation = lanes.observe_ledger(&ledger, now);
+                assert_eq!(observation.notes, ProjectionSchedulerDecision::Idle);
+                assert_eq!(observation.graph, ProjectionSchedulerDecision::Idle);
+                assert!(lanes.arm_holdback_clock().is_some());
+            }
+            // A nested producer is still responsible for the final durable row.
+            // Stop must not pin a basis until the producer releases its lease.
+            let lease = late_tail.then(|| state.transcript_producers.register(capture));
+            tauri::async_runtime::block_on(crate::commands::stop_transcribe_impl(&state, target))
+                .unwrap();
+            if late_tail {
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let mut tail = projection_asr_payload("b", 1, "", true);
+                tail.start_time = 2.0;
+                tail.end_time = 3.0;
+                tail.received_at_ms = current_unix_millis();
+                seed_projection_source(&state, tail);
+            }
+            drop(lease);
+            wait_until("stopped transcription patches", || sink.patch_count() == 2);
+            let rx = state.pipeline_rx.clone();
+            let reset = std::thread::spawn(move || {
+                let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
+                    rx.recv_timeout(Duration::from_secs(30)).unwrap()
+                else {
+                    panic!("reset")
+                };
+                completion.send(Ok(())).unwrap();
+            });
+            tauri::async_runtime::block_on(crate::commands::stop_capture_impl(
+                crate::commands::StopTarget::Tray(capture),
+                &state,
+            ))
+            .unwrap();
+            reset.join().unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            drain_app_writers(&state);
+            let session = state.current_session_id();
+            let patches = load_projection_events(&session).unwrap();
+            assert_eq!(patches.len(), 2);
+            assert!(
+                patches
+                    .iter()
+                    .all(|patch| patch.basis.covered_span_count() == if late_tail { 2 } else { 1 })
+            );
+            use crate::persistence::{FileMemoryRepository, LocalMemoryRepository};
+            let repo = FileMemoryRepository::user_data();
+            let replay = repo.replay_projection_state(&session).unwrap();
+            assert_eq!(replay.validation.invalid_patch_count, 0);
+            assert_eq!(replay, repo.replay_projection_state(&session).unwrap());
+        });
+    }
+
+    #[test]
     fn holdback_stop_persists_full_basis_and_replays_twice() {
         let _lock = crate::sessions::TEST_HOME_LOCK
             .lock()
@@ -17765,6 +17844,16 @@ mod tests_status {
             priority: ProjectionPriority::Realtime,
             queued_at_ms: 1,
         };
+        // Verification now also schedules an uncovered ordinary lane during
+        // silence. Seed Graph's accepted head to isolate the Notes-only gap.
+        let graph_job = ProjectionJob {
+            kind: ProjectionKind::Graph,
+            ..job.clone()
+        };
+        let graph_patch = test_projection_patch(&graph_job, 1, super::current_unix_millis());
+        app.projection_runtime_handle()
+            .apply_runtime_projection_patch(&session, &basis, graph_patch)
+            .unwrap();
         let patch = test_projection_patch(&job, 1, super::current_unix_millis());
         app.projection_runtime_handle()
             .apply_runtime_projection_patch(&session, &basis, patch)
@@ -17836,7 +17925,7 @@ mod tests_status {
         let state = repo.replay_projection_state(&session).unwrap().state;
         assert!(state.notes.projection_recovery.is_none());
         assert_eq!(state.notes.last_sequence, 2);
-        assert_eq!(state.graph.last_sequence, 0);
+        assert_eq!(state.graph.last_sequence, 1);
         let (_, gaps) = repo.projection_capture_coverage(&session).unwrap();
         assert!(gaps.for_kind(&ProjectionKind::Notes).is_empty());
         drain_app_writers(&app);

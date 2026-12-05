@@ -3179,7 +3179,13 @@ async fn end_capture(
             transcribing = status.transcription().is_some();
             status.end_transcription();
         });
-        let settle_projections = transcribing && ending == CaptureEnding::UserStop;
+        let settle_projections = ending == CaptureEnding::UserStop
+            && (transcribing
+                || state
+                    .capture_projection_dispatch
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some());
         // Quiesce the workers before releasing the lifecycle lock. Merely
         // dropping their handles leaves a window where a final ASR revision
         // can race a subsequent New Session writer swap.
@@ -3202,6 +3208,18 @@ async fn end_capture(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .cancel_coverage_check();
+        if ending != CaptureEnding::UserStop {
+            state
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .cancel_stop_settlement();
+            state
+                .capture_projection_dispatch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
         let projection_job_workers = state.projection_job_workers.clone();
         let projection_schedulers = state.projection_schedulers.clone();
         let display_transcript_write_misses = state.display_transcript_write_misses.clone();
@@ -3356,7 +3374,7 @@ async fn end_capture(
             });
         }
         if settle_projections {
-            speech::finish_capture_projections(state);
+            speech::finish_capture_projections(state, id);
         }
         if let Err(error) = append_capture_lifecycle_movement(
             state,
@@ -4157,7 +4175,7 @@ pub async fn stop_transcribe(
 /// tests can drive it directly against a plain `&AppState` (same convention
 /// as `stop_capture`/`stop_capture_impl`) instead of needing a constructible
 /// `tauri::State`.
-async fn stop_transcribe_impl(
+pub(crate) async fn stop_transcribe_impl(
     state: &AppState,
     target: events::Transcription,
 ) -> AppResult<CommandReply<StopOutcome>> {
@@ -4256,6 +4274,7 @@ async fn stop_transcribe_impl(
         stages.graph = StageStatus::Idle;
     });
 
+    speech::finish_capture_projections(state, target.capture);
     log::info!("Stopped transcription");
     Ok(CommandReply::new(StopOutcome::Stopped, state))
 }
@@ -32387,6 +32406,7 @@ mod tests {
             assert!(repo.read_projection_history(&session, false).is_err());
         }
         let control = Control::arm();
+        let first_job = crate::speech::test_probe::measure_first_job();
         let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
         start_transcribe(
             capture_id,
@@ -32444,11 +32464,21 @@ mod tests {
                     "last capture's unverified completion must not suppress owed work"
                 );
             } else {
+                assert_eq!(
+                    lanes.graph().metrics().jobs_started,
+                    1,
+                    "verified silent restart observes Graph"
+                );
                 assert!(
                     matches!(lanes.observe_ledger(&ledger, 1_700_000_010_002).notes, Idle),
                     "large verified notes log reseeds its completed basis"
                 );
             }
+        }
+        if !fork {
+            first_job
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
         }
         stop_shown_transcription(&state).await.unwrap();
         drain_test_writers(&state);
@@ -33148,6 +33178,7 @@ mod tests {
         *state.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(|| {}));
         use crate::speech::test_probe::{Control, Phase};
         let control = Control::arm();
+        let first_job = crate::speech::test_probe::measure_first_job();
         let capture_id = acknowledged_capture(&state, "refused").unwrap().id;
         start_transcribe(
             capture_id,
@@ -33164,17 +33195,23 @@ mod tests {
         control.wait(Phase::Done);
         assert!(state.is_transcribing.load(Ordering::SeqCst));
         assert!(!state.projection_lane_stopping.load(Ordering::SeqCst));
-        let ledger = state.transcript_ledger.lock().unwrap();
-        let mut lanes = state.projection_schedulers.lock().unwrap();
-        let observed = lanes.observe_ledger(&ledger, 1_700_000_010_003);
-        assert!(matches!(observed.notes, Idle));
-        let retry = projection_start_job(observed.graph);
-        assert_eq!(retry.session_id, session);
-        assert_ne!(retry.id, graph.id);
-        assert!(lanes.owns_in_flight(&retry.kind, &retry.id, &session));
-        assert!(lanes.snapshot_queue().graph_deferred_retry_at_ms.is_none());
-        drop(lanes);
-        drop(ledger);
+        // Silent verified restart, not the next ASR observation, starts the
+        // owed Graph job. The injected generator never calls a provider.
+        first_job
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        {
+            let ledger = state.transcript_ledger.lock().unwrap();
+            let mut lanes = state.projection_schedulers.lock().unwrap();
+            let observed = lanes.observe_ledger(&ledger, 1_700_000_010_003);
+            assert!(matches!(observed.notes, Idle));
+            assert_eq!(lanes.notes().metrics().jobs_started, 1);
+            assert_eq!(lanes.graph().metrics().jobs_started, 2);
+            if let Some(retry) = lanes.graph().in_flight_job() {
+                assert_ne!(retry.id, graph.id);
+                assert!(lanes.owns_in_flight(&retry.kind, &retry.id, &session));
+            }
+        }
         stop_shown_transcription(&state).await.unwrap();
         drain_test_writers(&state);
         std::fs::remove_dir_all(dir).unwrap();

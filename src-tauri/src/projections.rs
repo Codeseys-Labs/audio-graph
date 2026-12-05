@@ -1311,7 +1311,8 @@ impl TranscriptLedger {
     }
 
     /// Longest canonical speech-order prefix whose current revisions have
-    /// aged past the holdback, plus the next deadline. Zero is unknown receipt.
+    /// aged past the holdback, plus the next deadline. Zero or future receipts
+    /// are unknown and count as mature.
     pub(crate) fn held_projection_basis(
         &self,
         now_ms: u64,
@@ -1324,7 +1325,11 @@ impl TranscriptLedger {
             .filter(|event| projection_event_is_eligible(event))
         {
             let due = event.received_at_ms.saturating_add(holdback_ms);
-            if holdback_ms != 0 && event.received_at_ms != 0 && now_ms < due {
+            if holdback_ms != 0
+                && event.received_at_ms != 0
+                && event.received_at_ms <= now_ms
+                && now_ms < due
+            {
                 deadline = Some(due);
                 break;
             }

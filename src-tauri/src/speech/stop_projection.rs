@@ -31,7 +31,10 @@ pub(super) fn may_dispatch(dispatch: &ProjectionDispatchContext, job: &Projectio
 
 /// Called with the lifecycle lock held, after the final speech workers have drained.
 /// Reuse this capture's admitted executor. Historical reads never enter this path.
-pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
+pub(crate) fn finish_capture_projections(
+    state: &crate::state::AppState,
+    capture: crate::events::CaptureId,
+) {
     let Some(dispatch) = state
         .capture_projection_dispatch
         .lock()
@@ -41,6 +44,50 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
         return;
     };
     let session = state.current_session_id();
+    let lifecycle = state.session_lifecycle.clone();
+    let status = state.status.clone();
+    let producers = state.transcript_producers.clone();
+    // An outer ASR thread may have exited while a nested receiver or canonical
+    // receipt is still holding a producer lease. Do not pin the Stop basis
+    // until the final durable transcript has actually arrived.
+    if producers.wait_for_drain(Some(capture), Duration::ZERO) {
+        settle_stop_projection(dispatch, session, lifecycle, status, None);
+        return;
+    }
+    let token = dispatch
+        .projection_schedulers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .reserve_stop_settlement();
+    log::warn!("projection_stop.waiting_for_transcript_tail");
+    set_stage_activity(&status, [StopCoverage::Pending; 2]);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _visit = lifecycle.lock().await;
+            if !dispatch
+                .projection_schedulers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .owns_stop_settlement(&token)
+            {
+                return;
+            }
+            if producers.wait_for_drain(Some(capture), Duration::ZERO) {
+                settle_stop_projection(dispatch, session, lifecycle.clone(), status, Some(&token));
+                return;
+            }
+        }
+    });
+}
+
+fn settle_stop_projection(
+    dispatch: ProjectionDispatchContext,
+    session: String,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    status: crate::status::StatusAuthority,
+    expected_token: Option<&Arc<()>>,
+) {
     let (token, decisions) = {
         let ledger = dispatch
             .transcript_ledger
@@ -49,15 +96,18 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
         if ledger.session_id != session {
             return;
         }
-        dispatch
+        let mut lanes = dispatch
             .projection_schedulers
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .begin_stop_pass(
-                &ledger,
-                current_unix_millis(),
-                Instant::now() + STOP_PASS_TIMEOUT,
-            )
+            .unwrap_or_else(|p| p.into_inner());
+        if expected_token.is_some_and(|token| !lanes.owns_stop_settlement(token)) {
+            return;
+        }
+        lanes.begin_stop_pass(
+            &ledger,
+            current_unix_millis(),
+            Instant::now() + STOP_PASS_TIMEOUT,
+        )
     };
     let lanes = dispatch.projection_schedulers.clone();
     dispatch_projection_observation(dispatch, decisions, None);
@@ -69,13 +119,10 @@ pub(crate) fn finish_capture_projections(state: &crate::state::AppState) {
         (progress, lanes.snapshot_queue())
     };
     crate::persistence::save_scheduler_queue_state(&session, &snapshot);
+    set_stage_activity(&status, progress);
     if !progress.contains(&StopCoverage::Pending) {
         return;
     }
-
-    let status = state.status.clone();
-    set_stage_activity(&status, progress);
-    let lifecycle = state.session_lifecycle.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;

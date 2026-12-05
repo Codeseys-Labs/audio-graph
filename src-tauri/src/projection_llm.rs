@@ -3848,36 +3848,61 @@ mod tests {
 
     #[test]
     fn holdback_prompt_contains_only_basis_spans_for_both_lanes() {
-        let mut ledger = TranscriptLedger::new("s");
-        let mut first = event("a", 1, "");
-        first.received_at_ms = 1000;
-        ledger.apply_event(first).unwrap();
-        let mut tail = event("b", 2, "");
-        tail.received_at_ms = 4999;
-        ledger.apply_event(tail).unwrap();
-        let basis = ledger
-            .held_projection_basis(
-                5000,
-                crate::projection_scheduler::PROJECTION_FINAL_HOLDBACK_MS,
-            )
-            .0;
-        let mut prefix = ledger.clone();
-        prefix.latest_spans.pop();
-        for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
-            let job = ProjectionJob {
-                id: String::new(),
-                session_id: "s".into(),
-                kind,
-                basis: basis.clone(),
-                priority: ProjectionPriority::Realtime,
-                queued_at_ms: 5000,
-            };
-            let actual = projection_patch_prompt_messages(&job, &ledger, None).unwrap();
-            let expected = projection_patch_prompt_messages(&job, &prefix, None).unwrap();
-            assert_eq!(
-                actual.iter().map(|m| &m.content).collect::<Vec<_>>(),
-                expected.iter().map(|m| &m.content).collect::<Vec<_>>()
-            );
+        for count in [1, 8] {
+            let mut ledger = TranscriptLedger::new("s");
+            for index in 0..count {
+                let mut first = event(
+                    &format!("a-{index}"),
+                    index + 1,
+                    &format!("fixture-{index:03}"),
+                );
+                first.received_at_ms = 1000;
+                first.start_time = index as f64;
+                first.end_time = index as f64 + 0.5;
+                ledger.apply_event(first).unwrap();
+            }
+            let mut tail = event("z", count + 1, "fixture-tail");
+            tail.start_time = count as f64;
+            tail.end_time = count as f64 + 0.5;
+            tail.received_at_ms = 4999;
+            ledger.apply_event(tail).unwrap();
+            let basis = ledger
+                .held_projection_basis(
+                    5000,
+                    crate::projection_scheduler::PROJECTION_FINAL_HOLDBACK_MS,
+                )
+                .0;
+            assert_eq!(basis.covered_prefix.is_some(), count > 6);
+            assert_eq!(basis.covered_span_count(), count as usize);
+            let mut prefix = ledger.clone();
+            prefix.latest_spans.pop();
+            for kind in [ProjectionKind::Notes, ProjectionKind::Graph] {
+                let job = ProjectionJob {
+                    id: String::new(),
+                    session_id: "s".into(),
+                    kind,
+                    basis: basis.clone(),
+                    priority: ProjectionPriority::Realtime,
+                    queued_at_ms: 5000,
+                };
+                let actual = projection_patch_prompt_messages(&job, &ledger, None).unwrap();
+                let expected = projection_patch_prompt_messages(&job, &prefix, None).unwrap();
+                if count > 6 {
+                    assert!(
+                        actual[1].content.contains("fixture-000"),
+                        "older covered row belongs in the rolling summary"
+                    );
+                }
+                assert!(
+                    !actual
+                        .iter()
+                        .any(|message| message.content.contains("fixture-tail"))
+                );
+                assert_eq!(
+                    actual.iter().map(|m| &m.content).collect::<Vec<_>>(),
+                    expected.iter().map(|m| &m.content).collect::<Vec<_>>()
+                );
+            }
         }
     }
 

@@ -147,13 +147,16 @@ Retry-counter handoff: ADR-0035/ADR-0036. Surface split: ADR-0030.
 Transcript events are committed and displayed immediately. Automatic Notes
 and Graph jobs select only the longest prefix of eligible finals in the same
 speech order as the acceptance gate, aged at least 4,000 ms from each
-current revision's receipt time. A young final blocks every final behind it.
-The next deadline re-observes the ledger through the same registered,
-Stop-aware clock mechanism used for deferred retries, even during silence.
+current revision's receipt time. A zero or future receipt time is treated as unknown and old enough. A young final blocks every final behind it.
+The next deadline re-observes the ledger through a Stop-aware timer on the existing async executor, even during silence.
 A held-back final alone is neither an attempt nor an error.
 
-Stop bypasses this delay for its full-transcript pass; capture-resume
-repair also bypasses it. Historical replay remains unchanged and reads
+Both Stop Transcription and capture Stop bypass this delay for their
+full-transcript pass once the last producer lease has drained. If a
+producer still owns the final durable tail, a fenced settlement task
+waits for that lease without requiring more speech. Verified capture
+startup re-observes even during silence; capture-resume repair bypasses
+the holdback. Historical replay remains unchanged and reads
 accepted patches as before. The prompt accepts a proven append-only tail,
 but resolves only its own basis's covered events. The apply classifier,
 basis representation and hash, and durable event format are unchanged.

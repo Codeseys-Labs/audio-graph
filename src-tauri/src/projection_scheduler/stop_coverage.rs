@@ -28,6 +28,7 @@ impl ProjectionSchedulers {
         now_ms: u64,
         deadline: std::time::Instant,
     ) -> (Arc<()>, ProjectionSchedulersObservation) {
+        self.cancel_stop_settlement();
         self.cancel_coverage_check();
         self.holdback_clock = None;
         let basis = ledger.current_projection_basis();
