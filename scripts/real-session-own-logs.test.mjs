@@ -4,7 +4,7 @@
 // Nothing is played, recorded or launched.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -76,6 +76,59 @@ test("archived logs are counted by the app's name for them and never read", (t) 
     assert.equal(scan(t, [line("synthetic heartbeat")]).archivedLogs, 0);
     // A count is still made when the active log cannot be counted.
     assert.deepEqual(scan(t, null, { also: archived }), { unavailable: "no_run_log_file", archivedLogs: 2 });
+});
+
+test("a launch between the count and the read of the log is seen", (t) => {
+    const dir = dirFor(t);
+    const script = join(dir, "logscan.ts");
+    const imported = /^import \{ ([^}]*)\breadFileSync\b([^}]*) \} from "node:fs";$/m;
+    assert.match(scanner, imported);
+    // A stand-in second launch: just before the active log is read, it is moved
+    // aside under the app's archive name and another is started in its place.
+    writeFileSync(script, scanner.replace(imported, [
+        'import { existsSync, readdirSync, readFileSync as readNow, realpathSync, renameSync, writeFileSync } from "node:fs";',
+        "function readFileSync(path: string, encoding: BufferEncoding) {",
+        '  renameSync(path, path.replace(/audio-graph\\.log$/, "audio-graph-20260101-000000.log"));',
+        `  writeFileSync(path, ${JSON.stringify(line("synthetic other copy"))});`,
+        "  return readNow(path, encoding);",
+        "}",
+    ].join("\n")));
+    mkdirSync(join(dir, "data", "logs"), { recursive: true });
+    writeFileSync(join(dir, "data", "logs", "audio-graph.log"), line("synthetic heartbeat"));
+    const report = bun([script, join(dir, "data"), String(since)]);
+    assert.equal(report.archivedLogs, 1);
+    // At the live scan that is one more than a fresh data root can hold.
+    assert.equal(summarize(t, { live: report, relaunch: null }).logScan.live, "extra_run_log");
+});
+
+/** Make `link` lead to the file `target`. Without the right to link a file, a
+ * junction to its folder leads out of the same place. */
+function linkFile(target, link) {
+    try {
+        symlinkSync(target, link, "file");
+    } catch {
+        symlinkSync(join(target, ".."), link, "junction");
+    }
+}
+
+test("a logs folder or log that leads out of the data root is not read", (t) => {
+    const dir = dirFor(t);
+    const script = join(dir, "logscan.ts");
+    writeFileSync(script, scanner);
+    const elsewhere = join(dir, "elsewhere");
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, "audio-graph.log"), line(canary, "ERROR"));
+    const folderLinked = join(dir, "folder-linked");
+    mkdirSync(folderLinked);
+    symlinkSync(elsewhere, join(folderLinked, "logs"), "junction");
+    const fileLinked = join(dir, "file-linked");
+    mkdirSync(join(fileLinked, "logs"), { recursive: true });
+    linkFile(join(elsewhere, "audio-graph.log"), join(fileLinked, "logs", "audio-graph.log"));
+    for (const data of [folderLinked, fileLinked]) {
+        const report = bun([script, data, String(since)]);
+        assert.equal(report.unavailable, "log_outside_run_data_root", data.slice(dir.length));
+        assert.equal(report.levels, undefined);
+    }
 });
 
 test("another copy's log in the run's data root leaves neither launch's log as evidence", (t) => {
