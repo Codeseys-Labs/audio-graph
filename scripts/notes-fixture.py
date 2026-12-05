@@ -193,6 +193,10 @@ def live_launch_logs(run, log):
     # Neither the folder nor a log in it may be a link that leads somewhere else.
     require(folder.resolve() == run.resolve() / "data" / "logs", "log_outside_run_data_root")
     folder = folder.resolve()
+    # A run archives one log, the live launch's. More means another copy used this
+    # data root: the summary's reason, from the folder as it is now.
+    archived = [entry for entry in folder.iterdir() if re.fullmatch(r"audio-graph-[0-9]{8}-[0-9]{6}\.log", entry.name)]
+    require(len(archived) <= 1, "extra_run_log")
     # The relaunch archives the live launch's log, so its name is not fixed.
     candidates = sorted(folder.glob("audio-graph*.log"))
     if log is not None:
@@ -201,6 +205,7 @@ def live_launch_logs(run, log):
     # Every one, found or named, must lie in the folder before any is opened.
     candidates = [candidate.resolve() for candidate in candidates]
     require(all(candidate.parent == folder for candidate in candidates), "log_outside_run_data_root")
+    require(all(candidate.is_file() for candidate in candidates), "no_run_log_file")
     return candidates
 
 
@@ -226,10 +231,23 @@ def report_path(run, out):
     return out
 
 
+def extra_run_log(run, live):
+    """The summary's rule on the two scans' archive counts: a fresh data root has
+    none while the live launch is scanned and one at the relaunch."""
+    def archived(record):
+        count = record.get("archivedLogs")
+        return count if type(count) is int and count > 0 else 0
+
+    relaunch = run / "evidence" / "log-relaunch.json"
+    later = json.loads(relaunch.read_text(encoding="utf-8")) if relaunch.is_file() else {}
+    return archived(live) > 0 or archived(later) > 1
+
+
 def inspect_saved(run, log=None, read_only=False, out=None):
     """Only counts from the retained test root and the live launch's log."""
     run = outside(run)
     # Refused before anything is read, so a bad destination costs nothing.
+    require(not (read_only and out is not None), "read_only_with_out")
     if out is not None:
         out = report_path(run, out)
     state = json.loads((run / "private" / "state.json").read_text(encoding="utf-8"))
@@ -254,6 +272,7 @@ def inspect_saved(run, log=None, read_only=False, out=None):
         flat_rows = sum(bool(line.strip()) for line in f)
     expected = json.loads((run / "evidence" / "log-live.json").read_text(encoding="utf-8"))
     require("unavailable" not in expected, "live_log_not_scanned")
+    require(not extra_run_log(run, expected), "extra_run_log")
     matching = [c for c in live_launch_logs(run, log)
                 if (lambda levels, markers: markers == expected["forcedReconnects"] == 1 and levels == expected["levels"])(*log_counts(c))]
     require(bool(matching), "live_log_identity_mismatch")
@@ -447,9 +466,9 @@ def main():
     parser.add_argument("--run", type=Path)
     parser.add_argument("--log", type=Path, help="inspect: the live launch's log, which must be in the run's data/logs folder (default: found there)")
     parser.add_argument("--read-only", action="store_true",
-        help="coverage: compare retained counts without writing evidence; inspect: write nothing, print the counts only")
+        help="coverage: compare retained counts without writing evidence; inspect: write nothing anywhere, print the counts only; refused with --out")
     parser.add_argument("--out", type=Path,
-        help="inspect: write the counts to this new file, under the temp folder and outside the run folder, and nothing into the run folder")
+        help="inspect: write the counts to this new file, under the temp folder and outside the run folder; nothing is written into the run folder; refused with --read-only")
     args = parser.parse_args()
     require(not args.read_only or args.mode in ("coverage", "inspect"), "read_only_not_for_this_mode")
     require(args.out is None or args.mode == "inspect", "out_inspect_only")

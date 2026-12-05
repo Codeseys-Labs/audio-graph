@@ -101,6 +101,41 @@ test("a launch between the count and the read of the log is seen", (t) => {
     assert.equal(summarize(t, { live: report, relaunch: null }).logScan.live, "extra_run_log");
 });
 
+test("a path that cannot be resolved is a closed reason that prints no path", (t) => {
+    const imported = /^import \{ ([^}]*)\brealpathSync\b([^}]*) \} from "node:fs";$/m;
+    assert.match(scanner, imported);
+    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260102-000000.log"];
+    // The stand-in fails as a rename between two calls does, naming the path.
+    function unresolved(ending) {
+        const dir = dirFor(t);
+        const script = join(dir, "logscan.ts");
+        writeFileSync(script, scanner.replace(imported, [
+            'import { existsSync, readdirSync, readFileSync, realpathSync as resolveNow } from "node:fs";',
+            "function realpathSync(path: string) {",
+            `  if (path.endsWith(${JSON.stringify(ending)})) throw new Error("ENOENT " + path);`,
+            "  return resolveNow(path);",
+            "}",
+        ].join("\n")));
+        mkdirSync(join(dir, "data", "logs"), { recursive: true });
+        for (const name of ["audio-graph.log", ...archived]) writeFileSync(join(dir, "data", "logs", name), line("synthetic heartbeat"));
+        const output = spawnSync("bun", [script, join(dir, "data"), String(since)], { encoding: "utf8", timeout: 60000 });
+        assert.equal(output.status, 0, ending);
+        assert.doesNotMatch(output.stdout + output.stderr, /ag-own-logs-|ENOENT/, ending);
+        return JSON.parse(output.stdout);
+    }
+    // The data root or the folder: nothing is counted.
+    for (const ending of ["data", "logs"]) {
+        assert.deepEqual(unresolved(ending), { unavailable: "run_log_unreadable", archivedLogs: null }, ending);
+    }
+    // The log, after the folder was found to be the run's own: its count stays,
+    // and still shows that another copy used this data root.
+    const report = unresolved("audio-graph.log");
+    assert.deepEqual(report, { unavailable: "run_log_unreadable", archivedLogs: 2 });
+    const clean = scan(t, cleanLines);
+    assert.deepEqual(summarize(t, { live: clean, relaunch: report }).logScan,
+        { live: "extra_run_log", relaunch: "run_log_unreadable" });
+});
+
 /** Make `link` lead to the file `target`. Without the right to link a file, a
  * junction to its folder leads out of the same place. */
 function linkFile(target, link) {
@@ -124,6 +159,27 @@ test("a logs folder or log that leads out of the data root is not read", (t) => 
     const fileLinked = join(dir, "file-linked");
     mkdirSync(join(fileLinked, "logs"), { recursive: true });
     linkFile(join(elsewhere, "audio-graph.log"), join(fileLinked, "logs", "audio-graph.log"));
+    // A linked folder is refused before anything in it is looked at: no count of
+    // what is there, whether or not it holds an active log.
+    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260102-000000.log"];
+    const empty = join(dir, "elsewhere-without-a-log");
+    mkdirSync(empty);
+    for (const name of archived) {
+        writeFileSync(join(elsewhere, name), line(canary));
+        writeFileSync(join(empty, name), line(canary));
+    }
+    const folderLinkedEmpty = join(dir, "folder-linked-empty");
+    mkdirSync(folderLinkedEmpty);
+    symlinkSync(empty, join(folderLinkedEmpty, "logs"), "junction");
+    for (const data of [folderLinked, folderLinkedEmpty]) {
+        const report = bun([script, data, String(since)]);
+        assert.deepEqual(report, { unavailable: "log_outside_run_data_root", archivedLogs: null }, data.slice(dir.length));
+        // So what lies outside cannot take the other launch's log away.
+        const clean = { ...scan(t, cleanLines) };
+        assert.equal(summarize(t, { live: clean, relaunch: report }).logScan.live, "scanned");
+    }
+    // A linked log in the run's own folder: that folder's count stands.
+    assert.equal(bun([script, fileLinked, String(since)]).archivedLogs, 0);
     for (const data of [folderLinked, fileLinked]) {
         const report = bun([script, data, String(since)]);
         assert.equal(report.unavailable, "log_outside_run_data_root", data.slice(dir.length));

@@ -237,8 +237,8 @@ test("the provider codes, status classes and apply codes are the source's", () =
     same(list("APPLY_CODES"), strings(arms).filter((code) => code !== "none"), "apply codes");
 });
 
-// The causes, outcomes and line formats arrive with the app change that writes
-// them. Until the source has it, no job_tokens line exists to be read.
+// The causes, outcomes and line formats come from the app change that writes
+// them. A source without that change writes no job_tokens line to be read.
 test("the causes, outcomes and line formats are the source's", () => {
     const speech = text("../src-tauri/src/speech/mod.rs");
     const path = new URL("../src-tauri/src/llm/projection_job_log.rs", import.meta.url);
