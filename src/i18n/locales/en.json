@@ -938,7 +938,7 @@
     "ask": "Ask",
     "rowActionsLabel": "Actions for {{title}}",
     "savedView": "Saved version",
-    "savedViewTitle": "Read this session as it is saved on disk: every saved transcript segment, the timeline, and the saved notes and graph.",
+    "savedViewTitle": "Show this session as it was saved: the whole transcript, the timeline, and the saved notes and graph.",
     "detailActionsLabel": "More actions",
     "generateProseSummary": "Generate prose summary",
     "status": {
