@@ -1493,6 +1493,18 @@ jobs:
           cargo tree --locked --features rocksdb *> "$env:GITHUB_WORKSPACE/evidence/tree-rocksdb-${{ matrix.os }}.txt"
           exit 0
 
+      - name: Verify storage-probe featureless contract (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --no-default-features --all-targets
+
+      - name: Verify storage-probe kv-surrealkv unit tests (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --features surrealkv --lib
+
+      - name: Verify storage-probe kv-rocksdb unit tests (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --features rocksdb --lib
+
       - name: Durability probe (best-effort, kill/restart across processes)
         if: matrix.os != 'windows'
         continue-on-error: true
