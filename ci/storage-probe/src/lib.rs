@@ -8,9 +8,10 @@
 //! It is feature-gated so a bare `cargo check` (no engine feature) still
 //! compiles and validates the manifest.
 
-// Always reference the local-engine module so a no-feature build still touches
-// the relevant API surface. `Db` is the connection type for every embedded
-// file-backed engine.
+// Reference the local-engine module when an embedded storage engine is enabled.
+// SurrealDB exports `engine::local::Db` only with a local engine feature active,
+// so gating this import preserves the featureless `cargo check` contract (#277).
+#[cfg(any(feature = "surrealkv", feature = "rocksdb"))]
 #[allow(unused_imports)]
 use surrealdb::engine::local::Db;
 
@@ -84,4 +85,19 @@ pub enum DurabilityOp {
     Write { rows: usize },
     /// Reopen and count only (the "after restart" half).
     Read,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::engine_label;
+
+    #[test]
+    fn engine_label_matches_active_feature_contract() {
+        #[cfg(feature = "surrealkv")]
+        assert_eq!(engine_label(), "surrealkv");
+        #[cfg(all(feature = "rocksdb", not(feature = "surrealkv")))]
+        assert_eq!(engine_label(), "rocksdb");
+        #[cfg(not(any(feature = "surrealkv", feature = "rocksdb")))]
+        assert_eq!(engine_label(), "none");
+    }
 }

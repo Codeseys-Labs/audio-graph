@@ -35,7 +35,7 @@ jobs:
     runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-4vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -46,12 +46,8 @@ jobs:
 
       - name: Install Linux system dependencies
         run: |
-          # Vendored PPA key (fingerprint-pinned) instead of add-apt-repository:
-          # Launchpad's signing-key API outage (GPGKeyTemporarilyNotFoundError)
-          # held two landings on 2026-08-25 — seed audio-graph-6a8e.
-          sudo install -d -m 0755 /etc/apt/keyrings
-          sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
+          # Stock Ubuntu 24.04 PipeWire 1.0.5 packages satisfy rsac and null-sink
+          # monitoring; third-party pipewire-debian PPA removed (#349).
           sudo apt-get update
           # rsac capture IS PipeWire (not raw ALSA): the runtime daemons let a
           # userspace null-sink + .monitor exist at job time. The GTK/webkit
