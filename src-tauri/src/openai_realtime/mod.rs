@@ -1000,6 +1000,7 @@ async fn open_ws_url(
             .map_err(|_| OpenAiRealtimeConnectError::invalid_configuration())?,
     );
 
+    crate::ws_request::ensure_rustls_crypto_provider();
     let (ws_stream, _response) = connect_async(request)
         .await
         .map_err(|e| OpenAiRealtimeConnectError::from_tungstenite(&e))?;

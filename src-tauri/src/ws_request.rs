@@ -47,6 +47,31 @@ use tokio_tungstenite::{
 /// per-provider reconnect ladder (`asr/reconnect.rs`, 1/2/5/10s) can take over.
 pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Install aws-lc-rs as the process-wide rustls [`CryptoProvider`] if none is
+/// installed yet.
+///
+/// tokio-tungstenite's rustls path builds its client config with
+/// `ClientConfig::builder()`, which uses the process default provider. This
+/// dependency graph enables both the `aws-lc-rs` and `ring` rustls features
+/// (`ring` comes from gcp_auth's hyper-rustls), so rustls cannot pick a
+/// default on its own and would panic on the first `wss://` handshake.
+/// aws-lc-rs matches the provider reqwest and the AWS SDK already use.
+///
+/// Every WebSocket connect path calls this before connecting. It is
+/// idempotent, and if another component installed a default first, that
+/// provider is kept.
+///
+/// [`CryptoProvider`]: rustls::crypto::CryptoProvider
+pub(crate) fn ensure_rustls_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            // Losing a race to another installer is fine: some provider is set.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+    });
+}
+
 /// `connect_async(request)` with a hard [`WS_CONNECT_TIMEOUT`] wall-clock bound.
 ///
 /// On timeout, synthesizes a `tungstenite` [`WsError::Io`] with
@@ -77,6 +102,7 @@ async fn connect_async_with_deadline<R>(
 where
     R: IntoClientRequest + Unpin,
 {
+    ensure_rustls_crypto_provider();
     match tokio::time::timeout(timeout, connect_async(request)).await {
         Ok(result) => result,
         Err(_elapsed) => Err(WsError::Io(std::io::Error::new(
@@ -292,5 +318,37 @@ mod tests {
             Err(other) => panic!("expected Io(TimedOut), got a different error: {other:?}"),
             Ok(_) => panic!("a stalled handshake must not connect successfully"),
         }
+    }
+
+    /// A `wss://` connect must reach the TLS handshake and fail as an ordinary
+    /// error, not panic. Without a process-default rustls provider,
+    /// tokio-tungstenite's `ClientConfig::builder()` panics because this graph
+    /// enables both the `aws-lc-rs` and `ring` rustls features (#716).
+    #[tokio::test]
+    async fn wss_connect_uses_a_rustls_provider_instead_of_panicking() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        // Accept the TCP connection and close it, so the client TLS handshake
+        // fails with an I/O error once the rustls config has been built.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            drop(stream);
+        });
+
+        let url = format!("wss://localhost:{}", addr.port());
+        let result = connect_async_with_deadline(url.as_str(), Duration::from_secs(5)).await;
+        server.await.expect("server task");
+
+        assert!(
+            result.is_err(),
+            "a peer that closes before the TLS handshake must not connect"
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "the WebSocket connect path must leave a process-default rustls provider installed"
+        );
     }
 }

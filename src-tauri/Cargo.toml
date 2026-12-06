@@ -53,7 +53,6 @@ decision-laya = ["audio-graph-decision-engine/decision-laya"]
 decision-d3 = ["audio-graph-decision-engine/decision-d3"]
 decision-clef = ["audio-graph-decision-engine/decision-clef"]
 metal = ["audio-graph-decision-engine/metal"]
-surrealdb-embedded = ["dep:surrealdb"]
 cuda = [
     "whisper-rs?/cuda",
     "llama-cpp-2?/cuda",
@@ -185,13 +184,14 @@ rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.gi
 nix = { version = "0.31.3", features = ["fs", "user"] }
 # Dormant credential-v2 macOS boundary: checked Security.framework Keychain
 # calls. Each Security.framework dependency below uses the
-# one already resolved in the lock (via keyring/native-tls/rsac), so these add
-# direct edges only, no new packages. The Keychain calls need none of
+# one already resolved in the lock (via keyring/rustls-native-certs/rsac), so
+# these add direct edges only, no new packages. The Keychain calls need none of
 # security-framework's default TLS features (ALPN, session tickets), so this
-# edge does not request them; native-tls and keyring still enable them. The
-# legacy keychain backend also reads the `security_framework::base::Error` that
-# keyring boxes; scripts/check-credential-error-types.py fails CI if this stops
-# being keyring's copy.
+# edge does not request them; keyring and rustls-native-certs still enable
+# them. The legacy keychain backend also reads the
+# `security_framework::base::Error` that keyring boxes;
+# scripts/check-credential-error-types.py fails CI if this stops being
+# keyring's copy.
 core-foundation = "=0.10.1"
 security-framework = { version = "=3.7.0", default-features = false }
 security-framework-sys = "=2.17.0"
@@ -359,8 +359,15 @@ parakeet-rs = { version = "0.3", features = [
 # Streaming ASR via sherpa-onnx (Zipformer transducer)
 sherpa-onnx = { version = "1.13", optional = true }
 
-# Gemini Live API (WebSocket)
-tokio-tungstenite = { version = "0.29", features = ["native-tls"] }
+# Provider WebSockets (Gemini Live, OpenAI Realtime, streaming ASR, Aura TTS).
+# rustls with the OS root store, like reqwest, so no build pulls native-tls or
+# OpenSSL (#716).
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+# Direct edge only so `ws_request::ensure_rustls_crypto_provider` can install
+# aws-lc-rs as the process default. The graph enables both the `aws-lc-rs` and
+# `ring` features, so rustls cannot choose one itself. Same locked version and
+# features as already resolved: no new packages.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 base64 = "0.22"
 futures-util = "0.3"
 url = "2"
@@ -429,10 +436,6 @@ serde_yaml = "0.9"
 # OS-native credential storage for production desktop builds. The backend
 # falls back to the YAML credential adapter in tests/headless override modes.
 keyring = "4.1.1"
-
-# Optional embedded local memory adapter. The default file repository remains
-# the product store until file-backed engines have cross-platform release proof.
-surrealdb = { version = "3.3.5", default-features = false, features = ["kv-mem"], optional = true }
 
 # Platform directories (~/.config, etc.)
 dirs = "6"

@@ -58,8 +58,6 @@ pub mod io;
 mod live_receipt;
 pub mod session_artifact_manifest;
 pub mod session_semantics;
-#[cfg(feature = "surrealdb-embedded")]
-pub mod surreal;
 mod transcript_batch;
 use live_receipt::LiveReply;
 pub(crate) use live_receipt::PendingLiveTranscript;
@@ -673,9 +671,9 @@ fn remove_repository_files(session_id: &str, paths: Vec<PathBuf>) -> SessionArti
 
 /// Backend-owned repository boundary for local session memory artifacts.
 ///
-/// The first implementation is [`FileMemoryRepository`]. Future adapters
-/// (SurrealDB, cloud sync, org knowledge promotion) should conform to this
-/// shape instead of reaching directly into `user_data` path helpers.
+/// The first implementation is [`FileMemoryRepository`]. Future adapters (a
+/// derived query index, cloud sync, org knowledge promotion) should conform to
+/// this shape instead of reaching directly into `user_data` path helpers.
 pub trait LocalMemoryRepository: Send + Sync {
     fn load_session_index(&self) -> Result<Vec<SessionMetadata>, String>;
     fn find_session(&self, session_id: &str) -> Result<Option<SessionMetadata>, String>;
