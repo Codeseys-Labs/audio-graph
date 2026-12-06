@@ -754,6 +754,117 @@ pub struct WireOutcome {
     /// request downgraded to JSON mode records `Unconstrained`, not the route's
     /// declared grade.
     pub constrained_decoding: ConstrainedDecodingGrade,
+    /// The response's usage block, when it carried one. Read by the
+    /// projection job's token line only; never persisted.
+    pub usage: Option<ReportedTokenUsage>,
+}
+
+/// The token counts one response's usage block reported. A count the block
+/// did not carry is `None`, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReportedTokenUsage {
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+    pub total: Option<u32>,
+    pub cached_input: Option<u32>,
+}
+
+/// The token line's counts of one reply, from a second read of the reply's
+/// bytes that is apart from the decode accepting or rejecting it (#613).
+///
+/// Best effort, and never a reason to change the reply, its error, a resend
+/// or a client's own total: the bytes are parsed again as a
+/// `serde_json::Value`. If that parse fails for any reason (nesting deeper
+/// than `serde_json`'s limit, a number out of range anywhere in the body,
+/// or anything else), every count is unknown. So is every count when
+/// `usage` is not an object, and any count that is not a non-negative
+/// integer fitting `u32`. When a member repeats, its last occurrence is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UsageTelemetry {
+    pub input: Option<u32>,
+    pub output: Option<u32>,
+    pub cached_input: Option<u32>,
+    /// Whether this read saw a `usage.total_tokens` member at all.
+    pub total_present: bool,
+}
+
+impl UsageTelemetry {
+    /// The report, with the client's own total.
+    pub(crate) fn with_total(self, total: Option<u32>) -> ReportedTokenUsage {
+        ReportedTokenUsage {
+            input: self.input,
+            output: self.output,
+            total,
+            cached_input: self.cached_input,
+        }
+    }
+}
+
+/// See [`UsageTelemetry`].
+pub(crate) fn usage_telemetry(body: &[u8]) -> UsageTelemetry {
+    use serde_json::Value;
+    let Ok(reply) = serde_json::from_slice::<Value>(body) else {
+        return UsageTelemetry::default();
+    };
+    let Some(usage) = reply.get("usage").filter(|usage| usage.is_object()) else {
+        return UsageTelemetry::default();
+    };
+    let count = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .and_then(|count| u32::try_from(count).ok())
+    };
+    UsageTelemetry {
+        input: count(usage.get("prompt_tokens")),
+        output: count(usage.get("completion_tokens")),
+        cached_input: count(
+            usage
+                .get("prompt_tokens_details")
+                .and_then(|details| details.get("cached_tokens")),
+        ),
+        total_present: usage.get("total_tokens").is_some(),
+    }
+}
+
+/// The `usage` values of the #613 re-check table, as raw text: a
+/// `serde_json::Value` fixture cannot repeat a member or hold `1e400`. The
+/// first is an ordinary block; each client's tests pin what `master` did
+/// with every row.
+#[cfg(test)]
+pub(crate) fn usage_rows() -> [(&'static str, String); 8] {
+    const COUNTS: &str = r#""prompt_tokens":12,"completion_tokens":3,"total_tokens":15"#;
+    let nested = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    [
+        (
+            "ordinary",
+            format!(r#"{{{COUNTS},"prompt_tokens_details":{{"cached_tokens":4}}}}"#),
+        ),
+        (
+            "prompt_tokens_details twice",
+            format!(
+                r#"{{{COUNTS},"prompt_tokens_details":{{"cached_tokens":4}},"prompt_tokens_details":{{"cached_tokens":5}}}}"#
+            ),
+        ),
+        (
+            "prompt_tokens_details 1e400",
+            format!(r#"{{{COUNTS},"prompt_tokens_details":1e400}}"#),
+        ),
+        (
+            "prompt_tokens twice",
+            r#"{"prompt_tokens":12,"prompt_tokens":13,"completion_tokens":3,"total_tokens":15}"#
+                .to_string(),
+        ),
+        (
+            "prompt_tokens 1e400",
+            r#"{"prompt_tokens":1e400,"completion_tokens":3,"total_tokens":15}"#.to_string(),
+        ),
+        (
+            "prompt_tokens_details 130 arrays deep",
+            format!(r#"{{{COUNTS},"prompt_tokens_details":{nested}}}"#),
+        ),
+        ("usage [15,12]", "[15,12]".to_string()),
+        ("usage [12,3,15,{}]", "[12,3,15,{}]".to_string()),
+    ]
 }
 
 impl WireOutcome {
@@ -767,6 +878,7 @@ impl WireOutcome {
             served_model: None,
             served_upstream_provider: None,
             constrained_decoding,
+            usage: None,
         }
     }
 }

@@ -83,7 +83,10 @@ pub(super) enum SendError {
 impl SendError {
     pub(super) fn into_failure(self) -> HttpFailure {
         match self {
-            Self::Refused(refused) => HttpFailure::new(refused.report(), INFERENCE),
+            Self::Refused(refused) => HttpFailure {
+                refused_at_admission: true,
+                ..HttpFailure::new(refused.report(), INFERENCE)
+            },
             Self::Transport(error) => HttpFailure::request(&error, INFERENCE),
             Self::InvalidUrl => HttpFailure::new(Code::RequestRejected, INFERENCE),
             Self::TooManyRedirects => HttpFailure::new(Code::ProtocolError, INFERENCE),
@@ -118,11 +121,17 @@ impl SendError {
 /// A hop that an HTTP/2 server refuses unprocessed (see [`is_refused_stream`])
 /// is sent again in place, once, after asking leave again and within the same
 /// budget; reqwest's own resend stays off. A second refusal is returned.
+///
+/// `sent_one` is told of each request handed to the transport, answered or not,
+/// as it returns; a refusal, an address that does not parse, a deadline that
+/// runs out before the send and a request the builder rejects tell it nothing. It is evidence for the
+/// caller's records only and changes nothing here.
 pub(super) fn send_admitted(
     url: &str,
     budget: std::time::Duration,
     leave: impl Fn() -> Result<(), crate::llm::admission::SendRefused>,
     request: impl Fn(&str) -> reqwest::blocking::RequestBuilder,
+    sent_one: impl Fn(),
 ) -> Result<reqwest::blocking::Response, SendError> {
     let deadline = std::time::Instant::now() + budget;
     let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
@@ -139,6 +148,8 @@ pub(super) fn send_admitted(
             if remaining().is_zero() {
                 return Err(SendError::DeadlineExceeded { sent });
             }
+            #[cfg(test)]
+            before_leave::run();
             leave().map_err(SendError::Refused)?;
             let builder = request(current.as_str());
             // Leave can wait on the slot's mutex: what is left is measured
@@ -149,6 +160,11 @@ pub(super) fn send_admitted(
             }
             let outcome = builder.timeout(left).send();
             sent = true;
+            // A builder error (a header value that cannot be sent, say) is
+            // returned before anything reaches the transport: not a send.
+            if !matches!(&outcome, Err(error) if error.is_builder()) {
+                sent_one();
+            }
             #[cfg(test)]
             after_send::run();
             match outcome {
@@ -177,6 +193,29 @@ pub(super) fn send_admitted(
         }
     }
     Err(SendError::TooManyRedirects)
+}
+
+/// A hook a test runs on the sending thread before each admission check, to
+/// change the job's client after the executor's own check passed.
+#[cfg(test)]
+pub(crate) mod before_leave {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(hook: impl FnMut() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        let hook = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook();
+            HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
 }
 
 /// A hook a test runs on the sending thread after each send, to unwind a
@@ -264,6 +303,12 @@ pub(super) enum SchemaRejection {
 pub(super) struct HttpFailure {
     pub(super) diagnostic: RuntimeDiagnostic,
     pub(super) schema_rejection: Option<SchemaRejection>,
+    /// The transport's admission check refused the attempt. For the
+    /// projection log's cause only; the diagnostic is the same as before.
+    pub(super) refused_at_admission: bool,
+    /// The usage block of a reply that failed validation, for the projection
+    /// job's token line only.
+    pub(super) usage: Option<crate::llm::route::ReportedTokenUsage>,
 }
 
 impl HttpFailure {
@@ -271,7 +316,14 @@ impl HttpFailure {
         Self {
             diagnostic: diagnostic(code, context),
             schema_rejection: None,
+            refused_at_admission: false,
+            usage: None,
         }
+    }
+
+    /// This failure, keeping the usage block the reply carried.
+    pub(super) fn with_usage(self, usage: Option<crate::llm::route::ReportedTokenUsage>) -> Self {
+        Self { usage, ..self }
     }
 
     /// Classified by the contract's shared status mapping. `credential_sent`
@@ -291,6 +343,8 @@ impl HttpFailure {
                 404 => Some(SchemaRejection::Model),
                 _ => None,
             },
+            refused_at_admission: false,
+            usage: None,
         }
     }
 
@@ -322,6 +376,8 @@ impl HttpFailure {
             diagnostic: RuntimeErrorDiagnostic::new(Code::Timeout, false, Action::None, context)
                 .into(),
             schema_rejection: None,
+            refused_at_admission: false,
+            usage: None,
         }
     }
 
@@ -334,6 +390,39 @@ impl HttpFailure {
             },
             context,
         )
+    }
+}
+
+/// A success reply's body decoded as `T` exactly as
+/// `reqwest::blocking::Response::json` decodes it (the whole body, then
+/// `serde_json::from_slice`), returned with the bytes it was decoded from so
+/// a separate read can look at them.
+pub(super) fn json_and_body<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<(T, bytes::Bytes), JsonBodyError> {
+    let body = response.bytes().map_err(JsonBodyError::Read)?;
+    let value = serde_json::from_slice(&body).map_err(|_| JsonBodyError::Decode)?;
+    Ok((value, body))
+}
+
+/// Why [`json_and_body`] has no value: the two cases `json()` returns as
+/// one `reqwest` error.
+#[derive(Debug)]
+pub(super) enum JsonBodyError {
+    /// The body could not be read: the error `json()` returns for it.
+    Read(reqwest::Error),
+    /// The body is not a `T`, which `json()` returns as a decode error that
+    /// is never a timeout.
+    Decode,
+}
+
+impl JsonBodyError {
+    /// What [`HttpFailure::response`] makes of the error `json()` returns.
+    pub(super) fn into_failure(self, context: RuntimeDiagnosticContext) -> HttpFailure {
+        match self {
+            Self::Read(error) => HttpFailure::response(&error, context),
+            Self::Decode => HttpFailure::new(Code::InvalidResponse, context),
+        }
     }
 }
 
@@ -471,7 +560,7 @@ mod tests {
 
         // Leave is asked before anything is sent; a refusal sends nothing,
         // so no server is needed (port 9 would refuse a connection).
-        let asked = AtomicUsize::new(0);
+        let (asked, sent) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let client = job_client_builder().build().expect("build client");
         let result = send_admitted(
             "http://127.0.0.1:9/v1/chat/completions",
@@ -481,6 +570,9 @@ mod tests {
                 Err(crate::llm::admission::SendRefused::Replaced)
             },
             |url| client.post(url),
+            || {
+                sent.fetch_add(1, SeqCst);
+            },
         );
         assert!(matches!(
             result,
@@ -488,7 +580,126 @@ mod tests {
                 crate::llm::admission::SendRefused::Replaced
             ))
         ));
-        assert_eq!(asked.load(SeqCst), 1);
+        assert_eq!((asked.load(SeqCst), sent.load(SeqCst)), (1, 0));
+        // A refusal is the admission check's cause, kept for the projection
+        // log; the diagnostic is the one it always was.
+        let failure = result.expect_err("refused").into_failure();
+        assert!(failure.refused_at_admission);
+        assert_eq!(failure.to_string(), "runtime/policy_blocked");
+    }
+
+    #[test]
+    fn an_address_that_does_not_parse_sends_nothing() {
+        let client = job_client_builder().build().expect("build client");
+        let sent = std::cell::Cell::new(0);
+        let result = send_admitted(
+            "http://127.0.0.1:99999/v1/chat/completions",
+            std::time::Duration::from_secs(5),
+            || Ok(()),
+            |url| client.post(url),
+            || sent.set(sent.get() + 1),
+        );
+        assert!(matches!(result, Err(SendError::InvalidUrl)));
+        assert_eq!(sent.get(), 0);
+    }
+
+    /// Counts the connections it accepts and answers each with the next of
+    /// `script`: `Some(status)` a reply with that status, `None` a close
+    /// before any reply.
+    async fn spawn_counting_listener(
+        script: Vec<Option<u16>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting listener");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            for status in script {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Some(status) = status {
+                    let response = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// Sends one request built by `extra` onto a keyless job client's POST
+    /// through [`send_admitted`], on a thread of its own; returns the outcome
+    /// and the sends it reported.
+    fn send_counted(
+        url: String,
+        extra: fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
+    ) -> (Result<u16, SendError>, usize) {
+        std::thread::spawn(move || {
+            let client = job_client_builder().build().expect("build client");
+            let sent = std::cell::Cell::new(0);
+            let outcome = send_admitted(
+                &url,
+                std::time::Duration::from_secs(10),
+                || Ok(()),
+                |url| extra(client.post(url).body("{}")),
+                || sent.set(sent.get() + 1),
+            )
+            .map(|response| response.status().as_u16());
+            (outcome, sent.get())
+        })
+        .join()
+        .expect("client thread")
+    }
+
+    /// A request the builder rejects never reaches the transport: no send is
+    /// reported and no connection is made; the error is the transport error
+    /// it always was. A reply of any status and a transport error after the
+    /// request went out each report one send.
+    #[test]
+    fn a_request_the_builder_rejects_is_not_a_send() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (addr, accepted) = rt.block_on(spawn_counting_listener(vec![Some(429), None]));
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        let (outcome, sends) = send_counted(url.clone(), |builder| {
+            builder.header("X-Probe", "line\nbreak")
+        });
+        let error = match outcome {
+            Err(SendError::Transport(error)) => error,
+            other => panic!("expected the builder's error: {other:?}"),
+        };
+        assert!(error.is_builder());
+        assert_eq!(
+            HttpFailure::request(&error, INFERENCE).to_string(),
+            "runtime/request_rejected"
+        );
+        assert_eq!(sends, 0, "a rejected request reports no send");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (outcome, sends) = send_counted(url.clone(), |builder| builder);
+        assert_eq!(outcome.expect("a 429 is a reply"), 429);
+        assert_eq!(sends, 1);
+
+        let (outcome, sends) = send_counted(url, |builder| builder);
+        assert!(matches!(outcome, Err(SendError::Transport(_))));
+        assert_eq!(sends, 1, "a transport error after the send is a send");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// An HTTP/1.1 server that answers each connection with the next
@@ -542,8 +753,14 @@ mod tests {
     fn send_chain(url: String, budget: std::time::Duration) -> Result<u16, SendError> {
         std::thread::spawn(move || {
             let client = job_client_builder().build().expect("build client");
-            send_admitted(&url, budget, || Ok(()), |url| client.post(url).body("{}"))
-                .map(|response| response.status().as_u16())
+            send_admitted(
+                &url,
+                budget,
+                || Ok(()),
+                |url| client.post(url).body("{}"),
+                || {},
+            )
+            .map(|response| response.status().as_u16())
         })
         .join()
         .expect("client thread")
@@ -691,7 +908,7 @@ mod tests {
                 .http2_prior_knowledge()
                 .build()
                 .expect("build client");
-            let asked = std::cell::Cell::new(0);
+            let (asked, sent) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
             let result = send_admitted(
                 &url,
                 std::time::Duration::from_secs(10),
@@ -701,8 +918,13 @@ mod tests {
                     leave(ask)
                 },
                 |url| client.post(url).body("{}"),
+                || sent.set(sent.get() + 1),
             )
             .map(|response| response.status().as_u16());
+            // Every send the server saw was reported, and nothing else: a
+            // refused ask is not a send.
+            let refused = matches!(result, Err(SendError::Refused(_)));
+            assert_eq!(sent.get(), asked.get() - usize::from(refused));
             (result, asked.get())
         })
         .join()
@@ -785,9 +1007,10 @@ mod tests {
             vec![(200, None)],
             std::time::Duration::ZERO,
         ));
-        let error = std::thread::spawn(move || {
+        let (error, sends) = std::thread::spawn(move || {
             let client = job_client_builder().build().expect("build client");
-            send_admitted(
+            let sent = std::cell::Cell::new(0);
+            let error = send_admitted(
                 &format!("http://{addr}/v1/chat/completions"),
                 budget,
                 || {
@@ -795,12 +1018,15 @@ mod tests {
                     Ok(())
                 },
                 |url| client.post(url),
+                || sent.set(sent.get() + 1),
             )
-            .expect_err("no time is left to send")
+            .expect_err("no time is left to send");
+            (error, sent.get())
         })
         .join()
         .expect("client thread");
         assert!(matches!(error, SendError::DeadlineExceeded { sent: false }));
+        assert_eq!(sends, 0, "a deadline before the send reports no send");
         assert!(retryable(error));
         assert!(heads.lock().unwrap().is_empty());
 
@@ -810,10 +1036,10 @@ mod tests {
             vec![(307, Some("/moved")), (200, None)],
             std::time::Duration::ZERO,
         ));
-        let error = std::thread::spawn(move || {
+        let (error, sends) = std::thread::spawn(move || {
             let client = job_client_builder().build().expect("build client");
-            let asked = std::cell::Cell::new(0);
-            send_admitted(
+            let (asked, sent) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+            let error = send_admitted(
                 &format!("http://{addr}/v1/chat/completions"),
                 budget,
                 || {
@@ -823,12 +1049,15 @@ mod tests {
                     Ok(())
                 },
                 |url| client.post(url),
+                || sent.set(sent.get() + 1),
             )
-            .expect_err("no time is left for the hop")
+            .expect_err("no time is left for the hop");
+            (error, sent.get())
         })
         .join()
         .expect("client thread");
         assert!(matches!(error, SendError::DeadlineExceeded { sent: true }));
+        assert_eq!(sends, 1, "the first request was sent");
         assert!(!retryable(error));
         assert_eq!(heads.lock().unwrap().len(), 1);
     }
