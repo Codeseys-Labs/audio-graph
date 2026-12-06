@@ -33,6 +33,11 @@ pub enum ProcessedAudioConsumerStage {
     NativeConverse,
     /// OpenAI Realtime (or other) native speech-to-speech voice agent.
     RealtimeAgent,
+    /// Local speaker diarization (rolling-window clustering or streaming
+    /// Sortformer). It taps the pre-mix per-source lanes beside whichever ASR
+    /// provider is running, so it never sees ASR accumulation overlap or the
+    /// synthetic mixed stream (#702).
+    Diarization,
     /// Any consumer that does not fit the categories above.
     Other,
 }
@@ -198,6 +203,32 @@ impl ProcessedAudioConsumerDescriptor {
     fn accepts(&self, chunk: &ProcessedAudioChunk) -> bool {
         self.source_filter.accepts(chunk.source_id.as_ref())
             && self.mixing_mode.accepts_source(chunk.source_id.as_ref())
+    }
+}
+
+/// Registry id of the local-diarization bus consumer.
+pub const DIARIZATION_CONSUMER_ID: &str = "diarization";
+
+/// Queue depth of the local-diarization consumer: 1024 chunks is about 32 s of
+/// 32 ms chunks, the same headroom the speech consumer has. A consumer that
+/// falls further behind loses its oldest chunks; the registry counts each one
+/// and the consumer re-anchors its clock on the next chunk's timestamp.
+pub const DIARIZATION_CONSUMER_CAPACITY: usize = 1024;
+
+impl ProcessedAudioConsumerDescriptor {
+    /// Descriptor of the local-diarization consumer: every real per-source
+    /// lane, never the synthetic mixed stream, on a bounded queue.
+    pub fn diarization() -> Self {
+        Self {
+            id: DIARIZATION_CONSUMER_ID.to_string(),
+            stage: ProcessedAudioConsumerStage::Diarization,
+            provider: None,
+            conflict_group: None,
+            capacity: DIARIZATION_CONSUMER_CAPACITY,
+            drop_policy: ProcessedAudioDropPolicy::DropOldest,
+            source_filter: ProcessedAudioSourceFilter::All,
+            mixing_mode: ProcessedAudioMixingMode::PerSource,
+        }
     }
 }
 
@@ -497,6 +528,26 @@ impl ProcessedAudioConsumerRegistry {
         })?;
 
         Ok(RuntimeProcessedAudioConsumer { descriptor, rx })
+    }
+
+    /// Register the local-diarization consumer and return its receiver.
+    ///
+    /// The descriptor is fixed ([`ProcessedAudioConsumerDescriptor::diarization`]):
+    /// per-source lanes only, a bounded queue, and drop-oldest. `is_active`
+    /// gates dispatch, so nothing is queued while no local diarizer runs.
+    pub fn register_diarization(
+        &self,
+        is_active: ConsumerActiveFn,
+    ) -> Result<Receiver<ProcessedAudioChunk>, String> {
+        let descriptor = ProcessedAudioConsumerDescriptor::diarization();
+        let (tx, rx) = crossbeam_channel::bounded::<ProcessedAudioChunk>(descriptor.capacity);
+        self.register(ProcessedAudioConsumerRegistration {
+            descriptor,
+            tx,
+            drain_rx: rx.clone(),
+            is_active,
+        })?;
+        Ok(rx)
     }
 
     pub fn unregister_runtime_realtime_agent(&self, id: &str) -> bool {
@@ -1261,5 +1312,92 @@ mod tests {
         assert!(zero_capacity.contains("positive bounded capacity"));
 
         assert!(registry.health_payload().consumers.is_empty());
+    }
+
+    #[test]
+    fn diarization_consumer_is_per_source_bounded_and_counts_drops() {
+        let registry = ProcessedAudioConsumerRegistry::new();
+        let active = Arc::new(AtomicBool::new(false));
+        let rx = registry
+            .register_diarization({
+                let active = active.clone();
+                Arc::new(move || active.load(Ordering::Relaxed))
+            })
+            .unwrap();
+
+        let health = registry.health_payload();
+        let consumer = &health.consumers[0];
+        assert_eq!(consumer.id, DIARIZATION_CONSUMER_ID);
+        assert_eq!(consumer.stage, ProcessedAudioConsumerStage::Diarization);
+        assert_eq!(consumer.mixing_mode, ProcessedAudioMixingMode::PerSource);
+        assert_eq!(consumer.source_filter, ProcessedAudioSourceFilter::All);
+        assert_eq!(consumer.drop_policy, ProcessedAudioDropPolicy::DropOldest);
+        assert_eq!(consumer.queue_capacity, Some(DIARIZATION_CONSUMER_CAPACITY));
+        assert_eq!(rx.capacity(), Some(DIARIZATION_CONSUMER_CAPACITY));
+        assert!(!consumer.active);
+
+        // Inactive: nothing is queued and nothing is counted as dropped.
+        let idle = registry.dispatch(chunk("mic", 1.0));
+        assert_eq!(idle.active_consumers, 0);
+        assert!(rx.is_empty());
+
+        active.store(true, Ordering::Relaxed);
+        // The synthetic mixed stream never reaches the diarizer.
+        assert_eq!(
+            registry
+                .dispatch(chunk(MIXED_SOURCE_ID, 9.0))
+                .delivered_chunks,
+            0
+        );
+        // Every real source does, each under its own id.
+        assert_eq!(registry.dispatch(chunk("mic", 1.0)).delivered_chunks, 1);
+        assert_eq!(registry.dispatch(chunk("system", 2.0)).delivered_chunks, 1);
+        let sources: Vec<String> = rx
+            .try_iter()
+            .map(|chunk| chunk.source_id.to_string())
+            .collect();
+        assert_eq!(sources, vec!["mic".to_string(), "system".to_string()]);
+
+        // A consumer that stops draining loses its oldest chunks, and each
+        // loss is counted.
+        for index in 0..DIARIZATION_CONSUMER_CAPACITY + 3 {
+            registry.dispatch(chunk("mic", index as f32));
+        }
+        let health = registry.health_payload();
+        let consumer = &health.consumers[0];
+        assert_eq!(consumer.queue_len, DIARIZATION_CONSUMER_CAPACITY);
+        assert_eq!(consumer.dropped_chunks, 3);
+        assert_eq!(rx.try_recv().unwrap().data[0], 3.0);
+    }
+
+    #[test]
+    fn diarization_consumer_registers_once_and_serializes_its_stage() {
+        let registry = ProcessedAudioConsumerRegistry::new();
+        let _rx = registry.register_diarization(Arc::new(|| true)).unwrap();
+        let err = registry
+            .register_diarization(Arc::new(|| true))
+            .unwrap_err();
+        assert!(err.contains("already registered"));
+
+        let json = serde_json::to_value(registry.health_payload()).unwrap();
+        assert_eq!(json["consumers"][0]["stage"], "diarization");
+        assert_eq!(json["consumers"][0]["mixing_mode"], "per_source");
+    }
+
+    #[test]
+    fn diarization_and_speech_consumers_receive_the_same_per_source_chunks() {
+        let registry = ProcessedAudioConsumerRegistry::new();
+        let speech_rx = register_speech_consumer(&registry, "speech");
+        let diarization_rx = registry.register_diarization(Arc::new(|| true)).unwrap();
+
+        let summary = registry.dispatch(chunk("mic", 5.0));
+        assert_eq!(summary.active_consumers, 2);
+        assert_eq!(summary.delivered_chunks, 2);
+
+        let speech = speech_rx.try_recv().unwrap();
+        let diarization = diarization_rx.try_recv().unwrap();
+        assert_eq!(speech.data, diarization.data);
+        assert_eq!(speech.timestamp, diarization.timestamp);
+        assert_eq!(speech.metadata, diarization.metadata);
     }
 }

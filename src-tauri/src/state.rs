@@ -470,6 +470,15 @@ pub struct AppState {
     pub speech_audio_tx: crossbeam_channel::Sender<ProcessedAudioChunk>,
     pub speech_audio_rx: crossbeam_channel::Receiver<ProcessedAudioChunk>,
 
+    /// Per-source bus lane for local diarization (dispatcher → the speech
+    /// session's diarization consumer, #702). `None` only if the consumer could
+    /// not be registered; local neural diarization is then unavailable.
+    pub diarization_audio_rx: Option<crossbeam_channel::Receiver<ProcessedAudioChunk>>,
+    /// Set by a speech session while its diarization consumer is reading
+    /// `diarization_audio_rx`. The dispatcher queues diarization audio only
+    /// while this is set, so a session with no local lane costs nothing.
+    pub diarization_bus_active: Arc<AtomicBool>,
+
     /// Handle to the dispatcher thread that fans out processed audio.
     pub dispatcher_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 
@@ -1069,6 +1078,21 @@ impl AppState {
         }) {
             log::warn!("Failed to register speech audio consumer: {}", e);
         }
+        let diarization_bus_active = Arc::new(AtomicBool::new(false));
+        let diarization_audio_rx = match processed_audio_consumers.register_diarization({
+            let is_transcribing = is_transcribing.clone();
+            let diarization_bus_active = diarization_bus_active.clone();
+            Arc::new(move || {
+                is_transcribing.load(Ordering::Relaxed)
+                    && diarization_bus_active.load(Ordering::Relaxed)
+            })
+        }) {
+            Ok(rx) => Some(rx),
+            Err(e) => {
+                log::warn!("Failed to register diarization audio consumer: {}", e);
+                None
+            }
+        };
 
         let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -1182,6 +1206,8 @@ impl AppState {
             processed_audio_consumers,
             speech_audio_tx,
             speech_audio_rx,
+            diarization_audio_rx,
+            diarization_bus_active,
             dispatcher_thread: Arc::new(Mutex::new(None)),
             pipeline_thread: Arc::new(Mutex::new(None)),
             speech_processor_thread: Arc::new(Mutex::new(None)),
@@ -1470,6 +1496,9 @@ impl AppState {
         while self.pipeline_rx.try_recv().is_ok() {}
         while self.processed_rx.try_recv().is_ok() {}
         while self.speech_audio_rx.try_recv().is_ok() {}
+        if let Some(diarization_audio_rx) = &self.diarization_audio_rx {
+            while diarization_audio_rx.try_recv().is_ok() {}
+        }
 
         // Swap each prepared writer before draining its predecessor. Readers
         // can still acquire a writer slot while shutdown waits for storage.

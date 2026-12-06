@@ -187,6 +187,34 @@ pub fn window_start_sample(total_fed: u64, window_len: usize) -> u64 {
     total_fed.saturating_sub(window_len as u64)
 }
 
+/// The session-time clock a feed shares with its worker: the capture position,
+/// in samples at 16 kHz, of the next sample to be presented to the feed.
+///
+/// It advances by every sample presented (accepted or dropped by the ring) and
+/// can be moved to a new position when the audio it follows skips or restarts
+/// (#702): a capture gap, audio dropped ahead of the feed, or a source clock
+/// reset. Cheap to clone; clones share one clock. **Pure** (no ONNX, no audio).
+#[derive(Debug, Clone, Default)]
+pub struct FedClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl FedClock {
+    /// `samples` more samples were presented to the feed.
+    pub fn advance(&self, samples: usize) {
+        self.0
+            .fetch_add(samples as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The next sample presented sits at `position`.
+    pub fn set(&self, position: u64) {
+        self.0.store(position, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Position of the next sample to be presented.
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Default rolling-window length (s) of context handed to `diarize` each run.
 /// 10 s gives the offline clusterer enough material to separate a few speakers
 /// while bounding per-run cost; the buffer is trimmed to this.
@@ -206,8 +234,8 @@ pub const RING_CAPACITY_SAMPLES: usize = 16_000 * 4;
 #[cfg(feature = "diarization-clustering")]
 mod imp {
     use super::{
-        RING_CAPACITY_SAMPLES, cluster_sample_ranges, gather_cluster_samples, rolling_trim_count,
-        trailing_hop_segments, window_start_sample,
+        FedClock, RING_CAPACITY_SAMPLES, cluster_sample_ranges, gather_cluster_samples,
+        rolling_trim_count, trailing_hop_segments, window_start_sample,
     };
     use std::path::Path;
     use std::sync::Arc;
@@ -252,10 +280,25 @@ mod imp {
         /// advances through them), so window timestamps must be measured in fed
         /// samples — counting only popped samples shifts later spans earlier by
         /// the dropped duration (CodeRabbit, worker.rs:260).
-        total_fed: Arc<AtomicU64>,
+        total_fed: FedClock,
     }
 
     impl DiarizationFeed {
+        /// Move the session-time clock so the next pushed sample sits at
+        /// `position` (capture-clock samples). Used when the audio skips ahead
+        /// (a capture gap, or chunks dropped before they reached this feed) or
+        /// its source clock restarts, so later spans stay on the transcript
+        /// timeline (#702).
+        ///
+        /// A window is stamped from the clock's value when it runs and is
+        /// assumed contiguous, so a window that straddles a move stamps the
+        /// audio before the move as if it were contiguous too. Only the
+        /// trailing hop of a window is emitted, so at most one hop of spans is
+        /// affected per move.
+        pub fn set_clock(&mut self, position: u64) {
+            self.total_fed.set(position);
+        }
+
         /// Push 16 kHz mono f32 samples into the worker's ring. Returns the count
         /// actually accepted (`< samples.len()` when the ring is full); the
         /// shortfall is added to the dropped-sample counter and never blocks the
@@ -263,8 +306,7 @@ mod imp {
         pub fn push(&mut self, samples: &[f32]) -> usize {
             // Advance the session-time clock by EVERY sample presented, even ones
             // the ring can't accept — they still occupy real audio time.
-            self.total_fed
-                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+            self.total_fed.advance(samples.len());
             let wrote = self.prod.push_slice(samples);
             if wrote < samples.len() {
                 self.dropped
@@ -297,7 +339,7 @@ mod imp {
         /// (accepted + dropped). The window-start stamp is derived from this so
         /// dropped audio doesn't compress the timeline and shift later spans
         /// earlier than transcript time (CodeRabbit worker.rs:260).
-        total_fed: Arc<AtomicU64>,
+        total_fed: FedClock,
     }
 
     impl LiveDiarizationWorker {
@@ -341,7 +383,7 @@ mod imp {
             let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
             let (prod, cons) = rb.split();
             let dropped = Arc::new(AtomicU64::new(0));
-            let total_fed = Arc::new(AtomicU64::new(0));
+            let total_fed = FedClock::default();
 
             let sr = sample_rate as u32;
             let schedule = WindowSchedule::new(sr, window_secs, hop_secs, min_start_secs);
@@ -465,7 +507,7 @@ mod imp {
             // the timeline and shift later spans earlier than transcript time
             // (CodeRabbit worker.rs:260). The window's last sample aligns with the
             // latest fed position; subtract the window length for its start.
-            let fed = self.total_fed.load(Ordering::Relaxed);
+            let fed = self.total_fed.get();
             let window_start = window_start_sample(fed, window_len);
 
             let segments: Vec<ClusterSegment> = match self.diarizer.diarize(window) {
@@ -702,6 +744,24 @@ mod tests {
         assert_eq!(rolling_trim_count((5 * sr) as usize, 10 * sr), 0);
         // Exactly at bound → no trim.
         assert_eq!(rolling_trim_count((10 * sr) as usize, 10 * sr), 0);
+    }
+
+    // -- FedClock ----------------------------------------------------------
+
+    #[test]
+    fn fed_clock_counts_presented_samples_and_can_be_moved() {
+        let clock = FedClock::default();
+        let shared = clock.clone();
+        clock.advance(512);
+        clock.advance(512);
+        assert_eq!(shared.get(), 1_024, "clones share one clock");
+
+        // The audio skips three chunks ahead: the clock follows.
+        shared.set(1_024 + 3 * 512);
+        clock.advance(512);
+        assert_eq!(clock.get(), 1_024 + 4 * 512);
+        // A 1024-sample window run now starts one chunk before the newest.
+        assert_eq!(window_start_sample(clock.get(), 1_024), 1_024 + 2 * 512);
     }
 
     // -- window_start_sample (B16-offset) ----------------------------------

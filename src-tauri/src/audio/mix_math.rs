@@ -32,13 +32,21 @@ pub fn mix_frame(frames: &[Vec<f32>]) -> Vec<f32> {
 /// Pull up to `FRAME` samples from a buffer, silence-padding the tail when the
 /// source is short (jitter / just-stopped). Returns `None` when fully empty.
 pub fn take_frame(buf: &mut VecDeque<f32>) -> Option<Vec<f32>> {
-    if buf.is_empty() {
+    take_frame_up_to(buf, FRAME)
+}
+
+/// Pull at most `limit` samples (capped at `FRAME`) into one `FRAME`-long
+/// frame, silence-padding the rest. The mixer uses a `limit` below `FRAME` to
+/// end a frame at a source discontinuity, so audio from either side of it never
+/// shares a frame. Returns `None` when the buffer is empty or `limit` is zero.
+pub fn take_frame_up_to(buf: &mut VecDeque<f32>, limit: usize) -> Option<Vec<f32>> {
+    let take = limit.min(FRAME).min(buf.len());
+    if take == 0 {
         return None;
     }
     let mut frame = Vec::with_capacity(FRAME);
-    for _ in 0..FRAME {
-        frame.push(buf.pop_front().unwrap_or(0.0));
-    }
+    frame.extend(buf.drain(..take));
+    frame.resize(FRAME, 0.0);
     Some(frame)
 }
 
@@ -88,6 +96,18 @@ mod tests {
         let f = take_frame(&mut buf).unwrap();
         assert_eq!(f.len(), FRAME);
         assert_eq!(buf.len(), 100);
+    }
+
+    #[test]
+    fn take_frame_up_to_stops_at_the_limit_and_pads() {
+        let mut buf: VecDeque<f32> = VecDeque::from(vec![0.4f32; FRAME]);
+        let f = take_frame_up_to(&mut buf, 100).unwrap();
+        assert_eq!(f.len(), FRAME);
+        assert_eq!(f[99], 0.4);
+        assert_eq!(f[100], 0.0);
+        assert_eq!(buf.len(), FRAME - 100);
+        assert!(take_frame_up_to(&mut buf, 0).is_none());
+        assert_eq!(buf.len(), FRAME - 100);
     }
 
     #[test]

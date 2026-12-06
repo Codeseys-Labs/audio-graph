@@ -346,6 +346,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             mistralrs_engine,
             llm_executor,
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
+            local_diarization: Default::default(),
         },
         SpeechConfig {
             models_dir,
@@ -540,6 +541,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
         mistralrs_engine,
         llm_executor,
         pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
+        local_diarization: Default::default(),
         projection_job_workers: projection_job_workers.clone(),
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
@@ -753,6 +755,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
         mistralrs_engine,
         llm_executor,
         pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
+        local_diarization: Default::default(),
         projection_job_workers: projection_job_workers.clone(),
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
@@ -1645,6 +1648,7 @@ impl DeepgramReceiverHarness {
             mistralrs_engine,
             llm_executor,
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
+            local_diarization: Default::default(),
             projection_job_workers: projection_job_workers.clone(),
             projection_lane_stopping: projection_lane_stopping.clone(),
         };

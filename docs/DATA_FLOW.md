@@ -149,7 +149,9 @@ flagged explicitly.
 | `audio-dispatcher` | 1 | `commands.rs:1006` | **Fan-out** via `consumers.dispatch` (`:1014`) | Sequential loop, registry fan-out |
 | `speech-processor` (accumulator) | 1 | `commands.rs:1557` (body `speech/mod.rs:2631`) | Accumulate ~2 s segments (batch path) | Sequential |
 | `asr-worker` | 1 | `speech/mod.rs:3041` | Whisper inference + diarization + emit | Sequential per segment |
-| `audio-mixer` | 1 (streaming ASR only) | `audio/mixer.rs:112` | Sum per-source streams into one "mixed" stream | Sequential |
+| `audio-mixer` | 1 (streaming ASR only) | `audio/mixer.rs` (`spawn_mixer`) | Sum per-source streams into one "mixed" stream | Sequential |
+| `audio-session-guard` | 1 (AssemblyAI / AWS / Sherpa) | `audio/mixer.rs` (`spawn_single_session_guard`) | Pass one source through untouched; mix once a second source appears | Sequential |
+| `diarization-bus` | 1 (sessions with local diarization lanes) | `speech/local_diarization.rs` | Route bus chunks to per-source diarization lanes | Sequential |
 | `deepgram-ws-rt` etc. | 1 runtime per streaming ASR session | `asr/deepgram.rs:264`, `assemblyai.rs:554` | Provider WebSocket I/O | **tokio**, 1 worker |
 | `deepgram-event-rx` (deepgram/assemblyai) | 1 | `speech/mod.rs:4200` | Consume provider events → finals/partials | Sequential |
 | `extraction-*` pool | 4 | `speech/mod.rs:26` | Background entity extraction | **rayon**, parallel |
@@ -190,6 +192,7 @@ All `crossbeam-channel` unless noted. Created in `AppState::new()`
 | `processed_audio_consumers` registry | `state.rs:590` | `ProcessedAudioConsumerRegistry` | per-consumer descriptors + channels | per-consumer drop policy |
 | `speech_audio_tx/rx` (the "speech" consumer) | `state.rs:586` (registered `:591`) | bounded(1024) (~32 s) | `ProcessedAudioChunk` | `DropOldest` (in `dispatch`) |
 | runtime native-S2S consumers (`gemini-notes`/`gemini-converse`/`openai-realtime-voice`) | `commands.rs:3495`, `:4188`, `:4745` | bounded(16) each | `ProcessedAudioChunk` | `DropOldest` (in `dispatch`) |
+| diarization consumer (`diarization`) | `state.rs` (`register_diarization`) | bounded(1024) (~32 s) | `ProcessedAudioChunk` (per source) | `DropOldest` (in `dispatch`); the lane clock skips the dropped audio |
 | mixer output | `mixer.rs:116` | bounded(1024) | `ProcessedAudioChunk` (`"mixed"`) | — |
 | accumulator → ASR (Whisper) | `speech/mod.rs:3036` | bounded(4) (~8 s) | `AccumulatedSegment` | **drop** |
 | accumulator → ASR (cloud HTTP) | `speech/mod.rs:3928` | bounded(32) (~64 s) | `AccumulatedSegment` | **drop** |
@@ -310,7 +313,7 @@ downstream stage subscribes through the registry (`audio/consumer.rs:410`). A
 `ProcessedAudioConsumerDescriptor` (`consumer.rs:135`) carries:
 
 - a **stage** (`ProcessedAudioConsumerStage`, `consumer.rs:26`):
-  `Speech`, `Notes`, `NativeConverse`, `RealtimeAgent`, `Other`;
+  `Speech`, `Diarization`, `Notes`, `NativeConverse`, `RealtimeAgent`, `Other`;
 - an optional **conflict_group** — registration is rejected if another consumer
   already holds the group (used to make the Gemini *notes* and *converse* modes
   mutually exclusive on the shared Live client, group `gemini-live-client`, and
@@ -330,6 +333,7 @@ capacity matches, non-empty labels, no duplicate id, free conflict group);
 | id | stage | gate (`is_active`) | registered |
 |---|---|---|---|
 | `speech` | `Speech` | `is_transcribing` | startup, `state.rs:591` |
+| `diarization` | `Diarization` | `is_transcribing` and `diarization_bus_active` | startup, `state.rs` (`register_diarization`) |
 | `gemini-notes` | `Notes` | `is_gemini_active` | `commands.rs:3495` |
 | `gemini-converse` | `NativeConverse` | `is_converse_active` | `commands.rs:4188` |
 | `openai-realtime-voice` | `RealtimeAgent` | `is_openai_realtime_active` | `commands.rs:4745` |
@@ -348,6 +352,37 @@ capacity matches, non-empty labels, no duplicate id, free conflict group);
 - This is the evolution of the original "Bug 1 fix": previously a single shared
   receiver *split* chunks between consumers; now each consumer is a registry
   entry that gets its own clone.
+
+### 6.2 The diarization consumer
+
+Local neural diarization (rolling-window clustering, Sortformer) is a consumer
+of the bus in its own right (`diarization`, `PerSource`, bounded(1024),
+`DropOldest`), not a side effect of the ASR workers. A speech session that
+wants local lanes runs one `diarization-bus` thread
+(`speech/local_diarization.rs`), which routes each chunk to a lane per capture
+source (`diarization/bus.rs`):
+
+- **Every provider, one feed.** The lanes are fed the same way whichever ASR
+  provider transcribes. They run next to every provider when the diarization
+  mode is `Local` or `Hybrid`; under `Provider` they run only on the paths with
+  no provider speakers (Local Whisper, cloud batch, the diarization-only
+  fallback); never under `Off`. The consumer is gated by
+  `diarization_bus_active`, which a session sets only while its consumer is
+  reading, so a session with no local lane queues nothing.
+- **Continuous, non-overlapping audio.** A lane gets each 16 kHz chunk of its
+  source once, in order. The ASR accumulation windows (2.0 s, each repeating
+  the previous 0.5 s) are never fed to a diarization engine: a clock counting
+  those runs 1.33x fast.
+- **The lane clock is the source's capture clock.** It starts at the first
+  chunk's capture timestamp and advances by the samples fed. Audio that never
+  reaches the lane (a capture gap, or chunks dropped from the consumer's full
+  queue) moves the clock forward without being fed; a source clock reset
+  restarts it. Diarization spans and transcript segments of one source are
+  therefore on one timeline, and a transcript is labelled by time overlap.
+- **Never the mixed stream.** The router refuses the synthetic `"mixed"` source
+  and anything that is not 16 kHz finite PCM. At most 8 lanes open per session.
+- **Counts only in logs.** The consumer logs lane and chunk counters at session
+  end; never source ids or audio.
 
 ---
 
@@ -449,13 +484,22 @@ sequenceDiagram
   buffers absorb jitter, laggards are silence-filled, the sum is scaled by
   `1/sqrt(active)` and clamped, idle sources evicted after ~2 s); it is
   transparent for a single source.
-- **Per-provider source-count limit.** Only **Deepgram** is wired through the
-  mixer, so `validate_streaming_asr_source_count` (`commands.rs:120`, via
-  `single_session_streaming_asr_name` `commands.rs:103`) no longer caps Deepgram
-  source count. **AssemblyAI, AWS Transcribe, and Sherpa-ONNX streaming keep the
-  one-source-at-a-time limit** until the mixer is wired into their branches.
-  Local Whisper and cloud-batch ASR already handle N sources independently and
-  are unaffected.
+- **Mixed chunks keep their time and provenance.** A mixed chunk carries the
+  capture timestamp of its first sample, taken from the first source seen (the
+  reference clock) and never moving backwards within a clock generation. Every
+  contributing source's discontinuities (gaps, rate changes, clock resets) and
+  capture-drop counters are carried onto the mixed chunk that contains the
+  audio after them; a frame ends at a discontinuity so the boundary lands on a
+  chunk edge. A reference clock reset, or a new reference after the old one is
+  evicted, starts a new mixed clock generation. Samples the mixer itself drops
+  from an overfull source buffer are reported as a gap.
+- **Single-session providers never get interleaved sources.** Deepgram, Soniox
+  and OpenAI Realtime always read the mixer. **AssemblyAI, AWS Transcribe and
+  Sherpa-ONNX streaming** read through `spawn_single_session_guard`: with one
+  source every chunk is forwarded untouched (no added buffering, original
+  source id), and when a second source appears the guard switches, for the
+  rest of the session, to the same `"mixed"` mix. Local Whisper and cloud-batch
+  ASR handle N sources independently and are unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**
   downstream work; only finals build a `TranscriptSegment` and run extraction
   (Deepgram `speech/mod.rs:2025-2112`, AssemblyAI `:2379-2445`).

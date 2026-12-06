@@ -15,6 +15,11 @@
 //!
 //! Both backends produce [`DiarizedTranscript`] values downstream.
 
+/// Per-source feed of the processed-audio bus into local diarization (#702):
+/// the lane clock, the per-source router, and the shared span registry.
+/// Std-only; compiled and tested in every build.
+pub mod bus;
+
 /// Unbounded offline speaker diarization (sherpa-onnx embedding + clustering),
 /// behind the `diarization-clustering` feature (ADR-0017). Self-contained
 /// engine; live-pipeline wiring is a tracked follow-up.
@@ -262,6 +267,53 @@ impl SortformerEngine {
         self.engine
             .flush()
             .map_err(|e| format!("Sortformer flush error: {}", e))
+    }
+}
+
+/// One Sortformer engine run as a continuous stream over a single capture
+/// source's audio (#702).
+///
+/// The engine is stateful and streaming: it must see one source's audio once,
+/// in order. Feed it the non-overlapping per-source chunks of the
+/// processed-audio bus — never ASR accumulation windows (which repeat their
+/// tail) and never two sources interleaved.
+#[cfg(feature = "diarization")]
+pub struct SortformerStream {
+    engine: SortformerEngine,
+}
+
+#[cfg(feature = "diarization")]
+impl SortformerStream {
+    pub fn new(model_path: &std::path::Path) -> Result<Self, String> {
+        SortformerEngine::new(model_path).map(|engine| Self { engine })
+    }
+
+    /// Feed the next samples of the stream. Returns the speaker spans the
+    /// engine finalized, on its own sample counter (samples since the first
+    /// sample it was fed).
+    pub fn feed(&mut self, audio_16k_mono: &[f32]) -> Result<Vec<bus::StreamSpeakerSpan>, String> {
+        self.engine
+            .feed(audio_16k_mono)
+            .map(|segments| Self::spans(&segments))
+    }
+
+    /// Finalize the audio the engine still buffers (end of stream).
+    pub fn flush(&mut self) -> Result<Vec<bus::StreamSpeakerSpan>, String> {
+        self.engine.flush().map(|segments| Self::spans(&segments))
+    }
+
+    fn spans(segments: &[parakeet_rs::sortformer::SpeakerSegment]) -> Vec<bus::StreamSpeakerSpan> {
+        segments
+            .iter()
+            .filter(|segment| {
+                segment.end > segment.start && segment.speaker_id < SORTFORMER_MAX_SPEAKERS
+            })
+            .map(|segment| bus::StreamSpeakerSpan {
+                start_sample: segment.start,
+                end_sample: segment.end,
+                speaker: segment.speaker_id as u32,
+            })
+            .collect()
     }
 }
 

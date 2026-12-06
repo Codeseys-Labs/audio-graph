@@ -78,6 +78,21 @@ pub enum AudioDiscontinuity {
     TimestampEstablished,
 }
 
+impl AudioDiscontinuity {
+    /// `true` when the source's clock itself changed, so timestamps on either
+    /// side of the boundary are not comparable. A [`Self::Gap`] keeps the
+    /// clock: it only skips ahead on it.
+    pub fn changes_clock(&self) -> bool {
+        matches!(
+            self,
+            Self::ClockReset { .. }
+                | Self::RateChange { .. }
+                | Self::StreamGenerationChange { .. }
+                | Self::TimestampOriginChange { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSegmentBoundary {
     pub clock_generation: u64,
@@ -101,6 +116,16 @@ pub struct ProcessedAudioMetadata {
     pub drops: CaptureBufferDrops,
     /// Boundaries preceding this PCM, delivered once, in input order.
     pub boundaries: Vec<AudioSegmentBoundary>,
+}
+
+impl ProcessedAudioMetadata {
+    /// `true` when a boundary preceding this PCM changed the source's clock.
+    pub fn has_clock_change(&self) -> bool {
+        self.boundaries
+            .iter()
+            .flat_map(|boundary| &boundary.discontinuities)
+            .any(AudioDiscontinuity::changes_clock)
+    }
 }
 
 /// Canonical processed-audio sample rate emitted by the backend bus.
