@@ -755,12 +755,27 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
     outcome
 }
 
+pub(crate) fn speaker_relabel_error(error: &str) -> crate::error::AppError {
+    match error {
+        "speaker session has changed" => crate::error::AppError::SpeakerSessionChanged,
+        "speaker_cluster_unknown"
+        | "unknown speaker cluster"
+        | "unknown surviving speaker cluster" => crate::error::AppError::SpeakerClusterUnknown,
+        "speaker_not_linked" => crate::error::AppError::SpeakerNotLinked,
+        "invalid or reserved speaker name" => crate::error::AppError::SpeakerInvalidName,
+        "transcript ledger unavailable"
+        | "speaker timeline unavailable"
+        | "knowledge graph unavailable" => crate::error::AppError::SpeakerStateUnavailable,
+        _ => crate::error::AppError::SpeakerEditNotSaved,
+    }
+}
+
 pub(crate) fn separate_speaker_cluster(
     state: &crate::state::AppState,
     app: &AppHandle,
     session_id: &str,
     cluster: &crate::identity::ClusterRef,
-) -> Result<usize, &'static str> {
+) -> crate::error::Result<usize> {
     emit_and_dispatch_speaker_relabel_batch(
         state,
         app,
@@ -769,10 +784,10 @@ pub(crate) fn separate_speaker_cluster(
         crate::identity::ManualEdit::Separate,
     )
     .map_err(|error| match error.as_str() {
-        "speaker session has changed" => "speaker_session_changed",
-        "speaker_cluster_unknown" => "speaker_cluster_unknown",
-        "speaker_not_linked" => "speaker_not_linked",
-        _ => "speaker_edit_not_saved",
+        "speaker session has changed" => crate::error::AppError::SpeakerSessionChanged,
+        "speaker_cluster_unknown" => crate::error::AppError::SpeakerClusterUnknown,
+        "speaker_not_linked" => crate::error::AppError::SpeakerNotLinked,
+        _ => crate::error::AppError::SpeakerEditNotSaved,
     })
 }
 
@@ -16063,22 +16078,32 @@ mod tests_status {
         let path = crate::persistence::diarization_events_path(&session).unwrap();
         let before = std::fs::read(&path).unwrap();
         let timeline_before = app.speaker_timeline.lock().unwrap().clone();
+        let separate_code = |id, cluster: &ClusterRef| {
+            let err = separate(id, cluster).expect_err("expected refusal");
+            serde_json::to_value(&err).unwrap()
+        };
         assert_eq!(
-            separate("changed", &replacement),
-            Err("speaker_session_changed")
+            separate_code("changed", &replacement),
+            serde_json::json!({"code": "speaker_session_changed"})
         );
         let mut unknown = original.clone();
         unknown.speaker_id.clear();
-        assert_eq!(separate(&session, &unknown), Err("speaker_cluster_unknown"));
-        assert_eq!(separate(&session, &original), Err("speaker_not_linked"));
+        assert_eq!(
+            separate_code(&session, &unknown),
+            serde_json::json!({"code": "speaker_cluster_unknown"})
+        );
+        assert_eq!(
+            separate_code(&session, &original),
+            serde_json::json!({"code": "speaker_not_linked"})
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Occupy the append path with a directory in this test's isolated root.
         let saved = path.with_extension("saved");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
-            separate(&session, &replacement),
-            Err("speaker_edit_not_saved")
+            separate_code(&session, &replacement),
+            serde_json::json!({"code": "speaker_edit_not_saved"})
         );
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
         std::fs::remove_dir(&path).unwrap();

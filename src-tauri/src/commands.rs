@@ -6304,18 +6304,25 @@ fn add_question_to_graph_impl(
 pub fn list_session_speaker_clusters(
     session_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<crate::identity::SessionSpeakerCluster>, String> {
+) -> AppResult<Vec<crate::identity::SessionSpeakerCluster>> {
+    list_session_speaker_clusters_impl(&session_id, state.inner())
+}
+
+fn list_session_speaker_clusters_impl(
+    session_id: &str,
+    state: &AppState,
+) -> AppResult<Vec<crate::identity::SessionSpeakerCluster>> {
     let sources = state
         .capture_manager
         .lock()
-        .map_err(|_| "capture metadata unavailable")?
+        .map_err(|_| AppError::SpeakerStateUnavailable)?
         .speaker_channel_kinds();
     let timeline = state
         .speaker_timeline
         .lock()
-        .map_err(|_| "speaker timeline unavailable")?;
+        .map_err(|_| AppError::SpeakerStateUnavailable)?;
     if timeline.session_id != session_id {
-        return Err("speaker session has changed".into());
+        return Err(AppError::SpeakerSessionChanged);
     }
     let candidates = crate::identity::channel::self_candidates(&timeline, &sources);
     Ok(crate::identity::session_speaker_clusters(
@@ -6330,7 +6337,7 @@ pub fn relabel_speaker_cluster(
     label: String,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6338,6 +6345,7 @@ pub fn relabel_speaker_cluster(
         &cluster,
         crate::identity::ManualEdit::Name(label),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn mark_cluster_is_self(
@@ -6345,14 +6353,14 @@ pub fn mark_cluster_is_self(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     let label = state
         .app_settings
         .read()
-        .map_err(|_| "settings unavailable")?
+        .map_err(|_| AppError::SpeakerStateUnavailable)?
         .self_display_name
         .clone()
-        .ok_or("set your display name first")?;
+        .ok_or(AppError::SpeakerSelfNameMissing)?;
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6360,6 +6368,7 @@ pub fn mark_cluster_is_self(
         &cluster,
         crate::identity::ManualEdit::MarkSelf(label),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn merge_speaker_clusters(
@@ -6368,7 +6377,7 @@ pub fn merge_speaker_clusters(
     into: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6376,6 +6385,7 @@ pub fn merge_speaker_clusters(
         &cluster,
         crate::identity::ManualEdit::Merge(into),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn unbind_speaker_cluster(
@@ -6383,7 +6393,7 @@ pub fn unbind_speaker_cluster(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6391,6 +6401,7 @@ pub fn unbind_speaker_cluster(
         &cluster,
         crate::identity::ManualEdit::Unbind,
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn separate_speaker_cluster(
@@ -6398,7 +6409,7 @@ pub fn separate_speaker_cluster(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, &'static str> {
+) -> AppResult<usize> {
     crate::speech::separate_speaker_cluster(&state, &app, &session_id, &cluster)
 }
 
@@ -13100,15 +13111,42 @@ fn session_export_for_admitted_session(
     }
     let response_bytes = response_len_for_log(&bundle);
     let elapsed_ms = read_start.elapsed().as_millis();
-    let log_line = format!(
-        "session_export_bundle session_id={session_id} live_graph_bytes={live_graph_bytes} diarization_events_bytes={diarization_bytes} projection_events_bytes={projection_events_bytes} materialized_notes_bytes={notes_bytes} materialized_graph_bytes={materialized_graph_bytes} response_bytes={response_bytes} elapsed_ms={elapsed_ms}"
+    let (level, log_line) = session_export_bundle_log_line(
+        live_graph_bytes,
+        diarization_bytes,
+        projection_events_bytes,
+        notes_bytes,
+        materialized_graph_bytes,
+        response_bytes,
+        elapsed_ms,
+    );
+    log::log!(level, "{log_line}");
+    Ok(bundle)
+}
+
+/// Format the session-export size/duration log line without any session id.
+/// Exports above [`RESPONSE_SIZE_WARN_THRESHOLD_BYTES`] emit WARN with the
+/// closed code `session_export_bundle.response_large`.
+fn session_export_bundle_log_line(
+    live_graph_bytes: u64,
+    diarization_bytes: u64,
+    projection_events_bytes: u64,
+    notes_bytes: u64,
+    materialized_graph_bytes: u64,
+    response_bytes: usize,
+    elapsed_ms: u128,
+) -> (log::Level, String) {
+    let counts = format!(
+        "live_graph_bytes={live_graph_bytes} diarization_events_bytes={diarization_bytes} projection_events_bytes={projection_events_bytes} materialized_notes_bytes={notes_bytes} materialized_graph_bytes={materialized_graph_bytes} response_bytes={response_bytes} elapsed_ms={elapsed_ms}"
     );
     if response_bytes > RESPONSE_SIZE_WARN_THRESHOLD_BYTES {
-        log::warn!("{log_line}");
+        (
+            log::Level::Warn,
+            format!("session_export_bundle.response_large {counts}"),
+        )
     } else {
-        log::info!("{log_line}");
+        (log::Level::Info, format!("session_export_bundle {counts}"))
     }
-    Ok(bundle)
 }
 
 /// Export the portable core session bundle: transcript segments, transcript
@@ -15217,6 +15255,13 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
         | AppError::TranscriptionRefused(_)
         | AppError::CaptureAttachSuperseded
         | AppError::StaleCommand(_)
+        | AppError::SpeakerSessionChanged
+        | AppError::SpeakerClusterUnknown
+        | AppError::SpeakerNotLinked
+        | AppError::SpeakerEditNotSaved
+        | AppError::SpeakerInvalidName
+        | AppError::SpeakerSelfNameMissing
+        | AppError::SpeakerStateUnavailable
         | AppError::Unknown(_) => RuntimeDiagnostic::internal(context),
     }
 }
@@ -20984,6 +21029,156 @@ mod tests {
             matches!(err, AppError::SessionInvalid { .. }),
             "missing session must fail with SessionInvalid, got: {err:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_session_speaker_clusters_refuses_mismatched_session_with_closed_code() {
+        let state = AppState::new();
+        let Err(err) =
+            list_session_speaker_clusters_impl("reviewed-session-after-relaunch", &state)
+        else {
+            panic!("a fresh launch must refuse clusters for a different session");
+        };
+        assert!(
+            matches!(err, AppError::SpeakerSessionChanged),
+            "expected SpeakerSessionChanged, got: {err:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&err).expect("AppError serializes"),
+            serde_json::json!({"code": "speaker_session_changed"})
+        );
+    }
+
+    #[test]
+    fn list_session_speaker_clusters_returns_clusters_for_live_session() {
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let mut revision = projection_status_test_speaker_revision("live-span-1");
+        revision.speaker_label = Some("Speaker 1".to_string());
+        state
+            .speaker_timeline
+            .lock()
+            .unwrap()
+            .apply_event(revision)
+            .expect("apply speaker revision");
+
+        let clusters = list_session_speaker_clusters_impl(&session_id, &state)
+            .expect("live session cluster read succeeds");
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].cluster.provider, "test-diarizer");
+        assert_eq!(clusters[0].cluster.timeline_id, "session");
+        assert_eq!(clusters[0].cluster.speaker_id, "speaker-1");
+        assert_eq!(clusters[0].label, "Speaker 1");
+        assert_eq!(clusters[0].span_count, 1);
+    }
+
+    #[test]
+    fn session_export_bundle_log_omits_session_id_and_warns_with_closed_code_when_large() {
+        use crate::test_log_capture::ThreadLogCapture;
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("export-bundle-log");
+        let _guard = HomeGuard::set(&dir);
+        let repository = FileMemoryRepository::user_data();
+
+        // Small export: INFO line with byte counts and duration, no session id.
+        let small_session = "export-log-small-canary";
+        let small_event = projection_status_test_event("small-span-1");
+        repository
+            .append_transcript_event(small_session, &small_event)
+            .expect("append small transcript event");
+        let capture = ThreadLogCapture::start();
+        let _bundle = session_export_bundle(small_session).expect("small export succeeds");
+        let records = capture.finish();
+        let export_line = records
+            .iter()
+            .find(|r| r.message.starts_with("session_export_bundle "))
+            .expect("expected session_export_bundle INFO line");
+        assert_eq!(export_line.level, log::Level::Info);
+        assert!(
+            export_line
+                .message
+                .starts_with("session_export_bundle live_graph_bytes="),
+            "unexpected INFO format: {}",
+            export_line.message
+        );
+        assert!(export_line.message.contains("response_bytes="));
+        assert!(export_line.message.contains("elapsed_ms="));
+        for record in &records {
+            assert!(
+                !record.message.contains("session_id=") && !record.message.contains(small_session),
+                "export log leaked session id: {}",
+                record.message
+            );
+        }
+
+        // Threshold boundary check on the formatter itself.
+        let (at_level, at_line) =
+            session_export_bundle_log_line(1, 2, 3, 4, 5, RESPONSE_SIZE_WARN_THRESHOLD_BYTES, 6);
+        assert_eq!(at_level, log::Level::Info);
+        assert_eq!(
+            at_line,
+            format!(
+                "session_export_bundle live_graph_bytes=1 diarization_events_bytes=2 projection_events_bytes=3 materialized_notes_bytes=4 materialized_graph_bytes=5 response_bytes={} elapsed_ms=6",
+                RESPONSE_SIZE_WARN_THRESHOLD_BYTES
+            )
+        );
+        let (over_level, over_line) = session_export_bundle_log_line(
+            1,
+            2,
+            3,
+            4,
+            5,
+            RESPONSE_SIZE_WARN_THRESHOLD_BYTES + 1,
+            6,
+        );
+        assert_eq!(over_level, log::Level::Warn);
+        assert_eq!(
+            over_line,
+            format!(
+                "session_export_bundle.response_large live_graph_bytes=1 diarization_events_bytes=2 projection_events_bytes=3 materialized_notes_bytes=4 materialized_graph_bytes=5 response_bytes={} elapsed_ms=6",
+                RESPONSE_SIZE_WARN_THRESHOLD_BYTES + 1
+            )
+        );
+
+        // Large export (> 4 MiB serialized response): WARN with closed code, no session id.
+        let large_session = "export-log-large-canary";
+        let mut large_event = projection_status_test_event("large-span-1");
+        large_event.text = "a".repeat(2_500_000);
+        repository
+            .append_transcript_event(large_session, &large_event)
+            .expect("append large transcript event");
+        let capture = ThreadLogCapture::start();
+        let _bundle = session_export_bundle(large_session).expect("large export succeeds");
+        let records = capture.finish();
+        let warn_line = records
+            .iter()
+            .find(|r| {
+                r.message
+                    .starts_with("session_export_bundle.response_large ")
+            })
+            .expect("expected session_export_bundle.response_large WARN line");
+        assert_eq!(warn_line.level, log::Level::Warn);
+        assert!(
+            warn_line
+                .message
+                .starts_with("session_export_bundle.response_large live_graph_bytes="),
+            "unexpected WARN format: {}",
+            warn_line.message
+        );
+        assert!(warn_line.message.contains("response_bytes="));
+        assert!(warn_line.message.contains("elapsed_ms="));
+        for record in &records {
+            assert!(
+                !record.message.contains("session_id=") && !record.message.contains(large_session),
+                "large export log leaked session id: {}",
+                record.message
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

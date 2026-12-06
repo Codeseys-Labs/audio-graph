@@ -15,6 +15,7 @@ const runbook = text("../docs/ops/real-session-runbook.md");
 const block = (name) => runbook.match(new RegExp(`<!-- kit: ${name.replaceAll(".", "\\.")} -->\\n\`{3}\\w+\\n([\\s\\S]*?)\\n\`{3}\\n`))[1];
 const scanner = block("logscan.ts");
 const summarizer = block("summarize.ts");
+const driver = block("session.e2e.ts");
 const runSh = block("run.sh");
 const canary = "synthetic-private-CANARY";
 
@@ -468,4 +469,101 @@ test("run.sh hands both times to the driver, empty when unset", (t) => {
     };
     assert.deepEqual(passed("RS_RELINK_MIN_S=60 RS_RELINK_MAX_S=300"), ["RS_RELINK_MIN_S=60", "RS_RELINK_MAX_S=300"]);
     assert.deepEqual(passed("RS_RELINK_MIN_S= RS_RELINK_MAX_S="), ["RS_RELINK_MIN_S=", "RS_RELINK_MAX_S="]);
+});
+
+// ── Export log templates and speaker-cluster refusal (#736) ────────────────
+const exportCounts = "live_graph_bytes=12 diarization_events_bytes=34 projection_events_bytes=56 " +
+    "materialized_notes_bytes=78 materialized_graph_bytes=90 response_bytes=4194305 elapsed_ms=17";
+
+test("session_export_bundle INFO and large-response WARN templates are known and reject session ids", (t) => {
+    const infoLine = line(`session_export_bundle ${exportCounts}`, "INFO", "audio_graph_lib::commands");
+    const warnSmall = line(`session_export_bundle ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const warnLarge = line(`session_export_bundle.response_large ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const legacyWithId = line(`session_export_bundle session_id=${canary} ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const largeWithTrailing = line(`session_export_bundle.response_large ${exportCounts} ${canary}`, "WARN", "audio_graph_lib::commands");
+
+    const clean = scan(t, [infoLine, warnLarge]);
+    assert.deepEqual(clean.levels, { INFO: 1, WARN: 1 });
+    assert.deepEqual(clean.problems, { "WARN audio_graph_lib::commands session_export_bundle.response_large": 1 });
+
+    const both = scan(t, [warnSmall, warnLarge, legacyWithId, largeWithTrailing]);
+    assert.deepEqual(both.problems, {
+        "WARN audio_graph_lib::commands session_export_bundle": 1,
+        "WARN audio_graph_lib::commands session_export_bundle.response_large": 1,
+        "WARN audio_graph_lib::commands unlisted": 2,
+    });
+    assert.doesNotMatch(JSON.stringify(both), /CANARY/);
+});
+
+test("session_export_bundle in the source omits session_id and matches the scan templates", () => {
+    const commands = text("../src-tauri/src/commands.rs");
+    const formatter = commands.match(/\nfn session_export_bundle_log_line\([\s\S]*?\n\}\n/)[0];
+    assert.doesNotMatch(formatter, /session_id=/);
+    assert.match(formatter, /"session_export_bundle\.response_large \{counts\}"/);
+    assert.match(formatter, /"session_export_bundle \{counts\}"/);
+    assert.match(formatter, /live_graph_bytes=\{live_graph_bytes\} diarization_events_bytes=\{diarization_bytes\} projection_events_bytes=\{projection_events_bytes\} materialized_notes_bytes=\{notes_bytes\} materialized_graph_bytes=\{materialized_graph_bytes\} response_bytes=\{response_bytes\} elapsed_ms=\{elapsed_ms\}/);
+});
+
+test("probe and summary classify speaker_session_changed on relaunch without leaking bare strings", (t) => {
+    const dir = dirFor(t);
+    mkdirSync(join(dir, "evidence"));
+    mkdirSync(join(dir, "private"));
+    const script = join(dir, "probe-clusters.ts");
+    const imports = /^import [^\n]*\n/gm;
+    const harness = [
+        'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const rejections = JSON.parse(process.argv[2]);',
+        'let currentRejection: unknown = null;',
+        'globalThis.document = { querySelector: () => null, querySelectorAll: () => [] };',
+        'globalThis.window = { crypto: { subtle: { digest: async () => new Uint8Array([1, 2, 3, 4]).buffer } }, __rs: { counts: {} } };',
+        'const browser = { tauri: { execute: async (fn: any, a: any) => fn({ core: { invoke: async (cmd: string) => {',
+        '  if (cmd === "list_session_speaker_clusters") throw currentRejection;',
+        '  if (cmd === "get_transcript" || cmd === "load_session_transcript" || cmd === "list_sessions") return [];',
+        '  if (cmd === "get_graph_snapshot") return { nodes: [], links: [] };',
+        '  if (cmd === "get_pipeline_status") return {};',
+        '  if (cmd === "get_projection_runtime_status_cmd") return { transcript_span_count: 0, materialized: {}, schedulers: {} };',
+        '  if (cmd === "load_session_notes_artifacts_cmd") return { notes: { notes: [], last_sequence: 0 }, projection_events: [] };',
+        '  if (cmd === "load_session_graph_artifact_cmd") return null;',
+        '  throw new Error("unexpected " + cmd);',
+        '} } }, a) } };',
+        'function describe() {}',
+    ].join("\n");
+    const runProbe = [
+        'const results = [];',
+        'for (const rejection of rejections) {',
+        '  currentRejection = rejection;',
+        '  const s = await probe({ sessionId: "reviewed-session", labels: LABELS, checkSaved: false });',
+        '  const before = redactions;',
+        '  const scrubbed = scrub(s.clusters);',
+        '  results.push({ clusters: scrubbed, redactions: redactions - before });',
+        '}',
+        'console.log(JSON.stringify(results));',
+    ].join("\n");
+    writeFileSync(script, `${harness}\n${driver.replace(imports, "")}\n${runProbe}`);
+    const results = bun([script, JSON.stringify([
+        { code: "speaker_session_changed" },
+        "speaker session has changed",
+        canary,
+    ])], { RS_RUN: dir, RS_PHASE: "relaunch" });
+    assert.deepEqual(results, [
+        { clusters: { error: "speaker_session_changed" }, redactions: 0 },
+        { clusters: { error: "unclassified" }, redactions: 0 },
+        { clusters: { error: "unclassified" }, redactions: 0 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(results), /CANARY/);
+
+    // Summary copies the closed refusal into checks.c.clustersAfterRelaunch with zero redactions.
+    const rows = metrics().map((row) => row.kind === "relaunchRow" ? { ...row, clusters: results[0].clusters } : row);
+    const clean = scan(t, cleanLines);
+    const summary = summarize(t, { live: clean, relaunch: clean }, rows);
+    assert.deepEqual(summary.checks.c.clustersAfterRelaunch, { error: "speaker_session_changed" });
+    assert.equal(summary.redactedStrings, 0);
+
+    // Source-lock: list_session_speaker_clusters returns AppError::SpeakerSessionChanged.
+    const commands = text("../src-tauri/src/commands.rs");
+    const listImpl = commands.match(/\nfn list_session_speaker_clusters_impl\([\s\S]*?\n\}\n/)[0];
+    assert.match(listImpl, /return Err\(AppError::SpeakerSessionChanged\);/);
+    const errors = text("../src-tauri/src/error.rs");
+    assert.match(errors, /AppError::SpeakerSessionChanged,\s*serde_json::json!\(\{"code": "speaker_session_changed"\}\)/);
 });

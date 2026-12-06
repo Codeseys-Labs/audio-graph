@@ -3251,6 +3251,13 @@ export type AppErrorPayload =
       message: { reason: StaleCommandReason; snapshot: PipelineStatus };
     }
   | { code: "capture_attach_superseded"; message?: null }
+  | { code: "speaker_session_changed"; message?: null }
+  | { code: "speaker_cluster_unknown"; message?: null }
+  | { code: "speaker_not_linked"; message?: null }
+  | { code: "speaker_edit_not_saved"; message?: null }
+  | { code: "speaker_invalid_name"; message?: null }
+  | { code: "speaker_self_name_missing"; message?: null }
+  | { code: "speaker_state_unavailable"; message?: null }
   | { code: "unknown"; message: string };
 
 /** The files behind the Notes and Graph lenses, as their read errors name them. */
