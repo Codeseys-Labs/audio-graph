@@ -72,8 +72,6 @@ jobs:
         with:
           workspaces: audio-graph/src-tauri
 
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-
       # `--features cloud` still pulls in an unconditional `tauri` dependency
       # (see src-tauri/Cargo.toml), so the Linux build needs the same
       # webkit2gtk/gtk3 system chain `ci.yml`'s `rust-cloud-smoke` job installs
@@ -109,9 +107,7 @@ jobs:
       - name: Build provider smoke test binaries once
         working-directory: audio-graph/src-tauri
         timeout-minutes: 20
-        run: |
-          cargo build --locked -p audio-graph --lib --no-default-features --features cloud
-          cargo test --locked -p audio-graph --lib --no-default-features --features cloud --no-run
+        run: cargo test --locked -p audio-graph --lib --no-default-features --features cloud --no-run
 
       # Per-step timeout is intentionally NOT sized to Deepgram's full
       # documented reconnect ladder (up to ~458s worst case across every rung
@@ -127,8 +123,16 @@ jobs:
         timeout-minutes: 8
         env:
           DEEPGRAM_API_KEY: ${{ secrets.DEEPGRAM_API_KEY }}
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"
+          GTK_A11Y: none
+          GTK_USE_PORTAL: "0"
+          ADW_DISABLE_PORTAL: "1"
+          GIO_USE_VFS: local
+          GVFS_DISABLE_FUSE: "1"
+          DBUS_SESSION_BUS_ADDRESS: unix:path=/nonexistent
         run: |
-          xvfb-run -a cargo test --locked -p audio-graph --lib --no-default-features --features cloud \
+          xvfb-run -a -s "-screen 0 1280x1024x24 -ac -noreset -nolisten tcp" cargo test --locked -p audio-graph --lib --no-default-features --features cloud \
             asr::deepgram::tests::live_deepgram_streaming_smoke -- --exact --ignored --nocapture \
             | tee target/protected-smoke-logs/deepgram.log
 
@@ -137,8 +141,16 @@ jobs:
         timeout-minutes: 5
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"
+          GTK_A11Y: none
+          GTK_USE_PORTAL: "0"
+          ADW_DISABLE_PORTAL: "1"
+          GIO_USE_VFS: local
+          GVFS_DISABLE_FUSE: "1"
+          DBUS_SESSION_BUS_ADDRESS: unix:path=/nonexistent
         run: |
-          xvfb-run -a cargo test --locked -p audio-graph --lib --no-default-features --features cloud \
+          xvfb-run -a -s "-screen 0 1280x1024x24 -ac -noreset -nolisten tcp" cargo test --locked -p audio-graph --lib --no-default-features --features cloud \
             llm::openrouter::tests::live_openrouter_routed_smoke -- --exact --ignored --nocapture \
             | tee target/protected-smoke-logs/openrouter.log
 
@@ -171,7 +183,7 @@ jobs:
       - name: Secret-hygiene scan (docs narrative)
         if: always()
         working-directory: audio-graph
-        run: bun scripts/check-docs-secret-hygiene.mjs
+        run: node scripts/check-docs-secret-hygiene.mjs
 
       # Evidence-specific gate (f3e3). check-docs-secret-hygiene.mjs cannot see
       # target/protected-smoke-logs/ (outside its scanRoots, and it takes no

@@ -1262,13 +1262,12 @@ jobs:
       - name: Install system dependencies
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
+      # Doc tests (currently a single platform-independent compile_fail test)
+      # run once on `rust-linux` instead of recompiling `audio-graph` without
+      # `cfg(test)` on macOS (~26s) and Windows (~35s) (#741).
       - name: Cargo nextest
         working-directory: audio-graph/src-tauri
         run: cargo nextest run --locked --profile ci
-
-      - name: Cargo doc tests
-        working-directory: audio-graph/src-tauri
-        run: cargo test --locked --doc
 
   # ── Stage 2: Rust backend — Windows (gated on lints, parallel nextest)
   rust-windows:
@@ -1277,6 +1276,11 @@ jobs:
     if: needs.preflight.outputs.run_rust_cross_os == 'true'
     runs-on: ${{ needs.preflight.outputs.windows_runner }}
     timeout-minutes: 35
+    env:
+      # Set job-wide so `cargo clippy` and `cargo nextest` share the exact same
+      # `build.rs` fingerprint instead of invalidating and recompiling between
+      # steps (debug-profile-only; see src-tauri/build.rs) (#741).
+      AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -1328,15 +1332,7 @@ jobs:
 
       - name: Cargo nextest
         working-directory: audio-graph/src-tauri
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
         run: cargo nextest run --locked --profile ci
-
-      - name: Cargo doc tests
-        working-directory: audio-graph/src-tauri
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
-        run: cargo test --locked --doc
 
   # ── Legacy Seed 2b2c — SurrealDB file-backed storage-engine probe ──
   # ADR-0021 is superseded by ADR-0027, so this probe is manual opt-in ONLY

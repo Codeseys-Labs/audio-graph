@@ -159,7 +159,9 @@ jobs:
               echo "fixture-player ready for $fixture_id ($(cat "$player_log" | tr -d "\n"))"
 
               AUDIO_SIGNAL_FIXTURE_PLAYING="$fixture_id" \
-                xvfb-run -a cargo test --locked -p audio-graph --lib --no-default-features \
+                GDK_BACKEND=x11 NO_AT_BRIDGE=1 GTK_A11Y=none GTK_USE_PORTAL=0 ADW_DISABLE_PORTAL=1 \
+                xvfb-run -a -s "-screen 0 1280x1024x24 -ac -noreset -nolisten tcp" \
+                cargo test --locked -p audio-graph --lib --no-default-features \
                   --features cloud,live-audio-smoke "$test_name" \
                   -- --exact --nocapture --test-threads=1
               status=$?
