@@ -4741,6 +4741,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       return null;
     }
   },
+  cancelPendingSessionLoad: () => {
+    historicalLoadGeneration += 1;
+  },
   // Soft-delete: flips `deleted = true` in the index; files stay on disk.
   deleteSession: async (sessionId: string) => {
     try {

@@ -620,6 +620,34 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(loadSessionIds()).toEqual([]);
   });
 
+  it.each([
+    ["indexed", [SESSION_A, SESSION_B]],
+    ["optimistic", [SESSION_A]],
+  ] as const)("drops another row's load that is still in flight when the %s just-stopped row is selected again", async (_kind, rows) => {
+    seedJustStoppedB([...rows]);
+    const loadA = deferred<LoadedSession>();
+    mockBackend((id) =>
+      id === SESSION_A.id ? loadA.promise : Promise.resolve(savedB(1)),
+    );
+    render(<SessionsBrowser />);
+    await screen.findByTestId("session-select-session-b");
+
+    fireEvent.click(screen.getByTestId("session-select-session-a"));
+    fireEvent.click(screen.getByTestId("session-select-session-b"));
+    await act(async () =>
+      loadA.resolve(loadedSession("a-1", "text of session-a", "Alice")),
+    );
+
+    // A's late answer did not land: B is still resident, with its summary.
+    const state = useAudioGraphStore.getState();
+    expect(state.loadedSessionId).toBeNull();
+    expect(state.pendingFinalizingSession?.id).toBe(SESSION_B.id);
+    expect(state.transcriptSegments.map((s) => s.text)).toEqual([B_TEXT]);
+    await expectResident();
+    expect(moreActions()).not.toBeNull();
+    expect(loadSessionIds()).not.toContain(SESSION_B.id);
+  });
+
   it("offers B's saved version on the indexed row only, and reads it once without touching the store", async () => {
     seedJustStoppedB([]);
     useAudioGraphStore.setState({
@@ -683,9 +711,10 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
       sessionId: SESSION_B.id,
       limit: expect.anything(),
     });
-    // No write to the store, and the summary stays.
+    // No write to the store. The summary is withheld while the saved version
+    // is on: its Notes pane would show neither the result nor an error.
     expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
-    expect(moreActions()).not.toBeNull();
+    expect(moreActions()).toBeNull();
 
     // The resident view is one press away again.
     fireEvent.click(savedView);

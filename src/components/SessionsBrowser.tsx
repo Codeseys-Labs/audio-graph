@@ -307,6 +307,9 @@ function SessionsBrowser() {
   const navSessionId = useAudioGraphStore((s) => s.nav.sessionId);
   const setNavSessionId = useAudioGraphStore((s) => s.setNavSessionId);
   const loadSession = useAudioGraphStore((s) => s.loadSession);
+  const cancelPendingSessionLoad = useAudioGraphStore(
+    (s) => s.cancelPendingSessionLoad,
+  );
 
   const [search, setSearch] = useState("");
   const [sortMode, setSortMode] = useState<SessionSortMode>(() =>
@@ -366,11 +369,22 @@ function SessionsBrowser() {
   // the write-only `pendingFinalizingSession` slot) is the key for the first
   // case because it self-clears with `mergeSessionRows`. The saved version of
   // that session stays one press away in the detail ("Saved version").
+  //
+  // Skipping the load is not enough when the user went to another row and came
+  // straight back: that row's load may still be in flight, and landing now it
+  // would replace the resident data and clear the slot under the row the user
+  // chose. So a skipped load also cancels one that is pending.
   const handleSelect = (row: SessionRow) => {
     setNavSessionId(row.id);
-    if (row.optimistic === true) return;
+    if (row.optimistic === true) {
+      cancelPendingSessionLoad();
+      return;
+    }
     if (liveRunning) return;
-    if (holdsResidentData(useAudioGraphStore.getState(), row.id)) return;
+    if (holdsResidentData(useAudioGraphStore.getState(), row.id)) {
+      cancelPendingSessionLoad();
+      return;
+    }
     void loadSession(row.id);
   };
 
@@ -1087,9 +1101,14 @@ function SessionDetail({
               <ResidentProjectionNotice sessionId={row.id} kind={lens} />
             )}
           {/* Loading the row removes the resident controller. Keep its scope
-              below the tabs so a press and release still hit the same button. */}
+              below the tabs so a press and release still hit the same button.
+              The saved version's Notes pane shows no summary, so the action
+              is withheld while that version is on; the scope stays mounted
+              and keeps a summary already made for the resident view. */}
           {synthesisOffered ? (
-            <ResidentSynthesisScope headerActions={headerActions}>
+            <ResidentSynthesisScope
+              headerActions={savedView ? null : headerActions}
+            >
               {lensBody}
             </ResidentSynthesisScope>
           ) : (
