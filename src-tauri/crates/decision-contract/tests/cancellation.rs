@@ -54,6 +54,7 @@ fn decision_diagnostics_are_closed_and_content_free() {
             Code::RequestRejected,
         ),
         (DecisionError::StateTooLong, Code::RequestRejected),
+        (DecisionError::PolicyBlocked, Code::PolicyBlocked),
         (
             DecisionError::Transport("private-canary".into()),
             Code::ProviderUnavailable,

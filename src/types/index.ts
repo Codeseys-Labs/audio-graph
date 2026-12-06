@@ -1819,7 +1819,7 @@ export type TtsEvent =
       sample_rate: number;
     }
   | ({ type: "status" } & TtsStatusKind)
-  | { type: "error"; kind: TtsErrorKind; diagnostic: RuntimeDiagnostic };
+  | { type: "error"; fatal: boolean; diagnostic: RuntimeDiagnostic };
 
 /** TTS lifecycle / acknowledgement signals (matches Rust `TtsStatus`). */
 export type TtsStatusKind =
@@ -1830,17 +1830,6 @@ export type TtsStatusKind =
   | { kind: "disconnected" }
   | { kind: "reconnecting"; attempt: number; backoff_secs: number }
   | { kind: "reconnected" };
-
-/** TTS error category surfaced over IPC (matches Rust `TtsErrorKind`). */
-export type TtsErrorKind =
-  | "auth"
-  | "rate_limit"
-  | "bad_request"
-  | "server"
-  | "network"
-  | "protocol"
-  | "exhausted"
-  | "unknown";
 
 /** Audio processing settings */
 export interface AudioSettings {

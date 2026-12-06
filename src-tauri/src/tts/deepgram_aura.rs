@@ -49,7 +49,8 @@ use audio_graph_provider_contract::{
     CancellationToken, DataClass, DataMovementReceipt, EgressBoundary, ModelIdentitySource,
     ModelPlacement, ProviderId, RuntimeDiagnostic, UsageReport,
     tts::{
-        TtsConfig, TtsEvent, TtsEventStream, TtsProvider, TtsSession, TtsSessionRequest, TtsStatus,
+        TtsConfig, TtsEncoding, TtsEvent, TtsEventStream, TtsProvider, TtsSession,
+        TtsSessionRequest, TtsStatus,
     },
 };
 use futures_util::{SinkExt, Stream, StreamExt};
@@ -177,6 +178,9 @@ impl TtsProvider for DeepgramAuraProvider {
         }
         auth.check(DataClass::Prompts)?;
         auth.check(DataClass::LiveAudioOutput)?;
+        if req.config.encoding != TtsEncoding::Linear16 {
+            return Err(aura_error(Kind::BadRequest, Code::Unsupported).into());
+        }
         let mut session = AuraSession::open(
             self.api_key.clone(),
             req.config.with_clamped_speed(),
@@ -231,6 +235,7 @@ pub struct AuraSession {
     user_closed: Arc<AtomicBool>,
     cancel: CancellationToken,
     task: Option<tokio::task::JoinHandle<Option<RuntimeDiagnostic>>>,
+    finish_error: Option<RuntimeDiagnostic>,
     receipt: DataMovementReceipt,
     sent_chars: Arc<AtomicU64>,
 }
@@ -413,6 +418,7 @@ impl AuraSession {
             user_closed,
             cancel,
             task: Some(task),
+            finish_error: None,
             receipt: aura_receipt(),
             sent_chars,
         }
@@ -470,12 +476,24 @@ impl TtsSession for AuraSession {
 
     async fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
         self.close()?;
-        if let Some(task) = self.task.take() {
-            self.receipt.terminal_diagnostic = task.await.map_err(|_| {
-                RuntimeDiagnostic::internal(RuntimeDiagnosticContext::new(
-                    RuntimeOperation::SpeechSynthesis,
-                ))
-            })?;
+        if let Some(error) = self.finish_error.clone() {
+            return Err(error);
+        }
+        if let Some(task) = self.task.as_mut() {
+            let join_result = task.await;
+            self.task = None;
+            match join_result {
+                Ok(terminal_diagnostic) => {
+                    self.receipt.terminal_diagnostic = terminal_diagnostic;
+                }
+                Err(_) => {
+                    let error = RuntimeDiagnostic::internal(RuntimeDiagnosticContext::new(
+                        RuntimeOperation::SpeechSynthesis,
+                    ));
+                    self.finish_error = Some(error.clone());
+                    return Err(error);
+                }
+            }
         }
         self.receipt.usage.text_chars = Some(self.sent_chars.load(Ordering::Relaxed));
         Ok(self.receipt.clone())
@@ -693,12 +711,12 @@ struct SessionCtx {
 
 #[derive(Debug)]
 enum DisconnectKind {
-    /// User asked to close. No reconnect.
-    UserRequested,
+    /// User asked to close. No reconnect. Carries any fatal server/drain diagnostic.
+    UserRequested(Option<RuntimeDiagnostic>),
     /// Provider close or transport failure. May reconnect unless user closed.
     Disconnected(TtsError),
     /// Command channel ran dry -- the session struct was dropped.
-    CmdChannelEnded,
+    CmdChannelEnded(Option<RuntimeDiagnostic>),
 }
 
 /// Background task driving the WebSocket reader and writer. Handles
@@ -740,9 +758,10 @@ async fn session_task(ctx: SessionCtx) -> Option<RuntimeDiagnostic> {
         .await;
 
         match disconnect {
-            DisconnectKind::UserRequested | DisconnectKind::CmdChannelEnded => {
+            DisconnectKind::UserRequested(diagnostic)
+            | DisconnectKind::CmdChannelEnded(diagnostic) => {
                 let _ = event_tx.send(TtsEvent::Status(TtsStatus::Disconnected));
-                return None;
+                return diagnostic;
             }
             DisconnectKind::Disconnected(error) => {
                 if user_closed.load(Ordering::SeqCst) {
@@ -835,6 +854,7 @@ async fn run_io(
     keep_alive.tick().await;
     let mut last_outbound = tokio::time::Instant::now();
     let mut pending_flushes: VecDeque<u64> = VecDeque::new();
+    let mut last_fatal_error: Option<RuntimeDiagnostic> = None;
 
     loop {
         tokio::select! {
@@ -900,7 +920,7 @@ async fn run_io(
                         // or a short drain timeout, forwarding any audio that
                         // arrives in the meantime.
                         let _ = writer.send(Message::Text(FRAME_CLOSE.into())).await;
-                        drain_until_flushed(
+                        let drain_diagnostic = drain_until_flushed(
                             reader,
                             event_tx,
                             &mut pending_flushes,
@@ -909,11 +929,13 @@ async fn run_io(
                         )
                         .await;
                         let _ = writer.close().await;
-                        return DisconnectKind::UserRequested;
+                        return DisconnectKind::UserRequested(
+                            drain_diagnostic.or(last_fatal_error),
+                        );
                     }
                     None => {
                         let _ = writer.close().await;
-                        return DisconnectKind::CmdChannelEnded;
+                        return DisconnectKind::CmdChannelEnded(last_fatal_error);
                     }
                 }
             }
@@ -942,11 +964,15 @@ async fn run_io(
                         }
                     }
                     Ok(Message::Text(text)) => {
-                        handle_server_text(&text, event_tx, &mut pending_flushes, clearing);
+                        if let Some(fatal) =
+                            handle_server_text(&text, event_tx, &mut pending_flushes, clearing)
+                        {
+                            last_fatal_error = Some(fatal);
+                        }
                     }
                     Ok(Message::Close(frame)) => {
                         if user_closed.load(Ordering::SeqCst) {
-                            return DisconnectKind::UserRequested;
+                            return DisconnectKind::UserRequested(last_fatal_error);
                         }
                         let code = frame.map(|frame| u16::from(frame.code));
                         return DisconnectKind::Disconnected(classify_close(code));
@@ -975,18 +1001,32 @@ async fn drain_until_flushed(
     pending_flushes: &mut VecDeque<u64>,
     clearing: &Arc<AtomicBool>,
     sample_rate: u32,
-) {
+) -> Option<RuntimeDiagnostic> {
     let deadline = tokio::time::Instant::now() + CLOSE_DRAIN_TIMEOUT;
+    let mut last_fatal_error: Option<RuntimeDiagnostic> = None;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return;
+            return last_fatal_error.or_else(|| {
+                (!pending_flushes.is_empty())
+                    .then(|| aura_error(Kind::Network, Code::Timeout).into())
+            });
         }
         match tokio::time::timeout(remaining, reader.next()).await {
             // Timed out waiting for the next frame: stop draining.
-            Err(_) => return,
+            Err(_) => {
+                return last_fatal_error.or_else(|| {
+                    (!pending_flushes.is_empty())
+                        .then(|| aura_error(Kind::Network, Code::Timeout).into())
+                });
+            }
             // Socket ended.
-            Ok(None) => return,
+            Ok(None) => {
+                return last_fatal_error.or_else(|| {
+                    (!pending_flushes.is_empty())
+                        .then(|| aura_error(Kind::Network, Code::NetworkUnreachable).into())
+                });
+            }
             Ok(Some(Ok(Message::Binary(bytes)))) => {
                 if clearing.load(Ordering::SeqCst) {
                     continue;
@@ -1000,17 +1040,30 @@ async fn drain_until_flushed(
                 }
             }
             Ok(Some(Ok(Message::Text(text)))) => {
-                let is_flushed = is_flushed_frame(&text);
-                handle_server_text(&text, event_tx, pending_flushes, clearing);
-                if is_flushed {
-                    // Final flush rendered; the tail audio has been forwarded.
-                    return;
+                if let Some(fatal) = handle_server_text(&text, event_tx, pending_flushes, clearing)
+                {
+                    last_fatal_error = Some(fatal);
+                }
+                if is_flushed_frame(&text) && pending_flushes.is_empty() {
+                    // All outstanding flushes rendered; the tail audio has been forwarded.
+                    return last_fatal_error;
                 }
             }
             // Any close / error / other frame: stop draining and let the
             // caller tear the socket down.
-            Ok(Some(Ok(Message::Close(_)))) => return,
-            Ok(Some(Err(_))) => return,
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                return last_fatal_error.or_else(|| {
+                    (!pending_flushes.is_empty()).then(|| {
+                        let code = frame.map(|frame| u16::from(frame.code));
+                        classify_close(code).into()
+                    })
+                });
+            }
+            Ok(Some(Err(e))) => {
+                return last_fatal_error.or_else(|| {
+                    (!pending_flushes.is_empty()).then(|| classify_tungstenite_error(&e).into())
+                });
+            }
             Ok(Some(Ok(_))) => {}
         }
     }
@@ -1033,17 +1086,20 @@ fn is_flushed_frame(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Parse a single server JSON text frame into a closed control-plane event.
+/// Returns the diagnostic for fatal server `"Error"` frames so the session can
+/// preserve it in the close-time receipt.
 pub(crate) fn handle_server_text(
     text: &str,
     event_tx: &tokio_mpsc::UnboundedSender<TtsEvent>,
     pending_flushes: &mut VecDeque<u64>,
     clearing: &Arc<AtomicBool>,
-) {
+) -> Option<RuntimeDiagnostic> {
     let Ok(parsed) = serde_json::from_str::<Value>(text) else {
         let _ = event_tx.send(aura_error(Kind::Protocol, Code::InvalidResponse).into());
-        return;
+        return None;
     };
 
+    let mut fatal_diagnostic = None;
     let event = match parsed.get("type").and_then(Value::as_str) {
         Some("Metadata") => TtsEvent::Status(TtsStatus::Metadata),
         Some("Flushed") => {
@@ -1061,14 +1117,17 @@ pub(crate) fn handle_server_text(
         }
         Some("Error") => {
             let (kind, code) = classify_aura_code(&parsed);
-            aura_error(kind, code).into()
+            let error = aura_error(kind, code);
+            fatal_diagnostic = Some(error.clone().into());
+            error.into()
         }
         _ => {
             log::debug!("Aura unhandled text frame");
-            return;
+            return None;
         }
     };
     let _ = event_tx.send(event);
+    fatal_diagnostic
 }
 
 fn classify_aura_code(frame: &Value) -> (Kind, Code) {
@@ -1595,6 +1654,7 @@ mod tests {
             user_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             task: None,
+            finish_error: None,
             receipt: aura_receipt(),
             sent_chars: Arc::new(AtomicU64::new(0)),
         };
@@ -1624,6 +1684,7 @@ mod tests {
             user_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             task: None,
+            finish_error: None,
             receipt: aura_receipt(),
             sent_chars: Arc::new(AtomicU64::new(0)),
         };
@@ -1650,6 +1711,7 @@ mod tests {
             user_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             task: None,
+            finish_error: None,
             receipt: aura_receipt(),
             sent_chars: Arc::new(AtomicU64::new(0)),
         };
@@ -1680,6 +1742,7 @@ mod tests {
             user_closed: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
             task: None,
+            finish_error: None,
             receipt: aura_receipt(),
             sent_chars: Arc::new(AtomicU64::new(0)),
         };
@@ -1959,7 +2022,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(disconnect, DisconnectKind::UserRequested),
+            matches!(disconnect, DisconnectKind::UserRequested(None)),
             "run_io should end via the Close command, got {disconnect:?}"
         );
 

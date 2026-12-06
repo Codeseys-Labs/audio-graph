@@ -237,7 +237,7 @@ impl SystemOneHttpEngine {
     ) -> Result<WireResponse, DecisionError> {
         self.content_egress_policy
             .check_text(self.id())
-            .map_err(|_| self.diagnostic("Decision content blocked by privacy policy"))?;
+            .map_err(|_| DecisionError::PolicyBlocked)?;
         self.limits().validate(req)?;
         if !matches!(self.kind, EndpointKind::Vllm { .. }) {
             for (id, question) in &req.questions {

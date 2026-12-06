@@ -261,12 +261,14 @@ mod tests {
         Flush,
         Clear,
         Close,
+        Finish,
     }
 
     #[derive(Clone, Default)]
     struct FakeSession {
         calls: Arc<Mutex<Vec<Call>>>,
         error: Option<RuntimeDiagnostic>,
+        finished: Arc<tokio::sync::Notify>,
     }
 
     impl FakeSession {
@@ -306,6 +308,8 @@ mod tests {
             Ok(())
         }
         async fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
+            self.calls.lock().unwrap().push(Call::Finish);
+            self.finished.notify_waiters();
             Ok(crate::tts::deepgram_aura::aura_receipt())
         }
         fn take_events(&mut self) -> Option<TtsEventStream> {
@@ -511,26 +515,35 @@ mod tests {
     #[tokio::test]
     async fn finish_speaks_trailing_fragment_then_flushes_and_closes() {
         let fake = FakeSession::default();
+        let finished = fake.finished.notified();
         let mut pipe = pipe_with(fake.clone());
         pipe.append_delta("Tail without boundary").unwrap();
         assert!(fake.spoken().is_empty());
         pipe.finish().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished)
+            .await
+            .expect("pipe.finish() must invoke session.finish()");
         assert_eq!(
             fake.calls(),
             vec![
                 Call::Speak("Tail without boundary".to_string()),
                 Call::Flush,
                 Call::Close,
+                Call::Finish,
             ],
-            "finish must speak the tail, then flush, then close"
+            "finish must speak the tail, then flush, then close, then finish"
         );
     }
     #[tokio::test]
     async fn finish_with_empty_tail_only_flushes_and_closes() {
         let fake = FakeSession::default();
+        let finished = fake.finished.notified();
         let pipe = pipe_with(fake.clone());
         pipe.finish().unwrap();
-        assert_eq!(fake.calls(), vec![Call::Flush, Call::Close]);
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished)
+            .await
+            .expect("pipe.finish() must invoke session.finish()");
+        assert_eq!(fake.calls(), vec![Call::Flush, Call::Close, Call::Finish]);
     }
 
     // ----- cancel (barge-in) ordering ---------------------------------------

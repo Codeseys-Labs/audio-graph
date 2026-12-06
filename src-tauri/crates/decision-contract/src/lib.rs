@@ -218,6 +218,8 @@ pub enum DecisionError {
     CardinalityLimit { question: QuestionId, limit: usize },
     #[error("decision state exceeds the engine context window")]
     StateTooLong,
+    #[error("decision content blocked by privacy policy")]
+    PolicyBlocked,
     #[error("decision transport: {0}")]
     Transport(String),
     #[error("decision credential missing or rejected")]
@@ -244,6 +246,7 @@ impl From<DecisionError> for audio_graph_provider_contract::RuntimeDiagnostic {
             DecisionError::CardinalityLimit { .. } | DecisionError::StateTooLong => {
                 (Code::RequestRejected, false, Action::ReviewConfiguration)
             }
+            DecisionError::PolicyBlocked => (Code::PolicyBlocked, false, Action::ReviewPolicy),
             DecisionError::Transport(_) => (Code::ProviderUnavailable, true, Action::Retry),
             DecisionError::Credential => {
                 return RuntimeErrorDiagnostic::credential_rejected(context).into();
