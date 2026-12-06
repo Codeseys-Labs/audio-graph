@@ -276,7 +276,7 @@ test("run.sh scans the run's data root after each phase", (t) => {
     const ev = dirFor(t).replaceAll("\\", "/");
     const calls = runSh.match(/^bun "\$KITW\\\\logscan\.ts" .*$/gm);
     assert.equal(calls.length, 2);
-    const result = bash(`bun() { printf '%s|' "$@"; }\nnote() { :; }\nKITW=kit DATAW=run-data RUN_START_MS=11 RELAUNCH_START_MS=22 EV='${ev}'\n${calls.join("\n")}`);
+    const result = bash(`bun() { printf '%s|' "$@"; }\nnote() { :; }\nKITW=kit DATAW=run-data RUN_START_MS=11 RELAUNCH_START_MS=22\n${calls.join("\n")}`, [], { EV: ev });
     assert.equal(result.status, 0, result.stderr);
     const args = (name) => readFileSync(join(ev, name), "utf8").split("|").slice(1, 3);
     assert.deepEqual(args("log-live.json"), ["run-data", "11"]);
@@ -461,7 +461,7 @@ test("run.sh hands both times to the driver, empty when unset", (t) => {
     const passed = (setup) => {
         const result = bash(`env() { printf '%s\\n' "$@"; }\ncygpath() { echo "\${!#}"; }\n` +
             `RUNW=r DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
-            `FORCE_RECONNECT_AT_MIN=0 DRV=v EV='${ev}'\n${setup}\n${runPhase}run_phase live`);
+            `FORCE_RECONNECT_AT_MIN=0 DRV=v\n${setup}\n${runPhase}run_phase live`, [], { EV: ev });
         assert.equal(result.status, 0, result.stderr);
         return readFileSync(join(ev, "wdio-live.log"), "utf8").split("\n").filter((l) => l.startsWith("RS_RELINK_"));
     };
