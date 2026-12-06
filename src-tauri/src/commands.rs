@@ -8942,20 +8942,24 @@ pub fn purge_logs_cmd() -> AppResult<usize> {
 /// Open the logs directory in the OS file explorer.
 #[tauri::command]
 pub fn open_logs_dir() -> AppResult<String> {
-    let dir = crate::logging::logs_dir()?;
-    let dir_str = dir.display().to_string();
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer").arg(&dir).spawn();
+    let opener = "explorer";
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(&dir).spawn();
+    let opener = "open";
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let opener = "xdg-open";
+    open_logs_dir_with(opener.as_ref())
+}
+
+fn open_logs_dir_with(opener: &std::ffi::OsStr) -> AppResult<String> {
+    let dir = crate::logging::logs_dir()?;
     // explorer.exe returns a non-zero exit code even on success, so we only
     // treat a spawn failure as an error.
-    match result {
-        Ok(_) => Ok(dir_str),
-        Err(e) => Err(format!("Failed to open logs dir: {e}").into()),
-    }
+    std::process::Command::new(opener)
+        .arg(&dir)
+        .spawn()
+        .map_err(|_| "logging/open_logs_dir_failed")?;
+    Ok(dir.display().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -16651,6 +16655,18 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn open_logs_dir_spawn_failure_returns_closed_code() {
+        crate::user_data::in_private_test_process(|| {
+            let missing = crate::logging::logs_dir().unwrap().join("missing-opener");
+            let err = open_logs_dir_with(missing.as_os_str()).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(err).unwrap(),
+                serde_json::json!({"code": "unknown", "message": "logging/open_logs_dir_failed"})
+            );
+        });
+    }
 
     #[test]
     fn stopped_session_index_reopens_in_place_and_survives_relaunch() {

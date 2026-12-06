@@ -157,9 +157,26 @@ describe("LoggingSettings — analytics toggle", () => {
   });
 });
 
-describe("LoggingSettings — level select", () => {
+describe("LoggingSettings — file logging", () => {
   beforeEach(() => {
     installInvoke();
+  });
+
+  it("shows recovery instructions when opening the logs folder fails", async () => {
+    const user = userEvent.setup();
+    render(<LoggingSettings />);
+    const open = await screen.findByRole("button", {
+      name: "Open logs folder",
+    });
+    await waitFor(() => expect(open).toBeEnabled());
+    mockedInvoke.mockRejectedValueOnce({
+      code: "unknown",
+      message: "logging/open_logs_dir_failed",
+    });
+    await user.click(open);
+    expect(
+      await screen.findByText(/Open the logs folder manually using the path/),
+    ).toBeInTheDocument();
   });
 
   it("offers exactly off/error/warn/info/debug/trace (the off capability moved here from the deduped Diagnostics control)", async () => {

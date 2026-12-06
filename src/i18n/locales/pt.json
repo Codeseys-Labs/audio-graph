@@ -1755,6 +1755,8 @@
     "providerDeferred": "{{provider}} não está disponível para novas sessões no MVP atual. Suas configurações salvas permanecem inalteradas.",
     "providerSettingsLoading": "As configurações dos provedores ainda estão carregando. Tente novamente em instantes.",
     "artifactTooLarge": "Este artefato tem {{sizeMb}} MB, acima do limite de {{ceilingMb}} MB.",
+    "openLogsDirFailed": "Abra a pasta de logs manualmente usando o caminho mostrado nas configurações.",
+    "openLogFileFailed": "Não foi possível abrir o arquivo de log para gravação.",
     "sessionArtifactBusy": "Esta sessão ainda está sendo gravada. Tente novamente.",
     "sessionArtifactUnreadable": "Não foi possível ler parte desta sessão.",
     "captureStop": {

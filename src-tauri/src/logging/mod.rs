@@ -39,7 +39,7 @@ pub fn parse_level(s: &str) -> LevelFilter {
 /// the previous session's log that the change actually took effect.
 pub fn apply_log_level(level_str: &str) {
     let lvl = parse_level(level_str);
-    log::info!("Applying runtime log level: '{}' → {:?}", level_str, lvl);
+    log::info!("logging/level_applied level={lvl}");
     log::set_max_level(lvl);
 }
 
@@ -59,7 +59,7 @@ pub fn apply_log_level(level_str: &str) {
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const LOG_FILE_NAME: &str = "audio-graph.log";
@@ -208,7 +208,7 @@ pub fn init() {
 
     if let Err(e) = configure_file_logging(true, LogFileMode::Archive) {
         // Can't log via the file yet; stderr still works.
-        eprintln!("[logging] file logging unavailable: {e}");
+        eprintln!("{e}");
     }
 }
 
@@ -216,11 +216,11 @@ pub fn init() {
 ///
 /// Returns the active log file path when enabled, or `None` when disabled.
 pub fn configure_file_logging(enabled: bool, mode: LogFileMode) -> Result<Option<PathBuf>, String> {
-    let logger = LOGGER.get().ok_or("logger not initialized")?;
+    let logger = LOGGER.get().ok_or("logging/not_initialized")?;
     let mut guard = logger
         .sink
         .lock()
-        .map_err(|_| "log sink poisoned".to_string())?;
+        .map_err(|_| "logging/sink_poisoned".to_string())?;
 
     if !enabled {
         *guard = None;
@@ -230,11 +230,9 @@ pub fn configure_file_logging(enabled: bool, mode: LogFileMode) -> Result<Option
     let dir = logs_dir()?;
     let path = dir.join(LOG_FILE_NAME);
 
-    if path.exists() && mode == LogFileMode::Archive {
+    if mode == LogFileMode::Archive && path.is_file() {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let archived = dir.join(format!("audio-graph-{stamp}.log"));
-        // Best-effort archive; if rename fails we fall through and append.
-        let _ = fs::rename(&path, &archived);
+        archive_log(&path, &stamp.to_string());
     }
 
     let mut opts = OpenOptions::new();
@@ -249,19 +247,38 @@ pub fn configure_file_logging(enabled: bool, mode: LogFileMode) -> Result<Option
     }
     let file = opts
         .open(&path)
-        .map_err(|e| format!("Failed to open log file {}: {e}", path.display()))?;
+        .map_err(|_| "logging/open_log_file_failed".to_string())?;
 
     *guard = Some(FileSink {
         file,
         path: path.clone(),
     });
     drop(guard);
-    log::info!(
-        "File logging enabled ({} mode) → {}",
-        mode.as_str(),
-        path.display()
-    );
+    log::info!("logging/file_enabled mode={}", mode.as_str());
     Ok(Some(path))
+}
+
+/// Retry name collisions. On other errors the caller appends to the active log.
+fn archive_log(path: &Path, stamp: &str) {
+    for sequence in 0..=u32::MAX {
+        let name = if sequence == 0 {
+            format!("audio-graph-{stamp}.log")
+        } else {
+            format!("audio-graph-{stamp}_{sequence:010}.log")
+        };
+        let archive = path.with_file_name(name);
+        #[cfg(windows)]
+        let result = crate::persistence::canonical_durability::rename_no_replace(path, &archive);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let result = {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, path, CWD, &archive, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)
+        };
+        if !matches!(result, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists) {
+            break;
+        }
+    }
 }
 
 /// Metadata about one log file on disk.
@@ -319,7 +336,11 @@ pub fn log_info(enabled: bool, mode: LogFileMode, level: &str) -> Result<LogInfo
             });
         }
     }
-    files.sort_by_key(|f| std::cmp::Reverse(f.modified_ms));
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| b.name.cmp(&a.name))
+    });
 
     Ok(LogInfo {
         enabled,
@@ -357,13 +378,91 @@ pub fn purge_logs() -> Result<usize, String> {
             }
         }
     }
-    log::info!("Purged {removed} archived log file(s)");
+    log::info!("logging/archives_purged");
     Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_file_open_failure_returns_closed_code() {
+        crate::user_data::in_private_test_process(|| {
+            let path = log_file_path().unwrap();
+            fs::create_dir(&path).unwrap();
+            init();
+            for mode in [LogFileMode::Overwrite, LogFileMode::Archive] {
+                assert_eq!(
+                    configure_file_logging(true, mode).unwrap_err(),
+                    "logging/open_log_file_failed"
+                );
+            }
+            assert!(path.is_dir());
+        });
+    }
+
+    #[test]
+    fn logging_lines_exclude_the_logs_directory() {
+        crate::user_data::in_private_test_process(|| {
+            init();
+            log::set_max_level(LevelFilter::Info);
+            let dir = logs_dir().unwrap();
+            let dir_text = dir.to_str().unwrap();
+            for mode in [LogFileMode::Overwrite, LogFileMode::Archive] {
+                let path = configure_file_logging(true, mode).unwrap().unwrap();
+                apply_log_level(dir_text);
+                purge_logs().unwrap();
+                log::logger().flush();
+                let contents = fs::read_to_string(path).unwrap();
+                assert!(contents.contains(&format!("logging/file_enabled mode={}", mode.as_str())));
+                assert!(contents.contains("logging/level_applied level=INFO"));
+                assert!(contents.contains("logging/archives_purged"));
+                assert!(!contents.contains(dir_text));
+            }
+        });
+    }
+
+    #[test]
+    fn same_second_archives_keep_content_list_order_and_purge() {
+        crate::user_data::in_private_test_process(|| {
+            let path = log_file_path().unwrap();
+            let stamp = "20260101-000000";
+            let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400);
+            for contents in ["first", "second"] {
+                fs::write(&path, contents).unwrap();
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+                archive_log(&path, stamp);
+            }
+            init();
+            let info = log_info(true, LogFileMode::Archive, "info").unwrap();
+            let archives: Vec<_> = info.files.iter().filter(|file| !file.is_active).collect();
+            assert_eq!(archives.len(), 2);
+            assert_eq!(
+                archives[0].name,
+                "audio-graph-20260101-000000_0000000001.log"
+            );
+            assert_eq!(archives[1].name, "audio-graph-20260101-000000.log");
+            for (archive, expected) in archives.iter().zip(["second", "first"]) {
+                assert_eq!(
+                    fs::read_to_string(path.with_file_name(&archive.name)).unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(purge_logs().unwrap(), 2);
+            assert!(path.is_file());
+            assert!(
+                archives
+                    .iter()
+                    .all(|archive| !path.with_file_name(&archive.name).exists())
+            );
+        });
+    }
 
     #[test]
     fn parse_level_accepts_standard_names() {

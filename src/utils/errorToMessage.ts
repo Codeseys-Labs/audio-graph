@@ -150,6 +150,12 @@ function formatAppError(err: AppErrorPayload): string {
       // show; callers that know which skip it.
       return i18n.t("errors.captureControl.takenOver");
     case "unknown":
+      if (err.message === "logging/open_logs_dir_failed") {
+        return i18n.t("errors.openLogsDirFailed");
+      }
+      if (err.message === "logging/open_log_file_failed") {
+        return i18n.t("errors.openLogFileFailed");
+      }
       return err.message;
   }
   return i18n.t("runtimeDiagnostics.runtime.internal");

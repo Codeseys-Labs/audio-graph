@@ -69,8 +69,8 @@ test("a log that is empty or starts before the phase counts nothing", (t) => {
 });
 
 test("archived logs are counted by the app's name for them and never read", (t) => {
-    const others = ["audio-graph-1.log", "audio-graph-20260101-000000.log.bak", "other-20260101-000000.log"];
-    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260102-030405.log"];
+    const others = ["audio-graph-1.log", "audio-graph-20260101-000000_1.log", "audio-graph-20260101-000000.log.bak", "other-20260101-000000.log"];
+    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260101-000000_0000000001.log"];
     const report = scan(t, [line("synthetic heartbeat")], { also: [...archived, ...others] });
     assert.deepEqual([report.archivedLogs, report.levels], [2, { INFO: 1 }]);
     assert.equal(scan(t, [line("synthetic heartbeat")]).archivedLogs, 0);
@@ -350,8 +350,9 @@ test("the log's folder and name in the source are the ones the scan reads", () =
         ? text("../src-tauri/src/storage_roots.rs").match(/\nfn logs_root_in\([\s\S]*?\n\}\n/)[0] : resolver;
     assert.match(joined, new RegExp(`\\.join\\("${scanner.match(/^const LOG_FOLDER = "([^"]+)";/m)[1]}"\\)`));
     // The name an earlier log is moved to is the one the scan counts.
-    assert.match(logging, /let stamp = chrono::Local::now\(\)\.format\("%Y%m%d-%H%M%S"\);\n\s*let archived = dir\.join\(format!\("audio-graph-\{stamp\}\.log"\)\);/);
-    assert.match(scanner, /^const ARCHIVED_LOG = \/\^audio-graph-\\d\{8\}-\\d\{6\}\\\.log\$\/;$/m);
+    assert.match(logging, /chrono::Local::now\(\)\.format\("%Y%m%d-%H%M%S"\)/);
+    assert.ok(logging.includes('format!("audio-graph-{stamp}.log")'));
+    assert.ok(logging.includes('format!("audio-graph-{stamp}_{sequence:010}.log")'));
     // The inspection looks for the same names, archived ones included.
     assert.match(text("./notes-fixture.py"), /folder = run \/ "data" \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
 });
