@@ -320,12 +320,54 @@ mod tests {
         }
     }
 
-    /// A `wss://` connect must reach the TLS handshake and fail as an ordinary
-    /// error, not panic. Without a process-default rustls provider,
-    /// tokio-tungstenite's `ClientConfig::builder()` panics because this graph
-    /// enables both the `aws-lc-rs` and `ring` rustls features (#716).
+    const FRESH_RUSTLS_CHILD_ENV: &str = "AUDIOGRAPH_WS_FRESH_RUSTLS_CHILD";
+
+    /// A `wss://` connect must install a process-default rustls provider and
+    /// fail as an ordinary TLS/I/O error rather than panicking, even in a fresh
+    /// process where no earlier test has installed a `CryptoProvider` (#716).
+    ///
+    /// Runs the connect check in a child process of the current test binary so
+    /// sibling tests in the same `cargo test` run cannot mask a missing
+    /// `ensure_rustls_crypto_provider()` call.
+    #[test]
+    fn wss_connect_uses_a_rustls_provider_instead_of_panicking() {
+        let exe = std::env::current_exe().expect("locate current test binary");
+        let output = std::process::Command::new(exe)
+            .env(FRESH_RUSTLS_CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "ws_request::tests::wss_connect_installs_rustls_provider_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn fresh-process rustls regression check");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "fresh-process wss connect check failed (status: {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "fresh-process helper filter must actually run the child test\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        );
+    }
+
+    /// Child-process body for [`wss_connect_uses_a_rustls_provider_instead_of_panicking`].
     #[tokio::test]
-    async fn wss_connect_uses_a_rustls_provider_instead_of_panicking() {
+    #[ignore = "subprocess helper invoked by wss_connect_uses_a_rustls_provider_instead_of_panicking"]
+    async fn wss_connect_installs_rustls_provider_child() {
+        if std::env::var_os(FRESH_RUSTLS_CHILD_ENV).is_some() {
+            assert!(
+                rustls::crypto::CryptoProvider::get_default().is_none(),
+                "fresh child process must start without a pre-installed rustls CryptoProvider"
+            );
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local listener");
@@ -333,14 +375,20 @@ mod tests {
 
         // Accept the TCP connection and close it, so the client TLS handshake
         // fails with an I/O error once the rustls config has been built.
-        let server = tokio::spawn(async move {
+        let mut server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             drop(stream);
         });
 
-        let url = format!("wss://localhost:{}", addr.port());
+        let url = format!("wss://{addr}");
         let result = connect_async_with_deadline(url.as_str(), Duration::from_secs(5)).await;
-        server.await.expect("server task");
+        match tokio::time::timeout(Duration::from_secs(2), &mut server).await {
+            Ok(join_result) => join_result.expect("server task"),
+            Err(_) => {
+                server.abort();
+                panic!("local TLS test server timed out waiting for client connection to {addr}");
+            }
+        }
 
         assert!(
             result.is_err(),
