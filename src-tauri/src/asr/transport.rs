@@ -35,6 +35,48 @@ const STOP_WRITE_GRACE: Duration = Duration::from_millis(400);
 const INBOUND_IDLE: Duration = Duration::from_secs(15);
 const PROBE_GRACE: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_LIVENESS_TIMINGS: (Duration, Duration);
+}
+
+#[cfg(test)]
+pub(super) async fn with_test_liveness_timings<F: Future>(
+    inbound_idle: Duration,
+    probe_grace: Duration,
+    future: F,
+) -> F::Output {
+    TEST_LIVENESS_TIMINGS
+        .scope((inbound_idle, probe_grace), future)
+        .await
+}
+
+fn inbound_idle_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_LIVENESS_TIMINGS
+            .try_with(|timings| timings.0)
+            .unwrap_or(INBOUND_IDLE)
+    }
+    #[cfg(not(test))]
+    {
+        INBOUND_IDLE
+    }
+}
+
+fn probe_grace_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_LIVENESS_TIMINGS
+            .try_with(|timings| timings.1)
+            .unwrap_or(PROBE_GRACE)
+    }
+    #[cfg(not(test))]
+    {
+        PROBE_GRACE
+    }
+}
+
 // Distinguish a reply to our probe from ordinary keepalive or unsolicited Pongs.
 pub(super) const PROBE_PAYLOAD: &[u8] = b"asr";
 
@@ -48,7 +90,7 @@ pub(super) struct PeerLiveness<'a> {
 impl<'a> PeerLiveness<'a> {
     pub fn new() -> Self {
         Self {
-            deadline: tokio::time::Instant::now() + INBOUND_IDLE,
+            deadline: tokio::time::Instant::now() + inbound_idle_timeout(),
             probe_outstanding: false,
             sent_probe: false,
             answers_pings: None,
@@ -76,7 +118,7 @@ impl<'a> PeerLiveness<'a> {
     }
 
     pub fn received(&mut self) {
-        self.deadline = tokio::time::Instant::now() + INBOUND_IDLE;
+        self.deadline = tokio::time::Instant::now() + inbound_idle_timeout();
         self.probe_outstanding = false;
     }
 
@@ -119,9 +161,9 @@ impl<'a> PeerLiveness<'a> {
             .map_err(|error| websocket_write_error(&error))?;
         self.probe_outstanding = self.answers_pings.as_deref().copied().unwrap_or(true);
         let interval = if self.probe_outstanding {
-            PROBE_GRACE
+            probe_grace_timeout()
         } else {
-            INBOUND_IDLE
+            inbound_idle_timeout()
         };
         self.deadline = tokio::time::Instant::now() + interval;
         Ok(())

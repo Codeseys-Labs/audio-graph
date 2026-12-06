@@ -1596,7 +1596,7 @@ async fn run_io_with_keepalive_interval(
     #[cfg(feature = "wdio-e2e")]
     let forced_drop = reconnect_test_hook::arm();
     let mut last_outbound = tokio::time::Instant::now();
-    let setup_wait = stop_signal.wait_for_stop_or_timeout(super::SESSION_SETUP_TIMEOUT);
+    let setup_wait = stop_signal.wait_for_stop_or_timeout(super::session_setup_timeout());
     tokio::pin!(setup_wait);
 
     loop {
@@ -4741,19 +4741,23 @@ mod tests {
             }
             let (_audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
             let (event_tx, event_rx) = crossbeam_channel::bounded(16);
-            let task = tokio::spawn(session_task(DeepgramSessionCtx {
-                writer,
-                reader,
-                config,
-                audio_rx,
-                event_tx,
-                connected: Arc::new(AtomicBool::new(true)),
-                stop_signal: Arc::new(AsrSessionStop::default()),
-                disconnected_emitted: Arc::new(AtomicBool::new(false)),
-                pending_chunks: Arc::new(AtomicUsize::new(0)),
-                reconnect_opener: Some(opener),
-                run_io_entries: None,
-            }));
+            let task = tokio::spawn(session_task_with_backoff(
+                DeepgramSessionCtx {
+                    writer,
+                    reader,
+                    config,
+                    audio_rx,
+                    event_tx,
+                    connected: Arc::new(AtomicBool::new(true)),
+                    stop_signal: Arc::new(AsrSessionStop::default()),
+                    disconnected_emitted: Arc::new(AtomicBool::new(false)),
+                    pending_chunks: Arc::new(AtomicUsize::new(0)),
+                    reconnect_opener: Some(opener),
+                    run_io_entries: None,
+                },
+                |_| Duration::ZERO,
+                tokio::time::Instant::now,
+            ));
 
             tokio::time::timeout(Duration::from_secs(6), task)
                 .await
@@ -4901,69 +4905,74 @@ mod tests {
     }
 
     async fn exercise_quiet_peer(answers_once: bool) {
-        let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
-        let (event_tx, events) = crossbeam_channel::unbounded();
-        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        audio.send(AudioCmd::Chunk(b"river".to_vec())).unwrap();
-        let counter = pending.clone();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let (url, peer) = ws_fixture::spawn_server(move |mut socket| async move {
-            assert!(matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == b"river"));
-            let mut answer = answers_once;
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Ping(_))) if answer => { socket.flush().await.unwrap(); answer = false; }
-                    Some(Ok(Message::Ping(_))) => break,
-                    Some(Ok(Message::Text(_))) => {} // Deepgram idle keepalive
-                    _ => panic!("expected liveness probe"),
+        let inbound_idle = Duration::from_millis(150);
+        let probe_grace = Duration::from_millis(80);
+        super::super::transport::with_test_liveness_timings(inbound_idle, probe_grace, async move {
+            let (audio, audio_rx) = tokio_mpsc::unbounded_channel();
+            let (event_tx, events) = crossbeam_channel::unbounded();
+            let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            audio.send(AudioCmd::Chunk(b"river".to_vec())).unwrap();
+            let counter = pending.clone();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let (url, peer) = ws_fixture::spawn_server(move |mut socket| async move {
+                assert!(matches!(socket.next().await, Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == b"river"));
+                let mut answer = answers_once;
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Ping(_))) if answer => { socket.flush().await.unwrap(); answer = false; }
+                        Some(Ok(Message::Ping(_))) => break,
+                        Some(Ok(Message::Text(_))) => {} // Deepgram idle keepalive
+                        _ => panic!("expected liveness probe"),
+                    }
                 }
-            }
-            counter.fetch_add(1, Ordering::SeqCst);
-            audio.send(AudioCmd::Chunk(b"grove".to_vec())).unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
+                audio.send(AudioCmd::Chunk(b"grove".to_vec())).unwrap();
+                if !answers_once {
+                    // Remain silent past the probe grace. Stop must still reach this socket.
+                    tokio::time::sleep(probe_grace + Duration::from_millis(40)).await;
+                    let _ = audio.send(AudioCmd::Stop);
+                }
+                // No further poll: tungstenite must not flush its automatic Pong.
+                released.await.unwrap();
+            }).await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let worker = session_task_with_backoff(
+                DeepgramSessionCtx {
+                    writer,
+                    reader,
+                    audio_rx,
+                    event_tx,
+                    pending_chunks: pending.clone(),
+                    config: test_config("nova-3"),
+                    connected: Arc::default(),
+                    stop_signal: Arc::default(),
+                    disconnected_emitted: Arc::default(),
+                    run_io_entries: None,
+                    reconnect_opener: Some(Arc::new(|_| {
+                        Box::pin(async { Err(websocket_diagnostic(Code::CredentialRejected)) })
+                    })),
+                },
+                |_| Duration::ZERO,
+                tokio::time::Instant::now,
+            );
+            tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("silent peer was never detected");
+            release.send(()).unwrap();
+            peer.await.unwrap();
+            assert_eq!(pending.load(Ordering::SeqCst), 0);
             if !answers_once {
-                // Remain silent past the ten-second grace. Stop must still reach this socket.
-                tokio::time::sleep(Duration::from_secs(12)).await;
-                let _ = audio.send(AudioCmd::Stop);
+                assert!(matches!(
+                    events.try_iter().collect::<Vec<_>>().as_slice(),
+                    [DeepgramEvent::Disconnected]
+                ));
+                return;
             }
-            // No further poll: tungstenite must not flush its automatic Pong.
-            released.await.unwrap();
-        }).await;
-        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
-        let worker = session_task_with_backoff(
-            DeepgramSessionCtx {
-                writer,
-                reader,
-                audio_rx,
-                event_tx,
-                pending_chunks: pending.clone(),
-                config: test_config("nova-3"),
-                connected: Arc::default(),
-                stop_signal: Arc::default(),
-                disconnected_emitted: Arc::default(),
-                run_io_entries: None,
-                reconnect_opener: Some(Arc::new(|_| {
-                    Box::pin(async { Err(websocket_diagnostic(Code::CredentialRejected)) })
-                })),
-            },
-            |_| Duration::ZERO,
-            tokio::time::Instant::now,
-        );
-        tokio::time::timeout(Duration::from_secs(55), worker)
-            .await
-            .expect("silent peer was never detected");
-        release.send(()).unwrap();
-        peer.await.unwrap();
-        assert_eq!(pending.load(Ordering::SeqCst), 0);
-        if !answers_once {
-            assert!(matches!(
-                events.try_iter().collect::<Vec<_>>().as_slice(),
-                [DeepgramEvent::Disconnected]
-            ));
-            return;
-        }
-        assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [
-            DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, reason: AsrReconnectReason::ConnectionLost, .. },
-            DeepgramEvent::Error { message }] if *message == websocket_diagnostic(Code::CredentialRejected)));
+            assert!(matches!(events.try_iter().collect::<Vec<_>>().as_slice(), [
+                DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, reason: AsrReconnectReason::ConnectionLost, .. },
+                DeepgramEvent::Error { message }] if *message == websocket_diagnostic(Code::CredentialRejected)));
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -5006,58 +5015,58 @@ mod tests {
         let (event_tx, events) = crossbeam_channel::unbounded();
         let signal = Arc::new(AsrSessionStop::default());
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let session = session_task_with_backoff(
-            DeepgramSessionCtx {
-                writer,
-                reader,
-                audio_rx,
-                event_tx,
-                config: test_config("flux-general-en"),
-                connected: Arc::default(),
-                disconnected_emitted: Arc::default(),
-                stop_signal: signal.clone(),
-                pending_chunks: pending.clone(),
-                run_io_entries: None,
-                reconnect_opener: Some(Arc::new(move |config| {
-                    let url = recovery_url
-                        .clone()
-                        .expect("a stopped session must not reconnect");
-                    Box::pin(async move { open_ws_url(&config, &url).await })
-                })),
-            },
-            |_| Duration::ZERO,
-            tokio::time::Instant::now,
-        );
-        tokio::pin!(session);
-        let started = tokio::time::Instant::now();
-        assert!(futures_util::poll!(&mut session).is_pending());
-        if stop {
-            signal.request(AsrStopReason::UserRequested);
-            audio.send(AudioCmd::Stop).unwrap();
-        }
-        let watchdog = if stop {
-            Duration::from_secs(4)
-        } else {
-            super::super::SESSION_SETUP_TIMEOUT + Duration::from_secs(8)
-        };
-        tokio::time::timeout(watchdog, &mut session)
-            .await
-            .expect("Flux setup did not finish");
-        release.send(()).unwrap();
-        silent.await.unwrap();
-        let events: Vec<_> = events.try_iter().collect();
-        if let Some((_, peer)) = recovery {
-            peer.await.unwrap();
-            assert!(started.elapsed() >= super::super::SESSION_SETUP_TIMEOUT);
-            assert_eq!(pending.load(Ordering::SeqCst), 0);
-            assert!(matches!(events.as_slice(), [
-                DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, .. },
-                DeepgramEvent::Reconnected { .. }, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }
-            ] if *message == websocket_diagnostic(Code::CapacityExhausted)));
-        } else {
-            assert_eq!(pending.load(Ordering::SeqCst), 1);
-            assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected]));
-        }
+        let setup_timeout = Duration::from_millis(150);
+        super::super::with_test_session_setup_timeout(setup_timeout, async move {
+            let session = session_task_with_backoff(
+                DeepgramSessionCtx {
+                    writer,
+                    reader,
+                    audio_rx,
+                    event_tx,
+                    config: test_config("flux-general-en"),
+                    connected: Arc::default(),
+                    disconnected_emitted: Arc::default(),
+                    stop_signal: signal.clone(),
+                    pending_chunks: pending.clone(),
+                    run_io_entries: None,
+                    reconnect_opener: Some(Arc::new(move |config| {
+                        let url = recovery_url
+                            .clone()
+                            .expect("a stopped session must not reconnect");
+                        Box::pin(async move { open_ws_url(&config, &url).await })
+                    })),
+                },
+                |_| Duration::ZERO,
+                tokio::time::Instant::now,
+            );
+            tokio::pin!(session);
+            let started = tokio::time::Instant::now();
+            assert!(futures_util::poll!(&mut session).is_pending());
+            if stop {
+                signal.request(AsrStopReason::UserRequested);
+                audio.send(AudioCmd::Stop).unwrap();
+            }
+            let watchdog = Duration::from_secs(4);
+            tokio::time::timeout(watchdog, &mut session)
+                .await
+                .expect("Flux setup did not finish");
+            release.send(()).unwrap();
+            silent.await.unwrap();
+            let events: Vec<_> = events.try_iter().collect();
+            if let Some((_, peer)) = recovery {
+                peer.await.unwrap();
+                assert!(started.elapsed() >= setup_timeout);
+                assert_eq!(pending.load(Ordering::SeqCst), 0);
+                assert!(matches!(events.as_slice(), [
+                    DeepgramEvent::Disconnected, DeepgramEvent::Reconnecting { attempt: 1, .. },
+                    DeepgramEvent::Reconnected { .. }, DeepgramEvent::Disconnected, DeepgramEvent::Error { message }
+                ] if *message == websocket_diagnostic(Code::CapacityExhausted)));
+            } else {
+                assert_eq!(pending.load(Ordering::SeqCst), 1);
+                assert!(matches!(events.as_slice(), [DeepgramEvent::Disconnected]));
+            }
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread")]

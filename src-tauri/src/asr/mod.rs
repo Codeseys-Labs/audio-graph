@@ -180,6 +180,32 @@ fn missing_provider_credential(provider: BuiltInCredentialSetId) -> RuntimeDiagn
 // Maximum wait for an explicit setup acknowledgement from an opened socket.
 const SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_SESSION_SETUP_TIMEOUT: Duration;
+}
+
+fn session_setup_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_SESSION_SETUP_TIMEOUT
+            .try_with(|timeout| *timeout)
+            .unwrap_or(SESSION_SETUP_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        SESSION_SETUP_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+async fn with_test_session_setup_timeout<F: std::future::Future>(
+    timeout: Duration,
+    future: F,
+) -> F::Output {
+    TEST_SESSION_SETUP_TIMEOUT.scope(timeout, future).await
+}
+
 fn is_terminal_reconnect_error(diagnostic: &RuntimeDiagnostic) -> bool {
     use RuntimeErrorCode as Code;
 

@@ -2157,19 +2157,24 @@ mod tests {
             }
             let (_audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
             let (event_tx, event_rx) = crossbeam_channel::bounded(16);
-            let task = tokio::spawn(session_task(OpenAiRealtimeSessionCtx {
-                writer,
-                reader,
-                config,
-                audio_rx,
-                event_tx,
-                connected: Arc::new(AtomicBool::new(true)),
-                stop_signal: Arc::new(AsrSessionStop::default()),
-                disconnected_emitted: Arc::new(AtomicBool::new(false)),
-                pending_chunks: Arc::new(AtomicUsize::new(0)),
-                reconnect_opener: Some(opener),
-                run_io_entries: None,
-            }));
+            let task = tokio::spawn(session_task_with_timing(
+                OpenAiRealtimeSessionCtx {
+                    writer,
+                    reader,
+                    config,
+                    audio_rx,
+                    event_tx,
+                    connected: Arc::new(AtomicBool::new(true)),
+                    stop_signal: Arc::new(AsrSessionStop::default()),
+                    disconnected_emitted: Arc::new(AtomicBool::new(false)),
+                    pending_chunks: Arc::new(AtomicUsize::new(0)),
+                    reconnect_opener: Some(opener),
+                    run_io_entries: None,
+                },
+                |_| Duration::ZERO,
+                SESSION_SETUP_TIMEOUT,
+                tokio::time::Instant::now,
+            ));
             tokio::time::timeout(Duration::from_secs(8), task)
                 .await
                 .expect("reconnect must end on a terminal failure")
@@ -2344,27 +2349,31 @@ mod tests {
         let (_audio, mut audio_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, _events) = crossbeam_channel::unbounded();
         let mut answers_pings = false;
-        let disconnect = tokio::time::timeout(
-            Duration::from_secs(32),
-            run_io(
-                RunIoCtx {
-                    writer: &mut writer,
-                    reader: &mut reader,
-                    audio_rx: &mut audio_rx,
-                    event_tx: &event_tx,
-                    connected: &Arc::default(),
-                    stop_signal: &AsrSessionStop::default(),
-                    pending_chunks: &Arc::default(),
-                    write_guard: &allow_write_guard(),
-                    ready_event: &OpenAiRealtimeEvent::Connected,
-                    disconnected_emitted: &Arc::default(),
-                    pending_cmd: &mut None,
-                    keepalive_interval: Duration::from_millis(100),
-                    ready_at: &mut Some(tokio::time::Instant::now()),
-                    answers_pings: &mut answers_pings,
-                    setup_timeout: SESSION_SETUP_TIMEOUT,
-                },
-                tokio::time::Instant::now,
+        let disconnect = super::super::transport::with_test_liveness_timings(
+            Duration::from_millis(250),
+            Duration::from_millis(100),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_io(
+                    RunIoCtx {
+                        writer: &mut writer,
+                        reader: &mut reader,
+                        audio_rx: &mut audio_rx,
+                        event_tx: &event_tx,
+                        connected: &Arc::default(),
+                        stop_signal: &AsrSessionStop::default(),
+                        pending_chunks: &Arc::default(),
+                        write_guard: &allow_write_guard(),
+                        ready_event: &OpenAiRealtimeEvent::Connected,
+                        disconnected_emitted: &Arc::default(),
+                        pending_cmd: &mut None,
+                        keepalive_interval: Duration::from_millis(100),
+                        ready_at: &mut Some(tokio::time::Instant::now()),
+                        answers_pings: &mut answers_pings,
+                        setup_timeout: SESSION_SETUP_TIMEOUT,
+                    },
+                    tokio::time::Instant::now,
+                ),
             ),
         )
         .await
