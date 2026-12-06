@@ -820,7 +820,14 @@ pub async fn dispatch(
             .endpoint(context.settings)
             .map_err(|_| audio_graph_decision_contract::DecisionError::Internal)
             .and_then(SystemOneHttpEngine::from_saved)
-            .map(|engine| engine.with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::from_privacy_mode_and_transfer_requirement(context.privacy, authorized.route.engine.egress() == Egress::Cloud)))
+            .map(|engine| {
+                engine.with_content_egress_policy(
+                    crate::asr::ProviderContentEgressPolicy::from_privacy_mode_and_transfer_requirement(
+                        context.privacy,
+                        authorized.route.engine.egress() == Egress::Cloud,
+                    ),
+                )
+            })
             .map(|engine| Arc::new(engine) as Arc<dyn DecisionEngine>)
     };
     match engine {
