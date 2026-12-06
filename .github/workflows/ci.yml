@@ -194,10 +194,7 @@ jobs:
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"windows", runner:$windows},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"linux",   runner:$linux},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"macos",   runner:$macos},
-              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"linux",   runner:$linux},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"macos",   runner:$macos},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"windows", runner:$windows}
+              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows}
             ]')
 
           # Live audio smoke: Linux nightly (flex); macOS weekly on the Sunday
@@ -350,7 +347,7 @@ jobs:
           # the runtime diagnostic contract crate (#740).
           kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
           cargo_manifest_re='^src-tauri/(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$'
-          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming|mistralrs_engine)\.rs))|\.github/workflows/ci\.yml)$'
+          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming)\.rs))|\.github/workflows/ci\.yml)$'
           opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
 
           declare -A opt_pattern=(
@@ -358,7 +355,6 @@ jobs:
             [sherpa-streaming]='^src-tauri/src/asr/sherpa_streaming\.rs$'
             [diarization-clustering]='^src-tauri/src/diarization/'
             [llm-llama]='^src-tauri/src/llm/(engine|streaming)\.rs$'
-            [llm-mistralrs]='^src-tauri/src/llm/mistralrs_engine\.rs$'
           )
 
           while IFS= read -r -d '' path; do
@@ -920,8 +916,9 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --all-targets --no-default-features --features cloud
 
-      # Exercise the `#[cfg(not(feature = "asr-whisper" | "llm-llama" | "llm-mistralrs"))]`
-      # tests and branches that default (local-ml) builds compile out — fast on
+      # Exercise the `#[cfg(not(feature = "asr-whisper" | "llm-llama"))]`
+      # tests and branches that default (local-ml) builds compile out (plus the
+      # retired mistral.rs stub, which every build now compiles) — fast on
       # Linux without duplicating ~3,123 identical tests across macOS/Windows.
       # Assert non-zero passed count so a future rename cannot silently vacuous-pass.
       - name: Cargo test (cloud-only feature-disabled assertions, Linux)

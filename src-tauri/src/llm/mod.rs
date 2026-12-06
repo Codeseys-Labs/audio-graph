@@ -7,8 +7,9 @@
 //!   OpenAI-compatible wire shape as `api_client` but with hardcoded base URL,
 //!   attribution headers, and a dedicated test/list-models surface. Streaming
 //!   chat is plan A3 / ADR-0006; this module ships the blocking surface only.
-//! - **MistralRs** (`mistralrs_engine`): Rust-native GGUF inference via mistral.rs (Candle),
-//!   with JSON Schema-constrained structured generation for entity extraction.
+//! - **MistralRs** (`mistralrs_engine`): retired (#695). A fail-closed stub kept so
+//!   persisted `LlmProvider::MistralRs` settings still deserialize; it never loads a
+//!   model. In-process local LLM serving is consolidated on llama-cpp-2 (`engine`).
 //!
 //! Which backend a request reaches is decided by the named route table in
 //! [`route`] (ADR-0038): each content-bearing dispatch resolves **exactly one**

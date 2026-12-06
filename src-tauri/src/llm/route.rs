@@ -199,9 +199,11 @@ pub const LLM_ROUTES: &[RouteDescriptor] = &[
         display_name: "mistral.rs",
         provider_id: "llm.mistralrs",
         skin: WireSkin::ChatCompletions,
-        // mistral.rs constrains generation with a schemars-derived grammar, but
-        // that is a local runtime guarantee documented only by its own API, not
-        // an endpoint record in this repository — graded as an advertised hint.
+        // Retired backend (#695): the row stays so persisted `MistralRs`
+        // settings still resolve to a named route, but its engine slot is
+        // always empty and `llm.mistralrs` is Planned / not selectable, so the
+        // provider start gates refuse it (ADR-0033). Graded as an advertised
+        // hint, as before.
         capability: EndpointCapability::undocumented(ConstrainedDecodingGrade::AdvertisedHint),
         blocking_backend: Some(BlockingBackend::MistralRs),
     },
@@ -1206,20 +1208,35 @@ mod tests {
             // Panics if the registry has no such descriptor.
             let descriptor = crate::provider_registry::descriptor_by_id(route.provider_id);
             assert_eq!(descriptor.id, route.provider_id);
-            // The gate is called for every row; all seven llm.* ids are
-            // MVP-selectable today, so every row admits.
-            authorize_descriptor(route)
-                .unwrap_or_else(|e| panic!("{} failed the ADR-0033 gate: {e}", route.id));
+            // The gate is called for every row. Every row admits except the
+            // retired mistral.rs row (#695), whose provider is Planned and
+            // unselectable and must be refused.
+            let gated = authorize_descriptor(route);
+            if route.provider_id == "llm.mistralrs" {
+                assert!(
+                    matches!(gated, Err(AppError::ProviderDeferred { .. })),
+                    "the retired mistral.rs route must be refused by the ADR-0033 gate"
+                );
+            } else {
+                gated.unwrap_or_else(|e| panic!("{} failed the ADR-0033 gate: {e}", route.id));
+            }
         }
     }
 
     #[test]
     fn every_settings_variant_resolves_through_the_gate() {
+        // The retired mistral.rs variant (#695) still deserializes and still
+        // resolves to its named row, but the gate refuses it.
+        let retired = LlmProvider::MistralRs {
+            model_id: "m.gguf".to_string(),
+        };
+        assert!(matches!(
+            authorize_route_dispatch(&retired),
+            Err(AppError::ProviderDeferred { .. })
+        ));
+
         let providers = [
             LlmProvider::LocalLlama,
-            LlmProvider::MistralRs {
-                model_id: "m.gguf".to_string(),
-            },
             LlmProvider::Api {
                 endpoint: "http://localhost:11434/v1".to_string(),
                 api_key: String::new(),
@@ -1254,7 +1271,6 @@ mod tests {
             ids,
             vec![
                 "route.local_llama",
-                "route.mistralrs",
                 "route.openai_compatible",
                 "route.cerebras_direct",
                 "route.sambanova_direct",

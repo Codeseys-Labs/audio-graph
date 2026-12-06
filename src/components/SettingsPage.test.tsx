@@ -3770,19 +3770,11 @@ describe("SettingsPage", () => {
     ).toBeInTheDocument();
 
     goToTab(/language model/i);
-    fireEvent.click(screen.getByRole("radio", { name: /mistral/i }));
-    const mistralGroup = screen
-      .getByRole("heading", { name: /LLM Provider/i, level: 3 })
-      .closest(".settings-section") as HTMLElement;
-    const mistralPicker = within(mistralGroup).getByRole("combobox", {
-      name: /model id/i,
-    });
-    fireEvent.focus(mistralPicker);
+    // mistral.rs is retired (#695): planned and unselectable, so no radio is
+    // offered even when readiness carries a catalog for it.
     expect(
-      within(mistralGroup).getByRole("option", {
-        name: /LFM2 extract Q4 \(lfm2-350m-extract-q4_k_m\.gguf\)/i,
-      }),
-    ).toBeInTheDocument();
+      screen.queryByRole("radio", { name: /mistral/i }),
+    ).not.toBeInTheDocument();
 
     goToTab(/realtime agent/i);
     const geminiSection = screen
@@ -6215,10 +6207,10 @@ describe("SettingsPage", () => {
       const llmGroup = screen
         .getByRole("heading", { name: /LLM Provider/i, level: 3 })
         .closest(".settings-section") as HTMLElement;
-      // 7 LLM providers: local_llama, api, cerebras, sambanova, openrouter,
-      // aws_bedrock, mistralrs.
+      // 6 selectable LLM providers: local_llama, api, cerebras, sambanova,
+      // openrouter, aws_bedrock. mistral.rs is retired (#695) and unselectable.
       const radios = within(llmGroup).getAllByRole("radio");
-      expect(radios.length).toBe(7);
+      expect(radios.length).toBe(6);
       expect(
         within(llmGroup).getByRole("radio", { name: /cerebras/i }),
       ).toBeInTheDocument();

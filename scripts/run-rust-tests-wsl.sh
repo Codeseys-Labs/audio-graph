@@ -14,7 +14,7 @@
 #   scripts/run-rust-tests-wsl.sh                 # default: cloud lib tests
 #   scripts/run-rust-tests-wsl.sh cloud           # --no-default-features --features cloud
 #   scripts/run-rust-tests-wsl.sh diarization     # --features diarization-clustering
-#   scripts/run-rust-tests-wsl.sh local-ml        # default features (heavy: whisper/llama/mistralrs)
+#   scripts/run-rust-tests-wsl.sh local-ml        # default features (heavy: whisper/llama)
 #
 # Requires: WSL Ubuntu with a rustup toolchain (auto-installs the pinned 1.95.0
 # per rust-toolchain.toml). Uses a Linux-side CARGO_TARGET_DIR so it never

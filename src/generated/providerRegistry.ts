@@ -3291,14 +3291,11 @@ export const GENERATED_PROVIDER_REGISTRY = [
     "display_name": "mistral.rs local",
     "stage": "llm",
     "settings_variant": "mistralrs",
-    "status": "implemented",
-    "ui_selectable": true,
+    "status": "planned",
+    "ui_selectable": false,
     "transport": "local",
     "credential_keys": [],
-    "required_features": [
-      "local-ml",
-      "llm-mistralrs"
-    ],
+    "required_features": [],
     "model_catalog": "local_files",
     "local_models": [
       {
@@ -3342,6 +3339,12 @@ export const GENERATED_PROVIDER_REGISTRY = [
       "data_residency": "not_applicable",
       "sensitive_error_policy": "local_only",
       "processor_identity": "Local device"
+    },
+    "roadmap": {
+      "source_url": "https://github.com/Codeseys-Labs/audio-graph/issues/695",
+      "source_date": "2026-12-06",
+      "auth_schema": "not_required",
+      "not_selectable_reason": "Retired: no build includes the mistral.rs runtime. Use Local llama.cpp for in-process local inference."
     },
     "supports_streaming": true,
     "supports_partial_revisions": false,

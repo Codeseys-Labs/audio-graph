@@ -2641,6 +2641,179 @@ mod tests {
         assert!(repair_instruction.content.contains("upsert_graph_node"));
     }
 
+    // ----- #695: ProjectionPatchDraft parity on the consolidated llama.cpp route
+
+    /// The exact output shape `projection_native` builds for the in-process
+    /// llama.cpp engine: no wire, requested model identity, local placement,
+    /// and UNCONSTRAINED decoding, so correctness rests entirely on the shared
+    /// generate-then-validate path (the retired mistral.rs route was the only
+    /// local backend with a schema-constrained mode).
+    fn local_llama_route() -> &'static crate::llm::route::RouteDescriptor {
+        crate::llm::route::LLM_ROUTES
+            .iter()
+            .find(|route| route.id == "route.local_llama")
+            .expect("LLM_ROUTES keeps the llama.cpp row")
+    }
+
+    fn local_llama_projection_output(
+        raw_json: String,
+        tokens_used: u32,
+    ) -> ProjectionBackendOutput {
+        let route = local_llama_route();
+        ProjectionBackendOutput {
+            raw_json,
+            route_id: route.id,
+            provider_id: route.provider_id,
+            wire_skin: route.skin.as_str(),
+            model: "loaded_local_llama".to_string(),
+            model_source: ModelIdentitySource::Requested,
+            model_placement: ModelPlacement::Local,
+            tokens_used,
+            wire: local_wire(ConstrainedDecodingGrade::Unconstrained, Some(tokens_used)),
+            completion_budget_clamped: false,
+        }
+    }
+
+    fn valid_notes_draft_json() -> String {
+        serde_json::json!({
+            "operations": [{
+                "type": "upsert_note",
+                "id": "note:alice-bob",
+                "title": "Alice and Bob",
+                "body": "Alice met Bob.",
+                "tags": ["people"],
+                "evidence": {"claim_class": "grounded_inference", "span_id": "span-1"}
+            }],
+            "confidence": 0.8
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn local_llama_route_is_unconstrained_native_and_relies_on_validation() {
+        let route = local_llama_route();
+        assert_eq!(route.provider_id, "llm.local_llama");
+        assert_eq!(
+            route.blocking_backend,
+            Some(crate::llm::route::BlockingBackend::NativeLlama)
+        );
+        assert_eq!(
+            route.capability.constrained_decoding,
+            ConstrainedDecodingGrade::Unconstrained
+        );
+    }
+
+    #[test]
+    fn local_llama_projection_draft_validates_identically_to_a_remote_route() {
+        // The same model JSON must yield the same trusted operations whichever
+        // route produced it: validation is backend-neutral, so consolidating on
+        // llama.cpp loses no draft-parsing behaviour.
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let draft = valid_notes_draft_json();
+        let build = |output: ProjectionBackendOutput| {
+            build_projection_from_output(
+                &output,
+                &job,
+                &ledger,
+                None.into(),
+                4,
+                123,
+                SpeakerFaultPolicy::Repair,
+                false,
+            )
+            .expect("a valid draft is trusted on every route")
+        };
+        let local = build(local_llama_projection_output(draft.clone(), 9));
+        let remote = build(projection_output(draft, 9));
+
+        assert!(
+            local.patch.operations == remote.patch.operations,
+            "the llama.cpp route must trust exactly the operations a remote route trusts"
+        );
+        assert_eq!(local.patch.confidence, remote.patch.confidence);
+        assert_eq!(
+            local
+                .patch
+                .route
+                .as_ref()
+                .map(|record| record.constrained_decoding),
+            Some(ConstrainedDecodingGrade::Unconstrained)
+        );
+        assert_eq!(
+            local.patch.provenance.route_id.as_deref(),
+            Some("route.local_llama")
+        );
+        assert_eq!(local.patch.provenance.provider, "llm.local_llama");
+        assert_eq!(
+            local.patch.provenance.model_placement,
+            Some(ModelPlacement::Local)
+        );
+        assert_eq!(
+            local.patch.llm_request_id,
+            "projection:session-1:notes:1:route_local_llama:4"
+        );
+    }
+
+    #[test]
+    fn local_llama_projection_repairs_unconstrained_prose_once() {
+        // Unconstrained local generation commonly wraps the JSON in prose; the
+        // strict parser rejects it and the single same-route repair recovers.
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let call_count = Arc::new(Mutex::new(0usize));
+        let prose_wrapped = format!(
+            "Here is the projection patch:
+```json
+{}
+```",
+            valid_notes_draft_json()
+        );
+        let repaired = valid_notes_draft_json();
+
+        let outcome = run_projection_patch_on_route(
+            {
+                let call_count = call_count.clone();
+                move |_messages, dispatch| {
+                    dispatch.mark_sent();
+                    let mut count = call_count.lock().unwrap_or_else(|e| e.into_inner());
+                    *count += 1;
+                    if *count == 1 {
+                        Ok(local_llama_projection_output(prose_wrapped.clone(), 21))
+                    } else {
+                        Ok(local_llama_projection_output(repaired.clone(), 17))
+                    }
+                }
+            },
+            &projection_patch_prompt_messages(&job, &ledger, None).expect("initial prompt"),
+            &job,
+            &ledger,
+            None.into(),
+            4,
+            123,
+            &mut SpeakerRepairBudget::default(),
+            &mut ProjectionJobUsage::default(),
+        )
+        .expect("the repaired local llama.cpp draft is trusted");
+
+        assert_eq!(*call_count.lock().unwrap_or_else(|e| e.into_inner()), 2);
+        assert_eq!(outcome.tokens_used, 38);
+        assert_eq!(
+            outcome.patch.provenance.prompt_id,
+            NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID
+        );
+        assert_eq!(
+            outcome.patch.provenance.route_id.as_deref(),
+            Some("route.local_llama")
+        );
+        assert_eq!(
+            outcome.patch.llm_request_id,
+            "projection:session-1:notes:1:route_local_llama:4:repair"
+        );
+        assert!(matches!(
+            outcome.patch.operations.first(),
+            Some(ProjectionOperation::UpsertNote { id, .. }) if id == "note:alice-bob"
+        ));
+    }
+
     #[test]
     fn projection_patch_fails_after_one_repair_attempt() {
         let (job, ledger) = projection_test_job(ProjectionKind::Notes);
@@ -4771,7 +4944,6 @@ mod tests {
         assert_eq!(chat("production").unwrap().text, "served");
     }
 
-    #[cfg(not(feature = "llm-mistralrs"))]
     #[test]
     fn a_panicking_job_rebuilds_mistral_once_then_leaves_it_unloaded() {
         let shared = empty_shared();
@@ -4798,11 +4970,12 @@ mod tests {
         };
         assert_eq!(chat("interrupt").unwrap_err(), no_worker_reply());
         assert_eq!(loads.load(Ordering::SeqCst), 0);
-        // The cloud-only stub reports Unsupported only when production dispatch
-        // actually reached the rebuilt engine.
-        assert_eq!(
-            chat("production").unwrap_err(),
-            crate::llm::engine::engine_failure(Code::Unsupported)
+        // mistral.rs is retired (#695): production dispatch stops at the
+        // ADR-0033 provider gate and never reaches the engine slot.
+        let refused = chat("production").unwrap_err();
+        assert!(
+            matches!(&refused, RuntimeDiagnostic::Runtime(d) if d.code == Code::PolicyBlocked),
+            "{refused:?}"
         );
         assert_eq!(chat("next").unwrap().text, "served");
         assert_eq!(loads.load(Ordering::SeqCst), 1);
@@ -4812,7 +4985,6 @@ mod tests {
         assert!(executor.backends.mistralrs_engine.lock().unwrap().is_none());
     }
 
-    #[cfg(not(feature = "llm-mistralrs"))]
     #[test]
     fn a_failed_mistral_reload_leaves_an_empty_usable_slot_and_a_closed_reason() {
         let slot = Arc::new(Mutex::new(Some(MistralRsEngine::test_with_reload(|| {

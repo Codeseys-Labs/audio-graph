@@ -8,7 +8,7 @@ publish = false
 default = []
 decision-laya = ["dep:ort", "dep:tokenizers", "dep:unicode-script"]
 # Decision 3.0 on candle (docs/designs/d3-native-runtime-2026-10-18.md). candle-core/candle-nn are the
-# versions mistralrs already pins in Cargo.lock.
+# versions pinned in Cargo.lock (mistralrs, which used to share them, was retired in #695).
 decision-d3 = ["dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
 # Clef-flash on the same candle Qwen3.5 encoder (docs/designs/clef-flash-native-2026-10-18.md).
 decision-clef = ["dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
