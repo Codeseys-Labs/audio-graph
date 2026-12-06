@@ -124,10 +124,7 @@ pub fn sessions_index_path() -> Result<PathBuf, String> {
 ///   (`register_session`, `update_stats`, `finalize_session`, …) would persist
 ///   a truncated index and clobber every prior session in `sessions.json`.
 fn load_index_checked() -> Result<Vec<SessionMetadata>, String> {
-    let path = match sessions_index_path() {
-        Ok(p) => p,
-        Err(e) => return Err(format!("sessions: cannot resolve index path: {}", e)),
-    };
+    let path = sessions_index_path()?;
     match fs::read_to_string(&path) {
         Ok(contents) => match serde_json::from_str(&contents) {
             Ok(index) => Ok(index),

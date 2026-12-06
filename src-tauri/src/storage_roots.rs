@@ -35,6 +35,8 @@ pub enum StorageRootError {
     ConfigUnavailable,
     /// The OS reports no per-user data folder.
     DataUnavailable,
+    /// The marker is unreadable or names an unsupported layout.
+    LayoutMarkerRefused,
     #[cfg(test)]
     TestPathUnowned,
 }
@@ -47,6 +49,7 @@ impl StorageRootError {
             Self::HomeUnavailable => "home_unavailable",
             Self::ConfigUnavailable => "config_unavailable",
             Self::DataUnavailable => "data_unavailable",
+            Self::LayoutMarkerRefused => "layout_marker_refused",
             #[cfg(test)]
             Self::TestPathUnowned => "test_path_unowned",
         }
@@ -158,7 +161,7 @@ pub(crate) fn data_override() -> Result<Option<PathBuf>, StorageRootError> {
             return Err(StorageRootError::TestPathUnowned);
         }
     }
-    Ok(path)
+    path.map(checked_data_root).transpose()
 }
 
 /// Session artifacts.
@@ -169,12 +172,17 @@ pub(crate) fn data_root() -> Result<PathBuf, StorageRootError> {
     }
 }
 
+pub(crate) fn checked_data_root(path: PathBuf) -> Result<PathBuf, StorageRootError> {
+    crate::layout_marker::read_version(&path)?;
+    Ok(path)
+}
+
 /// The data root of an install without an override, used by recovery.
 pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
     let path = data_root_in(base::home())?;
     #[cfg(test)]
     test_root::assert_owned(&path);
-    Ok(path)
+    checked_data_root(path)
 }
 
 /// Credential files.

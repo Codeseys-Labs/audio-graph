@@ -1028,22 +1028,30 @@ impl FileMemoryRepository {
     }
 
     fn data_root(&self) -> Result<PathBuf, String> {
-        match self.explicit_root() {
-            Some(root) => {
-                ensure_dir(root)?;
-                Ok(root.to_path_buf())
-            }
-            None => crate::user_data::data_root(),
-        }
+        crate::user_data::ensure_dir(self.resolve_data_root()?)
     }
 
     /// Resolve the repository root without creating it. Canonical reads must
     /// use this path so a missing stream cannot materialize user data.
-    fn resolve_data_root(&self) -> Result<PathBuf, String> {
+    fn resolve_data_root(&self) -> Result<PathBuf, crate::storage_roots::StorageRootError> {
         match self.explicit_root() {
-            Some(root) => Ok(root.to_path_buf()),
-            None => crate::user_data::resolve_data_root(),
+            Some(root) => crate::storage_roots::checked_data_root(root.to_path_buf()),
+            None => crate::storage_roots::data_root(),
         }
+    }
+
+    fn commit_path(
+        &self,
+        session: &str,
+        directory: &str,
+    ) -> Result<PathBuf, canonical_log::TranscriptCommitError> {
+        use canonical_log::TranscriptCommitError;
+        crate::sessions::validate_session_id(session)
+            .map_err(|_| TranscriptCommitError::InvalidAddress)?;
+        let root = self
+            .resolve_data_root()
+            .map_err(TranscriptCommitError::StorageRoot)?;
+        Ok(root.join(directory).join(format!("{session}.events.jsonl")))
     }
 
     fn resolve_transcript_events_path(&self, session_id: &str) -> Result<PathBuf, String> {
@@ -1115,9 +1123,7 @@ impl FileMemoryRepository {
         &self,
         session_id: &str,
     ) -> Result<Vec<canonical_log::TranscriptGap>, canonical_log::TranscriptCommitError> {
-        let path = self
-            .resolve_transcript_events_path(session_id)
-            .map_err(|_| canonical_log::TranscriptCommitError::InvalidAddress)?;
+        let path = self.transcript_commit_path(session_id)?;
         canonical_log::transcript_gaps(&path)
     }
 
@@ -1725,7 +1731,10 @@ impl LocalMemoryRepository for FileMemoryRepository {
     fn load_session_index(&self) -> Result<Vec<SessionMetadata>, String> {
         match self.explicit_root() {
             Some(_) => load_session_index_from_path(&self.sessions_index_path()?),
-            None => Ok(crate::sessions::load_index()),
+            None => {
+                self.resolve_data_root()?;
+                Ok(crate::sessions::load_index())
+            }
         }
     }
 
@@ -1735,7 +1744,10 @@ impl LocalMemoryRepository for FileMemoryRepository {
                 .load_session_index()?
                 .into_iter()
                 .find(|entry| entry.id == session_id)),
-            None => Ok(crate::sessions::find_session(session_id)),
+            None => {
+                self.resolve_data_root()?;
+                Ok(crate::sessions::find_session(session_id))
+            }
         }
     }
 
@@ -1781,12 +1793,13 @@ impl LocalMemoryRepository for FileMemoryRepository {
         session_id: &str,
     ) -> Result<Vec<SessionArtifactDescriptor>, String> {
         match self.explicit_root() {
-            Some(root) => {
+            Some(_) => {
+                let root = self.resolve_data_root()?;
                 let entry = load_session_index_from_path(&root.join("sessions.json"))?
                     .into_iter()
                     .find(|entry| entry.id == session_id);
                 let (transcript, graph) = crate::sessions::resolve_indexed_session_paths(
-                    root,
+                    &root,
                     session_id,
                     entry.as_ref(),
                 )?;
@@ -1849,10 +1862,7 @@ impl LocalMemoryRepository for FileMemoryRepository {
         &self,
         session_id: &str,
     ) -> Result<PathBuf, canonical_log::TranscriptCommitError> {
-        let path = self
-            .resolve_transcript_events_path(session_id)
-            .map_err(|_| canonical_log::TranscriptCommitError::InvalidAddress)?;
-        Ok(path)
+        self.commit_path(session_id, "transcripts")
     }
     fn append_transcript_event(
         &self,
@@ -1860,14 +1870,12 @@ impl LocalMemoryRepository for FileMemoryRepository {
         event: &TranscriptEvent,
     ) -> Result<(), String> {
         canonical_log::commit_transcript(
-            &self
-                .transcript_commit_path(session_id)
-                .map_err(|error| format!("{error:?}"))?,
+            &self.transcript_commit_path(session_id)?,
             session_id,
             event,
         )
         .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
+        .map_err(String::from)
     }
 
     fn load_transcript_events(&self, session_id: &str) -> Result<Vec<TranscriptEvent>, String> {
@@ -1879,8 +1887,7 @@ impl LocalMemoryRepository for FileMemoryRepository {
         &self,
         session_id: &str,
     ) -> Result<PathBuf, canonical_log::TranscriptCommitError> {
-        self.resolve_projection_events_path(session_id)
-            .map_err(|_| canonical_log::TranscriptCommitError::InvalidAddress)
+        self.commit_path(session_id, "projections")
     }
 
     fn append_projection_patch(
@@ -1895,7 +1902,7 @@ impl LocalMemoryRepository for FileMemoryRepository {
             )?;
             storage.commit_after(patch, None)
         };
-        commit().map(|_| ()).map_err(|e| format!("{e:?}"))
+        commit().map(|_| ()).map_err(String::from)
     }
     fn load_projection_patches(&self, session_id: &str) -> Result<Vec<ProjectionPatch>, String> {
         self.load_projection_patch_stream(session_id)
@@ -3474,17 +3481,13 @@ pub fn save_json<T: serde::Serialize>(value: &T, path: &Path) -> Result<(), Stri
 
 /// Persist the current materialized notes artifact for a session.
 pub fn save_materialized_notes(session_id: &str, notes: &MaterializedNotes) -> Result<(), String> {
-    let path = notes_path(session_id).ok_or_else(|| {
-        "Materialized notes persistence disabled: could not resolve notes path".to_string()
-    })?;
+    let path = crate::user_data::resolve_notes_path(session_id)?;
     save_json(notes, &path)
 }
 
 /// Persist the current materialized projection graph artifact for a session.
 pub fn save_materialized_graph(session_id: &str, graph: &MaterializedGraph) -> Result<(), String> {
-    let path = materialized_graph_path(session_id).ok_or_else(|| {
-        "Materialized graph persistence disabled: could not resolve graph path".to_string()
-    })?;
+    let path = crate::user_data::resolve_materialized_graph_path(session_id)?;
     save_json(graph, &path)
 }
 
@@ -4418,6 +4421,173 @@ mod local_memory_repository_tests {
         ));
         fs::create_dir_all(&dir).expect("create tempdir");
         dir
+    }
+
+    #[test]
+    fn layout_marker_refusal_precedes_startup_recovery_and_every_writer() {
+        use crate::storage_roots::StorageRootError::LayoutMarkerRefused;
+        const SESSION: &str = "reed";
+        const CODE: &str = "storage_root/layout_marker_refused";
+        crate::user_data::in_private_test_process(|| {
+            let root = crate::user_data::resolve_data_root().unwrap();
+            let marker = root.join("layout.json");
+            let oversized = format!(r#"{{"version":1}}{}"#, " ".repeat(4096));
+            for contents in [
+                Some(r#"{"version":2}"#),
+                Some("private invalid text"),
+                Some("{}"),
+                Some(r#"{"version":0}"#),
+                Some(r#"{"version":"1"}"#),
+                Some("[1]"),
+                Some(r#"{"version":2,"version":1}"#),
+                Some(oversized.as_str()),
+                None,
+            ] {
+                if let Some(contents) = contents {
+                    fs::write(&marker, contents).unwrap();
+                } else {
+                    fs::create_dir(&marker).unwrap();
+                }
+                assert_eq!(crate::run(), Err(LayoutMarkerRefused));
+                assert_eq!(
+                    transcript_startup::recover_at_startup(SESSION),
+                    Err(LayoutMarkerRefused)
+                );
+                assert_eq!(
+                    crate::sessions::rebuild_index_from_files().unwrap_err(),
+                    CODE
+                );
+                assert_eq!(
+                    crate::sessions::register_session(SESSION).unwrap_err(),
+                    CODE
+                );
+                assert_eq!(crate::logging::logs_dir().unwrap_err(), CODE);
+                assert_eq!(
+                    crate::sessions::usage::reset_usage(SESSION).unwrap_err(),
+                    CODE
+                );
+                assert!(TranscriptWriter::spawn(SESSION).is_none());
+                let card = sample_live_assist_card(SESSION, "card", LiveAssistCardStatus::Pending);
+                for repo in [
+                    FileMemoryRepository::user_data(),
+                    FileMemoryRepository::with_data_root(&root),
+                ] {
+                    assert_eq!(repo.register_session(SESSION).unwrap_err(), CODE);
+                    assert_eq!(
+                        repo.upsert_live_assist_card(SESSION, &card).unwrap_err(),
+                        CODE
+                    );
+                    assert_eq!(
+                        repo.save_materialized_graph(SESSION, &MaterializedGraph::new(SESSION))
+                            .unwrap_err(),
+                        CODE
+                    );
+                    assert_eq!(
+                        String::from(repo.transcript_commit_path(SESSION).unwrap_err()),
+                        CODE
+                    );
+                    assert_eq!(
+                        String::from(repo.projection_commit_path(SESSION).unwrap_err()),
+                        CODE
+                    );
+                    let repo = Arc::new(repo);
+                    assert!(TranscriptEventWriter::repository(SESSION, repo.clone()).is_none());
+                    assert!(ProjectionEventWriter::repository(SESSION, repo).is_none());
+                }
+                let stream = root.join("transcripts/reed.events.jsonl");
+                assert!(matches!(
+                    canonical_log::PreparedTranscriptStorage::open(&stream, SESSION),
+                    Err(canonical_log::TranscriptCommitError::StorageRoot(
+                        LayoutMarkerRefused
+                    ))
+                ));
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+                if let Some(contents) = contents {
+                    assert_eq!(fs::read(&marker).unwrap(), contents.as_bytes());
+                    fs::remove_file(&marker).unwrap();
+                } else {
+                    fs::remove_dir(&marker).unwrap(); // must still be empty
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn layout_marker_preserves_existing_attempts_and_malformed_index() {
+        crate::user_data::in_private_test_process(|| {
+            let root = crate::user_data::resolve_data_root().unwrap();
+            for dir in ["transcripts", "projections"] {
+                fs::create_dir(root.join(dir)).unwrap();
+                fs::write(root.join(dir).join("old.events.jsonl.attempt"), b"pending").unwrap();
+            }
+            fs::write(root.join("sessions.json"), b"unrecognized index").unwrap();
+            fs::write(root.join("layout.json"), br#"{"version":2}"#).unwrap();
+            let code = "storage_root/layout_marker_refused";
+            let state = crate::state::AppState::new();
+            assert!(state.transcript_writer.lock().unwrap().is_none());
+            assert!(state.transcript_event_writer.lock().unwrap().is_none());
+            assert!(state.projection_event_writer.lock().unwrap().is_none());
+            assert!(
+                spawn_graph_autosave(
+                    state.session_id.clone(),
+                    state.knowledge_graph.clone(),
+                    state.transcript_buffer.clone(),
+                    state.rotation_in_progress.clone(),
+                    state.autosave_stop.clone(),
+                )
+                .is_none()
+            );
+            assert_eq!(
+                transcript_startup::recover_at_startup("live")
+                    .unwrap_err()
+                    .to_string(),
+                code
+            );
+            for repo in [
+                FileMemoryRepository::with_data_root(&root),
+                FileMemoryRepository::user_data(),
+            ] {
+                assert_eq!(repo.load_session_index().unwrap_err(), code);
+                assert_eq!(repo.session_artifacts("old").unwrap_err(), code);
+            }
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+            assert_eq!(
+                fs::read(root.join("sessions.json")).unwrap(),
+                b"unrecognized index"
+            );
+            for dir in ["transcripts", "projections"] {
+                let dir = root.join(dir);
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                assert_eq!(
+                    fs::read(dir.join("old.events.jsonl.attempt")).unwrap(),
+                    b"pending"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn layout_one_keeps_normal_session_and_writer_startup() {
+        crate::user_data::in_private_test_process(|| {
+            let root = crate::user_data::resolve_data_root().unwrap();
+            let marker = root.join("layout.json");
+            for session in ["absent", "explicit"] {
+                if session == "explicit" {
+                    fs::write(&marker, br#"{"version":1}"#).unwrap();
+                }
+                transcript_startup::recover_at_startup(session).unwrap();
+                crate::sessions::register_session(session).unwrap();
+                assert!(crate::sessions::find_session(session).is_some());
+                let writer = TranscriptWriter::spawn(session).unwrap();
+                assert!(writer.shutdown_with_timeout(std::time::Duration::from_secs(5)));
+                assert!(
+                    root.join("transcripts")
+                        .join(format!("{session}.jsonl"))
+                        .is_file()
+                );
+                assert_eq!(marker.exists(), session == "explicit");
+            }
+        });
     }
 
     fn transcript_event(

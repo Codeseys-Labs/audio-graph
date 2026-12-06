@@ -10,28 +10,30 @@ use std::{fs, io, path::Path};
 pub(crate) fn plugin<R: tauri::Runtime>(live_session: String) -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("historical-session-recovery")
         .setup(move |_, _| {
-            recover_at_startup(&live_session);
+            if let Err(error) = recover_at_startup(&live_session) {
+                log::warn!("{error}");
+            }
             Ok(())
         })
         .build()
 }
 
-fn recover_at_startup(live_session: &str) {
-    let Ok(root) = crate::user_data::resolve_data_root() else {
-        log::warn!("transcript recovery scan unavailable");
-        return;
-    };
+pub(crate) fn recover_at_startup(
+    live_session: &str,
+) -> Result<(), crate::storage_roots::StorageRootError> {
+    let root = crate::storage_roots::data_root()?;
     if let Err(error) = recover_in_directory(
         &root.join("transcripts"),
         live_session,
         crate::speech::publish_recovered_transcript,
     ) {
         log::warn!("transcript recovery scan failed: {:?}", error.kind());
-        return;
+        return Ok(());
     }
     if let Err(error) = recover_projection_directory(&root, live_session) {
         log::warn!("projection recovery scan failed: {:?}", error.kind());
     }
+    Ok(())
 }
 
 pub(super) fn recover_in_directory(

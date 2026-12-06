@@ -69,8 +69,7 @@ pub struct TurnDelta {
 
 /// Root directory for usage files (`~/.audiograph/usage/`). Creates parents.
 pub fn usage_dir() -> Result<PathBuf, String> {
-    // Fixed label: the underlying error names the data-root path.
-    crate::user_data::usage_dir().map_err(|_| "usage directory unavailable".to_string())
+    crate::user_data::usage_dir()
 }
 
 /// Path to a specific session's usage file.
@@ -503,15 +502,16 @@ mod tests {
 
     /// Issue #145: directory failures must surface a fixed label, never the
     /// data-root path (home directory, user name) or the exact migrated
-    /// totals. The data root is planted UNDER A REGULAR FILE so directory
+    /// totals. A regular file occupies the usage directory so directory
     /// creation fails with a path-bearing OS error that must not survive.
     #[test]
     fn directory_failures_expose_only_fixed_labels() {
         let _lock = USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = unique_tempdir("fixed-labels");
-        let blocker = dir.join("canary-private-blocker");
-        fs::write(&blocker, b"x").expect("write blocker file");
-        let _g = HomeGuard::set(&blocker.join("canary-private-root"));
+        let root = dir.join("canary-private-root");
+        fs::create_dir(&root).expect("create data root");
+        fs::write(root.join("usage"), b"x").expect("write blocker file");
+        let _g = HomeGuard::set(&root);
         let capture = crate::test_log_capture::ThreadLogCapture::start();
 
         let failures = [
