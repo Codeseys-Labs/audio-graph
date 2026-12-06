@@ -157,7 +157,7 @@ Both lanes read `covered` after Stop in both runs: the last job of each lane cov
 | Notes showing the anonymous label | Run 2 | Run 1 |
 |---|---:|---:|
 | At the link | 20 | 23 |
-| 30 s after the link | 0 | 0 |
+| 30 s after the second link, the one that stays | 0 | 0 |
 | At Stop + 120 s | 0 | 0 |
 | After the relaunch | 0 | 0 |
 
