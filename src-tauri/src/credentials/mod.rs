@@ -1709,6 +1709,11 @@ enum CredentialBackendMode {
 }
 
 fn credential_backend_mode() -> CredentialBackendMode {
+    // An isolated profile must never probe or mutate the desktop keychain.
+    // Invalid overrides still select files; root resolution returns the error.
+    if env::var_os(crate::storage_roots::PROFILE_DIR_ENV).is_some() {
+        return CredentialBackendMode::File;
+    }
     credential_backend_mode_from_env(credential_backend_env().as_deref())
 }
 
@@ -3457,6 +3462,24 @@ mod tests {
             std::panic::catch_unwind(|| CredentialMigrationStateBackend::with_path(&path)).is_err()
         );
         assert_eq!(std::fs::read_dir(fixture).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn isolated_profile_uses_files_even_when_the_environment_requests_keychain() {
+        crate::user_data::in_private_test_process(|| {
+            let profile = crate::storage_roots::test_root::process_root().join("profile");
+            // SAFETY: this private child runs only this test.
+            unsafe {
+                std::env::set_var(crate::storage_roots::PROFILE_DIR_ENV, &profile);
+                std::env::set_var("AUDIO_GRAPH_CREDENTIAL_BACKEND", "os_keychain");
+            }
+            assert_eq!(credential_backend_mode(), CredentialBackendMode::File);
+            assert_eq!(
+                credentials_path().unwrap(),
+                profile.join("credentials/credentials.yaml")
+            );
+        });
     }
 
     #[test]

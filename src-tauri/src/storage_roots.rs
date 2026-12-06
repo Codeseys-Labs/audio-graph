@@ -9,6 +9,7 @@
 //! | app data | `<data>/<app identifier>` | `models/`, legacy `settings.json` |
 //!
 //! In production callers that write create what they need.
+//! An explicit profile redirects every root, including recovery and webview data.
 //!
 //! In a test build the OS folders are replaced by folders under a temporary
 //! root owned by the process (see [`test_root`]), so no root can reach the
@@ -21,6 +22,7 @@ use std::path::PathBuf;
 
 /// Moves the data root and log root. Credentials, settings and app data are not affected by it.
 pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
+pub const PROFILE_DIR_ENV: &str = "AUDIOGRAPH_PROFILE_DIR";
 
 /// Why a root could not be resolved. Carries no path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,12 @@ pub enum StorageRootError {
     DataDirEmpty,
     /// `AUDIOGRAPH_DATA_DIR` is not an absolute path.
     DataDirRelative,
+    ProfileDirEmpty,
+    ProfileDirRelative,
+    #[cfg(feature = "wdio-e2e")]
+    ProfileDirRequired,
+    #[cfg(windows)]
+    WebviewProfileConflict,
     /// The OS reports no home folder.
     HomeUnavailable,
     /// The OS reports no per-user config folder.
@@ -46,6 +54,12 @@ impl StorageRootError {
         match self {
             Self::DataDirEmpty => "data_dir_empty",
             Self::DataDirRelative => "data_dir_relative",
+            Self::ProfileDirEmpty => "profile_dir_empty",
+            Self::ProfileDirRelative => "profile_dir_relative",
+            #[cfg(feature = "wdio-e2e")]
+            Self::ProfileDirRequired => "profile_dir_required",
+            #[cfg(windows)]
+            Self::WebviewProfileConflict => "webview_profile_conflict",
             Self::HomeUnavailable => "home_unavailable",
             Self::ConfigUnavailable => "config_unavailable",
             Self::DataUnavailable => "data_unavailable",
@@ -139,21 +153,49 @@ fn models_root_in(
 /// An empty or relative override is an error. Falling back to the home root or
 /// to the working directory would put sessions somewhere nobody asked for.
 fn parse_data_override(value: Option<OsString>) -> Result<Option<PathBuf>, StorageRootError> {
+    parse_override(
+        value,
+        StorageRootError::DataDirEmpty,
+        StorageRootError::DataDirRelative,
+    )
+}
+
+fn parse_override(
+    value: Option<OsString>,
+    empty: StorageRootError,
+    relative: StorageRootError,
+) -> Result<Option<PathBuf>, StorageRootError> {
     let Some(path) = value.map(PathBuf::from) else {
         return Ok(None);
     };
     if path.as_os_str().is_empty() {
-        Err(StorageRootError::DataDirEmpty)
+        Err(empty)
     } else if !path.is_absolute() {
-        Err(StorageRootError::DataDirRelative)
+        Err(relative)
     } else {
         Ok(Some(path))
     }
 }
 
+pub(crate) fn profile_root() -> Result<Option<PathBuf>, StorageRootError> {
+    let path = parse_override(
+        std::env::var_os(PROFILE_DIR_ENV),
+        StorageRootError::ProfileDirEmpty,
+        StorageRootError::ProfileDirRelative,
+    )?;
+    #[cfg(test)]
+    if let Some(path) = &path {
+        test_root::assert_owned(path);
+    }
+    Ok(path)
+}
+
 /// The data root selected by the environment, if any.
 pub(crate) fn data_override() -> Result<Option<PathBuf>, StorageRootError> {
-    let path = parse_data_override(std::env::var_os(DATA_DIR_ENV))?;
+    let path = match profile_root()? {
+        Some(profile) => Some(profile.join("data")),
+        None => parse_data_override(std::env::var_os(DATA_DIR_ENV))?,
+    };
     #[cfg(test)]
     if let Some(path) = &path {
         test_root::assert_temporary(path);
@@ -179,7 +221,10 @@ pub(crate) fn checked_data_root(path: PathBuf) -> Result<PathBuf, StorageRootErr
 
 /// The data root of an install without an override, used by recovery.
 pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
-    let path = data_root_in(base::home())?;
+    let path = match profile_root()? {
+        Some(profile) => profile.join("data"),
+        None => data_root_in(base::home())?,
+    };
     #[cfg(test)]
     test_root::assert_owned(&path);
     checked_data_root(path)
@@ -187,7 +232,10 @@ pub(crate) fn home_data_root() -> Result<PathBuf, StorageRootError> {
 
 /// Credential files.
 pub(crate) fn credential_root() -> Result<PathBuf, StorageRootError> {
-    let path = credential_root_in(base::config())?;
+    let path = match profile_root()? {
+        Some(profile) => profile.join("credentials"),
+        None => credential_root_in(base::config())?,
+    };
     #[cfg(test)]
     test_root::assert_owned(&path);
     Ok(path)
@@ -206,7 +254,10 @@ pub(crate) fn logs_root() -> Result<PathBuf, StorageRootError> {
 pub(crate) fn settings_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
-    let path = settings_root_in(base::config(), identifier(app))?;
+    let path = match profile_root()? {
+        Some(profile) => profile.join("settings"),
+        None => settings_root_in(base::config(), identifier(app))?,
+    };
     #[cfg(test)]
     test_root::assert_owned(&path);
     Ok(path)
@@ -216,7 +267,10 @@ pub(crate) fn settings_root<R: tauri::Runtime>(
 pub(crate) fn app_data_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
-    let path = app_data_root_in(base::data(), identifier(app))?;
+    let path = match profile_root()? {
+        Some(profile) => profile.join("app-data"),
+        None => app_data_root_in(base::data(), identifier(app))?,
+    };
     #[cfg(test)]
     test_root::assert_owned(&path);
     Ok(path)
@@ -775,6 +829,55 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn profile_owns_every_root_even_with_a_separate_data_override() {
+        crate::user_data::in_private_test_process(|| {
+            let profile = test_root::process_root().join("profile");
+            let app = app_named(IDENTIFIER);
+            let handle = app.handle();
+            // SAFETY: only this test runs in the child process.
+            unsafe { std::env::set_var(PROFILE_DIR_ENV, &profile) };
+            let data = profile.join("data");
+            assert_eq!(data_root().unwrap(), data);
+            assert_eq!(
+                crate::user_data::recovery_roots(),
+                std::slice::from_ref(&data)
+            );
+            assert_eq!(home_data_root().unwrap(), data);
+            assert_eq!(credential_root().unwrap(), profile.join("credentials"));
+            assert_eq!(logs_root().unwrap(), data.join("logs"));
+            assert_eq!(settings_root(handle).unwrap(), profile.join("settings"));
+            assert_eq!(app_data_root(handle).unwrap(), profile.join("app-data"));
+            assert_eq!(
+                models_root(handle).unwrap(),
+                profile.join("app-data/models")
+            );
+            std::fs::write(data.join("layout.json"), br#"{"version":2}"#).unwrap();
+            assert_eq!(data_root(), Err(StorageRootError::LayoutMarkerRefused));
+
+            for (value, error) in [
+                ("", StorageRootError::ProfileDirEmpty),
+                ("relative", StorageRootError::ProfileDirRelative),
+            ] {
+                // SAFETY: only this test runs in the child process.
+                unsafe { std::env::set_var(PROFILE_DIR_ENV, value) };
+                for result in [
+                    data_root(),
+                    home_data_root(),
+                    credential_root(),
+                    logs_root(),
+                    settings_root(handle),
+                    app_data_root(handle),
+                    models_root(handle),
+                ] {
+                    assert_eq!(result, Err(error));
+                }
+                assert!(crate::user_data::recovery_roots().is_empty());
+            }
+        });
+    }
+
+    #[test]
     fn data_override_is_absolute_or_a_closed_error() {
         let absolute = std::env::temp_dir().join("reed");
         assert_eq!(parse_data_override(None), Ok(None));
@@ -906,7 +1009,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn links_to_the_temporary_boundary_beyond_it_or_to_missing_paths_are_refused() {
-        let dir = std::env::temp_dir().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
+        let dir =
+            test_root::process_root().join(format!("audio-graph-link-{}", uuid::Uuid::new_v4()));
         let _cleanup = test_root::RemoveOnDrop(dir.clone());
         std::fs::create_dir(&dir).unwrap();
         let temporary = std::env::temp_dir().canonicalize().unwrap();
@@ -922,8 +1026,16 @@ mod tests {
             let link = dir.join("outside");
             std::os::unix::fs::symlink(outside, &link).unwrap();
             let missing = link.join(format!("missing-{}", uuid::Uuid::new_v4()));
+            assert!(link.is_dir());
+            assert!(!missing.try_exists().unwrap());
             for path in [&link, &missing] {
-                assert!(std::panic::catch_unwind(|| test_root::assert_temporary(path)).is_err());
+                assert!(!test_root::owns(path));
+                let error = std::panic::catch_unwind(|| test_root::assert_owned(path))
+                    .expect_err("a link escaping the temporary directory must be refused");
+                assert_eq!(
+                    error.downcast_ref::<&str>(),
+                    Some(&"storage_root/test_path_outside_temporary_root")
+                );
             }
         }
     }
