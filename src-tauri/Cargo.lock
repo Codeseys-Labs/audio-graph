@@ -469,6 +469,7 @@ dependencies = [
  "audio-graph-decision-contract",
  "audio-graph-decision-engine",
  "audio-graph-ipc-contract",
+ "audio-graph-provider-contract",
  "audio-graph-provider-registry",
  "audioadapter-buffers",
  "aws-config",
@@ -590,6 +591,17 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "audio-graph-provider-contract"
+version = "0.1.0-rc.1"
+dependencies = [
+ "async-trait",
+ "audio-graph-ipc-contract",
+ "serde",
+ "serde_json",
+ "tokio-util",
 ]
 
 [[package]]
