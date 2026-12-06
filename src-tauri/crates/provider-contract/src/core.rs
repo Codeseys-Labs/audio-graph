@@ -178,7 +178,7 @@ impl AuthorizedDispatch {
 }
 
 /// The sole mint for content dispatch proofs. Deferred routes, unauthorized
-/// cloud transfers and empty data classifications fail closed.
+/// cloud transfers, inconsistent transports and empty classifications fail closed.
 pub fn authorize_dispatch(
     admission: DispatchAdmission,
 ) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
@@ -193,7 +193,16 @@ pub fn authorize_dispatch(
         transport,
         data_classes,
     } = admission;
+    let transport_matches_boundary = matches!(
+        (egress, transport),
+        (EgressBoundary::LocalInProcess, RuntimeTransport::Native)
+            | (
+                EgressBoundary::LoopbackEndpoint | EgressBoundary::Cloud,
+                RuntimeTransport::Http | RuntimeTransport::Websocket | RuntimeTransport::Sdk
+            )
+    );
     if !route_enabled
+        || !transport_matches_boundary
         || (egress == EgressBoundary::Cloud && privacy_mode != PrivacyMode::ByokCloud)
         || data_classes.is_empty()
     {

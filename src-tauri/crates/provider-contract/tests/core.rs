@@ -152,6 +152,34 @@ fn local_routes_still_require_admission_but_not_cloud_privacy() {
 }
 
 #[test]
+fn dispatch_rejects_transport_boundary_mismatches() {
+    for egress in [
+        EgressBoundary::LocalInProcess,
+        EgressBoundary::LoopbackEndpoint,
+        EgressBoundary::Cloud,
+    ] {
+        for transport in [
+            RuntimeTransport::Native,
+            RuntimeTransport::Http,
+            RuntimeTransport::Websocket,
+            RuntimeTransport::Sdk,
+        ] {
+            let result = authorize_dispatch(DispatchAdmission {
+                egress,
+                transport,
+                ..cloud_admission()
+            });
+            if (egress == EgressBoundary::LocalInProcess) == (transport == RuntimeTransport::Native)
+            {
+                assert_eq!(result.unwrap().check(DataClass::Prompts), Ok(()));
+            } else {
+                assert_blocked(result.map(|_| ()), transport);
+            }
+        }
+    }
+}
+
+#[test]
 fn usage_distinguishes_reported_zero_from_unknown_and_preserves_cache_counts() {
     let usage = UsageReport {
         input_tokens: Some(100),
