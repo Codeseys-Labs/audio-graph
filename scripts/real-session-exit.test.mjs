@@ -31,10 +31,11 @@ const line = (message, ms = 0, level = "INFO") =>
 function scan(t, lines) {
     const dir = dirFor(t);
     const script = join(dir, "logscan.ts");
-    const log = join(dir, "fixture.log");
     writeFileSync(script, scanner);
-    writeFileSync(log, lines.join("\n"));
-    return bun([script, log, String(since)]);
+    // The scan takes a data root and reads the app's log inside it.
+    mkdirSync(join(dir, "logs"));
+    writeFileSync(join(dir, "logs", "audio-graph.log"), lines.join("\n"));
+    return bun([script, dir, String(since)]);
 }
 // One launch's log: the close request, the shutdown, then whatever the case adds.
 const closing = (...codes) => [line("synthetic heartbeat"), line("close.exit_requested", 1000), line("shutdown.begin", 1100),

@@ -97,13 +97,13 @@ The extractor writes only the six named files, refuses to overwrite, and refuses
 
 ## 4. Runs
 
-Close every AudioGraph window first: `run.sh` refuses to start while any `audio-graph.exe` runs, because the single-instance lock is shared with it (and until the kit's `run.sh` moves its log path to the override, another copy without `AUDIOGRAPH_DATA_DIR` would share the default log file too). If the running copy belongs to another agent's test, wait until it has been gone for a minute; never close it from here. To see whose it is:
+Close every AudioGraph window first: `run.sh` refuses to start while any `audio-graph.exe` runs, because the app's single-instance lock is shared with it. If the running copy belongs to another agent's test, wait until it has been gone for a minute; never close it from here. To see whose it is:
 
 ```bash
 powershell -NoProfile -Command "Get-Process audio-graph -ErrorAction SilentlyContinue | Select-Object Id, StartTime, Path"
 ```
 
-Only a path under this checkout's `src-tauri\target\release\` is this run's build. The check runs only at start. With `AUDIOGRAPH_DATA_DIR` set, the app writes its logs under `<data root>\logs\` rather than `%APPDATA%\audio-graph\logs\`; another copy launched mid-run with the same data root would still share and rotate that log, so the log counts in `log-*.json` would describe the wrong launch; section 7 says how to spot that.
+Only a path under this checkout's `src-tauri\target\release\` is this run's build. The check runs only at start. The log counts in `log-*.json` come from the run's own data root, which a copy launched without that data root does not write to. A copy that does use it shows as an extra archived log (section 7, "The app log").
 
 Each command is complete. Run it from the checkout root in a fresh Git Bash; set `KIT` to the path the kit step printed.
 
@@ -126,7 +126,24 @@ bash "$KIT/run.sh" reconnect-smoke # dry run of reconnect, about 20 minutes end 
 
 `reconnect-smoke` is a dry run of the mechanics of `reconnect`: the same driver steps, check i, exit grading and relaunch, so a fault in them shows up before a 25-minute run is spent on it. It is not a rehearsal. On the rehearsal audio its capture ends long before the bands the fixture's `coverage` step needs, so check c's Notes part stays `not_testable`, and `coverage` refuses the run (`run_not_full_reconnect`). It captures 11 minutes because the interface waits must all fit after the drop: the drop comes at the first sample from 3.5 min (up to 15 s later), and the waits can add up to 370 s (notice and marker 120, quick link 120, its click 10, the link 30, Undo 30, then 30 for the second link's button and 30 for the link). That ends by about 9.9 min, before the naming step's last chance 30 s before Stop (10.5 min); a 10-minute capture would not hold it. A naming or rename still due runs just before the drop and moves it later, normally by seconds. If those ran long as well, nothing is cut off: Stop is clicked only after the steps end, and the capture runs longer.
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE` and `RS_OUTPUT_ENDPOINT`. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The two reconnect modes need a test build and a Deepgram streaming route. Each requests one socket drop at the first live sample at or after its minute in the table.
+`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE`, `RS_OUTPUT_ENDPOINT`, and the two of the late re-link below. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The two reconnect modes need a test build and a Deepgram streaming route. Each requests one socket drop at the first live sample at or after its minute in the table.
+
+### Optional late re-link
+
+In a reconnect mode the driver makes the link of check i as soon as a quick link is there, about a second after the restart notice. That is before any note carries the new speaker's anonymous label, so such a run says nothing about notes after a link ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). Two variables make the link later:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `RS_RELINK_MIN_S` | link no earlier than this many seconds after the restart notice, and then only once a note shows the anonymous label | unset: the option is off |
+| `RS_RELINK_MAX_S` | link at this many seconds after the notice even if no note shows the label | `300` |
+
+Both are whole seconds with 1 <= minimum <= maximum <= 600. `run.sh` refuses them outside a reconnect mode, and refuses `RS_RELINK_MAX_S` without `RS_RELINK_MIN_S`.
+
+```bash
+RS_RELINK_MIN_S=120 bash "$KIT/run.sh" reconnect
+```
+
+Link, Undo and link again are the same, only later, and check i is graded the same. The wait delays the samples, and in `reconnect-smoke` it can push the end of the interface steps past the time Stop would have been clicked; Stop then waits for them. Section 6 describes the steps and section 7 the numbers.
 
 ### Optional non-default render endpoint
 
@@ -307,12 +324,21 @@ checkouts; a dialogue mismatch is distinct from a corrupted audio hash.
 Keep the generated audio, metadata, and run-local coverage private; do not
 commit any of them. Preserve the graded evidence until independent regrading.
 
-For fixture shutdown and chronology diagnostics, `inspect --run <run> --log
-<live-launch-log>` accepts the live launch's archived log in place, verifies its
-level counts and forced-drop marker against the kit's live log extract, and
-writes only `evidence/fixture-inspection.json`: flat and canonical row counts
-and first-final arrival-order decreases. The close of each launch is in
-`summary.json` (section 7, "Exit").
+For fixture shutdown and chronology diagnostics, `inspect --run <run>` finds the
+live launch's log in `<run>\data\logs\`, by its level counts and forced-drop
+marker against the kit's live log extract, and counts flat and canonical rows
+and first-final arrival-order decreases. It prints them and writes them to
+`evidence/fixture-inspection.json`. For a regrade, add `--read-only`: it prints
+the counts and writes nothing. `--out <file>` writes them instead to a new file
+under `%TEMP%` and outside the run folder, with nothing written into the run
+folder. The two options are not taken together (`read_only_with_out`):
+`--read-only` writes nothing anywhere. `--log` names one file of `<run>\data\logs\` and takes no file
+elsewhere. Closed refusals: `no_run_logs_folder`, `no_run_log_file`,
+`log_outside_run_data_root`, `live_log_not_scanned`, `live_log_identity_mismatch`,
+`live_log_ambiguous`, `extra_run_log` (the summary's rule on the two scans'
+archive counts, or more than one archived log in the folder now),
+`read_only_with_out`, `out_inside_run`, `out_exists`. The close of each launch is
+in `summary.json` (section 7, "Exit").
 
 A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
@@ -325,7 +351,8 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
    | Path | Holds | Leaves the machine |
    |---|---|---|
-   | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts and app logs (`logs\audio-graph.log` and archived `logs\audio-graph-<YYYYMMDD-HHMMSS>.log`) included | never |
+   | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
+   | `data\logs\` | the app's logs of this run, at its saved level | never; counted in place |
    | `download\` | the feed and the full episode while it is cut | deleted at the end |
    | `private\` | the endpoint snapshot, session and cluster identities, player PID, player stop file and progress counts (explicit route; a `.tmp` beside it if a replace failed), run-local comparison key and digest, optional corpus counts | never |
    | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
@@ -339,7 +366,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 4. **Audio.** Reuses `<kit>\audio\podcast-first-34min.mp3` if it exists and is at least the capture length plus 2 minutes long. Otherwise it fetches the feed `https://api.substack.com/feed/podcast/69345.rss` with `curl` (https only, redirects followed only to https, no cookies) into `download\`, finds the item whose guid is `substack:post:176425744` (the Dwarkesh Patel episode with Andrej Karpathy, two speakers), downloads its `audio/` enclosure, cuts the first 34 minutes to a partial file in the kit, checks that it holds the full 34 minutes (whatever the mode, since later long runs reuse it), and only then moves it into place. Any failure here ends the run as not started (section 4). E1 played the YouTube copy of the same episode, so later runs hear the same conversation but not byte-identical audio.
 5. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
 6. **Output device.** Saves the selected output endpoint's id, mute bit and volume, and the default endpoint state to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback from that endpoint, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
-7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the app log in place (section 7).
+7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the run's own app log in place (section 7).
 8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
 9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player and waits for it (default: recorded PID of an `ffplay` process; explicit: private stop file, then only an owned helper process matching that run); closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute), reads it back, and ends the optional default-state monitor, warning loudly if either fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
 
@@ -352,10 +379,10 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
-4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one it reads from the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
+4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
 5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
 6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
-7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView.
+7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView. After it, the driver records `stopCoverage`: what the app's Stop pass says about each lane (section 7, "Stop coverage per lane").
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
@@ -365,7 +392,7 @@ These steps happen at the forced reconnect, inside step 5, and again in the rela
 
 1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
 2. **Notice and marker.** Up to 120 s for the restart notice in the page and a restart marker in the live transcript. `reconnectNotice` records whether each was seen, the milliseconds from the forced reconnect, and the marker count.
-3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. Before the click the driver notes the ids of that speaker's rows after the marker (`trackedRows` is their number; the ids stay in its memory). The button is found in that speaker's card by its accessible name and clicked in one page call; if there is not exactly one enabled match for 10 s, the result is `link_gone` and the steps end. It then waits up to 30 s for **Undo** and for the tracked rows to show the name. Recorded: `trackedPresent` and `trackedNamed` (tracked rows still in the page, and those showing the name), `undoPresent`, focus (`undo`, `body` or `other`), whether the speaker's label is `anonymous` or `named`, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
+3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. With `RS_RELINK_MIN_S` set (section 4, "Optional late re-link"), the driver then waits before the click: until the minimum time since the notice has passed and at least one active note shows the anonymous label of this speaker, or until the maximum. It reads the session export about every 10 s for that, in the page, and keeps counts only. `reconnectLateLink` records `minS`, `maxS`, `waitedMs`, `sinceNoticeMs`, `notesAtLink`, `rowsAtLink` (mounted transcript rows showing that speaker's label), `linked` (whether the button was clicked) and `reason`: `note_shows_label`, `max_wait`, `notes_unreadable` (the maximum passed and the export never gave a count) or `no_notice` (nothing to wait from; it links at once). What the link tracks is read after the wait. 30 s after the click that made the link that stays (the second one, or the first if no Undo was offered), `reconnectLateLinkAfter` records how many notes still show the label (`notes`) and the time since that click (`sinceLinkMs`). Before the click the driver notes the ids of that speaker's rows after the marker (`trackedRows` is their number; the ids stay in its memory). The button is found in that speaker's card by its accessible name and clicked in one page call; if there is not exactly one enabled match for 10 s, the result is `link_gone` and the steps end. It then waits up to 30 s for **Undo** and for the tracked rows to show the name. Recorded: `trackedPresent` and `trackedNamed` (tracked rows still in the page, and those showing the name), `undoPresent`, focus (`undo`, `body` or `other`), whether the speaker's label is `anonymous` or `named`, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
 4. **Undo.** Clicks **Undo** and waits up to 30 s. Recorded: whether Undo is gone (`undoGone`), whether the linked speaker's own card is back (`cardBack`), speaker cards before and after, focus (`card`, `panel`, `body` or `other`), and the same two tracked-row counts.
 5. **Link again**, with the same quick link found the same way, so the session ends linked. Recorded: the result and the two tracked-row counts.
 6. **After the relaunch**, on the Transcript lens: presses "Show N earlier segments" until a marker is in the page (at most 25 times), then records the marker count, whether the last marker's text equals `speakerIdentity.reconnect.reviewMarker` in the checkout's `en.json` (only that equality is recorded), the rows after it that show the name, and the numbers of quick links and restart notices in the page (reported).
@@ -426,9 +453,23 @@ A check whose evidence is missing (no +120 s sample, no relaunch record or exit 
 
 Null means not measured, never zero: no jobs, no discards to take a share of, no runtime read, no log scan or no INFO lines, and no late insertion for the gap statistics. A run with no transcript has no staleness rate.
 
+**Failed jobs and tokens per lane** ([#614](https://github.com/Codeseys-Labs/audio-graph/issues/614), [#613](https://github.com/Codeseys-Labs/audio-graph/issues/613)). `projectionJobs` reads three lines of the live launch's log, `Projection job generation failed`, `Projection job apply failed` and `projection.job_tokens`. Their fields and closed codes are the app's, from [#727](https://github.com/Codeseys-Labs/audio-graph/pull/727): a build without that change writes no `projection.job_tokens` line and no cause fields. Per lane (`lanes.notes`, `lanes.graph`):
+
+- `generationFailures`: one row for each `error_code`, `phase`, `provider_code` and `status_class` seen together, with its count. `applyFailures` the same for `error_code`, `apply_cause` and `operation`. `client_refused` includes a refusal at the transport's own check before a send.
+- `jobs`: `lines` (one per job that reached generation, written when its worker ends), `byOutcome`, `calls`, `repair_calls`, `usage_reports`, and for each of the four token counts `sum`, `knownJobs` and `unknownJobs`. An `unknown` count is never added as zero; `sum` is null when no job had a number. `jobs` is null when the lane has no `projection.job_tokens` line.
+- What the app counts: `calls` are those whose request was sent (0 for a call stopped before any send; a resend inside a call is not counted again), and `repair_calls` is the repair among them. `usage_reports` includes the usage on a reply that failed for want of a choice; only the reply that ended a call is read, so after a resend the tokens need not match what was billed. A token count is `unknown` also when the provider sent a value that is not a non-negative 32-bit integer. The outcome `unfinished` is a worker that unwound before any other outcome. A job whose process exits before its worker returns has no token line: a limit of the app, not a finding of the kit.
+
+Beside the lanes, `format` is `fail` when any of these lines is not exactly its fixed form, `pass` when all are, and `not_testable` when there is none. `findings` counts such lines by line kind, lane (`unknown` when the line gave none), `finding` (`missing_field`, `field_order`, `unexpected_text` or `unlisted_value`) and field; nothing else is taken from them. `tokens` is `not_testable` when the log has no `projection.job_tokens` line, as from an older app build or a saved level without INFO, and `jobsInLog` says whether any job ran. `lines` counts the lines of each kind, rejected ones included. An older build's failure lines lack fields, so they read as `missing_field`. No rule across fields is checked. All of it is reported and never part of a check. `projectionJobs` is null without a counted log; the relaunch's reading is in `checks.h.logRelaunch.projectionJobs`.
+
 **Projection coverage latency.** `coverageLatency` comes from the live launch's `projection.coverage_latency lane=<notes|graph> key=<integer> ...` lines, one per accepted projection patch (the app change is [#683](https://github.com/Codeseys-Labs/audio-graph/pull/683)). For each lane it holds `lines` and, for every key found, the count, minimum, median, 90th percentile (nearest rank) and maximum. The kit does not list the keys, so an added or renamed field appears under its own name. `malformed` counts lines with the marker but another lane, or anything that is not one `key=<non-negative integer>` per key after the lane; nothing from such a line is read. `coverageLatency` is null when the log has no such line (an app build without it, or no INFO lines), and a lane is null when it has no well-formed line. It is reported and never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set (here `<run>\data`), the app writes `<run>\data\logs\audio-graph.log` at its saved level (trace on the E1 machine, which can include provider payload fragments) and archives it on the next launch with the same data root to `<run>\data\logs\audio-graph-<YYYYMMDD-HHMMSS>.log`, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR`, the app writes `%APPDATA%\audio-graph\logs\audio-graph.log` as before. (The kit scripts in the appendix still point `LOG` at `%APPDATA%\audio-graph\logs\audio-graph.log` until a follow-up task updates `run.sh` to scan `<run>\data\logs\audio-graph.log`.) The run never copies the log. `logscan.ts` reads it in place right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where present; closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO. It refuses a log that starts before the phase, but it cannot tell this run's launch from another copy started during the phase on the same data root. After the run, check that `<run>\data\logs\` holds only the live phase's archived log and the relaunch's active `audio-graph.log` (one archived log per run, since the fresh run directory starts empty, and `%APPDATA%\audio-graph\logs\` stays untouched). Extra archived logs mean another copy launched on the same data root during the run; treat `logLive`, `logRelaunch` and check h's log part as not testable for that run.
+**Stop coverage per lane.** `stopCoverage` comes from the scheduler snapshot the app saves in the run's data root (`data\projections\<session>.scheduler_queue.json`, field `stop_coverage`), read after the last sample after Stop. `result` is `read`, `no_snapshot`, `no_stop_pass` (the app ran none), `unreadable` or `no_session`. With `read`, `notes` and `graph` each hold the app's word: `covered`, `job_failed`, `deadline_exceeded`, `superseded` or `pending` (not settled when read); `unknown` is a word the kit does not know. Reported, never graded. `stopCoverage` is null when the live phase never got that far.
+
+**Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
+
+**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+
+**Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0). `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
 ### Exit
 
@@ -480,7 +521,7 @@ jq -c 'select(.kind=="nameResult")' "$M"
 - `real_root_unchanged` is `true`.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
-Left on the machine by design: the run directory (data root including its `logs\` folder, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, the app writes no log files into `%APPDATA%\audio-graph\logs\`. Delete the run directory when its report is merged; it holds the session's transcript. Delete the kit directory, and with it the cached audio, when no more runs need it.
+Left on the machine by design: the run directory (data root with the run's app logs, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, a build that logs under the data root writes no log files into `%APPDATA%\audio-graph\logs\`. A build from before [#724](https://github.com/Codeseys-Labs/audio-graph/pull/724) leaves the run's log in that default folder, where deleting the run directory does not remove it. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
 
 ## 9. Changes since E1
 
@@ -499,6 +540,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
 - Up to 2026-12-05 the kit clicked Start 3 s after launching the player, kept capturing with no first transcript, and sampled `capture` and `pipeline` stage counts that are always zero. One run captured for 25 minutes from a hung player. Now the explicit route requires progress, a missing first transcript ends the live phase, and those two counts are gone.
 - Up to 2026-12-05 the kit counted three shutdown INFO templates and graded no part of the close, and had no check i. Now it counts the app's exit codes, check g fails on an unclean close, and a `reconnect` run drives the restart notice and one re-link.
+- Up to the Goal 4 rehearsal of 2026-12-05 the kit scanned the log under `%APPDATA%`, did not count the holdback and Stop codes, filed failed jobs under no lane (the app has named it `lane=` since [#671](https://github.com/Codeseys-Labs/audio-graph/pull/671)), read no cause or token count of a job, recorded no Stop coverage per lane, and always linked at once. `inspect` always wrote into the run folder. Now the log is the run's own, and a run of an app build that does not log there has no log evidence.
 
 ## Offline kit tests
 
@@ -537,6 +579,7 @@ The extractor in section 3 writes each block below to the kit directory under th
 #   bash "$KIT/run.sh" reconnect   long capture with a forced Deepgram reconnect
 #   bash "$KIT/run.sh" reconnect-smoke   11-minute dry run of reconnect
 # Optional: RS_MUTE=0 keeps the output unmuted (volume 5 %) during the run.
+#   RS_RELINK_MIN_S=<s> [RS_RELINK_MAX_S=<s>]  make a reconnect mode's link late
 set -Eeuo pipefail
 
 MODE=${1:-}
@@ -570,8 +613,22 @@ inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
 [[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
-  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE || "$v" == RS_OUTPUT_ENDPOINT ]] || die "$v is set; the run derives every path itself, unset it"
+  [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE || "$v" == RS_OUTPUT_ENDPOINT || "$v" == RS_RELINK_MIN_S || "$v" == RS_RELINK_MAX_S ]] \
+    || die "$v is set; the run derives every path itself, unset it"
 done
+# The late re-link of the reconnect modes: both times are seconds since the
+# restart notice. Unset (the default), the link is made at once.
+RS_RELINK_MIN_S=${RS_RELINK_MIN_S-}
+RS_RELINK_MAX_S=${RS_RELINK_MAX_S-}
+if [[ -n "$RS_RELINK_MIN_S" ]]; then
+  RS_RELINK_MAX_S=${RS_RELINK_MAX_S:-300}
+  [[ "$MODE" == reconnect || "$MODE" == reconnect-smoke ]] || die "RS_RELINK_MIN_S is for a reconnect mode"
+  [[ "$RS_RELINK_MIN_S" =~ ^[1-9][0-9]{0,2}$ && "$RS_RELINK_MAX_S" =~ ^[1-9][0-9]{0,2}$ ]] \
+    && (( RS_RELINK_MIN_S <= RS_RELINK_MAX_S && RS_RELINK_MAX_S <= 600 )) \
+    || die "RS_RELINK_MIN_S and RS_RELINK_MAX_S are whole seconds, 1 <= minimum <= maximum <= 600"
+else
+  [[ -z "$RS_RELINK_MAX_S" ]] || die "RS_RELINK_MAX_S needs RS_RELINK_MIN_S"
+fi
 RS_MUTE=${RS_MUTE:-1}
 [[ "$RS_MUTE" == 0 || "$RS_MUTE" == 1 ]] || die "RS_MUTE must be 0 or 1"
 RS_AUDIO_SOURCE=${RS_AUDIO_SOURCE:-podcast}
@@ -602,7 +659,7 @@ APP="$CHECKOUT/src-tauri/target/release/audio-graph.exe"
 [[ -f "$APP" ]] || die "build the app first (runbook section 2)"
 APPW=$(cygpath -w -l "$APP")
 [[ "$(ps1 '@(Get-Process audio-graph -ErrorAction SilentlyContinue).Count')" == 0 ]] \
-  || die "an audio-graph process is running; close it (it shares the log file and the single-instance lock)"
+  || die "an audio-graph process is running; close it (it shares the single-instance lock)"
 TEMPW=$(ps1 '[IO.Path]::GetTempPath()')
 [[ -n "$TEMPW" ]] || die "could not resolve %TEMP%"
 TEMPU=$(cygpath -u "$TEMPW")
@@ -611,7 +668,6 @@ inside "$TEMPU" "$CHECKOUT" && die "%TEMP% is inside the checkout"
 PROFILEW=$(ps1 "[Environment]::GetFolderPath('UserProfile')")
 REAL_ROOT="$(cygpath -u "$PROFILEW")/.audiograph"
 APPDATAU=$(cygpath -u "$(ps1 "[Environment]::GetFolderPath('ApplicationData')")")
-LOG="$APPDATAU/audio-graph/logs/audio-graph.log"
 if [[ "$MODE" == preflight ]]; then
   note "preflight passed: checkout $CHECKOUT, temp $TEMPW, app present, no app running"
   exit 0
@@ -869,6 +925,7 @@ run_phase() {
     RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
     RS_PYTHON="$(cygpath -w "$PY")" RS_AUDIO_PY="$KITW\\audio.py" RS_PLAYER_STOP="$PLAYER_STOP" \
     RS_FORCE_RECONNECT_AT_MIN="$FORCE_RECONNECT_AT_MIN" \
+    RS_RELINK_MIN_S="$RS_RELINK_MIN_S" RS_RELINK_MAX_S="$RS_RELINK_MAX_S" \
     bunx wdio run "$(cygpath -w "$DRV/wdio.conf.ts")" > "$EV/wdio-$phase.log" 2>&1
   status=$?
   set -e
@@ -882,14 +939,14 @@ echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.j
   [[ "$SPECIFIC_OUTPUT" == true ]] && DEFAULT_STATUS=$same_status
   note "the default output device or its guarded state changed during the run"
 }
-bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
+bun "$KITW\\logscan.ts" "$DATAW" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
 
 # ── Phase 2: relaunch on the same data root, read the stored session ───────
 phase_done live || die "live phase did not finish (wdio exit $WDIO_LIVE); relaunch skipped, see $EV/wdio-live.log"
 RELAUNCH_START_MS=$(( $(date +%s) * 1000 ))
 WDIO_RELAUNCH=$(run_phase relaunch)
 echo "{\"phase\":\"relaunch\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.jsonl"
-bun "$KITW\\logscan.ts" "$(cygpath -w "$LOG")" "$RELAUNCH_START_MS" > "$EV/log-relaunch.json" || { rm -f "$EV/log-relaunch.json"; note "LOG SCAN FAILED for the relaunch phase"; }
+bun "$KITW\\logscan.ts" "$DATAW" "$RELAUNCH_START_MS" > "$EV/log-relaunch.json" || { rm -f "$EV/log-relaunch.json"; note "LOG SCAN FAILED for the relaunch phase"; }
 ```
 
 <!-- kit: audio.py -->
@@ -1588,8 +1645,10 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
 
 interface ClusterRef { provider: string; timeline_id: string; speaker_id: string }
 interface RenameTarget { slot: number; cluster: ClusterRef }
-/** `linked` is the panel's cluster key of the speaker check i linked, if any. */
-interface NotesProbeArgs { sessionId: string; labels: string[]; targets: RenameTarget[]; key: number[]; linked?: string | null }
+/** `linked` is the panel's cluster key of the speaker check i linked, if any.
+ * `countOnly` is for the counts during capture: only the export is read.
+ */
+interface NotesProbeArgs { sessionId: string; labels: string[]; targets: RenameTarget[]; key: number[]; linked?: string | null; countOnly?: boolean }
 
 // This function is serialized by WebdriverIO. All content and join keys stay in the page.
 async function collectNotesEvidence({ core }: { core: { invoke: (...args: any[]) => Promise<any> } }, a: NotesProbeArgs) {
@@ -1604,7 +1663,7 @@ async function collectNotesEvidence({ core }: { core: { invoke: (...args: any[])
   if (bundle?.session_id !== a.sessionId || !Array.isArray(bundle.diarization_events)) {
     return { evidence: unavailable, digest: null };
   }
-  const artifact = await core.invoke("load_session_notes_artifacts_cmd", args).catch(() => null);
+  const artifact = a.countOnly ? null : await core.invoke("load_session_notes_artifacts_cmd", args).catch(() => null);
   const sameNotes = artifact != null && !artifact.basis_unavailable &&
     artifact.notes?.last_sequence === bundle.notes?.last_sequence;
   const labels = sameNotes ? artifact.speaker_labels ?? {} : null;
@@ -2052,14 +2111,16 @@ async function playerAdvancing(launchedAt: number) {
   let baseline: number | null = null; let frames: number | null = null;
   for (;;) {
     assertPlayerAlive();
-    frames = readProgress()?.frames ?? frames;
     const waited = Date.now() - launchedAt;
-    // The baseline is read at or after the 3 s mark, and only a later, higher
-    // count passes. A baseline from before the mark would let the last write of
-    // a player that then froze pass.
-    if (waited >= 3000 && frames !== null && frames > 0) {
-      if (baseline !== null && frames > baseline) return { advancing: true, frames };
-      baseline ??= frames;
+    const read = readProgress()?.frames ?? null;
+    frames = read ?? frames;
+    // The baseline comes from a read that succeeded at or after the 3 s mark,
+    // and only a later, higher count passes. A count kept from before the mark
+    // (when that read fails) would let the last write of a player that then
+    // froze pass.
+    if (waited >= 3000 && read !== null && read > 0) {
+      if (baseline !== null && read > baseline) return { advancing: true, frames };
+      baseline ??= read;
     }
     if (waited >= 8000) return { advancing: false, frames };
     await playerPause(250);
@@ -2418,8 +2479,48 @@ async function renameForReconnect(sessionId: string): Promise<{ result: string; 
   return saved ? { result: "done", name: KIT_NAME, by: "kit_name" } : none("refused");
 }
 
+/** The late re-link (RS_RELINK_MIN_S). Null: off, and the link is made at once. */
+function lateRelink(): { minS: number; maxS: number } | null {
+  const minS = Number(process.env.RS_RELINK_MIN_S || 0);
+  return minS > 0 ? { minS, maxS: Math.max(minS, Number(process.env.RS_RELINK_MAX_S || 300)) } : null;
+}
+/** Active notes that show the anonymous label of the speaker with this cluster
+ * key. Null: the export could not be read, or it has no label for that speaker.
+ */
+async function notesShowingLabelOf(sessionId: string, key: string): Promise<number | null> {
+  try {
+    const { evidence } = await browser.tauri.execute(collectNotesEvidence,
+      { sessionId, labels: LABELS, targets: [], key: [], linked: key, countOnly: true });
+    const n = (evidence as { notesShowingLinkedLabel?: unknown }).notesShowingLinkedLabel;
+    return typeof n === "number" ? n : null;
+  } catch {
+    return null;
+  }
+}
+/** Wait until the minimum time since the notice has passed and a note shows the
+ * speaker's anonymous label, or until the maximum time since the notice. The
+ * notes are read about every 10 s, and once at each of the two times.
+ */
+async function waitForNoteWithLabel(sessionId: string, key: string, noticeAt: number, late: { minS: number; maxS: number }) {
+  const began = Date.now();
+  const minAt = noticeAt + late.minS * 1000;
+  const maxAt = noticeAt + late.maxS * 1000;
+  let read = false;
+  for (;;) {
+    assertPlayerAlive();
+    const notes = await notesShowingLabelOf(sessionId, key);
+    read ||= notes !== null;
+    const now = Date.now();
+    const done = (reason: string) => ({ reason, waitedMs: now - began, notes });
+    if (now >= minAt && (notes ?? 0) > 0) return done("note_shows_label");
+    if (now >= maxAt) return done(read ? "max_wait" : "notes_unreadable");
+    const next = Math.min(now + 10000, now < minAt ? minAt : maxAt);
+    await playerPause(Math.max(0, next - now));
+  }
+}
+
 /** Steps after the forced reconnect. Each wait is bounded; each result is recorded. */
-async function relinkThroughInterface(name: string | null, forcedAt: number, step: (name: string) => void): Promise<void> {
+async function relinkThroughInterface(name: string | null, forcedAt: number, step: (name: string) => void, sessionId: string): Promise<void> {
   step("notice");
   // The notice and the links are in the panel: without it there is nothing to wait for.
   if (!(await openIdentityPanel())) {
@@ -2427,12 +2528,16 @@ async function relinkThroughInterface(name: string | null, forcedAt: number, ste
     return;
   }
   let noticeMs: number | null = null;
+  let noticeAt: number | null = null;
   let markerMs: number | null = null;
   let markers = 0;
   await waitFor(async () => {
     const { notice } = await identityState();
     markers = aroundMarker(await transcriptItems(LIVE_LOG)).markers;
-    if (notice) noticeMs ??= Date.now() - forcedAt;
+    if (notice) {
+      noticeAt ??= Date.now();
+      noticeMs ??= noticeAt - forcedAt;
+    }
     if (markers > 0) markerMs ??= Date.now() - forcedAt;
     return noticeMs !== null && markerMs !== null;
   }, Math.max(0, forcedAt + 120000 - Date.now()), 1000);
@@ -2459,6 +2564,24 @@ async function relinkThroughInterface(name: string | null, forcedAt: number, ste
     record("reconnectLink", { result: "no_quick_link" });
     return;
   }
+  // The late re-link: the same link, only later. Everything read for it below is
+  // read after the wait.
+  const late = lateRelink();
+  let lateRow: Record<string, unknown> | null = null;
+  if (late) {
+    const waited = noticeAt === null ? { reason: "no_notice", waitedMs: 0, notes: null }
+      : await waitForNoteWithLabel(sessionId, chosen.key, noticeAt, late);
+    items = await transcriptItems(LIVE_LOG);
+    lateRow = {
+      minS: late.minS,
+      maxS: late.maxS,
+      reason: waited.reason,
+      waitedMs: waited.waitedMs,
+      notesAtLink: noticeAt === null ? await notesShowingLabelOf(sessionId, chosen.key) : waited.notes,
+      rowsAtLink: labelled(items.filter((item) => !item.marker), chosen.speaker),
+      sinceNoticeMs: noticeAt === null ? null : Date.now() - noticeAt,
+    };
+  }
   const around = aroundMarker(items);
   const witness = around.before.filter((row) => row.label === name).at(-1)?.id ?? null;
   // The rows this link is about, taken before the click: the chosen speaker's
@@ -2469,12 +2592,22 @@ async function relinkThroughInterface(name: string | null, forcedAt: number, ste
     labelCategory: /^Speaker \d+$/.test(chosen.speaker) ? "anonymous" : "named",
     trackedRows: tracked.length,
   };
-  if (!(await pressOnCard(chosen.key, chosen.accessible))) {
+  const pressed = await pressOnCard(chosen.key, chosen.accessible);
+  if (lateRow) record("reconnectLateLink", { ...lateRow, linked: pressed });
+  if (!pressed) {
     record("reconnectLink", { result: "link_gone" });
     return;
   }
+  const linkedAt = Date.now();
   // Check c reads how often a note still shows this speaker's old label.
   writeState({ linkedCluster: chosen.key });
+  // 30 s after the click that made the link that stays, read the notes once more.
+  const countAfterLink = async (since: number) => {
+    if (!late) return;
+    await playerPause(Math.max(0, since + 30000 - Date.now()));
+    const notes = await notesShowingLabelOf(sessionId, chosen.key);
+    record("reconnectLateLinkAfter", { notes, sinceLinkMs: Date.now() - since });
+  };
   let state = await identityState();
   let rows = trackedState(items, tracked, name);
   const follow = async () => {
@@ -2492,7 +2625,10 @@ async function relinkThroughInterface(name: string | null, forcedAt: number, ste
     focusAfterLink: ["undo", "body"].includes(state.focus) ? state.focus : "other",
     beforeMarkerKept: stillShows(items, witness, name),
   });
-  if (!state.undo) return;
+  if (!state.undo) {
+    await countAfterLink(linkedAt);
+    return;
+  }
 
   step("undo");
   const cardsBefore = state.cards;
@@ -2514,10 +2650,13 @@ async function relinkThroughInterface(name: string | null, forcedAt: number, ste
   if (!(await pressOnCard(chosen.key, chosen.accessible, 30000))) {
     await follow();
     record("reconnectRelink", { result: "no_quick_link", ...rows });
+    // The link was taken back and not made again: nothing to count after it.
     return;
   }
+  const relinkedAt = Date.now();
   await waitFor(async () => (await follow(), state.undo && !state.busy && named()), 30000, 500);
   record("reconnectRelink", { result: state.undo ? "done" : "undo_missing", ...rows });
+  await countAfterLink(relinkedAt);
 }
 
 /** Run one interface step. It never costs the capture; a player failure still ends it. */
@@ -2562,6 +2701,31 @@ async function reviewRestart(name: string | null): Promise<void> {
     presses,
     ...page,
   });
+}
+
+/** What the app's own Stop pass says about each lane, from the scheduler
+ * snapshot it saves in the run's data root (`stop_coverage`, notes then graph).
+ * Only the two closed words leave the file.
+ */
+function stopCoverage(sessionId: string): { result: string; notes: string | null; graph: string | null } {
+  const none = (result: string) => ({ result, notes: null, graph: null });
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return none("no_session");
+  let text: string;
+  try {
+    text = readFileSync(join(required("RS_DATA"), "projections", `${sessionId}.scheduler_queue.json`), "utf-8");
+  } catch {
+    return none("no_snapshot");
+  }
+  try {
+    const lanes = (JSON.parse(text) as { stop_coverage?: unknown }).stop_coverage;
+    if (lanes === undefined || lanes === null) return none("no_stop_pass");
+    if (!Array.isArray(lanes) || lanes.length !== 2) return none("unreadable");
+    const [notes, graph] = lanes.map((v) =>
+      ["pending", "covered", "job_failed", "deadline_exceeded", "superseded"].includes(v) ? (v as string) : "unknown");
+    return { result: "read", notes, graph };
+  } catch {
+    return none("unreadable");
+  }
 }
 
 describe(`real session (${PHASE})`, () => {
@@ -2682,7 +2846,7 @@ describe(`real session (${PHASE})`, () => {
           // When it was forced, not when this loop turn began: the rename took time.
           record("forcedReconnect", { accepted, sinceStartS: (forcedAt - startAt) / 1000 });
           if (accepted) {
-            await interfaceStep("notice", (step) => relinkThroughInterface(renamed?.name ?? null, forcedAt, step));
+            await interfaceStep("notice", (step) => relinkThroughInterface(renamed?.name ?? null, forcedAt, step, sessionId));
           }
         }
         // Wait for a second speaker until 30 s before Stop; giving up earlier made short runs untestable.
@@ -2717,6 +2881,7 @@ describe(`real session (${PHASE})`, () => {
         const notesSpeakerRefs = waitS === 120 ? await notesEvidence(sessionId) : undefined;
         record("sample", { stage: `post-stop+${waitS}s`, ...s, notesSpeakerRefs });
       }
+      record("stopCoverage", stopCoverage(sessionId));
       await reviewLenses(sessionId);
       record("done");
     });
@@ -2743,21 +2908,93 @@ describe(`real session (${PHASE})`, () => {
 <!-- kit: logscan.ts -->
 ```ts
 /**
- * Count the app log in place (#605): levels, WARN/ERROR by target and known
+ * Count the app log of one run (#605): levels, WARN/ERROR by target and known
  * message template, closed codes, ASR reconnects, whether audio reached the
  * pipeline, stale projection discards (#665) and the numbers of the
  * projection coverage-latency lines. Message bodies are never
  * printed; a WARN or ERROR whose message matches no template counts as
- * "unlisted" under its target.
- *   bun logscan.ts <log path> <run start, epoch ms>
+ * "unlisted" under its target. It reads the log in the run's own data root and
+ * no other; when that log cannot be counted it prints {"unavailable": reason}.
+ *   bun logscan.ts <run data root> <phase start, epoch ms>
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { join, relative } from "node:path";
 
-const [path, since] = process.argv.slice(2);
-if (!path || !since) {
-  console.error("usage: bun logscan.ts <log> <since-ms>");
+const [dataRoot, since] = process.argv.slice(2);
+if (!dataRoot || !since) {
+  console.error("usage: bun logscan.ts <run data root> <since-ms>");
   process.exit(64);
 }
+// Where the app writes its log under its data root when AUDIOGRAPH_DATA_DIR is
+// set. The names are the app's, and this scan is where they are matched.
+const LOG_FOLDER = "logs";
+const LOG_NAME = "audio-graph.log";
+// A launch renames the log it finds to this. Counted, never read.
+const ARCHIVED_LOG = /^audio-graph-\d{8}-\d{6}\.log$/;
+// The logs earlier launches left on this data root; null when not counted.
+let archivedLogs: number | null = null;
+/** No evidence, with a closed reason. The summary reads it as no log scan. */
+function unavailable(reason: string): never {
+  console.log(JSON.stringify({ unavailable: reason, archivedLogs }));
+  console.error(`log scan: not available (${reason})`);
+  process.exit(0);
+}
+function runLog(): string {
+  const folder = join(dataRoot, LOG_FOLDER);
+  // An app build that logs outside its data root leaves no such folder. The kit
+  // does not look for its log anywhere else.
+  if (!existsSync(folder)) unavailable("no_run_logs_folder");
+  const countNow = () => readdirSync(folder).filter((name) => ARCHIVED_LOG.test(name)).length;
+  // Every refusal once the folder has been counted counts it again: a launch
+  // since then has moved the log aside. The reason stays the one found, and a
+  // count that cannot be taken again stays as it was.
+  const refuse = (reason: string): never => {
+    if (archivedLogs !== null) {
+      try {
+        archivedLogs = countNow();
+      } catch {}
+    }
+    unavailable(reason);
+  };
+  // Where a path really lies, as it reads from `base`. A path that cannot be
+  // resolved is a closed reason: the error would name a local path.
+  const resolved = (path: string): string => {
+    try {
+      return realpathSync(path);
+    } catch {
+      refuse("run_log_unreadable");
+    }
+  };
+  const liesAt = (base: string, path: string) => relative(base, path).replaceAll("\\", "/").toLowerCase();
+  // The folder must be the data root's own before anything in it is looked at,
+  // a count of its archived logs included.
+  const root = resolved(dataRoot);
+  const real = resolved(folder);
+  if (liesAt(root, real) !== LOG_FOLDER) unavailable("log_outside_run_data_root");
+  const countArchived = () => {
+    try {
+      archivedLogs = countNow();
+    } catch {
+      unavailable("run_log_unreadable");
+    }
+  };
+  countArchived();
+  const path = join(folder, LOG_NAME);
+  if (!existsSync(path)) refuse("no_run_log_file");
+  // Nor may the log be a link that leads elsewhere.
+  if (liesAt(real, resolved(path)) !== LOG_NAME) refuse("log_outside_run_data_root");
+  let text = "";
+  try {
+    text = readFileSync(path, "utf-8");
+  } catch {
+    refuse("run_log_unreadable");
+  }
+  // Counted again after the read: a launch since the first count has moved the
+  // log aside, and what was read may be that launch's.
+  countArchived();
+  return text;
+}
+const content = runLog();
 const TEMPLATES: [string, RegExp][] = [
   ["projection_apply_failed", /^Projection job apply failed/],
   ["projection_generation_failed", /^Projection job generation failed/],
@@ -2801,6 +3038,20 @@ const EXIT_CODES = [
   "shutdown.capture_ledger_failed",
   "capture_stop.transcript_tail_unconfirmed",
 ];
+// The closed codes the app logs for its projection holdback and Stop, from
+// src-tauri/src. A line is one code, whole. `projection_dispatch.stopped` is
+// logged at DEBUG, so a saved level of INFO hides it.
+const PROJECTION_CODES = [
+  "projection_stop.waiting_for_transcript_tail",
+  "projection_stop.transcript_tail_unconfirmed",
+  "projection_stop.policy_refused",
+  "projection_stop.superseded",
+  "projection_capture.coverage_unverified",
+  "projection_observation.clock_spawn_failed",
+  "projection_dispatch.stopped",
+];
+const projectionCodes: Record<string, number> = Object.fromEntries(PROJECTION_CODES.map((code) => [code, 0]));
+let unknownProjectionCodes = 0;
 const STEP_CODE = new RegExp(`^shutdown\\.(${EXIT_STEPS.join("|")})\\.(${STEP_OUTCOMES.join("|")})$`);
 const ROWS_UNWRITTEN = /^shutdown\.transcript_rows_unwritten count=(\d{1,15})$/;
 const exitCodes: Record<string, number> = {};
@@ -2881,6 +3132,139 @@ const latencyLane = ({ lines, keys }: { lines: number; keys: Map<string, number[
   lines,
   keys: Object.fromEntries([...keys].sort(([x], [y]) => x.localeCompare(y)).map(([key, values]) => [key, rankStats(values)])),
 };
+// What a failed Notes or Graph job says it failed on, and what each job spent
+// (#614, #613). Three lines, each a fixed list of `key=value` fields in a fixed
+// order. A line is read whole or not at all: one that is not exactly that is
+// counted under a finding code, and nothing else is taken from it.
+const LANES = ["notes", "graph"];
+const GENERATION_CAUSES = ["route_refused", "client_unavailable", "client_refused", "request_build_failed",
+  "prompt_build_failed", "provider_call_failed", "local_engine_failed", "completion_truncated", "completion_refused",
+  "completion_failed", "completion_transport_lost", "repair_prompt_failed", "repair_exhausted", "draft_unusable",
+  "executor_unavailable", "executor_mismatch"];
+const CALL_PHASES = ["draft", "repair", "none"];
+const PROVIDER_CODES = ["rate_limited", "network_unreachable", "timeout", "provider_unavailable", "protocol_error",
+  "invalid_response", "request_rejected", "credential_rejected", "credential_expired", "permission_denied",
+  "invalid_configuration", "capacity_exhausted", "policy_blocked", "unsupported", "cancelled", "internal",
+  "credential_store", "none"];
+const STATUS_CLASSES = ["redirect", "client_error", "server_error", "none"];
+const APPLY_CODES = ["patch_apply_failed", "rotation_in_progress", "session_mismatch", "patch_basis_mismatch",
+  "save_notes_failed", "save_graph_failed", "projection_save_confirmation_pending", "projection_storage_full",
+  "projection_invalid_history", "projection_commit_refused", "projection_uncommitted_attempt",
+  "projection_write_failed", "event_writer_unavailable", "event_enqueue_failed", "session_changed_during_apply"];
+const APPLY_CAUSES = ["wrong_kind", "stale_sequence", "graph_operation_in_notes_patch", "note_operation_in_graph_patch",
+  "unsupported_operation", "missing_edge_endpoint", "missing_graph_node", "missing_graph_edge",
+  "invalid_edge_weight_delta", "merge_into_self", "split_too_few_nodes", "split_reuses_node_id", "invalid_split",
+  "missing_note_to_reorder", "missing_reorder_anchor", "missing_note", "missing_note_block",
+  "note_text_anchor_missing", "note_text_anchor_ambiguous", "none"];
+const APPLY_OPERATIONS = ["upsert_graph_edge", "invalidate_graph_node", "invalidate_graph_edge", "strengthen_graph_edge",
+  "weaken_graph_edge", "merge_graph_nodes", "split_graph_node", "reorder_note", "upsert_note_block", "invalidate_note",
+  "invalidate_note_block", "replace_note_text", "other", "none"];
+const JOB_OUTCOMES = ["accepted", "superseded", "stale_before_prompt", "stale_at_apply", "generation_failed", "apply_failed", "unfinished"];
+const TOKEN_COUNTS = ["input_tokens", "output_tokens", "total_tokens", "cached_input_tokens"];
+const CALL_COUNTS = ["calls", "repair_calls", "usage_reports"];
+type FieldRule = [string, string[] | "count" | "count_or_unknown"];
+type JobLine = "generation" | "apply" | "tokens";
+const JOB_LINES: { line: JobLine; mark: string; fields: FieldRule[] }[] = [
+  { line: "generation", mark: "Projection job generation failed", fields: [["lane", LANES],
+    ["error_code", GENERATION_CAUSES], ["phase", CALL_PHASES], ["provider_code", PROVIDER_CODES],
+    ["status_class", STATUS_CLASSES]] },
+  { line: "apply", mark: "Projection job apply failed", fields: [["lane", LANES], ["error_code", APPLY_CODES],
+    ["apply_cause", APPLY_CAUSES], ["operation", APPLY_OPERATIONS]] },
+  { line: "tokens", mark: "projection.job_tokens", fields: [["lane", LANES], ["outcome", JOB_OUTCOMES],
+    ...CALL_COUNTS.map((name): FieldRule => [name, "count"]),
+    ...TOKEN_COUNTS.map((name): FieldRule => [name, "count_or_unknown"])] },
+];
+// Any line that shows a projection job ran, in this build's form or an older one.
+const JOB_EVIDENCE = /^(Projection job |projection\.job_tokens|projection\.coverage_latency |Projection stale discard )/;
+const COUNT = /^(0|[1-9]\d{0,14})$/;
+const jobLines: Record<JobLine, number> = { generation: 0, apply: 0, tokens: 0 };
+let jobsInLog = false;
+const jobFindings = new Map<string, number>();
+const generationRows = new Map<string, number>();
+const applyRows = new Map<string, number>();
+const jobTotals = Object.fromEntries(LANES.map((lane) => [lane, {
+  lines: 0,
+  byOutcome: Object.fromEntries(JOB_OUTCOMES.map((outcome) => [outcome, 0])),
+  calls: Object.fromEntries(CALL_COUNTS.map((name) => [name, 0])),
+  tokens: Object.fromEntries(TOKEN_COUNTS.map((name) => [name, { sum: 0, knownJobs: 0, unknownJobs: 0 }])),
+}]));
+/** The first way the fields are not the fixed ones, as [finding, field], or null. */
+function jobFinding(pairs: [string, string][], rules: FieldRule[]): [string, string] | null {
+  const names = pairs.map(([name]) => name);
+  const missing = rules.find(([name]) => !names.includes(name));
+  if (missing) return ["missing_field", missing[0]];
+  // Anything beside the fixed fields: an added or repeated field, or loose text.
+  if (pairs.length !== rules.length) return ["unexpected_text", "none"];
+  const moved = rules.find(([name], i) => names[i] !== name);
+  if (moved) return ["field_order", moved[0]];
+  const unlisted = rules.find(([, rule], i) => {
+    const value = pairs[i][1];
+    if (rule === "count") return !COUNT.test(value);
+    if (rule === "count_or_unknown") return value !== "unknown" && !COUNT.test(value);
+    return !rule.includes(value);
+  });
+  return unlisted ? ["unlisted_value", unlisted[0]] : null;
+}
+function countJobLine(msg: string) {
+  const known = JOB_LINES.find(({ mark }) => msg.startsWith(mark));
+  if (!known) return;
+  const { line, mark, fields } = known;
+  jobLines[line] += 1;
+  const rest = msg.slice(mark.length);
+  const pairs = rest.split(" ").slice(1).map((entry): [string, string] => {
+    const at = entry.indexOf("=");
+    return at < 0 ? ["", entry] : [entry.slice(0, at), entry.slice(at + 1)];
+  });
+  const finding = rest.startsWith(" ") || rest === "" ? jobFinding(pairs, fields) : ["unexpected_text", "none"];
+  if (finding) {
+    const lane = pairs.find(([name]) => name === "lane")?.[1] ?? "";
+    const key = [line, LANES.includes(lane) ? lane : "unknown", ...finding].join(" ");
+    jobFindings.set(key, (jobFindings.get(key) ?? 0) + 1);
+    return;
+  }
+  const values = pairs.map(([, value]) => value);
+  if (line !== "tokens") {
+    const rows = line === "generation" ? generationRows : applyRows;
+    const key = values.join(" ");
+    rows.set(key, (rows.get(key) ?? 0) + 1);
+    return;
+  }
+  const [lane, outcome] = values;
+  const total = jobTotals[lane];
+  total.lines += 1;
+  total.byOutcome[outcome] += 1;
+  fields.forEach(([name], i) => {
+    if (CALL_COUNTS.includes(name)) total.calls[name] += Number(values[i]);
+    if (!TOKEN_COUNTS.includes(name)) return;
+    // An unknown count is counted as a job without one, never as zero tokens.
+    if (values[i] === "unknown") total.tokens[name].unknownJobs += 1;
+    else {
+      total.tokens[name].knownJobs += 1;
+      total.tokens[name].sum += Number(values[i]);
+    }
+  });
+}
+/** The rows of one lane, named by the line's own fields. */
+const failureRows = (rows: Map<string, number>, line: JobLine, lane: string) => {
+  const names = JOB_LINES.find((known) => known.line === line)!.fields.map(([name]) => name);
+  return [...rows].sort(([x], [y]) => x.localeCompare(y)).flatMap(([key, count]) => {
+    const values = key.split(" ");
+    return values[0] === lane ? [{ ...Object.fromEntries(names.slice(1).map((name, i) => [name, values[i + 1]])), count }] : [];
+  });
+};
+/** A lane with no job_tokens line has no job counts: not measured, never zero. */
+function jobLane(lane: string) {
+  const { lines, byOutcome, calls, tokens } = jobTotals[lane];
+  return {
+    generationFailures: failureRows(generationRows, "generation", lane),
+    applyFailures: failureRows(applyRows, "apply", lane),
+    jobs: lines === 0 ? null : {
+      lines, byOutcome, ...calls,
+      // A sum of no known count is null, not zero.
+      tokens: Object.fromEntries(Object.entries(tokens).map(([name, t]) => [name, { ...t, sum: t.knownJobs === 0 ? null : t.sum }])),
+    },
+  };
+}
 const levels: Record<string, number> = {};
 const problems: Record<string, number> = {};
 const codes: Record<string, number> = {};
@@ -2903,7 +3287,7 @@ let notesMovementLines = 0;
 let jobsWithDiagnostics = 0;
 let repairsSuspended = false;
 const movement = /^Projection job movement counts (?:job_id=[^ ]+ )?kind=Notes no_op_filtered=\d+ notes_outline_entries=\d+(.*)$/;
-for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
+for (const raw of content.split(/\r?\n/)) {
   const m = raw.match(LINE);
   // A line with the marker is either counted by its fields or counted as malformed.
   if (raw.includes("Projection stale discard")) {
@@ -2923,6 +3307,8 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   if (!m) continue;
   const [, day, time, level, target, msg] = m;
   if (msg.startsWith(LATENCY_MARK)) countLatency(msg);
+  jobsInLog ||= JOB_EVIDENCE.test(msg);
+  countJobLine(msg);
   const atMs = new Date(`${day}T${time}`).getTime();
   firstMs ??= atMs;
   bump(levels, level);
@@ -2941,6 +3327,10 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
     // A renamed or new code shows up here instead of vanishing.
     unknownExitCodes += 1;
   }
+  const projectionCode = PROJECTION_CODES.includes(msg) ? msg : null;
+  if (projectionCode) bump(projectionCodes, projectionCode);
+  // A renamed or new code shows up here instead of vanishing.
+  else if (/^projection_(stop|capture|observation|dispatch)\./.test(msg)) unknownProjectionCodes += 1;
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
   if (msg === "Deepgram test hook: forced reconnect") {
     forcedReconnects += 1;
@@ -2976,8 +3366,10 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   // A slow but healthy close logs known codes at WARN. They are counted and
   // graded under `exit`, so they are not unexplained problems.
   if (level === "WARN" && exitCode) continue;
-  const template = TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
-  const kind = msg.match(/\bkind=(Notes|Graph)\b/)?.[1];
+  const template = projectionCode ?? TEMPLATES.find(([, re]) => re.test(msg))?.[0] ?? "unlisted";
+  // The projection failure lines name the lane (`lane=notes`); older ones `kind=Notes`.
+  const named = msg.match(/\b(?:kind=(Notes|Graph)|lane=(notes|graph))\b/);
+  const kind = named?.[1] ?? (named?.[2] === "notes" ? "Notes" : named?.[2] === "graph" ? "Graph" : undefined);
   bump(problems, `${level} ${target} ${template}${kind ? ` kind=${kind}` : ""}`);
   if (template === "projection_apply_failed" || template === "projection_generation_failed") {
     const closedCode = msg.match(/\berror_code=([a-z][a-z0-9_]{1,63})\b/)?.[1] ?? "none";
@@ -2987,10 +3379,8 @@ for (const raw of readFileSync(path, "utf-8").split(/\r?\n/)) {
   for (const c of msg.matchAll(/\b(error_code|reason)=([a-z][a-z0-9_]{1,63})\b/g)) bump(codes, `${c[1]}=${c[2]}`);
   if (msg === "transcript commit refused code=transcript_final_refused") bump(codes, "code=transcript_final_refused");
 }
-if (firstMs === null || firstMs < Number(since) - 5000) {
-  console.error("log starts before this phase; it is not this run's log");
-  process.exit(2);
-}
+if (firstMs === null) unavailable("no_log_lines");
+if (firstMs < Number(since) - 5000) unavailable("log_starts_before_phase");
 const notesWriter = {
   notesMovementLines, jobsWithDiagnostics,
   totals: jobsWithDiagnostics > 0 ? writerTotals : null,
@@ -3020,9 +3410,19 @@ const staleDiscards = {
 // Null means no such line, as from an app build without it: not measured, never zero.
 const coverageLatency = latencyLines === 0 ? null
   : { malformed: latencyMalformed, notes: latencyLane(latency.notes), graph: latencyLane(latency.graph) };
-console.log(JSON.stringify({ levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
+const projectionJobs = {
+  jobsInLog,
+  lines: jobLines,
+  findings: [...jobFindings].sort(([x], [y]) => x.localeCompare(y)).map(([key, count]) => {
+    const [line, lane, finding, field] = key.split(" ");
+    return { line, lane, finding, field, count };
+  }),
+  lanes: Object.fromEntries(LANES.map((lane) => [lane, jobLane(lane)])),
+};
+console.log(JSON.stringify({ archivedLogs, levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
-  projectionProblemsBefore, projectionProblemsAfter, exit, captureFlow, staleDiscards, coverageLatency }, null, 2));
+  projectionProblemsBefore, projectionProblemsAfter, projectionStop: { codes: projectionCodes, unknown: unknownProjectionCodes },
+  exit, captureFlow, staleDiscards, coverageLatency, projectionJobs }, null, 2));
 ```
 
 <!-- kit: summarize.ts -->
@@ -3081,10 +3481,33 @@ const maxBackwardStarts = orderedSamples.length > 0
 const timelineOk = maxBackwardStarts === 0 && Math.abs(savedLastEnd - captureS) <= Math.max(15, captureS * 0.1);
 // The closed reason that failed the live phase, if one did.
 const liveFailure: string | null = one(live, "failure")?.condition ?? null;
+// Each launch's log scan. One that could not be made names a closed reason and
+// is no evidence: every check that reads the log then has none.
+function logScanOf(f: string): { log: Rec | null; state: string } {
+  const log = json(f);
+  if (log === null) return { log: null, state: "no_scan" };
+  if (log.unavailable === undefined) return { log, state: "scanned" };
+  const reason = /^[a-z_]{1,40}$/.test(String(log.unavailable)) ? String(log.unavailable) : "no_scan";
+  return { log: null, state: reason };
+}
+// A run starts with an empty data root, so the live launch finds no archived
+// log and the relaunch finds one, the live launch's. More means another copy
+// used the same data root, and then neither count can be told to be this run's.
+const archivedLogs = {
+  live: count(json("log-live.json")?.archivedLogs),
+  relaunch: count(json("log-relaunch.json")?.archivedLogs),
+};
+const extraRunLog = (archivedLogs.live ?? 0) > 0 || (archivedLogs.relaunch ?? 0) > 1;
+function ownScan(f: string): { log: Rec | null; state: string } {
+  const scan = logScanOf(f);
+  return extraRunLog && scan.log !== null ? { log: null, state: "extra_run_log" } : scan;
+}
+const scanLive = ownScan("log-live.json");
+const scanRelaunch = ownScan("log-relaunch.json");
 // Whether audio reached the app's pipeline, from the live launch's log. Null
 // without a scan, without INFO lines, or when rows arrived although no
 // resampler was needed (a 16 kHz source never writes that line).
-const logLive = json("log-live.json");
+const logLive = scanLive.log;
 const logHasInfo = (logLive?.levels?.INFO ?? 0) > 0;
 const firstChunks = logHasInfo ? count(logLive.captureFlow?.pipeline_first_chunk) : null;
 const sawRows = first !== null || samples.some((r) => (r.transcript?.segments ?? 0) > 0);
@@ -3339,6 +3762,23 @@ const gOk =
   g.graphLensCounts.nodes === e.materializedNodes &&
   Object.values(sameAfterRelaunch ?? {}).every(Boolean);
 
+// Failed projection jobs and what each job spent (#614, #613), from the live
+// launch's log. Reported, never part of a check. `format` says whether every
+// such line had the fixed shape; `tokens` whether the job_tokens lines could be
+// read, and is not_testable when the log has none (an older app build, or a
+// saved level without INFO).
+function projectionJobsOf(log: Rec | null) {
+  const jobs = log?.projectionJobs;
+  if (!jobs) return null;
+  const lines = Object.values(jobs.lines as Record<string, number>).reduce((s, n) => s + n, 0);
+  const findings = jobs.findings as { line: string }[];
+  return {
+    format: findings.length > 0 ? "fail" : lines === 0 ? "not_testable" : "pass",
+    tokens: jobs.lines.tokens === 0 ? "not_testable" : findings.some((f) => f.line === "tokens") ? "fail" : "pass",
+    ...jobs,
+  };
+}
+
 // Exit: the app's fixed close codes, per launch. Graded with check g.
 // Every step lib.rs registers with save_step. A failed one is lost user data.
 const SAVE_STEPS = ["transcript_writer", "transcript_event_writer", "projection_event_writer", "graph_save", "finalize"];
@@ -3398,7 +3838,7 @@ function launchExit(log: Rec | null, rows: Rec[]) {
     codes: seen(codes),
   };
 }
-const logRelaunch = json("log-relaunch.json");
+const logRelaunch = scanRelaunch.log;
 const exit = { live: launchExit(logLive, live), relaunch: launchExit(logRelaunch, relaunch) };
 const exitOk = Object.values(exit).map((launch) => launch.result === "not_testable" ? null : launch.result === "pass");
 
@@ -3479,8 +3919,13 @@ const steps = {
   relink: one(live, "reconnectRelink"),
   review: one(relaunch, "reconnectReview"),
 };
+// The late re-link, when the run asked for it. Numbers and a closed reason;
+// reported for #257, never graded.
+const lateRow = without(one(live, "reconnectLateLink"));
+const lateAfter = without(one(live, "reconnectLateLinkAfter"));
 const i = {
   ...Object.fromEntries(Object.entries(steps).map(([name, row]) => [name, without(row)])),
+  lateLink: lateRow === null ? null : { ...lateRow, after: lateAfter },
   // Observed for #257, never graded.
   notesShowingLinkedLabel: {
     stopPlus120: count(post(120)?.notesSpeakerRefs?.notesShowingLinkedLabel),
@@ -3498,8 +3943,15 @@ console.log(
       audioReachedPipeline,
       playback,
       staleness,
+      // What the app's Stop pass says about each lane. Reported, never graded.
+      stopCoverage: without(one(live, "stopCoverage")),
+      logScan: { live: scanLive.state, relaunch: scanRelaunch.state },
+      // Archived logs in the run's data root at each scan: 0, then 1.
+      archivedLogs,
       // The live launch's projection coverage latency. Reported, never graded.
       coverageLatency: logLive?.coverageLatency ?? null,
+      // The live launch's failed projection jobs and token counts. Reported.
+      projectionJobs: projectionJobsOf(logLive),
       exit,
       checks: {
         a: {
