@@ -26,10 +26,28 @@ const appBinaryPath =
 
 // Allocate while loading the config. WDIO can log a failed onPrepare hook
 // and continue launching the binary. The service must always pass a safe root.
-const appDataRoot = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
-process.once("exit", () =>
-  rmSync(appDataRoot, { recursive: true, force: true }),
-);
+const profile = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
+process.once("exit", () => {
+  // The service stops the app before this hook, but WebView2 children can
+  // briefly hold files open. Exit hooks must finish synchronously.
+  const deadline = Date.now() + 30_000;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      rmSync(profile, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform !== "win32" ||
+        !["EPERM", "EBUSY", "ENOTEMPTY"].includes(code ?? "") ||
+        Date.now() >= deadline
+      )
+        throw error;
+      Atomics.wait(sleeper, 0, 0, 100);
+    }
+  }
+});
 
 // `WebdriverIO.Capabilities` (the globally-merged interface) only picks up
 // `'wdio:tauriServiceOptions'`, not `'tauri:options'` — that field lives on
@@ -48,7 +66,9 @@ export const config: WebdriverIO.Config = {
   runner: "local",
   // WDIO calls this launcher hook before the Tauri service starts the binary.
   onPrepare() {
-    process.env.AUDIOGRAPH_DATA_DIR = appDataRoot;
+    process.env.AUDIOGRAPH_PROFILE_DIR = profile;
+    // WebView2 gives an inherited folder precedence over Tauri's builder.
+    delete process.env.WEBVIEW2_USER_DATA_FOLDER;
     process.env.AUDIOGRAPH_E2E_HOME_DIGEST = realDataFingerprint();
   },
   // Resolved relative to THIS config file's own directory (`e2e/`), not the
@@ -64,7 +84,7 @@ export const config: WebdriverIO.Config = {
       "@wdio/tauri-service",
       {
         appBinaryPath,
-        env: { AUDIOGRAPH_DATA_DIR: appDataRoot },
+        env: { AUDIOGRAPH_PROFILE_DIR: profile },
         // Explicit rather than relying on auto-detection (which only
         // defaults to 'embedded' on macOS / when TAURI_WEBDRIVER_PORT is
         // set) — a future @wdio/tauri-service major bump must not silently

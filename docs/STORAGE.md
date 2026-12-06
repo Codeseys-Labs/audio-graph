@@ -17,7 +17,24 @@ When the OS cannot supply the per-user app data folder, model resolution returns
 
 An absolute `AUDIOGRAPH_DATA_DIR` selects the session data root itself. The session index and layout marker live directly under it, and logs go to `<override>/logs`. Unset uses the defaults above. An empty value returns `storage_root/data_dir_empty`. A relative value, including `.` or a literal `~/store`, returns `storage_root/data_dir_relative`. The credential files, native keychain, settings, models and webview retain their normal locations.
 
-Rust unit-test builds substitute process-owned temporary home, config and data directories and use the file credential backend by default. An explicit data override must resolve inside the process's temporary tree or a fixture handed to its child. Setting the variable to an arbitrary temporary directory is insufficient. Packaged end-to-end runs use the production resolver. A profile override covering every root and the webview is Step 6 of [#639](https://github.com/Codeseys-Labs/audio-graph/issues/639).
+Rust unit-test builds substitute process-owned temporary home, config and data directories and use the file credential backend by default. An explicit override must resolve inside the process's temporary tree or a fixture handed to its child.
+
+## Isolated desktop profile
+
+Set `AUDIOGRAPH_PROFILE_DIR` to an absolute directory to isolate a run. This takes precedence over `AUDIOGRAPH_DATA_DIR`. An empty value fails with `storage_root/profile_dir_empty` and a relative value fails with `storage_root/profile_dir_relative`, before startup opens a writer. Packaged WDIO runs allocate a fresh temporary profile. The `wdio-e2e` binary requires the override. Its build configuration gives it a separate single-instance identity so it can launch alongside the desktop app.
+
+| Inside the profile | Contents |
+| --- | --- |
+| `data/` | Session artifacts, recovery and layout marker |
+| `data/logs/` | Active and archived logs |
+| `credentials/` | Isolated file credential backend, including any plaintext test credentials. Profile mode bypasses the desktop keychain. |
+| `settings/` | `config.yaml` |
+| `app-data/` | Managed `models/` and legacy `settings.json` |
+| `webview/` | WebView2 user data on Windows and WebKitGTK data and cache on Linux |
+
+On Windows, a conflicting `WEBVIEW2_USER_DATA_FOLDER` fails startup with `storage_root/webview_profile_conflict`. WDIO clears that inherited variable. On macOS, WKWebView provides a nonpersistent website data store for the isolated window. Its browsing state lasts only for the run. [Tauri webview options](https://docs.rs/tauri/2.11.5/tauri/webview/struct.WebviewWindowBuilder.html#method.incognito)
+
+To compare real storage around a run, use `python scripts/real-folder-fingerprint.py --snapshot before.json`, then `--compare before.json` after the process exits. Store the snapshot outside the compared directories. A mismatch exits with status 1 and names the affected group. The script reads entry metadata only. `--self-test` checks additions, edits and removals in temporary fixtures.
 
 ## Credentials
 
