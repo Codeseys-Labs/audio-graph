@@ -44,7 +44,7 @@ test("records the speaker chips after revealing the earlier transcript rows", (t
     writeFileSync(probe, [
         "let expanded = false;",
         "const rows = [];",
-        "const $ = async () => ({click: async () => {}, waitForDisplayed: async () => {}, isExisting: async () => true});",
+        "const $ = async () => ({click: async () => {}, waitForDisplayed: async () => {}, waitForExist: async () => {}, getAttribute: async () => 'true', isExisting: async () => true});",
         "const lensState = async () => ({state: 'loaded', chips: expanded ? {'E1 Host': 1, 'E1 Guest': 1} : {'Speaker 2': 2}});",
         "const firstSegmentAccess = async () => { expanded = true; return {firstSavedMounted: true, presses: 1}; };",
         "const record = (_, row) => rows.push(row);",
