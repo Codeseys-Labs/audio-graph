@@ -3723,7 +3723,7 @@ pub async fn start_transcribe(
             return Err(err);
         }
 
-        let models_dir = crate::models::get_models_dir(&app)?;
+        let models_dir = crate::models::resolve_models_dir(&app)?;
         match &asr_provider {
             crate::settings::AsrProvider::LocalWhisper => {
                 let model_path = models_dir.join(&whisper_model);
@@ -8685,7 +8685,7 @@ pub async fn load_llm_model(
 
     #[cfg(feature = "llm-llama")]
     {
-        let models_dir = crate::models::get_models_dir(&app)?;
+        let models_dir = crate::models::resolve_models_dir(&app)?;
         let model_path = models_dir.join(crate::models::LLM_MODEL_FILENAME);
 
         if !model_path.exists() {
@@ -15354,7 +15354,7 @@ pub async fn get_provider_readiness_cmd(
     request_id: Option<String>,
 ) -> AppResult<Vec<ProviderReadiness>> {
     let settings = crate::settings::load_settings(&app);
-    let models_dir = crate::models::get_models_dir(&app)?;
+    let models_dir = crate::models::resolve_models_dir(&app)?;
     provider_readiness_impl(
         settings,
         &models_dir,

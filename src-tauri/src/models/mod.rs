@@ -544,9 +544,20 @@ pub struct ModelStatus {
 // Directory resolution (G6)
 // ---------------------------------------------------------------------------
 
+/// Resolve the managed models directory without creating it on disk.
+///
+/// Read-only paths (transcription startup, model/provider readiness, local
+/// model lookup, and deletion) use this so a read-only app-data directory that
+/// does not yet have a `models` child does not block cloud-only sessions or
+/// readiness queries, while still failing closed when the app-data root itself
+/// cannot be resolved.
+pub fn resolve_models_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    Ok(crate::storage_roots::models_root(app)?)
+}
+
 /// Resolve the managed models directory and create it on first use.
 pub fn get_models_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    let dir = crate::storage_roots::models_root(app)?;
+    let dir = resolve_models_dir(app)?;
     fs::create_dir_all(&dir)
         .map_err(|error| format!("Could not create the models directory: {}", error.kind()))?;
     Ok(dir)
@@ -562,7 +573,7 @@ pub fn create_decision_engine(
     std::sync::Arc<dyn audio_graph_decision_engine::DecisionEngine>,
     audio_graph_decision_engine::DecisionError,
 > {
-    let models_dir = get_models_dir(app).map_err(|error| {
+    let models_dir = resolve_models_dir(app).map_err(|error| {
         log::warn!("{error}");
         audio_graph_decision_engine::DecisionError::Internal
     })?;
@@ -805,7 +816,7 @@ pub fn sortformer_readiness(models_dir: &Path) -> ModelReadiness {
 
 /// Get the readiness status of all known models.
 pub fn get_model_status(app: &AppHandle) -> Result<ModelStatus, String> {
-    let dir = get_models_dir(app)?;
+    let dir = resolve_models_dir(app)?;
     Ok(ModelStatus {
         whisper: check_model_readiness(&dir, WHISPER_MODEL_SMALL_EN, Some(487_654_400)),
         llm: check_model_readiness(&dir, LLM_MODEL_FILENAME, Some(LLM_EXPECTED_SIZE)),
@@ -823,7 +834,7 @@ pub fn get_model_status(app: &AppHandle) -> Result<ModelStatus, String> {
 
 /// List all known models and their download/validation status.
 pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
-    let models_dir = get_models_dir(app)?;
+    let models_dir = resolve_models_dir(app)?;
 
     Ok(MODELS
         .iter()
@@ -1461,7 +1472,7 @@ pub fn delete_model(app: &AppHandle, filename: &str) -> Result<String, String> {
         return Err("Invalid filename".to_string());
     }
 
-    let models_dir = get_models_dir(app)?;
+    let models_dir = resolve_models_dir(app)?;
     let model_path = models_dir.join(filename);
 
     // Verify the file is actually in the models directory
