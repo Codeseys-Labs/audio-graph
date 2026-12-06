@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::graph::entities::ExtractionResult;
 use crate::llm::admission::{ClientSlot, SendRefused, leave_to_send};
 use crate::llm::http_diag::{
-    HttpFailure, INFERENCE, SchemaRejection, job_client_builder, send_admitted,
+    HttpFailure, INFERENCE, SchemaRejection, job_client_builder, json_and_body, send_admitted,
 };
 use crate::llm::route::{
     RequestOutputForm, WireOutcome, route_for_api_endpoint, sanitize_model_id,
@@ -221,43 +221,11 @@ struct ChoiceMessage {
 ///
 /// `total_tokens` is serde-`default` so a provider omitting it yields 0 rather
 /// than a deserialization error — a missing count is reported as 0, never
-/// fabricated. Otherwise it decodes as it always has (a `null` or a
-/// non-integer is still a decode error); `Some` records only that the block
-/// carried it, so the token line can tell an omitted total from a zero. The
-/// other three fields are read for the projection job's token line alone and
-/// can never fail the reply: see [`usage_telemetry`].
+/// fabricated.
 #[derive(Deserialize)]
 struct Usage {
-    #[serde(default, deserialize_with = "legacy_total_tokens")]
-    total_tokens: Option<u32>,
-    #[serde(default, deserialize_with = "usage_telemetry::count_or_unknown")]
-    prompt_tokens: Option<u32>,
-    #[serde(default, deserialize_with = "usage_telemetry::count_or_unknown")]
-    completion_tokens: Option<u32>,
-    #[serde(
-        default,
-        rename = "prompt_tokens_details",
-        deserialize_with = "usage_telemetry::cached_tokens_or_unknown"
-    )]
-    cached_tokens: Option<u32>,
-}
-
-/// The `u32` this field was always decoded as, recording that it was present.
-fn legacy_total_tokens<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u32>, D::Error> {
-    u32::deserialize(deserializer).map(Some)
-}
-
-impl Usage {
-    fn report(&self) -> crate::llm::route::ReportedTokenUsage {
-        crate::llm::route::ReportedTokenUsage {
-            input: self.prompt_tokens,
-            output: self.completion_tokens,
-            total: self.total_tokens,
-            cached_input: self.cached_tokens,
-        }
-    }
+    #[serde(default)]
+    total_tokens: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -560,18 +528,21 @@ impl ApiClient {
             return Err(HttpFailure::status(status, INFERENCE, key.is_some()));
         }
 
-        let completion: ChatCompletionResponse = response
-            .json()
-            .map_err(|error| HttpFailure::response(&error, INFERENCE))?;
+        // Decoded exactly as `response.json()` decodes it; the bytes are kept
+        // for the token line's separate read below.
+        let (completion, body): (ChatCompletionResponse, _) =
+            json_and_body(response).map_err(|error| error.into_failure(INFERENCE))?;
 
+        // The token line's counts come from a second, best-effort read of the
+        // same bytes, which never changes the reply (#613). Its total is this
+        // client's own, written only when the block is seen to carry it.
+        let usage = completion.usage.as_ref().map(|u| {
+            let counts = usage_telemetry(&body);
+            counts.with_total(counts.total_present.then_some(u.total_tokens))
+        });
         // A missing `usage` block (or a provider that omits `total_tokens`)
         // reports 0 — never fabricated.
-        let total_tokens = completion
-            .usage
-            .as_ref()
-            .and_then(|u| u.total_tokens)
-            .unwrap_or(0);
-        let usage = completion.usage.as_ref().map(Usage::report);
+        let total_tokens = completion.usage.map(|u| u.total_tokens).unwrap_or(0);
         // A local model's id is cut to its display name; either way the id is
         // sanitized through the same three guards the OpenRouter telemetry
         // path uses. Neither a local server's model path nor a key a hostile
@@ -1397,24 +1368,20 @@ mod tests {
         (format!("http://{addr}"), count)
     }
 
-    fn reply_with_usage(content: &str, usage: serde_json::Value) -> String {
-        serde_json::json!({
-            "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
-            "usage": usage
-        })
-        .to_string()
+    fn reply_with_usage(content: &str, usage: &str) -> String {
+        format!(
+            r#"{{"choices":[{{"message":{{"content":"{content}"}},"finish_reason":"stop"}}],"usage":{usage}}}"#
+        )
     }
 
-    /// The reply, the legacy total and the usage report of one call, and how
-    /// many requests the server read. A second, different reply is served if
-    /// the client sends again.
-    fn first_reply_for(
-        usage: serde_json::Value,
-    ) -> (Result<(String, u32, WireOutcome), String>, usize) {
+    /// The reply, the legacy total and the usage report of one call whose
+    /// reply carries the raw `usage` text, and how many requests the server
+    /// read. A second, different reply is served if the client sends again.
+    fn first_reply_for(usage: &str) -> (Result<(String, u32, WireOutcome), String>, usize) {
         let rt = tokio::runtime::Runtime::new().expect("rt");
         let (base, count) = rt.block_on(spawn_counting_replies(vec![
             reply_with_usage("first", usage),
-            reply_with_usage("second", serde_json::json!({ "total_tokens": 1 })),
+            reply_with_usage("second", r#"{"total_tokens":1}"#),
         ]));
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
@@ -1427,6 +1394,44 @@ mod tests {
                 .map_err(String::from)
         });
         (result, count.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// #613, the re-check table: the token line's counts never change which
+    /// replies this client accepts. Each row is answered as `master` answers
+    /// it (one request, the same reply or error, the same total); the counts
+    /// come from the second read, last occurrence first, unknown where it
+    /// cannot parse the body.
+    #[test]
+    fn the_token_line_never_changes_which_replies_are_accepted() {
+        use crate::llm::route::ReportedTokenUsage;
+        let report = |input, output, total, cached_input| {
+            Some(ReportedTokenUsage {
+                input,
+                output,
+                total,
+                cached_input,
+            })
+        };
+        let unread = report(None, None, None, None);
+        let master: [Result<(&str, u32, Option<ReportedTokenUsage>), &str>; 8] = [
+            Ok(("first", 15, report(Some(12), Some(3), Some(15), Some(4)))),
+            Ok(("first", 15, report(Some(12), Some(3), Some(15), Some(5)))),
+            Ok(("first", 15, unread)),
+            Ok(("first", 15, report(Some(13), Some(3), Some(15), None))),
+            Ok(("first", 15, unread)),
+            Ok(("first", 15, unread)),
+            Err("runtime/invalid_response"),
+            Err("runtime/invalid_response"),
+        ];
+        for ((row, usage), expected) in crate::llm::route::usage_rows().into_iter().zip(master) {
+            let (result, requests) = first_reply_for(&usage);
+            let result = result.map(|(text, total, wire)| (text, total, wire.usage));
+            let expected = expected
+                .map(|(text, total, usage)| (text.to_string(), total, usage))
+                .map_err(str::to_string);
+            assert_eq!(result, expected, "{row}");
+            assert_eq!(requests, 1, "{row}");
+        }
     }
 
     /// #613: a usage count read only for the projection token line never
@@ -1471,7 +1476,7 @@ mod tests {
                 usage(None, Some(3), None),
             ),
         ] {
-            let (result, requests) = first_reply_for(block.clone());
+            let (result, requests) = first_reply_for(&block.to_string());
             let (text, total_tokens, wire) = result.expect("the reply is accepted");
             assert_eq!(text, "first", "{block}");
             assert_eq!(total_tokens, 15, "{block}");
@@ -1485,13 +1490,13 @@ mod tests {
     /// decode failure it was.
     #[test]
     fn total_tokens_decodes_as_it_always_has() {
-        let (result, requests) = first_reply_for(serde_json::json!({ "prompt_tokens": 12 }));
+        let (result, requests) = first_reply_for(r#"{"prompt_tokens":12}"#);
         let (text, total_tokens, wire) = result.expect("an absent total is accepted");
         assert_eq!((text.as_str(), total_tokens), ("first", 0));
         assert_eq!(wire.usage.and_then(|usage| usage.total), None);
         assert_eq!(requests, 1);
 
-        let (result, requests) = first_reply_for(serde_json::json!({ "total_tokens": null }));
+        let (result, requests) = first_reply_for(r#"{"total_tokens":null}"#);
         assert_eq!(
             result.expect_err("a null total is a decode failure, as before"),
             "runtime/invalid_response"

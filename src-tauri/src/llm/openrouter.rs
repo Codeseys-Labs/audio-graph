@@ -26,8 +26,8 @@ use std::time::Duration;
 use crate::graph::entities::ExtractionResult;
 use crate::llm::admission::{ClientSlot, SendRefused, leave_to_send};
 use crate::llm::http_diag::{
-    HttpFailure, INFERENCE, SendError, diagnostic, http_context, job_client_builder,
-    same_origin_redirects, send_admitted,
+    HttpFailure, INFERENCE, JsonBodyError, SendError, diagnostic, http_context, job_client_builder,
+    json_and_body, same_origin_redirects, send_admitted,
 };
 use crate::llm::route::{
     ConstrainedDecodingGrade, RequestOutputForm, TerminalStatus, WireOutcome,
@@ -826,27 +826,9 @@ struct Usage {
     completion_tokens: Option<u32>,
     #[serde(default)]
     total_tokens: Option<u32>,
-    /// `prompt_tokens_details.cached_tokens`, read for the projection job's
-    /// token line alone: a breakdown it cannot read is `None` and never fails
-    /// the reply or sends the request again (see [`usage_telemetry`]).
-    #[serde(
-        default,
-        rename = "prompt_tokens_details",
-        deserialize_with = "usage_telemetry::cached_tokens_or_unknown"
-    )]
-    cached_tokens: Option<u32>,
 }
 
 impl Usage {
-    fn report(&self) -> crate::llm::route::ReportedTokenUsage {
-        crate::llm::route::ReportedTokenUsage {
-            input: self.prompt_tokens,
-            output: self.completion_tokens,
-            total: self.total_tokens,
-            cached_input: self.cached_tokens,
-        }
-    }
-
     /// Lower this OpenRouter usage block into the provider-neutral
     /// [`StreamUsage`] triple so blocking callers see the same shape the
     /// streaming path reports.
@@ -1783,7 +1765,7 @@ impl OpenRouterClient {
         // below, a `Truncated` completion is never a reason to loop here.
         let started = std::time::Instant::now();
         let mut attempt_number: u32 = 1;
-        let (completion, request_id): (ChatCompletionResponse, Option<String>) = loop {
+        let (completion, request_id, body): (ChatCompletionResponse, Option<String>, _) = loop {
             // Attempts are 1-based; the request body must be rebuilt each try
             // because `.json()` + `.send()` consume the builder.
             let attempt = attempt_number;
@@ -1840,10 +1822,18 @@ impl OpenRouterClient {
                     // the whole job (seed audio-graph-a324). A 4xx never reaches
                     // here (handled above), so auth failures are never retried.
                     let request_id = response_request_id(response.headers());
-                    match response.json::<ChatCompletionResponse>() {
-                        Ok(completion) => break (completion, request_id),
+                    // Decoded exactly as `response.json()` decodes it; the
+                    // bytes are kept for the token line's separate read.
+                    match json_and_body::<ChatCompletionResponse>(response) {
+                        Ok((completion, body)) => break (completion, request_id, body),
                         Err(e) => {
-                            if is_retryable_chat_decode_error(&e) && attempt < CHAT_MAX_ATTEMPTS {
+                            // `json()` returns a body that is not this type
+                            // as a decode error, which is retried.
+                            let retryable = match &e {
+                                JsonBodyError::Read(e) => is_retryable_chat_decode_error(e),
+                                JsonBodyError::Decode => true,
+                            };
+                            if retryable && attempt < CHAT_MAX_ATTEMPTS {
                                 log::warn!(
                                     "OpenRouter chat completion response decode failed (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying"
                                 );
@@ -1856,7 +1846,7 @@ impl OpenRouterClient {
                             }
                             // Do not format the decoder source or inspect the payload.
                             capture_openrouter_decode_diagnostic();
-                            return Err(HttpFailure::response(&e, INFERENCE));
+                            return Err(e.into_failure(INFERENCE));
                         }
                     }
                 }
@@ -1878,7 +1868,13 @@ impl OpenRouterClient {
         };
 
         let latency_ms = u64::try_from(started.elapsed().as_millis()).ok();
-        let reported_usage = completion.usage.as_ref().map(Usage::report);
+        // The token line's counts come from a second, best-effort read of the
+        // same bytes, which never changes the reply, a retry or the
+        // accounting below (#613). Its total is the triple's own.
+        let reported_usage = completion
+            .usage
+            .as_ref()
+            .map(|u| usage_telemetry(&body).with_total(u.total_tokens));
         let usage = completion
             .usage
             .map(Usage::into_stream_usage)
@@ -3692,28 +3688,24 @@ mod tests {
         );
     }
 
-    /// The first reply of one call, decoded as the projection path decodes
-    /// it, and how many requests the server read. A second, different reply
-    /// is served if the client sends again.
-    fn first_reply_for(
-        usage: serde_json::Value,
-    ) -> (Result<(String, u32, WireOutcome), String>, usize) {
-        let reply = |content: &str, usage: serde_json::Value| {
-            serde_json::json!({
-                "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
-                "usage": usage
-            })
-            .to_string()
+    /// The first reply of one call whose reply carries the raw `usage` text,
+    /// decoded as the projection path decodes it, and how many requests the
+    /// server read. A second, different reply is served if the client sends
+    /// again. Holds the accounting test lock: the call records into the
+    /// global accounting sink, which other tests read exactly.
+    fn first_reply_for(usage: &str) -> (Result<(String, u32, WireOutcome), String>, usize) {
+        let reply = |content: &str, usage: &str| {
+            format!(
+                r#"{{"choices":[{{"message":{{"content":"{content}"}},"finish_reason":"stop"}}],"usage":{usage}}}"#
+            )
         };
+        let _accounting = ACCOUNTING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (base, requests) = rt.block_on(spawn_scripted_mock(vec![
             (200, "OK", "", reply("first", usage)),
-            (
-                200,
-                "OK",
-                "",
-                reply("second", serde_json::json!({ "total_tokens": 1 })),
-            ),
+            (200, "OK", "", reply("second", r#"{"total_tokens":1}"#)),
         ]));
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
@@ -3731,6 +3723,56 @@ mod tests {
         (result, requests.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    /// #613, the re-check table: the token line's counts never change which
+    /// replies this client accepts or how often it sends. Each row is
+    /// answered as `master` answers it: the same number of requests, the same
+    /// reply (the retry's, where `master` retried the decode) and the same
+    /// total. The counts come from the second read: a repeated member at its
+    /// last occurrence, all unknown where that read cannot parse the body;
+    /// the total is the usage triple's.
+    #[test]
+    fn the_token_line_never_changes_which_replies_are_accepted_or_resent() {
+        use crate::llm::route::ReportedTokenUsage;
+        let report = |input, output, total, cached_input| {
+            Some(ReportedTokenUsage {
+                input,
+                output,
+                total,
+                cached_input,
+            })
+        };
+        let retried = (("second", 1, report(None, None, Some(1), None)), 2);
+        let master = [
+            (
+                ("first", 15, report(Some(12), Some(3), Some(15), Some(4))),
+                1,
+            ),
+            (
+                ("first", 15, report(Some(12), Some(3), Some(15), Some(5))),
+                1,
+            ),
+            (("first", 15, report(None, None, Some(15), None)), 1),
+            retried,
+            retried,
+            (("first", 15, report(None, None, Some(15), None)), 1),
+            (("first", 0, report(None, None, None, None)), 1),
+            retried,
+        ];
+        for ((row, usage), ((text, total, usage_report), sent)) in
+            crate::llm::route::usage_rows().into_iter().zip(master)
+        {
+            let (result, requests) = first_reply_for(&usage);
+            let (got_text, got_total, wire) =
+                result.unwrap_or_else(|error| panic!("{row}: {error}"));
+            assert_eq!(
+                (got_text.as_str(), got_total, wire.usage),
+                (text, total, usage_report),
+                "{row}"
+            );
+            assert_eq!(requests, sent, "{row}");
+        }
+    }
+
     /// #613: the cache breakdown is read only for the projection token line.
     /// One that cannot be read is unknown: the reply is accepted at once,
     /// nothing is sent again, and the usage triple is kept.
@@ -3741,10 +3783,13 @@ mod tests {
             serde_json::json!(""),
             serde_json::json!({ "cached_tokens": "4" }),
         ] {
-            let (result, requests) = first_reply_for(serde_json::json!({
-                "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
-                "prompt_tokens_details": details
-            }));
+            let (result, requests) = first_reply_for(
+                &serde_json::json!({
+                    "prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15,
+                    "prompt_tokens_details": details
+                })
+                .to_string(),
+            );
             let (text, total_tokens, wire) = result.expect("the reply is accepted");
             assert_eq!((text.as_str(), total_tokens), ("first", 15), "{details}");
             assert_eq!(
@@ -3766,9 +3811,8 @@ mod tests {
     /// (and the decode retry) it was.
     #[test]
     fn the_usage_triple_decodes_as_it_always_has() {
-        let (result, requests) = first_reply_for(serde_json::json!({
-            "prompt_tokens": null, "completion_tokens": 3, "total_tokens": null
-        }));
+        let (result, requests) =
+            first_reply_for(r#"{"prompt_tokens":null,"completion_tokens":3,"total_tokens":null}"#);
         let (text, total_tokens, wire) = result.expect("null counts are accepted");
         assert_eq!((text.as_str(), total_tokens), ("first", 0));
         assert_eq!(
@@ -3782,9 +3826,8 @@ mod tests {
         );
         assert_eq!(requests, 1);
 
-        let (result, requests) = first_reply_for(serde_json::json!({
-            "prompt_tokens": "12", "completion_tokens": 3, "total_tokens": 15
-        }));
+        let (result, requests) =
+            first_reply_for(r#"{"prompt_tokens":"12","completion_tokens":3,"total_tokens":15}"#);
         let (text, _, _) = result.expect("the retry is answered");
         assert_eq!(text, "second", "a strict count still fails the first reply");
         assert_eq!(requests, 2);

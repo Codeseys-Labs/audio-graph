@@ -123,8 +123,8 @@ impl SendError {
 /// budget; reqwest's own resend stays off. A second refusal is returned.
 ///
 /// `sent_one` is told of each request handed to the transport, answered or not,
-/// as it returns; a refusal, an address that does not parse and a deadline
-/// that runs out before the send tell it nothing. It is evidence for the
+/// as it returns; a refusal, an address that does not parse, a deadline that
+/// runs out before the send and a request the builder rejects tell it nothing. It is evidence for the
 /// caller's records only and changes nothing here.
 pub(super) fn send_admitted(
     url: &str,
@@ -160,7 +160,11 @@ pub(super) fn send_admitted(
             }
             let outcome = builder.timeout(left).send();
             sent = true;
-            sent_one();
+            // A builder error (a header value that cannot be sent, say) is
+            // returned before anything reaches the transport: not a send.
+            if !matches!(&outcome, Err(error) if error.is_builder()) {
+                sent_one();
+            }
             #[cfg(test)]
             after_send::run();
             match outcome {
@@ -389,6 +393,39 @@ impl HttpFailure {
     }
 }
 
+/// A success reply's body decoded as `T` exactly as
+/// `reqwest::blocking::Response::json` decodes it (the whole body, then
+/// `serde_json::from_slice`), returned with the bytes it was decoded from so
+/// a separate read can look at them.
+pub(super) fn json_and_body<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<(T, bytes::Bytes), JsonBodyError> {
+    let body = response.bytes().map_err(JsonBodyError::Read)?;
+    let value = serde_json::from_slice(&body).map_err(|_| JsonBodyError::Decode)?;
+    Ok((value, body))
+}
+
+/// Why [`json_and_body`] has no value: the two cases `json()` returns as
+/// one `reqwest` error.
+#[derive(Debug)]
+pub(super) enum JsonBodyError {
+    /// The body could not be read: the error `json()` returns for it.
+    Read(reqwest::Error),
+    /// The body is not a `T`, which `json()` returns as a decode error that
+    /// is never a timeout.
+    Decode,
+}
+
+impl JsonBodyError {
+    /// What [`HttpFailure::response`] makes of the error `json()` returns.
+    pub(super) fn into_failure(self, context: RuntimeDiagnosticContext) -> HttpFailure {
+        match self {
+            Self::Read(error) => HttpFailure::response(&error, context),
+            Self::Decode => HttpFailure::new(Code::InvalidResponse, context),
+        }
+    }
+}
+
 impl fmt::Display for HttpFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.diagnostic, f)
@@ -564,6 +601,105 @@ mod tests {
         );
         assert!(matches!(result, Err(SendError::InvalidUrl)));
         assert_eq!(sent.get(), 0);
+    }
+
+    /// Counts the connections it accepts and answers each with the next of
+    /// `script`: `Some(status)` a reply with that status, `None` a close
+    /// before any reply.
+    async fn spawn_counting_listener(
+        script: Vec<Option<u16>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting listener");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            for status in script {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Some(status) = status {
+                    let response = format!(
+                        "HTTP/1.1 {status} Scripted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, accepted)
+    }
+
+    /// Sends one request built by `extra` onto a keyless job client's POST
+    /// through [`send_admitted`], on a thread of its own; returns the outcome
+    /// and the sends it reported.
+    fn send_counted(
+        url: String,
+        extra: fn(reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder,
+    ) -> (Result<u16, SendError>, usize) {
+        std::thread::spawn(move || {
+            let client = job_client_builder().build().expect("build client");
+            let sent = std::cell::Cell::new(0);
+            let outcome = send_admitted(
+                &url,
+                std::time::Duration::from_secs(10),
+                || Ok(()),
+                |url| extra(client.post(url).body("{}")),
+                || sent.set(sent.get() + 1),
+            )
+            .map(|response| response.status().as_u16());
+            (outcome, sent.get())
+        })
+        .join()
+        .expect("client thread")
+    }
+
+    /// A request the builder rejects never reaches the transport: no send is
+    /// reported and no connection is made; the error is the transport error
+    /// it always was. A reply of any status and a transport error after the
+    /// request went out each report one send.
+    #[test]
+    fn a_request_the_builder_rejects_is_not_a_send() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (addr, accepted) = rt.block_on(spawn_counting_listener(vec![Some(429), None]));
+        let url = format!("http://{addr}/v1/chat/completions");
+
+        let (outcome, sends) = send_counted(url.clone(), |builder| {
+            builder.header("X-Probe", "line\nbreak")
+        });
+        let error = match outcome {
+            Err(SendError::Transport(error)) => error,
+            other => panic!("expected the builder's error: {other:?}"),
+        };
+        assert!(error.is_builder());
+        assert_eq!(
+            HttpFailure::request(&error, INFERENCE).to_string(),
+            "runtime/request_rejected"
+        );
+        assert_eq!(sends, 0, "a rejected request reports no send");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let (outcome, sends) = send_counted(url.clone(), |builder| builder);
+        assert_eq!(outcome.expect("a 429 is a reply"), 429);
+        assert_eq!(sends, 1);
+
+        let (outcome, sends) = send_counted(url, |builder| builder);
+        assert!(matches!(outcome, Err(SendError::Transport(_))));
+        assert_eq!(sends, 1, "a transport error after the send is a send");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// An HTTP/1.1 server that answers each connection with the next
