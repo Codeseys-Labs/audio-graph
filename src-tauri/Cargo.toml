@@ -6,7 +6,7 @@ authors = ["rsac contributors"]
 edition = "2024"
 
 [workspace]
-members = [".", "crates/ipc-contract", "crates/provider-registry", "crates/decision-contract", "crates/decision-engine"]
+members = [".", "crates/ipc-contract", "crates/provider-registry", "crates/decision-contract", "crates/decision-engine", "crates/provider-contract"]
 default-members = ["."]
 resolver = "3"
 
@@ -216,6 +216,7 @@ llama-cpp-2 = { version = "0.1.139", optional = true, features = ["metal"] }
 [dependencies]
 audio-graph-provider-registry = { path = "crates/provider-registry" }
 audio-graph-ipc-contract = { path = "crates/ipc-contract" }
+audio-graph-provider-contract = { path = "crates/provider-contract" }
 audio-graph-decision-engine = { path = "crates/decision-engine" }
 audio-graph-decision-contract = { path = "crates/decision-contract" }
 

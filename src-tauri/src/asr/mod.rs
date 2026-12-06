@@ -1069,25 +1069,16 @@ mod diagnostic_tests {
 /// session starts. This value is threaded into long-lived provider clients so
 /// direct lower-level calls cannot send content if a caller bypasses the
 /// command/session gate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderContentEgressPolicy {
-    allows_content: bool,
-    privacy_mode: &'static str,
-}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderContentEgressPolicy(audio_graph_provider_contract::ProviderContentEgressPolicy);
 
 impl ProviderContentEgressPolicy {
     pub const fn allow() -> Self {
-        Self {
-            allows_content: true,
-            privacy_mode: "byok_cloud",
-        }
+        Self(audio_graph_provider_contract::ProviderContentEgressPolicy::allow("byok_cloud"))
     }
 
     pub const fn block(privacy_mode: &'static str) -> Self {
-        Self {
-            allows_content: false,
-            privacy_mode,
-        }
+        Self(audio_graph_provider_contract::ProviderContentEgressPolicy::block(privacy_mode))
     }
 
     pub fn from_privacy_mode(mode: crate::settings::PrivacyMode) -> Self {
@@ -1126,20 +1117,14 @@ impl ProviderContentEgressPolicy {
     }
 
     pub fn check_content(self, provider: &str, data_class: &str) -> Result<(), String> {
-        if self.allows_content {
+        if self.0.allows_content() {
             return Ok(());
         }
 
         Err(format!(
             "Privacy policy blocked {data_class} egress to {provider} in mode {}",
-            self.privacy_mode
+            self.0.privacy_mode()
         ))
-    }
-}
-
-impl Default for ProviderContentEgressPolicy {
-    fn default() -> Self {
-        Self::block("explicit_policy_required")
     }
 }
 

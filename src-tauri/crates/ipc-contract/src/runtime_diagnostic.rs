@@ -89,6 +89,8 @@ closed_vocabulary! {
         SpeechSynthesis => "speech_synthesis",
         RealtimeConversation => "realtime_conversation",
         LanguageModelInference => "language_model_inference",
+        DecisionInference => "decision_inference",
+        EmbeddingGeneration => "embedding_generation",
         ProviderRequest => "provider_request",
     }
 }
@@ -484,6 +486,8 @@ mod tests {
                 "speech_synthesis",
                 "realtime_conversation",
                 "language_model_inference",
+                "decision_inference",
+                "embedding_generation",
                 "provider_request",
             ],
         );

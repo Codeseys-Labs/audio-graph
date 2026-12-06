@@ -42,6 +42,8 @@ export const RUNTIME_DIAGNOSTIC_CONTRACT = {
     "speech_synthesis",
     "realtime_conversation",
     "language_model_inference",
+    "decision_inference",
+    "embedding_generation",
     "provider_request"
   ],
   "transports": [

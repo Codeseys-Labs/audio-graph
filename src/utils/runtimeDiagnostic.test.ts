@@ -49,7 +49,17 @@ describe("generated runtime diagnostic contract", () => {
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.schema_version).toBe(1);
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.error_codes).toHaveLength(16);
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.recovery_actions).toHaveLength(10);
-    expect(RUNTIME_DIAGNOSTIC_CONTRACT.operations).toHaveLength(7);
+    expect(RUNTIME_DIAGNOSTIC_CONTRACT.operations).toEqual([
+      "provider_readiness",
+      "model_discovery",
+      "transcription",
+      "speech_synthesis",
+      "realtime_conversation",
+      "language_model_inference",
+      "decision_inference",
+      "embedding_generation",
+      "provider_request",
+    ]);
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.transports).toEqual([
       "native",
       "http",
