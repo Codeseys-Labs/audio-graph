@@ -4707,6 +4707,7 @@ mod tests {
                     entity_type: "fixture".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 }]
             }
         };
@@ -5195,6 +5196,7 @@ mod tests {
                         entity_type: "milestone".to_string(),
                         description: Some(text.clone()),
                         evidence,
+                        speaker_origin: None,
                     }]
                 }
             };

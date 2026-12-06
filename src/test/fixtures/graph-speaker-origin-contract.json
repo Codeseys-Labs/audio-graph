@@ -1,0 +1,329 @@
+{
+  "sessionId": "graph-origin-contract-session",
+  "patches": [
+    {
+      "name": "two speakers carry one label: two nodes",
+      "sequence": 1,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_node",
+          "id": "n-s1",
+          "name": "Speaker 1",
+          "entity_type": "Person",
+          "description": null,
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "mic",
+            "speaker_id": "speaker-a"
+          }
+        },
+        {
+          "type": "upsert_graph_node",
+          "id": "n-s2",
+          "name": "Speaker 1",
+          "entity_type": "Person",
+          "description": null,
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "system",
+            "speaker_id": "speaker-b"
+          }
+        },
+        {
+          "type": "upsert_graph_node",
+          "id": "n-topic",
+          "name": "Roadmap",
+          "entity_type": "Topic",
+          "description": null
+        },
+        {
+          "type": "upsert_graph_edge",
+          "id": "e1",
+          "source": "n-s1",
+          "target": "n-topic",
+          "relation_type": "DISCUSSES",
+          "label": null,
+          "weight": 0.5
+        },
+        {
+          "type": "upsert_graph_edge",
+          "id": "e2",
+          "source": "n-s2",
+          "target": "n-topic",
+          "relation_type": "DISCUSSES",
+          "label": null,
+          "weight": 0.5
+        }
+      ]
+    },
+    {
+      "name": "the renamed speaker under a fresh id lands on its node",
+      "sequence": 2,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_node",
+          "id": "n-name-a",
+          "name": "Name A",
+          "entity_type": "Person",
+          "description": "Leads the roadmap.",
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "mic",
+            "speaker_id": "speaker-a"
+          }
+        },
+        {
+          "type": "upsert_graph_edge",
+          "id": "e3",
+          "source": "n-name-a",
+          "target": "n-topic",
+          "relation_type": "LEADS",
+          "label": null,
+          "weight": 0.7
+        }
+      ]
+    },
+    {
+      "name": "a later patch reaches it through the alias; an untied upsert keeps an origin",
+      "sequence": 3,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_edge",
+          "id": "e4",
+          "source": "n-name-a",
+          "target": "n-s2",
+          "relation_type": "TALKS_TO",
+          "label": null,
+          "weight": 0.4
+        },
+        {
+          "type": "upsert_graph_node",
+          "id": "n-s2",
+          "name": "Speaker 1",
+          "entity_type": "Person",
+          "description": "Asks about the budget."
+        }
+      ]
+    },
+    {
+      "name": "a model merge of two different speakers is not applied; the rest is",
+      "sequence": 4,
+      "refusedTiedMerges": 1,
+      "operations": [
+        {
+          "type": "merge_graph_nodes",
+          "source_id": "n-s2",
+          "target_id": "n-name-a"
+        },
+        {
+          "type": "upsert_graph_node",
+          "id": "n-budget",
+          "name": "Budget",
+          "entity_type": "Topic",
+          "description": null
+        }
+      ]
+    },
+    {
+      "name": "the speaker's node is invalidated",
+      "sequence": 5,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "invalidate_graph_node",
+          "id": "n-s1"
+        }
+      ]
+    },
+    {
+      "name": "the next upsert of that speaker makes the same node active again",
+      "sequence": 6,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_node",
+          "id": "n-again",
+          "name": "Name A",
+          "entity_type": "Person",
+          "description": null,
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "mic",
+            "speaker_id": "speaker-a"
+          }
+        },
+        {
+          "type": "upsert_graph_edge",
+          "id": "e5",
+          "source": "n-again",
+          "target": "n-budget",
+          "relation_type": "OWNS",
+          "label": null,
+          "weight": 0.6
+        }
+      ]
+    },
+    {
+      "name": "a merge of a tied node into an untied one moves the origin",
+      "sequence": 7,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_node",
+          "id": "n-guest",
+          "name": "Guest",
+          "entity_type": "Person",
+          "description": null
+        },
+        {
+          "type": "merge_graph_nodes",
+          "source_id": "n-s2",
+          "target_id": "n-guest"
+        },
+        {
+          "type": "upsert_graph_node",
+          "id": "n-b-later",
+          "name": "Speaker 1",
+          "entity_type": "Person",
+          "description": null,
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "system",
+            "speaker_id": "speaker-b"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a split of a tied node gives replacements without an origin",
+      "sequence": 8,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "split_graph_node",
+          "id": "n-s1",
+          "replacement_nodes": [
+            {
+              "id": "n-host",
+              "name": "Host",
+              "entity_type": "Person",
+              "description": null
+            },
+            {
+              "id": "n-cohost",
+              "name": "Co-host",
+              "entity_type": "Person",
+              "description": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "nodes": [
+      {
+        "id": "n-s1",
+        "name": "Name A",
+        "entity_type": "Person",
+        "active": false,
+        "speaker_origin": {
+          "provider": "local_clustering",
+          "timeline_id": "mic",
+          "speaker_id": "speaker-a"
+        }
+      },
+      {
+        "id": "n-s2",
+        "name": "Speaker 1",
+        "entity_type": "Person",
+        "active": false,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-topic",
+        "name": "Roadmap",
+        "entity_type": "Topic",
+        "active": true,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-budget",
+        "name": "Budget",
+        "entity_type": "Topic",
+        "active": true,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-guest",
+        "name": "Speaker 1",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": {
+          "provider": "local_clustering",
+          "timeline_id": "system",
+          "speaker_id": "speaker-b"
+        }
+      },
+      {
+        "id": "n-host",
+        "name": "Host",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-cohost",
+        "name": "Co-host",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": null
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "source": "n-s1",
+        "target": "n-topic",
+        "relation_type": "DISCUSSES",
+        "active": false
+      },
+      {
+        "id": "e2",
+        "source": "n-guest",
+        "target": "n-topic",
+        "relation_type": "DISCUSSES",
+        "active": true
+      },
+      {
+        "id": "e3",
+        "source": "n-s1",
+        "target": "n-topic",
+        "relation_type": "LEADS",
+        "active": false
+      },
+      {
+        "id": "e4",
+        "source": "n-s1",
+        "target": "n-s2",
+        "relation_type": "TALKS_TO",
+        "active": false
+      },
+      {
+        "id": "e5",
+        "source": "n-s1",
+        "target": "n-budget",
+        "relation_type": "OWNS",
+        "active": false
+      }
+    ],
+    "idAliases": {
+      "n-again": "n-s1",
+      "n-b-later": "n-guest",
+      "n-name-a": "n-s1"
+    }
+  }
+}

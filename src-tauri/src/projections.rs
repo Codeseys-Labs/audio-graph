@@ -2057,6 +2057,7 @@ impl fmt::Debug for ProjectionOperation {
                 entity_type: _,
                 description,
                 evidence,
+                speaker_origin,
             } => f
                 .debug_struct("UpsertGraphNode")
                 .field("id", id)
@@ -2067,6 +2068,7 @@ impl fmt::Debug for ProjectionOperation {
                     &description.as_ref().map(|_| REDACTED_DEBUG_VALUE),
                 )
                 .field("evidence", &DebugEvidenceAnchor(evidence))
+                .field("speaker_origin", &speaker_origin.is_some())
                 .finish(),
             ProjectionOperation::RemoveGraphNode { id } => {
                 f.debug_struct("RemoveGraphNode").field("id", id).finish()
@@ -2413,6 +2415,14 @@ pub enum ProjectionOperation {
         /// See `UpsertNote::evidence`.
         #[serde(default)]
         evidence: crate::claim_evidence::EvidenceAnchor,
+        /// The speaker this `person` node stands for (#735), set by trusted
+        /// code when the Graph job is accepted and never by the model: it is
+        /// left out of the model schema and removed from model output. Absent
+        /// on every patch saved before it existed, and then not serialized, so
+        /// those patches keep their bytes and their hash chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(skip)]
+        speaker_origin: Option<crate::identity::ClusterRef>,
     },
     RemoveGraphNode {
         id: String,
@@ -3154,6 +3164,11 @@ pub struct MaterializedGraphNode {
     /// See [`MaterializedNote::evidence`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<crate::claim_evidence::AdmittedClaimEvidence>,
+    /// The speaker this node stands for (#735): copied from the upsert that
+    /// carried it and kept by every later upsert that does not. Absent and
+    /// not serialized for a node that was never tied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_origin: Option<crate::identity::ClusterRef>,
 }
 
 impl fmt::Debug for MaterializedGraphNode {
@@ -3174,6 +3189,7 @@ impl fmt::Debug for MaterializedGraphNode {
             .field("basis", &self.basis)
             .field("provenance", &self.provenance)
             .field("evidence", &self.evidence)
+            .field("speaker_origin", &self.speaker_origin.is_some())
             .finish()
     }
 }
@@ -3300,6 +3316,19 @@ impl MaterializedGraph {
         patch: &ProjectionPatch,
         evidence_basis: Option<&BTreeMap<&str, &TranscriptEvent>>,
     ) -> Result<(), ProjectionApplyError> {
+        self.apply_patch_counted(patch, evidence_basis).map(|_| ())
+    }
+
+    /// [`Self::apply_patch`], returning how many `MergeGraphNodes` of the
+    /// patch were not applied because their two nodes are tied to different
+    /// speakers (#735). Only a user's link joins two speakers, and it does so
+    /// where the graph is shown, never in what is stored. The rest of the
+    /// patch applies.
+    pub fn apply_patch_counted(
+        &mut self,
+        patch: &ProjectionPatch,
+        evidence_basis: Option<&BTreeMap<&str, &TranscriptEvent>>,
+    ) -> Result<u32, ProjectionApplyError> {
         if patch.kind != ProjectionKind::Graph {
             return Err(ProjectionApplyError::WrongKind {
                 expected: ProjectionKind::Graph,
@@ -3336,6 +3365,7 @@ impl MaterializedGraph {
         // touch many nodes and edges, and every one used to deep-clone the
         // whole `ProjectionBasis` independently out of `patch.basis`.
         let basis = Arc::new(patch.basis.clone());
+        let mut refused_tied_merges: u32 = 0;
 
         for operation in &patch.operations {
             match operation {
@@ -3345,6 +3375,7 @@ impl MaterializedGraph {
                     entity_type,
                     description,
                     evidence,
+                    speaker_origin,
                 } => {
                     let final_id = next.upsert_node(
                         id,
@@ -3352,6 +3383,7 @@ impl MaterializedGraph {
                         entity_type,
                         description.clone(),
                         evidence,
+                        speaker_origin.as_ref(),
                         evidence_basis,
                         &basis,
                         patch,
@@ -3461,6 +3493,17 @@ impl MaterializedGraph {
                     // `applyProjectionGraphPatch`'s existing
                     // `sourceId === targetId` no-op guard.
                     if source_id != target_id {
+                        let origin = |id: &str| {
+                            next.active_node_index(id)
+                                .and_then(|index| next.nodes[index].speaker_origin.as_ref())
+                        };
+                        if let (Some(source), Some(target)) =
+                            (origin(&source_id), origin(&target_id))
+                            && source != target
+                        {
+                            refused_tied_merges = refused_tied_merges.saturating_add(1);
+                            continue;
+                        }
                         next.merge_nodes(&source_id, &target_id, &basis, patch)?;
                     }
                 }
@@ -3487,7 +3530,7 @@ impl MaterializedGraph {
 
         next.last_sequence = patch.sequence;
         *self = next;
-        Ok(())
+        Ok(refused_tied_merges)
     }
 
     fn has_active_node(&self, id: &str) -> bool {
@@ -3557,6 +3600,14 @@ impl MaterializedGraph {
     /// only ones whose name still fuzzy-matches. Accepted against the
     /// collision bug this whole function exists to fix; pinned by
     /// `same_id_rename_beyond_the_fuzzy_window_forks_a_disambiguated_duplicate`.
+    ///
+    /// An upsert that carries a `speaker_origin` (#735) skips the three tiers
+    /// above: it lands on the node tied to that origin, active or not (an
+    /// invalidated one becomes active again), and otherwise makes a new node.
+    /// It never takes over a node by its name, so a speaker renamed between
+    /// two jobs stays one node and two speakers who carry one label stay two.
+    /// An upsert without an origin follows the tiers and keeps the origin of
+    /// the node it lands on.
     #[allow(clippy::too_many_arguments)]
     fn upsert_node(
         &mut self,
@@ -3565,26 +3616,36 @@ impl MaterializedGraph {
         entity_type: &str,
         description: Option<String>,
         evidence: &crate::claim_evidence::EvidenceAnchor,
+        speaker_origin: Option<&crate::identity::ClusterRef>,
         evidence_basis: Option<&BTreeMap<&str, &TranscriptEvent>>,
         basis: &Arc<ProjectionBasis>,
         patch: &ProjectionPatch,
     ) -> String {
-        let same_id_match = self
-            .nodes
-            .iter()
-            .position(|node| node.id == id && fuzzy_entity_name_match(&node.name, name));
-        let target_index = same_id_match.or_else(|| {
-            self.nodes.iter().position(|node| {
-                node.valid_until_ms.is_none()
-                    && node.entity_type.eq_ignore_ascii_case(entity_type)
-                    && fuzzy_entity_name_match(&node.name, name)
-            })
-        });
+        let target_index = match speaker_origin {
+            Some(origin) => self
+                .nodes
+                .iter()
+                .position(|node| node.speaker_origin.as_ref() == Some(origin)),
+            None => self
+                .nodes
+                .iter()
+                .position(|node| node.id == id && fuzzy_entity_name_match(&node.name, name))
+                .or_else(|| {
+                    self.nodes.iter().position(|node| {
+                        node.valid_until_ms.is_none()
+                            && node.entity_type.eq_ignore_ascii_case(entity_type)
+                            && fuzzy_entity_name_match(&node.name, name)
+                    })
+                }),
+        };
 
         let final_id = match target_index {
             Some(index) => self.nodes[index].id.clone(),
             None => self.disambiguated_new_node_id(id),
         };
+        let speaker_origin = speaker_origin
+            .cloned()
+            .or_else(|| target_index.and_then(|index| self.nodes[index].speaker_origin.clone()));
 
         let next = MaterializedGraphNode {
             id: final_id.clone(),
@@ -3599,6 +3660,7 @@ impl MaterializedGraph {
             basis: Arc::clone(basis),
             provenance: patch.provenance.clone(),
             evidence: resolve_admitted_claim_evidence(evidence, evidence_basis),
+            speaker_origin,
         };
 
         match target_index {
@@ -3769,6 +3831,17 @@ impl MaterializedGraph {
         }
 
         self.invalidate_node_at(source_index, basis, patch);
+        // The survivor takes the origin of a tied source when it has none of
+        // its own, so the speaker's next upsert reaches the survivor and not
+        // the retired source. `apply_patch_counted` never merges two nodes
+        // tied to different origins.
+        if let Some(origin) = self.nodes[source_index].speaker_origin.take()
+            && let Some(target_index) = self.active_node_index(target_id)
+        {
+            self.nodes[target_index]
+                .speaker_origin
+                .get_or_insert(origin);
+        }
         for edge_index in 0..self.edges.len() {
             let edge = &mut self.edges[edge_index];
             if edge.valid_until_ms.is_some() {
@@ -3837,7 +3910,8 @@ impl MaterializedGraph {
         // pure content-creating Upsert* operations, not the structural/
         // derived-adjacent graph ops (`Strengthen`/`Weaken`/`Merge`/`Split`).
         // `EvidenceAnchor::default()` + no basis is therefore correct here,
-        // not a shortcut: there is nothing to resolve.
+        // not a shortcut: there is nothing to resolve. Replacement nodes carry
+        // no speaker origin (#735): which of them is the speaker is not known.
         for replacement in replacement_nodes {
             self.upsert_node(
                 &replacement.id,
@@ -3845,6 +3919,7 @@ impl MaterializedGraph {
                 &replacement.entity_type,
                 replacement.description.clone(),
                 &crate::claim_evidence::EvidenceAnchor::default(),
+                None,
                 None,
                 basis,
                 patch,
@@ -4585,11 +4660,12 @@ impl MaterializedProjectionState {
                 })
             }
             ProjectionKind::Graph => {
-                self.graph.apply_patch(patch, evidence_basis)?;
+                let refused_tied_merges = self.graph.apply_patch_counted(patch, evidence_basis)?;
                 Ok(MaterializedProjectionApplyOutcome::Graph {
                     last_sequence: self.graph.last_sequence,
                     node_count: self.graph.nodes.len(),
                     edge_count: self.graph.edges.len(),
+                    refused_tied_merges,
                 })
             }
         }
@@ -4857,11 +4933,14 @@ impl MaterializedProjectionState {
                 }
             }
             ProjectionKind::Graph => {
-                self.graph.apply_patch(patch, Some(&evidence_basis))?;
+                let refused_tied_merges = self
+                    .graph
+                    .apply_patch_counted(patch, Some(&evidence_basis))?;
                 MaterializedProjectionApplyOutcome::Graph {
                     last_sequence: self.graph.last_sequence,
                     node_count: self.graph.nodes.len(),
                     edge_count: self.graph.edges.len(),
+                    refused_tied_merges,
                 }
             }
         };
@@ -5029,7 +5108,7 @@ const FUZZY_ENTITY_NAME_MIN_PREFIX_RATIO: f64 = 0.6;
 /// collapse internal whitespace runs to a single space, lowercase.
 /// Punctuation is preserved at this tier — see [`fuzzy_entity_name_core`]
 /// for the looser tier that also strips it.
-fn normalized_entity_name(name: &str) -> String {
+pub(crate) fn normalized_entity_name(name: &str) -> String {
     name.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -5143,6 +5222,10 @@ pub enum MaterializedProjectionApplyOutcome {
         last_sequence: u64,
         node_count: usize,
         edge_count: usize,
+        /// Model merges this apply did not make: see
+        /// [`MaterializedGraph::apply_patch_counted`].
+        #[serde(default)]
+        refused_tied_merges: u32,
     },
 }
 
@@ -6694,6 +6777,7 @@ mod tests {
                     entity_type: "SECRET TYPE".to_string(),
                     description: Some("SECRET DESCRIPTION".to_string()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-1".to_string(),
@@ -7604,6 +7688,7 @@ mod tests {
                             entity_type: "PERSON".to_string(),
                             description: Some("SENSITIVE DESCRIPTION".to_string()),
                             evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                            speaker_origin: None,
                         },
                         ProjectionOperation::UpsertGraphNode {
                             id: "node-b".to_string(),
@@ -7611,6 +7696,7 @@ mod tests {
                             entity_type: "TOPIC".to_string(),
                             description: None,
                             evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                            speaker_origin: None,
                         },
                         ProjectionOperation::UpsertGraphEdge {
                             id: "edge-ab".to_string(),
@@ -7666,6 +7752,7 @@ mod tests {
                             entity_type: "PERSON".to_string(),
                             description: Some("SENSITIVE DESC".to_string()),
                             evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                            speaker_origin: None,
                         },
                         ProjectionOperation::UpsertGraphNode {
                             id: "node-b".to_string(),
@@ -7673,6 +7760,7 @@ mod tests {
                             entity_type: "TOPIC".to_string(),
                             description: None,
                             evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                            speaker_origin: None,
                         },
                         ProjectionOperation::UpsertGraphEdge {
                             id: "edge-ab".to_string(),
@@ -8217,6 +8305,7 @@ mod tests {
                     entity_type: "Product".to_string(),
                     description: Some("Speech knowledge graph app.".to_string()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "node-b".to_string(),
@@ -8224,6 +8313,7 @@ mod tests {
                     entity_type: "Provider".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-1".to_string(),
@@ -8264,6 +8354,7 @@ mod tests {
                     entity_type: "Provider".to_string(),
                     description: Some("Realtime STT candidate.".to_string()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-1".to_string(),
@@ -8360,6 +8451,7 @@ mod tests {
                 entity_type: "Person".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -8374,6 +8466,7 @@ mod tests {
                 entity_type: "Person".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -8432,6 +8525,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: Some("A relational database.".to_string()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -8446,6 +8540,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: Some("Open-source object-relational database.".to_string()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -8561,6 +8656,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "person:alicia".to_string(),
@@ -8568,6 +8664,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: Some("Duplicate mention of Alice.".to_string()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "project:audio-graph".to_string(),
@@ -8575,6 +8672,7 @@ mod tests {
                     entity_type: "project".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "topic:provider-work".to_string(),
@@ -8582,6 +8680,7 @@ mod tests {
                     entity_type: "topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge:alicia:owns".to_string(),
@@ -8781,6 +8880,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         let mut graph = MaterializedGraph::new("session-1");
@@ -9024,6 +9124,7 @@ mod tests {
                         entity_type: "Product".to_string(),
                         description: None,
                         evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                        speaker_origin: None,
                     }],
                 ),
                 None,
@@ -9038,6 +9139,7 @@ mod tests {
                 entity_type: "Topic".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         assert_eq!(
@@ -9085,6 +9187,7 @@ mod tests {
                     entity_type: "Topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-missing".to_string(),
@@ -9118,6 +9221,7 @@ mod tests {
                     entity_type: "Topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::MergeGraphNodes {
                     source_id: "node-missing".to_string(),
@@ -9171,6 +9275,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         assert_eq!(
@@ -9179,6 +9284,7 @@ mod tests {
                 last_sequence: 2,
                 node_count: 1,
                 edge_count: 0,
+                refused_tied_merges: 0,
             })
         );
         assert_eq!(state.graph.nodes[0].id, "node-a");
@@ -11174,6 +11280,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "person:alicia".to_string(),
@@ -11181,6 +11288,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: Some("Early duplicate mention.".to_string()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "project:audio-graph".to_string(),
@@ -11188,6 +11296,7 @@ mod tests {
                     entity_type: "project".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "topic:providers".to_string(),
@@ -11195,6 +11304,7 @@ mod tests {
                     entity_type: "topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge:alice:owns".to_string(),
@@ -11359,6 +11469,7 @@ mod tests {
                     entity_type: "SPEAKER".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "node2".to_string(),
@@ -11366,6 +11477,7 @@ mod tests {
                     entity_type: "meeting_topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge1".to_string(),
@@ -11389,6 +11501,7 @@ mod tests {
                 entity_type: "SPEAKER".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
 
@@ -11471,6 +11584,7 @@ mod tests {
                     entity_type: "Person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "node2".to_string(),
@@ -11478,6 +11592,7 @@ mod tests {
                     entity_type: "Topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
             ],
         );
@@ -11495,6 +11610,7 @@ mod tests {
                 entity_type: "Person".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         // A LATER, SEPARATE patch referencing the resurrected raw id — the
@@ -11569,6 +11685,7 @@ mod tests {
                     entity_type: "Product".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "n20".to_string(),
@@ -11576,6 +11693,7 @@ mod tests {
                     entity_type: "Topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
             ],
         );
@@ -11591,6 +11709,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -11673,6 +11792,7 @@ mod tests {
                     entity_type: "Product".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "n7".to_string(),
@@ -11680,6 +11800,7 @@ mod tests {
                     entity_type: "Product".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::MergeGraphNodes {
                     source_id: "n7".to_string(),
@@ -11724,6 +11845,7 @@ mod tests {
                     entity_type: "Person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "topic:standup".to_string(),
@@ -11731,6 +11853,7 @@ mod tests {
                     entity_type: "Topic".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
             ],
         );
@@ -11751,6 +11874,7 @@ mod tests {
                     entity_type: "Person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge1".to_string(),
@@ -11807,6 +11931,7 @@ mod tests {
                 entity_type: "Topic".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph.apply_patch(&first, None).expect("seed topic node");
@@ -11819,6 +11944,7 @@ mod tests {
                 entity_type: "Topic".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -11874,6 +12000,7 @@ mod tests {
                 entity_type: "Person".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph
@@ -11891,6 +12018,7 @@ mod tests {
                 entity_type: "Person".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
         graph.apply_patch(&collision, None).expect("Bob displaced");
@@ -11940,6 +12068,7 @@ mod tests {
                 entity_type: "Product".to_string(),
                 description: None,
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         );
 
@@ -12515,6 +12644,7 @@ mod tests {
                     entity_type: "fact".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 }],
                 confidence: 0.9,
                 provenance: ProjectionProvenance {
@@ -12689,6 +12819,7 @@ mod tests {
                     entity_type: "fact".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "node-2".to_string(),
@@ -12696,6 +12827,7 @@ mod tests {
                     entity_type: "fact".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
             ],
             confidence: 0.9,

@@ -241,6 +241,11 @@ pub struct NoteSpeakerDiagnostics {
     pub numbered_labels_accepted: u32,
     pub first_draft_kept: u32,
     pub offer_collisions: u32,
+    /// Graph jobs (#735): `person` node upserts tied to a speaker origin.
+    pub graph_origins_tied: u32,
+    /// Graph jobs (#735): `person` node upserts left untied because their
+    /// name was a label different speakers shared.
+    pub graph_shared_labels_untied: u32,
 }
 
 #[derive(Default)]

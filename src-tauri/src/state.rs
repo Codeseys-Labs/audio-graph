@@ -1804,6 +1804,7 @@ mod rotation_tests {
                 entity_type: "Product".into(),
                 description: Some("Streaming speech knowledge graph app.".into()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
             confidence: 0.87,
             provenance: crate::projections::ProjectionProvenance {
@@ -2228,6 +2229,7 @@ mod rotation_tests {
                 last_sequence: 1,
                 node_count: 1,
                 edge_count: 0,
+                refused_tied_merges: 0,
             }
         );
 
