@@ -36,19 +36,20 @@ tauri-build = { version = "2.5.6", features = [] }
 # Whisper ASR and llama.cpp LLM inference on Windows/Linux.
 # macOS Metal acceleration is always enabled (see platform-specific deps below).
 [features]
-# Local ML inference (whisper.cpp ASR, llama.cpp + mistral.rs LLM) is ON by
+# Local ML inference (whisper.cpp ASR, llama.cpp LLM) is ON by
 # default so existing builds are unchanged. Build with
 # `--no-default-features --features cloud` for a fast, light, cloud-only build
 # (Deepgram/OpenRouter/etc.) that skips the heavy native ML compile — and whose
 # test binary actually launches on Windows (the ML libs' native link otherwise
 # aborts the test harness; see ADR-0007 / docs/reviews).
 default = ["local-ml"]
-local-ml = ["asr-whisper", "llm-llama", "llm-mistralrs"]
+# In-process local LLM serving is consolidated on llama.cpp; the un-wired
+# mistral.rs backend and its `llm-mistralrs` feature were retired in #695.
+local-ml = ["asr-whisper", "llm-llama"]
 # Marker for the cloud-only build (no local ML). No deps of its own.
 cloud = []
 asr-whisper = ["dep:whisper-rs"]
 llm-llama = ["dep:llama-cpp-2"]
-llm-mistralrs = ["dep:mistralrs"]
 decision-laya = ["audio-graph-decision-engine/decision-laya"]
 decision-d3 = ["audio-graph-decision-engine/decision-d3"]
 decision-clef = ["audio-graph-decision-engine/decision-clef"]
@@ -341,15 +342,9 @@ h2 = "0.4"
 llama-cpp-2 = { version = "0.1.139", optional = true }
 encoding_rs = "0.8"
 
-# Rust-native LLM inference (mistral.rs on Candle)
-# Metal GPU acceleration requires full Xcode (not just CLT) for the Metal shader
-# compiler. Use default (CPU) features here; add platform-specific Metal feature
-# in the [target.'cfg(target_os = "macos")'.dependencies] section when full Xcode
-# is available. Set MISTRALRS_METAL_PRECOMPILE=0 to skip shader precompilation.
-mistralrs = { version = "0.8", optional = true }
-
-# JSON Schema derivation (used by mistral.rs structured generation)
-# Must match the schemars version used by mistralrs (v1.x)
+# JSON Schema derivation (projection-patch draft schema for vLLM structured
+# decoding and the generate-then-validate prompt contract). Must match the
+# schemars major used by `audio-graph-ipc-contract` (v1.x).
 schemars = "1"
 
 # Streaming speaker diarization (Sortformer ONNX via parakeet-rs)

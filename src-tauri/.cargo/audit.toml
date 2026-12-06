@@ -31,36 +31,37 @@ ignore = [
     "RUSTSEC-2024-0420",
     "RUSTSEC-2024-0429",
 
-    # ── Tauri / mistral.rs / model-loading helpers: unmaintained ─────
+    # ── Tauri / model-loading helpers: unmaintained ──────────────────
     # Source: transitive build/UI helpers — paste, proc-macro-error,
-    # number_prefix (progress-display crates), fxhash (selectors /
-    # kuchikiki, used by tauri-utils HTML scanning), rust-unic (urlpattern
-    # via tauri-utils).
+    # rust-unic (urlpattern via tauri-utils). The fxhash (RUSTSEC-2025-0057)
+    # and number_prefix (RUSTSEC-2025-0119) ignores were dropped in #695:
+    # only mistralrs pulled them.
     # Blocker: upstream maintenance, not AudioGraph-owned runtime code.
     # Remediation: drop entries as upstream crates migrate to maintained
     # alternatives.
     "RUSTSEC-2024-0370", # proc-macro-error unmaintained
     "RUSTSEC-2024-0436", # paste unmaintained
-    "RUSTSEC-2025-0057", # fxhash unmaintained
     "RUSTSEC-2025-0075",
     "RUSTSEC-2025-0080",
     "RUSTSEC-2025-0081",
     "RUSTSEC-2025-0098",
     "RUSTSEC-2025-0100",
-    "RUSTSEC-2025-0119",
 
     # ── candle-core 0.10 → zip 7.2 (read-only, default-features = false) ──
-    # Source: mistralrs 0.8.1 (default `local-ml` → `llm-mistralrs`) requires
-    # candle-core ^0.10.2 (as do candle-based backends), which requires
+    # Source: the opt-in `decision-d3` / `decision-clef` features of
+    # audio-graph-decision-engine require candle-core ^0.10.2, which requires
     # zip ^7.2.0. candle-core 0.11 moves only to zip ^8.6; every advisory below
-    # needs zip >=9. mistralrs 0.8.1 is the latest release (2026-11-21).
+    # needs zip >=9. Since #695 retired mistralrs, the default `local-ml`
+    # build no longer compiles zip at all (`cargo tree -i zip` is empty), but
+    # the crate stays in Cargo.lock for those opt-in features, and cargo-audit
+    # scans the whole lockfile.
     # Reachability: candle-core builds zip with `default-features = false`
     # (Stored entries only: no AES, no deflate, no legacy Shrink/Reduce/Implode
     # decoders) and only calls `ZipArchive::new` + `by_name` to read local
     # `.npz` / `.pth` weights in `npy.rs` / `pickle.rs`. It never calls
     # `ZipArchive::extract` or `ZipStreamReader`, and AudioGraph code does not
     # depend on zip directly.
-    # Remediation: drop these IDs when mistralrs/candle resolve zip >=9, or if
+    # Remediation: drop these IDs when candle resolves zip >=9, or if
     # a direct zip dependency or an extract call path is added.
     "RUSTSEC-2026-0367", # zip: SUID/SGID bits preserved by extract
     "RUSTSEC-2026-0368", # zip: extract creates escaping symlinks

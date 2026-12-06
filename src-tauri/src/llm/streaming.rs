@@ -675,9 +675,12 @@ async fn run_local_llama_stream(
     drain_engine_stream_events(event_rx, &tx, metadata).await;
 }
 
-/// mistral.rs (Candle GGUF) streaming adapter.
+/// mistral.rs (Candle GGUF) streaming adapter — retired backend (#695).
 ///
-/// Mirrors [`run_local_llama_stream`]: the engine owns the async stream over its
+/// No build can load a mistral.rs engine any more, so in practice this always
+/// reaches the missing-or-unloaded `Error` terminal below. The bridge is kept so
+/// a persisted `MistralRs` selection that slips past the start gates still ends
+/// with exactly one terminal event. Mirrors [`run_local_llama_stream`]: the engine owns the async stream over its
 /// dedicated tokio runtime and emits one [`LlmStreamEvent::Delta`] per streamed
 /// content fragment, then exactly one terminal `Done` / `Cancelled` / `Error`.
 /// This bridge pulls the explicit `mistralrs_engine` backend handle, locks it,
@@ -2242,8 +2245,8 @@ mod tests {
     // GGUF, so these tests exercise the model-free seams: the dispatch guards
     // (missing handle / cancel-before-start) and the shared drain loop
     // (`drain_engine_stream_events`) fed synthetic `LlmStreamEvent`s. They run on
-    // every build (no `llm-mistralrs` feature gate needed: a missing-or-unloaded
-    // handle and a synthetic event feed touch no engine internals).
+    // every build: the backend is retired (#695) and its engine slot can only be
+    // missing or unloaded, and a synthetic event feed touches no engine internals.
     // ------------------------------------------------------------------
 
     fn mistralrs_request(handles: StreamBackendHandles) -> StreamChatRequest {

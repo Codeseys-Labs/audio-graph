@@ -1094,18 +1094,12 @@ fn local_llm_provider_availability_error(
                 None
             }
         }
+        // mistral.rs was retired (#695): no build compiles a loader, so a
+        // persisted `MistralRs` selection fails closed with the registry-owned
+        // `ProviderDeferred` error instead of naming a Cargo feature that no
+        // longer exists.
         crate::settings::LlmProvider::MistralRs { .. } => {
-            #[cfg(not(feature = "llm-mistralrs"))]
-            {
-                Some(AppError::ProviderUnavailable {
-                    provider: "MistralRs".to_string(),
-                    required_feature: "local-ml or llm-mistralrs".to_string(),
-                })
-            }
-            #[cfg(feature = "llm-mistralrs")]
-            {
-                None
-            }
+            crate::provider_registry::ensure_llm_provider_start_enabled(provider).err()
         }
         _ => None,
     }
@@ -4907,8 +4901,9 @@ async fn collect_chat_reply(
 /// Returns `true` when the active LLM provider has a streaming code path.
 /// Api/OpenRouter stream provider chunks directly; LocalLlama uses the explicit
 /// backend-handle request path and emits one honest local delta until the local
-/// engine exposes token callbacks; MistralRs streams token deltas through its
-/// gated `stream_chat` engine path ([`crate::llm::streaming::run_mistralrs_stream`]);
+/// engine exposes token callbacks; MistralRs is retired (#695) and its bridge
+/// ([`crate::llm::streaming::run_mistralrs_stream`]) only reports the
+/// missing-or-unloaded engine terminal;
 /// AwsBedrock drives the `ConverseStream` event stream via the on-demand
 /// `aws_sdk_bedrockruntime` adapter ([`crate::llm::bedrock`]).
 fn provider_supports_streaming(p: &crate::settings::LlmProvider) -> bool {
@@ -23075,51 +23070,48 @@ mod tests {
         assert!(local_asr_provider_availability_error(&provider).is_none());
     }
 
-    #[cfg(not(any(feature = "llm-llama", feature = "llm-mistralrs")))]
+    #[cfg(not(feature = "llm-llama"))]
     #[test]
-    fn cloud_only_local_llms_return_provider_unavailable() {
-        for (provider, expected_provider, expected_feature) in [
-            (
-                crate::settings::LlmProvider::LocalLlama,
-                "LocalLlama",
-                "local-ml or llm-llama",
-            ),
-            (
-                crate::settings::LlmProvider::MistralRs {
-                    model_id: "mistralrs-qwen".to_string(),
-                },
-                "MistralRs",
-                "local-ml or llm-mistralrs",
-            ),
-        ] {
-            let error = local_llm_provider_availability_error(&provider)
-                .expect("cloud-only local LLM should be unavailable");
-            match error {
-                AppError::ProviderUnavailable {
-                    provider,
-                    required_feature,
-                } => {
-                    assert_eq!(provider, expected_provider);
-                    assert_eq!(required_feature, expected_feature);
-                }
-                other => panic!("expected ProviderUnavailable, got {other:?}"),
+    fn cloud_only_local_llama_returns_provider_unavailable() {
+        let error =
+            local_llm_provider_availability_error(&crate::settings::LlmProvider::LocalLlama)
+                .expect("cloud-only local llama.cpp should be unavailable");
+        match error {
+            AppError::ProviderUnavailable {
+                provider,
+                required_feature,
+            } => {
+                assert_eq!(provider, "LocalLlama");
+                assert_eq!(required_feature, "local-ml or llm-llama");
             }
+            other => panic!("expected ProviderUnavailable, got {other:?}"),
         }
     }
 
-    #[cfg(all(feature = "llm-llama", feature = "llm-mistralrs"))]
+    #[cfg(feature = "llm-llama")]
     #[test]
-    fn local_ml_local_llms_are_provider_available() {
+    fn local_ml_local_llama_is_provider_available() {
         assert!(
             local_llm_provider_availability_error(&crate::settings::LlmProvider::LocalLlama)
                 .is_none()
         );
-        assert!(
+    }
+
+    /// mistral.rs is retired in every build (#695): a persisted selection is
+    /// refused with the registry-owned deferral, never treated as available.
+    #[test]
+    fn retired_mistralrs_is_deferred_in_every_build() {
+        let error =
             local_llm_provider_availability_error(&crate::settings::LlmProvider::MistralRs {
                 model_id: "mistralrs-qwen".to_string(),
             })
-            .is_none()
-        );
+            .expect("retired mistral.rs must never be available");
+        match error {
+            AppError::ProviderDeferred { provider_id, .. } => {
+                assert_eq!(provider_id, "llm.mistralrs");
+            }
+            other => panic!("expected ProviderDeferred, got {other:?}"),
+        }
     }
 
     #[test]

@@ -38,7 +38,6 @@ const LOCAL_WHISPER_FEATURES: &[&str] = &["local-ml", "asr-whisper"];
 const SHERPA_STREAMING_FEATURES: &[&str] = &["sherpa-streaming"];
 const MOONSHINE_FEATURES: &[&str] = &["asr-moonshine"];
 const LOCAL_LLAMA_FEATURES: &[&str] = &["local-ml", "llm-llama"];
-const MISTRALRS_FEATURES: &[&str] = &["local-ml", "llm-mistralrs"];
 
 pub const WHISPER_MODEL_SMALL_EN: &str = "ggml-small.en.bin";
 pub const LLM_MODEL_FILENAME: &str = "lfm2-350m-extract-q4_k_m.gguf";
@@ -1246,6 +1245,19 @@ const OPENAI_REALTIME_AGENT_PRIVACY: ProviderPrivacyDescriptor = ProviderPrivacy
 const ARTIFICIAL_ANALYSIS_STREAMING_STT_SOURCE_URL: &str =
     "https://artificialanalysis.ai/speech-to-text/streaming";
 const ARTIFICIAL_ANALYSIS_STREAMING_STT_SOURCE_DATE: &str = "2026-06-25";
+/// mistral.rs was retired from the default `local-ml` build in #695: the
+/// `mistralrs` crate and `llm-mistralrs` feature are gone and no build can load
+/// a model through it. The descriptor stays (as `Planned`) only so persisted
+/// `LlmProvider::MistralRs` settings keep a truthful, non-selectable home.
+const MISTRALRS_RETIRED_ROADMAP: ProviderRoadmapMetadata = ProviderRoadmapMetadata {
+    source_url: "https://github.com/Codeseys-Labs/audio-graph/issues/695",
+    source_date: "2026-12-06",
+    auth_schema: ProviderCredentialSchemaStatus::NotRequired,
+    not_selectable_reason: Some(
+        "Retired: no build includes the mistral.rs runtime. Use Local llama.cpp for in-process local inference.",
+    ),
+};
+
 const AUTH_REQUIRED_SCHEMA_NOT_WIRED: ProviderRoadmapMetadata = ProviderRoadmapMetadata {
     source_url: ARTIFICIAL_ANALYSIS_STREAMING_STT_SOURCE_URL,
     source_date: ARTIFICIAL_ANALYSIS_STREAMING_STT_SOURCE_DATE,
@@ -2046,7 +2058,6 @@ pub const MVP_SELECTABLE_PROVIDERS: &[&str] = &[
     "llm.sambanova",
     "llm.openrouter",
     "llm.aws_bedrock",
-    "llm.mistralrs",
     "tts.none",
     "tts.deepgram_aura",
 ];
@@ -3223,11 +3234,13 @@ pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
         display_name: "mistral.rs local",
         stage: ProviderStage::Llm,
         settings_variant: "mistralrs",
-        status: ProviderStatus::Implemented,
+        // Retired in #695 — see `MISTRALRS_RETIRED_ROADMAP`.
+        status: ProviderStatus::Planned,
         ui_selectable: provider_id_is_mvp_selectable("llm.mistralrs"),
         transport: ProviderTransport::Local,
         credential_keys: &[],
-        required_features: MISTRALRS_FEATURES,
+        // No Cargo feature enables a mistral.rs runtime any more.
+        required_features: &[],
         model_catalog: ModelCatalogPolicy::LocalFiles,
         local_models: LOCAL_LLM_MODELS,
         fixed_model_catalog: None,
@@ -3243,7 +3256,7 @@ pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
         lifecycle: LOCAL_IN_PROCESS_LIFECYCLE,
         privacy: LOCAL_PRIVACY,
         enterprise: None,
-        roadmap: None,
+        roadmap: Some(MISTRALRS_RETIRED_ROADMAP),
         supports_streaming: true,
         supports_partial_revisions: false,
         supports_diarization: false,
@@ -4573,7 +4586,6 @@ mod registry_tests {
             ("asr.sherpa_onnx", &["sherpa-streaming"] as &[&str]),
             ("asr.moonshine", &["asr-moonshine"] as &[&str]),
             ("llm.local_llama", &["local-ml", "llm-llama"] as &[&str]),
-            ("llm.mistralrs", &["local-ml", "llm-mistralrs"] as &[&str]),
         ];
 
         for (id, expected) in expectations {
@@ -4589,10 +4601,38 @@ mod registry_tests {
                 .iter()
                 .filter(|descriptor| descriptor.transport == ProviderTransport::Local)
                 .all(|descriptor| {
-                    descriptor.id == "tts.none" || !descriptor.required_features.is_empty()
+                    descriptor.id == "tts.none"
+                        || descriptor.id == "llm.mistralrs"
+                        || !descriptor.required_features.is_empty()
                 }),
-            "local runtime providers should declare their enabling feature unless they are always available"
+            "local runtime providers should declare their enabling feature unless they are always available (or retired)"
         );
+    }
+
+    #[test]
+    fn retired_mistralrs_is_planned_unselectable_and_featureless() {
+        // #695: mistral.rs had no production loader; the descriptor survives only
+        // so persisted `mistralrs` settings resolve, and must never be offered.
+        let descriptor = descriptor_by_id("llm.mistralrs");
+        assert_eq!(descriptor.settings_variant, "mistralrs");
+        assert_eq!(descriptor.status, ProviderStatus::Planned);
+        assert!(!descriptor.ui_selectable);
+        assert!(!MVP_SELECTABLE_PROVIDERS.contains(&"llm.mistralrs"));
+        assert!(descriptor.required_features.is_empty());
+        let roadmap = descriptor
+            .roadmap
+            .expect("retired mistral.rs should explain why it is not selectable");
+        assert_eq!(
+            roadmap.auth_schema,
+            ProviderCredentialSchemaStatus::NotRequired
+        );
+        assert!(
+            roadmap
+                .not_selectable_reason
+                .is_some_and(|reason| reason.contains("llama.cpp"))
+        );
+        // The consolidated in-process local LLM stays selectable.
+        assert!(descriptor_by_id("llm.local_llama").ui_selectable);
     }
 
     #[test]
