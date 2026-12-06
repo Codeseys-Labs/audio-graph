@@ -81,17 +81,29 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          flex=""
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            flex=";scheduling=flex"
+          # On `push`, run only the hard-gated Linux E2E leg so non-blocking
+          # (`continue_on_error: true`) macOS/Windows E2E builds do not burn
+          # paid runners on every master merge; schedule (flex) and manual
+          # workflow_dispatch still run all 3 OSes (#740).
+          if [ "$EVENT_NAME" = "push" ]; then
+            matrix_json=$(jq -cn '{
+              include: [
+                { os: "linux", runner: "blacksmith-4vcpu-ubuntu-2404", continue_on_error: false }
+              ]
+            }')
+          else
+            flex=""
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              flex=";scheduling=flex"
+            fi
+            matrix_json=$(jq -cn --arg flex "$flex" '{
+              include: [
+                { os: "linux",   runner: ("blacksmith-4vcpu-ubuntu-2404" + $flex),  continue_on_error: false },
+                { os: "macos",   runner: ("blacksmith-6vcpu-macos-15" + $flex),     continue_on_error: true },
+                { os: "windows", runner: ("blacksmith-4vcpu-windows-2025" + $flex), continue_on_error: true }
+              ]
+            }')
           fi
-          matrix_json=$(jq -cn --arg flex "$flex" '{
-            include: [
-              { os: "linux",   runner: ("blacksmith-4vcpu-ubuntu-2404" + $flex),  continue_on_error: false },
-              { os: "macos",   runner: ("blacksmith-6vcpu-macos-15" + $flex),     continue_on_error: true },
-              { os: "windows", runner: ("blacksmith-4vcpu-windows-2025" + $flex), continue_on_error: true }
-            ]
-          }')
           echo "matrix=${matrix_json}" >> "$GITHUB_OUTPUT"
 
           if [ "$EVENT_NAME" != "push" ]; then
