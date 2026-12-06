@@ -64,6 +64,8 @@ use rubato::{
     WindowFunction,
 };
 
+use crate::audio::pcm::pcm_s16_to_f32_sample;
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -763,12 +765,8 @@ fn build_stream(
     // the same `pull_pcm` helper that drains the ringbuf consumer.
     let stream = match sample_format {
         SampleFormat::I16 => {
-            let mut state = CallbackState {
-                consumer,
-                cancel: cancel.clone(),
-                source_channels,
-                device_channels,
-            };
+            let mut state =
+                CallbackState::new(consumer, cancel.clone(), source_channels, device_channels);
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [i16], _info| {
@@ -779,12 +777,8 @@ fn build_stream(
             )?
         }
         SampleFormat::F32 => {
-            let mut state = CallbackState {
-                consumer,
-                cancel: cancel.clone(),
-                source_channels,
-                device_channels,
-            };
+            let mut state =
+                CallbackState::new(consumer, cancel.clone(), source_channels, device_channels);
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _info| {
@@ -795,12 +789,8 @@ fn build_stream(
             )?
         }
         SampleFormat::U16 => {
-            let mut state = CallbackState {
-                consumer,
-                cancel: cancel.clone(),
-                source_channels,
-                device_channels,
-            };
+            let mut state =
+                CallbackState::new(consumer, cancel.clone(), source_channels, device_channels);
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [u16], _info| {
@@ -1100,49 +1090,85 @@ fn unit_f32_to_i16(sample: f32) -> i16 {
     }
 }
 
+/// Mono frames the callback can pull from the ring per pass. Typical host
+/// callbacks ask for 64 to 4096 frames, so one pass covers them; a larger
+/// request is served in several passes over the same scratch.
+const CALLBACK_SCRATCH_FRAMES: usize = 8_192;
+
 /// Per-stream state living inside the cpal callback closure. Owns the
 /// consumer side of the ring buffer + a clone of the cancel flag.
+///
+/// Everything here runs on the realtime audio thread, so it must not touch
+/// the heap: the scratch is allocated once in [`CallbackState::new`] and is a
+/// boxed slice, which cannot grow.
 struct CallbackState {
     consumer: HeapCons<i16>,
     cancel: Arc<AtomicBool>,
     source_channels: u16,
     device_channels: u16,
+    scratch: Box<[i16]>,
 }
 
 impl CallbackState {
-    /// Drain N source samples (mono i16) into a frame buffer. On cancel,
-    /// drain everything pending and silence. The frame buffer is laid out
-    /// per cpal convention: interleaved per-channel.
-    fn pull_mono(&mut self, frames: usize) -> Vec<i16> {
-        if self.cancel.load(Ordering::SeqCst) {
-            // Drain whatever's queued so subsequent resume() doesn't play
-            // stale samples.
-            let mut bin = vec![0i16; self.consumer.occupied_len()];
-            let n = self.consumer.pop_slice(&mut bin);
-            let _ = (bin, n); // discard
-            return vec![0i16; frames];
+    fn new(
+        consumer: HeapCons<i16>,
+        cancel: Arc<AtomicBool>,
+        source_channels: u16,
+        device_channels: u16,
+    ) -> Self {
+        Self {
+            consumer,
+            cancel,
+            source_channels,
+            device_channels,
+            scratch: vec![0i16; CALLBACK_SCRATCH_FRAMES].into_boxed_slice(),
         }
-        let mut buf = vec![0i16; frames];
-        self.consumer.pop_slice(&mut buf);
-        buf
+    }
+
+    /// Pull up to `frames` mono source samples into the scratch and return
+    /// them. The result holds `frames.min(CALLBACK_SCRATCH_FRAMES)` samples:
+    /// what the ring had, then silence. On cancel, drop everything pending
+    /// and return silence.
+    fn pull_mono(&mut self, frames: usize) -> &[i16] {
+        let mono = &mut self.scratch[..frames.min(CALLBACK_SCRATCH_FRAMES)];
+        let filled = if self.cancel.load(Ordering::SeqCst) {
+            // Drop whatever's queued so subsequent resume() doesn't play
+            // stale samples. `i16` has no destructor, so this only moves the
+            // read index.
+            self.consumer.clear();
+            0
+        } else {
+            self.consumer.pop_slice(mono)
+        };
+        // The scratch still holds the previous pass, so an underrun must be
+        // silenced explicitly.
+        mono[filled..].fill(0);
+        mono
     }
 
     fn fill_i16(&mut self, data: &mut [i16]) {
-        let frames = data.len() / self.device_channels as usize;
-        let mono = self.pull_mono(frames);
-        write_interleaved_i16(data, &mono, self.source_channels, self.device_channels);
+        self.fill_with(data, write_interleaved_i16);
     }
 
     fn fill_f32(&mut self, data: &mut [f32]) {
-        let frames = data.len() / self.device_channels as usize;
-        let mono = self.pull_mono(frames);
-        write_interleaved_f32(data, &mono, self.source_channels, self.device_channels);
+        self.fill_with(data, write_interleaved_f32);
     }
 
     fn fill_u16(&mut self, data: &mut [u16]) {
-        let frames = data.len() / self.device_channels as usize;
-        let mono = self.pull_mono(frames);
-        write_interleaved_u16(data, &mono, self.source_channels, self.device_channels);
+        self.fill_with(data, write_interleaved_u16);
+    }
+
+    /// Fill one device buffer, at most [`CALLBACK_SCRATCH_FRAMES`] frames per
+    /// pass so an oversized host buffer never needs a larger scratch.
+    fn fill_with<T>(&mut self, data: &mut [T], write: fn(&mut [T], &[i16], u16, u16)) {
+        let (source_channels, device_channels) = (self.source_channels, self.device_channels);
+        if device_channels == 0 {
+            return;
+        }
+        for block in data.chunks_mut(CALLBACK_SCRATCH_FRAMES * usize::from(device_channels)) {
+            let mono = self.pull_mono(block.len() / usize::from(device_channels));
+            write(block, mono, source_channels, device_channels);
+        }
     }
 }
 
@@ -1162,9 +1188,10 @@ fn write_interleaved_i16(out: &mut [i16], mono: &[i16], _src_ch: u16, dev_ch: u1
 }
 
 fn write_interleaved_f32(out: &mut [f32], mono: &[i16], _src_ch: u16, dev_ch: u16) {
-    let scale = 1.0_f32 / i16::MAX as f32;
     for (frame_idx, &sample) in mono.iter().enumerate() {
-        let f = sample as f32 * scale;
+        // The shared full-scale conversion: `i16::MIN` is exactly -1.0 and
+        // `i16::MAX` exactly 1.0, so the device never sees an over-range sample.
+        let f = pcm_s16_to_f32_sample(sample);
         for ch in 0..dev_ch as usize {
             let idx = frame_idx * dev_ch as usize + ch;
             if idx < out.len() {

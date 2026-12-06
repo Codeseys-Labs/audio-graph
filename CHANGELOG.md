@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Playback no longer allocates on the realtime audio callback: it reuses one fixed 8192-frame scratch and drops cancelled audio by moving the ring's read index. `f32` output devices now receive `i16::MIN` as exactly `-1.0` instead of `-1.0000305`. The capture pipeline replaces `NaN` and infinite samples with silence before downmix and resampling and again before emitting, so the processed bus always carries finite samples; the first replacement on a source logs one `AudioPipeline: replaced … non-finite … sample(s) with silence` warning (#719).
 - With `AUDIOGRAPH_DATA_DIR` set to an absolute directory, log files (`audio-graph.log` and archived `audio-graph-<YYYYMMDD-HHMMSS>.log`) are written, archived, and purged under `<AUDIOGRAPH_DATA_DIR>/logs/` instead of `<config>/audio-graph/logs/`, leaving credentials, settings, and models in their default roots (#636, #686).
 - A projection holdback wake-up crossing Stop no longer leaves Notes and Graph without a job for the final transcript basis (#684).
 - After Stop, the resident Notes and Graph tabs show the same saved coverage and recovery notices as session review once the final projection pass settles (#679).
