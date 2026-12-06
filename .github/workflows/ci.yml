@@ -77,6 +77,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Bounded Node 24 canary for ilammy/msvc-dev-cmd@v1.13.0 (still declares node20
+  # upstream; every other JS action in this repo natively runs on node24) (#178).
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   # ── Stage 0: Preflight (path classification + zero-dep hygiene) ────
@@ -110,7 +113,7 @@ jobs:
       macos_runner: ${{ steps.classify.outputs.macos_runner }}
       windows_runner: ${{ steps.classify.outputs.windows_runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           path: audio-graph
@@ -341,7 +344,7 @@ jobs:
           # by Vite), Rust files imported directly by Vitest via `?raw`, and the
           # contract crates generating `src/generated/*`.
           frontend_re='^(src/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|[^/]+\.ts$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
-          rust_re='^(src-tauri/|\.github/keys/pipewire-upstream-ppa\.gpg$|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
+          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           # Kit tests read only 4 frontend files plus Rust backend sources and
           # the runtime diagnostic contract crate (#740).
@@ -508,7 +511,7 @@ jobs:
     runs-on: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -524,12 +527,8 @@ jobs:
       # cairo / harfbuzz / atk via Tauri v2's Linux runtime.
       - name: Install system dependencies
         run: |
-          # Vendored PPA key (fingerprint-pinned) instead of add-apt-repository:
-          # Launchpad's signing-key API outage (GPGKeyTemporarilyNotFoundError)
-          # held two landings on 2026-08-25 — seed audio-graph-6a8e.
-          sudo install -d -m 0755 /etc/apt/keyrings
-          sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
+          # Stock Ubuntu 24.04 packages (libpipewire-0.3-dev 1.0.5) satisfy rsac;
+          # third-party pipewire-debian PPA removed (#349).
           sudo apt-get update
           sudo apt-get install -y \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
@@ -606,7 +605,7 @@ jobs:
     runs-on: ${{ needs.preflight.outputs.linux_2vcpu_runner }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: Cache Bun package store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -652,7 +651,7 @@ jobs:
     runs-on: ${{ needs.preflight.outputs.windows_runner }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
@@ -687,7 +686,7 @@ jobs:
       # https://crates.io/crates/cargo-audit periodically and bump by hand.
       CARGO_AUDIT_VERSION: "0.22.2"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -758,7 +757,7 @@ jobs:
     runs-on: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -772,9 +771,6 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
@@ -856,7 +852,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.cloud_smoke_matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -879,7 +875,7 @@ jobs:
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -977,7 +973,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.optional_matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1000,7 +996,7 @@ jobs:
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
       - name: Probe / install Windows system dependencies
@@ -1081,7 +1077,7 @@ jobs:
       CMAKE_C_FLAGS_RELWITHDEBINFO: /MDd
       CMAKE_CXX_FLAGS_RELWITHDEBINFO: /MDd
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1090,7 +1086,7 @@ jobs:
         with:
           workspaces: audio-graph/src-tauri
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Probe / install Windows system dependencies
         shell: pwsh
@@ -1147,7 +1143,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.cloud_smoke_matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1169,7 +1165,7 @@ jobs:
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
       - name: Probe / install Windows system dependencies
@@ -1247,7 +1243,7 @@ jobs:
     runs-on: ${{ needs.preflight.outputs.macos_runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1282,7 +1278,7 @@ jobs:
       # steps (debug-profile-only; see src-tauri/build.rs) (#741).
       AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1295,7 +1291,7 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Probe / install system dependencies
         shell: pwsh
@@ -1353,7 +1349,7 @@ jobs:
           - os: linux
             runner: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1372,7 +1368,7 @@ jobs:
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
       - name: Install Windows system dependencies
@@ -1497,6 +1493,18 @@ jobs:
           cargo tree --locked --features rocksdb *> "$env:GITHUB_WORKSPACE/evidence/tree-rocksdb-${{ matrix.os }}.txt"
           exit 0
 
+      - name: Verify storage-probe featureless contract (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --no-default-features --all-targets
+
+      - name: Verify storage-probe kv-surrealkv unit tests (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --features surrealkv --lib
+
+      - name: Verify storage-probe kv-rocksdb unit tests (#277)
+        working-directory: audio-graph/ci/storage-probe
+        run: cargo test --locked --release --features rocksdb --lib
+
       - name: Durability probe (best-effort, kill/restart across processes)
         if: matrix.os != 'windows'
         continue-on-error: true
@@ -1561,7 +1569,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.live_audio_matrix) }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: audio-graph
 
@@ -1573,9 +1581,6 @@ jobs:
       - name: Install Linux system dependencies
         if: matrix.os == 'linux'
         run: |
-          sudo install -d -m 0755 /etc/apt/keyrings
-          sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
-          echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \

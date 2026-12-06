@@ -73,6 +73,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Bounded Node 24 canary for ilammy/msvc-dev-cmd@v1.13.0 (#178).
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   test-binary:
@@ -85,7 +87,7 @@ jobs:
           && 'blacksmith-4vcpu-windows-2025'
           || 'blacksmith-6vcpu-macos-15' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           # No step here pushes, and later steps run build output from an
@@ -115,7 +117,7 @@ jobs:
         if: inputs.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: inputs.os == 'windows'
 
       # Inputs reach `run:` through env, never `${{ }}` interpolation, so a
