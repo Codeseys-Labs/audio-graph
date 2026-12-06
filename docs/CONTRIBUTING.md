@@ -49,12 +49,12 @@ several minutes. Subsequent runs are incremental.
 
 ## 2. How the `rsac` pin works
 
-`src-tauri/Cargo.toml` pulls rsac v0.4.4 from the official Git repository at a
+`src-tauri/Cargo.toml` pulls rsac v0.5.0 from the official Git repository at a
 full revision, with platform-specific features and default features disabled:
 
 ```toml
 [target.'cfg(target_os = "linux")'.dependencies]
-rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.git", rev = "ea2019bba217cab695d45696bc2ca25430b23dc2", default-features = false, features = ["feat_linux"] }
+rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.git", rev = "b50d4cb646c57fd0fd79452f71088d9a3e9521f7", default-features = false, features = ["feat_linux", "hotplug-recovery"] }
 ```
 
 The manifest plus `src-tauri/Cargo.lock` is the only repository/release source
@@ -187,7 +187,7 @@ offline tests (Windows, `bun run test:kit`), security audit, Linux, cloud and
 optional Rust features, Windows debug CRT, default Tauri packaging, macOS,
 Windows, storage-engine evidence, and approval-gated live audio.
 
-Cargo pins rsac v0.4.4 directly. CI verifies the exact package identity through
+Cargo pins rsac v0.5.0 directly. CI verifies the exact package identity through
 `cargo metadata --locked`; there is no sibling checkout or separately
 configurable rsac SHA.
 

@@ -82,7 +82,7 @@ feature to enable (`local-ml`, `asr-whisper`, `llm-llama`, or `llm-mistralrs`).
 ## Quick start
 
 ```bash
-# 1. Clone AudioGraph. Cargo resolves the exact rsac v0.4.4 revision.
+# 1. Clone AudioGraph. Cargo resolves the exact rsac v0.5.0 revision.
 git clone https://github.com/Codeseys-Labs/audio-graph.git
 cd audio-graph
 
@@ -321,7 +321,7 @@ The [`docs/`](docs/) directory is organized by purpose:
 
 ## Releasing
 
-AudioGraph consumes rsac v0.4.4 from the official Git repository at the full
+AudioGraph consumes rsac v0.5.0 from the official Git repository at the full
 revision pinned in [`src-tauri/Cargo.toml`](src-tauri/Cargo.toml). The manifest
 and committed `src-tauri/Cargo.lock` are the build/release source of truth; a
 sibling checkout is not required and must never be selected implicitly.
