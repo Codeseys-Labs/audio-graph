@@ -5507,7 +5507,7 @@ pub async fn send_chat_message(
     // (correlation proxy for Ask-AI on a question card; see card_telemetry's
     // module doc for why this is not attribution).
     crate::card_telemetry::log_chat_invoked(&state.current_session_id());
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+    let session_lifecycle = state.session_lifecycle.lock().await;
 
     let settings = read_settings_for_session_content(state.inner(), "llm_chat")?;
     enforce_chat_provider_start(&settings)?;
@@ -5534,6 +5534,9 @@ pub async fn send_chat_message(
         user_turn,
         history_generation,
     } = prepare_chat_request(state.inner(), message, history_generation)?;
+    // Usage belongs to the session that supplied the request. History's
+    // generation rejects a reply after rotation, even back to the same id.
+    let session_id = state.current_session_id();
 
     // Streaming path — accumulate to full text via the same producer the
     // event-driven command uses. The shim doesn't fire IPC events itself;
@@ -5561,7 +5564,7 @@ pub async fn send_chat_message(
         .with_content_egress_policy(content_egress_policy)
         .with_backend_handles(stream_backend_handles_from_state(state.inner()))
         .with_source_metadata(StreamSourceMetadata {
-            session_id: Some(state.current_session_id()),
+            session_id: Some(session_id.clone()),
             source_id: None,
             request_id: None,
         });
@@ -5572,6 +5575,7 @@ pub async fn send_chat_message(
         let cancel = tokio_util::sync::CancellationToken::new();
         let _chat_request =
             register_chat_request(state.inner(), &cancel, history_generation, false);
+        drop(session_lifecycle);
         let rx = stream_chat_with_request(request, cancel.clone());
         let _cancel_on_exit = cancel.drop_guard();
         // Chat history keeps neither turn of a call that did not complete.
@@ -5586,7 +5590,8 @@ pub async fn send_chat_message(
             collect_chat_reply(LlmStreamFrames::new(rx), CHAT_STREAM_IDLE_TIMEOUT)
                 .await
                 .map_err(fail)?;
-        persist_llm_usage_for_session(&app, &state.current_session_id(), tokens_used);
+        let _session_lifecycle = state.session_lifecycle.lock().await;
+        persist_llm_usage_for_session(&app, &session_id, tokens_used);
         let assistant_msg =
             record_chat_turn(state.inner(), history_generation, user_turn, reply).map_err(fail)?;
         return Ok(ChatResponse {
@@ -5606,6 +5611,7 @@ pub async fn send_chat_message(
     // above. It is told the client that gate approved, and refuses any other.
     let executor = state.llm_executor.clone();
     let admitted = LlmClientTargets::from_settings(&settings).admitted();
+    drop(session_lifecycle);
     let outcome = bounded_blocking_llm_call(
         &state.blocking_llm_calls,
         BLOCKING_LLM_CALL_TIMEOUT,
@@ -5616,7 +5622,8 @@ pub async fn send_chat_message(
         log::warn!("send_chat_message failed: {diagnostic}");
         AppError::from(diagnostic)
     })?;
-    persist_llm_usage_for_session(&app, &state.current_session_id(), outcome.tokens_used);
+    let _session_lifecycle = state.session_lifecycle.lock().await;
+    persist_llm_usage_for_session(&app, &session_id, outcome.tokens_used);
     let assistant_msg =
         record_chat_turn(state.inner(), history_generation, user_turn, outcome.text).map_err(
             |diagnostic| {
@@ -36770,6 +36777,157 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[derive(Clone, Copy)]
+    enum BlockingChatLifecycle {
+        Unchanged,
+        Stop,
+        NewSession,
+        RotateBack,
+    }
+
+    fn blocking_chat_during_lifecycle_change(step: BlockingChatLifecycle) {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("blocking-chat-lifecycle");
+        let _guard = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        let original = state.current_session();
+        let prior = seed_chat_session(&state);
+        let rt = current_thread_runtime();
+
+        rt.block_on(async {
+            let id = attach(&state);
+            if matches!(step, BlockingChatLifecycle::Stop) {
+                let _controls = script_capture(
+                    &state,
+                    vec![ScriptedStart::Ready],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .expect("start scripted capture");
+            }
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (endpoint, contacted, release) = spawn_held_http_mock(response).await;
+            point_state_at_mock_llm_provider(&state, endpoint);
+            let mut call = std::pin::pin!(send_chat_message(
+                "question".to_string(),
+                app.clone(),
+                manager.state(),
+            ));
+            tokio::select! {
+                _ = &mut call => panic!("chat returned before the provider was released"),
+                contact = tokio::time::timeout(Duration::from_secs(20), contacted) => {
+                    contact.expect("provider contact in time").expect("provider contacted");
+                }
+            }
+            match step {
+                BlockingChatLifecycle::Unchanged => {
+                    assert!(state.session_lifecycle.try_lock().is_ok(), "lifecycle free during chat");
+                }
+                BlockingChatLifecycle::Stop => {
+                    let stopped = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        stop_capture(after(id(1)), manager.state()),
+                    )
+                    .await
+                    .expect("Stop completes before the provider replies")
+                    .expect("Stop succeeds");
+                    assert_eq!(stopped.outcome, StopOutcome::Stopped);
+                    assert_eq!(state.current_session(), original);
+                }
+                BlockingChatLifecycle::NewSession => {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        new_session_cmd(id(1), manager.state(), app.clone()),
+                    )
+                    .await
+                    .expect("New Session completes before the provider replies")
+                    .expect("New Session succeeds");
+                    assert_ne!(state.current_session().0, original.0);
+                }
+                BlockingChatLifecycle::RotateBack => {
+                    let _lifecycle = state.session_lifecycle.try_lock().expect("lifecycle free");
+                    for destination in ["rotated", original.0.as_str()] {
+                        assert!(matches!(state.rotate_session(destination), crate::state::RotateOutcome::Rotated(_)));
+                    }
+                    assert_ne!(state.current_session(), original);
+                }
+            }
+            let history_before_reply = chat_history_json(&state);
+            release.send(()).expect("release provider reply");
+            let result = tokio::time::timeout(Duration::from_secs(20), call)
+                .await
+                .expect("chat completes");
+            if matches!(step, BlockingChatLifecycle::Unchanged | BlockingChatLifecycle::Stop) {
+                let reply = result.expect("same session receives its answer");
+                assert_eq!(reply.message.content, "answer");
+                assert_eq!(reply.tokens_used, 5);
+                let mut expected = prior.as_array().unwrap().clone();
+                expected.extend([
+                    serde_json::json!({ "role": "user", "content": "question" }),
+                    serde_json::json!({ "role": "assistant", "content": "answer" }),
+                ]);
+                assert_eq!(chat_history_json(&state), serde_json::Value::Array(expected));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "runtime/cancelled");
+                assert_eq!(chat_history_json(&state), history_before_reply);
+                assert_eq!(history_before_reply, serde_json::json!([]));
+            }
+            assert_eq!(crate::sessions::usage::load_usage(&original.0).llm_total, 5);
+            if matches!(step, BlockingChatLifecycle::NewSession) {
+                assert_eq!(crate::sessions::usage::load_usage(&state.current_session_id()).llm_total, 0);
+            }
+        });
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_releases_the_lifecycle_while_the_model_runs() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::Unchanged);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_allows_stop_before_the_model_replies() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::Stop);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_does_not_record_a_reply_in_a_new_session() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::NewSession);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_does_not_record_a_reply_after_rotating_back() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::RotateBack);
     }
 
     /// What happens to a streaming chat after it read the history and before
