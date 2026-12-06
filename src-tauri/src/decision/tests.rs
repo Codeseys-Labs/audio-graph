@@ -1,4 +1,5 @@
 use super::*;
+use crate::asr::ProviderContentEgressPolicy;
 use audio_graph_decision_contract::OrderedMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -79,6 +80,35 @@ async fn shadow_privacy_policy_blocks_cloud_http_before_connect_or_body() {
 }
 
 #[tokio::test]
+async fn new_engine_blocks_content_egress_before_connect_or_body() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = SystemOneHttpEngine::new(
+        EndpointKind::Vllm {
+            url: format!("http://{}/v1/systemone", listener.local_addr().unwrap()),
+            model: "fixture".to_owned(),
+        },
+        None,
+    )
+    .unwrap();
+    let mut request = request();
+    let private_text = "fixture-private-transcript";
+    request.state = audio_graph_decision_contract::DecisionState::Text(private_text.to_owned());
+
+    let error = tokio::time::timeout(Duration::from_secs(1), engine.system_one(&request))
+        .await
+        .expect("policy must reject before HTTP dispatch")
+        .unwrap_err();
+    assert!(error.to_string().contains("blocked"));
+    assert!(!error.to_string().contains(private_text));
+    // No connection means zero request bytes can reach the listener.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn omitted_served_model_remains_omitted_for_route_identity_source() {
     let (url, served) = server(200, r#"{"answers":{"team":{"type":"choice","choice":"billing","probabilities":{"billing":0.9,"shipping":0.1},"confidence":0.8}},"usage":{"input_tokens":20,"output_tokens":0}}"#.into()).await;
     let engine = SystemOneHttpEngine::new(
@@ -88,7 +118,8 @@ async fn omitted_served_model_remains_omitted_for_route_identity_source() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let response = engine.system_one(&request()).await.unwrap();
     assert_eq!(response.model, "");
     served.await.unwrap();
@@ -104,7 +135,8 @@ async fn noul_probability_keys_cannot_echo_content_into_decision_provenance() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let mut request = request();
     request.questions.insert(
         "team".into(),
@@ -133,7 +165,8 @@ async fn vllm_documented_yes_no_noul_keys_validate_and_preserve_wire_bytes() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let mut request = request();
     request.questions.insert(
         "team".to_owned(),
@@ -177,7 +210,8 @@ async fn mixed_noul_pairs_fail_parsing_and_out_of_range_values_fail_schema_valid
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let mut request = request();
     request.questions.insert(
         "team".to_owned(),
@@ -198,7 +232,8 @@ async fn mixed_noul_pairs_fail_parsing_and_out_of_range_values_fail_schema_valid
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let error = engine.system_one(&request).await.unwrap_err().to_string();
     assert!(error.contains("schema"));
     served.await.unwrap();
@@ -214,7 +249,8 @@ async fn transport_rejects_wrong_answer_ids_and_does_not_echo_error_bodies() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     assert!(
         engine
             .system_one(&request())
@@ -233,7 +269,8 @@ async fn transport_rejects_wrong_answer_ids_and_does_not_echo_error_bodies() {
         },
         Some(secret.to_owned()),
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let error = engine.system_one(&request()).await.unwrap_err().to_string();
     assert!(error.contains("500"));
     assert!(!error.contains(secret));
@@ -250,7 +287,8 @@ async fn local_cardinality_is_checked_before_network_dispatch() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let mut request = request();
     if let Question::Choice { criteria, .. } = request.questions.get_mut("team").unwrap() {
         criteria.truncate(1);
@@ -315,7 +353,8 @@ async fn replay_reports_conditional_grade_and_heuristic_disagreement() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let corpus = eval::ReplayCorpus {
         spans: vec![eval::ReplaySpan {
             id: "s1".to_owned(),
@@ -342,7 +381,8 @@ async fn replay_reports_conditional_grade_and_heuristic_disagreement() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let corpus = eval::ReplayCorpus {
         spans: vec![eval::ReplaySpan {
             id: "s2".to_owned(),
@@ -375,7 +415,8 @@ async fn cloudflare_envelope_preserves_vendor_extensions_and_uses_unified_jev_in
         },
         Some("fixture-bearer-token".to_owned()),
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     engine.url = Url::parse(&url).unwrap();
     engine.client = Client::builder().no_proxy().build().unwrap();
     let wire = engine.evaluate_wire(&request()).await.unwrap();
@@ -406,7 +447,8 @@ async fn failed_cloudflare_envelope_and_http_errors_do_not_become_answers() {
         },
         Some("fixture-private-token".to_owned()),
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     engine.url = Url::parse(&url).unwrap();
     engine.client = Client::builder().no_proxy().build().unwrap();
     let error = engine.system_one(&request()).await.unwrap_err();
@@ -430,7 +472,8 @@ async fn failed_cloudflare_envelope_and_http_errors_do_not_become_answers() {
             },
             None,
         )
-        .unwrap();
+        .unwrap()
+        .with_content_egress_policy(ProviderContentEgressPolicy::allow());
         let error = engine.system_one(&request()).await.unwrap_err();
         match status {
             401 => assert!(matches!(error, DecisionError::Credential)),
@@ -447,7 +490,8 @@ async fn endpoint_maxima_are_rejected_before_transport() {
         EndpointKind::TypeSafe,
         Some("fixture-bearer-token".to_owned()),
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     engine.url = Url::parse("http://127.0.0.1:9/v1/systemone").unwrap();
     let mut req = request();
     if let Question::Choice { criteria, .. } = req.questions.get_mut("team").unwrap() {
@@ -465,7 +509,8 @@ async fn endpoint_maxima_are_rejected_before_transport() {
         },
         None,
     )
-    .unwrap();
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     req.questions = (0..65)
         .map(|i| {
             (

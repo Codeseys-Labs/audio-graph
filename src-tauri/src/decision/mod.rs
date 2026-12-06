@@ -212,11 +212,11 @@ impl SystemOneHttpEngine {
             url,
             client,
             credential,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
+            content_egress_policy: crate::asr::ProviderContentEgressPolicy::default(),
         })
     }
 
-    pub(crate) fn with_content_egress_policy(
+    pub fn with_content_egress_policy(
         mut self,
         policy: crate::asr::ProviderContentEgressPolicy,
     ) -> Self {

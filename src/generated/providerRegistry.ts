@@ -3282,7 +3282,7 @@ export const GENERATED_PROVIDER_REGISTRY = [
       "data_residency": "user_configured",
       "sensitive_error_policy": "audio_graph_redacted"
     },
-    "supports_streaming": false,
+    "supports_streaming": true,
     "supports_partial_revisions": false,
     "supports_diarization": false
   },
@@ -3343,7 +3343,7 @@ export const GENERATED_PROVIDER_REGISTRY = [
       "sensitive_error_policy": "local_only",
       "processor_identity": "Local device"
     },
-    "supports_streaming": false,
+    "supports_streaming": true,
     "supports_partial_revisions": false,
     "supports_diarization": false
   },

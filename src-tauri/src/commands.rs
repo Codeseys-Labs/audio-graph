@@ -4915,14 +4915,7 @@ async fn collect_chat_reply(
 /// AwsBedrock drives the `ConverseStream` event stream via the on-demand
 /// `aws_sdk_bedrockruntime` adapter ([`crate::llm::bedrock`]).
 fn provider_supports_streaming(p: &crate::settings::LlmProvider) -> bool {
-    matches!(
-        p,
-        crate::settings::LlmProvider::Api { .. }
-            | crate::settings::LlmProvider::OpenRouter { .. }
-            | crate::settings::LlmProvider::LocalLlama
-            | crate::settings::LlmProvider::MistralRs { .. }
-            | crate::settings::LlmProvider::AwsBedrock { .. }
-    )
+    crate::provider_registry::descriptor_for_llm_provider(p).supports_streaming
 }
 
 fn stream_backend_handles_from_state(
@@ -23133,43 +23126,52 @@ mod tests {
     }
 
     #[test]
-    fn streaming_provider_gate_allows_api_openrouter_local_llama_mistralrs_and_bedrock() {
-        assert!(provider_supports_streaming(
-            &crate::settings::LlmProvider::Api {
+    fn provider_supports_streaming_matches_registry_for_all_llm_providers() {
+        use crate::settings::LlmProvider;
+
+        let providers = [
+            LlmProvider::Api {
                 endpoint: "http://localhost:11434/v1".to_string(),
                 api_key: String::new(),
                 model: "llama-test".to_string(),
-            }
-        ));
-        assert!(provider_supports_streaming(
-            &crate::settings::LlmProvider::OpenRouter {
-                api_key: "redacted".to_string(),
+            },
+            LlmProvider::Api {
+                endpoint: crate::settings::CEREBRAS_BASE_URL.to_string(),
+                api_key: String::new(),
+                model: audio_graph_provider_registry::CEREBRAS_DEFAULT_MODEL.to_string(),
+            },
+            LlmProvider::Api {
+                endpoint: crate::settings::SAMBANOVA_BASE_URL.to_string(),
+                api_key: String::new(),
+                model: audio_graph_provider_registry::SAMBANOVA_DEFAULT_MODEL.to_string(),
+            },
+            LlmProvider::OpenRouter {
+                api_key: String::new(),
                 model: "openai/gpt-oss-20b".to_string(),
                 base_url: "https://openrouter.ai/api/v1".to_string(),
                 provider_order: None,
                 include_usage_in_stream: true,
-            }
-        ));
-        assert!(provider_supports_streaming(
-            &crate::settings::LlmProvider::LocalLlama
-        ));
-        // MistralRs now has a streaming adapter (run_mistralrs_stream), so the
-        // frontend gate must start a stream for it.
-        assert!(provider_supports_streaming(
-            &crate::settings::LlmProvider::MistralRs {
+            },
+            LlmProvider::LocalLlama,
+            LlmProvider::MistralRs {
                 model_id: "mistralrs-qwen".to_string(),
-            }
-        ));
-        // AwsBedrock now streams via the on-demand ConverseStream adapter
-        // (audio-graph-2f4a): the gate must allow it so start_streaming_chat
-        // dispatches to the streaming task instead of rejecting.
-        assert!(provider_supports_streaming(
-            &crate::settings::LlmProvider::AwsBedrock {
+            },
+            LlmProvider::AwsBedrock {
                 region: "us-west-2".to_string(),
                 model_id: "anthropic.claude".to_string(),
                 credential_source: crate::settings::AwsCredentialSource::DefaultChain,
-            }
-        ));
+            },
+        ];
+        for provider in &providers {
+            let descriptor = crate::provider_registry::descriptor_for_llm_provider(provider);
+            assert_eq!(
+                provider_supports_streaming(provider),
+                descriptor.supports_streaming,
+                "{}",
+                descriptor.id
+            );
+            assert!(descriptor.supports_streaming, "{}", descriptor.id);
+        }
     }
 
     // -----------------------------------------------------------------------

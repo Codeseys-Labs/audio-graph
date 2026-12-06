@@ -1,4 +1,5 @@
 //! cargo run --locked --no-default-features --features cloud --example system_one_eval -- --endpoint jev --allow-cloud
+use audio_graph::asr::ProviderContentEgressPolicy;
 use audio_graph::decision::{CloudflareModel, EndpointKind, SystemOneHttpEngine, eval};
 use std::path::Path;
 
@@ -99,7 +100,9 @@ async fn execute() -> Result<(), String> {
         Some(p) => p.parse().map_err(|_| "Invalid --input-price")?,
         None => eval::input_price(&kind),
     };
-    let engine = SystemOneHttpEngine::for_eval(kind).map_err(|e| e.to_string())?;
+    let engine = SystemOneHttpEngine::for_eval(kind)
+        .map_err(|e| e.to_string())?
+        .with_content_egress_policy(ProviderContentEgressPolicy::allow());
     let report = eval::run(&engine, &corpus, price).await?;
     println!(
         "{}",
