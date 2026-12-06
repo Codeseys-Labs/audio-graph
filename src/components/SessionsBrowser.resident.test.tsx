@@ -559,6 +559,42 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(moreActions()).toBeNull();
   });
 
+  // The real-session kit relies on this order and on `data-review-session-id`
+  // (docs/ops/real-session-runbook.md, driver step 8).
+  it("selecting the indexed just-stopped row replaces its resident transcript with a Review pane, which loads before it shows rows", async () => {
+    const rowsLoad = deferred<LoadedSession>();
+    const paneLoad = deferred<LoadedSession>();
+    const loads = [rowsLoad, paneLoad];
+    mockBackend(() => {
+      const next = loads.shift();
+      if (!next) throw new Error("unexpected load_session");
+      return next.promise;
+    });
+    seedJustStoppedB([SESSION_B]);
+    render(<SessionsBrowser />);
+    const select = await screen.findByTestId("session-select-session-b");
+    const panel = () => screen.getByRole("tabpanel");
+    const rows = () => panel().querySelectorAll("[data-segment-id]").length;
+    const reviewPane = () => panel().querySelector("[data-review-session-id]");
+
+    fireEvent.click(select);
+    fireEvent.click(screen.getByRole("tab", { name: /^transcript$/i }));
+    // While the row's load runs, the lens still shows the resident rows.
+    expect(rows()).toBe(1);
+    expect(reviewPane()).toBeNull();
+
+    const stored = loadedSession("session-b-1", "text of session-b", "Alice");
+    await act(async () => rowsLoad.resolve(stored));
+    // The load swaps in the Review pane, which reads the session again.
+    expect(reviewPane()).not.toBeNull();
+    expect(rows()).toBe(0);
+    expect(panel()).toHaveTextContent(i18n.t("sessions.review.loading"));
+
+    await act(async () => paneLoad.resolve(stored));
+    expect(rows()).toBe(1);
+    expect(panel()).toHaveTextContent("text of session-b");
+  });
+
   it("shows B's own data from Review after a sample preview is entered and left, never the sample's or an empty resident view", async () => {
     seedJustStoppedB([SESSION_B]);
     render(<SessionsBrowser />);
