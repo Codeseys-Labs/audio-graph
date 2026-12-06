@@ -26,6 +26,7 @@ import { useTranslation } from "react-i18next";
 import { safeInvoke as invoke } from "../analytics/safeInvoke";
 import { useAudioGraphStore } from "../store";
 import type { AnalyticsInfo } from "../types";
+import { errorToMessage } from "../utils/errorToMessage";
 
 interface LogFileEntry {
   name: string;
@@ -89,7 +90,9 @@ export default function LoggingSettings() {
         setInfo(updated);
         setStatus(t("settings.logging.applied"));
       } catch (e) {
-        setStatus(t("settings.logging.applyFailed", { error: String(e) }));
+        setStatus(
+          t("settings.logging.applyFailed", { error: errorToMessage(e) }),
+        );
       } finally {
         setBusy(false);
       }
@@ -115,7 +118,7 @@ export default function LoggingSettings() {
     try {
       await invoke<string>("open_logs_dir");
     } catch (e) {
-      setStatus(t("settings.logging.openFailed", { error: String(e) }));
+      setStatus(t("settings.logging.openFailed", { error: errorToMessage(e) }));
     }
   }, [t]);
 

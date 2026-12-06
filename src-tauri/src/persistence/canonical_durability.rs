@@ -4601,6 +4601,11 @@ mod windows_ntfs {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn rename_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    windows_ntfs::rename(source, destination, false)
+}
+
 #[cfg(any(windows, test))]
 fn qualify_ntfs(
     class: CanonicalFilesystemClass,

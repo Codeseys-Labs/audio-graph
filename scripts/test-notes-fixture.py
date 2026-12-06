@@ -385,6 +385,17 @@ class InspectTests(unittest.TestCase):
             with self.subTest(folder=folder, live=live, relaunch=relaunch), TemporaryDirectory() as tmp:
                 with self.assertRaisesRegex(ValueError, "^extra_run_log$"):
                     inspect(tmp, folder, live, relaunch)
+        # Two archives made in one second: the second carries the counter suffix.
+        with TemporaryDirectory() as tmp:
+            logs = {
+                "audio-graph.log": RELAUNCH_LOG,
+                "audio-graph-20260101-000000.log": LIVE_LOG,
+                "audio-graph-20260101-000000_0000000001.log": RELAUNCH_LOG,
+            }
+            run = saved_run(tmp, logs, {**LIVE_SCAN, "archivedLogs": 0})
+            (run / "evidence" / "log-relaunch.json").write_text(json.dumps({"archivedLogs": 1}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "^extra_run_log$"):
+                fixture.inspect_saved(run, read_only=True)
 
     def test_a_named_log_that_is_not_a_file_has_a_closed_reason(self):
         with TemporaryDirectory() as tmp:

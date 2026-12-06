@@ -1757,6 +1757,8 @@
     "providerDeferred": "{{provider}} is not available for new sessions in the current MVP. Your saved settings are unchanged.",
     "providerSettingsLoading": "Provider settings are still loading. Try again shortly.",
     "artifactTooLarge": "This artifact is {{sizeMb}} MB, over the {{ceilingMb}} MB limit.",
+    "openLogsDirFailed": "Open the logs folder manually using the path shown in Settings.",
+    "openLogFileFailed": "Could not open the log file for writing.",
     "sessionArtifactBusy": "This session is still being written. Try again.",
     "sessionArtifactUnreadable": "Part of this session couldn't be read.",
     "captureStop": {
