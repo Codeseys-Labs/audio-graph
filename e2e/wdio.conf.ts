@@ -27,9 +27,27 @@ const appBinaryPath =
 // Allocate while loading the config. WDIO can log a failed onPrepare hook
 // and continue launching the binary. The service must always pass a safe root.
 const profile = mkdtempSync(join(tmpdir(), "audiograph-wdio-"));
-process.once("exit", () =>
-  rmSync(profile, { recursive: true, force: true, maxRetries: 10 }),
-);
+process.once("exit", () => {
+  // The service stops the app before this hook, but WebView2 children can
+  // briefly hold files open. Exit hooks must finish synchronously.
+  const deadline = Date.now() + 30_000;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      rmSync(profile, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform !== "win32" ||
+        !["EPERM", "EBUSY", "ENOTEMPTY"].includes(code ?? "") ||
+        Date.now() >= deadline
+      )
+        throw error;
+      Atomics.wait(sleeper, 0, 0, 100);
+    }
+  }
+});
 
 // `WebdriverIO.Capabilities` (the globally-merged interface) only picks up
 // `'wdio:tauriServiceOptions'`, not `'tauri:options'` — that field lives on
