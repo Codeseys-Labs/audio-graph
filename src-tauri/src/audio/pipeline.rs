@@ -173,6 +173,9 @@ struct SourcePipelineState {
     current_timestamp: Option<Duration>,
     expected_input_timestamp: Option<Duration>,
     metadata: ProcessedAudioMetadata,
+    /// Set once this source has logged a scrubbed non-finite sample, so a
+    /// broken device cannot flood the log at chunk rate.
+    non_finite_reported: bool,
 }
 
 impl SourcePipelineState {
@@ -190,7 +193,21 @@ impl SourcePipelineState {
             current_timestamp: None,
             expected_input_timestamp: None,
             metadata: ProcessedAudioMetadata::default(),
+            non_finite_reported: false,
         }
+    }
+
+    /// Log the first scrub on this source. Closed fields only: the source id
+    /// is the user's selection (an application or device name).
+    fn report_non_finite(&mut self, scrubbed: usize, stage: &'static str) {
+        if scrubbed == 0 || self.non_finite_reported {
+            return;
+        }
+        self.non_finite_reported = true;
+        log::warn!(
+            "AudioPipeline: replaced {scrubbed} non-finite {stage} sample(s) with silence; \
+             further occurrences on this source are not logged"
+        );
     }
 
     fn output_frames_for_input(&self) -> usize {
@@ -208,6 +225,19 @@ impl SourcePipelineState {
         self.segment_input_frames
             .saturating_sub(covered_input_frames)
     }
+}
+
+/// Replace every `NaN` / infinite sample with silence and return how many
+/// were replaced. The processed bus carries finite samples only (ADR-0020).
+fn scrub_non_finite(samples: &mut [f32]) -> usize {
+    let mut scrubbed = 0;
+    for sample in samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+            scrubbed += 1;
+        }
+    }
+    scrubbed
 }
 
 /// Audio pipeline that resamples 48kHz stereo → 16kHz mono and emits fixed-size chunks.
@@ -262,13 +292,21 @@ impl AudioPipeline {
     }
 
     /// Process a single audio chunk: mixdown → resample → accumulate → emit.
-    fn process_chunk(&mut self, chunk: AudioChunk) {
+    fn process_chunk(&mut self, mut chunk: AudioChunk) {
         if chunk.sample_rate == 0 {
             log::warn!("AudioPipeline: ignoring a chunk with a zero sample rate");
             return;
         }
+        // Scrub before anything mixes samples together: one non-finite sample
+        // would otherwise spread across its whole downmixed frame and every
+        // output sample within the resampler's filter length.
+        let mut scrubbed = scrub_non_finite(&mut chunk.data);
         // Step 1: Stereo (or multi-channel) → mono mixdown
-        let mono = Self::stereo_to_mono(&chunk.data, chunk.channels);
+        let mut mono = Self::stereo_to_mono(&chunk.data, chunk.channels);
+        if chunk.channels > 1 {
+            // Finite channels can still sum past `f32::MAX`.
+            scrubbed += scrub_non_finite(&mut mono);
+        }
         if mono.is_empty() {
             return;
         }
@@ -277,6 +315,7 @@ impl AudioPipeline {
             .source_states
             .entry(Arc::clone(source_id))
             .or_insert_with(SourcePipelineState::new);
+        state.report_non_finite(scrubbed, "input");
 
         Self::prepare_segment(&self.output_tx, state, &chunk);
 
@@ -506,7 +545,11 @@ impl AudioPipeline {
             if frames < TARGET_CHUNK_FRAMES && !flush_remainder {
                 break;
             }
-            let chunk_data: Vec<f32> = state.accumulation_buffer.drain(..frames).collect();
+            let mut chunk_data: Vec<f32> = state.accumulation_buffer.drain(..frames).collect();
+            // Last gate before the bus. Input is already finite, but finite
+            // samples near `f32::MAX` can still overflow inside the resampler.
+            let scrubbed = scrub_non_finite(&mut chunk_data);
+            state.report_non_finite(scrubbed, "resampled");
 
             let processed = ProcessedAudioChunk {
                 source_id: Arc::clone(source_id),
@@ -1350,5 +1393,145 @@ mod tests {
             "old non-zero resampler input must not bleed into new-generation silence"
         );
         assert_eq!(chunks[0].timestamp, Some(Duration::from_secs(1)));
+    }
+
+    /// A non-silent tone well inside `[-1.0, 1.0]`.
+    fn tone(frames: usize, sample_rate: u32) -> Vec<f32> {
+        (0..frames)
+            .map(|index| {
+                0.5 * (std::f32::consts::TAU * 440.0 * index as f32 / sample_rate as f32).sin()
+            })
+            .collect()
+    }
+
+    fn raw_input(
+        sample_rate: u32,
+        channels: u16,
+        timestamp: Duration,
+        data: Vec<f32>,
+    ) -> AudioChunk {
+        AudioChunk {
+            source_id: "mic".into(),
+            num_frames: data.len() / channels as usize,
+            data,
+            sample_rate,
+            channels,
+            timestamp: Some(timestamp),
+            metadata: Default::default(),
+        }
+    }
+
+    fn samples(chunks: &[ProcessedAudioChunk]) -> Vec<f32> {
+        chunks
+            .iter()
+            .flat_map(|chunk| chunk.data.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn non_finite_input_becomes_silence_and_later_audio_recovers_at_16k_and_48k() {
+        for rate in [16_000_u32, 48_000] {
+            let frames = rate as usize / 2;
+            let half_second = Duration::from_millis(500);
+            let clean = tone(frames, rate);
+            // Bad samples at the block edges and mid-block, adjacent and alone.
+            let bad = [
+                (0, f32::NAN),
+                (frames / 3, f32::INFINITY),
+                (frames / 3 + 1, f32::NEG_INFINITY),
+                (frames / 2, f32::NEG_INFINITY),
+                (frames - 1, f32::NAN),
+            ];
+            let mut poisoned = clean.clone();
+            let mut silenced = clean.clone();
+            for (index, value) in bad {
+                poisoned[index] = value;
+                silenced[index] = 0.0;
+            }
+            let run = |first: Vec<f32>| {
+                process_inputs([
+                    raw_input(rate, 1, Duration::ZERO, first),
+                    raw_input(rate, 1, half_second, clean.clone()),
+                ])
+            };
+
+            let actual = run(poisoned);
+            assert!(
+                actual
+                    .iter()
+                    .all(ProcessedAudioChunk::matches_processed_audio_contract),
+                "{rate} Hz: a non-finite sample reached the processed bus"
+            );
+            assert!(
+                actual
+                    .iter()
+                    .all(|chunk| chunk.metadata.boundaries.is_empty()),
+                "{rate} Hz: scrubbing must not cut the segment"
+            );
+
+            // A non-finite sample is exactly a silent sample at that position.
+            let actual = samples(&actual);
+            assert_eq!(actual, samples(&run(silenced)), "{rate} Hz");
+            assert_eq!(actual.len(), 16_000, "{rate} Hz");
+
+            // The last bad sample sits at the end of the first half second.
+            // Well past the 256-tap filter, the output is the clean signal.
+            let untouched = samples(&run(clean.clone()));
+            let settled = 12_000..16_000;
+            assert_eq!(
+                actual[settled.clone()],
+                untouched[settled.clone()],
+                "{rate} Hz"
+            );
+            let peak = actual[settled]
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            assert!(
+                peak > 0.45,
+                "{rate} Hz: audio after the bad samples is silent (peak {peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_channel_is_dropped_from_the_downmix_without_silencing_the_frame() {
+        #[rustfmt::skip]
+        let stereo = vec![
+            f32::NAN, 0.5,                    // one bad channel keeps the other
+            f32::INFINITY, f32::NEG_INFINITY, // both bad
+            0.25, 0.75,                       // untouched
+            f32::MAX, f32::MAX,               // finite, but the sum overflows
+        ];
+        let chunks = process_inputs([raw_input(16_000, 2, Duration::ZERO, stereo)]);
+
+        assert!(
+            chunks
+                .iter()
+                .all(ProcessedAudioChunk::matches_processed_audio_contract)
+        );
+        assert_eq!(samples(&chunks), [0.25, 0.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn resampler_overflow_from_finite_input_never_reaches_the_bus() {
+        // Finite input at the edge of `f32` overflows inside the sinc filter.
+        let chunks = process_inputs([
+            raw_input(48_000, 1, Duration::ZERO, vec![f32::MAX; 4_800]),
+            raw_input(48_000, 1, Duration::from_millis(100), tone(24_000, 48_000)),
+        ]);
+
+        assert!(
+            chunks
+                .iter()
+                .all(ProcessedAudioChunk::matches_processed_audio_contract)
+        );
+        // The filter has no feedback, so the overflow ends with the bad input.
+        let output = samples(&chunks);
+        let clean = samples(&process_inputs([
+            raw_input(48_000, 1, Duration::ZERO, vec![0.0; 4_800]),
+            raw_input(48_000, 1, Duration::from_millis(100), tone(24_000, 48_000)),
+        ]));
+        assert_eq!(output.len(), clean.len());
+        assert_eq!(output[4_000..], clean[4_000..]);
     }
 }

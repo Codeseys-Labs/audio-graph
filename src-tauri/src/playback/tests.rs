@@ -33,15 +33,132 @@ fn write_interleaved_i16_duplicates_mono_to_stereo() {
 }
 
 #[test]
-fn write_interleaved_f32_scales_to_unit_range() {
-    let mono = vec![i16::MAX, 0, i16::MIN];
-    let mut out = vec![0.0_f32; 6];
+fn write_interleaved_f32_maps_full_scale_to_exactly_unit_range() {
+    let mono = vec![i16::MIN, 0, i16::MAX];
+    let mut out = vec![9.0_f32; 6];
     write_interleaved_f32(&mut out, &mono, 1, 2);
-    // Scale is 1/i16::MAX, so MAX→1.0, 0→0.0, MIN→approximately -1.0.
-    assert!((out[0] - 1.0).abs() < 1e-3);
-    assert!((out[1] - 1.0).abs() < 1e-3);
-    assert!(out[2].abs() < 1e-6);
-    assert!((out[4] + 1.0).abs() < 1e-3);
+    // Dividing by `i16::MAX` alone sent `i16::MIN` to -1.0000305.
+    assert_eq!(out, vec![-1.0, -1.0, 0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn write_interleaved_f32_matches_the_shared_pcm_conversion_for_every_sample() {
+    let mono: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+    let mut out = vec![9.0_f32; mono.len()];
+    write_interleaved_f32(&mut out, &mono, 1, 1);
+    for (&sample, &converted) in mono.iter().zip(&out) {
+        assert!((-1.0..=1.0).contains(&converted), "{sample} -> {converted}");
+        assert_eq!(converted, crate::audio::pcm::pcm_s16_to_f32_sample(sample));
+    }
+}
+
+fn callback_state(capacity: usize, device_channels: u16) -> (HeapProd<i16>, CallbackState) {
+    let (prod, cons) = HeapRb::<i16>::new(capacity).split();
+    let state = CallbackState::new(cons, Arc::new(AtomicBool::new(false)), 1, device_channels);
+    (prod, state)
+}
+
+/// A ramp that never repeats within the test sizes used here, so a dropped,
+/// duplicated or reordered sample changes the comparison.
+fn ramp(len: usize) -> Vec<i16> {
+    (0..len).map(|index| (index % 30_011) as i16 + 1).collect()
+}
+
+#[test]
+fn callback_silences_an_underrun_instead_of_replaying_the_reused_scratch() {
+    let (mut prod, mut state) = callback_state(64, 1);
+    assert_eq!(prod.push_slice(&[11, 22, 33, 44]), 4);
+
+    let mut out = [0i16; 4];
+    state.fill_i16(&mut out);
+    assert_eq!(out, [11, 22, 33, 44]);
+
+    // Partial underrun: one fresh sample, then silence.
+    assert_eq!(prod.push_slice(&[55]), 1);
+    let mut out = [7i16; 4];
+    state.fill_i16(&mut out);
+    assert_eq!(out, [55, 0, 0, 0]);
+
+    // Full underrun.
+    let mut out = [7i16; 4];
+    state.fill_i16(&mut out);
+    assert_eq!(out, [0; 4]);
+}
+
+#[test]
+fn callback_serves_a_buffer_larger_than_the_scratch_in_order_without_growing_it() {
+    let frames = CALLBACK_SCRATCH_FRAMES * 2 + 37;
+    let source = ramp(frames);
+    let scratch_before = |state: &CallbackState| (state.scratch.as_ptr(), state.scratch.len());
+
+    // i16, stereo device: every frame is duplicated across both channels.
+    let (mut prod, mut state) = callback_state(frames, 2);
+    let scratch = scratch_before(&state);
+    assert_eq!(prod.push_slice(&source), frames);
+    let mut out = vec![0i16; frames * 2];
+    state.fill_i16(&mut out);
+    let expected: Vec<i16> = source.iter().flat_map(|&sample| [sample, sample]).collect();
+    assert_eq!(out, expected);
+    assert_eq!(scratch_before(&state), scratch);
+    assert_eq!(scratch.1, CALLBACK_SCRATCH_FRAMES);
+    assert_eq!(prod.occupied_len(), 0);
+
+    // f32 and u16 take the same chunked path.
+    let (mut prod, mut state) = callback_state(frames, 1);
+    assert_eq!(prod.push_slice(&source), frames);
+    let mut out = vec![9.0_f32; frames];
+    state.fill_f32(&mut out);
+    let expected: Vec<f32> = source
+        .iter()
+        .map(|&sample| crate::audio::pcm::pcm_s16_to_f32_sample(sample))
+        .collect();
+    assert_eq!(out, expected);
+
+    let (mut prod, mut state) = callback_state(frames, 1);
+    assert_eq!(prod.push_slice(&source), frames);
+    let mut out = vec![0u16; frames];
+    state.fill_u16(&mut out);
+    let expected: Vec<u16> = source
+        .iter()
+        .map(|&sample| (i32::from(sample) + 32_768) as u16)
+        .collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn callback_pads_an_oversized_buffer_with_silence_once_the_ring_runs_dry() {
+    let frames = CALLBACK_SCRATCH_FRAMES * 2 + 37;
+    let queued = CALLBACK_SCRATCH_FRAMES + 5;
+    let source = ramp(queued);
+    let (mut prod, mut state) = callback_state(frames, 1);
+    assert_eq!(prod.push_slice(&source), queued);
+
+    let mut out = vec![7i16; frames];
+    state.fill_i16(&mut out);
+
+    assert_eq!(&out[..queued], &source[..]);
+    assert!(out[queued..].iter().all(|&sample| sample == 0));
+}
+
+#[test]
+fn callback_cancel_drops_the_whole_ring_and_plays_silence() {
+    // More queued audio than one scratch pass: cancel must still drop it all.
+    let queued = CALLBACK_SCRATCH_FRAMES * 3;
+    let (mut prod, mut state) = callback_state(queued, 2);
+    assert_eq!(prod.push_slice(&ramp(queued)), queued);
+
+    state.cancel.store(true, Ordering::SeqCst);
+    let mut out = [7.0_f32; 8];
+    state.fill_f32(&mut out);
+    assert_eq!(out, [0.0; 8]);
+    assert_eq!(prod.occupied_len(), 0);
+
+    // After resume only newly pushed audio plays.
+    state.cancel.store(false, Ordering::SeqCst);
+    assert_eq!(prod.push_slice(&[i16::MAX, i16::MIN]), 2);
+    let mut out = [7.0_f32; 8];
+    state.fill_f32(&mut out);
+    assert_eq!(out, [1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
 }
 
 #[test]
