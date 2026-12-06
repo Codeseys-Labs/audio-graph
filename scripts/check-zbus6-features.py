@@ -34,7 +34,7 @@ def check(metadata, profile):
 
 def main():
     manifest = Path(__file__).resolve().parents[1] / "src-tauri" / "Cargo.toml"
-    optional = "diarization,sherpa-streaming,surrealdb-embedded"
+    optional = "diarization,sherpa-streaming"
     for profile, features in (
         ("default", []),
         ("all features", ["--all-features"]),
