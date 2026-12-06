@@ -36,8 +36,15 @@ const INBOUND_IDLE: Duration = Duration::from_secs(15);
 const PROBE_GRACE: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
+struct TestLivenessConfig {
+    inbound_idle: Duration,
+    probe_grace: Duration,
+    probe_count: Option<std::sync::Arc<tokio::sync::watch::Sender<usize>>>,
+}
+
+#[cfg(test)]
 tokio::task_local! {
-    static TEST_LIVENESS_TIMINGS: (Duration, Duration);
+    static TEST_LIVENESS_TIMINGS: TestLivenessConfig;
 }
 
 #[cfg(test)]
@@ -47,7 +54,33 @@ pub(super) async fn with_test_liveness_timings<F: Future>(
     future: F,
 ) -> F::Output {
     TEST_LIVENESS_TIMINGS
-        .scope((inbound_idle, probe_grace), future)
+        .scope(
+            TestLivenessConfig {
+                inbound_idle,
+                probe_grace,
+                probe_count: None,
+            },
+            future,
+        )
+        .await
+}
+
+#[cfg(test)]
+pub(super) async fn with_test_liveness_timings_and_probe_counter<F: Future>(
+    inbound_idle: Duration,
+    probe_grace: Duration,
+    probe_count: std::sync::Arc<tokio::sync::watch::Sender<usize>>,
+    future: F,
+) -> F::Output {
+    TEST_LIVENESS_TIMINGS
+        .scope(
+            TestLivenessConfig {
+                inbound_idle,
+                probe_grace,
+                probe_count: Some(probe_count),
+            },
+            future,
+        )
         .await
 }
 
@@ -55,7 +88,7 @@ fn inbound_idle_timeout() -> Duration {
     #[cfg(test)]
     {
         TEST_LIVENESS_TIMINGS
-            .try_with(|timings| timings.0)
+            .try_with(|timings| timings.inbound_idle)
             .unwrap_or(INBOUND_IDLE)
     }
     #[cfg(not(test))]
@@ -68,13 +101,22 @@ fn probe_grace_timeout() -> Duration {
     #[cfg(test)]
     {
         TEST_LIVENESS_TIMINGS
-            .try_with(|timings| timings.1)
+            .try_with(|timings| timings.probe_grace)
             .unwrap_or(PROBE_GRACE)
     }
     #[cfg(not(test))]
     {
         PROBE_GRACE
     }
+}
+
+#[cfg(test)]
+fn notify_probe_sent() {
+    let _ = TEST_LIVENESS_TIMINGS.try_with(|timings| {
+        if let Some(counter) = &timings.probe_count {
+            counter.send_modify(|count| *count += 1);
+        }
+    });
 }
 
 // Distinguish a reply to our probe from ordinary keepalive or unsolicited Pongs.
@@ -166,6 +208,8 @@ impl<'a> PeerLiveness<'a> {
             inbound_idle_timeout()
         };
         self.deadline = tokio::time::Instant::now() + interval;
+        #[cfg(test)]
+        notify_probe_sent();
         Ok(())
     }
 }

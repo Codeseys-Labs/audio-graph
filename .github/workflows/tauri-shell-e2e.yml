@@ -58,7 +58,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    # Keep the 10s preflight off flex so scheduled runs do not chain two
+    # separate flex queue waits.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       run_e2e: ${{ steps.classify.outputs.run_e2e }}
@@ -74,7 +76,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -112,16 +113,15 @@ jobs:
             exit 0
           fi
 
-          changed="$(git diff --no-renames --name-only "${baseline}" "${PUSH_AFTER}")"
           e2e_re='^(src/|src-tauri/|e2e/|index\.html$|package\.json$|bun\.lock$|vite\.config\.|tsconfig\.|\.github/workflows/tauri-shell-e2e\.yml$)'
           run_e2e="false"
-          while IFS= read -r path; do
+          while IFS= read -r -d '' path; do
             [ -z "$path" ] && continue
             if [[ "$path" =~ $e2e_re ]]; then
               run_e2e="true"
               break
             fi
-          done <<< "$changed"
+          done < <(git diff --no-renames --name-only -z "${baseline}" "${PUSH_AFTER}")
           echo "run_e2e=${run_e2e}" >> "$GITHUB_OUTPUT"
           echo "push E2E classification (${baseline}..${PUSH_AFTER}): run_e2e=${run_e2e}"
 

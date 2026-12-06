@@ -65,7 +65,9 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Key scheduled occurrences by run_id so a slow Flex nightly never drops a
+  # subsequent nightly (including Sunday's weekly macOS live-audio run).
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 # Default minimal token scope. Individual jobs can elevate if needed.
@@ -86,7 +88,9 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    # Keep the 13s preflight off flex so scheduled runs do not chain extra
+    # flex queue waits before dispatching the matrix.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       is_draft: ${{ steps.classify.outputs.is_draft }}
@@ -130,7 +134,6 @@ jobs:
           EVENT_SCHEDULE: ${{ github.event.schedule }}
           PR_DRAFT: ${{ github.event.pull_request.draft == true && 'true' || 'false' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -259,16 +262,20 @@ jobs:
 
           # Compute changed paths for pull_request and push, failing safe to
           # full coverage whenever the baseline commit cannot be resolved.
-          # Use `--no-renames` so moves out of watched directories still emit
-          # the source path, and on push diff against the last successful push
-          # run on this branch so cancelling an in-flight code push with a
+          # Use `--no-renames -z` so moves out of watched directories emit both
+          # source and destination and non-ASCII paths are never C-quoted.
+          # On pull_request, prefer `HEAD^1` (exact base of the merge commit)
+          # with PR_BASE_SHA fallback. On push, diff against the last successful
+          # push run on this branch so cancelling an in-flight code push with a
           # docs-only push never drops validation of the cancelled changes.
           fail_safe_all=0
-          changed=""
+          changed_z="$RUNNER_TEMP/changed-paths.z"
+          : > "$changed_z"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-              changed="$(git diff --no-renames --name-only "${PR_BASE_SHA}" HEAD)"
-              git diff --check "${PR_BASE_SHA}" HEAD
+            if git rev-parse --verify -q HEAD^2 >/dev/null 2>&1; then
+              git diff --no-renames --name-only -z HEAD^1 HEAD > "$changed_z"
+            elif [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git diff --no-renames --name-only -z "${PR_BASE_SHA}" HEAD > "$changed_z"
             else
               fail_safe_all=1
             fi
@@ -280,7 +287,7 @@ jobs:
             if [ -n "$baseline" ] \
                && [ "$baseline" != "0000000000000000000000000000000000000000" ] \
                && git cat-file -e "${baseline}^{commit}" 2>/dev/null; then
-              changed="$(git diff --no-renames --name-only "${baseline}" "${PUSH_AFTER}")"
+              git diff --no-renames --name-only -z "${baseline}" "${PUSH_AFTER}" > "$changed_z"
             else
               fail_safe_all=1
             fi
@@ -313,7 +320,7 @@ jobs:
               echo "run_windows_debug_crt=${run_win_crt}"
               echo "optional_matrix=${opt_mat}"
             } >> "$GITHUB_OUTPUT"
-            echo "base/before commit unavailable: fail-safe full coverage"
+            echo "baseline commit unavailable: fail-safe full coverage"
             exit 0
           fi
 
@@ -327,9 +334,9 @@ jobs:
           affected_opt=()
 
           ci_re='^(\.github/workflows/ci\.yml|src-tauri/\.config/nextest\.toml)$'
-          # Include Rust files imported directly by Vitest via `?raw` and the
-          # contract crates that generate `src/generated/*`.
-          frontend_re='^(src/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
+          # Include `e2e/` (linted by Biome), Rust files imported directly by
+          # Vitest via `?raw`, and the contract crates generating `src/generated/*`.
+          frontend_re='^(src/|e2e/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
           rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|vendor/)|scripts/audit-vendored-lock\.py$)'
           kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/|src-tauri/|package\.json$|bun\.lock$)'
@@ -344,7 +351,7 @@ jobs:
             [llm-mistralrs]='^src-tauri/src/llm/mistralrs_engine\.rs$'
           )
 
-          while IFS= read -r path; do
+          while IFS= read -r -d '' path; do
             [ -z "$path" ] && continue
             if [[ "$path" =~ $ci_re ]]; then
               run_frontend="true"
@@ -368,7 +375,7 @@ jobs:
                 esac
               done
             fi
-          done <<< "$changed"
+          done < "$changed_z"
 
           # Draft PRs run fast Linux checks only (preflight + lints + frontend
           # + rust-linux + audit if lockfile changed) and skip paid macOS and
@@ -779,17 +786,26 @@ jobs:
       # Exercise the `#[cfg(not(feature = "asr-whisper" | "llm-llama" | "llm-mistralrs"))]`
       # tests and branches that default (local-ml) builds compile out — fast on
       # Linux without duplicating ~3,123 identical tests across macOS/Windows.
+      # Assert non-zero passed count so a future rename cannot silently vacuous-pass.
       - name: Cargo test (cloud-only feature-disabled assertions, Linux)
         if: matrix.os == 'linux'
         working-directory: audio-graph/src-tauri
-        run: >-
-          xvfb-run -a cargo test --locked -p audio-graph --lib
-          --no-default-features --features cloud --
-          commands::tests::cloud_only_
-          llm::engine::tests::cloud_only_
-          llm::executor::tests::
-          llm::mistralrs_engine::tests::
-          --test-threads=1
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a cargo test --locked -p audio-graph --lib \
+            --no-default-features --features cloud -- \
+            commands::tests::cloud_only_ \
+            llm::engine::tests::cloud_only_ \
+            llm::executor::tests:: \
+            llm::mistralrs_engine::tests:: \
+            --test-threads=1 | tee "$RUNNER_TEMP/cloud-only-tests.log"
+          passed=$(awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' "$RUNNER_TEMP/cloud-only-tests.log")
+          echo "Cloud-only targeted tests passed: ${passed}"
+          if [ "$passed" -lt 1 ]; then
+            echo "::error::cloud-only targeted test filter matched 0 tests (vacuous pass guard)"
+            exit 1
+          fi
 
       - name: Tauri compile smoke (cloud-only, no bundle)
         working-directory: audio-graph
@@ -1068,7 +1084,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
@@ -1105,7 +1121,7 @@ jobs:
           components: clippy
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
@@ -1478,7 +1494,9 @@ jobs:
       - rust-optional-feature-smoke
       - tauri-default-smoke
       - rust-windows-debug-crt-smoke
-    runs-on: ${{ needs.preflight.outputs.linux_2vcpu_runner || 'blacksmith-2vcpu-ubuntu-2404' }}
+    # Keep the 4s aggregator off flex so scheduled runs finish promptly once
+    # the flex matrix completes.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Verify every selected required job succeeded
