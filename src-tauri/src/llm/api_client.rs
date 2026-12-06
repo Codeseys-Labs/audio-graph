@@ -1413,7 +1413,8 @@ mod tests {
             })
         };
         let unread = report(None, None, None, None);
-        let master: [Result<(&str, u32, Option<ReportedTokenUsage>), &str>; 8] = [
+        type Answer = Result<(&'static str, u32, Option<ReportedTokenUsage>), &'static str>;
+        let master: [Answer; 8] = [
             Ok(("first", 15, report(Some(12), Some(3), Some(15), Some(4)))),
             Ok(("first", 15, report(Some(12), Some(3), Some(15), Some(5)))),
             Ok(("first", 15, unread)),
