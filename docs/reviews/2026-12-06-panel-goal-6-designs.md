@@ -34,9 +34,9 @@ real runs on the same source gave both results.
   timeline and speaker id. A rename, a link, an Undo and a split do not change
   it. A reconnect gives the returning speaker a new origin.
 - **An upsert that carries an origin goes to the node of that origin first.**
-  It keeps that node's id and records the redirect in `id_aliases`, so later
-  edges reach it. The front end's copy of the apply logic does the same, and
-  one fixture holds both to the same result.
+  It keeps that node's id and records the redirect as a merge across ids does
+  today, so the edges of the same patch reach it. The front end's copy of the
+  apply logic does the same, and one fixture holds both to the same result.
 - **Sessions saved before the change get no identity.** They replay to the same
   graph and show the names they stored. Guessing an identity from a name could
   not tell a speaker from a person who was only mentioned.
@@ -90,14 +90,29 @@ Why the label and not a code, with two seats on each side:
    name. An upsert without an origin follows today's matching, and never
    removes or changes the origin a node has. The stored name stays what the
    patch wrote.
+   - **The redirect follows the id rules that exist.** Inside the patch, the
+     id the model wrote leads to the speaker's node, so that draft's edges
+     reach it. In a later patch that id leads there only while no node carries
+     it as its own: an id that has its own row keeps meaning that row. This is
+     the order `resolve_graph_node_id` has today (the patch's own redirects,
+     then a row under the id, then `id_aliases`), and the design does not
+     change it.
+   - **A node made untied stays untied.** When different speakers shared a
+     label and the cited turn could not tell them apart, the node is made by
+     today's matching. A later upsert for one of those speakers that is tied
+     does not adopt it, because that would be a takeover by name: the two
+     stand side by side. Each Graph job logs how many `person` upserts it
+     left untied for this reason, and the kit counts such nodes at every
+     sample.
 4. **What a tied node shows.** The current name of its origin when all spans of
    that origin belong to one group and the user confirmed that group; the
    origin's anonymous label in every other case. This is the rule Notes use.
 5. **Linked origins.** Tied nodes whose origins belong to one confirmed group
    are shown as one node: the node of the group's canonical origin, or the
-   earliest in graph order when that origin has no node. Edges move with them,
-   an edge from a node to itself is dropped, and parallel edges of one relation
-   become one, in a fixed order.
+   earliest in graph order when that origin has no node. Edges move with them.
+   An edge whose two ends the fold brings onto one node is dropped; an edge
+   that already ran from a node to itself is kept. Parallel edges of one
+   relation become one, in a fixed order.
 6. **Readers.** The pane after Stop, the review after a relaunch, the export
    and the saved-graph view of a running session show the resolved form. The
    last follows a speaker revision without waiting for a patch.
@@ -117,15 +132,28 @@ end's reducer, with the replay and old-session fixtures), then the read side
   codes are the next step.
 - **A mentioned person has a speaker's exact name.** The cited turn only helps
   when it was spoken by someone else. Not expected in the proof audio.
+- **A person was written under a name before a speaker got that name,** for
+  example a guest who is introduced before the user names the speakers. That
+  earlier node is untied and keeps its id. After the rename the speaker's
+  node shows the same name beside it, and a later edge that uses the earlier
+  node's id lands on the earlier node. The real run counts, at every sample,
+  the untied `person` nodes whose name equals a confirmed speaker's name. If
+  that number is not zero, the view's fold of item 5 can take them in, or the
+  turn codes settle it.
 - **The fold changes edge ids** that the graph view keys on. The seat that
   proposed it named this as its open point.
 
 ## Question B: should Stop retry a failed final Notes or Graph job once? (#679)
 
-At Stop each lane gets one job for the last transcript. If that attempt fails,
-nothing ever produces the missing patch: the session stays one span short in
-that lane, with a true notice. In three real runs between 0.3 % and 1.9 % of
-the jobs of a lane failed, and in one run the failed job was the last.
+At Stop a lane gets a job for the last transcript when the scheduler starts
+one or already runs one. If that attempt fails, nothing ever produces the
+missing patch: the session stays one span short in that lane, with a true
+notice. A lane can also get no job at all. When the last transcript already
+failed shortly before Stop, the ordinary retry (60 s after the failure,
+ADR-0045) is still waiting, Stop drops the wait, and the lane is `job_failed`
+at once. The same holds when that transcript has used its three attempts. In
+three real runs between 0.3 % and 1.9 % of the jobs of a lane failed, and in
+one run the failed job was the last.
 
 ### Decision: one retry, inside the deadline Stop already has
 
@@ -142,8 +170,8 @@ retry.
 
 | | |
 |---|---|
-| Count | One retry per lane per Stop pass. |
-| What is retried | A new job with a new draft. The failed patch is never applied again. |
+| Count | One retry per lane per Stop: once Stop is requested, a lane starts at most one job for a basis that has already failed. That job counts against the three attempts a basis has (ADR-0045), and none is started when they are used up. |
+| What is retried | A job that fails during the pass, and a basis that failed before the pass whose ordinary retry was still waiting (see "Added after the review" below). Always a new job with a new draft. The failed patch is never applied again. |
 | Basis | The same frozen basis of the pass, and only while it is still the ledger's current basis. |
 | Deadline | The 60 s of the pass, never extended. A retry starts only when at least 15 s are left: the slowest accepted patch of the two Goal 5 runs arrived 13.1 s after its final, holdback included. |
 | Pause | After a provider or transport failure, at most 1 s before the new call, and the lane's ownership is checked again. |
@@ -171,6 +199,32 @@ is never retried (one call); the deadline before the retry and during it
 (nothing published, `deadline_exceeded`); a Start or a rotation during the
 retry (superseded, nothing published); one lane fails and only that lane
 retries; a storage outcome that is uncertain never writes a patch twice.
+
+### Added after the review of this record
+
+The panel was asked about a job that fails during the pass. The review of this
+record pointed out that a lane can reach the pass with no job to fail: its last
+transcript failed before Stop and the ordinary retry was still waiting. The
+user gets the same result, a session one span short for good, so the
+orchestrator put that case under the same decision. The seats did not vote on
+it.
+
+- **Stop brings the waiting retry forward** when the earlier failure had a
+  retried cause, the basis is still the ledger's current one, attempts are
+  left, and at least 15 s of the pass remain. That job is the lane's one
+  retry.
+- **A lane has to know the cause of its last failure.** Where it does not, it
+  does not retry.
+- **One path retries today, whatever the cause.** A job that fails after Stop
+  was requested and before the pass begins has its wait discarded, and the
+  first observation of the pass starts it again. It comes under the same rules
+  and counts as the lane's one retry.
+
+Tests added for it: a basis that failed before Stop with a retried cause and
+its retry waiting (one job, covered); the same with a cause that is never
+retried, and with the attempts used up (no job, `job_failed`); a failure
+between the Stop request and the pass with a cause that is never retried (no
+job).
 
 ## Question C: the scope of Goal 6
 
@@ -208,6 +262,15 @@ retries; a storage outcome that is uncertain never writes a patch twice.
 - The Stop pass has 60 s and the ordinary retry waits 60 s
   (`src-tauri/src/speech/stop_projection.rs`,
   `src-tauri/src/projection_scheduler.rs`): read.
+- After the review of this record: an id is resolved through the patch's own
+  redirects, then a row under that id, then `id_aliases`
+  (`resolve_graph_node_id` in `src-tauri/src/projections.rs`): read.
+- After the review of this record: when the pass begins, a lane whose basis
+  already failed gets no job while its retry is not due or its attempts are
+  used up, and a wait that Stop discarded counts as due (`begin_stop_pass` in
+  `src-tauri/src/projection_scheduler/stop_coverage.rs`; `observe_idle_basis`
+  and `abandon_deferred_retry` in `src-tauri/src/projection_scheduler.rs`;
+  the retry clock in `src-tauri/src/speech/mod.rs`): read.
 - The comment on truncation and ADR-0038 (`ensure_usable_completion` in
   `src-tauri/src/llm/executor.rs`): read. It forbids a larger budget after a
   truncation and says nothing about a retry at the same budget.
