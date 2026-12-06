@@ -544,16 +544,12 @@ pub struct ModelStatus {
 // Directory resolution (G6)
 // ---------------------------------------------------------------------------
 
-/// Return the directory where models are stored.
-///
-/// `models` under the app data root, or under the working directory when the OS
-/// reports no per-user data folder. Creates the directory if it doesn't exist.
-pub fn get_models_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> PathBuf {
-    let dir = crate::storage_roots::models_root(app);
-    if !dir.exists() {
-        let _ = fs::create_dir_all(&dir);
-    }
-    dir
+/// Resolve the managed models directory and create it on first use.
+pub fn get_models_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    let dir = crate::storage_roots::models_root(app)?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create the models directory: {}", error.kind()))?;
+    Ok(dir)
 }
 
 /// Construct a backend using the same app-data model root as ASR and LLMs.
@@ -566,7 +562,11 @@ pub fn create_decision_engine(
     std::sync::Arc<dyn audio_graph_decision_engine::DecisionEngine>,
     audio_graph_decision_engine::DecisionError,
 > {
-    let mut config = audio_graph_decision_engine::EngineConfig::new(get_models_dir(app));
+    let models_dir = get_models_dir(app).map_err(|error| {
+        log::warn!("{error}");
+        audio_graph_decision_engine::DecisionError::Internal
+    })?;
+    let mut config = audio_graph_decision_engine::EngineConfig::new(models_dir);
     config.execution_provider = execution_provider;
     config.allow_large_choice_sets = allow_large_choice_sets;
     #[cfg_attr(
@@ -630,7 +630,7 @@ pub fn install_laya_bundle(
     checkpoint: &str,
     source: &Path,
 ) -> Result<PathBuf, String> {
-    install_laya_bundle_into(&get_models_dir(app), checkpoint, source)
+    install_laya_bundle_into(&get_models_dir(app)?, checkpoint, source)
 }
 
 fn install_laya_bundle_into(
@@ -804,9 +804,9 @@ pub fn sortformer_readiness(models_dir: &Path) -> ModelReadiness {
 // ---------------------------------------------------------------------------
 
 /// Get the readiness status of all known models.
-pub fn get_model_status(app: &AppHandle) -> ModelStatus {
-    let dir = get_models_dir(app);
-    ModelStatus {
+pub fn get_model_status(app: &AppHandle) -> Result<ModelStatus, String> {
+    let dir = get_models_dir(app)?;
+    Ok(ModelStatus {
         whisper: check_model_readiness(&dir, WHISPER_MODEL_SMALL_EN, Some(487_654_400)),
         llm: check_model_readiness(&dir, LLM_MODEL_FILENAME, Some(LLM_EXPECTED_SIZE)),
         sortformer: check_model_readiness(
@@ -814,7 +814,7 @@ pub fn get_model_status(app: &AppHandle) -> ModelStatus {
             SORTFORMER_MODEL_FILENAME,
             Some(SORTFORMER_EXPECTED_SIZE),
         ),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -822,10 +822,10 @@ pub fn get_model_status(app: &AppHandle) -> ModelStatus {
 // ---------------------------------------------------------------------------
 
 /// List all known models and their download/validation status.
-pub fn list_models(app: &AppHandle) -> Vec<ModelInfo> {
-    let models_dir = get_models_dir(app);
+pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+    let models_dir = get_models_dir(app)?;
 
-    MODELS
+    Ok(MODELS
         .iter()
         .map(|def| {
             let path = models_dir.join(def.filename);
@@ -845,7 +845,7 @@ pub fn list_models(app: &AppHandle) -> Vec<ModelInfo> {
                 description: def.description.to_string(),
             }
         })
-        .collect()
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -933,7 +933,7 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         .find(|m| m.filename == filename)
         .ok_or_else(|| format!("Unknown model filename: {}", filename))?;
 
-    let models_dir = get_models_dir(app);
+    let models_dir = get_models_dir(app)?;
     let target_path = models_dir.join(filename);
 
     if let Some(required) = def.component_required_files {
@@ -1461,7 +1461,7 @@ pub fn delete_model(app: &AppHandle, filename: &str) -> Result<String, String> {
         return Err("Invalid filename".to_string());
     }
 
-    let models_dir = get_models_dir(app);
+    let models_dir = get_models_dir(app)?;
     let model_path = models_dir.join(filename);
 
     // Verify the file is actually in the models directory

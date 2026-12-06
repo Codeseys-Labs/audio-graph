@@ -98,7 +98,9 @@ impl ShadowWork {
         Some(Self {
             settings: settings.decision_routes.clone(),
             privacy: settings.privacy_mode,
-            models_dir: crate::models::get_models_dir(app),
+            models_dir: crate::models::get_models_dir(app)
+                .inspect_err(|error| log::warn!("Skipping shadow evaluation: {error}"))
+                .ok()?,
             runtime: state.decision_shadow.clone(),
         })
     }

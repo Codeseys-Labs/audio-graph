@@ -1229,7 +1229,7 @@ pub struct SpeechSegment {
 
 /// Configuration for the ASR worker.
 pub struct AsrConfig {
-    /// Path to the Whisper GGML model file (e.g. `models/ggml-small.en.bin`).
+    /// Path to the Whisper GGML model file under the managed models directory.
     pub model_path: PathBuf,
     /// Language code for transcription (e.g. `"en"`).
     pub language: String,
@@ -1257,18 +1257,6 @@ impl AsrConfig {
     pub fn with_models_dir_and_model(models_dir: &Path, model_filename: &str) -> Self {
         Self {
             model_path: models_dir.join(model_filename),
-            language: "en".to_string(),
-            n_threads: 4,
-            temperature: 0.0,
-            beam_size: 5,
-        }
-    }
-}
-
-impl Default for AsrConfig {
-    fn default() -> Self {
-        Self {
-            model_path: PathBuf::from("models/ggml-small.en.bin"),
             language: "en".to_string(),
             n_threads: 4,
             temperature: 0.0,
@@ -1436,16 +1424,6 @@ mod tests {
     }
 
     #[test]
-    fn default_config_matches_documented_values() {
-        let cfg = AsrConfig::default();
-        assert_eq!(cfg.model_path, PathBuf::from("models/ggml-small.en.bin"));
-        assert_eq!(cfg.language, "en");
-        assert_eq!(cfg.n_threads, 4);
-        assert!((cfg.temperature - 0.0).abs() < f32::EPSILON);
-        assert_eq!(cfg.beam_size, 5);
-    }
-
-    #[test]
     fn speech_segment_num_frames_equals_audio_len_invariant() {
         let audio = vec![0.0_f32; 32_000]; // 2s @ 16kHz
         let seg = SpeechSegment {
@@ -1461,7 +1439,9 @@ mod tests {
 
     #[test]
     fn new_worker_starts_with_zero_segments_processed() {
-        let worker = AsrWorker::new(AsrConfig::default());
+        let worker = AsrWorker::new(AsrConfig::with_models_dir(
+            crate::storage_roots::test_root::process_root(),
+        ));
         assert_eq!(worker.segments_processed(), 0);
     }
 }
