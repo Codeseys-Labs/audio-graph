@@ -45,6 +45,68 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Fast path filter + flex-runner selector (#731) ──────────────────
+  # Skip 3-OS E2E builds on pushes to master that touch only docs/scripts/
+  # unrelated files. Always runs on schedule and workflow_dispatch, and fails
+  # safe to true if git diff cannot resolve the prior commit.
+  preflight:
+    name: Preflight (E2E path filter)
+    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 5
+    outputs:
+      run_e2e: ${{ steps.classify.outputs.run_e2e }}
+      matrix: ${{ steps.classify.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify E2E-relevant changes and emit runner matrix
+        id: classify
+        shell: bash
+        run: |
+          set -euo pipefail
+          flex=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            flex=";scheduling=flex"
+          fi
+          matrix_json=$(jq -cn --arg flex "$flex" '{
+            include: [
+              { os: "linux",   runner: ("blacksmith-4vcpu-ubuntu-2404" + $flex),  continue_on_error: false },
+              { os: "macos",   runner: ("blacksmith-6vcpu-macos-15" + $flex),     continue_on_error: true },
+              { os: "windows", runner: ("blacksmith-4vcpu-windows-2025" + $flex), continue_on_error: true }
+            ]
+          }')
+          echo "matrix=${matrix_json}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "${{ github.event_name }}: running Tauri shell E2E"
+            exit 0
+          fi
+
+          before="${{ github.event.before }}"
+          after="${{ github.event.after }}"
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "no usable before-SHA: running Tauri shell E2E (fail-safe)"
+            exit 0
+          fi
+
+          changed="$(git diff --name-only "${before}" "${after}")"
+          e2e_re='^(src/|src-tauri/|e2e/|index\.html$|package\.json$|bun\.lock$|vite\.config\.|tsconfig\.|\.github/workflows/tauri-shell-e2e\.yml$)'
+          run_e2e="false"
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            if [[ "$path" =~ $e2e_re ]]; then
+              run_e2e="true"
+              break
+            fi
+          done <<< "$changed"
+          echo "run_e2e=${run_e2e}" >> "$GITHUB_OUTPUT"
+          echo "push E2E classification: run_e2e=${run_e2e}"
+
   # ── Build the app-under-test once per OS ────────────────────────────
   # Cloud profile (no local-ml compile cost) + the `wdio-e2e` Cargo feature,
   # which links the embedded WebDriver server + execute/mock bridge (see
@@ -52,18 +114,13 @@ jobs:
   # `withGlobalTauri` — never present in a default/release build.
   build-e2e-artifact:
     name: Build E2E artifact (${{ matrix.os }})
+    needs: preflight
+    if: needs.preflight.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
 
@@ -134,23 +191,14 @@ jobs:
   # as green, so `continue-on-error` reports the failure, it does not hide it.
   tauri-shell-e2e:
     name: Tauri shell E2E (${{ matrix.os }})
-    needs: build-e2e-artifact
+    needs: [preflight, build-e2e-artifact]
+    if: needs.preflight.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
-    continue-on-error: ${{ matrix.continue-on-error }}
+    continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-            continue-on-error: false
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-            continue-on-error: true
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
-            continue-on-error: true
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
 

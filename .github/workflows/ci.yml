@@ -1,5 +1,15 @@
 # AudioGraph CI — Tauri v2 desktop app
-# Frontend checks + Rust backend checks per platform.
+# Staged, path-filtered CI pipeline (#730, #731, #732):
+#   Stage 0 (preflight):  2-vCPU Linux path classifier + secret-hygiene +
+#                         durability contract + whitespace check (~15s).
+#   Stage 1 (fast Linux): lints (fmt + clippy), frontend (Biome + tsc + Vitest
+#                         + vite build), security-audit (lockfile changes only).
+#   Stage 2 (cross-OS):   rust-{linux,macos,windows} via cargo-nextest +
+#                         compile-only rust-cloud-smoke — gated on Linux lints
+#                         so lint failures, docs/UI-only PRs, Draft PRs, and
+#                         rapidly superseded concurrent pushes never boot
+#                         expensive macOS ($0.08/m) or Windows ($0.016/m) VMs.
+#   Stage 3 (required):   ci-required enforces every selected job succeeded.
 #
 # The Tauri backend pins rsac by full Git revision in Cargo.toml and commits the
 # application Cargo.lock. Product Cargo and Tauri commands use `--locked`, so
@@ -15,10 +25,37 @@ on:
     branches: [master, main]
   pull_request:
     branches: [master, main]
+    # Include ready_for_review so Draft PRs (which run Linux-only fast gates)
+    # automatically run the full macOS/Windows matrix when marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
+      run_all_gates:
+        description: Run all required PR/push gates (lints, frontend, kit, audit, 3-OS Rust + cloud smoke)
+        type: boolean
+        default: true
+      run_default_tauri_smoke:
+        description: Run 3-OS default-feature (local-ml) Tauri compile smoke
+        type: boolean
+        default: false
+      run_windows_debug_crt:
+        description: Run Windows --debug CRT (local-ml) smoke
+        type: boolean
+        default: false
+      run_optional_features:
+        description: Run the full 15-cell optional Rust feature matrix
+        type: boolean
+        default: false
+      run_live_audio_smoke:
+        description: Run live rsac virtual-audio smoke (Linux + macOS)
+        type: boolean
+        default: false
+      run_storage_probe:
+        description: Run legacy 2b2c SurrealDB storage-engine probe (ADR-0021 superseded by ADR-0027)
+        type: boolean
+        default: false
       qualify_linux_secret_service:
         description: Run the isolated headless GNOME Keyring qualification on Linux
         type: boolean
@@ -37,19 +74,335 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # ── Lints (single source of truth for fmt + clippy) ────────────────
-  # Runs once on Linux; macOS and Windows trust this signal so we never
-  # ship a Linux-only `cfg` block that's unformatted on another OS.
+  # ── Stage 0: Preflight (path classification + zero-dep hygiene) ────
+  # Always runs (no `if:`) on a cheap 2-vCPU Linux runner (~15s). Emits the
+  # exact set of jobs to execute and per-event runner labels (Blacksmith
+  # `;scheduling=flex` on nightly schedules for a 40% discount).
+  preflight:
+    name: Preflight (paths + hygiene)
+    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 5
+    outputs:
+      is_draft: ${{ steps.classify.outputs.is_draft }}
+      run_frontend: ${{ steps.classify.outputs.run_frontend }}
+      run_rust: ${{ steps.classify.outputs.run_rust }}
+      run_rust_cross_os: ${{ steps.classify.outputs.run_rust_cross_os }}
+      run_audit: ${{ steps.classify.outputs.run_audit }}
+      run_kit: ${{ steps.classify.outputs.run_kit }}
+      run_default_tauri_smoke: ${{ steps.classify.outputs.run_default_tauri_smoke }}
+      run_windows_debug_crt: ${{ steps.classify.outputs.run_windows_debug_crt }}
+      optional_matrix: ${{ steps.classify.outputs.optional_matrix }}
+      cloud_smoke_matrix: ${{ steps.classify.outputs.cloud_smoke_matrix }}
+      live_audio_matrix: ${{ steps.classify.outputs.live_audio_matrix }}
+      linux_2vcpu_runner: ${{ steps.classify.outputs.linux_2vcpu_runner }}
+      linux_4vcpu_runner: ${{ steps.classify.outputs.linux_4vcpu_runner }}
+      macos_runner: ${{ steps.classify.outputs.macos_runner }}
+      windows_runner: ${{ steps.classify.outputs.windows_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          fetch-depth: 0
+          path: audio-graph
+
+      - name: Docs secret-hygiene scan
+        working-directory: audio-graph
+        run: node scripts/check-docs-secret-hygiene.mjs
+
+      # Reads files only (no toolchain, well under a second). Pins the
+      # manifest and workflow lines the native durability evidence depends on.
+      - name: Native durability evidence contract
+        working-directory: audio-graph
+        run: node scripts/check-2df3-labsn-action.mjs
+
+      - name: Classify changed paths and build job plan
+        id: classify
+        working-directory: audio-graph
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft == true && 'true' || 'false' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          INPUT_RUN_ALL_GATES: ${{ inputs.run_all_gates == true && 'true' || 'false' }}
+          INPUT_DEFAULT_TAURI: ${{ inputs.run_default_tauri_smoke == true && 'true' || 'false' }}
+          INPUT_WINDOWS_DEBUG_CRT: ${{ inputs.run_windows_debug_crt == true && 'true' || 'false' }}
+          INPUT_OPTIONAL_FEATURES: ${{ inputs.run_optional_features == true && 'true' || 'false' }}
+          INPUT_LIVE_AUDIO: ${{ inputs.run_live_audio_smoke == true && 'true' || 'false' }}
+          INPUT_QUALIFY_LINUX_SECRET: ${{ inputs.qualify_linux_secret_service == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          # Blacksmith flex scheduling (-40% cost) on non-urgent nightly runs.
+          flex=""
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            flex=";scheduling=flex"
+          fi
+          linux_2vcpu="blacksmith-2vcpu-ubuntu-2404${flex}"
+          linux_4vcpu="blacksmith-4vcpu-ubuntu-2404${flex}"
+          macos="blacksmith-6vcpu-macos-15${flex}"
+          windows="blacksmith-4vcpu-windows-2025${flex}"
+
+          {
+            echo "linux_2vcpu_runner=${linux_2vcpu}"
+            echo "linux_4vcpu_runner=${linux_4vcpu}"
+            echo "macos_runner=${macos}"
+            echo "windows_runner=${windows}"
+          } >> "$GITHUB_OUTPUT"
+
+          cloud_smoke_matrix=$(jq -cn \
+            --arg linux "$linux_4vcpu" \
+            --arg macos "$macos" \
+            --arg windows "$windows" \
+            '{include: [
+              {os: "linux",   runner: $linux},
+              {os: "macos",   runner: $macos},
+              {os: "windows", runner: $windows}
+            ]}')
+          echo "cloud_smoke_matrix=${cloud_smoke_matrix}" >> "$GITHUB_OUTPUT"
+
+          full_optional_table=$(jq -cn \
+            --arg linux "$linux_4vcpu" \
+            --arg macos "$macos" \
+            --arg windows "$windows" \
+            '[
+              {profile:"asr-moonshine",          features:"cloud,asr-moonshine",          test_filter:"moonshine",          os:"linux",   runner:$linux},
+              {profile:"asr-moonshine",          features:"cloud,asr-moonshine",          test_filter:"moonshine",          os:"macos",   runner:$macos},
+              {profile:"asr-moonshine",          features:"cloud,asr-moonshine",          test_filter:"moonshine",          os:"windows", runner:$windows},
+              {profile:"diarization-clustering", features:"cloud,diarization-clustering", test_filter:"diarization",        os:"linux",   runner:$linux},
+              {profile:"diarization-clustering", features:"cloud,diarization-clustering", test_filter:"diarization",        os:"macos",   runner:$macos},
+              {profile:"diarization-clustering", features:"cloud,diarization-clustering", test_filter:"diarization",        os:"windows", runner:$windows},
+              {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"linux",   runner:$linux},
+              {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"macos",   runner:$macos},
+              {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"windows", runner:$windows},
+              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"linux",   runner:$linux},
+              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"macos",   runner:$macos},
+              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows},
+              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"linux",   runner:$linux},
+              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"macos",   runner:$macos},
+              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"windows", runner:$windows}
+            ]')
+
+          # Live audio smoke: Linux nightly (flex); macOS weekly on Sunday
+          # (AUHAL stall costs ~12m/run on $0.08/m macOS) or via explicit
+          # workflow_dispatch opt-in.
+          live_audio_matrix='{"include":[]}'
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            if [ "$(date -u +%u)" = "7" ]; then
+              live_audio_matrix=$(jq -cn --arg linux "$linux_4vcpu" --arg macos "$macos" \
+                '{include: [{os:"linux", runner:$linux, timeout:15}, {os:"macos", runner:$macos, timeout:45}]}')
+            else
+              live_audio_matrix=$(jq -cn --arg linux "$linux_4vcpu" \
+                '{include: [{os:"linux", runner:$linux, timeout:15}]}')
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_LIVE_AUDIO" = "true" ]; then
+            live_audio_matrix=$(jq -cn --arg linux "$linux_4vcpu" --arg macos "$macos" \
+              '{include: [{os:"linux", runner:$linux, timeout:15}, {os:"macos", runner:$macos, timeout:45}]}')
+          fi
+          echo "live_audio_matrix=${live_audio_matrix}" >> "$GITHUB_OUTPUT"
+
+          is_draft="false"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_DRAFT" = "true" ]; then
+            is_draft="true"
+          fi
+          echo "is_draft=${is_draft}" >> "$GITHUB_OUTPUT"
+
+          # Non-diff events: schedule runs full nightly matrix; workflow_dispatch
+          # runs strictly what the caller opted into.
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            {
+              echo "run_frontend=true"
+              echo "run_rust=true"
+              echo "run_rust_cross_os=true"
+              echo "run_audit=true"
+              echo "run_kit=true"
+              echo "run_default_tauri_smoke=true"
+              echo "run_windows_debug_crt=true"
+              echo "optional_matrix=$(jq -c '{include: .}' <<<"$full_optional_table")"
+            } >> "$GITHUB_OUTPUT"
+            echo "schedule: full nightly matrix (flex runners)"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            run_rust="$INPUT_RUN_ALL_GATES"
+            if [ "$INPUT_QUALIFY_LINUX_SECRET" = "true" ]; then
+              run_rust="true"
+            fi
+            opt_mat='{"include":[]}'
+            if [ "$INPUT_OPTIONAL_FEATURES" = "true" ]; then
+              opt_mat=$(jq -c '{include: .}' <<<"$full_optional_table")
+            fi
+            {
+              echo "run_frontend=${INPUT_RUN_ALL_GATES}"
+              echo "run_rust=${run_rust}"
+              echo "run_rust_cross_os=${INPUT_RUN_ALL_GATES}"
+              echo "run_audit=${INPUT_RUN_ALL_GATES}"
+              echo "run_kit=${INPUT_RUN_ALL_GATES}"
+              echo "run_default_tauri_smoke=${INPUT_DEFAULT_TAURI}"
+              echo "run_windows_debug_crt=${INPUT_WINDOWS_DEBUG_CRT}"
+              echo "optional_matrix=${opt_mat}"
+            } >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: all_gates=${INPUT_RUN_ALL_GATES} default_tauri=${INPUT_DEFAULT_TAURI} debug_crt=${INPUT_WINDOWS_DEBUG_CRT} optional=${INPUT_OPTIONAL_FEATURES} live_audio=${INPUT_LIVE_AUDIO}"
+            exit 0
+          fi
+
+          # Compute changed paths for pull_request and push, failing safe to
+          # full coverage whenever the base/before commit cannot be resolved.
+          fail_safe_all=0
+          changed=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PR_BASE_SHA}" HEAD)"
+              git diff --check "${PR_BASE_SHA}" HEAD
+            else
+              fail_safe_all=1
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$PUSH_BEFORE" ] \
+               && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${PUSH_BEFORE}" "${PUSH_AFTER}")"
+            else
+              fail_safe_all=1
+            fi
+          else
+            fail_safe_all=1
+          fi
+
+          if [ "$fail_safe_all" -eq 1 ]; then
+            run_cross="true"
+            run_kit="true"
+            if [ "$is_draft" = "true" ]; then
+              run_cross="false"
+              run_kit="false"
+            fi
+            opt_mat='{"include":[]}'
+            run_def_tauri="false"
+            run_win_crt="false"
+            if [ "$EVENT_NAME" = "push" ]; then
+              opt_mat=$(jq -c '{include: .}' <<<"$full_optional_table")
+              run_def_tauri="true"
+              run_win_crt="true"
+            fi
+            {
+              echo "run_frontend=true"
+              echo "run_rust=true"
+              echo "run_rust_cross_os=${run_cross}"
+              echo "run_audit=true"
+              echo "run_kit=${run_kit}"
+              echo "run_default_tauri_smoke=${run_def_tauri}"
+              echo "run_windows_debug_crt=${run_win_crt}"
+              echo "optional_matrix=${opt_mat}"
+            } >> "$GITHUB_OUTPUT"
+            echo "base/before commit unavailable: fail-safe full coverage"
+            exit 0
+          fi
+
+          run_frontend="false"
+          run_rust="false"
+          run_audit="false"
+          run_kit="false"
+          run_default_tauri_smoke="false"
+          run_windows_debug_crt="false"
+          opt_fail_safe=0
+          affected_opt=()
+
+          ci_re='^(\.github/workflows/ci\.yml|src-tauri/\.config/nextest\.toml)$'
+          frontend_re='^(src/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$)'
+          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
+          audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|vendor/)|scripts/audit-vendored-lock\.py$)'
+          kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py)$|src/|src-tauri/|package\.json$|bun\.lock$)'
+          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri.*\.conf\.json|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming|mistralrs_engine)\.rs))|\.github/workflows/ci\.yml)$'
+          opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
+
+          declare -A opt_pattern=(
+            [asr-moonshine]='^src-tauri/src/asr/moonshine\.rs$'
+            [sherpa-streaming]='^src-tauri/src/asr/sherpa_streaming\.rs$'
+            [diarization-clustering]='^src-tauri/src/diarization/'
+            [llm-llama]='^src-tauri/src/llm/(engine|streaming)\.rs$'
+            [llm-mistralrs]='^src-tauri/src/llm/mistralrs_engine\.rs$'
+          )
+
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            if [[ "$path" =~ $ci_re ]]; then
+              run_frontend="true"
+              run_rust="true"
+              run_audit="true"
+              run_kit="true"
+            fi
+            [[ "$path" =~ $frontend_re ]] && run_frontend="true"
+            [[ "$path" =~ $rust_re ]] && run_rust="true"
+            [[ "$path" =~ $audit_re ]] && run_audit="true"
+            [[ "$path" =~ $kit_re ]] && run_kit="true"
+            if [ "$EVENT_NAME" = "push" ]; then
+              if [[ "$path" =~ $default_tauri_re ]]; then
+                run_default_tauri_smoke="true"
+                run_windows_debug_crt="true"
+              fi
+              [[ "$path" =~ $opt_fail_safe_re ]] && opt_fail_safe=1
+              for profile in "${!opt_pattern[@]}"; do
+                [[ "$path" =~ ${opt_pattern[$profile]} ]] && case " ${affected_opt[*]:-} " in
+                  *" ${profile} "*) ;; *) affected_opt+=("$profile") ;;
+                esac
+              done
+            fi
+          done <<< "$changed"
+
+          # Draft PRs run fast Linux checks only (preflight + lints + frontend
+          # + rust-linux + audit if lockfile changed) and skip paid macOS and
+          # Windows runners until marked Ready for Review (`ready_for_review`).
+          run_rust_cross_os="$run_rust"
+          if [ "$is_draft" = "true" ]; then
+            run_rust_cross_os="false"
+            run_kit="false"
+          fi
+
+          if [ "$EVENT_NAME" != "push" ]; then
+            optional_matrix='{"include":[]}'
+          elif [ "$opt_fail_safe" -eq 1 ]; then
+            optional_matrix=$(jq -c '{include: .}' <<<"$full_optional_table")
+          elif [ "${#affected_opt[@]}" -eq 0 ]; then
+            optional_matrix='{"include":[]}'
+          else
+            affected_json=$(printf '%s\n' "${affected_opt[@]}" | jq -R . | jq -sc .)
+            optional_matrix=$(jq -c --argjson p "$affected_json" \
+              '{include: [.[] | select(.profile as $x | $p | index($x) != null)]}' <<<"$full_optional_table")
+          fi
+
+          {
+            echo "run_frontend=${run_frontend}"
+            echo "run_rust=${run_rust}"
+            echo "run_rust_cross_os=${run_rust_cross_os}"
+            echo "run_audit=${run_audit}"
+            echo "run_kit=${run_kit}"
+            echo "run_default_tauri_smoke=${run_default_tauri_smoke}"
+            echo "run_windows_debug_crt=${run_windows_debug_crt}"
+            echo "optional_matrix=${optional_matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### CI Preflight Plan (${EVENT_NAME}, draft=${is_draft})"
+            echo "- frontend: \`${run_frontend}\`"
+            echo "- rust (Linux): \`${run_rust}\`"
+            echo "- rust cross-OS (macOS + Windows + cloud smoke): \`${run_rust_cross_os}\`"
+            echo "- security-audit: \`${run_audit}\`"
+            echo "- real-session-kit (Windows): \`${run_kit}\`"
+            echo "- default Tauri smoke: \`${run_default_tauri_smoke}\`"
+            echo "- Windows debug CRT smoke: \`${run_windows_debug_crt}\`"
+            echo "- optional-feature cells: \`$(jq '.include | length' <<<"$optional_matrix")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Stage 1: Lints (single source of truth for fmt + clippy) ───────
+  # Runs once on Linux (~1 min, $0.008) and gates ALL cross-platform Rust
+  # runners so a fmt/clippy break or rapid concurrent push never burns macOS
+  # or Windows minutes.
   lints:
     name: Lints (fmt + clippy)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    # local-ml (whisper.cpp + llama.cpp + mistral.rs) is the default feature
-    # set, and clippy --all-targets additionally compiles the test targets.
-    # docs/adr/0007 documents a clean `cargo check` at ~5 min and a debug
-    # `tauri build` at ~11.5 min on a dev workstation; a Swatinem/rust-cache
-    # miss (e.g. a toolchain bump, since add-rust-environment-hash-key hashes
-    # rustc+env into the restore key) makes this a cold build. 30 min gives
-    # headroom above that documented cost on 4-vCPU runners.
+    needs: preflight
+    if: needs.preflight.outputs.run_rust == 'true'
+    runs-on: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -63,11 +416,9 @@ jobs:
         with:
           workspaces: audio-graph/src-tauri
 
-      # System deps. `cargo check` / `cargo clippy --all-targets` link the
-      # full test binaries, which transitively pull in glib-sys / gdk-sys /
-      # gtk-sys / cairo / harfbuzz / atk via Tauri v2's Linux runtime — even
-      # though no test instantiates a real webview. We drop only xvfb since
-      # the test process never spawns an X11 display.
+      # System deps. `cargo clippy --all-targets` links the full test
+      # binaries, which transitively pull in glib-sys / gdk-sys / gtk-sys /
+      # cairo / harfbuzz / atk via Tauri v2's Linux runtime.
       - name: Install system dependencies
         run: |
           # Vendored PPA key (fingerprint-pinned) instead of add-apt-repository:
@@ -91,9 +442,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The manifest pin is the source of truth, so the next rsac upgrade
-          # needs no edit here; a trip names expected vs resolved instead of
-          # printing a bare jq boolean.
           expected_rev=$(sed -n 's/^rsac = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml | sort -u)
           if [ "$(printf '%s' "$expected_rev" | wc -w)" -ne 1 ]; then
             echo "::error::the per-target rsac pins in Cargo.toml are missing or disagree: [${expected_rev}]"
@@ -144,18 +492,15 @@ jobs:
         # clippy-clean, verified on Linux. Keep it that way.
         run: cargo clippy --locked --all-targets -- -D warnings
 
-
       # NOTE (#236 cross-target coverage): the Windows `#[cfg]` fixture gate
       # lives in the `rust-windows` job below (native MSVC clippy), NOT here.
-      # A Linux cross-`--target x86_64-pc-windows-msvc` clippy leg was tried and
-      # reverted: native build scripts (aws-lc-sys via rustls) compile C for the
-      # foreign triple and fail without an MSVC environment
-      # (pthread_rwlock_t et al.) — same class as the mac leg (aws-lc-sys/objc2
-      # need a macOS SDK). Keep cross-target experiments out of required gates.
-  # ── Frontend (fast, platform-independent) ──────────────────────────
+
+  # ── Stage 1: Frontend (fast, platform-independent) ─────────────────
   frontend:
     name: Frontend (TypeScript)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    needs: preflight
+    if: needs.preflight.outputs.run_frontend == 'true'
+    runs-on: ${{ needs.preflight.outputs.linux_2vcpu_runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -165,27 +510,22 @@ jobs:
         run: bunx @biomejs/biome ci .
       - name: Typecheck
         run: bun run tsc --noEmit
-      # Reads files only (no toolchain, well under a second). It pins the
-      # manifest and workflow lines the native durability evidence depends on.
-      # It had no CI leg, so a merged dependency change left it failing on
-      # master unnoticed.
-      - name: Native durability evidence contract
-        run: bun run check:2df3-labsn-action
       - name: Vitest
         run: bun run test:coverage
+      # Typecheck already ran above; invoke vite build directly to avoid
+      # running tsc twice per CI job.
       - name: Production build
-        run: bun run build
+        run: bunx vite build
 
-  # ── Real-session kit — offline tests on Windows (#682) ─────────────
-  # The kit is extracted from docs/ops/real-session-runbook.md, and several of
-  # its tests read product source to notice a moved log code or selector. So
-  # this job has no path filter and no `if:`: a documentation-only change can
-  # break the kit too. Windows, because the player's input-pipe watcher, the
-  # close helper and run.sh under Git Bash are only exercised there. It opens no
-  # audio device, launches no app and needs no Rust toolchain.
+  # ── Stage 1: Real-session kit — offline tests on Windows (#682) ────
+  # Scoped by preflight to docs/ops/real-session-runbook.md, scripts/kit,
+  # src/**, src-tauri/**, package.json, bun.lock, and ci.yml so unrelated
+  # ADR/design/review docs edits do not spin up a Windows runner.
   real-session-kit:
     name: Real-session kit tests (Windows)
-    runs-on: blacksmith-4vcpu-windows-2025
+    needs: preflight
+    if: needs.preflight.outputs.run_kit == 'true'
+    runs-on: ${{ needs.preflight.outputs.windows_runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -198,22 +538,29 @@ jobs:
         with:
           python-version: "3.10"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Cache Bun package store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
       # The interface tests use jsdom.
       - run: bun install --frozen-lockfile
       # Fails when no test file is found, when no test ran, and on any skip.
       - name: Kit offline tests
         run: bun run test:kit
 
-  # ── Security audit (independent, fast, doesn't gate on Rust build) ─
+  # ── Stage 1: Security audit (lockfile / audit-config changes + nightly)
   security-audit:
     name: cargo audit
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    needs: preflight
+    if: needs.preflight.outputs.run_audit == 'true'
+    runs-on: ${{ needs.preflight.outputs.linux_2vcpu_runner }}
     timeout-minutes: 15
     env:
-      # Pinned so the security gate is reproducible; nothing here bumps this
-      # automatically (Dependabot doesn't track `cargo install` versions
-      # inside a `run:` string), so re-check https://crates.io/crates/cargo-audit
-      # by hand periodically and bump this value.
+      # Pinned so the security gate is reproducible; re-check
+      # https://crates.io/crates/cargo-audit periodically and bump by hand.
       CARGO_AUDIT_VERSION: "0.22.2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -222,12 +569,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
 
-      # This job has no Cargo workspace of its own (it only builds/runs the
-      # cargo-audit tool binary), so `cache-targets: false` is deliberate: we
-      # use rust-cache purely for its `~/.cargo/bin` tool-binary cache
-      # (`cache-bin`, default true), keyed on the pinned tool version rather
-      # than the product Cargo.lock, so ordinary app dependency bumps don't
-      # invalidate this cache.
       - name: Cache cargo-audit ${{ env.CARGO_AUDIT_VERSION }} binary
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
@@ -245,15 +586,9 @@ jobs:
           fi
 
       - name: Cargo audit
-        # Hard gate: advisories are either ignored in `.cargo/audit.toml`
-        # (with per-RUSTSEC justification) or must be resolved.
         working-directory: audio-graph/src-tauri
         run: cargo audit
 
-      # cargo-audit skips a package whose lock entry has no registry source,
-      # so the step above cannot see an advisory against the vendored
-      # windows-native-keyring-store (#541). Audit a copy of the lock in which
-      # that one entry's registry lines are restored.
       - name: Cargo audit (vendored crate as published)
         working-directory: audio-graph/src-tauri
         shell: bash
@@ -262,20 +597,6 @@ jobs:
           python3 ../scripts/audit-vendored-lock.py > "$RUNNER_TEMP/Cargo.lock"
           cargo audit --file "$RUNNER_TEMP/Cargo.lock"
 
-      # `ignore` in audit.toml is an unconditional advisory-ID suppression, so a
-      # stanza whose justification is "this package is unreachable" would keep
-      # passing after the package became reachable. The RUSTSEC-2026-0235
-      # (rkyv 0.7.46) stanza states exactly that condition and names this command
-      # as its own remediation trigger, so assert it here rather than trusting a
-      # reader to re-run it by hand.
-      #
-      # Matched against the advisory's AFFECTED RANGE (patched is ">= 0.8.17"),
-      # not a pinned version: a check keyed on rkyv@0.7.46 alone would pass
-      # silently if the lockfile later resolved 0.7.47 or 0.8.10, both still
-      # vulnerable and both still suppressed by the ID-level ignore.
-      #
-      # Version logic unit-checked against synthetic input before landing:
-      # 0.7.46 and 0.8.16 flag; 0.8.17, 0.9.0, and 1.0.0 do not.
       - name: Assert no affected rkyv is reachable
         working-directory: audio-graph/src-tauri
         run: |
@@ -299,24 +620,15 @@ jobs:
           fi
           echo "No affected rkyv (< 0.8.17) is reachable; the RUSTSEC-2026-0235 ignore stays justified."
 
-  # ── Rust backend — Linux ───────────────────────────────────────────
-  # Tests use `tauri::test::mock_context` + `noop_assets` + `any_thread()`
-  # in src/speech/tests_integration.rs. Even with MockRuntime, tao's Linux
-  # event_loop still attempts an X11 connection at construction time
-  # (tao-0.35.2/src/platform_impl/linux/event_loop.rs:217), so we keep
-  # xvfb-run wrapping cargo test. The full GTK chain (glib-sys / gdk-sys /
-  # gtk-sys / cairo / harfbuzz / atk) is also linked into the test binary
-  # transitively via Tauri.
+  # ── Stage 2: Rust backend — Linux (gated on lints, parallel nextest) ─
+  # Runs on Draft PRs too (cheap Linux signal) once lints pass. Uses
+  # cargo-nextest (process-per-test isolation) under xvfb-run so tao's Linux
+  # event_loop sees a virtual X11 display while tests execute across all vCPUs.
   rust-linux:
     name: Rust (Linux)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    # Default features == local-ml (whisper.cpp + llama.cpp + mistral.rs); a
-    # rust-cache miss (toolchain bump, cache eviction against the 10 GB
-    # per-repo ceiling) makes this a cold build+test, documented elsewhere in
-    # this repo at 13-20 min (docs/WINDOWS_QUICKSTART.md, docs/commit-state-
-    # 2026-08-14-*). 30 min matches the margin sibling local-ml jobs in this
-    # file already carry (rust-windows-debug-crt-smoke: 25 min for compile
-    # alone; storage-engine-evidence / Default Tauri smoke: 30 min).
+    needs: [preflight, lints]
+    if: needs.preflight.outputs.run_rust == 'true'
+    runs-on: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -324,15 +636,15 @@ jobs:
           path: audio-graph
 
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
 
       - name: Install system dependencies
         run: |
-          # Vendored PPA key (fingerprint-pinned) instead of add-apt-repository:
-          # Launchpad's signing-key API outage (GPGKeyTemporarilyNotFoundError)
-          # held two landings on 2026-08-25 — seed audio-graph-6a8e.
           sudo install -d -m 0755 /etc/apt/keyrings
           sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
           echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
@@ -348,22 +660,31 @@ jobs:
 
       - name: Verify the credential error types keyring boxes
         working-directory: audio-graph
-        # The legacy backend downcasts keyring's boxed platform errors; a
-        # second resolved copy would turn every mapped code into the fallback.
-        # Also pins the vendored Windows store (#541) to its reviewed source.
         run: python3 scripts/check-credential-error-types.py
 
       - name: Cargo check
         working-directory: audio-graph/src-tauri
         run: cargo check --locked
 
-      - name: Cargo test
+      - name: Cargo nextest
         working-directory: audio-graph/src-tauri
-        # speech::tests_integration uses tauri::test::mock_context + any_thread.
-        # Despite mocking the runtime, tao's Linux event_loop still attempts
-        # an X11 connection at construction. xvfb-run gives it a virtual
-        # display; the test itself does not render anything.
-        run: xvfb-run -a cargo test --locked -- --test-threads=1
+        run: xvfb-run -a cargo nextest run --locked --profile ci
+
+      - name: Cargo doc tests
+        working-directory: audio-graph/src-tauri
+        run: xvfb-run -a cargo test --locked --doc
+
+      - name: Assert tests left the runner's session storage empty
+        if: always()
+        shell: bash
+        run: |
+          if [[ -d "$HOME/.audiograph" ]]; then
+            entry=$(find "$HOME/.audiograph" -mindepth 1 -print -quit)
+            if [[ -n "$entry" ]]; then
+              echo "::error::Tests wrote to the runner's AudioGraph session storage"
+              exit 1
+            fi
+          fi
 
       - name: Qualify headless GNOME Keyring
         if: github.event_name == 'workflow_dispatch' && inputs.qualify_linux_secret_service
@@ -380,25 +701,20 @@ jobs:
           fi
           cargo test --locked --lib "$test_path" -- --ignored --exact --nocapture --test-threads=1
 
-  # ── Rust backend + app compile — cloud-only cross-platform smoke ───
-  # This matrix is the fast remote confidence path for provider/settings work:
-  # it keeps rsac and Tauri in the build while avoiding the heavyweight local
-  # ML feature tree. Use workflow_dispatch to validate branches remotely before
-  # relying on local WSL/Linux-only builds.
+  # ── Stage 2: Cloud-only cross-platform compile + Tauri smoke ───────
+  # Verifies `--no-default-features --features cloud` compiles and links the
+  # Tauri binary on all 3 OSes (plus release test targets on Linux) WITHOUT
+  # re-running the ~3,123 unit tests already executed by rust-{linux,macos,windows}
+  # (#731 — eliminates ~29% of total CI spend with zero compile coverage loss).
   rust-cloud-smoke:
     name: Cloud-only smoke (${{ matrix.os }})
+    needs: [preflight, lints]
+    if: needs.preflight.outputs.run_rust_cross_os == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
+      matrix: ${{ fromJSON(needs.preflight.outputs.cloud_smoke_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -408,7 +724,6 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
-          # Give Linux a cache that can save the release test dependencies.
           key: ${{ matrix.os == 'linux' && 'release-tests' || '' }}
 
       - name: Install Linux system dependencies
@@ -418,7 +733,7 @@ jobs:
           sudo apt-get install -y \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev cmake clang libclang-dev pkg-config xvfb dbus-daemon
+            librsvg2-dev cmake clang libclang-dev pkg-config
 
       - name: Install macOS system dependencies
         if: matrix.os == 'macos'
@@ -429,49 +744,22 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
+      - name: Cache Bun package store (Windows)
+        if: matrix.os == 'windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('audio-graph/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
       - name: Install frontend dependencies
         working-directory: audio-graph
         run: bun install --frozen-lockfile
 
-      - name: Cargo check (cloud-only)
+      - name: Cargo check (cloud-only, all targets)
         working-directory: audio-graph/src-tauri
-        run: cargo check --locked --no-default-features --features cloud
-
-      - name: Cargo test (cloud-only, Linux)
-        if: matrix.os == 'linux'
-        working-directory: audio-graph/src-tauri
-        run: xvfb-run -a cargo test --locked --no-default-features --features cloud -- --test-threads=1
-
-      - name: Playback resampling regression diagnostics (cloud-only, Linux)
-        if: matrix.os == 'linux' && failure()
-        working-directory: audio-graph/src-tauri
-        run: xvfb-run -a cargo test --locked -p audio-graph --lib --no-default-features --features cloud playback -- --nocapture --test-threads=1
-
-      - name: Assert tests left the runner's session storage empty
-        if: always() && matrix.os == 'linux'
-        shell: bash
-        run: |
-          if [[ -d "$HOME/.audiograph" ]]; then
-            entry=$(find "$HOME/.audiograph" -mindepth 1 -print -quit)
-            if [[ -n "$entry" ]]; then
-              echo "::error::Tests wrote to the runner's AudioGraph session storage"
-              exit 1
-            fi
-          fi
-
-      - name: Cargo test (cloud-only)
-        if: matrix.os != 'linux'
-        working-directory: audio-graph/src-tauri
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
-        run: cargo test --locked --no-default-features --features cloud -- --test-threads=1
-
-      - name: Playback resampling regression diagnostics (cloud-only)
-        if: matrix.os != 'linux' && failure()
-        working-directory: audio-graph/src-tauri
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
-        run: cargo test --locked -p audio-graph --lib --no-default-features --features cloud playback -- --nocapture --test-threads=1
+        run: cargo check --locked --all-targets --no-default-features --features cloud
 
       - name: Tauri compile smoke (cloud-only, no bundle)
         working-directory: audio-graph
@@ -482,115 +770,23 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --release --tests --no-default-features --features cloud
 
-  # ── Path classification for the optional-feature matrix ────────────
-  # Filters rust-optional-feature-smoke's matrix down to only the profiles
-  # whose exclusive source files changed; fails SAFE to the full matrix on
-  # any workflow/build-system/shared-dispatch-file change; emits
-  # {"include":[]} on `pull_request` and when nothing optional-feature-relevant
-  # changed. An empty `{"include":[]}` matrix does NOT skip the consumer job —
-  # GitHub fails strategy evaluation on a zero-vector matrix — so the consumer
-  # carries its own `if:` guard on this exact output string. Always runs (no
-  # `if:`) so that guard always has a defined value to compare against.
-  classify-optional-feature-paths:
-    name: Classify optional-feature paths
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.classify.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
-        with:
-          fetch-depth: 0
-          path: audio-graph
-
-      - name: Classify changed paths and emit the filtered optional-feature matrix
-        id: classify
-        working-directory: audio-graph
-        shell: bash
-        run: |
-          set -euo pipefail
-          full_table='[
-            {"profile":"asr-moonshine","features":"cloud,asr-moonshine","test_filter":"moonshine","os":"linux","runner":"blacksmith-4vcpu-ubuntu-2404"},
-            {"profile":"asr-moonshine","features":"cloud,asr-moonshine","test_filter":"moonshine","os":"macos","runner":"blacksmith-6vcpu-macos-15"},
-            {"profile":"asr-moonshine","features":"cloud,asr-moonshine","test_filter":"moonshine","os":"windows","runner":"blacksmith-4vcpu-windows-2025"},
-            {"profile":"diarization-clustering","features":"cloud,diarization-clustering","test_filter":"diarization","os":"linux","runner":"blacksmith-4vcpu-ubuntu-2404"},
-            {"profile":"diarization-clustering","features":"cloud,diarization-clustering","test_filter":"diarization","os":"macos","runner":"blacksmith-6vcpu-macos-15"},
-            {"profile":"diarization-clustering","features":"cloud,diarization-clustering","test_filter":"diarization","os":"windows","runner":"blacksmith-4vcpu-windows-2025"},
-            {"profile":"sherpa-streaming","features":"cloud,sherpa-streaming","test_filter":"sherpa_streaming","os":"linux","runner":"blacksmith-4vcpu-ubuntu-2404"},
-            {"profile":"sherpa-streaming","features":"cloud,sherpa-streaming","test_filter":"sherpa_streaming","os":"macos","runner":"blacksmith-6vcpu-macos-15"},
-            {"profile":"sherpa-streaming","features":"cloud,sherpa-streaming","test_filter":"sherpa_streaming","os":"windows","runner":"blacksmith-4vcpu-windows-2025"},
-            {"profile":"llm-llama","features":"cloud,llm-llama","test_filter":"local_llama_stream","os":"linux","runner":"blacksmith-4vcpu-ubuntu-2404"},
-            {"profile":"llm-llama","features":"cloud,llm-llama","test_filter":"local_llama_stream","os":"macos","runner":"blacksmith-6vcpu-macos-15"},
-            {"profile":"llm-llama","features":"cloud,llm-llama","test_filter":"local_llama_stream","os":"windows","runner":"blacksmith-4vcpu-windows-2025"},
-            {"profile":"llm-mistralrs","features":"cloud,llm-mistralrs","test_filter":"mistralrs_engine","os":"linux","runner":"blacksmith-4vcpu-ubuntu-2404"},
-            {"profile":"llm-mistralrs","features":"cloud,llm-mistralrs","test_filter":"mistralrs_engine","os":"macos","runner":"blacksmith-6vcpu-macos-15"},
-            {"profile":"llm-mistralrs","features":"cloud,llm-mistralrs","test_filter":"mistralrs_engine","os":"windows","runner":"blacksmith-4vcpu-windows-2025"}
-          ]'
-          emit_full() { echo "matrix=$(jq -c '{include: .}' <<<"$full_table")" >> "$GITHUB_OUTPUT"; }
-          emit_empty() { echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"; }
-
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            emit_empty; echo "pull_request: optional-feature matrix stays PR-excluded"; exit 0
-          fi
-          if [ "${{ github.event_name }}" != "push" ]; then
-            emit_full; echo "${{ github.event_name }}: full optional-feature matrix"; exit 0
-          fi
-
-          before="${{ github.event.before }}"; after="${{ github.event.after }}"
-          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            emit_full; echo "no usable before-SHA: full optional-feature matrix (fail-safe)"; exit 0
-          fi
-
-          changed="$(git diff --name-only "${before}" "${after}")"
-          fail_safe_re='^(\.github/workflows/.*|src-tauri/(Cargo\.(toml|lock)|build\.rs)|Cargo\.(toml|lock)|package\.json|bun\.lock|src-tauri/src/(commands\.rs|lib\.rs|error\.rs|provider_registry\.rs|projections\.rs|projection_data_movement\.rs|speech/mod\.rs|asr/mod\.rs|settings/mod\.rs|models/mod\.rs|llm/mod\.rs|llm/route\.rs|llm/api_client\.rs|llm/executor\.rs))$'
-          declare -A pattern=(
-            [asr-moonshine]='^src-tauri/src/asr/moonshine\.rs$'
-            [sherpa-streaming]='^src-tauri/src/asr/sherpa_streaming\.rs$'
-            [diarization-clustering]='^src-tauri/src/diarization/'
-            [llm-llama]='^src-tauri/src/llm/(engine|streaming)\.rs$'
-            [llm-mistralrs]='^src-tauri/src/llm/mistralrs_engine\.rs$'
-          )
-
-          fail_safe=0; affected=()
-          while IFS= read -r path; do
-            [ -z "$path" ] && continue
-            [[ "$path" =~ $fail_safe_re ]] && fail_safe=1
-            for profile in "${!pattern[@]}"; do
-              [[ "$path" =~ ${pattern[$profile]} ]] && case " ${affected[*]:-} " in
-                *" ${profile} "*) ;; *) affected+=("$profile") ;;
-              esac
-            done
-          done <<< "$changed"
-
-          if [ "$fail_safe" -eq 1 ]; then
-            emit_full; echo "workflow/build-system/shared-dispatch change: full matrix (fail-safe)"
-          elif [ "${#affected[@]}" -eq 0 ]; then
-            emit_empty; echo "no optional-feature-relevant path changed: empty matrix"
-          else
-            affected_json=$(printf '%s\n' "${affected[@]}" | jq -R . | jq -sc .)
-            echo "matrix=$(jq -c --argjson p "$affected_json" '{include: [.[] | select(.profile as $x | $p | index($x) != null)]}' <<<"$full_table")" >> "$GITHUB_OUTPUT"
-            echo "affected profiles: ${affected_json}"
-          fi
-
-  # ── Optional Rust features — cross-platform compile smoke ─────────
-  # These are not PR gates yet: they exercise local/runtime feature shapes that
-  # need Blacksmith OS evidence without requiring downloaded models or live
-  # provider credentials. The matrix is filtered by
-  # classify-optional-feature-paths above; that job always resolves PRs (and
-  # any push that touches nothing optional-feature-relevant) to the literal
-  # string '{"include":[]}'. A dynamic matrix with zero vectors is a hard
-  # strategy-evaluation FAILURE in GitHub Actions, not a skip, so this job
-  # keeps an explicit `if:` guard on that exact string.
+  # ── Stage 2: Optional Rust features — cross-platform compile smoke ─
+  # Runs on push only for directly affected optional-feature profiles (or
+  # Cargo.toml/Cargo.lock/build.rs/ci.yml changes), on nightly schedule (full
+  # 15-cell flex matrix), or via workflow_dispatch with run_optional_features.
   rust-optional-feature-smoke:
     name: Optional feature smoke (${{ matrix.profile }}, ${{ matrix.os }})
-    needs: classify-optional-feature-paths
-    if: needs.classify-optional-feature-paths.outputs.matrix != '{"include":[]}'
+    needs: [preflight, lints]
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.lints.result == 'success' || needs.lints.result == 'skipped') &&
+      needs.preflight.outputs.optional_matrix != '{"include":[]}'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.classify-optional-feature-paths.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.preflight.outputs.optional_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -638,11 +834,6 @@ jobs:
             "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
-      # Linux uses bash for `xvfb-run`; macOS/Windows use the OS default shell so
-      # that on Windows MSVC's link.exe wins the PATH race (under `shell: bash`,
-      # Git-Bash's /usr/bin/link shadows MSVC link.exe and the link step fails).
-      # This mirrors the proven-passing rust-cloud-smoke job (no `shell: bash` on
-      # its non-Linux cargo steps).
       - name: Cargo check (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
         working-directory: audio-graph/src-tauri
@@ -667,50 +858,21 @@ jobs:
           AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
         run: cargo test --locked -p audio-graph --lib --no-default-features --features "${{ matrix.features }}" ${{ matrix.test_filter }} -- --nocapture --test-threads=1
 
-  # ── Windows --debug CRT smoke (seed audio-graph-d47b) ─────────────
-  # A --debug Windows build links the MSVC DEBUG CRT (/MDd), but the bundled
-  # native ML libs (whisper.cpp / llama.cpp / ggml, built by cmake-rs + cc) are
-  # compiled against the RELEASE CRT (/MD): cc 1.2.62 has no /MDd path and
-  # cmake-rs 0.1.58 never sets CMAKE_MSVC_RUNTIME_LIBRARY, and the -sys scripts
-  # force a Release-family CMAKE_BUILD_TYPE. A block allocated by one CRT's heap
-  # and freed by the other trips the debug heap validator
-  # (is_block_type_valid, debug_heap.cpp:908). This job forces the C++ deps to
-  # the DEBUG dynamic CRT so both sides share one heap, then RUNS the debug
-  # local-ml binary so the validator actually executes and would abort on
-  # regression. Off PRs — the local-ML compile is ~13-15 min.
-  # See docs/ops/windows-debug-crt-fix.md for the full mechanism.
+  # ── Stage 2: Windows --debug CRT smoke (seed audio-graph-d47b) ─────
+  # Runs nightly (flex), on manifest/ML/build pushes, or via manual dispatch.
   rust-windows-debug-crt-smoke:
     name: Windows --debug CRT smoke (local-ml)
-    if: github.event_name != 'pull_request'
-    runs-on: blacksmith-4vcpu-windows-2025
+    needs: [preflight, lints]
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.lints.result == 'success' || needs.lints.result == 'skipped') &&
+      needs.preflight.outputs.run_windows_debug_crt == 'true'
+    runs-on: ${{ needs.preflight.outputs.windows_runner }}
     timeout-minutes: 25
     env:
-      # d47b: force the cmake/cc-built ML deps to the DEBUG dynamic CRT (/MDd)
-      # so they share one heap with rustc's /MDd debug build. Two mechanisms,
-      # because the two libraries differ on CMake policy CMP0091:
-      #   - llama.cpp (cmake_minimum_required ...3.28 → CMP0091 NEW) honors the
-      #     MSVC_RUNTIME_LIBRARY abstraction.
-      #   - whisper.cpp (cmake_minimum_required 3.5, no policy-max → CMP0091 OLD)
-      #     ignores it and reads the runtime flag from CMAKE_*_FLAGS instead.
-      # Both -sys build scripts pass CMAKE_*/CFLAGS/CXXFLAGS env through to the
-      # build, and setting CMAKE_C_FLAGS/CMAKE_CXX_FLAGS pre-defines the var so
-      # cmake-rs skips its own /MD injection. Scoped to THIS Windows-debug job
-      # only — never committed to config.toml [env] (which cannot cfg-scope), so
-      # the Windows release path + Linux/macOS builds are untouched.
       CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreadedDebugDLL
-      # llama-cpp-sys-2 defaults LLAMA_LIB_PROFILE=Release -> CMAKE_BUILD_TYPE
-      # Release; the VS generator then injects cc's /MD into the per-CONFIG
-      # CMAKE_CXX_FLAGS_RELEASE (not the base var), and Release config also means
-      # _ITERATOR_DEBUG_LEVEL=0 — both clash with rustc's /MDd (LNK2038 on
-      # llama-sampler.obj). Build llama in the Debug config so it picks /MDd +
-      # _ITERATOR_DEBUG_LEVEL=2 natively (this is the dedicated knob the build
-      # script honors).
       LLAMA_LIB_PROFILE: Debug
-      # whisper-rs-sys HARDCODES CMAKE_BUILD_TYPE=RelWithDebInfo in debug builds
-      # (config.define wins over a CMAKE_BUILD_TYPE env), so force /MDd via the
-      # per-config flag vars for BOTH the RelWithDebInfo (whisper) and Release
-      # (llama fallback) configs — these override cmake-rs's per-config /MD
-      # injection. Base CFLAGS/CXXFLAGS cover the cc::Build wrapper objects.
       CFLAGS: /MDd
       CXXFLAGS: /MDd
       CMAKE_C_FLAGS: /MDd
@@ -719,12 +881,6 @@ jobs:
       CMAKE_CXX_FLAGS_RELEASE: /MDd
       CMAKE_C_FLAGS_RELWITHDEBINFO: /MDd
       CMAKE_CXX_FLAGS_RELWITHDEBINFO: /MDd
-      # NOTE: AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST is deliberately NOT a
-      # job-level env. It is for `cargo test` BINARIES (no manifest of their own)
-      # — setting it for the `tauri build --debug` APP build (which already has a
-      # tauri Common-Controls manifest) produces a duplicate MANIFEST resource
-      # and the link aborts (CVT1100 / LNK1123). It is scoped to the cargo-test
-      # step below ONLY.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -753,49 +909,43 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
+      - name: Cache Bun package store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('audio-graph/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
       - name: Install frontend dependencies
         working-directory: audio-graph
         run: bun install --frozen-lockfile
 
-      # The load-bearing proof: build the DEFAULT-feature (local-ml) app in the
-      # DEBUG profile — the exact path that aborts today — with the CRT override
-      # env above. If the override is wrong, the link/build still succeeds but
-      # the next step (running debug code that allocs/frees across the ML FFI
-      # boundary) aborts with the heap-validator assert.
       - name: Tauri --debug compile smoke (local-ml)
         working-directory: audio-graph
         run: bun run tauri build --debug --no-bundle --ci -- --locked
 
-      # Exercise the debug heap across the whisper/llama FFI alloc/free boundary.
-      # On a CI runner an assertion failure aborts the process (no dialog), so a
-      # surviving exit-0 here is the real "no is_block_type_valid abort" signal.
-      # The test binary (unlike the app) has no manifest, so it needs the SxS
-      # test-manifest env (B23) — scoped to THIS step only (see job env note).
       - name: Run debug local-ml lib tests (heap validator must not abort)
         working-directory: audio-graph/src-tauri
         env:
           AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: '1'
         run: cargo test --locked -p audio-graph --lib whisper -- --nocapture --test-threads=1
 
-  # ── Tauri production path — default features, no bundle ───────────
-  # PRs already get the cheaper cloud-only Tauri smoke above. This job keeps
-  # the full default-feature app path honest on pushes, manual dispatches, and
-  # the nightly schedule without making every PR pay the local-ML compile cost.
+  # ── Stage 2: Tauri production path — default features, no bundle ───
+  # Runs nightly (flex), on manifest/ML/build pushes, or via manual dispatch.
   tauri-default-smoke:
     name: Default Tauri smoke (${{ matrix.os }})
-    if: github.event_name != 'pull_request'
+    needs: [preflight, lints]
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.lints.result == 'success' || needs.lints.result == 'skipped') &&
+      needs.preflight.outputs.run_default_tauri_smoke == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
+      matrix: ${{ fromJSON(needs.preflight.outputs.cloud_smoke_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -845,6 +995,15 @@ jobs:
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
+      - name: Cache Bun package store (Windows)
+        if: matrix.os == 'windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('audio-graph/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-
+
       - name: Install frontend dependencies
         working-directory: audio-graph
         run: bun install --frozen-lockfile
@@ -864,13 +1023,12 @@ jobs:
             audio-graph/src-tauri/target/release/audio-graph
             audio-graph/src-tauri/target/release/audio-graph.exe
 
-  # ── Rust backend — macOS ───────────────────────────────────────────
+  # ── Stage 2: Rust backend — macOS (gated on lints, parallel nextest) ─
   rust-macos:
     name: Rust (macOS)
-    runs-on: blacksmith-6vcpu-macos-15
-    # See rust-linux above: default features are local-ml, and a cache miss
-    # makes this a cold build+test against the same documented 13-20 min
-    # native-ML compile cost.
+    needs: [preflight, lints]
+    if: needs.preflight.outputs.run_rust_cross_os == 'true'
+    runs-on: ${{ needs.preflight.outputs.macos_runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -878,30 +1036,34 @@ jobs:
           path: audio-graph
 
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
 
       - name: Install system dependencies
-        # cmake is already on macos-15 runners; this is a no-op on hit.
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
       - name: Cargo check
         working-directory: audio-graph/src-tauri
         run: cargo check --locked
 
-      - name: Cargo test
+      - name: Cargo nextest
         working-directory: audio-graph/src-tauri
-        run: cargo test --locked -- --test-threads=1
+        run: cargo nextest run --locked --profile ci
 
-  # ── Rust backend — Windows ─────────────────────────────────────────
+      - name: Cargo doc tests
+        working-directory: audio-graph/src-tauri
+        run: cargo test --locked --doc
+
+  # ── Stage 2: Rust backend — Windows (gated on lints, parallel nextest)
   rust-windows:
     name: Rust (Windows)
-    runs-on: blacksmith-4vcpu-windows-2025
-    # See rust-linux above. Windows is the slowest documented leg
-    # (docs/WINDOWS_QUICKSTART.md: ~13-15 min for the first release build
-    # alone), and this job also runs the full test suite after clippy,
-    # so it gets more headroom than the Linux/macOS legs.
+    needs: [preflight, lints]
+    if: needs.preflight.outputs.run_rust_cross_os == 'true'
+    runs-on: ${{ needs.preflight.outputs.windows_runner }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -911,14 +1073,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
         with:
           components: clippy
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
 
-      # Probe Blacksmith image for preinstalled toolchain. Most Windows-2025
-      # images ship cmake + LLVM; only install on miss to avoid pulling
-      # unpinned versions from chocolatey on every run.
       - name: Probe / install system dependencies
         shell: pwsh
         run: |
@@ -931,14 +1093,10 @@ jobs:
           if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
             Write-Host "Installing llvm"
             choco install llvm --version=20.1.8 -y --no-progress
-            # choco updates the machine-PATH but the current pwsh session's
-            # $env:PATH was captured before the install. Append the standard
-            # LLVM bin directory to GITHUB_PATH so subsequent steps see it.
             "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           } else {
             Write-Host "llvm already present"
           }
-          # Same dance for cmake — its default install lands at C:\Program Files\CMake\bin.
           if (Test-Path "C:\Program Files\CMake\bin") {
             "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
@@ -953,34 +1111,27 @@ jobs:
 
       - name: Cargo clippy
         working-directory: audio-graph/src-tauri
-        # Native MSVC clippy (supersedes the old bare `cargo check` — clippy
-        # --all-targets compiles everything check did, plus lints). This is
-        # the Windows-side gate for the `#[cfg(windows)]` test fixtures that
-        # are compiled out on Linux (#236): the Linux Lints job cannot
-        # cross-check them (aws-lc-sys build scripts need an MSVC
-        # environment), so Windows fixture lint coverage lives here.
+        # Native MSVC clippy for #[cfg(windows)] targets & test fixtures (#236).
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Cargo test
+      - name: Cargo nextest
         working-directory: audio-graph/src-tauri
         env:
           AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
-        run: cargo test --locked -- --test-threads=1
+        run: cargo nextest run --locked --profile ci
 
-  # ── Seed 2b2c — SurrealDB file-backed storage-engine evidence ──────
-  # Evidence-gathering ONLY (manual + nightly), NEVER a PR gate. Closes ADR-0021's
-  # gated storage decision by measuring whether SurrealDB's file-backed engines
-  # (kv-surrealkv, kv-rocksdb) build, link, fit, and persist per OS. The Linux +
-  # Windows-cross-compile legs are already proven locally
-  # (docs/reviews/2b2c-local-linux-evidence-2026-06-27.md); the macOS leg is the
-  # Apple-hardware-only gap, plus a NATIVE Windows run (the local proof was
-  # cross-compile). It builds a THROWAWAY scratch crate (audio-graph/ci/storage-probe,
-  # its own workspace, NOT a member of the product workspace) so the product
-  # Cargo.toml / Cargo.lock are never touched.
+      - name: Cargo doc tests
+        working-directory: audio-graph/src-tauri
+        env:
+          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
+        run: cargo test --locked --doc
+
+  # ── Legacy Seed 2b2c — SurrealDB file-backed storage-engine probe ──
+  # ADR-0021 is superseded by ADR-0027, so this probe is manual opt-in ONLY
+  # (retired from nightly schedule and default workflow_dispatch in #731).
   storage-engine-evidence:
     name: 2b2c storage-engine probe (${{ matrix.os }})
-    # Manual + nightly only — this is evidence-gathering, never a PR gate.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: github.event_name == 'workflow_dispatch' && inputs.run_storage_probe
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -1020,9 +1171,6 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          # NASM: aws-lc-sys (SurrealDB's rustls crypto backend, pulled by BOTH
-          # engines) needs an assembler for its x86_64 crypto asm under MSVC —
-          # surfaced by the local cross-compile probe (2b2c evidence doc).
           choco install nasm -y --no-progress
           if (Test-Path "C:\Program Files\NASM") {
             "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -1043,19 +1191,8 @@ jobs:
         shell: bash
         run: |
           rustc --version
-          # SurrealDB 3.1.x transitive deps require >= 1.94 (fastnum) / 1.90
-          # (roaring); the pinned toolchain (1.95.0) satisfies this. Fail loudly
-          # if a future toolchain bump regresses below the floor.
           cargo --version
 
-      # The two engine builds SHARE one target dir, so the binary must be sized
-      # immediately after each build (before the next overwrites it) to get an
-      # honest per-engine size — mirroring the local evidence doc's method.
-      # Windows splits the cargo (link-invoking) steps into a pwsh leg so MSVC's
-      # link.exe wins the PATH race. Under `shell: bash` on Windows, Git-Bash's
-      # /usr/bin/link (an `ln` shim) shadows MSVC link.exe and the link step
-      # fails (`/usr/bin/link: extra operand`). pwsh `Tee-Object` reproduces the
-      # bash `tee` evidence-logging with identical artifact paths.
       - name: Build + link + size kv-surrealkv (release)
         id: build-surrealkv
         if: matrix.os != 'windows'
@@ -1153,9 +1290,6 @@ jobs:
           exit 0
 
       - name: Durability probe (best-effort, kill/restart across processes)
-        # Best-effort: a failure is LOGGED, not fatal. Durability is evidence,
-        # not a gate — `continue-on-error` keeps the job green while still
-        # capturing the result in the artifact.
         if: matrix.os != 'windows'
         continue-on-error: true
         working-directory: audio-graph/ci/storage-probe
@@ -1166,10 +1300,8 @@ jobs:
             engine="$1"; feature="$2"
             dir="$(mktemp -d)/${engine}-store"
             echo "=== durability probe: ${engine} (best-effort) ===" | tee -a "$GITHUB_WORKSPACE/evidence/durability-${{ matrix.os }}.txt"
-            # Writer process: write 5 rows, then exit (process death = the kill proxy).
             cargo run --locked --release --features "${feature}" --bin durability-probe -- write "${dir}" 5 \
               2>&1 | tee -a "$GITHUB_WORKSPACE/evidence/durability-${{ matrix.os }}.txt"
-            # Reader process (fresh invocation = "restart"): assert the 5 rows survived.
             cargo run --locked --release --features "${feature}" --bin durability-probe -- read "${dir}" 5 \
               2>&1 | tee -a "$GITHUB_WORKSPACE/evidence/durability-${{ matrix.os }}.txt"
             echo "durability ${engine} exit: $?" | tee -a "$GITHUB_WORKSPACE/evidence/durability-${{ matrix.os }}.txt"
@@ -1178,8 +1310,6 @@ jobs:
           run_probe rocksdb rocksdb
           exit 0
 
-      # Windows pwsh leg: `cargo run` may relink, so it must avoid Git-Bash's
-      # link.exe shadowing too. Mirrors the bash probe with Tee-Object logging.
       - name: Durability probe (best-effort, kill/restart across processes, Windows)
         if: matrix.os == 'windows'
         continue-on-error: true
@@ -1191,10 +1321,8 @@ jobs:
             $dir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
             $dir = Join-Path $dir "$engine-store"
             "=== durability probe: $engine (best-effort) ===" | Tee-Object -FilePath $log -Append
-            # Writer process: write 5 rows, then exit (process death = the kill proxy).
             cargo run --locked --release --features "$feature" --bin durability-probe -- write "$dir" 5 2>&1 |
               Tee-Object -FilePath $log -Append
-            # Reader process (fresh invocation = "restart"): assert the 5 rows survived.
             cargo run --locked --release --features "$feature" --bin durability-probe -- read "$dir" 5 2>&1 |
               Tee-Object -FilePath $log -Append
             "durability $engine exit: $LASTEXITCODE" | Tee-Object -FilePath $log -Append
@@ -1213,40 +1341,17 @@ jobs:
           path: evidence/
 
   # ── Seed 0d66 — Live rsac audio smoke (virtual devices + loopback) ──
-  # Real-device e2e: enumerate a virtual capture device, negotiate a capture
-  # format, and best-effort capture-back through rsac. Evidence/manual-only
-  # (workflow_dispatch || schedule), NEVER a PR gate — PRs keep the lightweight
-  # synthetic playback resampling test (rust-cloud-smoke). Per-OS device setup
-  # follows docs/research/ci-virtual-audio-devices-2026-06-27.md: LABSN baseline
-  # ("a device exists") + a Linux null-sink .monitor shim for guaranteed
-  # capture-back; macOS BlackHole. The test it runs is feature-gated behind
-  # `live-audio-smoke` so normal/cloud builds never open a device.
+  # Linux runs nightly (flex); macOS runs weekly on Sunday (flex) or via
+  # workflow_dispatch opt-in (`run_live_audio_smoke: true`).
   live-audio-smoke:
     name: Live rsac audio smoke (${{ matrix.os }})
-    # Manual + nightly only — never a PR gate.
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: preflight
+    if: needs.preflight.outputs.live_audio_matrix != '{"include":[]}'
     runs-on: ${{ matrix.runner }}
-    # Per-OS cap: docs/research/ci-build-test-architecture-2026-08-19.md
-    # recorded a scheduled macOS run at ~20 min against ~4 min on Linux
-    # (consistent with the managed-macOS AUHAL stall). A single job-wide
-    # timeout tight enough for Linux would truncate that macOS evidence
-    # before it finishes, so each matrix cell carries its own margin above
-    # its observed runtime.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-            timeout: 15
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-            timeout: 45
-          # The windows leg is HELD on seed d3d3 (VB-CABLE expects a paid license
-          # for automated/server use). Add a { os: windows, runner:
-          # blacksmith-4vcpu-windows-2025, timeout: 15 } cell once d3d3 resolves
-          # the licensing path (or a strictly-FOSS Scream fallback is wired in).
+      matrix: ${{ fromJSON(needs.preflight.outputs.live_audio_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -1260,16 +1365,10 @@ jobs:
       - name: Install Linux system dependencies
         if: matrix.os == 'linux'
         run: |
-          # Vendored PPA key (fingerprint-pinned) instead of add-apt-repository:
-          # Launchpad's signing-key API outage (GPGKeyTemporarilyNotFoundError)
-          # held two landings on 2026-08-25 — seed audio-graph-6a8e.
           sudo install -d -m 0755 /etc/apt/keyrings
           sudo install -m 0644 audio-graph/.github/keys/pipewire-upstream-ppa.gpg /etc/apt/keyrings/pipewire-upstream-ppa.gpg
           echo "deb [signed-by=/etc/apt/keyrings/pipewire-upstream-ppa.gpg] https://ppa.launchpadcontent.net/pipewire-debian/pipewire-upstream/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main" | sudo tee /etc/apt/sources.list.d/pipewire-upstream.list >/dev/null
           sudo apt-get update
-          # rsac capture IS PipeWire (not raw ALSA): install the runtime daemons
-          # so a userspace null-sink + .monitor can be created at job time. The
-          # GTK/webkit chain is linked into the audio-graph test binary via Tauri.
           sudo apt-get install -y \
             libpipewire-0.3-dev libspa-0.2-dev libasound2-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
@@ -1281,26 +1380,13 @@ jobs:
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      # LABSN baseline: macOS-ONLY. On macOS it installs Background Music and
-      # gives a working CoreAudio device baseline. Its Linux path runs
-      # `systemctl --user restart pulseaudio`, which fails on the headless
-      # Blacksmith runner (no user systemd/D-Bus session: "Failed to connect to
-      # bus: No medium found"). Linux instead uses the dbus-run-session PipeWire
-      # null-sink + .monitor shim below, which is what rsac actually enumerates
-      # (docs/research/ci-virtual-audio-devices-2026-06-27.md). Pinned by commit;
-      # the trailing comment names the release. v1.0.5 changes no macOS file
-      # relative to v1.0.4. The 2df3 durability workflow pins this helper
-      # separately and is checked by scripts/check-2df3-labsn-action.mjs.
       - uses: LABSN/sound-ci-helpers@8d23f568d34e481a2ce2bc94445795476d29b53a # v1.0.5
         if: matrix.os == 'macos'
 
       - name: macOS — install BlackHole virtual audio device
         if: matrix.os == 'macos'
         run: |
-          # BlackHole is the rsac-friendly CoreAudio HAL loopback (LABSN installs
-          # Background Music; BlackHole is a HAL plugin, not a kext — no reboot).
           brew install blackhole-2ch || true
-          # macOS 14.4+: killall (NOT launchctl kickstart -k) to restart the daemon.
           sudo killall coreaudiod || true
           sleep 5
           system_profiler SPAudioDataType | grep -i blackhole || true
@@ -1308,7 +1394,6 @@ jobs:
       - name: macOS — live rsac audio smoke (feature-gated)
         if: matrix.os == 'macos'
         working-directory: audio-graph/src-tauri
-        # macOS has a real (virtual) device + no xvfb needed.
         run: cargo test --locked -p audio-graph --lib --no-default-features --features cloud,live-audio-smoke live_audio -- --nocapture --test-threads=1
 
       - name: Linux — virtual audio (PipeWire null-sink + .monitor) + live smoke
@@ -1318,22 +1403,14 @@ jobs:
           XDG_RUNTIME_DIR="$(mktemp -d)"
           export XDG_RUNTIME_DIR
           chmod 700 "$XDG_RUNTIME_DIR"
-          # Run the daemons AND the test inside ONE dbus session so the null-sink
-          # outlives the test. rsac enumerates the PipeWire node; the .monitor is
-          # the capture-back source.
           dbus-run-session -- bash -euc '
             pipewire & sleep 1
             wireplumber & pipewire-pulse & sleep 2
-            # Give the sink an explicit PCM format so the device (and its
-            # .monitor capture source) advertise a real format to rsac — a
-            # format-less null-sink reports supported_formats=[] and the
-            # format-negotiation assertion in the test cannot resolve a format.
             pactl load-module module-null-sink sink_name=ag_sink \
               rate=48000 channels=2 format=s16le \
               sink_properties=device.description=ag_sink
             pactl set-default-sink ag_sink
             pactl set-default-source ag_sink.monitor
-            # Enumeration log captured into the upload-on-failure path.
             mkdir -p target/audio-smoke-logs
             pactl info > target/audio-smoke-logs/pactl-info.log 2>&1 || true
             pactl list short sinks > target/audio-smoke-logs/pactl-sinks.log 2>&1 || true
@@ -1343,13 +1420,6 @@ jobs:
           '
 
       - name: Upload enumeration logs on failure
-        # always() (not failure()): timeout-minutes CANCELS the job rather
-        # than failing it, and failure() is false on cancellation — which is
-        # exactly the AUHAL-stall case this upload exists to diagnose.
-        # `if: !cancelled()` would be the WRONG fix here: it evaluates false
-        # precisely when the job was cancelled, i.e. it would skip the one
-        # case this step exists for. always() matches the sibling "Upload
-        # 2b2c evidence" step's convention elsewhere in this file.
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1358,27 +1428,15 @@ jobs:
           retention-days: 7
           path: audio-graph/src-tauri/target/audio-smoke-logs/
 
-  # ── CI required — single stable status-check name for branch protection ─
-  # The individual required-tier job names below churn with matrix cells and
-  # renames; branch protection should eventually point at this one job
-  # instead (an out-of-band GitHub Settings change, not made by this diff).
-  # `if: !cancelled()` (NOT always()) makes this job report even when an
-  # upstream required job failed, while still resolving to `cancelled` (not
-  # a false `failure`) when THIS run itself was superseded by
-  # cancel-in-progress — always() runs even on cancellation, per GitHub's own
-  # troubleshooting docs, which is why the check step below no longer treats
-  # a `cancelled` need as a failure. classify-optional-feature-paths is in
-  # `needs` so a break in the path-classification chain itself (the classify
-  # script erroring, the strategy-evaluation failure guarded against on
-  # rust-optional-feature-smoke) is caught here too; rust-optional-feature-
-  # smoke is deliberately excluded from the "no job may be skipped" list
-  # below because it is BY DESIGN skipped on every PR and on any push that
-  # touches nothing optional-feature-relevant (see its own `if:` guard) — a
-  # real failure inside it still trips the `failure` check.
+  # ── Stage 3: CI required — single stable status-check aggregator ───
+  # Intentionally path-skipped jobs (or cross-OS jobs skipped on Draft PRs)
+  # pass cleanly; any selected job that failed, was cancelled, or was
+  # unexpectedly skipped fails this check.
   ci-required:
     name: CI required
     if: "!cancelled()"
     needs:
+      - preflight
       - lints
       - frontend
       - real-session-kit
@@ -1387,23 +1445,60 @@ jobs:
       - rust-cloud-smoke
       - rust-macos
       - rust-windows
-      - classify-optional-feature-paths
       - rust-optional-feature-smoke
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ needs.preflight.outputs.linux_2vcpu_runner || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     steps:
-      - name: Verify every required job succeeded
-        if: >-
-          contains(needs.*.result, 'failure') ||
-          needs.lints.result == 'skipped' ||
-          needs.frontend.result == 'skipped' ||
-          needs.real-session-kit.result == 'skipped' ||
-          needs.security-audit.result == 'skipped' ||
-          needs.rust-linux.result == 'skipped' ||
-          needs.rust-cloud-smoke.result == 'skipped' ||
-          needs.rust-macos.result == 'skipped' ||
-          needs.rust-windows.result == 'skipped' ||
-          needs.classify-optional-feature-paths.result == 'skipped'
+      - name: Verify every selected required job succeeded
+        shell: bash
+        env:
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          LINTS_RESULT: ${{ needs.lints.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          KIT_RESULT: ${{ needs.real-session-kit.result }}
+          AUDIT_RESULT: ${{ needs.security-audit.result }}
+          RUST_LINUX_RESULT: ${{ needs.rust-linux.result }}
+          RUST_CLOUD_RESULT: ${{ needs.rust-cloud-smoke.result }}
+          RUST_MACOS_RESULT: ${{ needs.rust-macos.result }}
+          RUST_WINDOWS_RESULT: ${{ needs.rust-windows.result }}
+          OPTIONAL_RESULT: ${{ needs.rust-optional-feature-smoke.result }}
+          RUN_FRONTEND: ${{ needs.preflight.outputs.run_frontend }}
+          RUN_RUST: ${{ needs.preflight.outputs.run_rust }}
+          RUN_RUST_CROSS_OS: ${{ needs.preflight.outputs.run_rust_cross_os }}
+          RUN_AUDIT: ${{ needs.preflight.outputs.run_audit }}
+          RUN_KIT: ${{ needs.preflight.outputs.run_kit }}
+          OPTIONAL_MATRIX: ${{ needs.preflight.outputs.optional_matrix }}
         run: |
-          echo "::error::one or more required jobs did not succeed: ${{ toJSON(needs) }}"
-          exit 1
+          set -euo pipefail
+          failed=0
+
+          require_if() {
+            local name="$1" should_run="$2" result="$3"
+            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+              echo "::error::${name} ended with result=${result}"
+              failed=1
+            elif [ "$should_run" = "true" ] && [ "$result" != "success" ]; then
+              echo "::error::${name} was selected (true) but ended with result=${result}"
+              failed=1
+            else
+              echo "OK: ${name} (selected=${should_run}, result=${result})"
+            fi
+          }
+
+          require_if "preflight"        "true"              "$PREFLIGHT_RESULT"
+          require_if "lints"            "$RUN_RUST"         "$LINTS_RESULT"
+          require_if "frontend"         "$RUN_FRONTEND"     "$FRONTEND_RESULT"
+          require_if "real-session-kit" "$RUN_KIT"          "$KIT_RESULT"
+          require_if "security-audit"   "$RUN_AUDIT"        "$AUDIT_RESULT"
+          require_if "rust-linux"       "$RUN_RUST"         "$RUST_LINUX_RESULT"
+          require_if "rust-cloud-smoke" "$RUN_RUST_CROSS_OS" "$RUST_CLOUD_RESULT"
+          require_if "rust-macos"       "$RUN_RUST_CROSS_OS" "$RUST_MACOS_RESULT"
+          require_if "rust-windows"     "$RUN_RUST_CROSS_OS" "$RUST_WINDOWS_RESULT"
+
+          opt_selected="false"
+          if [ -n "$OPTIONAL_MATRIX" ] && [ "$OPTIONAL_MATRIX" != '{"include":[]}' ]; then
+            opt_selected="true"
+          fi
+          require_if "rust-optional-feature-smoke" "$opt_selected" "$OPTIONAL_RESULT"
+
+          exit "$failed"
