@@ -179,7 +179,25 @@ pub(super) fn append(path: &Path, session_id: &str, row: SpeakerWrite<'_>) -> Re
             Ok(())
         }
         CanonicalAppendOutcome::AlreadyAccepted(_) => Ok(()),
-        other => Err(format!("speaker append: {other:?}")),
+        other => Err(append_failure(&other)),
+    }
+}
+
+/// Start of the error [`append`] returns when the append was attempted and its
+/// outcome is not known: the record may be on disk. A caller must not report
+/// such a failure as "nothing was written".
+pub(crate) const SPEAKER_WRITE_UNCERTAIN: &str = "speaker_write_uncertain";
+
+/// The error text for an append the log did not accept. An uncertain outcome
+/// starts with [`SPEAKER_WRITE_UNCERTAIN`]; a rejection, which wrote nothing,
+/// does not.
+fn append_failure(outcome: &CanonicalAppendOutcome) -> String {
+    match outcome {
+        CanonicalAppendOutcome::OutcomeUncertain(_)
+        | CanonicalAppendOutcome::RecoveryRequired(_) => {
+            format!("{SPEAKER_WRITE_UNCERTAIN}: {outcome:?}")
+        }
+        _ => format!("speaker append: {outcome:?}"),
     }
 }
 
@@ -277,6 +295,32 @@ mod tests {
         canonical_reader::load_speaker_revisions,
     };
     use std::fs;
+    #[test]
+    fn only_an_append_of_unknown_outcome_is_marked_uncertain() {
+        use crate::persistence::canonical_log::{
+            CanonicalAppendPhase, CanonicalAppendRecoveryReason, CanonicalAppendRecoveryRequired,
+            CanonicalAppendRejection, CanonicalAppendUncertainty, CanonicalAppendUncertaintyReason,
+        };
+        // A complete write whose sync failed: the record may be on disk.
+        let unsynced = CanonicalAppendOutcome::OutcomeUncertain(CanonicalAppendUncertainty {
+            sequence: 7,
+            phase: CanonicalAppendPhase::Sync,
+            reason: CanonicalAppendUncertaintyReason::Io(std::io::ErrorKind::Other),
+        });
+        let undecided = CanonicalAppendOutcome::RecoveryRequired(CanonicalAppendRecoveryRequired {
+            sequence: 7,
+            reason: CanonicalAppendRecoveryReason::ConcurrentModification,
+        });
+        for outcome in [unsynced, undecided] {
+            assert!(
+                append_failure(&outcome).starts_with(SPEAKER_WRITE_UNCERTAIN),
+                "{outcome:?} may have written the record"
+            );
+        }
+        // A rejection wrote nothing.
+        let rejected = CanonicalAppendOutcome::Rejected(CanonicalAppendRejection::EventIdConflict);
+        assert!(!append_failure(&rejected).starts_with(SPEAKER_WRITE_UNCERTAIN));
+    }
     #[test]
     fn mixed_stream_has_one_atomic_batch_sticky_floor_and_torn_tail_recovery() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

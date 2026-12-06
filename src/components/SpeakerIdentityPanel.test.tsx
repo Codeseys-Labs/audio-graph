@@ -1198,6 +1198,11 @@ describe("SpeakerIdentityPanel", () => {
       { code: "speaker_state_unavailable" },
       en.speakerIdentity.reconnect.errors.generic,
     ],
+    // The write may have landed: not the text that says nothing was changed.
+    [
+      { code: "speaker_edit_outcome_unknown" },
+      en.speakerIdentity.reconnect.errors.generic,
+    ],
   ])("translates structured AppError payload %o without leaking codes", async (payload, message) => {
     const backend = installBackend([anonCluster(), boundCluster()]);
     backend.failNextMutation(payload);

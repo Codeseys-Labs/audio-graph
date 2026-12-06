@@ -138,6 +138,10 @@ pub enum AppError {
     SpeakerNotLinked,
     /// A speaker identity edit could not be saved; nothing was changed.
     SpeakerEditNotSaved,
+    /// A speaker identity edit was written with an outcome that is not known:
+    /// it may be on disk, and the live view was not changed. Never shown as
+    /// "nothing was changed".
+    SpeakerEditOutcomeUnknown,
     /// The supplied speaker label is empty, reserved, or otherwise invalid.
     SpeakerInvalidName,
     /// Marking a speaker as self requires a configured display name first.
@@ -266,6 +270,7 @@ enum LegacyAppErrorWire<'a> {
     SpeakerClusterUnknown,
     SpeakerNotLinked,
     SpeakerEditNotSaved,
+    SpeakerEditOutcomeUnknown,
     SpeakerInvalidName,
     SpeakerSelfNameMissing,
     SpeakerStateUnavailable,
@@ -356,6 +361,7 @@ impl serde::Serialize for AppError {
             Self::SpeakerClusterUnknown => LegacyAppErrorWire::SpeakerClusterUnknown,
             Self::SpeakerNotLinked => LegacyAppErrorWire::SpeakerNotLinked,
             Self::SpeakerEditNotSaved => LegacyAppErrorWire::SpeakerEditNotSaved,
+            Self::SpeakerEditOutcomeUnknown => LegacyAppErrorWire::SpeakerEditOutcomeUnknown,
             Self::SpeakerInvalidName => LegacyAppErrorWire::SpeakerInvalidName,
             Self::SpeakerSelfNameMissing => LegacyAppErrorWire::SpeakerSelfNameMissing,
             Self::SpeakerStateUnavailable => LegacyAppErrorWire::SpeakerStateUnavailable,
@@ -498,6 +504,9 @@ impl fmt::Display for AppError {
             }
             AppError::SpeakerEditNotSaved => {
                 write!(f, "The speaker change could not be saved")
+            }
+            AppError::SpeakerEditOutcomeUnknown => {
+                write!(f, "The speaker change may not have been saved")
             }
             AppError::SpeakerInvalidName => {
                 write!(f, "Invalid or reserved speaker name")
@@ -1032,6 +1041,10 @@ mod tests {
             (
                 AppError::SpeakerEditNotSaved,
                 serde_json::json!({"code": "speaker_edit_not_saved"}),
+            ),
+            (
+                AppError::SpeakerEditOutcomeUnknown,
+                serde_json::json!({"code": "speaker_edit_outcome_unknown"}),
             ),
             (
                 AppError::SpeakerInvalidName,

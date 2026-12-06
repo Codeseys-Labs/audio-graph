@@ -755,18 +755,30 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
     outcome
 }
 
+/// The closed code for a failed speaker edit. Every failure of
+/// [`emit_and_dispatch_speaker_relabel_batch`] happens before the live
+/// timeline is changed, so the only one that can leave something behind is an
+/// append whose outcome is not known. That one must not become
+/// `SpeakerEditNotSaved`, which tells the user that nothing was changed.
 pub(crate) fn speaker_relabel_error(error: &str) -> crate::error::AppError {
+    use crate::error::AppError;
+    if error.starts_with(crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN) {
+        return AppError::SpeakerEditOutcomeUnknown;
+    }
     match error {
-        "speaker session has changed" => crate::error::AppError::SpeakerSessionChanged,
+        "speaker session has changed" => AppError::SpeakerSessionChanged,
         "speaker_cluster_unknown"
         | "unknown speaker cluster"
-        | "unknown surviving speaker cluster" => crate::error::AppError::SpeakerClusterUnknown,
-        "speaker_not_linked" => crate::error::AppError::SpeakerNotLinked,
-        "invalid or reserved speaker name" => crate::error::AppError::SpeakerInvalidName,
+        | "unknown surviving speaker cluster" => AppError::SpeakerClusterUnknown,
+        // Unlinking a speaker that has no link is the same refusal as
+        // separating one.
+        "speaker_not_linked" | "speaker is already anonymous" => AppError::SpeakerNotLinked,
+        "invalid or reserved speaker name" => AppError::SpeakerInvalidName,
         "transcript ledger unavailable"
         | "speaker timeline unavailable"
-        | "knowledge graph unavailable" => crate::error::AppError::SpeakerStateUnavailable,
-        _ => crate::error::AppError::SpeakerEditNotSaved,
+        | "knowledge graph unavailable" => AppError::SpeakerStateUnavailable,
+        // A refusal before the write, or an append the log rejected.
+        _ => AppError::SpeakerEditNotSaved,
     }
 }
 
@@ -783,12 +795,7 @@ pub(crate) fn separate_speaker_cluster(
         cluster,
         crate::identity::ManualEdit::Separate,
     )
-    .map_err(|error| match error.as_str() {
-        "speaker session has changed" => crate::error::AppError::SpeakerSessionChanged,
-        "speaker_cluster_unknown" => crate::error::AppError::SpeakerClusterUnknown,
-        "speaker_not_linked" => crate::error::AppError::SpeakerNotLinked,
-        _ => crate::error::AppError::SpeakerEditNotSaved,
-    })
+    .map_err(|error| speaker_relabel_error(&error))
 }
 
 /// Commit a user edit in the same timeline admission order as incoming spans.
@@ -15818,6 +15825,43 @@ mod tests_status {
         assert_eq!(app.transcript_ledger.lock().unwrap().current_basis(), basis);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn speaker_edit_codes_keep_an_uncertain_write_apart_from_a_refusal() {
+        use crate::error::AppError;
+        use crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN;
+        let code = |error: &str| {
+            serde_json::to_value(super::speaker_relabel_error(error)).unwrap()["code"].clone()
+        };
+        // The record may be on disk: never the code whose text says nothing changed.
+        let uncertain = format!("{SPEAKER_WRITE_UNCERTAIN}: OutcomeUncertain(..)");
+        assert!(matches!(
+            super::speaker_relabel_error(&uncertain),
+            AppError::SpeakerEditOutcomeUnknown
+        ));
+        assert_eq!(code(&uncertain), "speaker_edit_outcome_unknown");
+        // An append the log rejected wrote nothing, and so did a refusal before it.
+        assert_eq!(
+            code("speaker append: Rejected(EventIdConflict)"),
+            "speaker_edit_not_saved"
+        );
+        assert_eq!(
+            code("cannot merge a cluster into itself"),
+            "speaker_edit_not_saved"
+        );
+        // Unlinking a speaker with no link is told so, not asked to save again.
+        assert_eq!(code("speaker is already anonymous"), "speaker_not_linked");
+        assert_eq!(code("speaker_not_linked"), "speaker_not_linked");
+        assert_eq!(code("unknown speaker cluster"), "speaker_cluster_unknown");
+        assert_eq!(
+            code("invalid or reserved speaker name"),
+            "speaker_invalid_name"
+        );
+        assert_eq!(
+            code("speaker timeline unavailable"),
+            "speaker_state_unavailable"
+        );
     }
 
     #[test]

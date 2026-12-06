@@ -3255,6 +3255,7 @@ export type AppErrorPayload =
   | { code: "speaker_cluster_unknown"; message?: null }
   | { code: "speaker_not_linked"; message?: null }
   | { code: "speaker_edit_not_saved"; message?: null }
+  | { code: "speaker_edit_outcome_unknown"; message?: null }
   | { code: "speaker_invalid_name"; message?: null }
   | { code: "speaker_self_name_missing"; message?: null }
   | { code: "speaker_state_unavailable"; message?: null }

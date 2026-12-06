@@ -15259,6 +15259,7 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
         | AppError::SpeakerClusterUnknown
         | AppError::SpeakerNotLinked
         | AppError::SpeakerEditNotSaved
+        | AppError::SpeakerEditOutcomeUnknown
         | AppError::SpeakerInvalidName
         | AppError::SpeakerSelfNameMissing
         | AppError::SpeakerStateUnavailable

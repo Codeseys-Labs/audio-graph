@@ -161,6 +161,10 @@ function formatAppError(err: AppErrorPayload): string {
       return i18n.t("speakerIdentity.reconnect.errors.invalidName");
     case "speaker_self_name_missing":
       return i18n.t("speakerIdentity.reconnect.errors.self");
+    case "speaker_edit_outcome_unknown":
+      // The write may have landed, so this never uses the "nothing was
+      // changed" text of `speaker_edit_not_saved`.
+      return i18n.t("speakerIdentity.reconnect.errors.generic");
     case "speaker_state_unavailable":
       return i18n.t("speakerIdentity.reconnect.errors.generic");
     case "unknown":

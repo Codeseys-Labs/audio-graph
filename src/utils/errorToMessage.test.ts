@@ -216,6 +216,11 @@ describe("errorToMessage", () => {
       { code: "speaker_state_unavailable" },
       "Could not change this speaker. Try again.",
     ],
+    // The write may have landed: not the text that says nothing was changed.
+    [
+      { code: "speaker_edit_outcome_unknown" },
+      "Could not change this speaker. Try again.",
+    ],
   ])("localizes the closed speaker refusal %o", (error, copy) => {
     expect(errorToMessage(error)).toBe(copy);
   });
