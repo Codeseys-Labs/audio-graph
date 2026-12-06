@@ -71,6 +71,12 @@ fn check_stopped_review(final_graph: StopCoverage) {
                 .and_then(|queue| queue.stop_coverage)
                 == Some([StopCoverage::Covered, final_graph])
         });
+        // Both Graph drafts contain the same missing target. Notes succeeds once.
+        let (graph_failures, expected_calls) = if final_graph == StopCoverage::JobFailed {
+            (2, 3)
+        } else {
+            (0, 2)
+        };
         assert_eq!(
             state
                 .projection_schedulers
@@ -79,9 +85,9 @@ fn check_stopped_review(final_graph: StopCoverage) {
                 .graph()
                 .metrics()
                 .apply_failures,
-            u64::from(final_graph == StopCoverage::JobFailed)
+            graph_failures
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
 
         let canonical_inputs = || {
             (
@@ -132,7 +138,7 @@ fn check_stopped_review(final_graph: StopCoverage) {
                     (graph.nodes.len(), graph.edges.len(), notes.notes.len()),
                     (1, 0, 1)
                 );
-                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
             })
         };
         assert!(state.current_session_id() == session);
