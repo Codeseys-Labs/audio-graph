@@ -4940,7 +4940,13 @@ mod tests {
                         // Wait for the client to stay alive through the entire unanswered-probe
                         // window and fire its second liveness probe before Stop is queued.
                         // Keep the server from polling `socket` so tungstenite never flushes Pong.
-                        probe_rx.wait_for(|&count| count >= 2).await.unwrap();
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            probe_rx.wait_for(|&count| count >= 2),
+                        )
+                        .await
+                        .expect("client never emitted a second liveness probe")
+                        .unwrap();
                         let _ = audio.send(AudioCmd::Stop);
                     }
                     // No further poll: tungstenite must not flush its automatic Pong.

@@ -333,14 +333,15 @@ jobs:
           opt_fail_safe=0
           affected_opt=()
 
-          ci_re='^(\.github/workflows/ci\.yml|src-tauri/\.config/nextest\.toml)$'
-          # Include `e2e/` (linted by Biome), Rust files imported directly by
-          # Vitest via `?raw`, and the contract crates generating `src/generated/*`.
-          frontend_re='^(src/|e2e/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
-          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
-          audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|vendor/)|scripts/audit-vendored-lock\.py$)'
+          ci_re='^\.github/workflows/ci\.yml$'
+          # Include `e2e/` + root `*.ts` (linted by Biome), `public/` (bundled
+          # by Vite), Rust files imported directly by Vitest via `?raw`, and the
+          # contract crates generating `src/generated/*`.
+          frontend_re='^(src/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|[^/]+\.ts$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
+          rust_re='^(src-tauri/|\.github/keys/pipewire-upstream-ppa\.gpg$|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
+          audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/|src-tauri/|package\.json$|bun\.lock$)'
-          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri.*\.conf\.json|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming|mistralrs_engine)\.rs))|\.github/workflows/ci\.yml)$'
+          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming|mistralrs_engine)\.rs))|\.github/workflows/ci\.yml)$'
           opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
 
           declare -A opt_pattern=(
@@ -842,6 +843,7 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: audio-graph/src-tauri
+          key: ${{ matrix.profile }}
 
       - name: Install Linux system dependencies
         if: matrix.os == 'linux'
