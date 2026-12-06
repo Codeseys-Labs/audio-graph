@@ -45,6 +45,13 @@ use audio_graph_ipc_contract::credential_contract::{
 use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnosticContext, RuntimeErrorCode as Code, RuntimeOperation, RuntimeTransport,
 };
+use audio_graph_provider_contract::{
+    CancellationToken, DataClass, DataMovementReceipt, EgressBoundary, ModelIdentitySource,
+    ModelPlacement, ProviderId, RuntimeDiagnostic, UsageReport,
+    tts::{
+        TtsConfig, TtsEvent, TtsEventStream, TtsProvider, TtsSession, TtsSessionRequest, TtsStatus,
+    },
+};
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -56,9 +63,7 @@ use std::time::Duration;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use super::{
-    TtsConfig, TtsError, TtsErrorKind as Kind, TtsEvent, TtsProvider, TtsSession, TtsStatus,
-};
+use super::{TtsError, TtsErrorKind as Kind};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -153,13 +158,34 @@ impl DeepgramAuraProvider {
 
 #[async_trait]
 impl TtsProvider for DeepgramAuraProvider {
-    async fn open(&self, voice: &str, config: TtsConfig) -> Result<Box<dyn TtsSession>, TtsError> {
-        let mut effective = config.with_clamped_speed();
-        if !voice.is_empty() {
-            effective.voice = voice.to_string();
+    async fn open_session(
+        &self,
+        req: TtsSessionRequest,
+        cancel: CancellationToken,
+    ) -> Result<Box<dyn TtsSession>, RuntimeDiagnostic> {
+        let auth = &req.auth;
+        if auth.provider_id() != ProviderId(AURA_POLICY_PROVIDER)
+            || auth.egress() != EgressBoundary::Cloud
+            || auth.operation() != RuntimeOperation::SpeechSynthesis
+            || auth.transport() != RuntimeTransport::Websocket
+            || self
+                .content_egress_policy
+                .check_text(AURA_POLICY_PROVIDER)
+                .is_err()
+        {
+            return Err(aura_error(Kind::BadRequest, Code::PolicyBlocked).into());
         }
-        let session =
-            AuraSession::open(self.api_key.clone(), effective, self.content_egress_policy).await?;
+        auth.check(DataClass::Prompts)?;
+        auth.check(DataClass::LiveAudioOutput)?;
+        let mut session = AuraSession::open(
+            self.api_key.clone(),
+            req.config.with_clamped_speed(),
+            self.content_egress_policy,
+            cancel,
+        )
+        .await?;
+        session.receipt.route_id = auth.route_id().0.to_owned();
+        session.receipt.data_classes = auth.data_classes().to_vec();
         Ok(Box::new(session))
     }
 }
@@ -203,6 +229,10 @@ pub struct AuraSession {
     /// Owned cancellation flag. Set to `true` on `close()` / `Drop` to break
     /// the session-task loop.
     user_closed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<Option<RuntimeDiagnostic>>>,
+    receipt: DataMovementReceipt,
+    sent_chars: Arc<AtomicU64>,
 }
 
 impl AuraSession {
@@ -219,9 +249,14 @@ impl AuraSession {
         api_key: String,
         config: TtsConfig,
         content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+        cancel: CancellationToken,
     ) -> Result<Self, TtsError> {
         let url = build_aura_url(&config);
-        let (writer, reader) = open_ws(&url, &api_key).await?;
+        let (writer, reader) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(aura_error(Kind::Unknown, Code::Cancelled)),
+            result = open_ws(&url, &api_key) => result?,
+        };
         Ok(Self::spawn_session(
             writer,
             reader,
@@ -229,6 +264,7 @@ impl AuraSession {
             api_key,
             config.sample_rate,
             content_egress_policy,
+            cancel,
         ))
     }
 
@@ -251,6 +287,7 @@ impl AuraSession {
             api_key,
             config.sample_rate,
             crate::asr::ProviderContentEgressPolicy::block(EXPLICIT_POLICY_REQUIRED),
+            CancellationToken::new(),
         ))
     }
 
@@ -270,6 +307,7 @@ impl AuraSession {
             api_key,
             config.sample_rate,
             content_egress_policy,
+            CancellationToken::new(),
         ))
     }
 
@@ -292,6 +330,7 @@ impl AuraSession {
             config.sample_rate,
             crate::asr::ProviderContentEgressPolicy::block(EXPLICIT_POLICY_REQUIRED),
             keepalive_interval,
+            CancellationToken::new(),
         ))
     }
 
@@ -302,6 +341,7 @@ impl AuraSession {
         api_key: String,
         sample_rate: u32,
         content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+        cancel: CancellationToken,
     ) -> Self {
         Self::spawn_session_with_keepalive(
             writer,
@@ -311,9 +351,11 @@ impl AuraSession {
             sample_rate,
             content_egress_policy,
             Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+            cancel,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_session_with_keepalive(
         writer: WsWriter,
         reader: WsReader,
@@ -322,6 +364,7 @@ impl AuraSession {
         sample_rate: u32,
         content_egress_policy: crate::asr::ProviderContentEgressPolicy,
         keepalive_interval: Duration,
+        cancel: CancellationToken,
     ) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
@@ -330,8 +373,7 @@ impl AuraSession {
         let flush_seq = Arc::new(AtomicU64::new(0));
         let clearing = Arc::new(AtomicBool::new(false));
 
-        // Emit an immediate Connected event so consumers don't have to race
-        // against the first server frame to observe the connect.
+        let sent_chars = Arc::new(AtomicU64::new(0));
         let _ = event_tx.send(TtsEvent::Status(TtsStatus::Connected));
 
         let ctx = SessionCtx {
@@ -342,14 +384,24 @@ impl AuraSession {
             url,
             api_key,
             user_closed: user_closed.clone(),
-            closed: closed.clone(),
             clearing,
             sample_rate,
             content_egress_policy,
             keepalive_interval,
+            sent_chars: sent_chars.clone(),
         };
-        tokio::spawn(session_task(ctx));
 
+        let task_cancel = cancel.clone();
+        let task_closed = closed.clone();
+        let task = tokio::spawn(async move {
+            let diagnostic = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => Some(aura_error(Kind::Unknown, Code::Cancelled).into()),
+                result = session_task(ctx) => result,
+            };
+            task_closed.store(true, Ordering::SeqCst);
+            diagnostic
+        });
         let event_stream = UnboundedReceiverStream { inner: event_rx };
 
         Self {
@@ -359,10 +411,17 @@ impl AuraSession {
             content_egress_policy,
             flush_seq,
             user_closed,
+            cancel,
+            task: Some(task),
+            receipt: aura_receipt(),
+            sent_chars,
         }
     }
 
     fn send_cmd(&self, cmd: SessionCmd) -> Result<(), TtsError> {
+        if self.cancel.is_cancelled() {
+            return Err(aura_error(Kind::Unknown, Code::Cancelled));
+        }
         if self.closed.load(Ordering::SeqCst) {
             return Err(aura_error(Kind::Network, Code::NetworkUnreachable));
         }
@@ -374,7 +433,7 @@ impl AuraSession {
 
 #[async_trait]
 impl TtsSession for AuraSession {
-    fn speak(&self, text: &str) -> Result<(), TtsError> {
+    fn speak(&self, text: &str) -> Result<(), RuntimeDiagnostic> {
         if text.is_empty() {
             return Ok(());
         }
@@ -382,33 +441,47 @@ impl TtsSession for AuraSession {
             .check_text(AURA_POLICY_PROVIDER)
             .map_err(|_| aura_error(Kind::BadRequest, Code::PolicyBlocked))?;
         if text.chars().take(MAX_SPEAK_CHARS + 1).count() > MAX_SPEAK_CHARS {
-            return Err(aura_error(Kind::BadRequest, Code::RequestRejected));
+            return Err(aura_error(Kind::BadRequest, Code::RequestRejected).into());
         }
         self.send_cmd(SessionCmd::Speak(text.to_string()))
+            .map_err(Into::into)
     }
 
-    fn flush(&self) -> Result<(), TtsError> {
+    fn flush(&self) -> Result<(), RuntimeDiagnostic> {
         // Pre-increment so the caller can correlate the seq with the next
         // expected `Flushed` ack. Carry the dispatch-time value in the command
         // itself so rapid consecutive flushes cannot all report the latest
         // global counter value.
         let sequence = self.flush_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.send_cmd(SessionCmd::Flush(sequence))
+            .map_err(Into::into)
     }
 
-    fn clear(&self) -> Result<(), TtsError> {
-        self.send_cmd(SessionCmd::Clear)
+    fn clear(&self) -> Result<(), RuntimeDiagnostic> {
+        self.send_cmd(SessionCmd::Clear).map_err(Into::into)
     }
 
-    fn close(&self) -> Result<(), TtsError> {
-        self.user_closed.store(true, Ordering::SeqCst);
-        // Ignore send error: if the channel is already closed, the session
-        // task has exited and the close has effectively already happened.
-        let _ = self.cmd_tx.send(SessionCmd::Close);
+    fn close(&self) -> Result<(), RuntimeDiagnostic> {
+        if !self.user_closed.swap(true, Ordering::SeqCst) {
+            let _ = self.cmd_tx.send(SessionCmd::Close);
+        }
         Ok(())
     }
 
-    fn take_events(&mut self) -> Option<super::TtsEventStream> {
+    async fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
+        self.close()?;
+        if let Some(task) = self.task.take() {
+            self.receipt.terminal_diagnostic = task.await.map_err(|_| {
+                RuntimeDiagnostic::internal(RuntimeDiagnosticContext::new(
+                    RuntimeOperation::SpeechSynthesis,
+                ))
+            })?;
+        }
+        self.receipt.usage.text_chars = Some(self.sent_chars.load(Ordering::Relaxed));
+        Ok(self.receipt.clone())
+    }
+
+    fn take_events(&mut self) -> Option<TtsEventStream> {
         self.events.take()
     }
 }
@@ -421,8 +494,23 @@ impl Drop for AuraSession {
     /// "cannot drop a runtime in a context where blocking is not allowed"
     /// panic when AuraSession is dropped from inside an async test.
     fn drop(&mut self) {
-        self.user_closed.store(true, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(SessionCmd::Close);
+        let _ = self.close();
+    }
+}
+
+pub(crate) fn aura_receipt() -> DataMovementReceipt {
+    DataMovementReceipt {
+        route_id: AURA_POLICY_PROVIDER.to_owned(),
+        provider_id: AURA_POLICY_PROVIDER.to_owned(),
+        endpoint_class: "cloud".to_owned(),
+        egress: EgressBoundary::Cloud,
+        requested_model: None,
+        served_model: None,
+        model_identity_source: ModelIdentitySource::Requested,
+        model_placement: ModelPlacement::Remote,
+        data_classes: vec![DataClass::Prompts, DataClass::LiveAudioOutput],
+        usage: UsageReport::default(),
+        terminal_diagnostic: None,
     }
 }
 
@@ -582,7 +670,6 @@ struct SessionCtx {
     url: String,
     api_key: String,
     user_closed: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
     /// Set to `true` when SessionCmd::Clear is dispatched; cleared when the
     /// server's `Cleared` ack arrives. While set, AudioChunk frames received
     /// from the server are suppressed at the session layer — they belong to
@@ -601,6 +688,7 @@ struct SessionCtx {
     /// session struct's policy.
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
     keepalive_interval: Duration,
+    sent_chars: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -616,7 +704,7 @@ enum DisconnectKind {
 /// Background task driving the WebSocket reader and writer. Handles
 /// reconnect with exponential backoff and plus-or-minus 20% jitter. See
 /// module docs for the protocol surface this task speaks.
-async fn session_task(ctx: SessionCtx) {
+async fn session_task(ctx: SessionCtx) -> Option<RuntimeDiagnostic> {
     let SessionCtx {
         writer: initial_writer,
         reader: initial_reader,
@@ -625,10 +713,10 @@ async fn session_task(ctx: SessionCtx) {
         url,
         api_key,
         user_closed,
-        closed,
         clearing,
         sample_rate,
         content_egress_policy,
+        sent_chars,
         keepalive_interval,
     } = ctx;
 
@@ -647,27 +735,28 @@ async fn session_task(ctx: SessionCtx) {
             sample_rate,
             content_egress_policy,
             keepalive_interval,
+            &sent_chars,
         )
         .await;
 
         match disconnect {
             DisconnectKind::UserRequested | DisconnectKind::CmdChannelEnded => {
                 let _ = event_tx.send(TtsEvent::Status(TtsStatus::Disconnected));
-                break;
+                return None;
             }
             DisconnectKind::Disconnected(error) => {
                 if user_closed.load(Ordering::SeqCst) {
                     let _ = event_tx.send(TtsEvent::Status(TtsStatus::Disconnected));
-                    break;
+                    return Some(error.into());
                 }
                 log::warn!("Aura session disconnected: {error}");
                 let _ = event_tx.send(TtsEvent::Status(TtsStatus::Disconnected));
 
                 reconnect_attempts += 1;
                 let Some(backoff_secs) = backoff_for_attempt(reconnect_attempts) else {
-                    let _ = event_tx
-                        .send(aura_error(Kind::Exhausted, Code::ProviderUnavailable).into());
-                    break;
+                    let error = aura_error(Kind::Exhausted, Code::ProviderUnavailable);
+                    let _ = event_tx.send(error.clone().into());
+                    return Some(error.into());
                 };
 
                 let _ = event_tx.send(TtsEvent::Status(TtsStatus::Reconnecting {
@@ -693,7 +782,7 @@ async fn session_task(ctx: SessionCtx) {
                 };
                 if cancelled {
                     let _ = event_tx.send(TtsEvent::Status(TtsStatus::Disconnected));
-                    break;
+                    return Some(error.into());
                 }
 
                 match open_ws(&url, &api_key).await {
@@ -723,9 +812,6 @@ async fn session_task(ctx: SessionCtx) {
             }
         }
     }
-
-    closed.store(true, Ordering::SeqCst);
-    log::info!("Aura: session task exited");
 }
 
 /// Drive the WebSocket reader and writer concurrently for a single
@@ -741,6 +827,7 @@ async fn run_io(
     sample_rate: u32,
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
     keepalive_interval: Duration,
+    sent_chars: &AtomicU64,
 ) -> DisconnectKind {
     let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -783,6 +870,7 @@ async fn run_io(
                             return DisconnectKind::Disconnected(classify_tungstenite_error(&e));
                         }
                         last_outbound = tokio::time::Instant::now();
+                        sent_chars.fetch_add(text.chars().count() as u64, Ordering::Relaxed);
                     }
                     Some(SessionCmd::Flush(sequence)) => {
                         if let Err(e) = writer.send(Message::Text(FRAME_FLUSH.into())).await {
@@ -1071,6 +1159,71 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn blocked_provider_refuses_session_before_handshake() {
+        use audio_graph_provider_contract::{
+            DispatchAdmission, PrivacyMode, ProviderContentEgressPolicy, RouteId,
+            authorize_dispatch,
+        };
+        let auth = authorize_dispatch(DispatchAdmission {
+            route_id: RouteId(AURA_POLICY_PROVIDER),
+            provider_id: ProviderId(AURA_POLICY_PROVIDER),
+            egress: EgressBoundary::Cloud,
+            route_enabled: true,
+            privacy_mode: PrivacyMode::ByokCloud,
+            egress_policy: ProviderContentEgressPolicy::allow("byok_cloud"),
+            operation: RuntimeOperation::SpeechSynthesis,
+            transport: RuntimeTransport::Websocket,
+            data_classes: vec![DataClass::Prompts, DataClass::LiveAudioOutput],
+        })
+        .unwrap();
+        // A malformed credential would fail handshake construction if it were reached.
+        let provider = DeepgramAuraProvider::new("bad\ncredential");
+        let req = TtsSessionRequest {
+            auth,
+            config: TtsConfig::default(),
+        };
+        let error = provider
+            .open_session(req.clone(), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "runtime/policy_blocked");
+        let token = CancellationToken::new();
+        token.cancel();
+        let provider =
+            provider.with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+        let error = provider.open_session(req, token).await.err().unwrap();
+        assert_eq!(error.to_string(), "runtime/cancelled");
+    }
+
+    #[tokio::test]
+    async fn finish_reports_sent_characters_and_clear_does_not_wait_for_ack() {
+        let (listener, url) = bind_keep().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let mut frames = Vec::new();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                frames.push(frame["type"].as_str().unwrap().to_owned());
+                if frame["type"] == "Close" {
+                    break;
+                }
+            }
+            frames
+        });
+        let mut session = start_allowed_session(url).await.unwrap();
+        session.speak("語a").unwrap();
+        let before = std::time::Instant::now();
+        session.clear().unwrap();
+        assert!(before.elapsed() < Duration::from_millis(50));
+        let receipt = session.finish().await.unwrap();
+        assert_eq!(receipt.provider_id, AURA_POLICY_PROVIDER);
+        assert_eq!(receipt.usage.text_chars, Some(2));
+        assert_eq!(receipt.terminal_diagnostic, None);
+        assert_eq!(server.await.unwrap(), ["Speak", "Clear", "Close"]);
+    }
     #[test]
     fn build_aura_url_matches_verified_protocol() {
         let cfg = TtsConfig::default();
@@ -1317,13 +1470,16 @@ mod tests {
 
     fn assert_error_event(event: &TtsEvent, expected_kind: Kind, expected_code: Code) {
         let TtsEvent::Error {
-            kind,
+            fatal,
             diagnostic: RuntimeDiagnostic::Runtime(diagnostic),
         } = event
         else {
             panic!("expected a runtime error event");
         };
-        assert_eq!(*kind, expected_kind);
+        assert_eq!(
+            *fatal,
+            matches!(expected_kind, Kind::Auth | Kind::Exhausted | Kind::Server)
+        );
         assert_eq!(diagnostic.code, expected_code);
         assert_eq!(
             diagnostic.context.operation,
@@ -1437,6 +1593,10 @@ mod tests {
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
             flush_seq: Arc::new(AtomicU64::new(0)),
             user_closed: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+            task: None,
+            receipt: aura_receipt(),
+            sent_chars: Arc::new(AtomicU64::new(0)),
         };
 
         session.flush().expect("first flush");
@@ -1462,6 +1622,10 @@ mod tests {
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
             flush_seq: Arc::new(AtomicU64::new(0)),
             user_closed: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+            task: None,
+            receipt: aura_receipt(),
+            sent_chars: Arc::new(AtomicU64::new(0)),
         };
 
         session.speak("hello world").expect("allowed speak");
@@ -1484,12 +1648,15 @@ mod tests {
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::block("local_only"),
             flush_seq: Arc::new(AtomicU64::new(0)),
             user_closed: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+            task: None,
+            receipt: aura_receipt(),
+            sent_chars: Arc::new(AtomicU64::new(0)),
         };
 
         let err = session
             .speak(&generated_text)
             .expect_err("blocked policy rejects speak");
-        assert_eq!(err.kind(), Kind::BadRequest);
         assert_eq!(err.to_string(), "runtime/policy_blocked");
         assert_no_canaries(
             &format!("{err} {err:?}"),
@@ -1511,6 +1678,10 @@ mod tests {
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::block("local_only"),
             flush_seq: Arc::new(AtomicU64::new(0)),
             user_closed: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+            task: None,
+            receipt: aura_receipt(),
+            sent_chars: Arc::new(AtomicU64::new(0)),
         };
 
         session.speak("").expect("empty speak is a no-op");
@@ -1715,7 +1886,6 @@ mod tests {
         let err = session
             .speak("private synthesis text")
             .expect_err("default policy rejects speak");
-        assert_eq!(err.kind(), Kind::BadRequest);
         assert_eq!(err.to_string(), "runtime/policy_blocked");
         assert_no_canaries(
             &format!("{err} {err:?}"),
@@ -1785,6 +1955,7 @@ mod tests {
             24000,
             crate::asr::ProviderContentEgressPolicy::block("local_only"),
             Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+            &AtomicU64::new(0),
         )
         .await;
         assert!(
@@ -1816,7 +1987,6 @@ mod tests {
         let session = start_allowed_session(url).await.expect("connect");
         let too_long = "utterance-secret-canary".repeat(137);
         let err = session.speak(&too_long).expect_err("must reject");
-        assert_eq!(err.kind(), Kind::BadRequest);
         assert_eq!(err.to_string(), "runtime/request_rejected");
         assert_no_canaries(
             &format!("{err} {err:?} {}", serde_json::to_string(&err).unwrap()),
@@ -1844,8 +2014,8 @@ mod tests {
         });
         let session = start_allowed_session(url).await.unwrap();
         assert_eq!(
-            session.speak(&format!("{text}漢")).unwrap_err().kind(),
-            Kind::BadRequest,
+            session.speak(&format!("{text}漢")).unwrap_err().to_string(),
+            "runtime/request_rejected",
         );
         session.speak(&text).unwrap();
         tokio::time::timeout(Duration::from_secs(2), server)

@@ -226,6 +226,36 @@ pub enum DecisionError {
     EngineUnavailable { feature: &'static str },
     #[error("internal decision engine error")]
     Internal,
+    #[error("decision inference cancelled")]
+    Cancelled,
+}
+
+impl From<DecisionError> for audio_graph_provider_contract::RuntimeDiagnostic {
+    fn from(error: DecisionError) -> Self {
+        use audio_graph_provider_contract::{
+            RuntimeDiagnosticContext, RuntimeErrorCode as Code, RuntimeErrorDiagnostic,
+            RuntimeOperation, RuntimeSafeRecoveryAction as Action,
+        };
+        let context = RuntimeDiagnosticContext::new(RuntimeOperation::DecisionInference);
+        let (code, retryable, action) = match error {
+            DecisionError::UnsupportedQuestion => {
+                (Code::Unsupported, false, Action::ChooseSupportedProvider)
+            }
+            DecisionError::CardinalityLimit { .. } | DecisionError::StateTooLong => {
+                (Code::RequestRejected, false, Action::ReviewConfiguration)
+            }
+            DecisionError::Transport(_) => (Code::ProviderUnavailable, true, Action::Retry),
+            DecisionError::Credential => {
+                return RuntimeErrorDiagnostic::credential_rejected(context).into();
+            }
+            DecisionError::EngineUnavailable { .. } => {
+                (Code::Unsupported, false, Action::ChooseSupportedProvider)
+            }
+            DecisionError::Internal => (Code::Internal, false, Action::None),
+            DecisionError::Cancelled => (Code::Cancelled, false, Action::None),
+        };
+        RuntimeErrorDiagnostic::new(code, retryable, action, context).into()
+    }
 }
 
 #[async_trait]
@@ -234,6 +264,18 @@ pub trait DecisionEngine: Send + Sync {
     fn egress(&self) -> Egress;
     fn limits(&self) -> EngineLimits;
     async fn system_one(&self, req: &DecisionRequest) -> Result<DecisionResponse, DecisionError>;
+
+    /// Engines without interruptible inference honor cancellation before dispatch.
+    async fn system_one_cancellable(
+        &self,
+        req: &DecisionRequest,
+        cancel: audio_graph_provider_contract::CancellationToken,
+    ) -> Result<DecisionResponse, DecisionError> {
+        if cancel.is_cancelled() {
+            return Err(DecisionError::Cancelled);
+        }
+        self.system_one(req).await
+    }
 }
 
 /// Immutable typed projection plus the original JSON, including unknown fields.

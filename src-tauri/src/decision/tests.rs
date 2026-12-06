@@ -56,6 +56,31 @@ fn request() -> DecisionRequest {
 }
 
 #[tokio::test]
+async fn system_one_pre_cancelled_never_dispatches_http() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = SystemOneHttpEngine::new(
+        EndpointKind::Vllm {
+            url: format!("http://{}/v1/systemone", listener.local_addr().unwrap()),
+            model: "fixture".to_owned(),
+        },
+        None,
+    )
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
+    let cancel = audio_graph_provider_contract::CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        engine.system_one_cancellable(&request(), cancel).await,
+        Err(DecisionError::Cancelled)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn shadow_privacy_policy_blocks_cloud_http_before_connect_or_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut engine =

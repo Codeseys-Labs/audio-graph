@@ -419,6 +419,18 @@ impl DecisionEngine for SystemOneHttpEngine {
         response.engine_id = self.id().to_owned();
         Ok(response)
     }
+
+    async fn system_one_cancellable(
+        &self,
+        req: &DecisionRequest,
+        cancel: audio_graph_provider_contract::CancellationToken,
+    ) -> Result<DecisionResponse, DecisionError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DecisionError::Cancelled),
+            result = self.system_one(req) => result,
+        }
+    }
 }
 
 #[cfg(test)]
