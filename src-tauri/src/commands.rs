@@ -3688,7 +3688,7 @@ pub async fn start_transcribe(
     // leaving the user staring at a UI with no feedback. Returning an Err here
     // surfaces to the frontend as a promise rejection → the existing error
     // toast displays the message.
-    {
+    let models_dir = {
         let mut asr_provider = settings.asr_provider.clone();
         // Applied for validation only; the resulting override is logged once at
         // the dispatch site below (audio-graph-2dfb) to avoid an identical warn
@@ -3723,9 +3723,9 @@ pub async fn start_transcribe(
             return Err(err);
         }
 
+        let models_dir = crate::models::resolve_models_dir(&app)?;
         match &asr_provider {
             crate::settings::AsrProvider::LocalWhisper => {
-                let models_dir = crate::models::get_models_dir(&app);
                 let model_path = models_dir.join(&whisper_model);
                 if !model_path.exists() {
                     return Err(AppError::ModelNotFound {
@@ -3853,7 +3853,6 @@ pub async fn start_transcribe(
                 }
             }
             crate::settings::AsrProvider::SherpaOnnx { model_dir, .. } => {
-                let models_dir = crate::models::get_models_dir(&app);
                 let model_path = models_dir.join(model_dir);
                 if !model_path.exists() {
                     return Err(AppError::ModelNotFound {
@@ -3889,7 +3888,6 @@ pub async fn start_transcribe(
             log::warn!("{}", err);
         }
         if let crate::settings::LlmProvider::LocalLlama = llm_provider {
-            let models_dir = crate::models::get_models_dir(&app);
             let llm_path = models_dir.join(crate::models::LLM_MODEL_FILENAME);
             if !llm_path.exists() {
                 log::warn!(
@@ -3898,7 +3896,8 @@ pub async fn start_transcribe(
                 // Don't error — extraction has fallbacks. Just log.
             }
         }
-    }
+        models_dir
+    };
 
     sync_llm_clients(state.inner()).await?;
     // A capture worker can finish during preflight even though its lifecycle
@@ -4004,8 +4003,6 @@ pub async fn start_transcribe(
             let speech_rx = state.speech_audio_rx.clone();
             // Bug 2 fix: pass AtomicBool so the speech processor can check it
             let is_transcribing = state.is_transcribing.clone();
-
-            let models_dir = crate::models::get_models_dir(&app);
 
             let mut asr_provider = settings.asr_provider.clone();
             let diarization_override =
@@ -8599,8 +8596,8 @@ pub async fn ask_question_card(
 
 /// List available models and their download status.
 #[tauri::command]
-pub fn list_available_models(app: tauri::AppHandle) -> Vec<crate::models::ModelInfo> {
-    crate::models::list_models(&app)
+pub fn list_available_models(app: tauri::AppHandle) -> AppResult<Vec<crate::models::ModelInfo>> {
+    Ok(crate::models::list_models(&app)?)
 }
 
 /// RAII guard that removes a model filename from `downloads_in_flight` on drop,
@@ -8662,8 +8659,8 @@ pub async fn download_model_cmd(
 
 /// Get the readiness status of all known models (G1).
 #[tauri::command]
-pub fn get_model_status(app: tauri::AppHandle) -> crate::models::ModelStatus {
-    crate::models::get_model_status(&app)
+pub fn get_model_status(app: tauri::AppHandle) -> AppResult<crate::models::ModelStatus> {
+    Ok(crate::models::get_model_status(&app)?)
 }
 
 /// Load the native LLM model into memory (G2).
@@ -8688,7 +8685,7 @@ pub async fn load_llm_model(
 
     #[cfg(feature = "llm-llama")]
     {
-        let models_dir = crate::models::get_models_dir(&app);
+        let models_dir = crate::models::resolve_models_dir(&app)?;
         let model_path = models_dir.join(crate::models::LLM_MODEL_FILENAME);
 
         if !model_path.exists() {
@@ -15357,7 +15354,7 @@ pub async fn get_provider_readiness_cmd(
     request_id: Option<String>,
 ) -> AppResult<Vec<ProviderReadiness>> {
     let settings = crate::settings::load_settings(&app);
-    let models_dir = crate::models::get_models_dir(&app);
+    let models_dir = crate::models::resolve_models_dir(&app)?;
     provider_readiness_impl(
         settings,
         &models_dir,

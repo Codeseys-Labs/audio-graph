@@ -130,10 +130,10 @@ fn app_data_root_in(data: Option<PathBuf>, identifier: &str) -> Result<PathBuf, 
         .ok_or(StorageRootError::DataUnavailable)
 }
 
-fn models_root_in(app_data: Result<PathBuf, StorageRootError>) -> PathBuf {
-    app_data
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("models")
+fn models_root_in(
+    app_data: Result<PathBuf, StorageRootError>,
+) -> Result<PathBuf, StorageRootError> {
+    Ok(app_data?.join("models"))
 }
 
 /// An empty or relative override is an error. Falling back to the home root or
@@ -222,9 +222,10 @@ pub(crate) fn app_data_root<R: tauri::Runtime>(
     Ok(path)
 }
 
-/// The managed model folder. When the OS reports no per-user data folder this
-/// is `models` under the working directory.
-pub(crate) fn models_root<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> PathBuf {
+/// The managed model folder under the per-user app data root.
+pub(crate) fn models_root<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, StorageRootError> {
     models_root_in(app_data_root(app))
 }
 
@@ -498,7 +499,7 @@ mod tests {
             credential_root().unwrap(),
             settings_root(handle).unwrap(),
             app_data_root(handle).unwrap(),
-            models_root(handle),
+            models_root(handle).unwrap(),
         ];
         // Before anything that creates a folder.
         for root in &roots {
@@ -513,7 +514,7 @@ mod tests {
             crate::logging::logs_dir().unwrap(),
             crate::settings::get_settings_path(handle).unwrap(),
             crate::settings::get_legacy_settings_json_path(handle).unwrap(),
-            crate::models::get_models_dir(handle),
+            crate::models::get_models_dir(handle).unwrap(),
         ]);
         for root in &roots {
             test_root::assert_temporary(root);
@@ -666,11 +667,8 @@ mod tests {
             let app_data = app_data_root_in(os_base::data(), name);
             assert_eq!(app_data.clone().ok(), app.path().app_data_dir().ok());
             assert_eq!(
-                models_root_in(app_data),
-                app.path()
-                    .app_data_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join("models")
+                models_root_in(app_data).ok(),
+                app.path().app_data_dir().ok().map(|dir| dir.join("models"))
             );
         }
     }
@@ -707,12 +705,12 @@ mod tests {
             );
             let app_data = app_data_root_in(some(data), IDENTIFIER);
             assert_eq!(
-                models_root_in(app_data.clone()),
+                models_root_in(app_data.clone()).unwrap(),
                 expect(data, "com.rsac.audiograph/models")
             );
             assert_eq!(app_data.unwrap(), expect(data, IDENTIFIER));
         }
-        // Without a base folder: closed errors, and the models fallback.
+        // Without a base folder, each resolver returns its closed error.
         assert_eq!(data_root_in(None), Err(StorageRootError::HomeUnavailable));
         assert_eq!(
             credential_root_in(None),
@@ -723,9 +721,21 @@ mod tests {
             Err(StorageRootError::ConfigUnavailable)
         );
         assert_eq!(
-            models_root_in(app_data_root_in(None, IDENTIFIER)),
-            Path::new("./models")
+            app_data_root_in(None, IDENTIFIER),
+            Err(StorageRootError::DataUnavailable)
         );
+    }
+
+    #[test]
+    fn unavailable_models_root_leaves_the_working_directory_empty() {
+        crate::user_data::in_private_test_process(|| {
+            std::env::set_current_dir(data_root().unwrap()).unwrap();
+            assert_eq!(
+                models_root_in(Err(StorageRootError::DataUnavailable)),
+                Err(StorageRootError::DataUnavailable)
+            );
+            assert!(!Path::new("models").try_exists().unwrap());
+        });
     }
 
     /// What the OS lookups answer for a known profile, where the profile can be
