@@ -194,8 +194,9 @@ def live_launch_logs(run, log):
     require(folder.resolve() == run.resolve() / "data" / "logs", "log_outside_run_data_root")
     folder = folder.resolve()
     # A run archives one log, the live launch's. More means another copy used this
+    # A second archive made in the same second carries a counter suffix.
     # data root: the summary's reason, from the folder as it is now.
-    archived = [entry for entry in folder.iterdir() if re.fullmatch(r"audio-graph-[0-9]{8}-[0-9]{6}\.log", entry.name)]
+    archived = [entry for entry in folder.iterdir() if re.fullmatch(r"audio-graph-[0-9]{8}-[0-9]{6}(?:_[0-9]{10})?\.log", entry.name)]
     require(len(archived) <= 1, "extra_run_log")
     # The relaunch archives the live launch's log, so its name is not fixed.
     candidates = sorted(folder.glob("audio-graph*.log"))
