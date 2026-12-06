@@ -4722,9 +4722,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // a later re-select of that id goes through `loadSession` instead
         // of trusting now-stale resident data. (SessionsBrowser's
         // `handleSelect` never reaches this call for the pending row's OWN
-        // id while it's still `optimistic`, so the branch below is
-        // effectively "always clear" in production; it stays conditional
-        // as a no-op-safe guard rather than an unconditional `null`.)
+        // id while the slot names it, so the branch below is effectively
+        // "always clear" in production; it stays conditional as a no-op-safe
+        // guard rather than an unconditional `null`.)
         pendingFinalizingSession:
           state.pendingFinalizingSession?.id === sessionId
             ? state.pendingFinalizingSession
@@ -4740,6 +4740,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       set({ error: errorToMessage(e) });
       return null;
     }
+  },
+  cancelPendingSessionLoad: () => {
+    historicalLoadGeneration += 1;
   },
   // Soft-delete: flips `deleted = true` in the index; files stay on disk.
   deleteSession: async (sessionId: string) => {

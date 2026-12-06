@@ -60,7 +60,11 @@ import { useReviewStore } from "../session/reviewStore";
 import { SessionViewProvider } from "../session/SessionViewProvider";
 import { useAudioGraphStore } from "../store";
 import { liveCaptureHoldsStore } from "../store/captureFacts";
-import type { PendingFinalizingSession, SessionMetadata } from "../types";
+import type {
+  AudioGraphStore,
+  PendingFinalizingSession,
+  SessionMetadata,
+} from "../types";
 import { downloadAsFile, filenameTimestamp } from "../utils/download";
 import { formatDurationHoursAware, formatRelativeTime } from "../utils/format";
 import ChatSidebar from "./ChatSidebar";
@@ -267,6 +271,21 @@ function reviewableWhileLive(row: SessionRow): boolean {
   return row.status === "complete" && row.optimistic !== true;
 }
 
+/**
+ * The just-stopped session's data is still resident in the global store: the
+ * slot names it and no other session has been loaded over it. The one rule for
+ * "this row is shown from the store", shared by row selection and the detail.
+ */
+function holdsResidentData(
+  state: Pick<AudioGraphStore, "loadedSessionId" | "pendingFinalizingSession">,
+  rowId: string,
+): boolean {
+  return (
+    state.loadedSessionId === null &&
+    state.pendingFinalizingSession?.id === rowId
+  );
+}
+
 function SessionsBrowser() {
   const { t, i18n } = useTranslation();
   const sessions = useAudioGraphStore((s) => s.sessions);
@@ -288,6 +307,9 @@ function SessionsBrowser() {
   const navSessionId = useAudioGraphStore((s) => s.nav.sessionId);
   const setNavSessionId = useAudioGraphStore((s) => s.setNavSessionId);
   const loadSession = useAudioGraphStore((s) => s.loadSession);
+  const cancelPendingSessionLoad = useAudioGraphStore(
+    (s) => s.cancelPendingSessionLoad,
+  );
 
   const [search, setSearch] = useState("");
   const [sortMode, setSortMode] = useState<SessionSortMode>(() =>
@@ -338,16 +360,31 @@ function SessionsBrowser() {
   // loads the global store, and only when no capture or transcription is
   // running: while capture runs NOTHING is written to the global store, the
   // Transcript lens is a Review pane that queries `load_session` itself keyed
-  // by the row's id, whatever the capture flags say. The optimistic
-  // just-stopped row is skipped: its data is already resident (it WAS the live
-  // session) and re-reading it could race the finalize-on-disk gap
+  // by the row's id, whatever the capture flags say. The just-stopped row is
+  // skipped, whether it is still optimistic or already indexed: its data is
+  // already resident (it WAS the live session), so reading it again would only
+  // replace the ready lenses with panes that load again, and re-reading an
+  // optimistic row could race the finalize-on-disk gap
   // `pendingFinalizingSession` exists to route around. `row.optimistic` (not
-  // the write-only `pendingFinalizingSession` slot) is the key because it
-  // self-clears with `mergeSessionRows`.
+  // the write-only `pendingFinalizingSession` slot) is the key for the first
+  // case because it self-clears with `mergeSessionRows`. The saved version of
+  // that session stays one press away in the detail ("Saved version").
+  //
+  // Skipping the load is not enough when the user went to another row and came
+  // straight back: that row's load may still be in flight, and landing now it
+  // would replace the resident data and clear the slot under the row the user
+  // chose. So a skipped load also cancels one that is pending.
   const handleSelect = (row: SessionRow) => {
     setNavSessionId(row.id);
-    if (row.optimistic === true) return;
+    if (row.optimistic === true) {
+      cancelPendingSessionLoad();
+      return;
+    }
     if (liveRunning) return;
+    if (holdsResidentData(useAudioGraphStore.getState(), row.id)) {
+      cancelPendingSessionLoad();
+      return;
+    }
     void loadSession(row.id);
   };
 
@@ -823,6 +860,10 @@ function SessionDetail({
     liveRunning ? "transcript" : "notes",
   );
   const [askOpen, setAskOpen] = useState(false);
+  // The just-stopped session is shown from the store until the user asks for
+  // its saved version. The store, and so the summary and Ask, is untouched by
+  // the switch.
+  const [savedView, setSavedView] = useState(false);
   const [headerActions, setHeaderActions] = useState<HTMLDivElement | null>(
     null,
   );
@@ -851,7 +892,7 @@ function SessionDetail({
     !liveRunning &&
     row !== null &&
     (row.optimistic === true ||
-      (loadedSessionId === null && pendingFinalizingSession?.id === row.id));
+      holdsResidentData({ loadedSessionId, pendingFinalizingSession }, row.id));
   const globalHoldsRow =
     samplePreviewActive ||
     (!liveRunning &&
@@ -868,8 +909,16 @@ function SessionDetail({
   // preview, and the just-stopped session's resident data (`residentRow`).
   // While capture runs a row that is not completed (the live session itself)
   // stays locked.
+  const residentShown = residentRow && !savedView;
   const reviewLensId =
-    !samplePreviewActive && row && !residentRow ? row.id : null;
+    !samplePreviewActive && row && !residentShown ? row.id : null;
+  // What the saved session holds and the store does not: every saved
+  // transcript segment (the store keeps the latest 500), the timeline fold (the
+  // store has none for a session it did not load), and the saved Notes, Graph
+  // and Timeline artifacts with their own loading, retry and refresh. Offered
+  // for an indexed row only: an optimistic one may not be on disk yet.
+  const savedViewOffered =
+    residentRow && row.optimistic !== true && !samplePreviewActive;
 
   // A "→N" badge click on a reviewed session's Timeline (an explicit user
   // action) records Review's own edge-focus target; bring this pane to its
@@ -984,6 +1033,18 @@ function SessionDetail({
           ref={setHeaderActions}
           className="flex items-center gap-(--space-3) shrink-0"
         >
+          {savedViewOffered && (
+            <button
+              type="button"
+              className="ag-btn-micro"
+              data-testid="sessions-saved-view"
+              aria-pressed={savedView}
+              title={t("sessions.savedViewTitle")}
+              onClick={() => setSavedView((v) => !v)}
+            >
+              {t("sessions.savedView")}
+            </button>
+          )}
           <button
             type="button"
             className="ag-btn-micro"
@@ -1034,15 +1095,20 @@ function SessionDetail({
           aria-labelledby={`sessions-lens-tab-${lens}`}
           className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col"
         >
-          {residentRow &&
+          {residentShown &&
             !samplePreviewActive &&
             (lens === "notes" || lens === "graph") && (
               <ResidentProjectionNotice sessionId={row.id} kind={lens} />
             )}
           {/* Loading the row removes the resident controller. Keep its scope
-              below the tabs so a press and release still hit the same button. */}
+              below the tabs so a press and release still hit the same button.
+              The saved version's Notes pane shows no summary, so the action
+              is withheld while that version is on; the scope stays mounted
+              and keeps a summary already made for the resident view. */}
           {synthesisOffered ? (
-            <ResidentSynthesisScope headerActions={headerActions}>
+            <ResidentSynthesisScope
+              headerActions={savedView ? null : headerActions}
+            >
               {lensBody}
             </ResidentSynthesisScope>
           ) : (

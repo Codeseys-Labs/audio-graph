@@ -4220,6 +4220,11 @@ export interface AudioGraphStore {
   listSessions: (limit?: number) => Promise<SessionMetadata[]>;
   loadSessionTranscript: (sessionId: string) => Promise<TranscriptSegment[]>;
   loadSession: (sessionId: string) => Promise<LoadedSession | null>;
+  /**
+   * Drop a `loadSession` or `loadSessionTranscript` that is still in flight,
+   * so it cannot land over what the store holds now. Loads nothing.
+   */
+  cancelPendingSessionLoad: () => void;
   /** Soft-delete: flag as trashed, files stay on disk, restorable. */
   deleteSession: (sessionId: string) => Promise<void>;
   /** Restore a soft-deleted session back to the active list. */

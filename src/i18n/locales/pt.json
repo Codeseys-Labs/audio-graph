@@ -937,6 +937,8 @@
     },
     "ask": "Perguntar",
     "rowActionsLabel": "Ações para {{title}}",
+    "savedView": "Versão salva",
+    "savedViewTitle": "Mostrar esta sessão como foi salva: a transcrição completa, a linha do tempo e as notas e o grafo salvos.",
     "detailActionsLabel": "Mais ações",
     "generateProseSummary": "Gerar resumo em texto",
     "status": {
