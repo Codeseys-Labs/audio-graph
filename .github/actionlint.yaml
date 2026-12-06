@@ -1,7 +1,12 @@
 self-hosted-runner:
   labels:
+    - blacksmith-2vcpu-ubuntu-2404
+    - blacksmith-2vcpu-ubuntu-2404;scheduling=flex
     - blacksmith-4vcpu-ubuntu-2404
+    - blacksmith-4vcpu-ubuntu-2404;scheduling=flex
     - blacksmith-6vcpu-macos-15
+    - blacksmith-6vcpu-macos-15;scheduling=flex
     - blacksmith-4vcpu-windows-2025
+    - blacksmith-4vcpu-windows-2025;scheduling=flex
 
 config-variables: null

@@ -1396,19 +1396,23 @@ mod tests {
         let (_audio, mut audio_rx) = tokio_mpsc::unbounded_channel();
         let (events, received) = crossbeam_channel::unbounded();
         let mut parser = SonioxRealtimeParser::new("river");
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(22),
-            run_io_with_keepalive_interval(
-                &mut writer,
-                &mut reader,
-                &mut audio_rx,
-                &events,
-                &AsrSessionStop::default(),
-                &Arc::default(),
-                &mut parser,
-                &AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy),
-                Duration::from_secs(60),
-                Some(|| panic!("Pong cannot confirm transcription")),
+        let outcome = super::super::transport::with_test_liveness_timings(
+            Duration::from_millis(150),
+            Duration::from_millis(100),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_io_with_keepalive_interval(
+                    &mut writer,
+                    &mut reader,
+                    &mut audio_rx,
+                    &events,
+                    &AsrSessionStop::default(),
+                    &Arc::default(),
+                    &mut parser,
+                    &AsrWsWriteGuard::new("asr.soniox", config.content_egress_policy),
+                    Duration::from_secs(60),
+                    Some(|| panic!("Pong cannot confirm transcription")),
+                ),
             ),
         )
         .await
@@ -2051,18 +2055,22 @@ mod tests {
             }
             let (_audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
             let (event_tx, event_rx) = crossbeam_channel::bounded(16);
-            let task = tokio::spawn(session_task(SonioxSessionCtx {
-                writer,
-                reader,
-                config,
-                audio_rx,
-                event_tx,
-                connected: Arc::new(AtomicBool::new(true)),
-                stop_signal: Arc::new(AsrSessionStop::default()),
-                pending_chunks: Arc::new(AtomicUsize::new(0)),
-                reconnect_opener: Some(opener),
-                run_io_entries: None,
-            }));
+            let task = tokio::spawn(session_task_with_backoff(
+                SonioxSessionCtx {
+                    writer,
+                    reader,
+                    config,
+                    audio_rx,
+                    event_tx,
+                    connected: Arc::new(AtomicBool::new(true)),
+                    stop_signal: Arc::new(AsrSessionStop::default()),
+                    pending_chunks: Arc::new(AtomicUsize::new(0)),
+                    reconnect_opener: Some(opener),
+                    run_io_entries: None,
+                },
+                |_| Duration::ZERO,
+                tokio::time::Instant::now,
+            ));
             tokio::time::timeout(Duration::from_secs(8), task)
                 .await
                 .expect("reconnect must end on a terminal failure")

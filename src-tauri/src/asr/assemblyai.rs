@@ -1691,18 +1691,22 @@ mod tests {
             }
             let (_audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
             let (event_tx, event_rx) = crossbeam_channel::bounded(16);
-            let task = tokio::spawn(session_task(AssemblyAISessionCtx {
-                writer,
-                reader,
-                config,
-                audio_rx,
-                event_tx,
-                connected: Arc::new(AtomicBool::new(true)),
-                stop_signal: Arc::new(AsrSessionStop::default()),
-                pending_chunks: Arc::new(AtomicUsize::new(0)),
-                reconnect_opener: Some(opener),
-                run_io_entries: None,
-            }));
+            let task = tokio::spawn(session_task_with_backoff(
+                AssemblyAISessionCtx {
+                    writer,
+                    reader,
+                    config,
+                    audio_rx,
+                    event_tx,
+                    connected: Arc::new(AtomicBool::new(true)),
+                    stop_signal: Arc::new(AsrSessionStop::default()),
+                    pending_chunks: Arc::new(AtomicUsize::new(0)),
+                    reconnect_opener: Some(opener),
+                    run_io_entries: None,
+                },
+                |_| Duration::ZERO,
+                tokio::time::Instant::now,
+            ));
             tokio::time::timeout(Duration::from_secs(8), task)
                 .await
                 .expect("reconnect must end on a terminal failure")

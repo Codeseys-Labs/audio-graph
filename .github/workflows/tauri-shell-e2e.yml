@@ -34,8 +34,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Isolate scheduled Flex runs (which can queue up to 24h) from push
+  # cancellation so a push to master never cancels a queued nightly run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -45,6 +47,102 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  # ── Fast path filter + flex-runner selector (#731) ──────────────────
+  # Skip 3-OS E2E builds on pushes to master that touch only docs/scripts/
+  # unrelated files since the last successful push run (so a docs push that
+  # cancels an in-flight app push still evaluates the app changes). Always
+  # runs on schedule and workflow_dispatch, and fails safe to true if git
+  # diff cannot resolve the baseline commit.
+  preflight:
+    name: Preflight (E2E path filter)
+    permissions:
+      contents: read
+      actions: read
+    # Keep the 10s preflight off flex so scheduled runs do not chain two
+    # separate flex queue waits.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      run_e2e: ${{ steps.classify.outputs.run_e2e }}
+      matrix: ${{ steps.classify.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify E2E-relevant changes and emit runner matrix
+        id: classify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_AFTER: ${{ github.event.after }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # On `push`, run only the hard-gated Linux E2E leg so non-blocking
+          # (`continue_on_error: true`) macOS/Windows E2E builds do not burn
+          # paid runners on every master merge; schedule (flex) and manual
+          # workflow_dispatch still run all 3 OSes (#740).
+          if [ "$EVENT_NAME" = "push" ]; then
+            matrix_json=$(jq -cn '{
+              include: [
+                { os: "linux", runner: "blacksmith-4vcpu-ubuntu-2404", continue_on_error: false }
+              ]
+            }')
+          else
+            flex=""
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              flex=";scheduling=flex"
+            fi
+            matrix_json=$(jq -cn --arg flex "$flex" '{
+              include: [
+                { os: "linux",   runner: ("blacksmith-4vcpu-ubuntu-2404" + $flex),  continue_on_error: false },
+                { os: "macos",   runner: ("blacksmith-6vcpu-macos-15" + $flex),     continue_on_error: true },
+                { os: "windows", runner: ("blacksmith-4vcpu-windows-2025" + $flex), continue_on_error: true }
+              ]
+            }')
+          fi
+          echo "matrix=${matrix_json}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "${EVENT_NAME}: running Tauri shell E2E"
+            exit 0
+          fi
+
+          # Compare against the last successful push run on this branch so a
+          # docs-only push cancelling an in-flight app push never drops E2E.
+          baseline="$(
+            gh api "repos/${REPO}/actions/workflows/tauri-shell-e2e.yml/runs?event=push&branch=${REF_NAME}&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null || true
+          )"
+          if [ -z "$baseline" ] || [ "$baseline" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${baseline}^{commit}" 2>/dev/null; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "no usable last-green push baseline: running Tauri shell E2E (fail-safe)"
+            exit 0
+          fi
+
+          e2e_re='^(src/|src-tauri/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|vite\.config\.|postcss\.config\.|tailwind\.config\.|tsconfig\.|\.github/(workflows/tauri-shell-e2e\.yml|keys/pipewire-upstream-ppa\.gpg)$)'
+          changed_file="$RUNNER_TEMP/changed-paths.z"
+          if ! git diff --no-renames --name-only -z "${baseline}" "${PUSH_AFTER}" > "$changed_file"; then
+            echo "run_e2e=true" >> "$GITHUB_OUTPUT"
+            echo "git diff failed (${baseline}..${PUSH_AFTER}): running Tauri shell E2E (fail-safe)"
+            exit 0
+          fi
+          run_e2e="false"
+          while IFS= read -r -d '' path; do
+            [ -z "$path" ] && continue
+            if [[ "$path" =~ $e2e_re ]]; then
+              run_e2e="true"
+              break
+            fi
+          done < "$changed_file"
+          echo "run_e2e=${run_e2e}" >> "$GITHUB_OUTPUT"
+          echo "push E2E classification (${baseline}..${PUSH_AFTER}): run_e2e=${run_e2e}"
+
   # ── Build the app-under-test once per OS ────────────────────────────
   # Cloud profile (no local-ml compile cost) + the `wdio-e2e` Cargo feature,
   # which links the embedded WebDriver server + execute/mock bridge (see
@@ -52,18 +150,13 @@ jobs:
   # `withGlobalTauri` — never present in a default/release build.
   build-e2e-artifact:
     name: Build E2E artifact (${{ matrix.os }})
+    needs: preflight
+    if: needs.preflight.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
 
@@ -134,23 +227,14 @@ jobs:
   # as green, so `continue-on-error` reports the failure, it does not hide it.
   tauri-shell-e2e:
     name: Tauri shell E2E (${{ matrix.os }})
-    needs: build-e2e-artifact
+    needs: [preflight, build-e2e-artifact]
+    if: needs.preflight.outputs.run_e2e == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
-    continue-on-error: ${{ matrix.continue-on-error }}
+    continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            runner: blacksmith-4vcpu-ubuntu-2404
-            continue-on-error: false
-          - os: macos
-            runner: blacksmith-6vcpu-macos-15
-            continue-on-error: true
-          - os: windows
-            runner: blacksmith-4vcpu-windows-2025
-            continue-on-error: true
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
 

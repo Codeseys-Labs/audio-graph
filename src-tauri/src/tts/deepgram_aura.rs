@@ -273,6 +273,28 @@ impl AuraSession {
         ))
     }
 
+    /// Test entrypoint with a custom keepalive interval (avoids 8s wall-clock
+    /// waits in deterministic keepalive tests while keeping the production
+    /// 8s `KEEPALIVE_INTERVAL_SECS` default untouched).
+    #[cfg(test)]
+    pub(crate) async fn start_with_url_and_keepalive(
+        url: String,
+        api_key: String,
+        config: TtsConfig,
+        keepalive_interval: Duration,
+    ) -> Result<Self, TtsError> {
+        let (writer, reader) = open_ws(&url, &api_key).await?;
+        Ok(Self::spawn_session_with_keepalive(
+            writer,
+            reader,
+            url,
+            api_key,
+            config.sample_rate,
+            crate::asr::ProviderContentEgressPolicy::block(EXPLICIT_POLICY_REQUIRED),
+            keepalive_interval,
+        ))
+    }
+
     fn spawn_session(
         writer: WsWriter,
         reader: WsReader,
@@ -280,6 +302,26 @@ impl AuraSession {
         api_key: String,
         sample_rate: u32,
         content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    ) -> Self {
+        Self::spawn_session_with_keepalive(
+            writer,
+            reader,
+            url,
+            api_key,
+            sample_rate,
+            content_egress_policy,
+            Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
+        )
+    }
+
+    fn spawn_session_with_keepalive(
+        writer: WsWriter,
+        reader: WsReader,
+        url: String,
+        api_key: String,
+        sample_rate: u32,
+        content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+        keepalive_interval: Duration,
     ) -> Self {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
@@ -304,6 +346,7 @@ impl AuraSession {
             clearing,
             sample_rate,
             content_egress_policy,
+            keepalive_interval,
         };
         tokio::spawn(session_task(ctx));
 
@@ -557,6 +600,7 @@ struct SessionCtx {
     /// synthesis text to Deepgram. Defaults to fail-closed via the surrounding
     /// session struct's policy.
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    keepalive_interval: Duration,
 }
 
 #[derive(Debug)]
@@ -585,6 +629,7 @@ async fn session_task(ctx: SessionCtx) {
         clearing,
         sample_rate,
         content_egress_policy,
+        keepalive_interval,
     } = ctx;
 
     let mut writer = initial_writer;
@@ -601,6 +646,7 @@ async fn session_task(ctx: SessionCtx) {
             &clearing,
             sample_rate,
             content_egress_policy,
+            keepalive_interval,
         )
         .await;
 
@@ -694,8 +740,9 @@ async fn run_io(
     clearing: &Arc<AtomicBool>,
     sample_rate: u32,
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    keepalive_interval: Duration,
 ) -> DisconnectKind {
-    let mut keep_alive = tokio::time::interval(Duration::from_secs(KEEPALIVE_INTERVAL_SECS));
+    let mut keep_alive = tokio::time::interval(keepalive_interval);
     keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip the immediate first tick -- Tokio interval fires once at t=0.
     keep_alive.tick().await;
@@ -705,7 +752,7 @@ async fn run_io(
     loop {
         tokio::select! {
             _ = keep_alive.tick() => {
-                if last_outbound.elapsed() >= Duration::from_secs(KEEPALIVE_INTERVAL_SECS) {
+                if last_outbound.elapsed() >= keepalive_interval {
                     if let Err(e) = writer.send(Message::Text(KEEPALIVE_PAYLOAD.into())).await {
                         return DisconnectKind::Disconnected(classify_tungstenite_error(&e));
                     }
@@ -1737,6 +1784,7 @@ mod tests {
             &clearing,
             24000,
             crate::asr::ProviderContentEgressPolicy::block("local_only"),
+            Duration::from_secs(KEEPALIVE_INTERVAL_SECS),
         )
         .await;
         assert!(
@@ -2021,18 +2069,17 @@ mod tests {
             let _ = ws.close(None).await;
         });
 
-        let session = AuraSession::start_with_url(url, "test-key".into(), TtsConfig::default())
-            .await
-            .expect("connect");
+        let session = AuraSession::start_with_url_and_keepalive(
+            url,
+            "test-key".into(),
+            TtsConfig::default(),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect("connect");
 
-        // Wait for the first KeepAlive frame with a 20s ceiling. recv() yields
-        // properly to the runtime so the session task gets scheduled to fire
-        // its 8s interval — try_recv() in a sleep loop doesn't. The original
-        // 12s budget proved too tight on slower runners (macOS Blacksmith
-        // ate ~4s on session setup, leaving ~4s after keepalive fires —
-        // racy). 20s gives ~10s of headroom after the 8s keepalive timer.
         let mut found = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(remaining, frame_rx.recv()).await {

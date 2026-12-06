@@ -1,0 +1,31 @@
+# cargo-nextest configuration for the src-tauri workspace (#732).
+#
+# nextest runs every Rust test in its own OS process, which eliminates the
+# process-global env-var (HOME / AUDIOGRAPH_DATA_DIR) and static-mutex
+# collisions that previously forced `cargo test -- --test-threads=1`.
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'test(provider_deferred_registered_ipc_matrix)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[profile.ci]
+# Match `cargo test` failure reporting: collect every failure in one pass,
+# never hide flakes with retries, and surface slow tests in the summary so
+# regressions in wall-clock sleep/timeout tests are immediately visible.
+fail-fast = false
+retries = 0
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+# `provider_deferred_registered_ipc_matrix` spawns an isolated Wry WebView
+# child process with an internal 180s deadline (src-tauri/src/commands.rs).
+# Give nextest a 240s ceiling so a slow-but-valid WebView startup is not
+# terminated before the test's own watchdog fires.
+[[profile.ci.overrides]]
+filter = 'test(provider_deferred_registered_ipc_matrix)'
+slow-timeout = { period = "60s", terminate-after = 4 }

@@ -45,7 +45,7 @@ env:
 jobs:
   live-provider-smoke:
     name: Live Deepgram + OpenRouter smoke (Blacksmith Linux) — Tier C, not a PR gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-4vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-4vcpu-ubuntu-2404' }}
     # In-workflow ref guard, IN ADDITION TO (not instead of) the
     # `real-key-testing` Environment's own deployment-branch policy below.
     # That repo-settings policy is a precondition this YAML cannot verify or
