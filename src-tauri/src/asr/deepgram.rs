@@ -5015,7 +5015,14 @@ mod tests {
         let (event_tx, events) = crossbeam_channel::unbounded();
         let signal = Arc::new(AsrSessionStop::default());
         let pending = Arc::new(std::sync::atomic::AtomicUsize::new(1));
-        let setup_timeout = Duration::from_millis(150);
+        // Keep the full production setup timeout when testing Stop interruption
+        // so a regression that stops observing the stop latch still trips the
+        // 4s watchdog instead of passing via the shortened setup timeout.
+        let setup_timeout = if stop {
+            super::super::SESSION_SETUP_TIMEOUT
+        } else {
+            Duration::from_millis(150)
+        };
         super::super::with_test_session_setup_timeout(setup_timeout, async move {
             let session = session_task_with_backoff(
                 DeepgramSessionCtx {

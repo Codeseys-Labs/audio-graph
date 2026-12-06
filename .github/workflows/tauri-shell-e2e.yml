@@ -34,8 +34,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Isolate scheduled Flex runs (which can queue up to 24h) from push
+  # cancellation so a push to master never cancels a queued nightly run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -47,10 +49,15 @@ env:
 jobs:
   # ── Fast path filter + flex-runner selector (#731) ──────────────────
   # Skip 3-OS E2E builds on pushes to master that touch only docs/scripts/
-  # unrelated files. Always runs on schedule and workflow_dispatch, and fails
-  # safe to true if git diff cannot resolve the prior commit.
+  # unrelated files since the last successful push run (so a docs push that
+  # cancels an in-flight app push still evaluates the app changes). Always
+  # runs on schedule and workflow_dispatch, and fails safe to true if git
+  # diff cannot resolve the baseline commit.
   preflight:
     name: Preflight (E2E path filter)
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ github.event_name == 'schedule' && 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     outputs:
@@ -64,10 +71,17 @@ jobs:
       - name: Classify E2E-relevant changes and emit runner matrix
         id: classify
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           flex=""
-          if [ "${{ github.event_name }}" = "schedule" ]; then
+          if [ "$EVENT_NAME" = "schedule" ]; then
             flex=";scheduling=flex"
           fi
           matrix_json=$(jq -cn --arg flex "$flex" '{
@@ -79,22 +93,26 @@ jobs:
           }')
           echo "matrix=${matrix_json}" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ github.event_name }}" != "push" ]; then
+          if [ "$EVENT_NAME" != "push" ]; then
             echo "run_e2e=true" >> "$GITHUB_OUTPUT"
-            echo "${{ github.event_name }}: running Tauri shell E2E"
+            echo "${EVENT_NAME}: running Tauri shell E2E"
             exit 0
           fi
 
-          before="${{ github.event.before }}"
-          after="${{ github.event.after }}"
-          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+          # Compare against the last successful push run on this branch so a
+          # docs-only push cancelling an in-flight app push never drops E2E.
+          baseline="$(
+            gh api "repos/${REPO}/actions/workflows/tauri-shell-e2e.yml/runs?event=push&branch=${REF_NAME}&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null || true
+          )"
+          if [ -z "$baseline" ] || [ "$baseline" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${baseline}^{commit}" 2>/dev/null; then
             echo "run_e2e=true" >> "$GITHUB_OUTPUT"
-            echo "no usable before-SHA: running Tauri shell E2E (fail-safe)"
+            echo "no usable last-green push baseline: running Tauri shell E2E (fail-safe)"
             exit 0
           fi
 
-          changed="$(git diff --name-only "${before}" "${after}")"
+          changed="$(git diff --no-renames --name-only "${baseline}" "${PUSH_AFTER}")"
           e2e_re='^(src/|src-tauri/|e2e/|index\.html$|package\.json$|bun\.lock$|vite\.config\.|tsconfig\.|\.github/workflows/tauri-shell-e2e\.yml$)'
           run_e2e="false"
           while IFS= read -r path; do
@@ -105,7 +123,7 @@ jobs:
             fi
           done <<< "$changed"
           echo "run_e2e=${run_e2e}" >> "$GITHUB_OUTPUT"
-          echo "push E2E classification: run_e2e=${run_e2e}"
+          echo "push E2E classification (${baseline}..${PUSH_AFTER}): run_e2e=${run_e2e}"
 
   # ── Build the app-under-test once per OS ────────────────────────────
   # Cloud profile (no local-ml compile cost) + the `wdio-e2e` Cargo feature,
