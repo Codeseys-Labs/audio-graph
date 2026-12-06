@@ -1018,8 +1018,6 @@ flowchart TD
     DERIVED --> LGRAPH["graphs/&lt;id&gt;.json<br/>legacy mutable graph"]
     DERIVED --> SCHED["projections/&lt;id&gt;.scheduler_queue.json"]
     DERIVED --> AUX["usage / live_assist / crashes"]
-
-    OPTIONAL["SurrealDB Mem (kv-mem) experiment<br/>partial adapter; feature-gated tests only"] -.->|"not runtime authority"| CANON
 ```
 
 ADR-0027 makes the versioned session files the only canonical MVP store.

@@ -5754,6 +5754,7 @@ mod tests {
             .body(())
             .expect("build request");
 
+        crate::ws_request::ensure_rustls_crypto_provider();
         match tokio_tungstenite::connect_async(request).await {
             Ok((mut ws, _response)) => {
                 // Successful 101 upgrade. Close politely so we don't leak the
