@@ -1399,8 +1399,8 @@ mod tests {
     /// #613, the re-check table: the token line's counts never change which
     /// replies this client accepts. Each row is answered as `master` answers
     /// it (one request, the same reply or error, the same total); the counts
-    /// come from the second read, last occurrence first, unknown where it
-    /// cannot parse the body.
+    /// come from the second read: a repeated member at its last occurrence,
+    /// all unknown where that read cannot parse the body.
     #[test]
     fn the_token_line_never_changes_which_replies_are_accepted() {
         use crate::llm::route::ReportedTokenUsage;
