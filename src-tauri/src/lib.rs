@@ -52,6 +52,7 @@ pub mod fs_util;
 pub mod gemini;
 pub mod graph;
 pub mod identity;
+mod layout_marker;
 pub mod llm;
 pub mod logging;
 pub mod models;
@@ -477,7 +478,9 @@ fn register_global_capture_shortcut(
 }
 
 /// Initialize and run the Tauri application.
-pub fn run() {
+pub fn run() -> Result<(), storage_roots::StorageRootError> {
+    // Check before even the crash hook and file logger can touch this install.
+    storage_roots::data_root()?;
     // Install the global panic hook before anything else so panics during
     // Tauri startup (builder, state init, plugin load) get captured too.
     crash_handler::install();
@@ -733,6 +736,7 @@ pub fn run() {
             tauri::RunEvent::Exit => graceful_shutdown(&shutdown),
             _ => {}
         });
+    Ok(())
 }
 
 pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync

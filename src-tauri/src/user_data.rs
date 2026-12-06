@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub use crate::storage_roots::DATA_DIR_ENV;
 
-fn ensure_dir(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn ensure_dir(path: PathBuf) -> Result<PathBuf, String> {
     fs::create_dir_all(&path).map_err(|e| format!("create {}: {}", path.display(), e))?;
     Ok(path)
 }
@@ -79,7 +79,8 @@ pub fn notes_dir() -> Result<PathBuf, String> {
 }
 
 pub fn usage_dir() -> Result<PathBuf, String> {
-    ensure_dir(data_root()?.join("usage"))
+    let path = resolve_data_root()?.join("usage");
+    ensure_dir(path).map_err(|_| "usage directory unavailable".to_owned())
 }
 
 pub fn crashes_dir() -> Result<PathBuf, String> {

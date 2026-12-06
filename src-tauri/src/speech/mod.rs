@@ -3376,6 +3376,7 @@ fn transcript_saving_failure(
         Error::QueueFull
         | Error::UncommittedAttempt
         | Error::UnsupportedRepository
+        | Error::StorageRoot(_)
         | Error::SessionFloorUnavailable
         | Error::InvalidHistory
         | Error::Qualification(_)

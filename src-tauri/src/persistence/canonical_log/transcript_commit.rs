@@ -42,6 +42,7 @@ pub enum TranscriptCommitError {
     UncommittedAttempt,
     UnsupportedRepository,
     InvalidAddress,
+    StorageRoot(crate::storage_roots::StorageRootError),
     SessionFloorUnavailable,
     InvalidHistory,
     LiveHeadChanged,
@@ -80,6 +81,15 @@ impl TranscriptCommitError {
         kind == io::ErrorKind::StorageFull
             || code
                 .is_some_and(|n| crate::events::is_storage_full(&io::Error::from_raw_os_error(n)))
+    }
+}
+
+impl From<TranscriptCommitError> for String {
+    fn from(error: TranscriptCommitError) -> Self {
+        match error {
+            TranscriptCommitError::StorageRoot(error) => error.to_string(),
+            error => format!("{error:?}"),
+        }
     }
 }
 
@@ -1440,6 +1450,7 @@ impl<E: CommitPayload> PreparedStorage<E> {
         {
             return Err(TranscriptCommitError::InvalidAddress);
         }
+        crate::layout_marker::read_version(root).map_err(TranscriptCommitError::StorageRoot)?;
         fs::create_dir_all(root).map_err(|e| io_failure(CanonicalAppendPhase::Write, e))?;
         // Preserve the configured spelling for qualification (including SUBST)
         // and bind all later floor/stream operations to the resolved directory.
