@@ -19107,6 +19107,11 @@ mod tests_status {
             *app.transcript_ledger.lock().unwrap(),
             TranscriptLedger::replay(&session, disk).unwrap()
         );
+        // Observing the turn confirms publication. Its follow-up jobs can still own
+        // the session, so let them finish before checking the status and rotating.
+        wait_until("superseding revision follow-up jobs", || {
+            ctx.workers.pending() == 0
+        });
         assert_eq!(status(), (None, refuse_newer));
         if refuse_newer {
             assert!(matches!(
