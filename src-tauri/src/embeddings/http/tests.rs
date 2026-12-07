@@ -21,30 +21,33 @@ fn make_provider_in(
 ) -> EmbeddingHttpProvider {
     let route = EMBEDDING_ROUTES.iter().find(|r| r.kind == kind).unwrap();
     let resolved = resolve_route(route.id.0, EmbeddingScope::Session, privacy, true).unwrap();
-    EmbeddingHttpProvider::new(
-        resolved,
-        EmbeddingHttpConfig {
-            base_url,
-            content_policy: policy,
-            credential: Some(Zeroizing::new("fixture-token".into())),
-            prefixes: EmbeddingPrefixes {
-                query: "query: ".into(),
-                document: "document: ".into(),
-                ..Default::default()
-            },
-            spec: EmbeddingModelSpec {
-                model_id: "fixture-model".into(),
-                model_pin_digest: None,
-                dimensions: 2,
-                max_input_tokens: 128,
-                max_batch_size: 8,
-                metric: DistanceMetric::Cosine,
-                l2_normalized: false,
-                supported_matryoshka_dims: None,
-            },
+    EmbeddingHttpProvider::new(resolved, fixture_config(base_url, policy)).unwrap()
+}
+
+fn fixture_config(
+    base_url: String,
+    content_policy: ProviderContentEgressPolicy,
+) -> EmbeddingHttpConfig {
+    EmbeddingHttpConfig {
+        base_url,
+        content_policy,
+        credential: Some(Zeroizing::new("fixture-token".into())),
+        prefixes: EmbeddingPrefixes {
+            query: "query: ".into(),
+            document: "document: ".into(),
+            ..Default::default()
         },
-    )
-    .unwrap()
+        spec: EmbeddingModelSpec {
+            model_id: "fixture-model".into(),
+            model_pin_digest: None,
+            dimensions: 2,
+            max_input_tokens: 128,
+            max_batch_size: 8,
+            metric: DistanceMetric::Cosine,
+            l2_normalized: false,
+            supported_matryoshka_dims: None,
+        },
+    }
 }
 
 fn request(provider: &EmbeddingHttpProvider) -> EmbeddingRequest {
@@ -263,6 +266,126 @@ async fn a_refused_answer_records_what_was_sent_and_why_it_failed() {
 }
 
 #[tokio::test]
+async fn invalid_bearer_records_no_transfer() {
+    let (listener, base) = fixture().await;
+    let route = resolve_route(
+        "route.embedding.ollama_loopback",
+        EmbeddingScope::Session,
+        PrivacyMode::LocalOnly,
+        true,
+    )
+    .unwrap();
+    let config = EmbeddingHttpConfig {
+        credential: Some(Zeroizing::new("fixture\ntoken".into())),
+        ..fixture_config(base, ProviderContentEgressPolicy::allow("local_only"))
+    };
+    let provider = EmbeddingHttpProvider::new(route, config).unwrap();
+    let err = provider
+        .embed(
+            request_under("local_only", &provider),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("invalid bearer must fail");
+    assert!(err.receipt.data_classes.is_empty());
+    assert_eq!(
+        err.receipt.terminal_diagnostic,
+        Some(failure(RuntimeErrorCode::InvalidConfiguration))
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn refused_connection_records_attempted_source_classes() {
+    // Keep the port bound without listening, so another test cannot claim it.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let provider = make_provider(
+        EmbeddingRouteKind::VllmLoopback,
+        format!("http://{}/v1", socket.local_addr().unwrap()),
+        ProviderContentEgressPolicy::allow("local_only"),
+    );
+    let err = provider
+        .embed(
+            request_under("local_only", &provider),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("closed port must fail");
+    assert_eq!(err.receipt.data_classes, vec![DataClass::TranscriptText]);
+    assert_eq!(
+        err.receipt.terminal_diagnostic,
+        Some(failure(RuntimeErrorCode::NetworkUnreachable))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_after_request_delivery_records_attempted_source_classes() {
+    let (listener, base) = fixture().await;
+    let provider = make_provider(
+        EmbeddingRouteKind::OllamaLoopback,
+        base,
+        ProviderContentEgressPolicy::allow("local_only"),
+    );
+    let cancel = CancellationToken::new();
+    let embed = provider.embed(request_under("local_only", &provider), cancel.clone());
+    tokio::pin!(embed);
+    let receive_request = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        socket
+    };
+    // Keep the connection open without replying while cancelling the client.
+    let _socket = tokio::select! {
+        _ = &mut embed => panic!("embedding returned before cancellation"),
+        socket = tokio::time::timeout(Duration::from_secs(5), receive_request) => socket.unwrap(),
+    };
+    cancel.cancel();
+    let err = embed.await.err().expect("in-flight call must be cancelled");
+    assert_eq!(err.receipt.data_classes, vec![DataClass::TranscriptText]);
+    assert_eq!(
+        err.receipt.terminal_diagnostic,
+        Some(failure(RuntimeErrorCode::Cancelled))
+    );
+}
+
+#[tokio::test]
+async fn cloud_probe_rechecks_current_session_mode_before_connecting() {
+    let (listener, base) = fixture().await;
+    let provider = make_provider(
+        EmbeddingRouteKind::OpenAiCompatible,
+        base.replacen("http:", "https:", 1),
+        ProviderContentEgressPolicy::allow("byok_cloud"),
+    );
+    for mode in [
+        PrivacyMode::LocalOnly,
+        PrivacyMode::CloudDisabledReadinessOnly,
+        PrivacyMode::OrgSync,
+    ] {
+        tokio::select! {
+            biased;
+            connection = listener.accept() => panic!("cloud probe connected under {mode:?}: {connection:?}"),
+            result = provider.probe(mode, CancellationToken::new()) => {
+                let RuntimeDiagnostic::Runtime(diagnostic) = result.unwrap_err() else { panic!("expected policy diagnostic") };
+                assert_eq!(diagnostic.code, RuntimeErrorCode::PolicyBlocked);
+                assert_eq!(diagnostic.context.operation, RuntimeOperation::ProviderReadiness);
+            }
+        }
+    }
+    // The same instance can start a connection when the caller switches back to BYOK.
+    tokio::select! {
+        result = provider.probe(PrivacyMode::ByokCloud, CancellationToken::new()) => panic!("probe returned before its TLS handshake: {result:?}"),
+        socket = tokio::time::timeout(Duration::from_secs(5), listener.accept()) => { socket.unwrap().unwrap(); }
+    }
+}
+
+#[tokio::test]
 async fn a_dispatch_cancelled_before_it_starts_sends_nothing() {
     let (listener, base) = fixture().await;
     let provider = make_provider(
@@ -301,7 +424,7 @@ async fn readiness_uses_auth_only_get_even_when_content_is_blocked() {
     let server = tokio::spawn(serve(listener, "{}"));
     assert!(
         provider
-            .probe(CancellationToken::new())
+            .probe(PrivacyMode::LocalOnly, CancellationToken::new())
             .await
             .unwrap()
             .healthy

@@ -2,6 +2,7 @@
 use audio_graph_provider_contract::embeddings::{DistanceMetric, diagnostic};
 use audio_graph_provider_contract::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingRouteKind {
@@ -154,14 +155,57 @@ impl ResolvedEmbeddingRoute {
     }
 }
 
-/// Identity of a rebuildable vector space (ADR-0029). A caller without a
-/// verified model pin cannot construct a meaningful persistent index key.
+/// Identity of a rebuildable vector space (ADR-0029).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EmbeddingIndexKey {
-    pub route_id: String,
-    pub model_pin_digest: String,
-    pub dimensions: usize,
-    pub metric: DistanceMetric,
+    route_id: String,
+    model_pin_digest: String,
+    dimensions: usize,
+    metric: DistanceMetric,
+    l2_normalized: bool,
+    configuration_sha256: String,
+}
+
+impl EmbeddingIndexKey {
+    pub(super) fn for_http(
+        route: &EmbeddingRoute,
+        embeddings_url: &url::Url,
+        config: &super::http::EmbeddingHttpConfig,
+        verified_served_pin: &[u8; 32],
+        requested_dimensions: Option<usize>,
+    ) -> Option<Self> {
+        let spec = &config.spec;
+        let model_pin_digest = hex::encode(verified_served_pin);
+        let configured_pin = spec.model_pin_digest.as_deref()?;
+        let dimensions = requested_dimensions.unwrap_or(spec.dimensions);
+        if !configured_pin.eq_ignore_ascii_case(&model_pin_digest)
+            || !spec.supports_dimensions(dimensions)
+        {
+            return None;
+        }
+
+        let mut hash = Sha256::new();
+        hash.update(b"audio-graph.embedding.http.v1\0");
+        for field in [
+            embeddings_url.as_str(),
+            &spec.model_id,
+            &config.prefixes.document,
+            &config.prefixes.query,
+            &config.prefixes.graph_entity,
+            &config.prefixes.note_section,
+        ] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        Some(Self {
+            route_id: route.id.0.into(),
+            model_pin_digest,
+            dimensions,
+            metric: spec.metric,
+            l2_normalized: spec.l2_normalized,
+            configuration_sha256: hex::encode(hash.finalize()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -358,33 +402,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_vector_space_axis_changes_the_index_key() {
-        let base = EmbeddingIndexKey {
-            route_id: "route.embedding.ollama_loopback".into(),
-            model_pin_digest: "pin-a".into(),
-            dimensions: 768,
-            metric: DistanceMetric::Cosine,
+    const PIN: [u8; 32] = [0xab; 32];
+    const OLLAMA: &str = "route.embedding.ollama_loopback";
+
+    fn provider_for_index(
+        route_id: &str,
+        configure: impl FnOnce(&mut crate::embeddings::EmbeddingHttpConfig),
+    ) -> crate::embeddings::EmbeddingHttpProvider {
+        use crate::embeddings::{EmbeddingHttpConfig, EmbeddingHttpProvider};
+        use audio_graph_provider_contract::embeddings::EmbeddingModelSpec;
+
+        let mut config = EmbeddingHttpConfig {
+            base_url: "http://127.0.0.1:8080/private-fixture/v1".into(),
+            spec: EmbeddingModelSpec {
+                model_id: "fixture-model".into(),
+                model_pin_digest: Some(hex::encode(PIN)),
+                dimensions: 768,
+                max_input_tokens: 128,
+                max_batch_size: 1,
+                metric: DistanceMetric::Cosine,
+                l2_normalized: false,
+                supported_matryoshka_dims: Some(vec![384]),
+            },
+            credential: None,
+            prefixes: Default::default(),
+            content_policy: ProviderContentEgressPolicy::allow("local_only"),
         };
-        let variations = [
-            EmbeddingIndexKey {
-                route_id: "route.embedding.vllm_loopback".into(),
-                ..base.clone()
-            },
-            EmbeddingIndexKey {
-                model_pin_digest: "pin-b".into(),
-                ..base.clone()
-            },
-            EmbeddingIndexKey {
-                dimensions: 384,
-                ..base.clone()
-            },
-            EmbeddingIndexKey {
-                metric: DistanceMetric::DotProduct,
-                ..base.clone()
-            },
-        ];
-        let keys: HashSet<_> = std::iter::once(base).chain(variations).collect();
-        assert_eq!(keys.len(), 5);
+        configure(&mut config);
+        let route = resolve_route(
+            route_id,
+            EmbeddingScope::Session,
+            PrivacyMode::LocalOnly,
+            true,
+        )
+        .unwrap();
+        EmbeddingHttpProvider::new(route, config).unwrap()
+    }
+
+    #[test]
+    fn http_index_key_tracks_the_provider_configuration_used_for_embedding() {
+        let key = |edit: fn(&mut crate::embeddings::EmbeddingHttpConfig)| {
+            provider_for_index(OLLAMA, edit)
+                .index_key(&PIN, None)
+                .unwrap()
+        };
+        let provider = provider_for_index(OLLAMA, |_| {});
+        let base = provider.index_key(&PIN, None).unwrap();
+        assert_eq!(base, provider.index_key(&PIN, Some(768)).unwrap());
+        assert_ne!(base, provider.index_key(&PIN, Some(384)).unwrap());
+        assert_ne!(
+            base,
+            provider_for_index("route.embedding.vllm_loopback", |_| {})
+                .index_key(&PIN, None)
+                .unwrap()
+        );
+
+        for changed in [
+            key(|c| c.base_url.push_str("/other")),
+            key(|c| c.base_url = c.base_url.replace(":8080", ":8081")),
+            key(|c| c.spec.model_id.push('2')),
+            key(|c| c.spec.metric = DistanceMetric::DotProduct),
+            key(|c| c.spec.l2_normalized = true),
+            key(|c| c.prefixes.document.push('x')),
+            key(|c| c.prefixes.query.push('x')),
+            key(|c| c.prefixes.graph_entity.push('x')),
+            key(|c| c.prefixes.note_section.push('x')),
+        ] {
+            assert_ne!(base, changed);
+        }
+        assert_ne!(
+            key(|c| c.prefixes.query.push('x')),
+            key(|c| c.prefixes.document.push('x'))
+        );
+        assert_eq!(
+            base,
+            key(|c| {
+                c.base_url.push('/');
+                c.credential = Some(zeroize::Zeroizing::new("rotated-token".into()));
+            })
+        );
+        let prefixed = key(|c| c.prefixes.query.push_str("private-query-prefix"));
+        let manifest = serde_json::to_string(&prefixed).unwrap();
+        for raw_value in ["private-fixture", "fixture-model", "private-query-prefix"] {
+            assert!(!manifest.contains(raw_value));
+        }
+    }
+
+    #[test]
+    fn http_index_key_requires_matching_pin_and_supported_dimensions() {
+        let provider = provider_for_index(OLLAMA, |_| {});
+        assert!(provider.index_key(&[0xcd; 32], None).is_none());
+        assert!(provider.index_key(&PIN, Some(383)).is_none());
+        let unpinned = provider_for_index(OLLAMA, |c| c.spec.model_pin_digest = None);
+        assert!(unpinned.index_key(&PIN, None).is_none());
+        let other_pin = [0xcd; 32];
+        let other = provider_for_index(OLLAMA, |c| {
+            c.spec.model_pin_digest = Some(hex::encode(other_pin));
+        });
+        assert_ne!(
+            provider.index_key(&PIN, None).unwrap(),
+            other.index_key(&other_pin, None).unwrap()
+        );
     }
 }

@@ -279,11 +279,13 @@ pub struct HealthProbeOutcome {
 
 /// Readiness probe that must never transmit audio, transcripts, prompts,
 /// notes, graph context, or embedding inputs.
+/// Callers supply the current session mode on each probe.
 #[async_trait]
 pub trait ProviderHealthProbe: Send + Sync {
     fn provider_id(&self) -> ProviderId;
     async fn probe(
         &self,
+        privacy_mode: PrivacyMode,
         cancel: CancellationToken,
     ) -> Result<HealthProbeOutcome, RuntimeDiagnostic>;
 }

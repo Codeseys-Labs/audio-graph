@@ -93,13 +93,18 @@ export const GENERATED_PROVIDER_REGISTRY = [
         "transcript_text",
         "prompt_text",
         "notes",
-        "graph_context"
+        "graph_context",
+        "provider_configuration",
+        "credential_auth"
       ],
       "data_classes_returned": [
         "embeddings",
         "usage_metadata"
       ],
-      "health_check_data_classes": [],
+      "health_check_data_classes": [
+        "credential_auth",
+        "provider_configuration"
+      ],
       "cloud_transfer_acknowledgement_required": true,
       "retention_policy": "unknown",
       "training_policy": "unknown",
@@ -141,13 +146,18 @@ export const GENERATED_PROVIDER_REGISTRY = [
         "transcript_text",
         "prompt_text",
         "notes",
-        "graph_context"
+        "graph_context",
+        "provider_configuration",
+        "credential_auth"
       ],
       "data_classes_returned": [
         "embeddings",
         "usage_metadata"
       ],
-      "health_check_data_classes": [],
+      "health_check_data_classes": [
+        "credential_auth",
+        "provider_configuration"
+      ],
       "cloud_transfer_acknowledgement_required": true,
       "retention_policy": "unknown",
       "training_policy": "unknown",
@@ -198,13 +208,18 @@ export const GENERATED_PROVIDER_REGISTRY = [
         "transcript_text",
         "prompt_text",
         "notes",
-        "graph_context"
+        "graph_context",
+        "provider_configuration",
+        "credential_auth"
       ],
       "data_classes_returned": [
         "embeddings",
         "usage_metadata"
       ],
-      "health_check_data_classes": [],
+      "health_check_data_classes": [
+        "credential_auth",
+        "provider_configuration"
+      ],
       "cloud_transfer_acknowledgement_required": true,
       "retention_policy": "unknown",
       "training_policy": "unknown",

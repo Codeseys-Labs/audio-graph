@@ -754,7 +754,13 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
 
       const hasProviderProbe =
         provider.health_check_command !== undefined ||
-        provider.model_catalog_command !== undefined;
+        provider.model_catalog_command !== undefined ||
+        // The embedding adapters probe /models internally.
+        [
+          "embedding.ollama_loopback",
+          "embedding.vllm_loopback",
+          "embedding.openai_compatible",
+        ].includes(provider.id);
       if (provider.transport !== "local") {
         expect(provider.privacy.health_check_data_classes).toEqual(
           hasProviderProbe ? ["credential_auth", "provider_configuration"] : [],
