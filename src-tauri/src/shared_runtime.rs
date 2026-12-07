@@ -1,4 +1,5 @@
-//! The one Tokio runtime the streaming sessions run on (#717).
+//! The one Tokio runtime the streaming sessions and the HTTP clients run on
+//! (#717).
 //!
 //! The streaming clients (`asr::{deepgram, soniox, assemblyai,
 //! openai_realtime, aws_transcribe}`, `gemini`, `openai_realtime`) build no
@@ -39,6 +40,18 @@ pub(crate) const CANCEL_SETTLE: Duration = Duration::from_millis(100);
 /// there instead.
 pub(crate) fn handle() -> tokio::runtime::Handle {
     tauri::async_runtime::handle().inner().clone()
+}
+
+/// Wait on a plain OS thread for `future`, run on the shared runtime.
+///
+/// For a synchronous caller of an async HTTP request (#717 part 2): a
+/// dedicated OS thread or Rayon worker. The
+/// future is polled on the calling thread, so what it records in a
+/// thread-local (`llm::http_diag::wire_attempts`) is seen by that thread;
+/// the tasks it spawns (a connection's driver) go to the shared runtime.
+/// Panics if called from async code, as [`handle`] says: await there.
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    handle().block_on(future)
 }
 
 /// How a close ended.

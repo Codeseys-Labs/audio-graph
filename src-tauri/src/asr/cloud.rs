@@ -161,20 +161,35 @@ fn encode_wav(
     crate::audio::wav_io::encode_samples(pcm, sample_rate, channels)
 }
 
+/// How long the upload may wait for the response headers, and then, once
+/// more, for the response body: the blocking client's 30 s, which it gave
+/// each of the two waits.
+const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Transcribe a speech segment using an OpenAI-compatible STT API.
 ///
 /// Works with: OpenAI Whisper API, Groq, Together AI, Deepgram (REST),
 /// and any provider that implements the `/v1/audio/transcriptions` endpoint.
 ///
-/// NOTE: This call blocks the calling thread for the full round-trip to the
-/// API (typically 0.5–5s depending on provider and audio length). Callers
-/// that dispatch segments at real-time rates should budget for this latency
-/// (the upstream `AccumulatedSegment` channel capacity must absorb the
+/// NOTE: The returned future takes the full round-trip to the API (typically
+/// 0.5–5s depending on provider and audio length). The `cloud-asr-worker`
+/// thread waits for it on the shared runtime, one segment at a time, so
+/// callers that dispatch segments at real-time rates should budget for this
+/// latency (the upstream `AccumulatedSegment` channel capacity must absorb the
 /// in-flight segment plus any queued segments produced while the HTTP call
 /// is in flight).
-pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
+pub async fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
     config: &C,
     segment: &SpeechSegment,
+) -> Result<CloudTranscription, RuntimeDiagnostic> {
+    transcribe_segment_within(config, segment, UPLOAD_TIMEOUT).await
+}
+
+/// [`transcribe_segment`], with `timeout` for each of its two waits.
+async fn transcribe_segment_within<C: CloudAsrRequestConfig + ?Sized>(
+    config: &C,
+    segment: &SpeechSegment,
+    timeout: std::time::Duration,
 ) -> Result<CloudTranscription, RuntimeDiagnostic> {
     let ctx = RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
         .with_transport(RuntimeTransport::Http);
@@ -196,53 +211,54 @@ pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
         config.endpoint().trim_end_matches('/')
     );
 
-    let part = reqwest::blocking::multipart::Part::bytes(wav_bytes)
+    let part = reqwest::multipart::Part::bytes(wav_bytes)
         .file_name("audio.wav")
         .mime_str("audio/wav")
         .map_err(|_| RuntimeDiagnostic::internal(ctx))?;
 
-    let form = reqwest::blocking::multipart::Form::new()
+    let form = reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", config.model().to_string())
         .text("response_format", "verbose_json")
         .text("language", config.language().to_string());
 
     let credential_sent = !config.api_key().is_empty();
-    let mut client = reqwest::blocking::Client::builder();
-    if credential_sent {
-        let origin = reqwest::Url::parse(&url)
-            .map_err(|_| RuntimeErrorDiagnostic::invalid_configuration(ctx))?
-            .origin();
-        client = client.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.url().origin() != origin {
-                attempt.stop()
-            } else {
-                reqwest::redirect::Policy::default().redirect(attempt)
-            }
-        }));
-    }
-    let client = client
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|_| RuntimeDiagnostic::internal(ctx))?;
+    // With a key, a redirect to another origin is not followed.
+    let credential_origin = if credential_sent {
+        Some(
+            reqwest::Url::parse(&url)
+                .map_err(|_| RuntimeErrorDiagnostic::invalid_configuration(ctx))?
+                .origin(),
+        )
+    } else {
+        None
+    };
+    let client = crate::http_client::build(crate::http_client::ClientSpec::CloudAsrUpload {
+        credential_origin,
+    })
+    .map_err(|_| RuntimeDiagnostic::internal(ctx))?;
 
     let mut request = client.post(&url).multipart(form);
     if credential_sent {
         request = request.bearer_auth(config.api_key());
     }
 
-    let response = request.send().map_err(|error| {
-        if error.is_builder() {
-            RuntimeErrorDiagnostic::invalid_configuration(ctx).into()
-        } else {
-            let code = if error.is_timeout() {
-                RuntimeErrorCode::Timeout
+    let timed_out = || super::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http);
+    let response = tokio::time::timeout(timeout, request.send())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| {
+            if error.is_builder() {
+                RuntimeErrorDiagnostic::invalid_configuration(ctx).into()
             } else {
-                RuntimeErrorCode::NetworkUnreachable
-            };
-            super::asr_diagnostic(code, RuntimeTransport::Http)
-        }
-    })?;
+                let code = if error.is_timeout() {
+                    RuntimeErrorCode::Timeout
+                } else {
+                    RuntimeErrorCode::NetworkUnreachable
+                };
+                super::asr_diagnostic(code, RuntimeTransport::Http)
+            }
+        })?;
     let status = response.status();
     if !status.is_success() {
         crate::analytics::capture_diagnostic(crate::analytics::DiagEvent {
@@ -261,19 +277,22 @@ pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
         )
         .into());
     }
-    let whisper_resp: WhisperResponse = response.json().map_err(|error| {
-        if error.is_timeout() {
-            super::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http)
-        } else {
-            RuntimeErrorDiagnostic::new(
-                RuntimeErrorCode::InvalidResponse,
-                true,
-                RuntimeSafeRecoveryAction::Retry,
-                ctx,
-            )
-            .into()
-        }
-    })?;
+    let whisper_resp: WhisperResponse = tokio::time::timeout(timeout, response.json())
+        .await
+        .map_err(|_| timed_out())?
+        .map_err(|error| {
+            if error.is_timeout() {
+                super::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http)
+            } else {
+                RuntimeErrorDiagnostic::new(
+                    RuntimeErrorCode::InvalidResponse,
+                    true,
+                    RuntimeSafeRecoveryAction::Retry,
+                    ctx,
+                )
+                .into()
+            }
+        })?;
     if call_start.elapsed() > std::time::Duration::from_secs(2) {
         log::warn!("Cloud ASR: slow API response");
     } else {
@@ -674,7 +693,8 @@ mod tests {
         let config = test_config();
         let segment = speech_segment(vec![0.5, -0.25]);
 
-        let error = transcribe_segment(&config, &segment).unwrap_err();
+        let error =
+            crate::shared_runtime::block_on(transcribe_segment(&config, &segment)).unwrap_err();
 
         assert_eq!(
             error,
@@ -688,7 +708,8 @@ mod tests {
             .with_content_egress_policy(ProviderContentEgressPolicy::block("local_only"));
         let segment = speech_segment(vec![0.5, -0.25]);
 
-        let error = transcribe_segment(&config, &segment).unwrap_err();
+        let error =
+            crate::shared_runtime::block_on(transcribe_segment(&config, &segment)).unwrap_err();
 
         assert_eq!(
             error,
@@ -702,7 +723,8 @@ mod tests {
             .with_content_egress_policy(ProviderContentEgressPolicy::block("local_only"));
         let segment = speech_segment(vec![0.5, -0.25]);
 
-        let error = transcribe_segment(&config, &segment).unwrap_err();
+        let error =
+            crate::shared_runtime::block_on(transcribe_segment(&config, &segment)).unwrap_err();
 
         for forbidden in [
             "private cloud test credential",
@@ -786,7 +808,11 @@ mod tests {
                 write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             });
             let config = config.with_content_egress_policy(ProviderContentEgressPolicy::allow());
-            let diagnostic = transcribe_segment(&config, &speech_segment(vec![0.5])).unwrap_err();
+            let diagnostic = crate::shared_runtime::block_on(transcribe_segment(
+                &config,
+                &speech_segment(vec![0.5]),
+            ))
+            .unwrap_err();
             worker.join().unwrap();
             let mut ctx = RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
                 .with_transport(RuntimeTransport::Http);
@@ -817,7 +843,11 @@ mod tests {
             config.endpoint = format!("{origin}/{route}");
             let config = config.with_content_egress_policy(ProviderContentEgressPolicy::allow());
             let client = std::thread::spawn(move || {
-                transcribe_segment(&config, &speech_segment(vec![0.5])).unwrap_err()
+                crate::shared_runtime::block_on(transcribe_segment(
+                    &config,
+                    &speech_segment(vec![0.5]),
+                ))
+                .unwrap_err()
             });
             let mut requests = Vec::new();
             while !client.is_finished() {
@@ -926,5 +956,76 @@ mod tests {
         let resp: WhisperResponse = serde_json::from_str(&body).expect("parse text-only");
         assert_eq!(resp.text, "just text");
         assert!(resp.segments.is_none());
+    }
+
+    /// Upload one segment to a server that reads the whole request, writes
+    /// `prefix` and then sends nothing more; return what the upload ended
+    /// with and how long it took, failing instead of hanging after 20 s.
+    fn upload_to_a_stalling_server(
+        prefix: &'static str,
+        timeout: Duration,
+    ) -> (Result<CloudTranscription, RuntimeDiagnostic>, Duration) {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut config = test_config();
+        config.endpoint = format!("http://{}", server.local_addr().unwrap());
+        let config = config.with_content_egress_policy(ProviderContentEgressPolicy::allow());
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            receive_request(&mut stream);
+            stream.write_all(prefix.as_bytes()).unwrap();
+            // Held until the client gives up and closes.
+            let _ = stream.read(&mut [0u8; 1]);
+        });
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = crate::shared_runtime::block_on(transcribe_segment_within(
+                &config,
+                &speech_segment(vec![0.5]),
+                timeout,
+            ));
+            let _ = done.send((outcome, started.elapsed()));
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the upload ends at its timeout")
+    }
+
+    /// #717 part 2: no reply at all fails at the timeout, as the blocking
+    /// client's 30 s did, with the same diagnostic (`Timeout`, HTTP).
+    ///
+    /// Control: without the `tokio::time::timeout` around the send the
+    /// async client has no timeout, and this fails at the 20 s guard.
+    #[test]
+    fn an_upload_with_no_reply_fails_at_its_timeout() {
+        let timeout = Duration::from_millis(300);
+        let (outcome, elapsed) = upload_to_a_stalling_server("", timeout);
+        assert_eq!(
+            outcome.unwrap_err(),
+            crate::asr::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http)
+        );
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < timeout * 10, "{elapsed:?}");
+    }
+
+    /// #717 part 2: a reply whose body stops part-way fails at a second wait
+    /// of the same length, as the blocking client's body read did, with the
+    /// same diagnostic.
+    ///
+    /// Control: without the `tokio::time::timeout` around the body read the
+    /// read never ends, and this fails at the 20 s guard.
+    #[test]
+    fn an_upload_whose_reply_stops_part_way_fails_at_its_timeout() {
+        let timeout = Duration::from_millis(300);
+        let (outcome, elapsed) = upload_to_a_stalling_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"text",
+            timeout,
+        );
+        assert_eq!(
+            outcome.unwrap_err(),
+            crate::asr::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http)
+        );
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < timeout * 10, "{elapsed:?}");
     }
 }

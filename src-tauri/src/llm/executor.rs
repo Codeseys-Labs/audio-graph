@@ -1932,7 +1932,13 @@ fn projection_api_dial(
         metered_wire(
             template,
             &requests_sent,
-            || client.chat_completion_with_wire_outcome(prompt_tuples(messages), form),
+            // On the executor's own thread: it waits for the request on the
+            // shared runtime, and sees the attempts it reports.
+            || {
+                crate::shared_runtime::block_on(
+                    client.chat_completion_with_wire_outcome(prompt_tuples(messages), form),
+                )
+            },
             wire_evidence,
         )
     };
@@ -2046,7 +2052,13 @@ fn projection_openrouter_dial(
         metered_wire(
             template,
             &requests_sent,
-            || client.chat_completion_diagnostic(prompt_tuples(messages), form, Some(hint.clone())),
+            || {
+                crate::shared_runtime::block_on(client.chat_completion_diagnostic(
+                    prompt_tuples(messages),
+                    form,
+                    Some(hint.clone()),
+                ))
+            },
             wire_evidence,
         )
     };
@@ -2409,7 +2421,11 @@ fn extract_api(
     match metered_wire(
         &template,
         &|| client.requests_sent(),
-        || client.extract_entities_diagnostic(text, speaker, context),
+        || {
+            crate::shared_runtime::block_on(
+                client.extract_entities_diagnostic(text, speaker, context),
+            )
+        },
         extraction_evidence,
     ) {
         Ok((result, _)) => Some(result),
@@ -2438,7 +2454,11 @@ fn extract_openrouter(
     match metered_wire(
         &template,
         &|| client.requests_sent(),
-        || client.extract_entities_diagnostic(text, speaker, context),
+        || {
+            crate::shared_runtime::block_on(
+                client.extract_entities_diagnostic(text, speaker, context),
+            )
+        },
         extraction_evidence,
     ) {
         Ok((result, _)) => Some(result),
@@ -5848,8 +5868,8 @@ mod tests {
                 let (slot, replacement) = (slot.clone(), replacement.clone());
                 move |index| {
                     if index == 0 {
-                        // Swapped, not dropped: a blocking client cannot be
-                        // dropped on the mock's runtime.
+                        // Swapped, not dropped, as when a `reqwest::blocking`
+                        // client could not be dropped on the mock's runtime.
                         std::mem::swap(
                             &mut *slot.lock().unwrap(),
                             &mut *replacement.lock().unwrap(),
@@ -5912,8 +5932,9 @@ mod tests {
                     let (slot, replacement) = (slot.clone(), replacement.clone());
                     move |index| {
                         if index == 0 {
-                            // Swapped, not dropped: a blocking client cannot
-                            // be dropped on the mock's runtime.
+                            // Swapped, not dropped, as when a
+                            // `reqwest::blocking` client could not be dropped
+                            // on the mock's runtime.
                             std::mem::swap(
                                 &mut *slot.lock().unwrap(),
                                 &mut *replacement.lock().unwrap(),

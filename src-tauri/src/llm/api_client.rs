@@ -13,8 +13,7 @@ use std::time::Duration;
 use crate::graph::entities::ExtractionResult;
 use crate::llm::admission::{ClientSlot, SendRefused, leave_to_send};
 use crate::llm::http_diag::{
-    HttpFailure, INFERENCE, SchemaRejection, job_client_builder, json_and_body,
-    loopback_blocking_builder, send_admitted_with,
+    HttpFailure, INFERENCE, SchemaRejection, json_and_body, send_admitted_with,
 };
 use crate::llm::route::{
     RequestOutputForm, WireOutcome, route_for_api_endpoint, sanitize_model_id,
@@ -235,16 +234,18 @@ struct Usage {
 
 /// OpenAI-compatible API client.
 ///
-/// Thread-safe: `reqwest::blocking::Client` is `Send + Sync`.
+/// Thread-safe: `reqwest::Client` is `Send + Sync`. The request methods are
+/// `async`; a caller on a plain OS thread waits for one with
+/// [`crate::shared_runtime::block_on`].
 ///
-/// `Clone` is cheap (`reqwest::blocking::Client` is `Arc`-backed) and lets
-/// callers release the client mutex before the blocking HTTP request.
+/// `Clone` is cheap (`reqwest::Client` is `Arc`-backed) and lets callers
+/// release the client mutex before the HTTP request.
 #[derive(Clone)]
 pub struct ApiClient {
     config: ApiConfig,
     /// `None` when the HTTP client could not be built. Dispatch then fails
     /// closed rather than retrying construction in a path that panics.
-    client: Option<reqwest::blocking::Client>,
+    client: Option<reqwest::Client>,
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
     /// For the copy an executor job sends from: the slot it was copied from.
     /// `None` for every other client, the slot's own included.
@@ -259,16 +260,14 @@ pub struct ApiClient {
 impl ApiClient {
     /// Create a new API client with the given configuration.
     pub fn new(config: ApiConfig) -> Self {
-        let builder = job_client_builder()
-            .connect_timeout(API_CONNECT_TIMEOUT)
-            .timeout(API_REQUEST_TIMEOUT);
-        // A loopback endpoint (#698): no proxy, no redirect.
-        let builder = if crate::settings::endpoint_is_ip_loopback(&config.endpoint) {
-            loopback_blocking_builder(builder)
-        } else {
-            builder
-        };
-        let client = builder.build().ok();
+        let client = crate::http_client::build(crate::http_client::ClientSpec::LlmJob {
+            connect_timeout: API_CONNECT_TIMEOUT,
+            request_timeout: API_REQUEST_TIMEOUT,
+            // A loopback endpoint (#698): no proxy, no redirect.
+            loopback: crate::settings::endpoint_is_ip_loopback(&config.endpoint),
+            default_headers: reqwest::header::HeaderMap::new(),
+        })
+        .ok();
         #[cfg(test)]
         let client = client.filter(|_| !crate::llm::http_diag::client_build::take_failure());
         if client.is_none() {
@@ -399,19 +398,20 @@ impl ApiClient {
     ///
     /// Discards the token count; use [`chat_completion_with_usage`](Self::chat_completion_with_usage)
     /// when the caller needs `total_tokens`.
-    pub fn chat_completion(
+    pub async fn chat_completion(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
     ) -> Result<String, String> {
         self.chat_completion_with_usage(messages, json_mode)
+            .await
             .map(|(text, _tokens)| text)
     }
 
     /// Like [`chat_completion`](Self::chat_completion) but also returns the
     /// backend-reported `total_tokens` (0 when the provider omits a `usage`
     /// block — reported, never fabricated).
-    pub fn chat_completion_with_usage(
+    pub async fn chat_completion_with_usage(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
@@ -422,6 +422,7 @@ impl ApiClient {
             RequestOutputForm::Unconstrained
         };
         self.chat_completion_with_wire_outcome(messages, form)
+            .await
             .map(|(text, tokens, _wire)| (text, tokens))
             .map_err(String::from)
     }
@@ -434,7 +435,7 @@ impl ApiClient {
     /// [`ConstrainedDecodingGrade`](crate::llm::route::ConstrainedDecodingGrade),
     /// not from a host substring — that is what lets direct Cerebras request its
     /// documented strict-decoding guarantee (ADR-0038 defect 2).
-    pub(super) fn chat_completion_with_wire_outcome(
+    pub(super) async fn chat_completion_with_wire_outcome(
         &self,
         messages: Vec<(String, String)>,
         form: RequestOutputForm,
@@ -528,6 +529,7 @@ impl ApiClient {
             },
             || self.count_request_sent(),
         )
+        .await
         .map_err(crate::llm::http_diag::SendError::into_failure)?;
 
         let status = response.status();
@@ -537,8 +539,9 @@ impl ApiClient {
 
         // Decoded exactly as `response.json()` decodes it; the bytes are kept
         // for the token line's separate read below.
-        let (completion, body): (ChatCompletionResponse, _) =
-            json_and_body(response).map_err(|error| error.into_failure(INFERENCE))?;
+        let (completion, body): (ChatCompletionResponse, _) = json_and_body(response)
+            .await
+            .map_err(|error| error.into_failure(INFERENCE))?;
 
         // The token line's counts come from a second, best-effort read of the
         // same bytes, which never changes the reply (#613). Its total is this
@@ -585,20 +588,21 @@ impl ApiClient {
     /// Extract entities and relationships from a transcript segment.
     ///
     /// Uses JSON mode to request structured output matching [`ExtractionResult`].
-    pub fn extract_entities(
+    pub async fn extract_entities(
         &self,
         text: &str,
         speaker: &str,
         context: &str,
     ) -> Result<ExtractionResult, String> {
         self.extract_entities_diagnostic(text, speaker, context)
+            .await
             .map(|(result, _)| result)
             .map_err(String::from)
     }
 
     /// The extraction and the wire outcome of the attempt that answered it,
     /// so the call's receipt keeps the served model and the usage reported.
-    pub(super) fn extract_entities_diagnostic(
+    pub(super) async fn extract_entities_diagnostic(
         &self,
         text: &str,
         speaker: &str,
@@ -626,10 +630,13 @@ impl ApiClient {
 
         let (raw, _, wire) = if self.prefers_vllm_structured_outputs() {
             let schema = Self::extraction_json_schema()?;
-            match self.chat_completion_with_wire_outcome(
-                messages.clone(),
-                RequestOutputForm::VllmStructuredOutputs { schema },
-            ) {
+            match self
+                .chat_completion_with_wire_outcome(
+                    messages.clone(),
+                    RequestOutputForm::VllmStructuredOutputs { schema },
+                )
+                .await
+            {
                 Ok(answer) => answer,
                 // A mode downgrade answers a refused request and nothing else.
                 // Resending after any other failure would repeat a timeout's
@@ -645,12 +652,14 @@ impl ApiClient {
                     log::warn!("vLLM structured output failed; falling back to JSON mode: {error}");
                     // The refused attempt was sent: it gets its own receipt.
                     crate::llm::http_diag::wire_attempts::retried(error.diagnostic, error.usage);
-                    self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)?
+                    self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)
+                        .await?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)?
+            self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)
+                .await?
         };
 
         serde_json::from_str::<ExtractionResult>(&raw)
@@ -676,7 +685,7 @@ impl ApiClient {
     // ------------------------------------------------------------------
 
     /// Chat with the knowledge graph context, using the OpenAI-compatible API.
-    pub fn chat(&self, user_message: &str, graph_context: &str) -> Result<String, String> {
+    pub async fn chat(&self, user_message: &str, graph_context: &str) -> Result<String, String> {
         let system_prompt = format!(
             "You are a knowledge graph assistant analyzing a live audio conversation. \
              Here is the current knowledge graph context:\n\n{}\n\n\
@@ -690,7 +699,7 @@ impl ApiClient {
             ("user".to_string(), user_message.to_string()),
         ];
 
-        self.chat_completion(messages, false)
+        self.chat_completion(messages, false).await
     }
 
     /// Chat with full message history and knowledge graph context.
@@ -698,24 +707,26 @@ impl ApiClient {
     /// Discards the token count; use
     /// [`chat_with_history_with_usage`](Self::chat_with_history_with_usage) when
     /// the caller needs `total_tokens`.
-    pub fn chat_with_history(
+    pub async fn chat_with_history(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
     ) -> Result<String, String> {
         self.chat_completion(self.history_messages(messages, graph_context), false)
+            .await
     }
 
     /// Like [`chat_with_history`](Self::chat_with_history) but also returns the
     /// backend-reported `total_tokens`. `0` when the provider omits a `usage`
     /// block (reported, never fabricated). The executor's chat goes through
     /// the provider contract instead (`crate::llm::provider`).
-    pub fn chat_with_history_with_usage(
+    pub async fn chat_with_history_with_usage(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
     ) -> Result<(String, u32), String> {
         self.chat_completion_with_usage(self.history_messages(messages, graph_context), false)
+            .await
     }
 
     /// Build the `(role, content)` message list for the history chat paths:
@@ -927,7 +938,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -956,7 +971,11 @@ mod tests {
         })
         .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -1005,7 +1024,11 @@ mod tests {
         );
 
         let err = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+                    .await
+            })
         })
         .expect_err("blocked policy must reject before cloud prompt egress");
 
@@ -1039,7 +1062,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-api-default-secret")));
 
         let err = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+                    .await
+            })
         })
         .expect_err("default policy must reject before cloud prompt egress");
 
@@ -1056,11 +1083,11 @@ mod tests {
         );
     }
 
-    // ----- request shape via the blocking client + mock --------------------
+    // ----- request shape via the client + mock -----------------------------
 
     fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        // `reqwest::blocking` cannot run inside an active tokio runtime, so the
-        // client call must happen on a plain std thread (see openrouter.rs).
+        // The call waits on the shared runtime from a plain thread, as the
+        // executor's worker does.
         std::thread::spawn(f).join().expect("worker thread panic")
     }
 
@@ -1076,7 +1103,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let reply = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         assert_eq!(reply.expect("ok"), "hi there");
     }
@@ -1095,7 +1126,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (text, tokens) = run_blocking(move || {
-            client.chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         })
         .expect("ok");
         assert_eq!(text, "hi there");
@@ -1118,7 +1153,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (text, tokens) = run_blocking(move || {
-            client.chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         })
         .expect("missing usage block must not be a parse error");
         assert_eq!(text, "no usage here");
@@ -1140,7 +1179,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-secret")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], true)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], true)
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -1172,17 +1215,21 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-secret")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (text, tokens, _) = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "patch".to_string())],
-                RequestOutputForm::VllmStructuredOutputs {
-                    schema: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "operations": { "type": "array" }
-                        }
-                    }),
-                },
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "patch".to_string())],
+                        RequestOutputForm::VllmStructuredOutputs {
+                            schema: serde_json::json!({
+                                "type": "object",
+                                "properties": {
+                                    "operations": { "type": "array" }
+                                }
+                            }),
+                        },
+                    )
+                    .await
+            })
         })
         .expect("structured output response");
 
@@ -1213,7 +1260,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -1244,9 +1295,11 @@ mod tests {
         let endpoint = format!("{base}/{path}?private=query-canary");
         let (result, logs) = run_blocking(move || {
             let capture = ThreadLogCapture::start();
-            let result = ApiClient::new(config(&endpoint, Some(key)))
-                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow())
-                .chat_completion(vec![("user".into(), prompt)], false);
+            let client = ApiClient::new(config(&endpoint, Some(key)))
+                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+            let result = crate::shared_runtime::block_on(
+                client.chat_completion(vec![("user".into(), prompt)], false),
+            );
             (result, render(&capture.finish()))
         });
         let err = result.expect_err("provider rejected the request");
@@ -1276,9 +1329,12 @@ mod tests {
         ] {
             let (base, _) = rt.block_on(spawn_mock(401, "Unauthorized", String::new()));
             let err = run_blocking(move || {
-                ApiClient::new(config(&base, key))
+                crate::shared_runtime::block_on(async {
+                    ApiClient::new(config(&base, key))
                     .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow())
                     .chat_completion(vec![("user".into(), "hi".into())], false)
+.await
+                })
             })
             .expect_err("the provider answered 401");
             assert_eq!(err, expected, "key sent: {}", key.is_some());
@@ -1299,8 +1355,14 @@ mod tests {
                 .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
             assert!(client.prefers_vllm_structured_outputs());
 
-            let err = run_blocking(move || client.extract_entities("Alice met Bob", "Alice", ""))
-                .expect_err("the endpoint refused the request");
+            let err = run_blocking(move || {
+                crate::shared_runtime::block_on(client.extract_entities(
+                    "Alice met Bob",
+                    "Alice",
+                    "",
+                ))
+            })
+            .expect_err("the endpoint refused the request");
             assert_eq!(err, expected, "status {status}");
         }
     }
@@ -1311,9 +1373,10 @@ mod tests {
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         client.client = None;
 
-        let err = client
-            .chat_completion(vec![("user".into(), "hi".into())], false)
-            .expect_err("there is no HTTP client to dispatch with");
+        let err = crate::shared_runtime::block_on(
+            client.chat_completion(vec![("user".into(), "hi".into())], false),
+        )
+        .expect_err("there is no HTTP client to dispatch with");
         assert_eq!(err, "runtime/internal");
     }
 
@@ -1382,12 +1445,15 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let result = run_blocking(move || {
-            client
-                .chat_completion_with_wire_outcome(
-                    vec![("user".to_string(), "hi".to_string())],
-                    RequestOutputForm::JsonObject,
-                )
-                .map_err(String::from)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        RequestOutputForm::JsonObject,
+                    )
+                    .await
+                    .map_err(String::from)
+            })
         });
         (result, count.load(std::sync::atomic::Ordering::SeqCst))
     }
@@ -1510,7 +1576,11 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let err = run_blocking(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         })
         .expect_err("empty choices must be Err");
         assert_eq!(err, "runtime/invalid_response");
@@ -1536,10 +1606,14 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (_text, _tokens, wire) = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                RequestOutputForm::JsonObject,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        RequestOutputForm::JsonObject,
+                    )
+                    .await
+            })
         })
         .expect("a 200 with finish_reason=length still decodes");
         assert_eq!(wire.terminal_status, TerminalStatus::Truncated);
@@ -1558,10 +1632,14 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (_text, _tokens, wire) = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                RequestOutputForm::JsonObject,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        RequestOutputForm::JsonObject,
+                    )
+                    .await
+            })
         })
         .expect("ok");
         assert_eq!(wire.terminal_status, TerminalStatus::Completed);
@@ -1618,16 +1696,20 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "patch".to_string())],
-                RequestOutputForm::StrictJsonSchema {
-                    name: "projection_patch".to_string(),
-                    schema: serde_json::json!({
-                        "type": "object",
-                        "properties": { "operations": { "type": "array" } }
-                    }),
-                },
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "patch".to_string())],
+                        RequestOutputForm::StrictJsonSchema {
+                            name: "projection_patch".to_string(),
+                            schema: serde_json::json!({
+                                "type": "object",
+                                "properties": { "operations": { "type": "array" } }
+                            }),
+                        },
+                    )
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -1660,12 +1742,16 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let _ = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "patch".to_string())],
-                RequestOutputForm::VllmStructuredOutputs {
-                    schema: serde_json::json!({ "type": "object" }),
-                },
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "patch".to_string())],
+                        RequestOutputForm::VllmStructuredOutputs {
+                            schema: serde_json::json!({ "type": "object" }),
+                        },
+                    )
+                    .await
+            })
         });
 
         let req = rt.block_on(async { captured.lock().await.clone() });
@@ -1691,13 +1777,17 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let err = run_blocking(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "patch".to_string())],
-                RequestOutputForm::StrictJsonSchema {
-                    name: "projection_patch".to_string(),
-                    schema: serde_json::json!({ "type": "object" }),
-                },
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "patch".to_string())],
+                        RequestOutputForm::StrictJsonSchema {
+                            name: "projection_patch".to_string(),
+                            schema: serde_json::json!({ "type": "object" }),
+                        },
+                    )
+                    .await
+            })
         })
         .expect_err("a 400 is an error");
         assert_eq!(
@@ -1743,13 +1833,182 @@ mod tests {
         let client = ApiClient::new(config(&base, Some("sk-test")))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let err = run_blocking(move || {
-            client.extract_entities(
-                "Alice met Bob about a patient diagnosis",
-                "Alice",
-                "Earlier private context",
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .extract_entities(
+                        "Alice met Bob about a patient diagnosis",
+                        "Alice",
+                        "Earlier private context",
+                    )
+                    .await
+            })
         })
         .expect_err("malformed extraction JSON must be Err");
         assert_eq!(err, "runtime/invalid_response");
+    }
+
+    // ----- #717 part 2: the async client ----------------------------------
+
+    /// Serves one canned raw reply per connection, in order, and records
+    /// each request it read (head and body, as text).
+    async fn spawn_recording(replies: Vec<String>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let mut total = String::new();
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                    let Some(end) = total.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let declared = total[..end]
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if total.len() >= end + 4 + declared {
+                        break;
+                    }
+                }
+                recorded.lock().unwrap().push(total);
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), requests)
+    }
+
+    fn redirect_to(location: &str) -> String {
+        format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn completion_reply(content: &str) -> String {
+        let body =
+            serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn chat_once(base: String) -> Result<String, String> {
+        run_blocking(move || {
+            let client = ApiClient::new(config(&base, Some("sk-test")))
+                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+            crate::shared_runtime::block_on(
+                client.chat_completion(vec![("user".into(), "hi".into())], false),
+            )
+        })
+    }
+
+    /// #717 part 2: the client is built, used and dropped on a runtime's only
+    /// worker, as async code does. On master this panicked: the
+    /// `reqwest::blocking` client's own runtime cannot be dropped "in a
+    /// context where blocking is not allowed" (tokio blocking/shutdown.rs).
+    #[test]
+    fn a_request_from_inside_a_current_thread_runtime_completes() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(20), false, || async {
+            let (base, requests) = spawn_recording(vec![completion_reply("from one worker")]).await;
+            let client = ApiClient::new(config(&base, Some("sk-test")))
+                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+            let reply = client
+                .chat_completion(vec![("user".into(), "hi".into())], false)
+                .await;
+            drop(client);
+            assert_eq!(reply.as_deref(), Ok("from one worker"));
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        });
+    }
+
+    /// #717 part 2: a loopback endpoint follows no redirect (#698), to
+    /// another origin or its own; the 307 is the reply, and the other origin
+    /// sees nothing.
+    #[test]
+    fn a_loopback_endpoint_follows_no_redirect() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (elsewhere, elsewhere_requests) =
+            rt.block_on(spawn_recording(vec![completion_reply("elsewhere")]));
+        let expected =
+            HttpFailure::status(reqwest::StatusCode::TEMPORARY_REDIRECT, INFERENCE, true)
+                .to_string();
+
+        let (base, requests) = rt.block_on(spawn_recording(vec![redirect_to(&format!(
+            "{elsewhere}/chat/completions"
+        ))]));
+        assert_eq!(chat_once(base), Err(expected.clone()));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(elsewhere_requests.lock().unwrap().is_empty());
+
+        let (base, requests) = rt.block_on(spawn_recording(vec![
+            redirect_to("/moved/chat/completions"),
+            completion_reply("moved"),
+        ]));
+        assert_eq!(chat_once(base), Err(expected));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // Control: the other origin answers when it is asked.
+        assert_eq!(chat_once(elsewhere).as_deref(), Ok("elsewhere"));
+    }
+
+    /// #717 part 2: a named endpoint (here `localhost`, which is not an IP
+    /// loopback address) follows a redirect only within its own origin. The
+    /// hop to another origin is refused before anything is sent, so the key
+    /// never reaches it.
+    ///
+    /// Control: the same-origin hop is followed and carries the key, so the
+    /// recorder would have seen it.
+    #[test]
+    fn a_named_endpoint_keeps_its_key_within_its_origin() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (elsewhere, elsewhere_requests) =
+            rt.block_on(spawn_recording(vec![completion_reply("elsewhere")]));
+
+        let (base, requests) = rt.block_on(spawn_recording(vec![redirect_to(&format!(
+            "{elsewhere}/chat/completions"
+        ))]));
+        let named = base.replace("127.0.0.1", "localhost");
+        assert_eq!(
+            chat_once(named),
+            Err(
+                HttpFailure::status(reqwest::StatusCode::TEMPORARY_REDIRECT, INFERENCE, true,)
+                    .to_string()
+            )
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(elsewhere_requests.lock().unwrap().is_empty());
+
+        let (base, requests) = rt.block_on(spawn_recording(vec![
+            redirect_to("/moved/chat/completions"),
+            completion_reply("moved"),
+        ]));
+        let named = base.replace("127.0.0.1", "localhost");
+        assert_eq!(chat_once(named).as_deref(), Ok("moved"));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].starts_with("POST /moved/chat/completions "),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            requests[1]
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer sk-test\r\n"),
+            "{}",
+            requests[1]
+        );
     }
 }

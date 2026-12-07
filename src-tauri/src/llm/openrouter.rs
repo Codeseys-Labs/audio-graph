@@ -26,8 +26,8 @@ use std::time::Duration;
 use crate::graph::entities::ExtractionResult;
 use crate::llm::admission::{ClientSlot, SendRefused, leave_to_send};
 use crate::llm::http_diag::{
-    HttpFailure, INFERENCE, JsonBodyError, SendError, diagnostic, http_context, job_client_builder,
-    json_and_body, same_origin_redirects, send_admitted,
+    HttpFailure, INFERENCE, JsonBodyError, SendError, diagnostic, http_context, json_and_body,
+    same_origin_redirects, send_admitted,
 };
 use crate::llm::route::{
     ConstrainedDecodingGrade, RequestOutputForm, TerminalStatus, WireOutcome,
@@ -1411,24 +1411,26 @@ fn split_model_id(model_id: &str) -> Option<(&str, &str)> {
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouterClient — blocking chat completion (mirrors ApiClient surface)
+// OpenRouterClient — non-streaming chat completion (mirrors ApiClient surface)
 // ---------------------------------------------------------------------------
 
-/// Blocking chat-completion client for OpenRouter (plan A2 surface).
+/// Non-streaming chat-completion client for OpenRouter (plan A2 surface).
 ///
 /// Streaming variants land in plan A3 / ADR-0006. Until then this is wired
-/// into the LLM executor via the same dispatch shape as `ApiClient`.
+/// into the LLM executor via the same dispatch shape as `ApiClient`. The
+/// request methods are `async`; a caller on a plain OS thread waits for one
+/// with [`crate::shared_runtime::block_on`].
 ///
-/// `Clone` is cheap: `reqwest::blocking::Client` is `Arc`-backed and the config
-/// is a small owned struct. Cloning lets callers release the client mutex
-/// before issuing the (blocking, up-to-60s) HTTP request so a long-running
-/// background extraction never blocks an interactive chat on the same lock.
+/// `Clone` is cheap: `reqwest::Client` is `Arc`-backed and the config is a
+/// small owned struct. Cloning lets callers release the client mutex before
+/// issuing the (up-to-60s) HTTP request so a long-running background
+/// extraction never blocks an interactive chat on the same lock.
 #[derive(Clone)]
 pub struct OpenRouterClient {
     config: OpenRouterConfig,
     /// `None` when the HTTP client could not be built. Dispatch then fails
     /// closed rather than retrying construction in a path that panics.
-    client: Option<reqwest::blocking::Client>,
+    client: Option<reqwest::Client>,
     content_egress_policy: crate::asr::ProviderContentEgressPolicy,
     /// For the copy an executor job sends from: the slot it was copied from.
     /// `None` for every other client, the slot's own included.
@@ -1456,12 +1458,15 @@ impl OpenRouterClient {
             headers.insert("X-OpenRouter-Title", value);
         }
 
-        let client = job_client_builder()
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .timeout(HTTP_REQUEST_TIMEOUT)
-            .default_headers(headers)
-            .build()
-            .ok();
+        let client = crate::http_client::build(crate::http_client::ClientSpec::LlmJob {
+            connect_timeout: HTTP_CONNECT_TIMEOUT,
+            request_timeout: HTTP_REQUEST_TIMEOUT,
+            // OpenRouter has no loopback deployment: a custom base URL keeps
+            // the remote policy, as it always has.
+            loopback: false,
+            default_headers: headers,
+        })
+        .ok();
         #[cfg(test)]
         let client = client.filter(|_| !crate::llm::http_diag::client_build::take_failure());
         if client.is_none() {
@@ -1598,12 +1603,13 @@ impl OpenRouterClient {
     ///
     /// Thin wrapper over [`Self::chat_completion_with_usage`] for callers (e.g.
     /// extraction) that only need the reply text.
-    pub fn chat_completion(
+    pub async fn chat_completion(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
     ) -> Result<String, String> {
         self.chat_completion_with_usage(messages, json_mode)
+            .await
             .map(|(text, _tokens)| text)
     }
 
@@ -1613,12 +1619,13 @@ impl OpenRouterClient {
     ///
     /// Scalar projection of [`Self::chat_completion_with_full_usage`]: callers
     /// that only track total tokens keep the historical `(String, u32)` shape.
-    pub fn chat_completion_with_usage(
+    pub async fn chat_completion_with_usage(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
     ) -> Result<(String, u32), String> {
         self.chat_completion_with_full_usage(messages, json_mode)
+            .await
             .map(|(text, usage)| (text, usage.total_tokens.unwrap_or(0)))
     }
 
@@ -1628,13 +1635,14 @@ impl OpenRouterClient {
     /// `prompt_cache_key` routes the session's turns to the same cache-warm
     /// machine; a provider failover (different `cache_key`) lands a cold cache by
     /// design. `None` is byte-identical to the legacy request.
-    pub fn chat_completion_with_usage_cached(
+    pub async fn chat_completion_with_usage_cached(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
         cache_hint: Option<PromptCacheHint>,
     ) -> Result<(String, u32), String> {
         self.chat_completion_with_routing_telemetry_cached(messages, json_mode, cache_hint)
+            .await
             .map(|(text, telemetry, _wire)| (text, telemetry.usage.total_tokens.unwrap_or(0)))
     }
 
@@ -1646,12 +1654,13 @@ impl OpenRouterClient {
     /// (`stream_contract::StreamUsage`). Each field is `None` only when the
     /// provider genuinely omits that counter (or the whole usage block); no
     /// value is ever fabricated.
-    pub fn chat_completion_with_full_usage(
+    pub async fn chat_completion_with_full_usage(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
     ) -> Result<(String, StreamUsage), String> {
         self.chat_completion_with_routing_telemetry(messages, json_mode)
+            .await
             .map(|(text, telemetry, _wire)| (text, telemetry.usage))
     }
 
@@ -1667,12 +1676,13 @@ impl OpenRouterClient {
     /// triple + timing + sanitized ids survive. A metadata-only breadcrumb is
     /// emitted through the anonymous analytics path; the full struct is returned
     /// to the caller to surface locally (Settings / readiness / live smoke).
-    pub fn chat_completion_with_routing_telemetry(
+    pub async fn chat_completion_with_routing_telemetry(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
     ) -> Result<(String, OpenRouterRoutingTelemetry, WireOutcome), String> {
         self.chat_completion_with_routing_telemetry_cached(messages, json_mode, None)
+            .await
     }
 
     /// Cache-aware variant of [`Self::chat_completion_with_routing_telemetry`]:
@@ -1682,7 +1692,7 @@ impl OpenRouterClient {
     /// `prompt_cache_key` is set on the request (ADR-0025 §2d / seed
     /// audio-graph-d77e). When `None`, the request is byte-identical to the
     /// legacy plain-string shape.
-    pub fn chat_completion_with_routing_telemetry_cached(
+    pub async fn chat_completion_with_routing_telemetry_cached(
         &self,
         messages: Vec<(String, String)>,
         json_mode: bool,
@@ -1694,6 +1704,7 @@ impl OpenRouterClient {
             RequestOutputForm::Unconstrained
         };
         self.chat_completion_send(messages, &form, cache_hint)
+            .await
             .map_err(String::from)
     }
 
@@ -1706,23 +1717,25 @@ impl OpenRouterClient {
     /// `.map(|(text, telemetry)| ...)` projections discarded `selected_provider`
     /// and `served_model` before any caller could stamp them, so provenance
     /// recorded the requested slug from `client.config().model`.
-    pub fn chat_completion_with_wire_outcome(
+    pub async fn chat_completion_with_wire_outcome(
         &self,
         messages: Vec<(String, String)>,
         form: &RequestOutputForm,
         cache_hint: Option<PromptCacheHint>,
     ) -> Result<(String, u32, WireOutcome), String> {
         self.chat_completion_diagnostic(messages, form, cache_hint)
+            .await
             .map_err(String::from)
     }
 
-    pub(super) fn chat_completion_diagnostic(
+    pub(super) async fn chat_completion_diagnostic(
         &self,
         messages: Vec<(String, String)>,
         form: &RequestOutputForm,
         cache_hint: Option<PromptCacheHint>,
     ) -> Result<(String, u32, WireOutcome), HttpFailure> {
         self.chat_completion_send(messages, form, cache_hint)
+            .await
             .map(|(text, telemetry, wire)| (text, telemetry.usage.total_tokens.unwrap_or(0), wire))
     }
 
@@ -1743,7 +1756,7 @@ impl OpenRouterClient {
     /// Callers must handle a schema rejection (a model that does not support
     /// structured outputs returns a 400/404/422-class error) by retrying without
     /// the schema — see `projection_openrouter`.
-    pub fn chat_completion_with_schema_cached(
+    pub async fn chat_completion_with_schema_cached(
         &self,
         messages: Vec<(String, String)>,
         schema_name: &str,
@@ -1755,15 +1768,16 @@ impl OpenRouterClient {
             schema,
         };
         self.chat_completion_send(messages, &form, cache_hint)
+            .await
             .map(|(text, telemetry, _wire)| (text, telemetry.usage.total_tokens.unwrap_or(0)))
             .map_err(String::from)
     }
 
-    /// Shared blocking send + bounded retry + telemetry collection for every
+    /// Shared send + bounded retry + telemetry collection for every
     /// chat-completion variant (json mode, schema mode, plain). Pulled out so the
     /// json-mode, structured-schema, and no-format paths share one send/decode
     /// retry loop and identical cache-routing (seed audio-graph-a324 / d77e).
-    fn chat_completion_send(
+    async fn chat_completion_send(
         &self,
         messages: Vec<(String, String)>,
         form: &RequestOutputForm,
@@ -1834,11 +1848,11 @@ impl OpenRouterClient {
         let url = format!("{}/chat/completions", self.config.base_url_trimmed());
 
         // Attribution headers are also set via default_headers in `new()`,
-        // but we add them per-request as well. reqwest::blocking's
+        // but we add them per-request as well. reqwest's
         // default_headers behaviour around `redirect`/`policy` and certain
         // proxy configurations can drop the defaults; explicit per-request
         // setting is platform-stable. (Caught by Windows CI run 26177547487.)
-        // Bounded jittered retry around the blocking send (M4 / audio-graph-7060):
+        // Bounded jittered retry around the send (M4 / audio-graph-7060):
         // retry transient 408/409/429/5xx + timeout/connect transport errors,
         // never auth/validation 4xx. Total added latency is bounded well under
         // ~10s (roughly 0.4s + 1.0s before jitter across the two retries).
@@ -1874,7 +1888,8 @@ impl OpenRouterClient {
                         .json(&request)
                 },
                 || self.count_request_sent(),
-            );
+            )
+            .await;
 
             match outcome {
                 Ok(response) => {
@@ -1897,7 +1912,7 @@ impl OpenRouterClient {
                                 }
                             };
                             drop(response);
-                            std::thread::sleep(backoff);
+                            tokio::time::sleep(backoff).await;
                             attempt_number += 1;
                             continue;
                         }
@@ -1916,7 +1931,7 @@ impl OpenRouterClient {
                     let request_id = response_request_id(response.headers());
                     // Decoded exactly as `response.json()` decodes it; the
                     // bytes are kept for the token line's separate read.
-                    match json_and_body::<ChatCompletionResponse>(response) {
+                    match json_and_body::<ChatCompletionResponse>(response).await {
                         Ok((completion, body)) => break (completion, request_id, body),
                         Err(e) => {
                             // `json()` returns a body that is not this type
@@ -1936,7 +1951,7 @@ impl OpenRouterClient {
                                 let backoff = chat_retry_jittered_backoff(
                                     chat_retry_backoff_base_ms(attempt),
                                 );
-                                std::thread::sleep(backoff);
+                                tokio::time::sleep(backoff).await;
                                 attempt_number += 1;
                                 continue;
                             }
@@ -1959,7 +1974,7 @@ impl OpenRouterClient {
                         );
                         let backoff =
                             chat_retry_jittered_backoff(chat_retry_backoff_base_ms(attempt));
-                        std::thread::sleep(backoff);
+                        tokio::time::sleep(backoff).await;
                         attempt_number += 1;
                         continue;
                     }
@@ -2053,20 +2068,21 @@ impl OpenRouterClient {
 
     /// Extract entities and relationships from a transcript segment via
     /// JSON-mode chat completion. Same prompt shape as `ApiClient`.
-    pub fn extract_entities(
+    pub async fn extract_entities(
         &self,
         text: &str,
         speaker: &str,
         context: &str,
     ) -> Result<ExtractionResult, String> {
         self.extract_entities_diagnostic(text, speaker, context)
+            .await
             .map(|(result, _)| result)
             .map_err(String::from)
     }
 
     /// The extraction and the wire outcome of the attempt that answered it,
     /// so the call's receipt keeps the served model and the usage reported.
-    pub(super) fn extract_entities_diagnostic(
+    pub(super) async fn extract_entities_diagnostic(
         &self,
         text: &str,
         speaker: &str,
@@ -2094,26 +2110,28 @@ impl OpenRouterClient {
             ("user".to_string(), user_prompt),
         ];
 
-        let (raw, _, wire) =
-            self.chat_completion_send(messages, &RequestOutputForm::JsonObject, None)?;
+        let (raw, _, wire) = self
+            .chat_completion_send(messages, &RequestOutputForm::JsonObject, None)
+            .await?;
         serde_json::from_str::<ExtractionResult>(&raw)
             .map(|result| (result, wire))
             .map_err(|_| HttpFailure::new(Code::InvalidResponse, INFERENCE))
     }
 
     /// Chat with full message history and knowledge graph context.
-    pub fn chat_with_history(
+    pub async fn chat_with_history(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
     ) -> Result<String, String> {
         self.chat_with_history_with_usage(messages, graph_context)
+            .await
             .map(|(text, _tokens)| text)
     }
 
     /// Chat with full message history and knowledge graph context, returning
     /// the reply text **and** the real `usage.total_tokens` from OpenRouter.
-    pub fn chat_with_history_with_usage(
+    pub async fn chat_with_history_with_usage(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
@@ -2130,12 +2148,12 @@ impl OpenRouterClient {
             api_messages.push((msg.role.clone(), msg.content.clone()));
         }
 
-        self.chat_completion_with_usage(api_messages, false)
+        self.chat_completion_with_usage(api_messages, false).await
     }
 }
 
 // ---------------------------------------------------------------------------
-// Bounded retry for the blocking chat path (M4 / audio-graph-7060)
+// Bounded retry for the non-streaming chat path (M4 / audio-graph-7060)
 // ---------------------------------------------------------------------------
 
 /// Maximum number of `send()` attempts for a blocking chat completion,
@@ -3031,11 +3049,15 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         std::thread::spawn(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                &form,
-                None,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        &form,
+                        None,
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -3165,7 +3187,11 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let reply = join
             .join()
@@ -3197,7 +3223,11 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let err = join
             .join()
@@ -3218,9 +3248,10 @@ mod tests {
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         client.client = None;
 
-        let err = client
-            .chat_completion(vec![("user".into(), "hi".into())], false)
-            .expect_err("there is no HTTP client to dispatch with");
+        let err = crate::shared_runtime::block_on(
+            client.chat_completion(vec![("user".into(), "hi".into())], false),
+        )
+        .expect_err("there is no HTTP client to dispatch with");
         assert_eq!(err, "runtime/internal");
     }
 
@@ -3280,7 +3311,11 @@ mod tests {
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let started = std::time::Instant::now();
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let reply = join
             .join()
@@ -3455,7 +3490,11 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let reply = join
             .join()
@@ -3699,12 +3738,16 @@ mod tests {
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let schema = serde_json::json!({ "type": "object" });
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_schema_cached(
-                vec![("user".to_string(), "patch".to_string())],
-                "projection_patch",
-                schema,
-                None,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_schema_cached(
+                        vec![("user".to_string(), "patch".to_string())],
+                        "projection_patch",
+                        schema,
+                        None,
+                    )
+                    .await
+            })
         });
         let (text, tokens) = join
             .join()
@@ -3749,11 +3792,15 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (text, _tokens, wire) = std::thread::spawn(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                &RequestOutputForm::JsonObject,
-                None,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        &RequestOutputForm::JsonObject,
+                        None,
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -3792,13 +3839,16 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let result = std::thread::spawn(move || {
-            client
-                .chat_completion_diagnostic(
-                    vec![("user".to_string(), "hi".to_string())],
-                    &RequestOutputForm::JsonObject,
-                    None,
-                )
-                .map_err(String::from)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_diagnostic(
+                        vec![("user".to_string(), "hi".to_string())],
+                        &RequestOutputForm::JsonObject,
+                        None,
+                    )
+                    .await
+                    .map_err(String::from)
+            })
         })
         .join()
         .expect("worker thread panic");
@@ -4211,9 +4261,7 @@ mod tests {
 
     #[test]
     fn chat_request_includes_attribution_headers() {
-        // Stand up the mock on a runtime, then point the blocking client at
-        // it. We use blocking::Client (the OpenRouterClient default) but
-        // drive the mock from a tokio runtime.
+        // Stand up the mock on a runtime, then point the client at it.
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         let (base, captured) = rt.block_on(async {
             spawn_mock(|_req| {
@@ -4240,10 +4288,14 @@ mod tests {
         };
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
-        // Issue the call on a worker thread because `reqwest::blocking` cannot
-        // run inside an active tokio runtime.
+        // Issue the call on a plain thread that waits on the shared runtime,
+        // as the executor's worker does.
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let reply = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "hello");
@@ -4301,7 +4353,11 @@ mod tests {
         );
 
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+                    .await
+            })
         });
         let err = join
             .join()
@@ -4355,7 +4411,11 @@ mod tests {
         let client = OpenRouterClient::new(config);
 
         let join = std::thread::spawn(move || {
-            client.chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion(vec![("user".to_string(), prompt.to_string())], false)
+                    .await
+            })
         });
         let err = join
             .join()
@@ -4402,11 +4462,15 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let err = std::thread::spawn(move || {
-            client.extract_entities(
-                "Alice met Bob about a patient diagnosis",
-                "Alice",
-                "Earlier private context",
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .extract_entities(
+                        "Alice met Bob about a patient diagnosis",
+                        "Alice",
+                        "Earlier private context",
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -4452,7 +4516,11 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let (reply, tokens_used) = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "answer");
@@ -4499,10 +4567,14 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_full_usage(
-                vec![("user".to_string(), "hi".to_string())],
-                false,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_full_usage(
+                        vec![("user".to_string(), "hi".to_string())],
+                        false,
+                    )
+                    .await
+            })
         });
         let (reply, usage) = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "answer");
@@ -4554,10 +4626,14 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_full_usage(
-                vec![("user".to_string(), "hi".to_string())],
-                false,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_full_usage(
+                        vec![("user".to_string(), "hi".to_string())],
+                        false,
+                    )
+                    .await
+            })
         });
         let (reply, usage) = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "no-usage");
@@ -4603,10 +4679,14 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_full_usage(
-                vec![("user".to_string(), "hi".to_string())],
-                false,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_full_usage(
+                        vec![("user".to_string(), "hi".to_string())],
+                        false,
+                    )
+                    .await
+            })
         });
         let (reply, usage) = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "partial");
@@ -4649,7 +4729,11 @@ mod tests {
         let client = OpenRouterClient::new(config)
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let join = std::thread::spawn(move || {
-            client.chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_usage(vec![("user".to_string(), "hi".to_string())], false)
+                    .await
+            })
         });
         let (reply, tokens_used) = join.join().expect("worker thread panic").expect("chat ok");
         assert_eq!(reply, "no-usage");
@@ -4683,9 +4767,11 @@ mod tests {
             let capture = ThreadLogCapture::start();
             let mut config = retry_test_config(format!("{base}/path-canary?private=query-canary"));
             config.api_key = key.to_owned();
-            let result = OpenRouterClient::new(config)
-                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow())
-                .chat_completion(vec![("user".into(), prompt)], false);
+            let client = OpenRouterClient::new(config)
+                .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+            let result = crate::shared_runtime::block_on(
+                client.chat_completion(vec![("user".into(), prompt)], false),
+            );
             (result, render(&capture.finish()))
         })
         .join()
@@ -4722,9 +4808,12 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let chat = |base: String| {
             std::thread::spawn(move || {
-                OpenRouterClient::new(retry_test_config(base))
+                crate::shared_runtime::block_on(async {
+                    OpenRouterClient::new(retry_test_config(base))
                     .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow())
                     .chat_completion(vec![("user".into(), "hi".into())], false)
+.await
+                })
             })
             .join()
             .unwrap()
@@ -4782,8 +4871,7 @@ mod tests {
         let allow = crate::asr::ProviderContentEgressPolicy::allow;
         for save in [true, false] {
             let slot: ClientSlot<OpenRouterClient> = Arc::new(std::sync::Mutex::new(None));
-            // What a settings save publishes: another client. Built here: a
-            // blocking client cannot be built on the mock's runtime.
+            // What a settings save publishes: another client, built here.
             let saved = OpenRouterClient::new(retry_test_config(
                 "http://127.0.0.1:9/elsewhere".to_string(),
             ))
@@ -4823,7 +4911,9 @@ mod tests {
             *slot.lock().unwrap() = Some(client.clone());
             let job = client.admitted_from(slot);
             let (result, admitted) = std::thread::spawn(move || {
-                let result = job.chat_completion(vec![("user".into(), "hi".into())], false);
+                let result = crate::shared_runtime::block_on(
+                    job.chat_completion(vec![("user".into(), "hi".into())], false),
+                );
                 (result, job.attempt_was_admitted())
             })
             .join()
@@ -4888,8 +4978,11 @@ mod tests {
                 .with_content_egress_policy(allow())
                 .with_cancel(token);
             let (result, observed) = std::thread::spawn(move || {
+                // Observed on the thread that waits for the call.
                 crate::llm::http_diag::wire_attempts::observe(|| {
-                    client.chat_completion(vec![("user".into(), "hi".into())], false)
+                    crate::shared_runtime::block_on(
+                        client.chat_completion(vec![("user".into(), "hi".into())], false),
+                    )
                 })
             })
             .join()
@@ -5145,11 +5238,15 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (_text, _tokens, wire) = std::thread::spawn(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                &RequestOutputForm::JsonObject,
-                None,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        &RequestOutputForm::JsonObject,
+                        None,
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -5200,11 +5297,15 @@ mod tests {
         let client = OpenRouterClient::new(retry_test_config(base))
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let (_text, _tokens, wire) = std::thread::spawn(move || {
-            client.chat_completion_with_wire_outcome(
-                vec![("user".to_string(), "hi".to_string())],
-                &RequestOutputForm::JsonObject,
-                None,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_wire_outcome(
+                        vec![("user".to_string(), "hi".to_string())],
+                        &RequestOutputForm::JsonObject,
+                        None,
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -5391,10 +5492,14 @@ mod tests {
         let prompt = "patient said private diagnosis";
         let prompt_owned = prompt.to_string();
         let (reply, telemetry, _wire) = std::thread::spawn(move || {
-            client.chat_completion_with_routing_telemetry(
-                vec![("user".to_string(), prompt_owned)],
-                false,
-            )
+            crate::shared_runtime::block_on(async {
+                client
+                    .chat_completion_with_routing_telemetry(
+                        vec![("user".to_string(), prompt_owned)],
+                        false,
+                    )
+                    .await
+            })
         })
         .join()
         .expect("worker thread panic")
@@ -5982,12 +6087,11 @@ mod tests {
     /// `protected-provider-smoke.yml`'s vacuous-pass guard greps for — cargo
     /// exiting 0 alone (a `--exact` typo matching zero tests, or a
     /// precondition-skip) is not treated as evidence.
-    // A plain #[test], NOT #[tokio::test]: OpenRouterClient::new builds a
-    // reqwest::blocking::Client, whose internal runtime probe panics the
-    // moment it is created or dropped on an async runtime thread
-    // (tokio blocking/shutdown.rs:51 — live run 32396516753 died there in
-    // 0.11s before any network I/O). The whole smoke is blocking-path code;
-    // it needs no async context at all.
+    // A plain #[test], NOT #[tokio::test]: it waits for the completion on
+    // the shared runtime, as the executor does. (Before #717 part 2 the
+    // client was a reqwest::blocking::Client, whose internal runtime panicked
+    // when it was created or dropped on an async runtime thread: live run
+    // 32396516753 died there in 0.11s before any network I/O.)
     #[test]
     #[ignore = "hits the live OpenRouter API; requires OPENROUTER_API_KEY. Run with -- --ignored"]
     fn live_openrouter_routed_smoke() {
@@ -6070,10 +6174,11 @@ mod tests {
         );
 
         let prompt_for_call = synthetic_prompt.to_string();
-        let result = client.chat_completion_with_routing_telemetry(
-            vec![("user".to_string(), prompt_for_call)],
-            false,
-        );
+        let result =
+            crate::shared_runtime::block_on(client.chat_completion_with_routing_telemetry(
+                vec![("user".to_string(), prompt_for_call)],
+                false,
+            ));
 
         let (_reply, telemetry, _wire) = result.expect("live OpenRouter completion must succeed");
         // `_reply` is intentionally unused — binding prevents dead-code warnings
@@ -6120,6 +6225,38 @@ mod tests {
         println!(
             "openrouter routed smoke strict pass: status=ok total_tokens={} route_id={}",
             report.total_tokens, report.route_id
+        );
+    }
+
+    /// #717 part 2: the client is built, used and dropped on a runtime's only
+    /// worker, as async code does. On master this panicked: the
+    /// `reqwest::blocking` client's own runtime cannot be dropped "in a
+    /// context where blocking is not allowed" (tokio blocking/shutdown.rs).
+    #[test]
+    fn a_request_from_inside_a_current_thread_runtime_completes() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        crate::shared_runtime::run_on_one_worker(
+            std::time::Duration::from_secs(20),
+            false,
+            || async {
+                let (base, requests) = spawn_scripted_mock(vec![(
+                    200,
+                    "OK",
+                    "",
+                    serde_json::json!({ "choices": [{ "message": { "content": "from one worker" } }] })
+                        .to_string(),
+                )])
+                .await;
+                let client = OpenRouterClient::new(retry_test_config(base))
+                    .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
+                let reply = client
+                    .chat_completion(vec![("user".into(), "hi".into())], false)
+                    .await;
+                drop(client);
+                assert_eq!(reply.as_deref(), Ok("from one worker"));
+                assert_eq!(requests.load(SeqCst), 1);
+            },
         );
     }
 }

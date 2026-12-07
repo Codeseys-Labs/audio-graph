@@ -7,9 +7,9 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 
 use tauri::AppHandle;
 
@@ -31,20 +31,23 @@ const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// download thread forever (P4).
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Build the blocking HTTP client used for every model download.
+/// Build the HTTP client used for every model download.
 ///
-/// `reqwest::blocking::Client::new()` has **no** timeouts, so a host that
-/// accepts the TCP connection and then never sends bytes hangs the download
-/// thread indefinitely (P4). We pin a connect timeout (fast-fail on dead
-/// hosts) and an overall read timeout (bounded stall tolerance). Falls back to
-/// the default client only if the builder somehow fails, which is unreachable
-/// in practice but keeps the call sites infallible.
-fn build_download_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_READ_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+/// A client with **no** timeouts would let a host that accepts the TCP
+/// connection and then never sends bytes hang the download thread
+/// indefinitely (P4). We pin a connect timeout (fast-fail on dead hosts) and a
+/// read timeout (bounded stall tolerance): the response headers, and then each
+/// read of the body, must arrive within it. Falls back to a client without
+/// the connect timeout only if the builder somehow fails, which is
+/// unreachable in practice but keeps the call sites infallible.
+///
+/// The download task awaits each bounded read on the shared runtime ([`crate::http_client::DownloadClient`]).
+fn build_download_client() -> crate::http_client::DownloadClient {
+    let client = crate::http_client::build(crate::http_client::ClientSpec::ModelDownload {
+        connect_timeout: DOWNLOAD_CONNECT_TIMEOUT,
+    })
+    .unwrap_or_else(|_| reqwest::Client::new());
+    crate::http_client::DownloadClient::new(client, DOWNLOAD_READ_TIMEOUT)
 }
 
 // ---------------------------------------------------------------------------
@@ -668,11 +671,11 @@ fn laya_layouts(checkpoint: &str) -> Option<&'static [&'static [&'static str]]> 
 
 /// Whether `path` holds a Laya bundle in a layout other than the one the model manager downloads (an
 /// imported multilingual `export/` bundle). It is valid as is, so a download must not replace it.
-fn is_imported_laya_layout(path: &Path, def: &ModelDef) -> bool {
-    laya_layouts(def.filename).is_some_and(|layouts| {
-        layouts.iter().any(|files| {
-            Some(*files) != def.component_required_files && verify_archive_dir(path, files)
-        })
+fn is_imported_laya_layout(path: &Path, filename: &str, hosted: Option<&[&str]>) -> bool {
+    laya_layouts(filename).is_some_and(|layouts| {
+        layouts
+            .iter()
+            .any(|files| Some(*files) != hosted && verify_archive_dir(path, files))
     })
 }
 
@@ -800,24 +803,23 @@ pub fn silero_vad_valid(path: &Path) -> bool {
         && component_digest_matches(path, SILERO_VAD_SHA256)
 }
 
-fn verify_bare_model(path: &Path, def: &ModelDef) -> bool {
+fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) -> bool {
     #[cfg(feature = "embed-onnx")]
     {
         use audio_graph_local_compute::embed::*;
-        let pin = match def.filename {
+        let pin = match filename {
             WEIGHTS_FILE => Some(WEIGHTS_SHA256),
             TOKENIZER_FILE => Some(TOKENIZER_SHA256),
             _ => None,
         };
         if let Some(pin) = pin {
-            return verify_model_file(path, def.expected_size)
-                && component_digest_matches(path, pin);
+            return verify_model_file(path, expected_size) && component_digest_matches(path, pin);
         }
     }
-    if def.filename == SILERO_VAD_FILENAME {
+    if filename == SILERO_VAD_FILENAME {
         silero_vad_valid(path)
     } else {
-        verify_model_file(path, def.expected_size)
+        verify_model_file(path, expected_size)
     }
 }
 
@@ -829,12 +831,16 @@ fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
     if let Some(required) = def.component_required_files {
         let exists = path.exists();
         // An imported Laya export is installed even though it is not the downloaded layout.
-        let valid = verify_archive_dir(path, required) || is_imported_laya_layout(path, def);
+        let valid = verify_archive_dir(path, required)
+            || is_imported_laya_layout(path, def.filename, def.component_required_files);
         return (exists, exists && valid);
     }
 
     let exists = path.exists();
-    (exists, exists && verify_bare_model(path, def))
+    (
+        exists,
+        exists && verify_bare_model(path, def.filename, def.expected_size),
+    )
 }
 
 /// Check readiness of a single model file.
@@ -998,15 +1004,77 @@ fn build_progress(
     }
 }
 
+// Archive extraction, hashing existing files, and recursive removal can take
+// substantial time. Release the blocking slot before awaiting the network.
+async fn download_disk_work<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Download task failed: {e}"))?
+}
+
+async fn create_download_file(
+    path: &Path,
+) -> std::io::Result<tokio::io::BufWriter<tokio::fs::File>> {
+    // Batch the 8 KiB progress reads into fewer blocking-pool file writes.
+    let file = tokio::fs::File::create(path).await?;
+    Ok(tokio::io::BufWriter::with_capacity(64 * 1024, file))
+}
+
+async fn valid_downloaded_file(path: &Path, def: &ModelDef<'_>) -> Result<bool, String> {
+    let path = path.to_owned();
+    let filename = def.filename;
+    let size = def.expected_size;
+    download_disk_work(move || Ok(verify_bare_model(&path, filename, size))).await
+}
+
+async fn remove_download_path(path: &Path) -> Result<(), String> {
+    let path = path.to_owned();
+    download_disk_work(move || remove_path(&path)).await
+}
+
+async fn valid_download_directory(
+    path: &Path,
+    required: &'static [&'static str],
+) -> Result<bool, String> {
+    let path = path.to_owned();
+    download_disk_work(move || Ok(verify_archive_dir(&path, required))).await
+}
+
+async fn component_download_is_cached(
+    target: &Path,
+    def: &ModelDef<'_>,
+    required: &'static [&'static str],
+    hashes: &[(&str, &str)],
+) -> Result<bool, String> {
+    let target = target.to_owned();
+    let filename = def.filename;
+    let hosted = def.component_required_files;
+    let files: Vec<_> = hashes
+        .iter()
+        .map(|(name, hash)| (target.join(name), hash.to_string()))
+        .collect();
+    download_disk_work(move || {
+        // Preserve an imported export bundle even if its layout differs from the hosted files.
+        Ok(is_imported_laya_layout(&target, filename, hosted)
+            || (verify_archive_dir(&target, required)
+                && files
+                    .iter()
+                    .all(|(path, hash)| component_digest_matches(path, hash))))
+    })
+    .await
+}
+
 /// Download a model file by filename with progress reporting via Tauri events.
 ///
 /// Looks up the model definition by filename. If the file already exists and
-/// is valid, returns its path immediately. Otherwise performs a blocking HTTP
-/// download, emitting `model-download-progress` events at most once per
+/// is valid, returns its path immediately. Otherwise performs an HTTP
+/// download on the shared runtime, emitting `model-download-progress` events at most once per
 /// second (plus a final event on completion or error). Each event includes
 /// `elapsed_ms` so the frontend can compute `(total - downloaded) * elapsed /
 /// downloaded` as an ETA.
-pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String> {
+pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, String> {
     use tauri::Emitter;
 
     let def = MODELS
@@ -1014,39 +1082,50 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         .find(|m| m.filename == filename)
         .ok_or_else(|| format!("Unknown model filename: {}", filename))?;
 
-    let models_dir = get_models_dir(app)?;
+    let handle = app.clone();
+    let models_dir = download_disk_work(move || get_models_dir(&handle)).await?;
     let target_path = models_dir.join(filename);
 
     if let Some(required) = def.component_required_files {
-        return download_component_directory_model(app, def, required, &models_dir, &target_path);
+        return download_component_directory_model(app, def, required, &models_dir, &target_path)
+            .await;
     }
 
     if let Some(required) = def.archive_required_files {
-        return download_archive_model(app, def, required, &models_dir, &target_path);
+        return download_archive_model(app, def, required, &models_dir, &target_path).await;
     }
 
-    if target_path.exists() && verify_bare_model(&target_path, def) {
+    download_bare_model(def, &models_dir, |progress| {
+        let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, progress);
+    })
+    .await
+}
+
+async fn download_bare_model(
+    def: &ModelDef<'_>,
+    models_dir: &Path,
+    mut emit_progress: impl FnMut(&DownloadProgress),
+) -> Result<String, String> {
+    let filename = def.filename;
+    let target_path = models_dir.join(filename);
+    if valid_downloaded_file(&target_path, def).await? {
         return Ok(target_path.to_string_lossy().to_string());
     }
 
-    if target_path.exists() {
-        let _ = fs::remove_file(&target_path);
-    }
-
+    // Keep the existing entry, including a symlink with an unavailable target,
+    // until the verified file can replace it in one rename.
     // Download to a sibling `.download` temp file and rename onto `target_path`
     // only AFTER verification (P3). Writing straight to `target_path` means a
     // kill mid-download leaves a truncated file that, for `expected_size:None`
     // models, passes `verify_model_file` and is reported ready. The archive
     // path already uses this temp+rename idiom; mirror it here.
-    let download_path = models_dir.join(format!("{}.download", filename));
-    if download_path.exists() {
-        let _ = fs::remove_file(&download_path);
-    }
+    let download_path = models_dir.join(format!("{filename}.download"));
+    let _ = tokio::fs::remove_file(&download_path).await;
 
     let client = build_download_client();
     let response = client
         .get(def.url)
-        .send()
+        .await
         .map_err(|e| format!("Download failed: {}", e))?
         // A 404/403/HTML error page would otherwise stream into the file and
         // (for `expected_size:None` models) pass verification as a ready model
@@ -1060,8 +1139,9 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
     let total_size = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
 
-    let mut file =
-        fs::File::create(&download_path).map_err(|e| format!("Failed to create file: {}", e))?;
+    let mut file = create_download_file(&download_path)
+        .await
+        .map_err(|e| format!("Failed to create file: {}", e))?;
 
     let mut reader = response;
     let mut buffer = vec![0u8; 8192];
@@ -1070,14 +1150,15 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
     let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
 
     loop {
-        let bytes_read = match std::io::Read::read(&mut reader, &mut buffer) {
+        let bytes_read = match reader.read(&mut buffer).await {
             Ok(n) => n,
             Err(e) => {
                 let err_msg = format!("Read error: {}", e);
-                let _ = fs::remove_file(&download_path);
+                drop(file);
+                let _ = tokio::fs::remove_file(&download_path).await;
                 let progress =
                     build_progress(def, downloaded, total_size, start.elapsed(), "error");
-                let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+                emit_progress(&progress);
                 return Err(err_msg);
             }
         };
@@ -1086,6 +1167,7 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         }
 
         file.write_all(&buffer[..bytes_read])
+            .await
             .map_err(|e| format!("Write error: {}", e))?;
 
         downloaded += bytes_read as u64;
@@ -1093,30 +1175,36 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         if throttle.should_emit(Instant::now()) {
             let progress =
                 build_progress(def, downloaded, total_size, start.elapsed(), "downloading");
-            let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+            emit_progress(&progress);
         }
     }
-    // Ensure all buffered bytes hit disk before we verify size.
+    // Finish buffered writes before checking the file size and digest.
+    file.flush()
+        .await
+        .map_err(|e| format!("Write error: {e}"))?;
     drop(file);
 
-    if !verify_bare_model(&download_path, def) {
-        let actual_size = fs::metadata(&download_path).map(|m| m.len()).unwrap_or(0);
-        let _ = fs::remove_file(&download_path);
+    if !valid_downloaded_file(&download_path, def).await? {
+        let actual_size = tokio::fs::metadata(&download_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let _ = tokio::fs::remove_file(&download_path).await;
         let err_msg = format!(
             "Download verification failed for '{}': got {} bytes, expected ~{:?} bytes",
             filename, actual_size, def.expected_size
         );
         let progress = build_progress(def, downloaded, total_size, start.elapsed(), "error");
-        let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+        emit_progress(&progress);
         return Err(err_msg);
     }
 
     // Atomic install: rename the verified temp file onto the canonical path so
     // a concurrent reader never observes a partial file under `target_path`.
-    fs::rename(&download_path, &target_path).map_err(|e| {
-        let _ = fs::remove_file(&download_path);
-        format!("Failed to install downloaded model: {}", e)
-    })?;
+    if let Err(e) = tokio::fs::rename(&download_path, &target_path).await {
+        let _ = tokio::fs::remove_file(&download_path).await;
+        return Err(format!("Failed to install downloaded model: {e}"));
+    }
 
     let progress = build_progress(def, downloaded, total_size, start.elapsed(), "complete");
     // Force percent=100 on completion even if the server misreported total.
@@ -1124,7 +1212,7 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         percent: 100.0,
         ..progress
     };
-    let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+    emit_progress(&progress);
 
     Ok(target_path.to_string_lossy().to_string())
 }
@@ -1133,32 +1221,30 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
 /// `def.filename`, verifying it contains all `required_files`. Generalizes the
 /// original Zipformer-only path so the Zipformer ASR model and the pyannote
 /// diarization segmentation model (ADR-0017) share one implementation.
-fn download_archive_model(
+async fn download_archive_model(
     app: &AppHandle,
-    def: &ModelDef,
-    required_files: &[&str],
+    def: &ModelDef<'_>,
+    required_files: &'static [&'static str],
     models_dir: &Path,
     target_path: &Path,
 ) -> Result<String, String> {
     use tauri::Emitter;
 
-    if verify_archive_dir(target_path, required_files) {
+    if valid_download_directory(target_path, required_files).await? {
         return Ok(target_path.to_string_lossy().to_string());
     }
 
-    if target_path.exists() {
-        remove_path(target_path)?;
+    if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
+        remove_download_path(target_path).await?;
     }
 
     let archive_path = models_dir.join(format!("{}.tar.bz2.download", def.filename));
-    if archive_path.exists() {
-        let _ = fs::remove_file(&archive_path);
-    }
+    let _ = tokio::fs::remove_file(&archive_path).await;
 
     let client = build_download_client();
     let response = client
         .get(def.url)
-        .send()
+        .await
         .map_err(|e| format!("Download failed: {}", e))?
         // Reject 404/403/HTML error pages before they stream into the archive
         // file (P1): a non-2xx body would otherwise be handed to the bzip2/tar
@@ -1169,8 +1255,9 @@ fn download_archive_model(
 
     let total_size = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
-    let mut file =
-        fs::File::create(&archive_path).map_err(|e| format!("Failed to create archive: {}", e))?;
+    let mut file = create_download_file(&archive_path)
+        .await
+        .map_err(|e| format!("Failed to create archive: {}", e))?;
     let mut reader = response;
     let mut buffer = vec![0u8; 8192];
 
@@ -1178,10 +1265,11 @@ fn download_archive_model(
     let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
 
     loop {
-        let bytes_read = match std::io::Read::read(&mut reader, &mut buffer) {
+        let bytes_read = match reader.read(&mut buffer).await {
             Ok(n) => n,
             Err(e) => {
-                let _ = fs::remove_file(&archive_path);
+                drop(file);
+                let _ = tokio::fs::remove_file(&archive_path).await;
                 let progress =
                     build_progress(def, downloaded, total_size, start.elapsed(), "error");
                 let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
@@ -1193,6 +1281,7 @@ fn download_archive_model(
         }
 
         file.write_all(&buffer[..bytes_read])
+            .await
             .map_err(|e| format!("Write error: {}", e))?;
         downloaded += bytes_read as u64;
 
@@ -1202,18 +1291,20 @@ fn download_archive_model(
             let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
         }
     }
+    file.flush()
+        .await
+        .map_err(|e| format!("Write error: {e}"))?;
     drop(file);
 
-    extract_archive(
-        def.filename,
-        required_files,
-        &archive_path,
-        models_dir,
-        target_path,
-    )?;
-    let _ = fs::remove_file(&archive_path);
+    let name = def.filename;
+    let archive = archive_path.clone();
+    let root = models_dir.to_owned();
+    let target = target_path.to_owned();
+    download_disk_work(move || extract_archive(name, required_files, &archive, &root, &target))
+        .await?;
+    let _ = tokio::fs::remove_file(&archive_path).await;
 
-    if !verify_archive_dir(target_path, required_files) {
+    if !valid_download_directory(target_path, required_files).await? {
         let progress = build_progress(def, downloaded, total_size, start.elapsed(), "error");
         let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
         return Err(format!(
@@ -1231,10 +1322,10 @@ fn download_archive_model(
     Ok(target_path.to_string_lossy().to_string())
 }
 
-fn download_component_directory_model(
+async fn download_component_directory_model(
     app: &AppHandle,
-    def: &ModelDef,
-    required_files: &[&str],
+    def: &ModelDef<'_>,
+    required_files: &'static [&'static str],
     models_dir: &Path,
     target_path: &Path,
 ) -> Result<String, String> {
@@ -1254,11 +1345,12 @@ fn download_component_directory_model(
             let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, progress);
         },
     )
+    .await
 }
 
-fn download_component_directory(
-    def: &ModelDef,
-    required_files: &[&str],
+async fn download_component_directory(
+    def: &ModelDef<'_>,
+    required_files: &'static [&'static str],
     expected_hashes: &[(&str, &str)],
     models_dir: &Path,
     target_path: &Path,
@@ -1272,29 +1364,20 @@ fn download_component_directory(
         return Err("Model component SHA-256 metadata is incomplete".into());
     }
 
-    // An imported export bundle is already valid (`model_exists_and_is_valid`); removing it to download
-    // the hosted layout would lose a working model whenever the download fails.
-    if is_imported_laya_layout(target_path, def) {
+    if component_download_is_cached(target_path, def, required_files, expected_hashes).await? {
         return Ok(target_path.to_string_lossy().to_string());
     }
 
-    if verify_archive_dir(target_path, required_files)
-        && expected_hashes
-            .iter()
-            .all(|(name, digest)| component_digest_matches(&target_path.join(name), digest))
-    {
-        return Ok(target_path.to_string_lossy().to_string());
-    }
-
-    if target_path.exists() {
-        remove_path(target_path)?;
+    if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
+        remove_download_path(target_path).await?;
     }
 
     let install_dir = models_dir.join(format!("{}.downloading", def.filename));
-    if install_dir.exists() {
-        remove_path(&install_dir)?;
+    if tokio::fs::try_exists(&install_dir).await.unwrap_or(false) {
+        remove_download_path(&install_dir).await?;
     }
-    fs::create_dir_all(&install_dir)
+    tokio::fs::create_dir_all(&install_dir)
+        .await
         .map_err(|e| format!("Failed to create model component directory: {}", e))?;
 
     let client = build_download_client();
@@ -1320,21 +1403,20 @@ fn download_component_directory(
         let component_path = install_dir.join(component);
         let component_tmp_path = install_dir.join(format!("{}.download", component));
         if let Some(parent) = component_tmp_path.parent() {
-            fs::create_dir_all(parent)
+            tokio::fs::create_dir_all(parent)
+                .await
                 .map_err(|e| format!("Failed to create model component directory: {}", e))?;
         }
-        if component_tmp_path.exists() {
-            let _ = fs::remove_file(&component_tmp_path);
-        }
+        let _ = tokio::fs::remove_file(&component_tmp_path).await;
 
         let response = match client
             .get(&component_url)
-            .send()
+            .await
             .and_then(|r| r.error_for_status())
         {
             Ok(response) => response,
             Err(error) => {
-                let _ = remove_path(&install_dir);
+                let _ = remove_download_path(&install_dir).await;
                 let progress = build_progress(
                     def,
                     downloaded_total,
@@ -1352,16 +1434,18 @@ fn download_component_directory(
 
         let content_length = response.content_length().unwrap_or(0);
         expected_total = expected_total.saturating_add(content_length);
-        let mut file = fs::File::create(&component_tmp_path)
+        let mut file = create_download_file(&component_tmp_path)
+            .await
             .map_err(|e| format!("Failed to create component file: {}", e))?;
         let mut reader = response;
         let mut buffer = vec![0u8; 8192];
 
         loop {
-            let bytes_read = match std::io::Read::read(&mut reader, &mut buffer) {
+            let bytes_read = match reader.read(&mut buffer).await {
                 Ok(n) => n,
                 Err(error) => {
-                    let _ = remove_path(&install_dir);
+                    drop(file);
+                    let _ = remove_download_path(&install_dir).await;
                     let progress = build_progress(
                         def,
                         downloaded_total,
@@ -1381,6 +1465,7 @@ fn download_component_directory(
             }
 
             file.write_all(&buffer[..bytes_read])
+                .await
                 .map_err(|e| format!("Write error for component '{}': {}", component, e))?;
             if let Some(digest) = &mut digest {
                 digest.update(&buffer[..bytes_read]);
@@ -1398,6 +1483,9 @@ fn download_component_directory(
                 emit_progress(&progress);
             }
         }
+        file.flush()
+            .await
+            .map_err(|e| format!("Write error for component '{component}': {e}"))?;
         drop(file);
         let digest_valid = match (digest, expected_digest) {
             (Some(actual), Some(expected)) => actual.finalize()[..] == expected,
@@ -1405,8 +1493,11 @@ fn download_component_directory(
             _ => false,
         };
 
-        if !verify_model_file(&component_tmp_path, None) || !digest_valid {
-            let _ = remove_path(&install_dir);
+        let nonempty = tokio::fs::metadata(&component_tmp_path)
+            .await
+            .is_ok_and(|m| m.len() > 0);
+        if !nonempty || !digest_valid {
+            let _ = remove_download_path(&install_dir).await;
             let progress = build_progress(
                 def,
                 downloaded_total,
@@ -1421,14 +1512,17 @@ fn download_component_directory(
             ));
         }
 
-        fs::rename(&component_tmp_path, &component_path).map_err(|e| {
-            let _ = remove_path(&install_dir);
-            format!("Failed to install model component '{}': {}", component, e)
-        })?;
+        if let Err(e) = tokio::fs::rename(&component_tmp_path, &component_path).await {
+            let _ = remove_download_path(&install_dir).await;
+            return Err(format!(
+                "Failed to install model component '{}': {}",
+                component, e
+            ));
+        }
     }
 
-    if !verify_archive_dir(&install_dir, required_files) {
-        let _ = remove_path(&install_dir);
+    if !valid_download_directory(&install_dir, required_files).await? {
+        let _ = remove_download_path(&install_dir).await;
         let progress = build_progress(
             def,
             downloaded_total,
@@ -1443,7 +1537,8 @@ fn download_component_directory(
         ));
     }
 
-    fs::rename(&install_dir, target_path)
+    tokio::fs::rename(&install_dir, target_path)
+        .await
         .map_err(|e| format!("Failed to install model directory: {}", e))?;
 
     let progress = DownloadProgress {
@@ -1660,7 +1755,7 @@ mod tests {
             .unwrap();
         fs::write(&path, vec![0; TOKENIZER_SIZE as usize]).unwrap();
         assert!(verify_model_file(&path, Some(TOKENIZER_SIZE)));
-        assert!(!verify_bare_model(&path, def));
+        assert!(!verify_bare_model(&path, def.filename, def.expected_size));
         fs::remove_file(&path).unwrap();
         assert!(
             MODELS
@@ -1855,8 +1950,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn component_hash_failure_never_installs_or_reports_complete() {
+    #[tokio::test]
+    async fn component_hash_failure_never_installs_or_reports_complete() {
         let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "corrupt");
         let def = hashed_component_fixture(&url);
         let root = std::env::temp_dir().join(format!(
@@ -1875,6 +1970,7 @@ mod tests {
             &target,
             |progress| statuses.push(progress.status.clone()),
         )
+        .await
         .unwrap_err();
         assert!(error.contains("SHA-256"));
         assert!(!target.exists());
@@ -1884,8 +1980,8 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn component_cache_hash_mismatch_forces_verified_redownload() {
+    #[tokio::test]
+    async fn component_cache_hash_mismatch_forces_verified_redownload() {
         let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
         let def = hashed_component_fixture(&url);
         let root = std::env::temp_dir().join(format!(
@@ -1907,6 +2003,7 @@ mod tests {
             &target,
             |progress| statuses.push(progress.status.clone()),
         )
+        .await
         .unwrap();
         assert_eq!(fs::read(component).unwrap(), b"model-bytes");
         assert_eq!(statuses.last().map(String::as_str), Some("complete"));
@@ -1914,8 +2011,8 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn error_for_status_rejects_non_2xx_html_body() {
+    #[tokio::test]
+    async fn error_for_status_rejects_non_2xx_html_body() {
         // P1 regression guard: a 404 that returns an HTML error page must be
         // rejected at the HTTP layer via `.error_for_status()`, NOT streamed
         // into the target file. Before the fix, `download_model`/`
@@ -1931,7 +2028,7 @@ mod tests {
         );
 
         let client = build_download_client();
-        let result = client.get(&url).send().and_then(|r| r.error_for_status());
+        let result = client.get(&url).await.and_then(|r| r.error_for_status());
 
         let err = result.expect_err("a 404 HTML page must be rejected, not accepted as a model");
         assert!(
@@ -1940,15 +2037,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn error_for_status_passes_2xx() {
+    #[tokio::test]
+    async fn error_for_status_passes_2xx() {
         // Complement: a normal 200 must NOT be turned into an error so real
         // downloads still proceed.
         let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
         let client = build_download_client();
         let resp = client
             .get(&url)
-            .send()
+            .await
             .and_then(|r| r.error_for_status())
             .expect("a 200 response must pass error_for_status");
         assert!(resp.status().is_success());
@@ -2203,8 +2300,8 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
     }
 
-    #[test]
-    fn failed_multilingual_download_keeps_an_imported_export_bundle() {
+    #[tokio::test]
+    async fn failed_multilingual_download_keeps_an_imported_export_bundle() {
         let url = spawn_oneshot_http(404, "Not Found", "text/html", "<html>missing</html>");
         let def = ModelDef {
             name: "Laya multilingual fixture",
@@ -2232,6 +2329,7 @@ mod tests {
             &target,
             |progress| statuses.push(progress.status.clone()),
         )
+        .await
         .unwrap();
         assert_eq!(Path::new(&installed), target);
         assert!(statuses.is_empty());
@@ -2252,5 +2350,284 @@ mod tests {
                 .exists()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // ----- #717 part 2: the async download client ---------------------------
+
+    // A lost production deadline must terminate the fixture independently.
+    const STALL_FIXTURE_DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Accepts one connection, reads the request head, writes `reply` and
+    /// then either closes (`hold == false`) or keeps the connection open
+    /// until the client closes it or the fixture deadline expires.
+    fn spawn_raw_http(reply: String, hold: bool) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(STALL_FIXTURE_DEADLINE))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+                if hold {
+                    let _ = stream.read(&mut buf);
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn fresh_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("audiograph-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn bare_model_replaces_the_existing_entry_only_after_verification() {
+        async fn download(root: &Path, url: &str) -> Result<String, String> {
+            let def = ModelDef {
+                name: "fixture",
+                filename: "fixture.onnx",
+                url,
+                expected_size: Some(11),
+                description: "",
+                archive_required_files: None,
+                component_required_files: None,
+            };
+            download_bare_model(&def, root, |_| {}).await
+        }
+
+        let root = fresh_root("verified-replacement");
+        fs::create_dir(&root).unwrap();
+        let target = root.join("fixture.onnx");
+        let backing = root.join("external-model");
+        #[cfg(unix)]
+        let link = std::os::unix::fs::symlink(&backing, &target);
+        #[cfg(windows)]
+        let link = std::os::windows::fs::symlink_file(&backing, &target);
+        let linked = match link {
+            Ok(()) => true,
+            // Windows can require a privilege to create a symlink. Still
+            // exercise failed and successful replacement of a regular file.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                fs::write(&target, b"old").unwrap();
+                false
+            }
+            Err(error) => panic!("could not create fixture symlink: {error}"),
+        };
+
+        let unavailable = spawn_oneshot_http(503, "Unavailable", "text/plain", "later");
+        assert!(
+            download(&root, &unavailable)
+                .await
+                .unwrap_err()
+                .contains("503")
+        );
+        if linked {
+            // The backing file becomes available again after the failed GET.
+            fs::write(&backing, b"old").unwrap();
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.is_symlink(), linked);
+
+        let invalid = spawn_oneshot_http(200, "OK", "application/octet-stream", "short");
+        assert!(
+            download(&root, &invalid)
+                .await
+                .unwrap_err()
+                .contains("verification failed")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.is_symlink(), linked);
+        assert!(!root.join("fixture.onnx.download").exists());
+
+        let verified = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
+        download(&root, &verified).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"model-bytes");
+        assert!(!target.is_symlink());
+        if linked {
+            assert_eq!(fs::read(&backing).unwrap(), b"old");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #717 part 2: a model host's redirect to another host (its CDN) is
+    /// still followed, and the bytes from there are verified and installed.
+    ///
+    /// Control: the redirecting host alone serves no model bytes, so the
+    /// download completes only by following the redirect.
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_followed() {
+        let cdn = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
+        let host = spawn_raw_http(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {cdn}/blob/tokenizer.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            false,
+        );
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-redirect");
+        let target = root.join(def.filename);
+        let expected = hex::encode(Sha256::digest(b"model-bytes"));
+        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
+        let mut statuses = Vec::new();
+        download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &hashes,
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .await
+        .expect("the redirect is followed");
+        assert_eq!(
+            fs::read(target.join("tokenizer/tokenizer.json")).unwrap(),
+            b"model-bytes"
+        );
+        assert_eq!(statuses.last().map(String::as_str), Some("complete"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #717 part 2: a transfer cut off part-way is a read error, as before:
+    /// the partial download is removed, nothing is installed, and the last
+    /// progress the UI sees is "error".
+    ///
+    /// Control: `component_cache_hash_mismatch_forces_verified_redownload`
+    /// installs the same fixture when the whole body arrives.
+    #[tokio::test]
+    async fn a_transfer_cut_off_part_way_removes_the_partial_download() {
+        let host = spawn_raw_http(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\nmodel-by"
+                .to_string(),
+            false,
+        );
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-cut-off");
+        let target = root.join(def.filename);
+        let expected = hex::encode(Sha256::digest(b"model-bytes"));
+        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
+        let mut statuses = Vec::new();
+        let error = download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &hashes,
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Read error for model component 'tokenizer/tokenizer.json': request or response body error"
+        );
+        assert!(!target.exists());
+        assert!(!root.join("hashed-component.downloading").exists());
+        assert_eq!(statuses.last().map(String::as_str), Some("error"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// #717 part 2: an empty component fails the size check, as before.
+    ///
+    /// Control: `component_cache_hash_mismatch_forces_verified_redownload`
+    /// installs a non-empty body through the same path.
+    #[tokio::test]
+    async fn an_empty_component_fails_verification_and_is_not_installed() {
+        let host = spawn_oneshot_http(200, "OK", "application/octet-stream", "");
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-empty");
+        let target = root.join(def.filename);
+        let mut statuses = Vec::new();
+        let error = download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &[],
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Download size/SHA-256 verification failed for model component 'tokenizer/tokenizer.json'"
+        );
+        assert!(!target.exists());
+        assert!(!root.join("hashed-component.downloading").exists());
+        assert_eq!(statuses.last().map(String::as_str), Some("error"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// #717 part 2: no response headers within the read timeout fails the
+    /// request with the blocking client's error text.
+    ///
+    /// Control: the same server with a reply (`error_for_status_passes_2xx`)
+    /// answers within the timeout.
+    #[tokio::test]
+    async fn a_host_that_never_answers_fails_at_the_read_timeout() {
+        let host = spawn_raw_http(String::new(), true);
+        let url = format!("{host}/model.bin");
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
+        let error = client.get(&url).await.unwrap_err();
+        assert!(matches!(
+            error,
+            crate::http_client::DownloadError::HeadersTimedOut(_)
+        ));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error.to_string(),
+            format!("error sending request for url ({url})")
+        );
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < STALL_FIXTURE_DEADLINE, "{elapsed:?}");
+    }
+
+    /// #717 part 2: a body that stops sending fails the read at the read
+    /// timeout, with the blocking client's error text, after the bytes that
+    /// did arrive.
+    ///
+    /// Control: the bytes before the stall are read.
+    #[tokio::test]
+    async fn a_body_that_stalls_fails_the_read_at_the_read_timeout() {
+        let host = spawn_raw_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmodel-by".to_string(),
+            true,
+        );
+        let timeout = Duration::from_millis(300);
+        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
+        let mut response = client
+            .get(&format!("{host}/model.bin"))
+            .await
+            .and_then(|response| response.error_for_status())
+            .expect("the headers arrive");
+        let mut buf = [0u8; 64];
+        let n = response
+            .read(&mut buf)
+            .await
+            .expect("the first bytes arrive");
+        assert_eq!(&buf[..n], b"model-by");
+        let started = Instant::now();
+        let error = response.read(&mut buf).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "error decoding response body");
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < STALL_FIXTURE_DEADLINE, "{elapsed:?}");
     }
 }

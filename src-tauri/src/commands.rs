@@ -1631,8 +1631,9 @@ type ClientTarget<C> = Option<(
     crate::asr::ProviderContentEgressPolicy,
 )>;
 
-/// One `AppState` LLM client cache slot. Both slots wrap a reqwest blocking
-/// client, so building or dropping one must stay off the async executor.
+/// One `AppState` LLM client cache slot. Building or dropping one stays off
+/// the async executor, as when both wrapped a `reqwest::blocking` client
+/// (before #717 part 2); each now holds an async `reqwest::Client`.
 trait CachedLlmClient: Sized {
     type Config: Clone + PartialEq;
     const NAME: &'static str;
@@ -8652,7 +8653,7 @@ pub fn list_available_models(app: tauri::AppHandle) -> AppResult<Vec<crate::mode
 
 /// RAII guard that removes a model filename from `downloads_in_flight` on drop,
 /// so the in-flight slot is freed whether the download succeeds, errors, or the
-/// `spawn_blocking` task panics (AUD-MDL1 / #58, P2).
+/// transfer task panics (AUD-MDL1 / #58, P2).
 struct DownloadGuard {
     in_flight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     filename: String,
@@ -8666,10 +8667,24 @@ impl Drop for DownloadGuard {
     }
 }
 
+impl DownloadGuard {
+    fn spawn_transfer(
+        self,
+        download: impl std::future::Future<Output = Result<String, String>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<String, String>> {
+        tokio::spawn(async move {
+            // Dropping the IPC waiter detaches this task. Keep the filename
+            // until the last write or rename has finished.
+            let _guard = self;
+            download.await
+        })
+    }
+}
+
 /// Download a model by filename, with progress events emitted to the frontend.
 ///
-/// Runs the blocking HTTP download on a background thread via
-/// `tokio::task::spawn_blocking` so the IPC handler stays async (G3).
+/// The transfer awaits HTTP on the runtime. File work can use its blocking
+/// pool without occupying the slot needed for DNS resolution.
 ///
 /// Rejects a second concurrent download of the same model: two callers racing
 /// the same target file would write to the same `.download` temp and fight over
@@ -8695,13 +8710,13 @@ pub async fn download_model_cmd(
             )));
         }
     }
-    let _guard = DownloadGuard {
+    let guard = DownloadGuard {
         in_flight: state.downloads_in_flight.clone(),
         filename: model_filename.clone(),
     };
 
-    let handle = app.clone();
-    tokio::task::spawn_blocking(move || crate::models::download_model(&handle, &model_filename))
+    guard
+        .spawn_transfer(async move { crate::models::download_model(&app, &model_filename).await })
         .await
         .map_err(|e| format!("Download task failed: {}", e))?
         .map_err(AppError::from)
@@ -16991,6 +17006,70 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn model_download_resolves_hostname_with_one_blocking_slot_and_owns_its_claim() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::user_data::in_private_test_process(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            tauri::async_runtime::set(runtime.handle().clone());
+            let result = runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let filename = "fixture".to_owned();
+                let guard = DownloadGuard {
+                    in_flight: Arc::new(std::sync::Mutex::new([filename.clone()].into())),
+                    filename: filename.clone(),
+                };
+                let in_flight = guard.in_flight.clone();
+                let client = crate::http_client::DownloadClient::new(
+                    reqwest::Client::builder().no_proxy().build().unwrap(),
+                    Duration::from_secs(4),
+                );
+                let (complete, received) = tokio::sync::oneshot::channel();
+                let waiter = tokio::spawn(async move {
+                    guard
+                        .spawn_transfer(async move {
+                            let mut response = client
+                                .get(&format!("http://localhost:{port}/model"))
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let mut byte = [0];
+                            let count =
+                                response.read(&mut byte).await.map_err(|e| e.to_string())?;
+                            complete.send((count, byte)).unwrap();
+                            Ok(String::new())
+                        })
+                        .await
+                });
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = [0; 1024];
+                    assert!(socket.read(&mut request).await.unwrap() > 0);
+                    waiter.abort();
+                    assert!(waiter.await.unwrap_err().is_cancelled());
+                    assert!(in_flight.lock().unwrap().contains(&filename));
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+                        .await
+                        .unwrap();
+                    assert_eq!(received.await.unwrap(), (1, [b'x']));
+                    assert!(!in_flight.lock().unwrap().contains(&filename));
+                })
+                .await
+            });
+            runtime.shutdown_background();
+            result.expect(
+                "hostname lookup and the detached transfer completed with one blocking slot",
+            );
+        });
+    }
 
     #[test]
     fn open_logs_dir_spawn_failure_returns_closed_code() {

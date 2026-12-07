@@ -59,10 +59,13 @@ default notes route:
 | **C — TTS / speak-aloud** | optional chat-token output; None is the notes default | `tts/`, `speak_aloud.rs`, `playback/` |
 
 The backend processing system is **OS-thread based**, not a single async runtime. Cross-thread
-communication is almost entirely `crossbeam-channel` bounded queues. Each
-streaming provider (Deepgram, AssemblyAI, AWS, Gemini, Deepgram Aura TTS) owns
-its **own small tokio runtime** internally and bridges back to the std-thread
-world over channels.
+communication is almost entirely `crossbeam-channel` bounded queues. Async
+I/O runs on the application's **one shared Tokio runtime**
+(`shared_runtime.rs`, #717): the streaming provider sockets, the realtime
+agents, LLM requests, cloud ASR uploads, and model downloads. Sentry uses its
+own transport runtime and still enables reqwest's blocking feature. An OS thread that needs a result waits for it with
+`shared_runtime::block_on` and bridges back to the std-thread world over
+channels.
 
 Rust owns capture, source timing, credentials, long-lived provider sockets,
 revision ledgers, projection scheduling/materialization, and session files.
@@ -159,7 +162,9 @@ flagged explicitly.
 | `extraction-*` pool | 4 | `speech/mod.rs:26` | Background entity extraction | **rayon**, parallel |
 | `agent-react-*` pool | 2 | `speech/mod.rs:42` | Heuristic agent proposals | **rayon**, parallel |
 | `diarization-clustering` | 1 per source lane (live clustering only) | `diarization/worker.rs` (`LiveDiarizationWorker::spawn`) | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
-| `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time |
+| `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time; a job's HTTP request (`ApiClient`, `OpenRouterClient`) is awaited with `shared_runtime::block_on`, polled on this thread (#717 part 2) |
+| `cloud-asr-worker` | 1 (cloud batch ASR) | `speech/mod.rs` (`cloud-asr-worker`) | Upload each segment to the OpenAI-compatible `/audio/transcriptions` endpoint | Sequential; each upload is awaited with `shared_runtime::block_on` (#717 part 2) |
+| model download | 1 task per active filename | `commands.rs` (`download_model_cmd`) | Stream a model to disk, verify it, then install it | The transfer owns the filename until it finishes. HTTP reads are awaited. Buffered file writes, cached-file hashes, and archive extraction use the blocking pool for disk work. |
 | realtime agent session task | 1 task per session, on the shared runtime (#717) | `gemini/mod.rs`, `openai_realtime/mod.rs` (`connect_authorized`) | Gemini Live / OpenAI Realtime WebSocket | **tokio**, the application's shared runtime |
 | `gemini-audio-sender` | 1 | `commands.rs:3572` | Pump PCM to Gemini | Sequential |
 | `gemini-event-receiver` | 1 | `commands.rs:3656` | Consume `GeminiEvent`, feed graph | Sequential |
@@ -541,8 +546,10 @@ The batch path is the clearest example of **sequential-then-parallel**:
 
 - **Sequential within the worker:** ASR → diarization → persist/emit happen
   one segment at a time on a single thread (`speech/mod.rs:1315-1411`). Whisper
-  inference is blocking CPU work (`asr/mod.rs:234`); HTTP is a blocking
-  `reqwest::blocking` POST with a 30 s timeout (`asr/cloud.rs:121`).
+  inference is blocking CPU work (`asr/mod.rs:234`); the cloud upload is an
+  async multipart POST the `cloud-asr-worker` thread waits for on the shared
+  runtime (`shared_runtime::block_on`), with 30 s for the response headers
+  and 30 s more for the body (`asr/cloud.rs`, `UPLOAD_TIMEOUT`; #717 part 2).
 - **Speaker label: Simple, then the local lane.** The inline diarization step
   is the Simple heuristic. When the segment's source has a local lane (section
   6.2), the worker then looks the segment up in the lane's spans by time
@@ -862,6 +869,15 @@ flowchart TD
   (`streaming.rs:244`), so it is genuinely concurrent with background
   extraction. Blocking chat (LocalLlama/MistralRs/Bedrock) goes *through* the
   executor as an interactive job (`commands.rs:1490`).
+- **HTTP from the worker** (#717 part 2): `ApiClient` and
+  `OpenRouterClient` are async `reqwest::Client`s built by
+  `http_client::build` (no automatic redirect or retry; no proxy for a
+  loopback endpoint). The worker waits for each request with
+  `shared_runtime::block_on`, which polls it on the worker thread, so the
+  thread-local admission and attempt hooks (`http_diag::wire_attempts`)
+  still see it. From an async caller, the HTTP completion runs in a Tokio
+  task that awaits network I/O and carries its attempt accounting across
+  polls. Local inference continues to use the blocking pool.
 - **Fallback chain** (per provider, first success wins, `executor.rs:260`):
   e.g. `LocalLlama → native → openrouter → api → mistralrs`, with rule-based NER
   (`graph/extraction.rs`) as the always-available terminal fallback.
