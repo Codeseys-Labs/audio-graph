@@ -1616,9 +1616,10 @@ impl LlmProvider for OpenAiCompatLlm {
         let call_template = template.clone();
         let handoff = Arc::new(AttemptHandoff::default());
         let call_handoff = handoff.clone();
+        // The call runs on a blocking thread, which waits for the request on
+        // the shared runtime: a cancel stops the wait, not the request, as
+        // it always has, and the call's attempts are reported on that thread.
         let outcome = run_blocking(&cancel, move || {
-            // A client for a request snapshot is built, used and dropped on
-            // this blocking thread, never inside the async runtime.
             let client = client.unwrap_or_else(|| {
                 let (config, policy) = built.expect("a request target carries its config");
                 ApiClient::new(config).with_content_egress_policy(policy)
@@ -1627,7 +1628,11 @@ impl LlmProvider for OpenAiCompatLlm {
                 &call_template,
                 &|| client.requests_sent(),
                 Some(&call_handoff),
-                || client.chat_completion_with_wire_outcome(tuples, form),
+                || {
+                    crate::shared_runtime::block_on(
+                        client.chat_completion_with_wire_outcome(tuples, form),
+                    )
+                },
                 wire_evidence,
             )
         })
@@ -1835,7 +1840,12 @@ impl LlmProvider for OpenRouterLlm {
                 &call_template,
                 &|| client.requests_sent(),
                 Some(&call_handoff),
-                || client.chat_completion_diagnostic(tuples, &form, hint),
+                // Waited for on this blocking thread, as in the adapter above.
+                || {
+                    crate::shared_runtime::block_on(
+                        client.chat_completion_diagnostic(tuples, &form, hint),
+                    )
+                },
                 wire_evidence,
             )
         })
@@ -2388,8 +2398,8 @@ mod tests {
     /// streaming alike, before any connection opens, and its receipt records
     /// that nothing moved.
     ///
-    /// Blocking calls run on a plain thread, as on the executor's worker:
-    /// the blocking clients own a runtime of their own.
+    /// Blocking calls run on a plain thread, as on the executor's worker,
+    /// which waits for them on the shared runtime.
     #[test]
     fn a_blocked_client_refuses_a_foreign_request_before_connecting() {
         let rt = tokio::runtime::Runtime::new().expect("rt");
@@ -2878,7 +2888,7 @@ mod tests {
         }
     }
 
-    /// The loopback clients, async (SSE included) and blocking, connect
+    /// The loopback clients (SSE and the job client included) connect
     /// directly whatever proxy the builder was given, and hand a redirect
     /// back instead of following it. The control shows the proxy is real.
     #[tokio::test(flavor = "multi_thread")]
@@ -2905,31 +2915,19 @@ mod tests {
             crate::llm::streaming::sse_client_builder(&target, proxied_builder())
                 .build()
                 .expect("sse client"),
+            // What `http_client::build` makes for a loopback `ApiClient`.
+            crate::llm::http_diag::loopback_async_builder(
+                crate::llm::http_diag::job_client_builder()
+                    .proxy(reqwest::Proxy::all(&proxy).expect("proxy url"))
+                    .timeout(Duration::from_secs(2)),
+            )
+            .build()
+            .expect("job loopback client"),
         ];
         for client in hardened {
             let response = client.get(&target).send().await.expect("a direct reply");
             assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         }
-
-        let blocking_proxy = proxy.clone();
-        let blocking_target = target.clone();
-        let status = std::thread::spawn(move || {
-            let client = crate::llm::http_diag::loopback_blocking_builder(
-                reqwest::blocking::Client::builder()
-                    .proxy(reqwest::Proxy::all(&blocking_proxy).expect("proxy url"))
-                    .timeout(Duration::from_secs(2)),
-            )
-            .build()
-            .expect("blocking loopback client");
-            client
-                .get(&blocking_target)
-                .send()
-                .expect("a direct reply")
-                .status()
-        })
-        .join()
-        .expect("blocking thread");
-        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
 
         assert_eq!(
             proxied.load(Ordering::SeqCst),

@@ -1631,8 +1631,9 @@ type ClientTarget<C> = Option<(
     crate::asr::ProviderContentEgressPolicy,
 )>;
 
-/// One `AppState` LLM client cache slot. Both slots wrap a reqwest blocking
-/// client, so building or dropping one must stay off the async executor.
+/// One `AppState` LLM client cache slot. Building or dropping one stays off
+/// the async executor, as when both wrapped a `reqwest::blocking` client
+/// (before #717 part 2); each now holds an async `reqwest::Client`.
 trait CachedLlmClient: Sized {
     type Config: Clone + PartialEq;
     const NAME: &'static str;

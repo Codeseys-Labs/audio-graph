@@ -8058,7 +8058,13 @@ pub(crate) fn run_cloud_asr_speech_processor(
                     is_transcribing_asr,
                     shared_for_worker,
                     config_for_worker,
-                    |segment| crate::asr::cloud::transcribe_segment(&cloud_config, segment),
+                    // This OS thread waits for each upload on the shared runtime.
+                    |segment| {
+                        crate::shared_runtime::block_on(crate::asr::cloud::transcribe_segment(
+                            &cloud_config,
+                            segment,
+                        ))
+                    },
                 );
             }
         });

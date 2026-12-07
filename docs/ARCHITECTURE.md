@@ -1351,6 +1351,7 @@ audio-graph/
 |   +-- capabilities/default.json       # Tauri v2 permissions
 |   +-- src/
 |       +-- lib.rs                      # Tauri builder + command registration
+|       +-- http_client.rs              # The async HTTP clients, one per policy (#717)
 |       +-- state.rs                    # AppState shared runtime state
 |       +-- commands.rs                 # Tauri IPC boundary
 |       +-- events.rs                   # Event constants + payload types
@@ -1406,7 +1407,7 @@ audio-graph/
 | `rsac` | v0.4.1 Git pin at `7956e6ef24a44672d502e72b0500efb27530e3b9` | Cross-platform desktop audio capture |
 | `serde` / `serde_json` | 1.0 | Serialization |
 | `serde_yaml` | 0.9 | Credential store format |
-| `tokio` | 1.50 | Async runtime (for WebSocket providers) |
+| `tokio` | 1.50 | Async runtime: one shared runtime (`shared_runtime.rs`) for WebSocket providers and every HTTP request |
 | `crossbeam-channel` | 0.5 | Inter-thread communication |
 | `log` / `env_logger` | 0.4 / 0.11 | Logging |
 | `uuid` | 1.22 | UUID generation |
@@ -1425,7 +1426,7 @@ audio-graph/
 | Crate | Version | Purpose |
 |---|---|---|
 | `whisper-rs` | 0.16 | Local Whisper ASR (whisper.cpp bindings) |
-| `reqwest` | 0.13 | HTTP client (cloud ASR API, multipart uploads) |
+| `reqwest` | 0.13 | Async HTTP client only (no `blocking` feature since #717 part 2): LLM chat, cloud ASR multipart uploads, model downloads. The clients are built by `http_client::build`; OS threads wait with `shared_runtime::block_on` |
 | `sherpa-onnx` | 1.13.x | Optional local streaming Zipformer ASR |
 
 #### AWS Integration

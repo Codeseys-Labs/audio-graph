@@ -44,6 +44,7 @@ pub mod fs_util;
 pub mod gemini;
 pub mod graph;
 mod graph_speakers;
+pub(crate) mod http_client;
 pub mod identity;
 mod layout_marker;
 pub mod llm;

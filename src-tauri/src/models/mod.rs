@@ -31,20 +31,24 @@ const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// download thread forever (P4).
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Build the blocking HTTP client used for every model download.
+/// Build the HTTP client used for every model download.
 ///
-/// `reqwest::blocking::Client::new()` has **no** timeouts, so a host that
-/// accepts the TCP connection and then never sends bytes hangs the download
-/// thread indefinitely (P4). We pin a connect timeout (fast-fail on dead
-/// hosts) and an overall read timeout (bounded stall tolerance). Falls back to
-/// the default client only if the builder somehow fails, which is unreachable
-/// in practice but keeps the call sites infallible.
-fn build_download_client() -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_READ_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+/// A client with **no** timeouts would let a host that accepts the TCP
+/// connection and then never sends bytes hang the download thread
+/// indefinitely (P4). We pin a connect timeout (fast-fail on dead hosts) and a
+/// read timeout (bounded stall tolerance): the response headers, and then each
+/// read of the body, must arrive within it. Falls back to a client without
+/// the connect timeout only if the builder somehow fails, which is
+/// unreachable in practice but keeps the call sites infallible.
+///
+/// The download runs on a `spawn_blocking` thread; the client waits for each
+/// read on the shared runtime ([`crate::http_client::DownloadClient`]).
+fn build_download_client() -> crate::http_client::DownloadClient {
+    let client = crate::http_client::build(crate::http_client::ClientSpec::ModelDownload {
+        connect_timeout: DOWNLOAD_CONNECT_TIMEOUT,
+    })
+    .unwrap_or_else(|_| reqwest::Client::new());
+    crate::http_client::DownloadClient::new(client, DOWNLOAD_READ_TIMEOUT)
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,8 +1005,8 @@ fn build_progress(
 /// Download a model file by filename with progress reporting via Tauri events.
 ///
 /// Looks up the model definition by filename. If the file already exists and
-/// is valid, returns its path immediately. Otherwise performs a blocking HTTP
-/// download, emitting `model-download-progress` events at most once per
+/// is valid, returns its path immediately. Otherwise performs an HTTP
+/// download on the calling thread, emitting `model-download-progress` events at most once per
 /// second (plus a final event on completion or error). Each event includes
 /// `elapsed_ms` so the frontend can compute `(total - downloaded) * elapsed /
 /// downloaded` as an ETA.
@@ -1046,7 +1050,6 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
     let client = build_download_client();
     let response = client
         .get(def.url)
-        .send()
         .map_err(|e| format!("Download failed: {}", e))?
         // A 404/403/HTML error page would otherwise stream into the file and
         // (for `expected_size:None` models) pass verification as a ready model
@@ -1158,7 +1161,6 @@ fn download_archive_model(
     let client = build_download_client();
     let response = client
         .get(def.url)
-        .send()
         .map_err(|e| format!("Download failed: {}", e))?
         // Reject 404/403/HTML error pages before they stream into the archive
         // file (P1): a non-2xx body would otherwise be handed to the bzip2/tar
@@ -1329,7 +1331,6 @@ fn download_component_directory(
 
         let response = match client
             .get(&component_url)
-            .send()
             .and_then(|r| r.error_for_status())
         {
             Ok(response) => response,
@@ -1931,7 +1932,7 @@ mod tests {
         );
 
         let client = build_download_client();
-        let result = client.get(&url).send().and_then(|r| r.error_for_status());
+        let result = client.get(&url).and_then(|r| r.error_for_status());
 
         let err = result.expect_err("a 404 HTML page must be rejected, not accepted as a model");
         assert!(
@@ -1948,7 +1949,6 @@ mod tests {
         let client = build_download_client();
         let resp = client
             .get(&url)
-            .send()
             .and_then(|r| r.error_for_status())
             .expect("a 200 response must pass error_for_status");
         assert!(resp.status().is_success());
@@ -2252,5 +2252,198 @@ mod tests {
                 .exists()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // ----- #717 part 2: the async download client ---------------------------
+
+    /// Accepts one connection, reads the request head, writes `reply` and
+    /// then either closes (`hold == false`) or keeps the connection open
+    /// without another byte until the client closes it.
+    fn spawn_raw_http(reply: String, hold: bool) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+                if hold {
+                    let _ = stream.read(&mut buf);
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn fresh_root(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("audiograph-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// #717 part 2: a model host's redirect to another host (its CDN) is
+    /// still followed, and the bytes from there are verified and installed.
+    ///
+    /// Control: the redirecting host alone serves no model bytes, so the
+    /// download completes only by following the redirect.
+    #[test]
+    fn a_redirect_to_another_host_is_followed() {
+        let cdn = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
+        let host = spawn_raw_http(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {cdn}/blob/tokenizer.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            false,
+        );
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-redirect");
+        let target = root.join(def.filename);
+        let expected = hex::encode(Sha256::digest(b"model-bytes"));
+        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
+        let mut statuses = Vec::new();
+        download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &hashes,
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .expect("the redirect is followed");
+        assert_eq!(
+            fs::read(target.join("tokenizer/tokenizer.json")).unwrap(),
+            b"model-bytes"
+        );
+        assert_eq!(statuses.last().map(String::as_str), Some("complete"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #717 part 2: a transfer cut off part-way is a read error, as before:
+    /// the partial download is removed, nothing is installed, and the last
+    /// progress the UI sees is "error".
+    ///
+    /// Control: `component_cache_hash_mismatch_forces_verified_redownload`
+    /// installs the same fixture when the whole body arrives.
+    #[test]
+    fn a_transfer_cut_off_part_way_removes_the_partial_download() {
+        let host = spawn_raw_http(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\nmodel-by"
+                .to_string(),
+            false,
+        );
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-cut-off");
+        let target = root.join(def.filename);
+        let expected = hex::encode(Sha256::digest(b"model-bytes"));
+        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
+        let mut statuses = Vec::new();
+        let error = download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &hashes,
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Read error for model component 'tokenizer/tokenizer.json': request or response body error"
+        );
+        assert!(!target.exists());
+        assert!(!root.join("hashed-component.downloading").exists());
+        assert_eq!(statuses.last().map(String::as_str), Some("error"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// #717 part 2: an empty component fails the size check, as before.
+    ///
+    /// Control: `component_cache_hash_mismatch_forces_verified_redownload`
+    /// installs a non-empty body through the same path.
+    #[test]
+    fn an_empty_component_fails_verification_and_is_not_installed() {
+        let host = spawn_oneshot_http(200, "OK", "application/octet-stream", "");
+        let def = hashed_component_fixture(&host);
+        let root = fresh_root("component-empty");
+        let target = root.join(def.filename);
+        let mut statuses = Vec::new();
+        let error = download_component_directory(
+            &def,
+            def.component_required_files.unwrap(),
+            &[],
+            &root,
+            &target,
+            |progress| statuses.push(progress.status.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Download size/SHA-256 verification failed for model component 'tokenizer/tokenizer.json'"
+        );
+        assert!(!target.exists());
+        assert!(!root.join("hashed-component.downloading").exists());
+        assert_eq!(statuses.last().map(String::as_str), Some("error"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// #717 part 2: no response headers within the read timeout fails the
+    /// request with the blocking client's error text.
+    ///
+    /// Control: the same server with a reply (`error_for_status_passes_2xx`)
+    /// answers within the timeout.
+    #[test]
+    fn a_host_that_never_answers_fails_at_the_read_timeout() {
+        let host = spawn_raw_http(String::new(), true);
+        let url = format!("{host}/model.bin");
+        let timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
+        let error = client.get(&url).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error.to_string(),
+            format!("error sending request for url ({url})")
+        );
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < timeout * 10, "{elapsed:?}");
+    }
+
+    /// #717 part 2: a body that stops sending fails the read at the read
+    /// timeout, with the blocking client's error text, after the bytes that
+    /// did arrive.
+    ///
+    /// Control: the bytes before the stall are read.
+    #[test]
+    fn a_body_that_stalls_fails_the_read_at_the_read_timeout() {
+        use std::io::Read;
+
+        let host = spawn_raw_http(
+            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmodel-by".to_string(),
+            true,
+        );
+        let timeout = Duration::from_millis(300);
+        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
+        let mut response = client
+            .get(&format!("{host}/model.bin"))
+            .and_then(|response| response.error_for_status())
+            .expect("the headers arrive");
+        let mut buf = [0u8; 64];
+        let n = response.read(&mut buf).expect("the first bytes arrive");
+        assert_eq!(&buf[..n], b"model-by");
+        let started = Instant::now();
+        let error = response.read(&mut buf).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "error decoding response body");
+        assert!(elapsed >= timeout, "{elapsed:?}");
+        assert!(elapsed < timeout * 10, "{elapsed:?}");
     }
 }
