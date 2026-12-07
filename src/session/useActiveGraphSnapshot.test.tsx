@@ -559,6 +559,49 @@ describe("speaker-resolved live graph", () => {
     expect(graphViewReads()).toBe(2);
     expect(result.current.materialized?.last_sequence).toBe(2);
   });
+  it("shows a new patch from the stored graph when its read fails", async () => {
+    vi.useFakeTimers();
+    const first = materializedGraph({ nodes: [TIED] });
+    const next = materializedGraph({
+      last_sequence: 2,
+      nodes: [TIED, { ...TIED, id: "topic", speaker_origin: undefined }],
+    });
+    let fail: (reason: unknown) => void = () => {};
+    const mock = vi.mocked(invoke);
+    mock.mockImplementationOnce(async () => ({
+      ...first,
+      nodes: [{ ...TIED, name: "Speaker 1" }],
+    }));
+    mock.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    );
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: first,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.materialized?.nodes[0]?.name).toBe("Speaker 1");
+    act(() =>
+      useAudioGraphStore.setState({ materializedProjectionGraph: next }),
+    );
+    // While the patch's read is on its way the held view stays.
+    expect(graphViewReads()).toBe(2);
+    expect(result.current.materialized?.last_sequence).toBe(1);
+    await act(async () => {
+      fail(new Error("busy"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // It failed: the patch is shown from the stored graph, not hidden.
+    expect(result.current.materialized).toBe(next);
+  });
   it("shows the stored graph while a read is pending and when it fails", async () => {
     const stored = materializedGraph({ nodes: [TIED] });
     let fail: (reason: unknown) => void = () => {};

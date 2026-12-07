@@ -81,7 +81,10 @@ function sameGraphView(a: MaterializedGraph, b: MaterializedGraph): boolean {
  * made while a read runs, or sooner than the interval after the last read
  * began, becomes one later read, so the last request is never lost and a
  * burst of them costs one read. */
-function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
+function createGraphViewReader(
+  publish: (view: MaterializedGraph) => void,
+  failed: () => void,
+) {
   let sessionId: string | null = null;
   let running = false;
   let wanted = false;
@@ -105,7 +108,10 @@ function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
     const done = (view: MaterializedGraph | null | undefined) => {
       running = false;
       // A reply for a session this reader has left is dropped.
-      if (sessionId === id && view?.session_id === id) publish(view);
+      if (sessionId === id) {
+        if (view?.session_id === id) publish(view);
+        else failed();
+      }
       if (wanted) schedule(false);
     };
     invoke<MaterializedGraph | null>("read_live_graph_view", {
@@ -163,20 +169,34 @@ export function useActiveGraphSnapshot(): ActiveGraphView {
     needsResolution ? s.diarizationSpanRevisions : null,
   );
   const [resolved, setResolved] = useState<MaterializedGraph | null>(null);
+  const readStored = useRef<MaterializedGraph | null>(null);
   const readerRef = useRef<ReturnType<typeof createGraphViewReader> | null>(
     null,
   );
   if (readerRef.current === null) {
-    // A reply that shows what is already shown keeps the held object, so the
-    // canvas is not handed a new graph for nothing.
-    readerRef.current = createGraphViewReader((view) =>
-      setResolved((held) =>
-        held !== null && sameGraphView(held, view) ? held : view,
-      ),
+    readerRef.current = createGraphViewReader(
+      // A reply that shows what is already shown keeps the held object, so
+      // the canvas is not handed a new graph for nothing.
+      (view) =>
+        setResolved((held) =>
+          held !== null && sameGraphView(held, view) ? held : view,
+        ),
+      // A read failed. A held view from before the stored graph's latest
+      // patch is dropped, so that patch is shown from the stored graph and
+      // not hidden behind the older view.
+      () =>
+        setResolved((held) => {
+          const latest = readStored.current;
+          return held !== null &&
+            latest !== null &&
+            held.session_id === latest.session_id &&
+            held.last_sequence < latest.last_sequence
+            ? null
+            : held;
+        }),
     );
   }
   const reader = readerRef.current;
-  const readStored = useRef<MaterializedGraph | null>(null);
   useEffect(() => {
     if (!needsResolution || !stored || revisions === null) {
       reader.stop();
@@ -195,7 +215,9 @@ export function useActiveGraphSnapshot(): ActiveGraphView {
     if (!needsResolution || !stored) return stored;
     // Until this session's first reply, the stored graph is shown, as it was
     // before names were resolved at read: a read that waits or fails never
-    // empties the pane. The legacy graph is never used here.
+    // empties the pane. After a patch the held view stays while its read is
+    // on the way, and is dropped if that read fails (see the reader above).
+    // The legacy graph is never used here.
     return resolved?.session_id === stored.session_id ? resolved : stored;
   }, [needsResolution, resolved, stored]);
   // `materializedGraphToSnapshot` is a pure function with no memory of its
