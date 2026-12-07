@@ -1081,6 +1081,12 @@ impl ProviderContentEgressPolicy {
         Self(audio_graph_provider_contract::ProviderContentEgressPolicy::block(privacy_mode))
     }
 
+    /// The provider-contract policy this wraps, for minting an
+    /// `AuthorizedDispatch` (ADR-0038 / #698).
+    pub const fn contract(self) -> audio_graph_provider_contract::ProviderContentEgressPolicy {
+        self.0
+    }
+
     pub fn from_privacy_mode(mode: crate::settings::PrivacyMode) -> Self {
         if mode.allows_session_cloud_content_transfer() {
             Self::allow()

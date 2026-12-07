@@ -511,6 +511,7 @@ version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "audio-graph-ipc-contract",
+ "futures-core",
  "serde",
  "serde_json",
  "tokio-util",

@@ -1,0 +1,2340 @@
+//! Route-resolved LLM providers (issue #698, ADR-0038).
+//!
+//! Each named route in [`crate::llm::route::LLM_ROUTES`] is served by one
+//! adapter here, and every adapter implements the provider contract
+//! [`audio_graph_provider_contract::llm::LlmProvider`]: blocking completion and
+//! token streaming behind one async trait.
+//!
+//! - [`LocalLlamaLlm`]: the in-process llama.cpp actor (`llm-llama`). In a
+//!   cloud-only build the engine slot can never hold an engine, so every call
+//!   reports the engine's closed `unsupported` / not-loaded diagnostic.
+//! - [`OpenAiCompatLlm`]: loopback Ollama / LM Studio / vLLM and remote OpenAI,
+//!   Cerebras or SambaNova, all on the one admitted Chat Completions skin.
+//! - [`OpenRouterLlm`]: OpenRouter, Chat Completions skin.
+//! - [`BedrockLlm`]: AWS Bedrock `ConverseStream`. It reports
+//!   `supports_blocking: false` and refuses a blocking call as `unsupported`.
+//! - [`RetiredMistralRsLlm`]: the retired mistral.rs slot (#695), kept only so a
+//!   persisted selection still resolves to a route that fails closed.
+//!
+//! Callers resolve ONE adapter for a route ([`resolve_stream_provider`] for a
+//! streaming request, the executor's `SharedBackends::admit` for a job) and
+//! call it. There is no list of adapters and no second attempt: a failed route
+//! ends the call.
+//!
+//! Every content-bearing call mints a sealed `AuthorizedDispatch` from the
+//! client's own content policy before anything is sent, so a blocked policy
+//! fails closed before an HTTP connection is opened, and every call ends with
+//! a `DataMovementReceipt`.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use async_trait::async_trait;
+use audio_graph_ipc_contract::model_id::ModelPlacement;
+use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
+use audio_graph_provider_contract::llm::{
+    LlmCallError, LlmCapabilities, LlmCompletion, LlmConstrainedDecoding, LlmEventStream,
+    LlmFinishReason, LlmMessage, LlmOutputForm, LlmPrompt, LlmPromptCacheHint, LlmProvider,
+    LlmReceiptTemplate, LlmRequest, LlmRole, LlmSamplingParams, LlmStreamEnd, LlmStreamItem,
+    LlmTerminalStatus, cancelled_diagnostic, unsupported_diagnostic,
+};
+use audio_graph_provider_contract::{
+    AuthorizedDispatch, DataClass, DataMovementReceipt, DispatchAdmission, EgressBoundary,
+    PrivacyMode as ContractPrivacyMode, ProviderContentEgressPolicy as ContractPolicy, ProviderId,
+    RouteId, RuntimeTransport, UsageReport, authorize_dispatch,
+};
+use futures_util::Stream;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::llm::admission::{ClientSlot, SendRefused};
+use crate::llm::engine::{
+    ChatMessage, ChatOutcome, LlmChatParams, engine_failure, engine_not_loaded,
+};
+use crate::llm::http_diag::{HttpFailure, INFERENCE, diagnostic};
+use crate::llm::openrouter::{OpenRouterConfig, PromptCacheHint};
+use crate::llm::route::{
+    ConstrainedDecodingGrade, ReportedTokenUsage, RequestOutputForm, RouteDescriptor,
+    TerminalStatus, WireOutcome, owned_model_id_for_place, resolve_route, route_for_api_endpoint,
+    route_for_openrouter_policy,
+};
+use crate::llm::stream_contract::{
+    FinishReason, StreamChatRequest, StreamContextMetadata, StreamParams, StreamUsage,
+};
+use crate::llm::streaming::{StreamRequest, TokenDelta};
+use crate::llm::{ApiClient, ApiConfig, LlmEngine, MistralRsEngine, OpenRouterClient};
+use crate::settings::{AwsCredentialSource, LlmProvider as LlmSettings};
+
+/// The data classes a knowledge-graph chat turn carries.
+pub(crate) const CHAT_DATA_CLASSES: [DataClass; 2] = [DataClass::Prompts, DataClass::GraphContext];
+/// The data classes a projection draft or an extraction call carries.
+pub(crate) const TRANSCRIPT_DATA_CLASSES: [DataClass; 2] =
+    [DataClass::Prompts, DataClass::TranscriptText];
+
+/// The model id a local llama.cpp call records: the loaded file IS the
+/// requested model, and the in-process engine has no wire to echo it.
+pub(crate) const LOCAL_LLAMA_MODEL: &str = "loaded_local_llama";
+pub(crate) const MISTRALRS_MODEL: &str = "loaded_mistralrs";
+
+const IN_PROCESS: &str = "in_process";
+const LOOPBACK_HTTP: &str = "loopback_http";
+const CLOUD_HTTP: &str = "cloud_http";
+const CLOUD_SDK: &str = "cloud_sdk";
+
+// ---------------------------------------------------------------------------
+// The app-side provider surface
+// ---------------------------------------------------------------------------
+
+/// What the app needs of a route's provider beyond the contract.
+pub(crate) trait RoutedLlm: LlmProvider {
+    /// The live route this adapter sends on, refined from its client config.
+    fn route(&self) -> &'static RouteDescriptor;
+
+    /// Mint the sealed proof for one content-bearing call on this adapter's
+    /// live route, from the adapter's own content policy. A blocked policy
+    /// fails here, before any request exists.
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic>;
+
+    /// Whether this adapter streams over OpenAI-compatible SSE.
+    fn speaks_sse(&self) -> bool {
+        false
+    }
+
+    /// The SSE request this adapter would send for `request`. `None` for an
+    /// adapter that does not speak SSE.
+    fn sse_request(
+        &self,
+        _request: &LlmRequest,
+    ) -> Option<Result<StreamRequest, RuntimeDiagnostic>> {
+        None
+    }
+
+    /// A knowledge-graph chat turn on this route.
+    fn chat_request(
+        &self,
+        history: &[ChatMessage],
+        graph_context: &str,
+        sampling: LlmSamplingParams,
+    ) -> Result<LlmRequest, RuntimeDiagnostic> {
+        let auth = self.mint(&CHAT_DATA_CLASSES)?;
+        Ok(LlmRequest::new(
+            auth,
+            LlmPrompt::GroundedChat {
+                context: graph_context.to_string(),
+                history: history.iter().map(llm_message).collect(),
+            },
+        )
+        .with_sampling(sampling))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admitted clients (snapshot isolation)
+// ---------------------------------------------------------------------------
+
+/// One HTTP client as it was when a job entered the executor.
+pub(crate) enum AdmittedClient<T> {
+    /// The job's copy. It remembers the slot it came from and asks it for
+    /// leave before every transport attempt.
+    Present(T),
+    /// Not configured, or not the client this job's route sends through.
+    Absent,
+    /// A panic unwound through the shared slot's lock, leaving the client in a
+    /// state nobody inspected.
+    Poisoned,
+}
+
+/// What the executor needs of an HTTP client a job sends from.
+pub(crate) trait JobClient: Clone {
+    type Config;
+    fn sends_as(
+        &self,
+        config: &Self::Config,
+        policy: crate::asr::ProviderContentEgressPolicy,
+    ) -> bool;
+    fn admitted_from(self, slot: ClientSlot<Self>) -> Self;
+    fn leave_to_send(&self) -> Result<(), SendRefused>;
+}
+
+impl JobClient for ApiClient {
+    type Config = ApiConfig;
+
+    fn sends_as(
+        &self,
+        config: &ApiConfig,
+        policy: crate::asr::ProviderContentEgressPolicy,
+    ) -> bool {
+        ApiClient::sends_as(self, config, policy)
+    }
+
+    fn admitted_from(self, slot: ClientSlot<Self>) -> Self {
+        ApiClient::admitted_from(self, slot)
+    }
+
+    fn leave_to_send(&self) -> Result<(), SendRefused> {
+        ApiClient::leave_to_send(self)
+    }
+}
+
+impl JobClient for OpenRouterClient {
+    type Config = OpenRouterConfig;
+
+    fn sends_as(
+        &self,
+        config: &OpenRouterConfig,
+        policy: crate::asr::ProviderContentEgressPolicy,
+    ) -> bool {
+        OpenRouterClient::sends_as(self, config, policy)
+    }
+
+    fn admitted_from(self, slot: ClientSlot<Self>) -> Self {
+        OpenRouterClient::admitted_from(self, slot)
+    }
+
+    fn leave_to_send(&self) -> Result<(), SendRefused> {
+        OpenRouterClient::leave_to_send(self)
+    }
+}
+
+/// The client a caller's own gate approved: its config and content policy.
+pub(crate) type ApprovedClient<T> = Option<(
+    <T as JobClient>::Config,
+    crate::asr::ProviderContentEgressPolicy,
+)>;
+
+impl<T: JobClient> AdmittedClient<T> {
+    pub(crate) fn copy_of(slot: &ClientSlot<T>) -> Self {
+        match slot.lock() {
+            Ok(guard) => guard.as_ref().map_or(Self::Absent, |client| {
+                Self::Present(client.clone().admitted_from(slot.clone()))
+            }),
+            Err(_) => Self::Poisoned,
+        }
+    }
+
+    /// The job's copy, whether or not it may still send.
+    pub(crate) fn copy(&self) -> Option<&T> {
+        match self {
+            Self::Present(client) => Some(client),
+            Self::Absent | Self::Poisoned => None,
+        }
+    }
+
+    /// The client the job entered with, while the app's slot still holds one
+    /// that sends as it does.
+    ///
+    /// The job never sends from the slot's client. The slot is read to refuse:
+    /// a save that tightened the routing or content policy while the job
+    /// waited stops it here, as it did when the worker read the slot at
+    /// dispatch. Asked here before a dial's route is stamped, and again by the
+    /// client before each transport attempt of that dial.
+    pub(crate) fn get(&self) -> Result<Option<&T>, SendRefused> {
+        match self {
+            Self::Present(client) => client.leave_to_send().map(|()| Some(client)),
+            Self::Absent => Ok(None),
+            Self::Poisoned => Err(SendRefused::Poisoned),
+        }
+    }
+
+    /// Whether this copy is the client `approved` describes: an equal client,
+    /// or none on both sides.
+    pub(crate) fn is_approved(&self, approved: &ApprovedClient<T>) -> Result<(), SendRefused> {
+        match (self, approved) {
+            (Self::Poisoned, _) => Err(SendRefused::Poisoned),
+            (Self::Present(client), Some((config, policy))) if client.sends_as(config, *policy) => {
+                Ok(())
+            }
+            (Self::Absent, None) => Ok(()),
+            _ => Err(SendRefused::Replaced),
+        }
+    }
+}
+
+/// The HTTP clients a caller's own gate approved: what the client cache would
+/// hold for the settings that gate read, built by the function the cache is
+/// synced with.
+#[derive(Default)]
+pub struct AdmittedClients {
+    pub api: Option<(ApiConfig, crate::asr::ProviderContentEgressPolicy)>,
+    pub openrouter: Option<(OpenRouterConfig, crate::asr::ProviderContentEgressPolicy)>,
+}
+
+/// Where an HTTP adapter's requests go.
+pub(crate) enum HttpTarget<T: JobClient> {
+    /// An executor job's admitted copy of the app's client.
+    Admitted(AdmittedClient<T>),
+    /// A streaming request's own settings snapshot. A blocking call on it
+    /// builds its client on the blocking thread that sends.
+    Request {
+        config: T::Config,
+        policy: crate::asr::ProviderContentEgressPolicy,
+    },
+}
+
+/// The admitted client a blocking call sends from, or the closed reason it
+/// may not: replaced by a save (`policy_blocked`), poisoned (`internal`), or
+/// absent (`invalid_configuration`).
+fn admitted_or_refused<T: JobClient>(client: &AdmittedClient<T>) -> Result<&T, RuntimeDiagnostic> {
+    client
+        .get()
+        .map_err(|refused| executor_diagnostic(refused.report()))?
+        .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))
+}
+
+/// A closed diagnostic for a failure detected outside any backend call.
+pub(crate) fn executor_diagnostic(code: Code) -> RuntimeDiagnostic {
+    diagnostic(
+        code,
+        audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnosticContext::new(
+            audio_graph_ipc_contract::runtime_diagnostic::RuntimeOperation::LanguageModelInference,
+        ),
+    )
+}
+
+fn is_policy_blocked(diagnostic: &RuntimeDiagnostic) -> bool {
+    matches!(diagnostic, RuntimeDiagnostic::Runtime(d) if d.code == Code::PolicyBlocked)
+}
+
+// ---------------------------------------------------------------------------
+// Minting
+// ---------------------------------------------------------------------------
+
+/// The contract privacy mode behind an app content policy. An allowing policy
+/// is the BYOK-cloud mode by construction (`ProviderContentEgressPolicy::allow`).
+fn contract_privacy_mode(policy: ContractPolicy) -> ContractPrivacyMode {
+    match policy.privacy_mode() {
+        "byok_cloud" => ContractPrivacyMode::ByokCloud,
+        "cloud_disabled_readiness_only" => ContractPrivacyMode::CloudDisabledReadinessOnly,
+        "org_promotion" | "org_sync" => ContractPrivacyMode::OrgSync,
+        _ => ContractPrivacyMode::LocalOnly,
+    }
+}
+
+/// Mint one dispatch proof for `route`.
+///
+/// `route_enabled` is `true` because every caller reached this behind the
+/// ADR-0033 start gate: an executor job through
+/// [`crate::llm::route::authorize_route_dispatch`], a streaming request through
+/// `commands::enforce_chat_provider_start`. The proof adds the egress and
+/// privacy checks at the write boundary on top of that gate, not instead of it.
+fn mint_for(
+    route: &'static RouteDescriptor,
+    egress: EgressBoundary,
+    transport: RuntimeTransport,
+    policy: ContractPolicy,
+    data_classes: &[DataClass],
+) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+    authorize_dispatch(DispatchAdmission {
+        route_id: RouteId(route.id),
+        provider_id: ProviderId(route.provider_id),
+        egress,
+        route_enabled: true,
+        privacy_mode: contract_privacy_mode(policy),
+        egress_policy: policy,
+        operation: audio_graph_provider_contract::llm::LLM_OPERATION,
+        transport,
+        data_classes: data_classes.to_vec(),
+    })
+}
+
+/// In-process inference moves nothing off the process, so its proof carries
+/// an allowing policy whatever the session's cloud-transfer mode is.
+fn in_process_policy() -> ContractPolicy {
+    ContractPolicy::allow("local_in_process")
+}
+
+/// Egress boundary of an OpenAI-compatible endpoint.
+fn http_egress(endpoint: &str) -> EgressBoundary {
+    if crate::settings::endpoint_is_loopback(endpoint) {
+        EgressBoundary::LoopbackEndpoint
+    } else {
+        EgressBoundary::Cloud
+    }
+}
+
+fn endpoint_class(egress: EgressBoundary) -> &'static str {
+    match egress {
+        EgressBoundary::LocalInProcess => IN_PROCESS,
+        EgressBoundary::LoopbackEndpoint => LOOPBACK_HTTP,
+        EgressBoundary::Cloud => CLOUD_HTTP,
+    }
+}
+
+fn grade(grade: ConstrainedDecodingGrade) -> LlmConstrainedDecoding {
+    match grade {
+        ConstrainedDecodingGrade::GuaranteedConstrained => {
+            LlmConstrainedDecoding::GuaranteedConstrained
+        }
+        ConstrainedDecodingGrade::AdvertisedHint => LlmConstrainedDecoding::AdvertisedHint,
+        ConstrainedDecodingGrade::Unconstrained => LlmConstrainedDecoding::Unconstrained,
+    }
+}
+
+fn terminal_status(status: TerminalStatus) -> LlmTerminalStatus {
+    match status {
+        TerminalStatus::Completed => LlmTerminalStatus::Completed,
+        TerminalStatus::Truncated => LlmTerminalStatus::Truncated,
+        TerminalStatus::Refused => LlmTerminalStatus::Refused,
+        TerminalStatus::Failed => LlmTerminalStatus::Failed,
+        TerminalStatus::TransportLost => LlmTerminalStatus::TransportLost,
+    }
+}
+
+pub(crate) fn finish_reason(reason: FinishReason) -> LlmFinishReason {
+    match reason {
+        FinishReason::Stop => LlmFinishReason::Stop,
+        FinishReason::Length => LlmFinishReason::Length,
+        FinishReason::ContentFilter => LlmFinishReason::ContentFilter,
+        FinishReason::ToolCalls => LlmFinishReason::ToolCalls,
+        FinishReason::Error => LlmFinishReason::Error,
+        FinishReason::Unknown => LlmFinishReason::Unknown,
+    }
+}
+
+fn capabilities_for(
+    route: &'static RouteDescriptor,
+    egress: EgressBoundary,
+    supports_blocking: bool,
+    accepts_caller_messages: bool,
+) -> LlmCapabilities {
+    LlmCapabilities {
+        route_id: RouteId(route.id),
+        provider_id: ProviderId(route.provider_id),
+        egress,
+        supports_blocking,
+        supports_streaming: true,
+        supports_cancellation: true,
+        accepts_caller_messages,
+        constrained_decoding: grade(route.capability.constrained_decoding),
+        max_context_tokens: route.capability.max_context_tokens,
+        max_completion_tokens: route.capability.max_completion_tokens,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Usage and receipts
+// ---------------------------------------------------------------------------
+
+/// A wire usage block as a contract usage report. OpenAI-compatible replies
+/// report cache reads as `prompt_tokens_details.cached_tokens`; none of the
+/// admitted wire skins reports cache writes, so that stays unknown.
+pub(crate) fn usage_from_wire(usage: Option<ReportedTokenUsage>) -> UsageReport {
+    let Some(usage) = usage else {
+        return UsageReport::default();
+    };
+    UsageReport {
+        input_tokens: usage.input.map(u64::from),
+        output_tokens: usage.output.map(u64::from),
+        total_tokens: usage.total.map(u64::from),
+        cache_read_tokens: usage.cached_input.map(u64::from),
+        ..UsageReport::default()
+    }
+}
+
+pub(crate) fn usage_from_stream(usage: &StreamUsage) -> UsageReport {
+    UsageReport {
+        input_tokens: usage.prompt_tokens.map(u64::from),
+        output_tokens: usage.completion_tokens.map(u64::from),
+        total_tokens: usage.total_tokens.map(u64::from),
+        ..UsageReport::default()
+    }
+}
+
+pub(crate) fn stream_usage_from_report(usage: &UsageReport) -> StreamUsage {
+    let narrow = |count: Option<u64>| count.and_then(|count| u32::try_from(count).ok());
+    StreamUsage {
+        prompt_tokens: narrow(usage.input_tokens),
+        completion_tokens: narrow(usage.output_tokens),
+        total_tokens: narrow(usage.total_tokens),
+    }
+}
+
+fn local_usage(total_tokens: u32) -> UsageReport {
+    UsageReport {
+        total_tokens: Some(u64::from(total_tokens)),
+        ..UsageReport::default()
+    }
+}
+
+/// The receipt of a call refused before any proof was minted for it (a
+/// blocked content policy, a refused route): nothing was sent, and no data
+/// class was authorized to move.
+pub(crate) fn unminted_receipt(
+    capabilities: &LlmCapabilities,
+    diagnostic: RuntimeDiagnostic,
+) -> DataMovementReceipt {
+    let placement = match capabilities.egress {
+        EgressBoundary::LocalInProcess | EgressBoundary::LoopbackEndpoint => ModelPlacement::Local,
+        EgressBoundary::Cloud => ModelPlacement::Remote,
+    };
+    LlmReceiptTemplate::unminted(
+        capabilities.route_id,
+        capabilities.provider_id,
+        endpoint_class(capabilities.egress),
+        capabilities.egress,
+        None,
+        placement,
+    )
+    .not_sent(diagnostic)
+}
+
+/// Emit one call's receipt. Content-free: identifiers, the egress boundary,
+/// counts and a closed diagnostic code. Model names stay out of the log.
+pub(crate) fn record_receipt(receipt: &DataMovementReceipt) {
+    log::debug!(
+        "llm receipt route={} provider={} endpoint={} egress={:?} identity={:?} placement={:?} \
+         classes={} input={:?} output={:?} total={:?} cache_read={:?} cache_write={:?} terminal={}",
+        receipt.route_id,
+        receipt.provider_id,
+        receipt.endpoint_class,
+        receipt.egress,
+        receipt.model_identity_source,
+        receipt.model_placement,
+        receipt.data_classes.len(),
+        receipt.usage.input_tokens,
+        receipt.usage.output_tokens,
+        receipt.usage.total_tokens,
+        receipt.usage.cache_read_tokens,
+        receipt.usage.cache_write_tokens,
+        receipt
+            .terminal_diagnostic
+            .as_ref()
+            .map_or_else(|| "none".to_string(), ToString::to_string),
+    );
+    #[cfg(test)]
+    probe_record(receipt);
+}
+
+/// Run one HTTP call and build its receipt. The call is counted as sent when
+/// the client handed at least one request to the transport during it, which
+/// is the client's own report; a call refused or failed before that moved
+/// nothing.
+pub(super) fn metered<T>(
+    template: &LlmReceiptTemplate,
+    requests_sent: &dyn Fn() -> u64,
+    call: impl FnOnce() -> Result<T, HttpFailure>,
+    evidence: impl Fn(&T) -> (Option<String>, UsageReport),
+) -> (Result<T, HttpFailure>, DataMovementReceipt) {
+    let before = requests_sent();
+    let result = call();
+    let sent = requests_sent() > before;
+    let receipt = match &result {
+        Ok(value) => {
+            let (served_model, usage) = evidence(value);
+            template.sent(served_model, usage, None)
+        }
+        Err(failure) if sent => template.sent(
+            None,
+            usage_from_wire(failure.usage),
+            Some(failure.diagnostic.clone()),
+        ),
+        Err(failure) => template.not_sent(failure.diagnostic.clone()),
+    };
+    (result, receipt)
+}
+
+/// The evidence a wire outcome carries for a receipt.
+pub(crate) fn wire_evidence(
+    (_, _, wire): &(String, u32, WireOutcome),
+) -> (Option<String>, UsageReport) {
+    (wire.served_model.clone(), usage_from_wire(wire.usage))
+}
+
+fn completion_from_wire(
+    (text, _total, wire): (String, u32, WireOutcome),
+    receipt: DataMovementReceipt,
+) -> LlmCompletion {
+    LlmCompletion {
+        text,
+        terminal_status: terminal_status(wire.terminal_status),
+        // Blocking clients normalize the provider's reason into the terminal
+        // status; the raw token is not kept.
+        finish_reason: None,
+        constrained_decoding: grade(wire.constrained_decoding),
+        served_upstream_provider: wire.served_upstream_provider,
+        usage: usage_from_wire(wire.usage),
+        receipt,
+    }
+}
+
+fn refusal(template: &LlmReceiptTemplate, diagnostic: RuntimeDiagnostic) -> LlmCallError {
+    LlmCallError {
+        receipt: Box::new(template.not_sent(diagnostic.clone())),
+        diagnostic,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompt rendering
+// ---------------------------------------------------------------------------
+
+fn llm_role(role: &str) -> LlmRole {
+    match role {
+        "system" => LlmRole::System,
+        "assistant" => LlmRole::Assistant,
+        _ => LlmRole::User,
+    }
+}
+
+pub(crate) fn llm_message(message: &ChatMessage) -> LlmMessage {
+    LlmMessage {
+        role: llm_role(&message.role),
+        content: message.content.clone(),
+    }
+}
+
+fn chat_message(message: &LlmMessage) -> ChatMessage {
+    ChatMessage {
+        role: message.role.as_str().to_string(),
+        content: message.content.clone(),
+    }
+}
+
+fn chat_messages(messages: &[LlmMessage]) -> Vec<ChatMessage> {
+    messages.iter().map(chat_message).collect()
+}
+
+/// The system prompt an OpenAI-compatible adapter renders a grounded chat
+/// turn's context into. The blocking clients and the SSE request builder
+/// share it, so blocking and streaming replies stay comparable.
+pub(crate) fn knowledge_graph_system_prompt(graph_context: &str) -> String {
+    format!(
+        "You are a knowledge graph assistant analyzing a live audio conversation. \
+         Here is the current knowledge graph context:\n\n{}\n\n\
+         Answer the user's question about the conversation, people, topics, or relationships discussed.",
+        graph_context
+    )
+}
+
+/// `(role, content)` pairs for an OpenAI-compatible wire request.
+fn http_tuples(prompt: &LlmPrompt) -> Vec<(String, String)> {
+    match prompt {
+        LlmPrompt::Messages(messages) => messages
+            .iter()
+            .map(|m| (m.role.as_str().to_string(), m.content.clone()))
+            .collect(),
+        LlmPrompt::GroundedChat { context, history } => {
+            let mut tuples = vec![("system".to_string(), knowledge_graph_system_prompt(context))];
+            tuples.extend(
+                history
+                    .iter()
+                    .map(|m| (m.role.as_str().to_string(), m.content.clone())),
+            );
+            tuples
+        }
+    }
+}
+
+/// The JSON `messages` array of an SSE request.
+fn http_messages_json(prompt: &LlmPrompt) -> Vec<serde_json::Value> {
+    match prompt {
+        LlmPrompt::GroundedChat { context, history } => {
+            crate::llm::streaming::build_messages(&chat_messages(history), context)
+        }
+        LlmPrompt::Messages(messages) => messages
+            .iter()
+            .map(|m| serde_json::json!({ "role": m.role.as_str(), "content": m.content }))
+            .collect(),
+    }
+}
+
+/// The wire request form for a contract output form. A schema that is not
+/// JSON is the caller's configuration fault and fails closed.
+fn request_output_form(form: &LlmOutputForm) -> Result<RequestOutputForm, RuntimeDiagnostic> {
+    let parse = |schema: &str| {
+        serde_json::from_str(schema).map_err(|_| executor_diagnostic(Code::InvalidConfiguration))
+    };
+    Ok(match form {
+        LlmOutputForm::Unconstrained => RequestOutputForm::Unconstrained,
+        LlmOutputForm::JsonObject => RequestOutputForm::JsonObject,
+        LlmOutputForm::StrictJsonSchema { name, schema_json } => {
+            RequestOutputForm::StrictJsonSchema {
+                name: name.clone(),
+                schema: parse(schema_json)?,
+            }
+        }
+        LlmOutputForm::VllmStructuredOutputs { schema_json } => {
+            RequestOutputForm::VllmStructuredOutputs {
+                schema: parse(schema_json)?,
+            }
+        }
+    })
+}
+
+fn cache_hint(hint: &Option<LlmPromptCacheHint>) -> Option<PromptCacheHint> {
+    hint.as_ref().map(|hint| PromptCacheHint {
+        cache_breakpoint_message_index: hint.cache_breakpoint_message_index,
+        cache_key: hint.cache_key.clone(),
+    })
+}
+
+/// A request asking for sampling other than the sending client's own, which a
+/// snapshot-isolated client cannot honour (its config is what was admitted).
+fn sampling_conflicts(sampling: LlmSamplingParams, max_tokens: u32, temperature: f32) -> bool {
+    sampling
+        .max_tokens
+        .is_some_and(|requested| requested != max_tokens)
+        || sampling
+            .temperature
+            .is_some_and(|requested| requested != temperature)
+}
+
+// ---------------------------------------------------------------------------
+// Blocking work on an async surface
+// ---------------------------------------------------------------------------
+
+/// Why a blocking call produced no value.
+pub(crate) enum BlockingAbandoned {
+    Cancelled,
+    /// The blocking task panicked; its payload is not kept.
+    Panicked,
+}
+
+/// Run blocking work for an async caller.
+///
+/// Inside a tokio runtime the work moves to the blocking pool and the caller
+/// stops waiting when `cancel` fires: the in-flight request is abandoned and
+/// its result discarded. Outside one (the executor's own worker thread) the
+/// work runs inline, where nothing could interrupt it anyway, and the token is
+/// read before it starts.
+pub(crate) async fn run_blocking<T: Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, BlockingAbandoned> {
+    if cancel.is_cancelled() {
+        return Err(BlockingAbandoned::Cancelled);
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let task = handle.spawn_blocking(work);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(BlockingAbandoned::Cancelled),
+                joined = task => joined.map_err(|_| BlockingAbandoned::Panicked),
+            }
+        }
+        Err(_) => Ok(work()),
+    }
+}
+
+/// Drive a future to completion on the current (non-async) thread.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(ThreadWaker(std::thread::current())).into();
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        std::thread::park();
+    }
+}
+
+/// One blocking wire call's result and receipt, or why it was abandoned.
+type MeteredWireCall = Result<
+    (
+        Result<(String, u32, WireOutcome), HttpFailure>,
+        DataMovementReceipt,
+    ),
+    BlockingAbandoned,
+>;
+
+/// Finish a blocking call's result into the contract's shape.
+fn finish_blocking(
+    template: &LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
+    outcome: MeteredWireCall,
+) -> Result<LlmCompletion, LlmCallError> {
+    match outcome {
+        Ok((Ok(wire), receipt)) => Ok(completion_from_wire(wire, receipt)),
+        Ok((Err(failure), receipt)) => Err(LlmCallError {
+            diagnostic: failure.diagnostic,
+            receipt: Box::new(receipt),
+        }),
+        // The request may already be on the wire; positive-evidence bias
+        // (ADR-0034) records it as sent.
+        Err(BlockingAbandoned::Cancelled) => {
+            let diagnostic = cancelled_diagnostic(auth);
+            Err(LlmCallError {
+                receipt: Box::new(template.sent(
+                    None,
+                    UsageReport::default(),
+                    Some(diagnostic.clone()),
+                )),
+                diagnostic,
+            })
+        }
+        Err(BlockingAbandoned::Panicked) => {
+            let diagnostic = executor_diagnostic(Code::Internal);
+            Err(LlmCallError {
+                receipt: Box::new(template.sent(
+                    None,
+                    UsageReport::default(),
+                    Some(diagnostic.clone()),
+                )),
+                diagnostic,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streams
+// ---------------------------------------------------------------------------
+
+/// A token stream driven by its producer future inside `poll_next`.
+///
+/// The producer writes the legacy [`TokenDelta`] frames each provider path
+/// already emits; this maps them to contract items and finishes the terminal
+/// with the call's receipt. The producer runs only while the stream is
+/// polled, so dropping the stream drops the in-flight request with it.
+struct ProducerStream {
+    producer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    frames: mpsc::Receiver<TokenDelta>,
+    template: LlmReceiptTemplate,
+    forwarded: String,
+    finished: bool,
+}
+
+fn producer_stream(
+    template: LlmReceiptTemplate,
+    producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> LlmEventStream {
+    let (tx, frames) = mpsc::channel(64);
+    Box::pin(ProducerStream {
+        producer: Some(producer(tx)),
+        frames,
+        template,
+        forwarded: String::new(),
+        finished: false,
+    })
+}
+
+impl ProducerStream {
+    fn terminal(
+        &mut self,
+        end: LlmStreamEnd,
+        full_text: String,
+        usage: Option<StreamUsage>,
+    ) -> LlmStreamItem {
+        self.finished = true;
+        self.producer = None;
+        let usage = usage.as_ref().map(usage_from_stream);
+        let terminal_diagnostic = match &end {
+            LlmStreamEnd::Failed(diagnostic) => Some(diagnostic.clone()),
+            LlmStreamEnd::Done { .. } | LlmStreamEnd::Cancelled => None,
+        };
+        // A content-policy refusal is only ever raised by a producer's gate
+        // before it builds a request, so a stream that ends on one with no
+        // output moved nothing. Any other end may follow a send:
+        // positive-evidence bias (ADR-0034) records it as sent.
+        let receipt = match terminal_diagnostic {
+            Some(diagnostic)
+                if is_policy_blocked(&diagnostic)
+                    && full_text.is_empty()
+                    && self.forwarded.is_empty() =>
+            {
+                self.template.not_sent(diagnostic)
+            }
+            terminal_diagnostic => {
+                self.template
+                    .sent(None, usage.clone().unwrap_or_default(), terminal_diagnostic)
+            }
+        };
+        LlmStreamItem::Terminal {
+            end,
+            full_text,
+            usage,
+            receipt: Box::new(receipt),
+        }
+    }
+
+    fn item(&mut self, frame: TokenDelta) -> LlmStreamItem {
+        match frame {
+            TokenDelta::Delta {
+                content,
+                finish_reason: reason,
+            } => {
+                self.forwarded.push_str(&content);
+                LlmStreamItem::Delta {
+                    content,
+                    finish_reason: reason
+                        .as_deref()
+                        .map(|reason| finish_reason(FinishReason::from_provider(reason))),
+                }
+            }
+            TokenDelta::Done {
+                full_text,
+                usage,
+                finish_reason: reason,
+            } => self.terminal(
+                LlmStreamEnd::Done {
+                    finish_reason: finish_reason(FinishReason::from_provider(&reason)),
+                },
+                full_text,
+                usage,
+            ),
+            TokenDelta::Error {
+                diagnostic,
+                full_text,
+            } => self.terminal(LlmStreamEnd::Failed(diagnostic), full_text, None),
+            TokenDelta::Cancelled { full_text } => {
+                self.terminal(LlmStreamEnd::Cancelled, full_text, None)
+            }
+        }
+    }
+}
+
+impl Stream for ProducerStream {
+    type Item = LlmStreamItem;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<LlmStreamItem>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        if let Some(producer) = this.producer.as_mut()
+            && producer.as_mut().poll(cx).is_ready()
+        {
+            this.producer = None;
+        }
+        match this.frames.poll_recv(cx) {
+            Poll::Ready(Some(frame)) => Poll::Ready(Some(this.item(frame))),
+            // Every producer sends a terminal; one that ended without it is
+            // reported as an internal failure rather than a silent end.
+            Poll::Ready(None) => {
+                let forwarded = std::mem::take(&mut this.forwarded);
+                Poll::Ready(Some(this.terminal(
+                    LlmStreamEnd::Failed(engine_failure(Code::Internal)),
+                    forwarded,
+                    None,
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn stream_params(sampling: LlmSamplingParams, fallback: StreamParams) -> StreamParams {
+    StreamParams {
+        max_tokens: sampling.max_tokens.unwrap_or(fallback.max_tokens),
+        temperature: sampling.temperature.unwrap_or(fallback.temperature),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local llama.cpp
+// ---------------------------------------------------------------------------
+
+/// The in-process llama.cpp route (`route.local_llama`).
+pub(crate) struct LocalLlamaLlm {
+    /// `None` when the caller passed no engine handle with a stream request.
+    pub(crate) engine: Option<Arc<Mutex<Option<LlmEngine>>>>,
+}
+
+impl LocalLlamaLlm {
+    pub(crate) fn new(engine: Arc<Mutex<Option<LlmEngine>>>) -> Self {
+        Self {
+            engine: Some(engine),
+        }
+    }
+
+    fn template(auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
+        LlmReceiptTemplate::from_dispatch(
+            auth,
+            IN_PROCESS,
+            Some(LOCAL_LLAMA_MODEL.to_string()),
+            Some(ModelPlacement::Local),
+        )
+    }
+
+    /// The loaded engine, or the closed reason there is none.
+    fn loaded(&self) -> Result<LlmEngine, RuntimeDiagnostic> {
+        let Some(slot) = &self.engine else {
+            return Err(engine_failure(Code::Internal));
+        };
+        match slot.lock() {
+            Ok(guard) => guard.as_ref().cloned().ok_or_else(engine_not_loaded),
+            Err(_) => Err(engine_failure(Code::Internal)),
+        }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for LocalLlamaLlm {
+    fn capabilities(&self) -> LlmCapabilities {
+        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, true)
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmCompletion, LlmCallError> {
+        let template = Self::template(&request.auth);
+        if cancel.is_cancelled() {
+            return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
+        }
+        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
+        let prompt = request.prompt;
+        let outcome = run_blocking(&cancel, move || match prompt {
+            LlmPrompt::GroundedChat { context, history } => {
+                engine.chat(&chat_messages(&history), &context)
+            }
+            LlmPrompt::Messages(messages) => engine.chat(&chat_messages(&messages), ""),
+        })
+        .await;
+        match outcome {
+            Ok(Ok(ChatOutcome { text, tokens_used })) => {
+                let usage = local_usage(tokens_used);
+                Ok(LlmCompletion {
+                    text,
+                    terminal_status: LlmTerminalStatus::Completed,
+                    finish_reason: None,
+                    constrained_decoding: LlmConstrainedDecoding::Unconstrained,
+                    served_upstream_provider: None,
+                    receipt: template.sent(None, usage.clone(), None),
+                    usage,
+                })
+            }
+            Ok(Err(diagnostic)) => Err(LlmCallError {
+                receipt: Box::new(template.sent(
+                    None,
+                    UsageReport::default(),
+                    Some(diagnostic.clone()),
+                )),
+                diagnostic,
+            }),
+            Err(BlockingAbandoned::Cancelled) => {
+                let diagnostic = cancelled_diagnostic(&request.auth);
+                Err(LlmCallError {
+                    receipt: Box::new(template.sent(
+                        None,
+                        UsageReport::default(),
+                        Some(diagnostic.clone()),
+                    )),
+                    diagnostic,
+                })
+            }
+            Err(BlockingAbandoned::Panicked) => {
+                let diagnostic = engine_failure(Code::Internal);
+                Err(LlmCallError {
+                    receipt: Box::new(template.sent(
+                        None,
+                        UsageReport::default(),
+                        Some(diagnostic.clone()),
+                    )),
+                    diagnostic,
+                })
+            }
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmEventStream, LlmCallError> {
+        let template = Self::template(&request.auth);
+        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
+        let params = stream_params(request.sampling, local_default_params());
+        let (history, context) = match request.prompt {
+            LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
+            LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
+        };
+        let (event_tx, event_rx) = mpsc::channel(64);
+        engine
+            .stream_chat(
+                history,
+                context,
+                LlmChatParams {
+                    max_tokens: params.max_tokens,
+                    temperature: params.temperature,
+                },
+                cancel,
+                event_tx,
+            )
+            .map_err(|d| refusal(&template, d))?;
+        Ok(producer_stream(template, |tx| {
+            Box::pin(async move {
+                crate::llm::streaming::drain_engine_stream_events(
+                    event_rx,
+                    &tx,
+                    StreamContextMetadata::default(),
+                )
+                .await;
+            })
+        }))
+    }
+}
+
+fn local_default_params() -> StreamParams {
+    let LlmChatParams {
+        max_tokens,
+        temperature,
+    } = LlmChatParams::default();
+    StreamParams {
+        max_tokens,
+        temperature,
+    }
+}
+
+impl RoutedLlm for LocalLlamaLlm {
+    fn route(&self) -> &'static RouteDescriptor {
+        resolve_route(&LlmSettings::LocalLlama)
+    }
+
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        mint_for(
+            self.route(),
+            EgressBoundary::LocalInProcess,
+            RuntimeTransport::Native,
+            in_process_policy(),
+            data_classes,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retired mistral.rs
+// ---------------------------------------------------------------------------
+
+/// The retired mistral.rs route (#695). No build can load the engine, so its
+/// calls end with the engine's closed not-loaded diagnostic.
+pub(crate) struct RetiredMistralRsLlm {
+    pub(crate) engine: Option<Arc<Mutex<Option<MistralRsEngine>>>>,
+}
+
+impl RetiredMistralRsLlm {
+    fn template(auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
+        LlmReceiptTemplate::from_dispatch(
+            auth,
+            IN_PROCESS,
+            Some(MISTRALRS_MODEL.to_string()),
+            Some(ModelPlacement::Local),
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for RetiredMistralRsLlm {
+    fn capabilities(&self) -> LlmCapabilities {
+        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, true)
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmCompletion, LlmCallError> {
+        let template = Self::template(&request.auth);
+        if cancel.is_cancelled() {
+            return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
+        }
+        let Some(slot) = self.engine.clone() else {
+            return Err(refusal(&template, engine_failure(Code::Internal)));
+        };
+        let prompt = request.prompt;
+        let outcome = run_blocking(&cancel, move || {
+            let guard = MistralRsEngine::lock_for_inference(&slot);
+            let engine = guard.as_ref().ok_or_else(engine_not_loaded)?;
+            let (history, context) = match prompt {
+                LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
+                LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
+            };
+            engine.chat_with_history_usage(&history, &context)
+        })
+        .await;
+        match outcome {
+            Ok(Ok((text, tokens_used))) => {
+                let usage = local_usage(tokens_used);
+                Ok(LlmCompletion {
+                    text,
+                    terminal_status: LlmTerminalStatus::Completed,
+                    finish_reason: None,
+                    constrained_decoding: LlmConstrainedDecoding::Unconstrained,
+                    served_upstream_provider: None,
+                    receipt: template.sent(None, usage.clone(), None),
+                    usage,
+                })
+            }
+            Ok(Err(diagnostic)) => Err(refusal(&template, diagnostic)),
+            Err(BlockingAbandoned::Cancelled) => {
+                Err(refusal(&template, cancelled_diagnostic(&request.auth)))
+            }
+            Err(BlockingAbandoned::Panicked) => {
+                Err(refusal(&template, engine_failure(Code::Internal)))
+            }
+        }
+    }
+
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmEventStream, LlmCallError> {
+        let template = Self::template(&request.auth);
+        let Some(slot) = self.engine.clone() else {
+            return Err(refusal(&template, engine_failure(Code::Internal)));
+        };
+        let params = stream_params(request.sampling, local_default_params());
+        let (history, context) = match request.prompt {
+            LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
+            LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
+        };
+        Ok(producer_stream(template, |tx| {
+            Box::pin(crate::llm::streaming::mistralrs_stream_producer(
+                slot,
+                history,
+                context,
+                LlmChatParams {
+                    max_tokens: params.max_tokens,
+                    temperature: params.temperature,
+                },
+                cancel,
+                tx,
+            ))
+        }))
+    }
+}
+
+impl RoutedLlm for RetiredMistralRsLlm {
+    fn route(&self) -> &'static RouteDescriptor {
+        resolve_route(&LlmSettings::MistralRs {
+            model_id: String::new(),
+        })
+    }
+
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        mint_for(
+            self.route(),
+            EgressBoundary::LocalInProcess,
+            RuntimeTransport::Native,
+            in_process_policy(),
+            data_classes,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible
+// ---------------------------------------------------------------------------
+
+/// Loopback Ollama / LM Studio / vLLM and remote OpenAI, Cerebras and
+/// SambaNova on the Chat Completions skin (`route.openai_compatible`,
+/// `route.cerebras_direct`, `route.sambanova_direct`).
+pub(crate) struct OpenAiCompatLlm {
+    pub(crate) target: HttpTarget<ApiClient>,
+}
+
+impl OpenAiCompatLlm {
+    pub(crate) fn admitted(client: AdmittedClient<ApiClient>) -> Self {
+        Self {
+            target: HttpTarget::Admitted(client),
+        }
+    }
+
+    fn config(&self) -> Option<&ApiConfig> {
+        match &self.target {
+            HttpTarget::Admitted(client) => client.copy().map(ApiClient::config),
+            HttpTarget::Request { config, .. } => Some(config),
+        }
+    }
+
+    fn policy(&self) -> Option<crate::asr::ProviderContentEgressPolicy> {
+        match &self.target {
+            HttpTarget::Admitted(client) => client.copy().map(ApiClient::content_egress_policy),
+            HttpTarget::Request { policy, .. } => Some(*policy),
+        }
+    }
+
+    fn egress(&self) -> EgressBoundary {
+        self.config().map_or(EgressBoundary::Cloud, |config| {
+            http_egress(&config.endpoint)
+        })
+    }
+
+    /// The receipt template for a call on this adapter. The requested model
+    /// is redacted for where it runs, as provenance redacts it.
+    pub(crate) fn template(&self, auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
+        let (model, placement) = match self.config() {
+            Some(config) => {
+                let placement = ModelPlacement::at(&config.endpoint);
+                (
+                    Some(owned_model_id_for_place(
+                        config.model.clone(),
+                        placement.ran_remotely(),
+                    )),
+                    placement,
+                )
+            }
+            None => (None, ModelPlacement::Remote),
+        };
+        LlmReceiptTemplate::from_dispatch(
+            auth,
+            endpoint_class(auth.egress()),
+            model,
+            Some(placement),
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenAiCompatLlm {
+    fn capabilities(&self) -> LlmCapabilities {
+        capabilities_for(self.route(), self.egress(), true, true)
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmCompletion, LlmCallError> {
+        let template = self.template(&request.auth);
+        request
+            .check_egress()
+            .map_err(|_| refusal(&template, diagnostic(Code::PolicyBlocked, INFERENCE)))?;
+        if cancel.is_cancelled() {
+            return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
+        }
+        let form = request_output_form(&request.output_form).map_err(|d| refusal(&template, d))?;
+        let tuples = http_tuples(&request.prompt);
+        let client = match &self.target {
+            HttpTarget::Admitted(client) => {
+                let client = admitted_or_refused(client).map_err(|d| refusal(&template, d))?;
+                let config = client.config();
+                if sampling_conflicts(request.sampling, config.max_tokens, config.temperature) {
+                    return Err(refusal(
+                        &template,
+                        executor_diagnostic(Code::InvalidConfiguration),
+                    ));
+                }
+                Some(client.clone())
+            }
+            HttpTarget::Request { .. } => None,
+        };
+        let built = match &self.target {
+            HttpTarget::Request { config, policy } => {
+                let mut config = config.clone();
+                config.max_tokens = request.sampling.max_tokens.unwrap_or(config.max_tokens);
+                config.temperature = request.sampling.temperature.unwrap_or(config.temperature);
+                Some((config, *policy))
+            }
+            HttpTarget::Admitted(_) => None,
+        };
+        let call_template = template.clone();
+        let outcome = run_blocking(&cancel, move || {
+            // A client for a request snapshot is built, used and dropped on
+            // this blocking thread, never inside the async runtime.
+            let client = client.unwrap_or_else(|| {
+                let (config, policy) = built.expect("a request target carries its config");
+                ApiClient::new(config).with_content_egress_policy(policy)
+            });
+            metered(
+                &call_template,
+                &|| client.requests_sent(),
+                || client.chat_completion_with_wire_outcome(tuples, form),
+                wire_evidence,
+            )
+        })
+        .await;
+        finish_blocking(&template, &request.auth, outcome)
+    }
+
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmEventStream, LlmCallError> {
+        let template = self.template(&request.auth);
+        let stream_request = self
+            .sse_request(&request)
+            .expect("the OpenAI-compatible adapter speaks SSE")
+            .map_err(|d| refusal(&template, d))?;
+        Ok(producer_stream(template, |tx| {
+            Box::pin(crate::llm::streaming::run_sse_stream(
+                stream_request,
+                tx,
+                cancel,
+                StreamContextMetadata::default(),
+            ))
+        }))
+    }
+}
+
+impl RoutedLlm for OpenAiCompatLlm {
+    fn speaks_sse(&self) -> bool {
+        true
+    }
+
+    fn route(&self) -> &'static RouteDescriptor {
+        // An absent client has no endpoint; the generic row names the route
+        // the call would have taken, and the call fails before any send.
+        self.config().map_or_else(
+            || {
+                resolve_route(&LlmSettings::Api {
+                    endpoint: String::new(),
+                    api_key: String::new(),
+                    model: String::new(),
+                })
+            },
+            |config| route_for_api_endpoint(&config.endpoint),
+        )
+    }
+
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        let policy = self
+            .policy()
+            .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+        mint_for(
+            self.route(),
+            self.egress(),
+            RuntimeTransport::Http,
+            policy.contract(),
+            data_classes,
+        )
+        // The same closed value the client's own gate reports.
+        .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))
+    }
+
+    fn sse_request(
+        &self,
+        request: &LlmRequest,
+    ) -> Option<Result<StreamRequest, RuntimeDiagnostic>> {
+        Some((|| {
+            let policy = self
+                .policy()
+                .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+            let config = self
+                .config()
+                .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+            // Both gates, the app policy's and the sealed proof's, before the
+            // request exists.
+            policy
+                .check_prompt("llm.api")
+                .and_then(|()| policy.check_json("llm.api"))
+                .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))?;
+            request
+                .check_egress()
+                .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))?;
+            let params = stream_params(
+                request.sampling,
+                StreamParams {
+                    max_tokens: config.max_tokens,
+                    temperature: config.temperature,
+                },
+            );
+            Ok(crate::llm::streaming::build_api_request_with_messages(
+                &config.endpoint,
+                config.api_key.as_deref().unwrap_or(""),
+                &config.model,
+                http_messages_json(&request.prompt),
+                params.max_tokens,
+                params.temperature,
+            ))
+        })())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenRouter
+// ---------------------------------------------------------------------------
+
+/// OpenRouter on the Chat Completions skin (`route.openrouter`, sharpened to
+/// `route.cerebras_via_openrouter` by a singleton Cerebras pin).
+pub(crate) struct OpenRouterLlm {
+    pub(crate) target: HttpTarget<OpenRouterClient>,
+}
+
+impl OpenRouterLlm {
+    pub(crate) fn admitted(client: AdmittedClient<OpenRouterClient>) -> Self {
+        Self {
+            target: HttpTarget::Admitted(client),
+        }
+    }
+
+    fn config(&self) -> Option<&OpenRouterConfig> {
+        match &self.target {
+            HttpTarget::Admitted(client) => client.copy().map(OpenRouterClient::config),
+            HttpTarget::Request { config, .. } => Some(config),
+        }
+    }
+
+    fn policy(&self) -> Option<crate::asr::ProviderContentEgressPolicy> {
+        match &self.target {
+            HttpTarget::Admitted(client) => {
+                client.copy().map(OpenRouterClient::content_egress_policy)
+            }
+            HttpTarget::Request { policy, .. } => Some(*policy),
+        }
+    }
+
+    pub(crate) fn template(&self, auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
+        let (model, placement) = match self.config() {
+            Some(config) => {
+                let placement = ModelPlacement::at(&config.base_url);
+                (
+                    Some(owned_model_id_for_place(
+                        config.model.clone(),
+                        placement.ran_remotely(),
+                    )),
+                    placement,
+                )
+            }
+            None => (None, ModelPlacement::Remote),
+        };
+        LlmReceiptTemplate::from_dispatch(auth, CLOUD_HTTP, model, Some(placement))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for OpenRouterLlm {
+    fn capabilities(&self) -> LlmCapabilities {
+        capabilities_for(self.route(), EgressBoundary::Cloud, true, true)
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmCompletion, LlmCallError> {
+        let template = self.template(&request.auth);
+        request
+            .check_egress()
+            .map_err(|_| refusal(&template, diagnostic(Code::PolicyBlocked, INFERENCE)))?;
+        if cancel.is_cancelled() {
+            return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
+        }
+        let form = request_output_form(&request.output_form).map_err(|d| refusal(&template, d))?;
+        let tuples = http_tuples(&request.prompt);
+        let hint = cache_hint(&request.cache_hint);
+        let client = match &self.target {
+            HttpTarget::Admitted(client) => {
+                let client = admitted_or_refused(client).map_err(|d| refusal(&template, d))?;
+                let config = client.config();
+                if sampling_conflicts(request.sampling, config.max_tokens, config.temperature) {
+                    return Err(refusal(
+                        &template,
+                        executor_diagnostic(Code::InvalidConfiguration),
+                    ));
+                }
+                Some(client.clone())
+            }
+            HttpTarget::Request { .. } => None,
+        };
+        let built = match &self.target {
+            HttpTarget::Request { config, policy } => {
+                let mut config = config.clone();
+                config.max_tokens = request.sampling.max_tokens.unwrap_or(config.max_tokens);
+                config.temperature = request.sampling.temperature.unwrap_or(config.temperature);
+                Some((config, *policy))
+            }
+            HttpTarget::Admitted(_) => None,
+        };
+        let call_template = template.clone();
+        let outcome = run_blocking(&cancel, move || {
+            let client = client.unwrap_or_else(|| {
+                let (config, policy) = built.expect("a request target carries its config");
+                OpenRouterClient::new(config).with_content_egress_policy(policy)
+            });
+            metered(
+                &call_template,
+                &|| client.requests_sent(),
+                || client.chat_completion_diagnostic(tuples, &form, hint),
+                wire_evidence,
+            )
+        })
+        .await;
+        finish_blocking(&template, &request.auth, outcome)
+    }
+
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmEventStream, LlmCallError> {
+        let template = self.template(&request.auth);
+        let stream_request = self
+            .sse_request(&request)
+            .expect("the OpenRouter adapter speaks SSE")
+            .map_err(|d| refusal(&template, d))?;
+        Ok(producer_stream(template, |tx| {
+            Box::pin(crate::llm::streaming::run_sse_stream(
+                stream_request,
+                tx,
+                cancel,
+                StreamContextMetadata::default(),
+            ))
+        }))
+    }
+}
+
+impl RoutedLlm for OpenRouterLlm {
+    fn speaks_sse(&self) -> bool {
+        true
+    }
+
+    fn route(&self) -> &'static RouteDescriptor {
+        match self.config() {
+            Some(config) => route_for_openrouter_policy(
+                config.routing_policy.as_ref(),
+                config.provider_order.as_deref(),
+            ),
+            None => route_for_openrouter_policy(None, None),
+        }
+    }
+
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        let policy = self
+            .policy()
+            .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+        mint_for(
+            self.route(),
+            EgressBoundary::Cloud,
+            RuntimeTransport::Http,
+            policy.contract(),
+            data_classes,
+        )
+        .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))
+    }
+
+    fn sse_request(
+        &self,
+        request: &LlmRequest,
+    ) -> Option<Result<StreamRequest, RuntimeDiagnostic>> {
+        Some((|| {
+            let policy = self
+                .policy()
+                .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+            let config = self
+                .config()
+                .ok_or_else(|| executor_diagnostic(Code::InvalidConfiguration))?;
+            policy
+                .check_prompt("llm.openrouter")
+                .and_then(|()| policy.check_json("llm.openrouter"))
+                .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))?;
+            request
+                .check_egress()
+                .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))?;
+            let mut config = config.clone();
+            config.max_tokens = request.sampling.max_tokens.unwrap_or(config.max_tokens);
+            config.temperature = request.sampling.temperature.unwrap_or(config.temperature);
+            Ok(
+                crate::llm::streaming::build_openrouter_request_with_messages(
+                    &config,
+                    http_messages_json(&request.prompt),
+                ),
+            )
+        })())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AWS Bedrock
+// ---------------------------------------------------------------------------
+
+/// AWS Bedrock `ConverseStream` (`route.aws_bedrock`). Streaming only: the
+/// route has no blocking client, so `complete` is refused as `unsupported`
+/// and [`LlmCapabilities::supports_blocking`] says so.
+pub(crate) struct BedrockLlm {
+    pub(crate) region: String,
+    pub(crate) model_id: String,
+    pub(crate) credential_source: AwsCredentialSource,
+    pub(crate) policy: crate::asr::ProviderContentEgressPolicy,
+}
+
+impl BedrockLlm {
+    fn template(&self, auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
+        LlmReceiptTemplate::from_dispatch(
+            auth,
+            CLOUD_SDK,
+            Some(owned_model_id_for_place(self.model_id.clone(), true)),
+            Some(ModelPlacement::Remote),
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for BedrockLlm {
+    fn capabilities(&self) -> LlmCapabilities {
+        capabilities_for(self.route(), EgressBoundary::Cloud, false, false)
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+        _cancel: CancellationToken,
+    ) -> Result<LlmCompletion, LlmCallError> {
+        let template = self.template(&request.auth);
+        Err(refusal(&template, unsupported_diagnostic(&request.auth)))
+    }
+
+    async fn stream(
+        &self,
+        request: LlmRequest,
+        cancel: CancellationToken,
+    ) -> Result<LlmEventStream, LlmCallError> {
+        let template = self.template(&request.auth);
+        request
+            .check_egress()
+            .map_err(|_| refusal(&template, crate::llm::bedrock::policy_blocked()))?;
+        let LlmPrompt::GroundedChat { context, history } = request.prompt else {
+            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
+        };
+        let params = stream_params(request.sampling, StreamParams::default());
+        let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
+            self.region.clone(),
+            self.model_id.clone(),
+            self.credential_source.clone(),
+            chat_messages(&history),
+            context,
+            params.max_tokens,
+            params.temperature,
+        )
+        // Defense in depth: the adapter checks the same policy again before
+        // it builds an SDK client.
+        .with_content_egress_policy(self.policy);
+        Ok(producer_stream(template, |tx| {
+            Box::pin(adapter.run(tx, cancel, StreamContextMetadata::default()))
+        }))
+    }
+}
+
+impl RoutedLlm for BedrockLlm {
+    fn route(&self) -> &'static RouteDescriptor {
+        resolve_route(&LlmSettings::AwsBedrock {
+            region: String::new(),
+            model_id: String::new(),
+            credential_source: AwsCredentialSource::default(),
+        })
+    }
+
+    fn mint(&self, data_classes: &[DataClass]) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        self.policy
+            .check_prompt("llm.aws_bedrock")
+            .and_then(|()| self.policy.check_json("llm.aws_bedrock"))
+            .map_err(|_| crate::llm::bedrock::policy_blocked())?;
+        mint_for(
+            self.route(),
+            EgressBoundary::Cloud,
+            RuntimeTransport::Sdk,
+            self.policy.contract(),
+            data_classes,
+        )
+        .map_err(|_| crate::llm::bedrock::policy_blocked())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route resolution for a streaming request
+// ---------------------------------------------------------------------------
+
+/// The one provider a streaming chat request's settings snapshot routes to.
+///
+/// This is the only place a streaming request's settings variant is read to
+/// choose a provider. Everything after it calls the trait object.
+pub(crate) fn resolve_stream_provider(request: &StreamChatRequest) -> Arc<dyn RoutedLlm> {
+    let policy = request.content_egress_policy;
+    match &request.provider {
+        LlmSettings::LocalLlama => Arc::new(LocalLlamaLlm {
+            engine: request.backend_handles.local_llama.clone(),
+        }),
+        LlmSettings::MistralRs { .. } => Arc::new(RetiredMistralRsLlm {
+            engine: request.backend_handles.mistralrs_engine.clone(),
+        }),
+        LlmSettings::Api {
+            endpoint,
+            api_key,
+            model,
+        } => Arc::new(OpenAiCompatLlm {
+            target: HttpTarget::Request {
+                config: ApiConfig {
+                    endpoint: endpoint.clone(),
+                    api_key: Some(api_key.clone()),
+                    model: model.clone(),
+                    max_tokens: request.params.max_tokens,
+                    temperature: request.params.temperature,
+                },
+                policy,
+            },
+        }),
+        LlmSettings::OpenRouter {
+            api_key,
+            model,
+            base_url,
+            provider_order,
+            include_usage_in_stream,
+        } => Arc::new(OpenRouterLlm {
+            target: HttpTarget::Request {
+                config: OpenRouterConfig {
+                    api_key: api_key.clone(),
+                    model: model.clone(),
+                    base_url: base_url.clone(),
+                    provider_order: provider_order.clone(),
+                    // From the request, never the shared client cache: the
+                    // cache follows the live settings, and by the time this
+                    // runs it can be empty or hold another configuration.
+                    routing_policy: request.openrouter_routing_policy.clone(),
+                    include_usage_in_stream: *include_usage_in_stream,
+                    http_referer: crate::llm::openrouter::DEFAULT_HTTP_REFERER.to_string(),
+                    app_title: crate::llm::openrouter::DEFAULT_APP_TITLE.to_string(),
+                    max_tokens: request.params.max_tokens,
+                    temperature: request.params.temperature,
+                },
+                policy,
+            },
+        }),
+        LlmSettings::AwsBedrock {
+            region,
+            model_id,
+            credential_source,
+        } => Arc::new(BedrockLlm {
+            region: region.clone(),
+            model_id: model_id.clone(),
+            credential_source: credential_source.clone(),
+            policy,
+        }),
+    }
+}
+
+/// The sampling a streaming request asks for.
+pub(crate) fn stream_sampling(params: StreamParams) -> LlmSamplingParams {
+    LlmSamplingParams {
+        max_tokens: Some(params.max_tokens),
+        temperature: Some(params.temperature),
+    }
+}
+
+/// Test-only: every receipt recorded in this process.
+#[cfg(test)]
+static RECORDED_RECEIPTS: Mutex<Vec<DataMovementReceipt>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn probe_record(receipt: &DataMovementReceipt) {
+    RECORDED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(receipt.clone());
+}
+
+/// The receipts recorded so far that `keep` selects. Tests share the process,
+/// so each selects its own by a value only it uses.
+#[cfg(test)]
+pub(crate) fn recorded_receipts(
+    keep: impl Fn(&DataMovementReceipt) -> bool,
+) -> Vec<DataMovementReceipt> {
+    RECORDED_RECEIPTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|receipt| keep(receipt))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use audio_graph_provider_contract::llm::{
+        LlmStreamEnd, cancelled_diagnostic, dispatch_completion, dispatch_stream,
+    };
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::asr::ProviderContentEgressPolicy as AppPolicy;
+    use audio_graph_provider_contract::ModelIdentitySource;
+
+    fn history() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".to_string(),
+            content: "private heron question".to_string(),
+        }]
+    }
+
+    fn api_config(endpoint: &str, model: &str) -> ApiConfig {
+        ApiConfig {
+            endpoint: endpoint.to_string(),
+            api_key: Some("sk-contract-probe".to_string()),
+            model: model.to_string(),
+            max_tokens: 64,
+            temperature: 0.1,
+        }
+    }
+
+    fn openrouter_config(base_url: &str) -> OpenRouterConfig {
+        OpenRouterConfig {
+            base_url: base_url.to_string(),
+            ..OpenRouterConfig::with_defaults(
+                "sk-or-contract-probe".to_string(),
+                "openrouter/contract-probe".to_string(),
+            )
+        }
+    }
+
+    fn api_request_adapter(endpoint: &str, policy: AppPolicy) -> OpenAiCompatLlm {
+        OpenAiCompatLlm {
+            target: HttpTarget::Request {
+                config: api_config(endpoint, "contract-probe"),
+                policy,
+            },
+        }
+    }
+
+    fn openrouter_request_adapter(base_url: &str, policy: AppPolicy) -> OpenRouterLlm {
+        OpenRouterLlm {
+            target: HttpTarget::Request {
+                config: openrouter_config(base_url),
+                policy,
+            },
+        }
+    }
+
+    fn bedrock_adapter(policy: AppPolicy) -> BedrockLlm {
+        BedrockLlm {
+            region: "us-east-1".to_string(),
+            model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
+            credential_source: AwsCredentialSource::default(),
+            policy,
+        }
+    }
+
+    /// A job's copy of `client`, admitted from a slot that still holds it.
+    fn present<T: JobClient>(client: T) -> AdmittedClient<T> {
+        let slot = Arc::new(Mutex::new(Some(client.clone())));
+        AdmittedClient::Present(client.admitted_from(slot))
+    }
+
+    /// A loopback listener that counts every connection made to it, holds
+    /// each one open for `hold` without answering, then closes it.
+    async fn silent_listener(hold: Duration) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(hold).await;
+                    drop(stream);
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), count)
+    }
+
+    /// A loopback server that answers every request with `body` as JSON.
+    async fn json_server(body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let mut seen = String::new();
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if let Some(end) = seen.find("\r\n\r\n") {
+                            let length = *expected.get_or_insert_with(|| {
+                                seen[..end]
+                                    .to_ascii_lowercase()
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0)
+                            });
+                            if seen.len() - (end + 4) >= length {
+                                break;
+                            }
+                        }
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn code_of(diagnostic: &RuntimeDiagnostic) -> Option<Code> {
+        match diagnostic {
+            RuntimeDiagnostic::Runtime(d) => Some(d.code),
+            RuntimeDiagnostic::Credential(_) => None,
+        }
+    }
+
+    async fn terminal_of(mut stream: LlmEventStream) -> (LlmStreamEnd, DataMovementReceipt) {
+        while let Some(item) = stream.next().await {
+            if let LlmStreamItem::Terminal { end, receipt, .. } = item {
+                assert!(stream.next().await.is_none(), "one terminal, then the end");
+                return (end, *receipt);
+            }
+        }
+        panic!("the stream ended without a terminal");
+    }
+
+    // ----- fail-closed egress -------------------------------------------------
+
+    /// A blocked content policy cannot even mint the proof a request needs,
+    /// on every adapter that would leave the machine.
+    #[test]
+    fn a_blocked_policy_cannot_mint_a_request_on_any_cloud_adapter() {
+        let blocked = AppPolicy::block("local_only");
+        let adapters: [Arc<dyn RoutedLlm>; 3] = [
+            Arc::new(api_request_adapter(
+                "https://api.contract-probe.invalid/v1",
+                blocked,
+            )),
+            Arc::new(openrouter_request_adapter(
+                "https://openrouter.contract-probe.invalid/api/v1",
+                blocked,
+            )),
+            Arc::new(bedrock_adapter(blocked)),
+        ];
+        for adapter in adapters {
+            let capabilities = adapter.capabilities();
+            assert_eq!(capabilities.egress, EgressBoundary::Cloud);
+            let refused = adapter
+                .chat_request(&history(), "private graph", LlmSamplingParams::default())
+                .expect_err("a blocked policy mints nothing");
+            assert_eq!(
+                code_of(&refused),
+                Some(Code::PolicyBlocked),
+                "{:?}: {refused:?}",
+                capabilities.route_id
+            );
+        }
+    }
+
+    /// The adapter's own client policy is the second gate: a request minted
+    /// under another policy is still refused by a blocked client, blocking and
+    /// streaming alike, before any connection opens, and its receipt records
+    /// that nothing moved.
+    ///
+    /// Blocking calls run on a plain thread, as on the executor's worker:
+    /// the blocking clients own a runtime of their own.
+    #[test]
+    fn a_blocked_client_refuses_a_foreign_request_before_connecting() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let blocked = AppPolicy::block("local_only");
+        let allow = AppPolicy::allow();
+        let (endpoint, connections) = rt.block_on(silent_listener(Duration::from_secs(1)));
+
+        // OpenAI-compatible: blocking on the admitted client, streaming on the
+        // request snapshot.
+        let twin = api_request_adapter(&endpoint, allow);
+        let blocked_job = OpenAiCompatLlm::admitted(present(
+            ApiClient::new(api_config(&endpoint, "contract-probe"))
+                .with_content_egress_policy(blocked),
+        ));
+        let request = twin
+            .chat_request(&history(), "private graph", LlmSamplingParams::default())
+            .expect("the twin mints");
+        let refused = block_on(dispatch_completion(
+            &blocked_job,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect_err("the blocked client refuses");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(refused.receipt.data_classes.is_empty(), "nothing moved");
+
+        let request = twin
+            .chat_request(&history(), "private graph", LlmSamplingParams::default())
+            .expect("the twin mints");
+        let refused = rt
+            .block_on(dispatch_stream(
+                &api_request_adapter(&endpoint, blocked),
+                request,
+                CancellationToken::new(),
+            ))
+            .err()
+            .expect("the blocked stream refuses");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(refused.receipt.data_classes.is_empty(), "nothing moved");
+
+        // OpenRouter, the same two ways.
+        let twin = openrouter_request_adapter(&endpoint, allow);
+        let blocked_job = OpenRouterLlm::admitted(present(
+            OpenRouterClient::new(openrouter_config(&endpoint)).with_content_egress_policy(blocked),
+        ));
+        let request = twin
+            .chat_request(&history(), "private graph", LlmSamplingParams::default())
+            .expect("the twin mints");
+        let refused = block_on(dispatch_completion(
+            &blocked_job,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect_err("the blocked client refuses");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(refused.receipt.data_classes.is_empty(), "nothing moved");
+
+        let request = twin
+            .chat_request(&history(), "private graph", LlmSamplingParams::default())
+            .expect("the twin mints");
+        let refused = rt
+            .block_on(dispatch_stream(
+                &openrouter_request_adapter(&endpoint, blocked),
+                request,
+                CancellationToken::new(),
+            ))
+            .err()
+            .expect("the blocked stream refuses");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(refused.receipt.data_classes.is_empty(), "nothing moved");
+
+        // Bedrock streams only. Its adapter refuses before building the SDK
+        // client, so no AWS endpoint is resolved or dialled.
+        let request = bedrock_adapter(allow)
+            .chat_request(&history(), "private graph", LlmSamplingParams::default())
+            .expect("the twin mints");
+        let (end, receipt) = rt.block_on(async {
+            let stream =
+                dispatch_stream(&bedrock_adapter(blocked), request, CancellationToken::new())
+                    .await
+                    .expect("the adapter's own gate ends the stream");
+            terminal_of(stream).await
+        });
+        assert!(
+            matches!(&end, LlmStreamEnd::Failed(d) if code_of(d) == Some(Code::PolicyBlocked)),
+            "{end:?}"
+        );
+        assert!(receipt.data_classes.is_empty(), "nothing moved");
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            0,
+            "no connection opened"
+        );
+    }
+
+    // ----- cancellation ---------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_token_stops_blocking_and_streaming_calls_before_they_connect() {
+        let (endpoint, connections) = silent_listener(Duration::from_secs(1)).await;
+        let adapter = api_request_adapter(&endpoint, AppPolicy::allow());
+        let expected =
+            cancelled_diagnostic(&adapter.mint(&CHAT_DATA_CLASSES).expect("the adapter mints"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let refused = dispatch_completion(&adapter, request, cancel.clone())
+            .await
+            .expect_err("cancelled");
+        assert_eq!(refused.diagnostic, expected);
+
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let refused = dispatch_stream(&adapter, request, cancel)
+            .await
+            .err()
+            .expect("cancelled");
+        assert_eq!(refused.diagnostic, expected);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// A blocking call whose server never answers returns as soon as its
+    /// token is cancelled, not when the transport gives up. Its receipt
+    /// records the request as sent: it was on the wire.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_blocking_call_in_flight_returns_promptly() {
+        let (endpoint, connections) = silent_listener(Duration::from_secs(3)).await;
+        let adapter = Arc::new(api_request_adapter(&endpoint, AppPolicy::allow()));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let cancel = CancellationToken::new();
+        let call = {
+            let adapter = adapter.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(
+                async move { dispatch_completion(adapter.as_ref(), request, cancel).await },
+            )
+        };
+        let connected = async {
+            while connections.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), connected)
+            .await
+            .expect("the request reaches the server");
+        let cancelled_at = std::time::Instant::now();
+        cancel.cancel();
+        let refused = tokio::time::timeout(Duration::from_secs(2), call)
+            .await
+            .expect("the call returns before the server lets go")
+            .expect("the task ends")
+            .expect_err("cancelled");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(2));
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::Cancelled));
+        assert_eq!(refused.receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
+
+    // ----- receipts and usage ---------------------------------------------------
+
+    #[test]
+    fn a_blocking_completion_reports_its_usage_and_cache_reads_on_its_receipt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let body = serde_json::json!({
+            "model": "contract-probe-served",
+            "choices": [{ "message": { "content": "heron reply" }, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 30,
+                "total_tokens": 150,
+                "prompt_tokens_details": { "cached_tokens": 64 }
+            }
+        })
+        .to_string();
+        let endpoint = rt.block_on(json_server(body));
+        let adapter = OpenAiCompatLlm::admitted(present(
+            ApiClient::new(api_config(&endpoint, "contract-probe"))
+                .with_content_egress_policy(AppPolicy::allow()),
+        ));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let completion = block_on(dispatch_completion(
+            &adapter,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect("completed");
+
+        assert_eq!(completion.text, "heron reply");
+        assert_eq!(completion.terminal_status, LlmTerminalStatus::Completed);
+        // The blocking clients fold the raw reason into the terminal status
+        // and keep no token: unknown, not invented.
+        assert_eq!(completion.finish_reason, None);
+        let usage = &completion.usage;
+        assert_eq!(usage.input_tokens, Some(120));
+        assert_eq!(usage.output_tokens, Some(30));
+        assert_eq!(usage.total_tokens, Some(150));
+        assert_eq!(usage.cache_read_tokens, Some(64));
+        assert_eq!(
+            usage.cache_write_tokens, None,
+            "never reported, never invented"
+        );
+
+        let receipt = &completion.receipt;
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert_eq!(receipt.provider_id, "llm.api");
+        assert_eq!(receipt.egress, EgressBoundary::LoopbackEndpoint);
+        assert_eq!(receipt.endpoint_class, LOOPBACK_HTTP);
+        assert_eq!(receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert_eq!(receipt.usage, completion.usage);
+        assert_eq!(receipt.model_identity_source, ModelIdentitySource::Served);
+        assert!(receipt.served_model.is_some());
+        assert_eq!(receipt.terminal_diagnostic, None);
+    }
+
+    // ----- route resolution -----------------------------------------------------
+
+    /// Each streaming settings variant resolves to its own route's provider,
+    /// and only that one.
+    #[test]
+    fn a_stream_request_resolves_to_its_own_route_and_no_other() {
+        let request = |provider: LlmSettings| {
+            crate::llm::streaming::StreamChatRequest::new(
+                provider,
+                None,
+                history(),
+                String::new(),
+                crate::llm::stream_contract::StreamParams::default(),
+            )
+        };
+        let cases = [
+            (LlmSettings::LocalLlama, "route.local_llama", false),
+            (
+                LlmSettings::Api {
+                    endpoint: "http://127.0.0.1:11434/v1".to_string(),
+                    api_key: String::new(),
+                    model: "llama3.2".to_string(),
+                },
+                "route.openai_compatible",
+                true,
+            ),
+            (
+                LlmSettings::OpenRouter {
+                    model: "openai/gpt-5.2".to_string(),
+                    base_url: crate::llm::openrouter::DEFAULT_BASE_URL.to_string(),
+                    provider_order: None,
+                    include_usage_in_stream: true,
+                    api_key: "sk-or".to_string(),
+                },
+                "route.openrouter",
+                true,
+            ),
+            (
+                LlmSettings::AwsBedrock {
+                    region: "us-east-1".to_string(),
+                    model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
+                    credential_source: AwsCredentialSource::default(),
+                },
+                "route.aws_bedrock",
+                false,
+            ),
+        ];
+        for (settings, route_id, speaks_sse) in cases {
+            let provider = resolve_stream_provider(&request(settings));
+            assert_eq!(provider.capabilities().route_id.0, route_id);
+            assert_eq!(provider.route().id, route_id);
+            assert_eq!(provider.speaks_sse(), speaks_sse, "{route_id}");
+        }
+    }
+
+    /// The contract refuses a request minted for another route before the
+    /// adapter runs: a provider never serves another route's request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_adapter_refuses_a_request_minted_for_another_route() {
+        let (endpoint, connections) = silent_listener(Duration::from_secs(1)).await;
+        let openrouter = openrouter_request_adapter(&endpoint, AppPolicy::allow());
+        let request = openrouter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let api = api_request_adapter(&endpoint, AppPolicy::allow());
+        let refused = dispatch_completion(&api, request, CancellationToken::new())
+            .await
+            .expect_err("another route's proof");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(refused.receipt.data_classes.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
+}

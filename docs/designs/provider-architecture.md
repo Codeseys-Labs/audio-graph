@@ -238,9 +238,12 @@ pub enum LlmProvider {
 **Streaming chat:** all four LLM providers stream token deltas (no longer
 deferred). `Api`/`OpenRouter` stream OpenAI-compatible SSE; `LocalLlama` and
 `MistralRs` use their engines' token loops bridged into `TokenDelta`
-(`run_local_llama_stream` / `run_mistralrs_stream` in `llm/streaming.rs`); and
-`AwsBedrock` drives the native `ConverseStream` event stream via
-`BedrockConverseStreamAdapter` (`llm/bedrock.rs`). `provider_supports_streaming`
+(`drain_engine_stream_events` / `mistralrs_stream_producer` in
+`llm/streaming.rs`); and `AwsBedrock` drives the native `ConverseStream` event
+stream via `BedrockConverseStreamAdapter` (`llm/bedrock.rs`). Since #698 every
+route is reached through one `provider_contract::llm::LlmProvider` adapter
+(`llm/provider.rs`), resolved from the settings once, for blocking and
+streaming calls alike. `provider_supports_streaming`
 (`commands.rs`) returns `true` for all of them.
 
 ### 3. Full Pipeline (Speech + Extraction combined)

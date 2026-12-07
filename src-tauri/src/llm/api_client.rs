@@ -303,7 +303,6 @@ impl ApiClient {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn content_egress_policy(&self) -> crate::asr::ProviderContentEgressPolicy {
         self.content_egress_policy
     }
@@ -697,29 +696,14 @@ impl ApiClient {
 
     /// Like [`chat_with_history`](Self::chat_with_history) but also returns the
     /// backend-reported `total_tokens`. `0` when the provider omits a `usage`
-    /// block (reported, never fabricated). The executor's `chat_api` attempt
-    /// (and Bedrock, which routes through `ApiClient`) uses this.
+    /// block (reported, never fabricated). The executor's chat goes through
+    /// the provider contract instead (`crate::llm::provider`).
     pub fn chat_with_history_with_usage(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
     ) -> Result<(String, u32), String> {
         self.chat_completion_with_usage(self.history_messages(messages, graph_context), false)
-    }
-
-    /// Like [`chat_with_history_with_usage`](Self::chat_with_history_with_usage)
-    /// but also returns the content-free [`WireOutcome`], so the executor can
-    /// record the normalized terminal status for the dispatched route.
-    pub(crate) fn chat_with_history_with_wire_outcome(
-        &self,
-        messages: &[crate::llm::engine::ChatMessage],
-        graph_context: &str,
-    ) -> Result<(String, u32, WireOutcome), RuntimeDiagnostic> {
-        self.chat_completion_with_wire_outcome(
-            self.history_messages(messages, graph_context),
-            RequestOutputForm::Unconstrained,
-        )
-        .map_err(|failure| failure.diagnostic)
     }
 
     /// Build the `(role, content)` message list for the history chat paths:

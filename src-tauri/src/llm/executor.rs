@@ -15,10 +15,14 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use crate::crash_handler::{RedactedPanicOp, catch_redacted_panic};
 use crate::error::AppError;
 use crate::graph::entities::ExtractionResult;
-use crate::llm::admission::{ClientSlot, SendRefused};
+use crate::llm::admission::SendRefused;
 use crate::llm::engine::{ChatMessage, ChatOutcome, engine_not_loaded};
-use crate::llm::openrouter::OpenRouterConfig;
-use crate::llm::{ApiClient, ApiConfig, LlmEngine, MistralRsEngine, OpenRouterClient};
+use crate::llm::provider::{
+    AdmittedClient, BedrockLlm, HttpTarget, LocalLlamaLlm, OpenAiCompatLlm, OpenRouterLlm,
+    RetiredMistralRsLlm, RoutedLlm, TRANSCRIPT_DATA_CLASSES, block_on, metered, record_receipt,
+    unminted_receipt, wire_evidence,
+};
+use crate::llm::{ApiClient, LlmEngine, MistralRsEngine, OpenRouterClient};
 use crate::projection_llm::{
     NOTES_PROJECTION_PATCH_PROMPT_ID, NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID,
     NoteSpeakerDiagnostics, PROJECTION_PATCH_PROMPT_ID, PROJECTION_PATCH_REPAIR_PROMPT_ID,
@@ -29,8 +33,12 @@ use crate::projection_llm::{
 };
 use crate::projections::{ProjectionJob, ProjectionKind, ProjectionPatch, TranscriptLedger};
 use crate::settings::LlmProvider;
+use audio_graph_provider_contract::llm::{
+    LlmReceiptTemplate, LlmSamplingParams, LlmTerminalStatus, dispatch_completion,
+};
+use audio_graph_provider_contract::{CancellationToken, DataMovementReceipt, UsageReport};
 
-use super::http_diag::{SchemaRejection, diagnostic};
+use super::http_diag::{HttpFailure, INFERENCE, SchemaRejection, diagnostic};
 use super::projection_job_log::{
     ProjectionCallPhase, ProjectionGenerationCause as Cause, ProjectionGenerationError,
     ProjectionJobUsage,
@@ -217,18 +225,11 @@ enum LlmJob {
 
 impl LlmJob {
     fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
-        let (provider, backends) = match self {
-            Self::Chat {
-                provider, backends, ..
-            }
-            | Self::ProjectionPatch {
-                provider, backends, ..
-            }
-            | Self::Extract {
-                provider, backends, ..
-            } => (provider, backends),
-        };
-        matches!(provider, LlmProvider::LocalLlama).then(|| backends.llm_engine.clone())
+        match self {
+            Self::Chat { backends, .. }
+            | Self::ProjectionPatch { backends, .. }
+            | Self::Extract { backends, .. } => backends.native_sender_slot(),
+        }
     }
 
     fn response_tx(&self) -> &mpsc::Sender<LlmJobResult> {
@@ -289,11 +290,18 @@ pub struct ProjectionPatchAttempt {
     pub usage: ProjectionJobUsage,
 }
 
-/// The app's backend slots. A settings save replaces the two HTTP clients
-/// here. A job copies its client from here when it enters the executor, and
-/// afterwards reads the slot only to learn that the client was replaced
-/// (see [`crate::llm::admission`]).
+/// The app's backend slots, behind one route resolver.
+///
+/// A settings save replaces the two HTTP clients in the slots. A job is
+/// handed ONE route-resolved provider when it enters the executor (see
+/// [`SharedBackends::admit`]); afterwards the slot is read only to learn that
+/// the job's client was replaced (see [`crate::llm::admission`]).
 struct SharedBackends {
+    slots: LlmBackendSlots,
+}
+
+/// The four app slots a route can be served from.
+struct LlmBackendSlots {
     llm_engine: Arc<Mutex<Option<LlmEngine>>>,
     api_client: Arc<Mutex<Option<ApiClient>>>,
     openrouter_client: Arc<Mutex<Option<OpenRouterClient>>>,
@@ -301,169 +309,110 @@ struct SharedBackends {
 }
 
 impl SharedBackends {
-    /// The backends one job runs with.
+    /// The one provider a job runs with: the route its provider settings
+    /// resolve to, served from that route's slot. This is the only place a
+    /// job's route is turned into a provider; every dispatch after it calls
+    /// the trait object, and there is no second provider to try.
     ///
-    /// The HTTP client the job's route sends through is copied now, and the
-    /// job sends from no other. Its endpoint, key, model, routing policy and
+    /// The HTTP client the route sends through is copied now, and the job
+    /// sends from no other. Its endpoint, key, model, routing policy and
     /// content policy are the ones in force when it entered the executor, for
     /// a projection's draft and its repair alike. A settings save after this
     /// can stop the job (see [`AdmittedClient::get`]) but cannot change what
     /// it is sent under. The two engines are local and stay shared.
     fn admit(&self, provider: &LlmProvider) -> BackendHandles {
-        let backend = crate::llm::route::resolve_route(provider).blocking_backend;
-        BackendHandles {
-            llm_engine: self.llm_engine.clone(),
-            api_client: match backend {
-                Some(BlockingBackend::OpenAiCompatible) => {
-                    AdmittedClient::copy_of(&self.api_client)
-                }
-                _ => AdmittedClient::Absent,
-            },
-            openrouter_client: match backend {
-                Some(BlockingBackend::OpenRouter) => {
-                    AdmittedClient::copy_of(&self.openrouter_client)
-                }
-                _ => AdmittedClient::Absent,
-            },
-            mistralrs_engine: self.mistralrs_engine.clone(),
-        }
-    }
-}
-
-/// What one job runs with. See [`SharedBackends::admit`].
-struct BackendHandles {
-    llm_engine: Arc<Mutex<Option<LlmEngine>>>,
-    api_client: AdmittedClient<ApiClient>,
-    openrouter_client: AdmittedClient<OpenRouterClient>,
-    mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
-}
-
-/// One HTTP client as it was when a job entered the executor.
-enum AdmittedClient<T> {
-    /// The job's copy. It remembers the slot it came from and asks it for
-    /// leave before every transport attempt.
-    Present(T),
-    /// Not configured, or not the client this job's route sends through.
-    Absent,
-    /// A panic unwound through the shared slot's lock, leaving the client in a
-    /// state nobody inspected.
-    Poisoned,
-}
-
-/// What the executor needs of an HTTP client a job sends from.
-trait JobClient: Clone {
-    type Config;
-    fn sends_as(
-        &self,
-        config: &Self::Config,
-        policy: crate::asr::ProviderContentEgressPolicy,
-    ) -> bool;
-    fn admitted_from(self, slot: ClientSlot<Self>) -> Self;
-    fn leave_to_send(&self) -> Result<(), SendRefused>;
-}
-
-impl JobClient for ApiClient {
-    type Config = ApiConfig;
-
-    fn sends_as(
-        &self,
-        config: &ApiConfig,
-        policy: crate::asr::ProviderContentEgressPolicy,
-    ) -> bool {
-        ApiClient::sends_as(self, config, policy)
-    }
-
-    fn admitted_from(self, slot: ClientSlot<Self>) -> Self {
-        ApiClient::admitted_from(self, slot)
-    }
-
-    fn leave_to_send(&self) -> Result<(), SendRefused> {
-        ApiClient::leave_to_send(self)
-    }
-}
-
-impl JobClient for OpenRouterClient {
-    type Config = OpenRouterConfig;
-
-    fn sends_as(
-        &self,
-        config: &OpenRouterConfig,
-        policy: crate::asr::ProviderContentEgressPolicy,
-    ) -> bool {
-        OpenRouterClient::sends_as(self, config, policy)
-    }
-
-    fn admitted_from(self, slot: ClientSlot<Self>) -> Self {
-        OpenRouterClient::admitted_from(self, slot)
-    }
-
-    fn leave_to_send(&self) -> Result<(), SendRefused> {
-        OpenRouterClient::leave_to_send(self)
-    }
-}
-
-/// The client a caller's own gate approved: its config and content policy.
-type ApprovedClient<T> = Option<(
-    <T as JobClient>::Config,
-    crate::asr::ProviderContentEgressPolicy,
-)>;
-
-impl<T: JobClient> AdmittedClient<T> {
-    fn copy_of(slot: &ClientSlot<T>) -> Self {
-        match slot.lock() {
-            Ok(guard) => guard.as_ref().map_or(Self::Absent, |client| {
-                Self::Present(client.clone().admitted_from(slot.clone()))
-            }),
-            Err(_) => Self::Poisoned,
-        }
-    }
-
-    /// The job's copy, whether or not it may still send.
-    fn copy(&self) -> Option<&T> {
-        match self {
-            Self::Present(client) => Some(client),
-            Self::Absent | Self::Poisoned => None,
-        }
-    }
-
-    /// The client the job entered with, while the app's slot still holds one
-    /// that sends as it does.
-    ///
-    /// The job never sends from the slot's client. The slot is read to refuse:
-    /// a save that tightened the routing or content policy while the job
-    /// waited stops it here, as it did when the worker read the slot at
-    /// dispatch. Asked here before a dial's route is stamped, and again by the
-    /// client before each transport attempt of that dial.
-    fn get(&self) -> Result<Option<&T>, SendRefused> {
-        match self {
-            Self::Present(client) => client.leave_to_send().map(|()| Some(client)),
-            Self::Absent => Ok(None),
-            Self::Poisoned => Err(SendRefused::Poisoned),
-        }
-    }
-
-    /// Whether this copy is the client `approved` describes: an equal client,
-    /// or none on both sides.
-    fn is_approved(&self, approved: &ApprovedClient<T>) -> Result<(), SendRefused> {
-        match (self, approved) {
-            (Self::Poisoned, _) => Err(SendRefused::Poisoned),
-            (Self::Present(client), Some((config, policy))) if client.sends_as(config, *policy) => {
-                Ok(())
+        let route = crate::llm::route::resolve_route(provider);
+        match route.blocking_backend {
+            Some(BlockingBackend::NativeLlama) => {
+                Arc::new(LocalLlamaLlm::new(self.slots.llm_engine.clone()))
             }
-            (Self::Absent, None) => Ok(()),
-            _ => Err(SendRefused::Replaced),
+            Some(BlockingBackend::OpenAiCompatible) => Arc::new(OpenAiCompatLlm::admitted(
+                AdmittedClient::copy_of(&self.slots.api_client),
+            )),
+            Some(BlockingBackend::OpenRouter) => Arc::new(OpenRouterLlm::admitted(
+                AdmittedClient::copy_of(&self.slots.openrouter_client),
+            )),
+            Some(BlockingBackend::MistralRs) => Arc::new(RetiredMistralRsLlm {
+                engine: Some(self.slots.mistralrs_engine.clone()),
+            }),
+            None => Arc::new(streaming_only_provider(provider)),
         }
     }
 }
 
-/// The HTTP clients a caller's own gate approved: what the client cache would
-/// hold for the settings that gate read, built by the function the cache is
-/// synced with.
-#[derive(Default)]
-pub struct AdmittedClients {
-    pub api: Option<(ApiConfig, crate::asr::ProviderContentEgressPolicy)>,
-    pub openrouter: Option<(OpenRouterConfig, crate::asr::ProviderContentEgressPolicy)>,
+/// The provider of a route with no blocking client (`route.aws_bedrock`). A
+/// job holds it only to be refused honestly; the executor has no content
+/// policy for it, so it could not send even if asked.
+fn streaming_only_provider(provider: &LlmProvider) -> BedrockLlm {
+    let (region, model_id, credential_source) = match provider {
+        LlmProvider::AwsBedrock {
+            region,
+            model_id,
+            credential_source,
+        } => (region.clone(), model_id.clone(), credential_source.clone()),
+        _ => Default::default(),
+    };
+    BedrockLlm {
+        region,
+        model_id,
+        credential_source,
+        policy: crate::asr::ProviderContentEgressPolicy::block("explicit_policy_required"),
+    }
 }
+
+/// What one job runs with: its route's provider. See [`SharedBackends::admit`].
+type BackendHandles = Arc<dyn ExecutorLlm>;
+
+/// What the executor needs of a route's provider beyond the contract: the
+/// blocking job surfaces that carry route policy the contract does not
+/// (projection schema downgrades, route stamps, send accounting).
+trait ExecutorLlm: RoutedLlm {
+    /// The completion budget a dispatch on this provider will request, from
+    /// the client it will send from. `None` for a local engine (no route row
+    /// documents a per-endpoint maximum for it) and for a missing client.
+    fn requested_completion_budget(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the job's client is the one the caller's own gate approved.
+    fn is_approved(&self, _admitted: &AdmittedClients) -> Result<(), SendRefused> {
+        Ok(())
+    }
+
+    /// The native engine slot a panicking job must release.
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+        None
+    }
+
+    /// The retired mistral.rs engine slot, for tests that hold its guard.
+    #[cfg(test)]
+    fn mistralrs_slot(&self) -> Option<Arc<Mutex<Option<MistralRsEngine>>>> {
+        None
+    }
+
+    /// What a chat checks before its request is minted: the job's client,
+    /// and that its live route stays inside the authorization.
+    fn prepare_chat(&self, route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic>;
+
+    fn extract(
+        &self,
+        route: &AuthorizedRoute,
+        text: &str,
+        speaker: &str,
+        context: &str,
+    ) -> Option<ExtractionResult>;
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        messages: &[ChatMessage],
+        cache: &ProjectionCacheContext,
+        attempted_route: &mut Option<AttemptedRouteIdentity>,
+        dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError>;
+}
+
+pub use crate::llm::provider::AdmittedClients;
 
 impl LlmExecutor {
     pub fn new(
@@ -474,10 +423,12 @@ impl LlmExecutor {
     ) -> Self {
         Self::with_runner(
             SharedBackends {
-                llm_engine,
-                api_client,
-                openrouter_client,
-                mistralrs_engine,
+                slots: LlmBackendSlots {
+                    llm_engine,
+                    api_client,
+                    openrouter_client,
+                    mistralrs_engine,
+                },
             },
             production_runner(),
         )
@@ -585,16 +536,7 @@ impl LlmExecutor {
         admitted: AdmittedClients,
     ) -> Result<ChatOutcome, RuntimeDiagnostic> {
         let backends = self.backends.admit(&provider);
-        let approved = match crate::llm::route::resolve_route(&provider).blocking_backend {
-            Some(BlockingBackend::OpenAiCompatible) => {
-                backends.api_client.is_approved(&admitted.api)
-            }
-            Some(BlockingBackend::OpenRouter) => {
-                backends.openrouter_client.is_approved(&admitted.openrouter)
-            }
-            Some(BlockingBackend::NativeLlama) | Some(BlockingBackend::MistralRs) | None => Ok(()),
-        };
-        match approved {
+        match backends.is_approved(&admitted) {
             Ok(()) => {}
             Err(SendRefused::Poisoned) => return Err(executor_failure(Code::Internal)),
             Err(SendRefused::Replaced) => {
@@ -922,18 +864,8 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
 /// would be a no-op for them regardless of what is passed in. `None` also when
 /// the job has no usable client; the dispatch fails with its own error
 /// immediately after, so there is nothing to clamp.
-fn requested_completion_budget(handles: &BackendHandles, route: &AuthorizedRoute) -> Option<u32> {
-    match route.descriptor().blocking_backend {
-        Some(BlockingBackend::OpenAiCompatible) => handles
-            .api_client
-            .copy()
-            .map(|client| client.config().max_tokens),
-        Some(BlockingBackend::OpenRouter) => handles
-            .openrouter_client
-            .copy()
-            .map(|client| client.config().max_tokens),
-        Some(BlockingBackend::NativeLlama) | Some(BlockingBackend::MistralRs) | None => None,
-    }
+fn requested_completion_budget(handles: &BackendHandles) -> Option<u32> {
+    handles.requested_completion_budget()
 }
 
 /// Mint the route, then stamp it with the per-endpoint-clamped completion
@@ -946,7 +878,14 @@ fn authorize_and_budget_route_dispatch(
     provider: &LlmProvider,
 ) -> Result<AuthorizedRoute, AppError> {
     let route = authorize_route_dispatch(provider)?;
-    Ok(match requested_completion_budget(handles, &route) {
+    // A job holds exactly one provider, admitted from this same route. One of
+    // another backend kind is refused here, never dialled in the route's place.
+    if handles.route().blocking_backend != route.descriptor().blocking_backend {
+        return Err(AppError::RuntimeDiagnostic(executor_failure(
+            Code::PolicyBlocked,
+        )));
+    }
+    Ok(match requested_completion_budget(handles) {
         Some(requested) => route.with_completion_budget(requested),
         None => route,
     })
@@ -974,23 +913,7 @@ fn run_extraction(
             return None;
         }
     };
-    match route.descriptor().blocking_backend {
-        Some(BlockingBackend::NativeLlama) => extract_native(handles, text, speaker),
-        Some(BlockingBackend::OpenAiCompatible) => {
-            extract_api(handles, &route, text, speaker, context)
-        }
-        Some(BlockingBackend::OpenRouter) => {
-            extract_openrouter(handles, &route, text, speaker, context)
-        }
-        Some(BlockingBackend::MistralRs) => extract_mistralrs(handles, text, speaker),
-        None => {
-            log::warn!(
-                "{} has no blocking route; extraction falls back to the local rule-based extractor",
-                route.id()
-            );
-            None
-        }
-    }
+    handles.extract(&route, text, speaker, context)
 }
 
 fn run_chat(
@@ -1000,17 +923,51 @@ fn run_chat(
     graph_context: &str,
 ) -> Result<ChatOutcome, RuntimeDiagnostic> {
     let route = authorize_and_budget_route_dispatch(handles, provider).map_err(route_refusal)?;
-    match route.descriptor().blocking_backend {
-        Some(BlockingBackend::NativeLlama) => chat_native(handles, messages, graph_context),
-        Some(BlockingBackend::OpenAiCompatible) => {
-            chat_api(handles, &route, messages, graph_context)
+    chat_on_route(handles.as_ref(), &route, messages, graph_context)
+}
+
+/// One chat turn on the job's provider, through the provider contract: the
+/// request is minted from the job's own client policy and dispatched to that
+/// one provider, and its receipt is recorded whatever the outcome.
+fn chat_on_route(
+    provider: &dyn ExecutorLlm,
+    route: &AuthorizedRoute,
+    messages: &[ChatMessage],
+    graph_context: &str,
+) -> Result<ChatOutcome, RuntimeDiagnostic> {
+    provider.prepare_chat(route)?;
+    let request = provider
+        .chat_request(messages, graph_context, LlmSamplingParams::default())
+        .inspect_err(|diagnostic| {
+            record_receipt(&unminted_receipt(
+                &provider.capabilities(),
+                diagnostic.clone(),
+            ));
+        })?;
+    // The executor's worker is a plain thread: blocking client calls run
+    // inline under `block_on`, as they did before the contract existed.
+    match block_on(dispatch_completion(
+        provider,
+        request,
+        CancellationToken::new(),
+    )) {
+        Ok(completion) => {
+            record_receipt(&completion.receipt);
+            log_non_completed_chat_status(&completion.receipt.route_id, completion.terminal_status);
+            Ok(ChatOutcome {
+                text: completion.text,
+                // `0` when the backend reported no total (never fabricated).
+                tokens_used: completion
+                    .usage
+                    .total_tokens
+                    .and_then(|total| u32::try_from(total).ok())
+                    .unwrap_or(0),
+            })
         }
-        Some(BlockingBackend::OpenRouter) => {
-            chat_openrouter(handles, &route, messages, graph_context)
+        Err(error) => {
+            record_receipt(&error.receipt);
+            Err(error.diagnostic)
         }
-        Some(BlockingBackend::MistralRs) => chat_mistralrs(handles, messages, graph_context),
-        // This provider serves streaming chat only.
-        None => Err(executor_failure(Code::Unsupported)),
     }
 }
 
@@ -1310,21 +1267,7 @@ fn projection_on_route(
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
-    match route.descriptor().blocking_backend {
-        Some(BlockingBackend::NativeLlama) => {
-            projection_native(handles, route, messages, attempted_route, dispatch)
-        }
-        Some(BlockingBackend::OpenAiCompatible) => {
-            projection_api(handles, route, messages, cache, attempted_route, dispatch)
-        }
-        Some(BlockingBackend::OpenRouter) => {
-            projection_openrouter(handles, route, messages, cache, attempted_route, dispatch)
-        }
-        Some(BlockingBackend::MistralRs) => {
-            projection_mistralrs(handles, route, messages, attempted_route, dispatch)
-        }
-        None => Err(no_blocking_route_error(route)),
-    }
+    handles.projection(route, messages, cache, attempted_route, dispatch)
 }
 
 /// Whether one model call's request was sent: written by the dial where the
@@ -1705,17 +1648,101 @@ fn stamp_attempted_route(
     });
 }
 
+/// The admitted client an executor job's HTTP provider sends from. A
+/// provider built from a streaming request's snapshot has no job client.
+fn job_client<T: crate::llm::provider::JobClient>(
+    target: &HttpTarget<T>,
+) -> Result<Option<&T>, SendRefused> {
+    match target {
+        HttpTarget::Admitted(client) => client.get(),
+        HttpTarget::Request { .. } => Ok(None),
+    }
+}
+
+fn job_client_copy<T: crate::llm::provider::JobClient>(target: &HttpTarget<T>) -> Option<&T> {
+    match target {
+        HttpTarget::Admitted(client) => client.copy(),
+        HttpTarget::Request { .. } => None,
+    }
+}
+
+fn job_client_approved<T: crate::llm::provider::JobClient>(
+    target: &HttpTarget<T>,
+    approved: &crate::llm::provider::ApprovedClient<T>,
+) -> Result<(), SendRefused> {
+    match target {
+        HttpTarget::Admitted(client) => client.is_approved(approved),
+        HttpTarget::Request { .. } => Err(SendRefused::Replaced),
+    }
+}
+
+/// The receipt template for one transcript-bearing HTTP call, from a proof
+/// minted with the job client's own content policy. A blocked policy fails
+/// here, before any request is built, with the same closed value the client's
+/// own gate reports; its refusal is recorded as a receipt that moved nothing.
+fn transcript_call_template(
+    provider: &dyn RoutedLlm,
+    template: impl FnOnce(&audio_graph_provider_contract::AuthorizedDispatch) -> LlmReceiptTemplate,
+) -> Result<LlmReceiptTemplate, HttpFailure> {
+    match provider.mint(&TRANSCRIPT_DATA_CLASSES) {
+        Ok(auth) => Ok(template(&auth)),
+        Err(diagnostic) => {
+            record_receipt(&unminted_receipt(&provider.capabilities(), diagnostic));
+            Err(HttpFailure::new(Code::PolicyBlocked, INFERENCE))
+        }
+    }
+}
+
+/// Run one wire call and record its receipt.
+fn metered_wire<T>(
+    template: &LlmReceiptTemplate,
+    requests_sent: &dyn Fn() -> u64,
+    call: impl FnOnce() -> Result<T, HttpFailure>,
+    evidence: impl Fn(&T) -> (Option<String>, UsageReport),
+) -> Result<T, HttpFailure> {
+    let (result, receipt) = metered(template, requests_sent, call, evidence);
+    record_receipt(&receipt);
+    result
+}
+
+/// The receipt template for an in-process engine call. Minting cannot fail
+/// for an in-process route: nothing leaves the process.
+fn local_call_template(provider: &dyn RoutedLlm, model: &str) -> Option<LlmReceiptTemplate> {
+    provider.mint(&TRANSCRIPT_DATA_CLASSES).ok().map(|auth| {
+        LlmReceiptTemplate::from_dispatch(
+            &auth,
+            "in_process",
+            Some(model.to_string()),
+            Some(ModelPlacement::Local),
+        )
+    })
+}
+
+/// Record an in-process engine call's receipt once the engine was invoked.
+fn record_local_call(
+    template: Option<&LlmReceiptTemplate>,
+    total_tokens: Option<u32>,
+    failure: Option<RuntimeDiagnostic>,
+) {
+    if let Some(template) = template {
+        let usage = UsageReport {
+            total_tokens: total_tokens.map(u64::from),
+            ..UsageReport::default()
+        };
+        let receipt: DataMovementReceipt = template.sent(None, usage, failure);
+        record_receipt(&receipt);
+    }
+}
+
 fn projection_api(
-    handles: &BackendHandles,
+    provider: &OpenAiCompatLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
-    let client = handles
-        .api_client
-        .get()
+    let client = job_client(&provider.target)
         .map_err(client_refused)?
         .ok_or_else(|| {
             ProjectionGenerationError::before_call(
@@ -1724,6 +1751,7 @@ fn projection_api(
             )
         })?;
     let live = api_route_for_client(route, client).map_err(route_refused)?;
+    let template = transcript_call_template(provider, |auth| provider.template(auth))?;
     // Stamped from the job's client endpoint once a transport attempt passed
     // admission, and whatever the attempt's outcome, so a failure still names
     // the route actually dialled rather than the (possibly stale)
@@ -1737,7 +1765,7 @@ fn projection_api(
     };
     let requests_sent = || client.requests_sent();
     let _sent = MarkSentOnDrop::new(dispatch, &requests_sent);
-    projection_api_dial(route, live, client, messages, cache)
+    projection_api_dial(route, live, client, messages, cache, &template)
 }
 
 /// Writes a dial's route stamp when the dial ends, by returning or by
@@ -1763,8 +1791,18 @@ fn projection_api_dial(
     client: &ApiClient,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
+    template: &LlmReceiptTemplate,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let requested_model = client.config().model.clone();
+    let requests_sent = || client.requests_sent();
+    let send = |form: RequestOutputForm| {
+        metered_wire(
+            template,
+            &requests_sent,
+            || client.chat_completion_with_wire_outcome(prompt_tuples(messages), form),
+            wire_evidence,
+        )
+    };
 
     // Route-driven, not host-substring-driven: an endpoint whose row declares
     // `GuaranteedConstrained` (direct Cerebras) requests its documented strict
@@ -1788,8 +1826,7 @@ fn projection_api_dial(
     };
 
     let (raw_json, tokens_used, wire) = match constrained_form {
-        Some(form) => match client.chat_completion_with_wire_outcome(prompt_tuples(messages), form)
-        {
+        Some(form) => match send(form) {
             Ok(result) => result,
             // A missing model (404) is not a refused schema; only OpenRouter
             // reads a 404 as "no provider for this model takes the schema".
@@ -1803,17 +1840,11 @@ fn projection_api_dial(
                      the same route): {error}",
                     live.id
                 );
-                client.chat_completion_with_wire_outcome(
-                    prompt_tuples(messages),
-                    RequestOutputForm::JsonObject,
-                )?
+                send(RequestOutputForm::JsonObject)?
             }
             Err(error) => return Err(error.into()),
         },
-        None => client.chat_completion_with_wire_outcome(
-            prompt_tuples(messages),
-            RequestOutputForm::JsonObject,
-        )?,
+        None => send(RequestOutputForm::JsonObject)?,
     };
 
     Ok(projection_output_from_wire(
@@ -1828,16 +1859,14 @@ fn projection_api_dial(
 }
 
 fn projection_openrouter(
-    handles: &BackendHandles,
+    provider: &OpenRouterLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
-    let client = handles
-        .openrouter_client
-        .get()
+    let client = job_client(&provider.target)
         .map_err(client_refused)?
         .ok_or_else(|| {
             ProjectionGenerationError::before_call(
@@ -1846,6 +1875,7 @@ fn projection_openrouter(
             )
         })?;
     let live = openrouter_route_for_client(route, client).map_err(route_refused)?;
+    let template = transcript_call_template(provider, |auth| provider.template(auth))?;
     // OpenRouter has no loopback deployment, so unlike the API route above no
     // endpoint string is needed to know this is remote. Stamped as there:
     // once a transport attempt passed admission, on return or unwind.
@@ -1856,7 +1886,7 @@ fn projection_openrouter(
     };
     let requests_sent = || client.requests_sent();
     let _sent = MarkSentOnDrop::new(dispatch, &requests_sent);
-    projection_openrouter_dial(route, live, client, messages, cache)
+    projection_openrouter_dial(route, live, client, messages, cache, &template)
 }
 
 fn projection_openrouter_dial(
@@ -1865,6 +1895,7 @@ fn projection_openrouter_dial(
     client: &OpenRouterClient,
     messages: &[ChatMessage],
     cache: &ProjectionCacheContext,
+    template: &LlmReceiptTemplate,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let requested_model = client.config().model.clone();
     // Stable-prefix prompt caching (ADR-0025 §2d / seed audio-graph-d77e): mark
@@ -1872,6 +1903,15 @@ fn projection_openrouter_dial(
     // the same cache-warm machine via a (session, route) key. The request output
     // form is orthogonal to the cache hint, so both paths below route identically.
     let hint = cache.hint_for(live.id);
+    let requests_sent = || client.requests_sent();
+    let send = |form: &RequestOutputForm| {
+        metered_wire(
+            template,
+            &requests_sent,
+            || client.chat_completion_diagnostic(prompt_tuples(messages), form, Some(hint.clone())),
+            wire_evidence,
+        )
+    };
 
     // Prefer OpenRouter structured outputs (with provider.require_parameters=true
     // so routing only picks a schema-capable provider) so the model is constrained
@@ -1888,8 +1928,7 @@ fn projection_openrouter_dial(
             name: "projection_patch".to_string(),
             schema: projection_patch_strict_json_schema(&cache.kind),
         };
-        match client.chat_completion_diagnostic(prompt_tuples(messages), &form, Some(hint.clone()))
-        {
+        match send(&form) {
             Ok((raw_json, tokens_used, wire)) => {
                 return Ok(projection_output_from_wire(
                     route,
@@ -1921,11 +1960,7 @@ fn projection_openrouter_dial(
         }
     }
 
-    let (raw_json, tokens_used, wire) = client.chat_completion_diagnostic(
-        prompt_tuples(messages),
-        &RequestOutputForm::JsonObject,
-        Some(hint),
-    )?;
+    let (raw_json, tokens_used, wire) = send(&RequestOutputForm::JsonObject)?;
     Ok(projection_output_from_wire(
         route,
         live,
@@ -1979,7 +2014,7 @@ fn projection_output_from_wire(
 }
 
 fn projection_native(
-    handles: &BackendHandles,
+    provider: &LocalLlamaLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
@@ -1994,18 +2029,23 @@ fn projection_native(
         attempted_route,
         AttemptedRouteIdentity::for_route(route.descriptor(), None),
     );
-    let guard = handles
-        .llm_engine
+    let slot = provider.engine.as_ref().ok_or_else(|| {
+        ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
+    })?;
+    let guard = slot
         .lock()
         .map_err(|e| ProjectionGenerationError::before_call(Cause::ClientRefused, e.to_string()))?;
     let engine = guard.as_ref().ok_or_else(|| {
         ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
     })?;
+    let template = local_call_template(provider, crate::llm::provider::LOCAL_LLAMA_MODEL);
     // The engine is invoked: the call is sent, whatever it returns.
     dispatch.mark_sent();
-    let outcome = engine
-        .chat(messages, "")
-        .map_err(|e| ProjectionGenerationError::local_engine(e.to_string()))?;
+    let outcome = engine.chat(messages, "").map_err(|e| {
+        record_local_call(template.as_ref(), None, Some(e.clone()));
+        ProjectionGenerationError::local_engine(e.to_string())
+    })?;
+    record_local_call(template.as_ref(), Some(outcome.tokens_used), None);
     Ok(ProjectionBackendOutput {
         raw_json: outcome.text,
         route_id: route.id(),
@@ -2013,7 +2053,7 @@ fn projection_native(
         wire_skin: route.skin().as_str(),
         // The in-process engine has no wire, so there is nothing to echo: the
         // loaded model IS the requested one, recorded as such.
-        model: "loaded_local_llama".to_string(),
+        model: crate::llm::provider::LOCAL_LLAMA_MODEL.to_string(),
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used: outcome.tokens_used,
@@ -2026,7 +2066,7 @@ fn projection_native(
 }
 
 fn projection_mistralrs(
-    handles: &BackendHandles,
+    provider: &RetiredMistralRsLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
@@ -2040,13 +2080,16 @@ fn projection_mistralrs(
         attempted_route,
         AttemptedRouteIdentity::for_route(route.descriptor(), None),
     );
-    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
-    let engine = guard.as_ref().ok_or_else(|| {
+    let not_loaded = || {
         ProjectionGenerationError::before_call(
             Cause::ClientUnavailable,
             "mistral.rs LLM is not loaded",
         )
-    })?;
+    };
+    let slot = provider.engine.as_ref().ok_or_else(not_loaded)?;
+    let guard = MistralRsEngine::lock_for_inference(slot);
+    let engine = guard.as_ref().ok_or_else(not_loaded)?;
+    let template = local_call_template(provider, crate::llm::provider::MISTRALRS_MODEL);
     // The engine is invoked: the call is sent, whatever it returns. The
     // JSON-mode fallback below is the same call.
     dispatch.mark_sent();
@@ -2067,9 +2110,11 @@ fn projection_mistralrs(
             log::warn!(
                 "mistral.rs structured projection output failed, falling back to chat JSON mode: {e}"
             );
-            let (raw_json, tokens_used) = engine
-                .chat_with_history_usage(messages, "")
-                .map_err(|e| ProjectionGenerationError::local_engine(e.to_string()))?;
+            let (raw_json, tokens_used) =
+                engine.chat_with_history_usage(messages, "").map_err(|e| {
+                    record_local_call(template.as_ref(), None, Some(e.clone()));
+                    ProjectionGenerationError::local_engine(e.to_string())
+                })?;
             (
                 raw_json,
                 tokens_used,
@@ -2078,12 +2123,13 @@ fn projection_mistralrs(
             )
         }
     };
+    record_local_call(template.as_ref(), reported_total, None);
     Ok(ProjectionBackendOutput {
         raw_json,
         route_id: route.id(),
         provider_id: route.provider_id(),
         wire_skin: route.skin().as_str(),
-        model: "loaded_mistralrs".to_string(),
+        model: crate::llm::provider::MISTRALRS_MODEL.to_string(),
         model_source: ModelIdentitySource::Requested,
         model_placement: ModelPlacement::Local,
         tokens_used,
@@ -2117,8 +2163,8 @@ fn extraction_slot<T>(slot: &Mutex<Option<T>>) -> Option<std::sync::MutexGuard<'
 /// The job's client for extraction. A poisoned slot is refused for the reason
 /// [`extraction_slot`] gives, and a replaced client for the reason
 /// [`AdmittedClient::get`] gives.
-fn extraction_client<T: JobClient>(client: &AdmittedClient<T>) -> Option<&T> {
-    match client.get() {
+fn extraction_client<T: crate::llm::provider::JobClient>(target: &HttpTarget<T>) -> Option<&T> {
+    match job_client(target) {
         Ok(client) => client,
         Err(SendRefused::Poisoned) => {
             log::warn!("LLM extraction falling back: the backend slot is poisoned");
@@ -2136,68 +2182,90 @@ fn extraction_client<T: JobClient>(client: &AdmittedClient<T>) -> Option<&T> {
     }
 }
 
-fn extract_native(handles: &BackendHandles, text: &str, speaker: &str) -> Option<ExtractionResult> {
-    let guard = extraction_slot(&handles.llm_engine)?;
+fn extract_native(provider: &LocalLlamaLlm, text: &str, speaker: &str) -> Option<ExtractionResult> {
+    let guard = extraction_slot(provider.engine.as_ref()?)?;
     let engine = guard.as_ref()?;
+    let template = local_call_template(provider, crate::llm::provider::LOCAL_LLAMA_MODEL);
     match engine.extract_entities(text, speaker) {
-        Ok(result) => Some(result),
+        Ok(result) => {
+            record_local_call(template.as_ref(), None, None);
+            Some(result)
+        }
         Err(e) => {
+            record_local_call(template.as_ref(), None, Some(e.clone()));
             log::warn!("Native LLM extraction failed: {}", e);
             None
         }
     }
 }
 
+/// The extraction-failure tail both HTTP routes share.
+fn extraction_failed(label: &str, failure: HttpFailure) -> Option<ExtractionResult> {
+    log::warn!("{label} extraction failed: {}", failure);
+    note_extraction_error(&failure.diagnostic);
+    None
+}
+
 fn extract_api(
-    handles: &BackendHandles,
+    provider: &OpenAiCompatLlm,
     route: &AuthorizedRoute,
     text: &str,
     speaker: &str,
     context: &str,
 ) -> Option<ExtractionResult> {
-    let client = extraction_client(&handles.api_client)?;
+    let client = extraction_client(&provider.target)?;
     if let Err(error) = api_route_for_client(route, client) {
         log::warn!("LLM extraction route refused: {error}");
         return None;
     }
-    match client.extract_entities_diagnostic(text, speaker, context) {
+    let template = match transcript_call_template(provider, |auth| provider.template(auth)) {
+        Ok(template) => template,
+        Err(failure) => return extraction_failed("API", failure),
+    };
+    match metered_wire(
+        &template,
+        &|| client.requests_sent(),
+        || client.extract_entities_diagnostic(text, speaker, context),
+        |_| (None, UsageReport::default()),
+    ) {
         Ok(result) => Some(result),
-        Err(e) => {
-            log::warn!("API extraction failed: {}", e);
-            note_extraction_error(&e.diagnostic);
-            None
-        }
+        Err(failure) => extraction_failed("API", failure),
     }
 }
 
 fn extract_openrouter(
-    handles: &BackendHandles,
+    provider: &OpenRouterLlm,
     route: &AuthorizedRoute,
     text: &str,
     speaker: &str,
     context: &str,
 ) -> Option<ExtractionResult> {
-    let client = extraction_client(&handles.openrouter_client)?;
+    let client = extraction_client(&provider.target)?;
     if let Err(error) = openrouter_route_for_client(route, client) {
         log::warn!("LLM extraction route refused: {error}");
         return None;
     }
-    match client.extract_entities_diagnostic(text, speaker, context) {
+    let template = match transcript_call_template(provider, |auth| provider.template(auth)) {
+        Ok(template) => template,
+        Err(failure) => return extraction_failed("OpenRouter", failure),
+    };
+    match metered_wire(
+        &template,
+        &|| client.requests_sent(),
+        || client.extract_entities_diagnostic(text, speaker, context),
+        |_| (None, UsageReport::default()),
+    ) {
         Ok(result) => Some(result),
-        Err(e) => {
-            log::warn!("OpenRouter extraction failed: {}", e);
-            note_extraction_error(&e.diagnostic);
-            None
-        }
+        Err(failure) => extraction_failed("OpenRouter", failure),
     }
 }
 
 fn extract_mistralrs(
-    handles: &BackendHandles,
+    provider: &RetiredMistralRsLlm,
     text: &str,
     speaker: &str,
 ) -> Option<ExtractionResult> {
-    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
+    let guard = MistralRsEngine::lock_for_inference(provider.engine.as_ref()?);
     let engine = guard.as_ref()?;
     match engine.extract_entities(text, speaker) {
         Ok(result) => Some(result),
@@ -2208,67 +2276,6 @@ fn extract_mistralrs(
     }
 }
 
-fn chat_native(
-    handles: &BackendHandles,
-    messages: &[ChatMessage],
-    graph_context: &str,
-) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let guard = handles
-        .llm_engine
-        .lock()
-        .map_err(|_| executor_failure(Code::Internal))?;
-    let engine = guard.as_ref().ok_or_else(engine_not_loaded)?;
-    // The native engine's inference loop counts prompt + completion tokens, so
-    // this is the one blocking backend that surfaces a real `tokens_used`.
-    engine.chat(messages, graph_context)
-}
-
-fn chat_api(
-    handles: &BackendHandles,
-    route: &AuthorizedRoute,
-    messages: &[ChatMessage],
-    graph_context: &str,
-) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let client = handles
-        .api_client
-        .get()
-        .map_err(|refused| executor_failure(refused.report()))?
-        .ok_or_else(|| executor_failure(Code::InvalidConfiguration))?;
-    // A client pointed outside the authorized provider is refused.
-    let live =
-        api_route_for_client(route, client).map_err(|_| executor_failure(Code::PolicyBlocked))?;
-    // `ApiClient::chat_with_history_with_usage` (and the Bedrock requests routed
-    // through it) surfaces the OpenAI `usage.total_tokens` from the response.
-    // A provider that omits the `usage` block reports 0 — never fabricated
-    // (FA-7c).
-    let (text, tokens_used, wire) =
-        client.chat_with_history_with_wire_outcome(messages, graph_context)?;
-    log_non_completed_chat_status(live.id, &wire);
-    Ok(ChatOutcome { text, tokens_used })
-}
-
-fn chat_openrouter(
-    handles: &BackendHandles,
-    route: &AuthorizedRoute,
-    messages: &[ChatMessage],
-    graph_context: &str,
-) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let client = handles
-        .openrouter_client
-        .get()
-        .map_err(|refused| executor_failure(refused.report()))?
-        .ok_or_else(|| executor_failure(Code::InvalidConfiguration))?;
-    let live = openrouter_route_for_client(route, client)
-        .map_err(|_| executor_failure(Code::PolicyBlocked))?;
-    // OpenRouter is OpenAI-compatible: the non-streaming response carries
-    // `usage.total_tokens`. It is 0 only when the upstream provider omits the
-    // usage block — never fabricated (FA-7c).
-    let (text, tokens_used, wire) =
-        client.chat_with_history_with_wire_outcome(messages, graph_context)?;
-    log_non_completed_chat_status(live.id, &wire);
-    Ok(ChatOutcome { text, tokens_used })
-}
-
 /// Record a non-`Completed` terminal status on the interactive chat path.
 ///
 /// Scope statement, because the code cannot show it: interactive chat REPORTS the
@@ -2276,27 +2283,204 @@ fn chat_openrouter(
 /// truncated chat reply changes the frontend terminal-frame contract, which is not
 /// this contract's surface — the projection path is where an unread stop signal
 /// caused the cross-provider escalation ADR-0038 removes.
-fn log_non_completed_chat_status(route_id: &str, wire: &WireOutcome) {
-    if wire.terminal_status != TerminalStatus::Completed {
-        log::warn!(
-            "chat reply on {route_id} ended with terminal_status={} — the reply may be incomplete",
-            wire.terminal_status.as_str()
-        );
+fn log_non_completed_chat_status(route_id: &str, status: LlmTerminalStatus) {
+    let status = match status {
+        LlmTerminalStatus::Completed => return,
+        LlmTerminalStatus::Truncated => TerminalStatus::Truncated,
+        LlmTerminalStatus::Refused => TerminalStatus::Refused,
+        LlmTerminalStatus::Failed => TerminalStatus::Failed,
+        LlmTerminalStatus::TransportLost => TerminalStatus::TransportLost,
+    };
+    log::warn!(
+        "chat reply on {route_id} ended with terminal_status={} — the reply may be incomplete",
+        status.as_str()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The executor surface of each route's provider
+// ---------------------------------------------------------------------------
+
+impl ExecutorLlm for LocalLlamaLlm {
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+        self.engine.clone()
+    }
+
+    fn prepare_chat(&self, _route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
+        let slot = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| executor_failure(Code::Internal))?;
+        let guard = slot.lock().map_err(|_| executor_failure(Code::Internal))?;
+        guard.as_ref().map(|_| ()).ok_or_else(engine_not_loaded)
+    }
+
+    fn extract(
+        &self,
+        _route: &AuthorizedRoute,
+        text: &str,
+        speaker: &str,
+        _context: &str,
+    ) -> Option<ExtractionResult> {
+        extract_native(self, text, speaker)
+    }
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        messages: &[ChatMessage],
+        _cache: &ProjectionCacheContext,
+        attempted_route: &mut Option<AttemptedRouteIdentity>,
+        dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
+        projection_native(self, route, messages, attempted_route, dispatch)
     }
 }
 
-fn chat_mistralrs(
-    handles: &BackendHandles,
-    messages: &[ChatMessage],
-    graph_context: &str,
-) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let guard = MistralRsEngine::lock_for_inference(&handles.mistralrs_engine);
-    let engine = guard.as_ref().ok_or_else(engine_not_loaded)?;
-    // `MistralRsEngine::chat_with_history_usage` surfaces the real token count
-    // from mistral.rs's `ChatCompletionResponse.usage.total_tokens` (FA-7c).
-    engine
-        .chat_with_history_usage(messages, graph_context)
-        .map(|(text, tokens_used)| ChatOutcome { text, tokens_used })
+impl ExecutorLlm for OpenAiCompatLlm {
+    fn requested_completion_budget(&self) -> Option<u32> {
+        job_client_copy(&self.target).map(|client| client.config().max_tokens)
+    }
+
+    fn is_approved(&self, admitted: &AdmittedClients) -> Result<(), SendRefused> {
+        job_client_approved(&self.target, &admitted.api)
+    }
+
+    fn prepare_chat(&self, route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
+        let client = job_client(&self.target)
+            .map_err(|refused| executor_failure(refused.report()))?
+            .ok_or_else(|| executor_failure(Code::InvalidConfiguration))?;
+        // A client pointed outside the authorized provider is refused.
+        api_route_for_client(route, client)
+            .map(|_| ())
+            .map_err(|_| executor_failure(Code::PolicyBlocked))
+    }
+
+    fn extract(
+        &self,
+        route: &AuthorizedRoute,
+        text: &str,
+        speaker: &str,
+        context: &str,
+    ) -> Option<ExtractionResult> {
+        extract_api(self, route, text, speaker, context)
+    }
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        messages: &[ChatMessage],
+        cache: &ProjectionCacheContext,
+        attempted_route: &mut Option<AttemptedRouteIdentity>,
+        dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
+        projection_api(self, route, messages, cache, attempted_route, dispatch)
+    }
+}
+
+impl ExecutorLlm for OpenRouterLlm {
+    fn requested_completion_budget(&self) -> Option<u32> {
+        job_client_copy(&self.target).map(|client| client.config().max_tokens)
+    }
+
+    fn is_approved(&self, admitted: &AdmittedClients) -> Result<(), SendRefused> {
+        job_client_approved(&self.target, &admitted.openrouter)
+    }
+
+    fn prepare_chat(&self, route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
+        let client = job_client(&self.target)
+            .map_err(|refused| executor_failure(refused.report()))?
+            .ok_or_else(|| executor_failure(Code::InvalidConfiguration))?;
+        openrouter_route_for_client(route, client)
+            .map(|_| ())
+            .map_err(|_| executor_failure(Code::PolicyBlocked))
+    }
+
+    fn extract(
+        &self,
+        route: &AuthorizedRoute,
+        text: &str,
+        speaker: &str,
+        context: &str,
+    ) -> Option<ExtractionResult> {
+        extract_openrouter(self, route, text, speaker, context)
+    }
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        messages: &[ChatMessage],
+        cache: &ProjectionCacheContext,
+        attempted_route: &mut Option<AttemptedRouteIdentity>,
+        dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
+        projection_openrouter(self, route, messages, cache, attempted_route, dispatch)
+    }
+}
+
+impl ExecutorLlm for RetiredMistralRsLlm {
+    #[cfg(test)]
+    fn mistralrs_slot(&self) -> Option<Arc<Mutex<Option<MistralRsEngine>>>> {
+        self.engine.clone()
+    }
+
+    fn prepare_chat(&self, _route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
+        Ok(())
+    }
+
+    fn extract(
+        &self,
+        _route: &AuthorizedRoute,
+        text: &str,
+        speaker: &str,
+        _context: &str,
+    ) -> Option<ExtractionResult> {
+        extract_mistralrs(self, text, speaker)
+    }
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        messages: &[ChatMessage],
+        _cache: &ProjectionCacheContext,
+        attempted_route: &mut Option<AttemptedRouteIdentity>,
+        dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
+        projection_mistralrs(self, route, messages, attempted_route, dispatch)
+    }
+}
+
+/// `route.aws_bedrock` serves streaming chat only, so every blocking job on it
+/// ends with its honest terminal, never a missing-client error.
+impl ExecutorLlm for BedrockLlm {
+    fn prepare_chat(&self, _route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
+        Err(executor_failure(Code::Unsupported))
+    }
+
+    fn extract(
+        &self,
+        route: &AuthorizedRoute,
+        _text: &str,
+        _speaker: &str,
+        _context: &str,
+    ) -> Option<ExtractionResult> {
+        log::warn!(
+            "{} has no blocking route; extraction falls back to the local rule-based extractor",
+            route.id()
+        );
+        None
+    }
+
+    fn projection(
+        &self,
+        route: &AuthorizedRoute,
+        _messages: &[ChatMessage],
+        _cache: &ProjectionCacheContext,
+        _attempted_route: &mut Option<AttemptedRouteIdentity>,
+        _dispatch: &CallDispatch,
+    ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
+        Err(no_blocking_route_error(route))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,6 +2492,7 @@ mod tests {
     use super::*;
     use crate::llm::http_diag::canary::assert_absent;
     use crate::llm::projection_job_log::ProjectionGenerationFailure;
+    use crate::llm::provider::{AdmittedClients, JobClient};
     use crate::projections::{
         ProjectionKind, ProjectionOperation, ProjectionPriority, TranscriptEvent,
         TranscriptEventStability,
@@ -2320,21 +2505,48 @@ mod tests {
     /// would race. A plain `Mutex` guard around the body keeps them ordered.
     static COOLDOWN_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
-    fn empty_handles() -> BackendHandles {
-        BackendHandles {
+    fn empty_slots() -> LlmBackendSlots {
+        LlmBackendSlots {
             llm_engine: Arc::new(Mutex::new(None)),
-            api_client: AdmittedClient::Absent,
-            openrouter_client: AdmittedClient::Absent,
+            api_client: Arc::new(Mutex::new(None)),
+            openrouter_client: Arc::new(Mutex::new(None)),
             mistralrs_engine: Arc::new(Mutex::new(None)),
         }
     }
 
     fn empty_shared() -> SharedBackends {
         SharedBackends {
-            llm_engine: Arc::new(Mutex::new(None)),
-            api_client: Arc::new(Mutex::new(None)),
-            openrouter_client: Arc::new(Mutex::new(None)),
-            mistralrs_engine: Arc::new(Mutex::new(None)),
+            slots: empty_slots(),
+        }
+    }
+
+    fn shared_with(slots: LlmBackendSlots) -> SharedBackends {
+        SharedBackends { slots }
+    }
+
+    /// The provider a job on `provider`'s route holds when every slot is
+    /// empty.
+    fn empty_handles_for(provider: &LlmProvider) -> BackendHandles {
+        empty_shared().admit(provider)
+    }
+
+    fn empty_local_handles() -> BackendHandles {
+        empty_handles_for(&LlmProvider::LocalLlama)
+    }
+
+    fn empty_api_handles() -> BackendHandles {
+        Arc::new(OpenAiCompatLlm::admitted(AdmittedClient::Absent))
+    }
+
+    fn empty_openrouter_handles() -> BackendHandles {
+        Arc::new(OpenRouterLlm::admitted(AdmittedClient::Absent))
+    }
+
+    fn bedrock_settings() -> LlmProvider {
+        LlmProvider::AwsBedrock {
+            region: "us-east-1".into(),
+            model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".into(),
+            credential_source: Default::default(),
         }
     }
 
@@ -2508,11 +2720,10 @@ mod tests {
     #[test]
     fn route_dispatch_preserves_chat_token_count() {
         // The real seam the blocking chat path uses: `run_chat` resolves one
-        // route, dispatches through `chat_api`, and returns that backend's
-        // `ChatOutcome` unchanged. Drives the REAL wire path against a mock
-        // endpoint reporting `usage.total_tokens`, so a regression that
-        // discards the tuple element from `chat_with_history_with_wire_outcome`
-        // (e.g. `chat_api`/`chat_openrouter` returning `tokens_used: 0`) would
+        // route, dispatches through its provider's contract, and returns the
+        // backend's total as the `ChatOutcome`'s count. Drives the REAL wire
+        // path against a mock endpoint reporting `usage.total_tokens`, so a
+        // regression that loses the usage report (a `tokens_used: 0`) would
         // fail this test — a self-asserting `ChatOutcome` literal could not.
         let rt = tokio::runtime::Runtime::new().expect("rt");
         let body = serde_json::json!({
@@ -3290,7 +3501,7 @@ mod tests {
             messages: Vec::new(),
             graph_context: tag.to_string(),
             provider: LlmProvider::LocalLlama,
-            backends: empty_handles(),
+            backends: empty_local_handles(),
             response_tx: tx,
         };
         (job, rx)
@@ -3385,7 +3596,7 @@ mod tests {
 
     #[test]
     fn run_chat_on_a_route_with_no_backend_reports_only_that_route_error() {
-        let handles = empty_handles();
+        let handles = empty_local_handles();
         // LocalLlama resolves to `route.local_llama` and nothing else, so the only
         // error that can surface is the native engine's.
         let err =
@@ -3403,7 +3614,7 @@ mod tests {
         // to `block("explicit_policy_required")`), not silently downgraded to a
         // local model — so what must be proven here is that no local engine is
         // reached at all.
-        let handles = empty_handles();
+        let handles = empty_openrouter_handles();
         let err = run_chat(
             &handles,
             &LlmProvider::OpenRouter {
@@ -3425,7 +3636,7 @@ mod tests {
     fn bedrock_route_reports_no_blocking_route_not_a_missing_api_client() {
         // Bedrock used to be dispatched at `chat_api`, so the user saw "API LLM
         // client is not configured" — a diagnostic about the wrong client.
-        let handles = empty_handles();
+        let handles = empty_handles_for(&bedrock_settings());
         let err = run_chat(
             &handles,
             &LlmProvider::AwsBedrock {
@@ -3445,7 +3656,7 @@ mod tests {
     fn run_extraction_with_no_backends_returns_none() {
         let _guard = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         EXTRACTION_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
-        let handles = empty_handles();
+        let handles = empty_openrouter_handles();
         let result = run_extraction(
             &handles,
             &LlmProvider::OpenRouter {
@@ -3471,12 +3682,9 @@ mod tests {
     #[cfg(not(feature = "llm-llama"))]
     #[test]
     fn native_extraction_failure_logs_only_the_diagnostic() {
-        let handles = BackendHandles {
-            llm_engine: Arc::new(Mutex::new(Some(LlmEngine))),
-            ..empty_handles()
-        };
+        let provider = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(LlmEngine))));
         let capture = ThreadLogCapture::start();
-        let result = extract_native(&handles, "heron transcript", "osprey");
+        let result = extract_native(&provider, "heron transcript", "osprey");
         let logs = render(&capture.finish());
 
         assert!(result.is_none());
@@ -3650,14 +3858,14 @@ mod tests {
         handles_with_api_model(endpoint, "probe-model")
     }
 
+    /// The job's provider holds the API client and nothing else: there is no
+    /// second backend a surviving fallback path could reach.
+    fn api_provider_with_model(endpoint: &str, model: &str) -> OpenAiCompatLlm {
+        OpenAiCompatLlm::admitted(present(probe_api_client_with_model(endpoint, model)))
+    }
+
     fn handles_with_api_model(endpoint: &str, model: &str) -> BackendHandles {
-        BackendHandles {
-            // Every OTHER backend handle is deliberately loaded-and-available-free:
-            // if any fallback path survived, its "not loaded / not configured"
-            // error would appear in the surfaced message.
-            api_client: present(probe_api_client_with_model(endpoint, model)),
-            ..empty_handles()
-        }
+        Arc::new(api_provider_with_model(endpoint, model))
     }
 
     #[test]
@@ -4014,10 +4222,7 @@ mod tests {
                     )
                 })
                 .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
-                let handles = BackendHandles {
-                    openrouter_client: present(client),
-                    ..empty_handles()
-                };
+                let handles: BackendHandles = Arc::new(OpenRouterLlm::admitted(present(client)));
                 let provider = LlmProvider::OpenRouter {
                     model: configured.to_string(),
                     base_url: base,
@@ -4228,6 +4433,7 @@ mod tests {
         let (base, _count) = rt.block_on(spawn_counting_mock(vec![body]));
 
         let handles = handles_with_only_api_client(&base);
+        let api = api_provider_with_model(&base, "probe-model");
         let provider = LlmProvider::Api {
             endpoint: base.clone(),
             api_key: "sk-route-removal-probe".to_string(),
@@ -4253,7 +4459,7 @@ mod tests {
 
             let dispatch = CallDispatch::default();
             projection_api(
-                &handles,
+                &api,
                 &route,
                 &messages,
                 &cache,
@@ -4908,13 +5114,19 @@ mod tests {
             })
         }
         let outcome = match provider {
-            LlmProvider::LocalLlama => call(backends.llm_engine.lock(), &graph_context),
-            LlmProvider::MistralRs { .. } => call(
-                Ok(MistralRsEngine::lock_for_inference(
-                    &backends.mistralrs_engine,
-                )),
-                &graph_context,
-            ),
+            LlmProvider::LocalLlama => {
+                let slot = backends
+                    .native_sender_slot()
+                    .expect("the local route's slot");
+                call(slot.lock(), &graph_context)
+            }
+            LlmProvider::MistralRs { .. } => {
+                let slot = backends.mistralrs_slot().expect("the mistral route's slot");
+                call(
+                    Ok(MistralRsEngine::lock_for_inference(&slot)),
+                    &graph_context,
+                )
+            }
             _ => unreachable!(),
         };
         response_tx.send(LlmJobResult::Chat(outcome)).unwrap();
@@ -4928,7 +5140,7 @@ mod tests {
             LlmEngine::test_with_stream_pieces(vec!["served".into()], std::time::Duration::ZERO, 1);
         #[cfg(not(feature = "llm-llama"))]
         let engine = LlmEngine;
-        *shared.llm_engine.lock().unwrap() = Some(engine);
+        *shared.slots.llm_engine.lock().unwrap() = Some(engine);
         let executor = LlmExecutor::with_runner(shared, Arc::new(local_slot_runner));
         let chat = |context: &str| {
             executor.chat_with_history(
@@ -4949,7 +5161,7 @@ mod tests {
         let shared = empty_shared();
         let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = loads.clone();
-        *shared.mistralrs_engine.lock().unwrap() =
+        *shared.slots.mistralrs_engine.lock().unwrap() =
             Some(MistralRsEngine::test_with_reload(move || {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Ok(MistralRsEngine::test_with_reload(move || {
@@ -4982,7 +5194,15 @@ mod tests {
         assert_eq!(chat("interrupt").unwrap_err(), no_worker_reply());
         assert_eq!(chat("next").unwrap_err(), engine_not_loaded());
         assert_eq!(loads.load(Ordering::SeqCst), 1);
-        assert!(executor.backends.mistralrs_engine.lock().unwrap().is_none());
+        assert!(
+            executor
+                .backends
+                .slots
+                .mistralrs_engine
+                .lock()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -5032,7 +5252,7 @@ mod tests {
         let llm_engine = Some(LlmEngine);
         #[cfg(feature = "llm-llama")]
         let llm_engine = None;
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             llm_engine: Arc::new(Mutex::new(llm_engine)),
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
             openrouter_client: Arc::new(Mutex::new(Some(
@@ -5046,7 +5266,7 @@ mod tests {
                 .with_content_egress_policy(allow),
             ))),
             mistralrs_engine: Arc::new(Mutex::new(None)),
-        };
+        });
         let api_provider = LlmProvider::Api {
             endpoint: base.clone(),
             api_key: "sk-route-removal-probe".to_string(),
@@ -5066,24 +5286,19 @@ mod tests {
 
         // One job enters before the slots are poisoned and one after. Each
         // takes the client its route sends through, and both are refused.
-        let api_handles = shared.admit(&api_provider);
-        poison(&shared.llm_engine);
-        poison(&shared.api_client);
-        poison(&shared.openrouter_client);
-        let openrouter_handles = shared.admit(&openrouter_provider);
+        let api_job = OpenAiCompatLlm::admitted(AdmittedClient::copy_of(&shared.slots.api_client));
+        poison(&shared.slots.llm_engine);
+        poison(&shared.slots.api_client);
+        poison(&shared.slots.openrouter_client);
+        let openrouter_job =
+            OpenRouterLlm::admitted(AdmittedClient::copy_of(&shared.slots.openrouter_client));
+        let native_job = LocalLlamaLlm::new(shared.slots.llm_engine.clone());
 
         let capture = ThreadLogCapture::start();
-        assert!(extract_native(&api_handles, "text", "speaker").is_none());
-        assert!(extract_api(&api_handles, &api_route, "text", "speaker", "").is_none());
+        assert!(extract_native(&native_job, "text", "speaker").is_none());
+        assert!(extract_api(&api_job, &api_route, "text", "speaker", "").is_none());
         assert!(
-            extract_openrouter(
-                &openrouter_handles,
-                &openrouter_route,
-                "text",
-                "speaker",
-                ""
-            )
-            .is_none()
+            extract_openrouter(&openrouter_job, &openrouter_route, "text", "speaker", "").is_none()
         );
         let logs = render(&capture.finish());
 
@@ -5248,10 +5463,10 @@ mod tests {
     /// The shared slots holding one OpenRouter client, and that client's slot.
     fn shared_with_openrouter(client: OpenRouterClient) -> (SharedBackends, OpenRouterSlot) {
         let slot = Arc::new(Mutex::new(Some(client)));
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             openrouter_client: slot.clone(),
-            ..empty_shared()
-        };
+            ..empty_slots()
+        });
         (shared, slot)
     }
 
@@ -5585,10 +5800,10 @@ mod tests {
             (Some(strict.clone()), approved(&loose)),
             (None, approved(&strict)),
         ] {
-            let shared = SharedBackends {
+            let shared = shared_with(LlmBackendSlots {
                 openrouter_client: Arc::new(Mutex::new(in_the_slot)),
-                ..empty_shared()
-            };
+                ..empty_slots()
+            });
             refused_and_not_queued(shared, openrouter_provider(&base, None), admitted);
         }
 
@@ -5596,10 +5811,10 @@ mod tests {
         // then pointed the client at `other`. Both resolve to the same
         // provider id, so nothing but this comparison tells them apart.
         let gated = probe_api_client(&base);
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&other)))),
-            ..empty_shared()
-        };
+            ..empty_slots()
+        });
         refused_and_not_queued(
             shared,
             LlmProvider::Api {
@@ -5616,10 +5831,10 @@ mod tests {
         assert_eq!(sent(&other_requests), 0);
 
         // The client the gate approved is sent.
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             api_client: Arc::new(Mutex::new(Some(gated.clone()))),
-            ..empty_shared()
-        };
+            ..empty_slots()
+        });
         let executor = LlmExecutor::with_runner(shared, production_runner());
         let reply = executor
             .chat_with_history(
@@ -5648,10 +5863,10 @@ mod tests {
             unusable_patch_reply(),
             unusable_patch_reply(),
         ]));
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
-            ..empty_shared()
-        };
+            ..empty_slots()
+        });
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel::<()>();
         let (started_tx, release_rx) = (StdMutex::new(started_tx), StdMutex::new(release_rx));
@@ -5759,10 +5974,10 @@ mod tests {
     fn a_projection_whose_dial_unwinds_after_its_request_was_sent_names_its_route() {
         let rt = tokio::runtime::Runtime::new().expect("rt");
         let (base, requests) = rt.block_on(spawn_counting_mock(vec![unusable_patch_reply()]));
-        let shared = SharedBackends {
+        let shared = shared_with(LlmBackendSlots {
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
-            ..empty_shared()
-        };
+            ..empty_slots()
+        });
         // The dial unwinds inside the client, after its first request passed
         // admission and was answered, before the dial returns.
         let executor = LlmExecutor::with_runner(
@@ -6105,7 +6320,7 @@ mod tests {
         let (job, ledger) = projection_test_job(ProjectionKind::Notes);
         let usage = Mutex::default();
         let attempt = run_projection_patch(
-            &empty_handles(),
+            &empty_api_handles(),
             &LlmProvider::Api {
                 endpoint: "http://127.0.0.1:1/v1".into(),
                 api_key: String::new(),
@@ -6139,7 +6354,7 @@ mod tests {
     fn a_provider_without_a_blocking_route_is_route_refused() {
         let (job, ledger) = projection_test_job(ProjectionKind::Graph);
         let attempt = run_projection_patch(
-            &empty_handles(),
+            &empty_handles_for(&bedrock_settings()),
             &LlmProvider::AwsBedrock {
                 region: "us-east-1".into(),
                 model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".into(),
@@ -6351,10 +6566,9 @@ mod tests {
         let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("notes")]));
         let client = probe_api_client(&base);
         let slot = Arc::new(Mutex::new(Some(client.clone())));
-        let handles = BackendHandles {
-            api_client: AdmittedClient::Present(client.admitted_from(slot.clone())),
-            ..empty_handles()
-        };
+        let handles: BackendHandles = Arc::new(OpenAiCompatLlm::admitted(AdmittedClient::Present(
+            client.admitted_from(slot.clone()),
+        )));
         let attempt = run_api_notes_job(handles, &base, move || {
             crate::llm::http_diag::before_leave::set(move || {
                 slot.lock().unwrap().take();
@@ -6384,10 +6598,7 @@ mod tests {
             crate::asr::ProviderContentEgressPolicy::block("explicit_policy_required"),
         );
         let attempt = run_api_notes_job(
-            BackendHandles {
-                api_client: present(blocked),
-                ..empty_handles()
-            },
+            Arc::new(OpenAiCompatLlm::admitted(present(blocked))),
             &base,
             || {},
         );
@@ -6451,5 +6662,178 @@ mod tests {
         // The JSON-mode fallback keeps its real count.
         usage.record_report(local_wire(ConstrainedDecodingGrade::Unconstrained, Some(42)).usage);
         assert_eq!(usage.total_tokens(), Some(42));
+    }
+
+    // ----- the provider contract (#698) ---------------------------------------
+
+    fn reply_with_usage(content: &str, input: u32, cached: u32) -> String {
+        serde_json::json!({
+            "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": input,
+                "completion_tokens": 17,
+                "total_tokens": input + 17,
+                "prompt_tokens_details": { "cached_tokens": cached }
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_chat_turn_records_one_receipt_with_its_usage_and_cache_reads() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![reply_with_usage(
+            "notes", 4111, 1777,
+        )]));
+        let handles = handles_with_api_model(&base, "probe-model");
+        let provider = LlmProvider::Api {
+            endpoint: base,
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+
+        let outcome = run_chat(&handles, &provider, &[], "graph context").expect("chat");
+
+        assert_eq!(outcome.text, "notes");
+        assert_eq!(outcome.tokens_used, 4128);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let receipts =
+            crate::llm::provider::recorded_receipts(|r| r.usage.input_tokens == Some(4111));
+        assert_eq!(receipts.len(), 1, "one call, one receipt");
+        let receipt = &receipts[0];
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert_eq!(receipt.provider_id, "llm.api");
+        assert_eq!(
+            receipt.data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ]
+        );
+        assert_eq!(receipt.usage.total_tokens, Some(4128));
+        assert_eq!(receipt.usage.cache_read_tokens, Some(1777));
+        assert_eq!(receipt.usage.cache_write_tokens, None);
+        assert_eq!(receipt.terminal_diagnostic, None);
+    }
+
+    #[test]
+    fn every_projection_wire_call_records_a_transcript_receipt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        // A reply that is no patch, twice: the draft and its repair each dial.
+        let unusable = serde_json::json!({
+            "operations": [{ "type": "numbat-draft", "id": "quokka-operation" }]
+        })
+        .to_string();
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![
+            reply_with_usage(&unusable, 5333, 222),
+            reply_with_usage(&unusable, 5333, 222),
+        ]));
+        let attempt = run_api_notes_job(handles_with_api_model(&base, "probe-model"), &base, || {});
+
+        assert!(attempt.outcome.is_err(), "neither reply is a patch");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let receipts =
+            crate::llm::provider::recorded_receipts(|r| r.usage.input_tokens == Some(5333));
+        assert_eq!(receipts.len(), 2, "one receipt per wire call");
+        for receipt in receipts {
+            assert_eq!(receipt.route_id, "route.openai_compatible");
+            assert_eq!(
+                receipt.data_classes,
+                vec![
+                    audio_graph_provider_contract::DataClass::Prompts,
+                    audio_graph_provider_contract::DataClass::TranscriptText,
+                ]
+            );
+            assert_eq!(receipt.usage.cache_read_tokens, Some(222));
+        }
+    }
+
+    #[test]
+    fn a_projection_under_a_blocked_policy_records_a_receipt_that_moved_nothing() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("notes")]));
+        // A model name only this test uses, so its receipt can be told apart.
+        let blocked = probe_api_client_with_model(&base, "blocked-receipt-probe")
+            .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::block(
+                "explicit_policy_required",
+            ));
+        let attempt = run_api_notes_job(
+            Arc::new(OpenAiCompatLlm::admitted(present(blocked))),
+            &base,
+            || {},
+        );
+
+        assert!(attempt.outcome.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let receipts = crate::llm::provider::recorded_receipts(|r| {
+            r.route_id == "route.openai_compatible"
+                && r.data_classes.is_empty()
+                && r.terminal_diagnostic.as_ref().map(ToString::to_string)
+                    == Some("runtime/policy_blocked".to_string())
+        });
+        assert!(!receipts.is_empty(), "the refusal is on record");
+    }
+
+    /// A job holds one provider, admitted from its own route. Handed one of
+    /// another backend, it is refused, never dialled in the route's place.
+    #[test]
+    fn a_job_is_never_dispatched_to_a_provider_of_another_route() {
+        let openrouter = LlmProvider::OpenRouter {
+            model: "openai/gpt-5.2".into(),
+            base_url: crate::llm::openrouter::DEFAULT_BASE_URL.into(),
+            provider_order: None,
+            include_usage_in_stream: true,
+            api_key: String::new(),
+        };
+        let local = empty_local_handles();
+        assert_eq!(
+            run_chat(&local, &openrouter, &[], "ctx").expect_err("another route"),
+            executor_failure(Code::PolicyBlocked)
+        );
+        assert!(run_extraction(&local, &openrouter, "Alice met Bob", "Alice", "").is_none());
+
+        let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+        let attempt = run_projection_patch(
+            &local,
+            &openrouter,
+            &job,
+            &ledger,
+            None.into(),
+            1,
+            100,
+            &Mutex::new(None),
+            &Mutex::default(),
+            &mut SpeakerRepairBudget::default(),
+        );
+        assert!(attempt.outcome.is_err());
+        assert_eq!(
+            attempt.usage,
+            ProjectionJobUsage::default(),
+            "no call was made"
+        );
+    }
+
+    /// With a local engine loaded, an OpenRouter job whose client is missing
+    /// reports the missing client: the engine is not tried in its place.
+    #[cfg(not(feature = "llm-llama"))]
+    #[test]
+    fn a_loaded_local_engine_never_serves_a_cloud_route() {
+        let shared = shared_with(LlmBackendSlots {
+            llm_engine: Arc::new(Mutex::new(Some(LlmEngine))),
+            ..empty_slots()
+        });
+        let openrouter = LlmProvider::OpenRouter {
+            model: "openai/gpt-5.2".into(),
+            base_url: crate::llm::openrouter::DEFAULT_BASE_URL.into(),
+            provider_order: None,
+            include_usage_in_stream: true,
+            api_key: String::new(),
+        };
+        let handles = shared.admit(&openrouter);
+        assert_eq!(handles.route().id, "route.openrouter");
+        assert_eq!(
+            run_chat(&handles, &openrouter, &[], "ctx").expect_err("no client"),
+            executor_failure(Code::InvalidConfiguration)
+        );
     }
 }

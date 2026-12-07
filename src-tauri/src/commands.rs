@@ -4902,7 +4902,7 @@ async fn collect_chat_reply(
 /// Api/OpenRouter stream provider chunks directly; LocalLlama uses the explicit
 /// backend-handle request path and emits one honest local delta until the local
 /// engine exposes token callbacks; MistralRs is retired (#695) and its bridge
-/// ([`crate::llm::streaming::run_mistralrs_stream`]) only reports the
+/// ([`crate::llm::streaming::mistralrs_stream_producer`]) only reports the
 /// missing-or-unloaded engine terminal;
 /// AwsBedrock drives the `ConverseStream` event stream via the on-demand
 /// `aws_sdk_bedrockruntime` adapter ([`crate::llm::bedrock`]).

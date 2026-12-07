@@ -1438,7 +1438,6 @@ impl OpenRouterClient {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn content_egress_policy(&self) -> crate::asr::ProviderContentEgressPolicy {
         self.content_egress_policy
     }
@@ -2025,30 +2024,6 @@ impl OpenRouterClient {
         }
 
         self.chat_completion_with_usage(api_messages, false)
-    }
-
-    /// Like [`chat_with_history_with_usage`](Self::chat_with_history_with_usage)
-    /// but also returns the content-free [`WireOutcome`], so the executor can
-    /// record the normalized terminal status for the dispatched route.
-    pub(crate) fn chat_with_history_with_wire_outcome(
-        &self,
-        messages: &[crate::llm::engine::ChatMessage],
-        graph_context: &str,
-    ) -> Result<(String, u32, WireOutcome), RuntimeDiagnostic> {
-        let system_prompt = format!(
-            "You are a knowledge graph assistant analyzing a live audio conversation. \
-             Here is the current knowledge graph context:\n\n{}\n\n\
-             Answer the user's question about the conversation, people, topics, or relationships discussed.",
-            graph_context
-        );
-
-        let mut api_messages = vec![("system".to_string(), system_prompt)];
-        for msg in messages {
-            api_messages.push((msg.role.clone(), msg.content.clone()));
-        }
-
-        self.chat_completion_diagnostic(api_messages, &RequestOutputForm::Unconstrained, None)
-            .map_err(|failure| failure.diagnostic)
     }
 }
 
