@@ -190,10 +190,11 @@ impl LocalDiarizationHost {
 /// `Local` and `Hybrid` ask for local diarization, so the lanes run next to
 /// every provider. `Provider` leaves speakers to the provider where there is
 /// one; the paths with no provider speakers keep their local lanes, as before.
-/// `Off` never runs a neural engine.
+/// `Off` never runs a neural engine, and neither does `SourceOnly`: its
+/// speakers are the capture sources (`diarization::source_topology`).
 pub(crate) fn local_lanes_wanted(mode: DiarizationMode, host: LocalDiarizationHost) -> bool {
     match mode {
-        DiarizationMode::Off => false,
+        DiarizationMode::Off | DiarizationMode::SourceOnly => false,
         DiarizationMode::Local | DiarizationMode::Hybrid => true,
         DiarizationMode::Provider => host == LocalDiarizationHost::LocalLabels,
     }
@@ -1472,6 +1473,8 @@ mod tests {
 
         for host in [LocalLabels, StreamingProvider] {
             assert!(!local_lanes_wanted(DiarizationMode::Off, host));
+            // #703: the capture sources are the speakers; no lane runs.
+            assert!(!local_lanes_wanted(DiarizationMode::SourceOnly, host));
             assert!(local_lanes_wanted(DiarizationMode::Local, host));
             assert!(local_lanes_wanted(DiarizationMode::Hybrid, host));
         }

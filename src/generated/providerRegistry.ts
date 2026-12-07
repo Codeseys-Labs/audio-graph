@@ -794,15 +794,18 @@ export const GENERATED_PROVIDER_REGISTRY = [
       },
       "transport_encoding": "web_socket_binary",
       "adapter_resamples": false,
-      "supports_multichannel": false,
+      "supports_multichannel": true,
       "attribution": {
-        "mode": "speaker",
-        "max_channels": 1,
+        "mode": "speaker_and_channel",
+        "max_channels": 20,
         "accepted_layouts": [
-          "mono"
+          "mono",
+          "source_native"
         ],
-        "channel_label_semantics": "none",
-        "requires_source_native_channels": false
+        "channel_label_semantics": "provider_channel_index",
+        "requires_source_native_channels": false,
+        "capability_source_url": "https://developers.deepgram.com/docs/multichannel",
+        "capability_source_date": "2026-12-06"
       }
     },
     "lifecycle": {

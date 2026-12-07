@@ -658,6 +658,36 @@ const WS_BINARY_PCM16_16K_PROVIDER_SPEAKER_LABEL_AUDIO_INPUT: ProviderAudioInput
         ..WS_BINARY_PCM16_16K_AUDIO_INPUT
     };
 
+const MONO_AND_SOURCE_NATIVE_CHANNEL_LAYOUTS: &[ProviderChannelLayout] = &[
+    ProviderChannelLayout::Mono,
+    ProviderChannelLayout::SourceNative,
+];
+
+/// Deepgram's Nova (v1) streaming endpoint transcribes up to 20 interleaved
+/// channels apart (`multichannel=true&channels=N`) and names the channel of
+/// every answer (`channel_index: [index, count]`). The adapter sends one
+/// capture source per channel only when the user opts in
+/// (`AudioRoutingPolicy::SourceMappedMultichannel`) and the session's sources
+/// are verified distinct lanes; the default route is still the mixed mono
+/// stream, so source-native channels are accepted, not required (#703).
+const DEEPGRAM_SOURCE_CHANNEL_ATTRIBUTION: ProviderAttributionDescriptor =
+    ProviderAttributionDescriptor {
+        mode: ProviderAttributionMode::SpeakerAndChannel,
+        max_channels: 20,
+        accepted_layouts: MONO_AND_SOURCE_NATIVE_CHANNEL_LAYOUTS,
+        channel_label_semantics: ProviderChannelLabelSemantics::ProviderChannelIndex,
+        requires_source_native_channels: false,
+        capability_source_url: Some("https://developers.deepgram.com/docs/multichannel"),
+        capability_source_date: Some("2026-12-06"),
+    };
+
+const WS_BINARY_PCM16_16K_DEEPGRAM_AUDIO_INPUT: ProviderAudioInputDescriptor =
+    ProviderAudioInputDescriptor {
+        supports_multichannel: true,
+        attribution: DEEPGRAM_SOURCE_CHANNEL_ATTRIBUTION,
+        ..WS_BINARY_PCM16_16K_AUDIO_INPUT
+    };
+
 const WS_BINARY_PCM16_16K_XAI_SPEAKER_LABEL_AUDIO_INPUT: ProviderAudioInputDescriptor =
     ProviderAudioInputDescriptor {
         attribution: XAI_STT_SPEAKER_ATTRIBUTION,
@@ -2400,7 +2430,7 @@ pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
         event_semantics: Some(ProviderEventSemantics::TranscriptPartialFinalTurns),
         stt_fidelity: Some(DEEPGRAM_DECLARED_STT_FIDELITY),
         settings_groups: BASIC_MODEL_HEALTH_ADVANCED_GROUPS,
-        audio_input: Some(WS_BINARY_PCM16_16K_PROVIDER_SPEAKER_LABEL_AUDIO_INPUT),
+        audio_input: Some(WS_BINARY_PCM16_16K_DEEPGRAM_AUDIO_INPUT),
         lifecycle: DEEPGRAM_LISTEN_LIFECYCLE,
         privacy: DEEPGRAM_ASR_PRIVACY,
         enterprise: None,
@@ -3557,18 +3587,54 @@ mod registry_tests {
     }
 
     #[test]
-    fn deepgram_channel_fidelity_matches_the_mono_runtime_contract() {
+    fn deepgram_source_mapped_multichannel_is_an_opt_in_on_a_mono_default() {
         let deepgram = descriptor_by_id("asr.deepgram");
         let audio_input = deepgram.audio_input.expect("Deepgram audio input");
         let fidelity = deepgram.stt_fidelity.expect("Deepgram STT fidelity");
+        let attribution = audio_input.attribution;
 
-        assert_eq!(audio_input.provider_format.channels, 1);
-        assert!(!audio_input.supports_multichannel);
+        // The adapter keeps channels apart (#703)...
+        assert!(audio_input.supports_multichannel);
+        assert_eq!(attribution.mode, ProviderAttributionMode::SpeakerAndChannel);
+        assert_eq!(attribution.max_channels, 20);
         assert_eq!(
-            audio_input.attribution.channel_label_semantics,
-            ProviderChannelLabelSemantics::None
+            attribution.accepted_layouts,
+            &[
+                ProviderChannelLayout::Mono,
+                ProviderChannelLayout::SourceNative
+            ]
+        );
+        assert_eq!(
+            attribution.channel_label_semantics,
+            ProviderChannelLabelSemantics::ProviderChannelIndex
+        );
+        assert_eq!(
+            attribution.capability_source_url,
+            Some("https://developers.deepgram.com/docs/multichannel")
+        );
+        // ...but only when asked to: a session's default route is the mixed
+        // mono stream, and the declared fidelity describes that default.
+        assert!(!attribution.requires_source_native_channels);
+        assert_eq!(audio_input.provider_format.channels, 1);
+        assert_eq!(
+            deepgram.source_policy,
+            Some(ProviderSourcePolicy::MultiSourceMixed)
         );
         assert_eq!(fidelity.channel, SttProviderEvidence::Unavailable);
+    }
+
+    #[test]
+    fn only_deepgram_claims_multichannel() {
+        let multichannel: Vec<&str> = provider_registry()
+            .iter()
+            .filter(|descriptor| {
+                descriptor
+                    .audio_input
+                    .is_some_and(|audio_input| audio_input.supports_multichannel)
+            })
+            .map(|descriptor| descriptor.id)
+            .collect();
+        assert_eq!(multichannel, ["asr.deepgram"]);
     }
 
     #[test]
@@ -3818,14 +3884,34 @@ mod registry_tests {
                 audio_input.pipeline_format.frame_format,
                 ProviderAudioFrameFormat::F32
             );
+            // Every provider is fed the mono pipeline format by default. The
+            // channel claims below are held to mono for every adapter but the
+            // one whose multichannel path is proven (#703); that one is pinned
+            // by `deepgram_source_mapped_multichannel_is_an_opt_in_on_a_mono_default`
+            // and `only_deepgram_claims_multichannel`.
             assert_eq!(
-                audio_input.attribution.max_channels, 1,
-                "{} current adapter must not claim more than mono channel capacity",
+                audio_input.provider_format.channels, 1,
+                "{} default provider format must be mono",
                 descriptor.id
             );
             assert!(
                 !audio_input.attribution.requires_source_native_channels,
                 "{} current adapter must not require source-native channels until the source-channel contract lands",
+                descriptor.id
+            );
+            let provider_changes_rate = audio_input.provider_format.sample_rate_hz
+                != audio_input.pipeline_format.sample_rate_hz;
+            assert_eq!(
+                audio_input.adapter_resamples, provider_changes_rate,
+                "{} adapter_resamples must describe whether provider_format changes sample rate",
+                descriptor.id
+            );
+            if audio_input.supports_multichannel {
+                continue;
+            }
+            assert_eq!(
+                audio_input.attribution.max_channels, 1,
+                "{} current adapter must not claim more than mono channel capacity",
                 descriptor.id
             );
             assert!(
@@ -3847,14 +3933,6 @@ mod registry_tests {
             assert_eq!(
                 audio_input.attribution.accepted_layouts, MONO_CHANNEL_LAYOUTS,
                 "{} current adapter must accept only the mono pipeline layout",
-                descriptor.id
-            );
-
-            let provider_changes_rate = audio_input.provider_format.sample_rate_hz
-                != audio_input.pipeline_format.sample_rate_hz;
-            assert_eq!(
-                audio_input.adapter_resamples, provider_changes_rate,
-                "{} adapter_resamples must describe whether provider_format changes sample rate",
                 descriptor.id
             );
         }

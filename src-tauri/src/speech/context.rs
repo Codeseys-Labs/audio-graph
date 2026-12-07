@@ -83,6 +83,12 @@ pub(crate) struct SpeechShared {
     /// The session's end of the processed-audio bus's diarization consumer and
     /// the spans its per-source lanes publish (#702).
     pub local_diarization: super::LocalDiarizationShared,
+    /// What the session's capture sources are. Read for a source's provenance
+    /// (#703); never held across a transcript.
+    pub capture_manager: Arc<Mutex<crate::audio::capture::AudioCaptureManager>>,
+    /// `DiarizationMode::SourceOnly` attribution (#703). Inactive until
+    /// `run_speech_processor` reads the session's diarization mode.
+    pub source_attribution: super::SourceAttribution,
 }
 
 impl SpeechShared {
@@ -116,6 +122,8 @@ impl SpeechShared {
             llm_executor: app.llm_executor.clone(),
             pending_agent_proposals: app.pending_agent_proposals.clone(),
             local_diarization: super::LocalDiarizationShared::for_app(app),
+            capture_manager: app.capture_manager.clone(),
+            source_attribution: super::SourceAttribution::default(),
         }
     }
 }
@@ -150,6 +158,9 @@ pub(crate) struct SpeechConfig {
     /// (neural backend requested but unavailable) is reported only when the
     /// user actually asked for diarization.
     pub diarization_mode: crate::settings::DiarizationMode,
+    /// How the capture sources reach a single-socket streaming provider
+    /// (`AppSettings.diarization.audio_routing`, #703).
+    pub audio_routing: crate::settings::AudioRoutingPolicy,
 }
 
 /// Borrowed dependencies for entity extraction + graph update + event emit.

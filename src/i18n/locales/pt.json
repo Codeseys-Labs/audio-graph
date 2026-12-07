@@ -786,8 +786,13 @@
         "off": "Desativado",
         "provider": "Rótulos do provedor",
         "local": "Linha do tempo local",
-        "hybrid": "Híbrido provedor + local"
+        "hybrid": "Híbrido provedor + local",
+        "source_only": "Fontes de captura (sem modelo de falantes)"
       },
+      "sourceOnlyHint": "Cada transcrição é rotulada com a fonte de captura de onde veio: seu microfone, um aplicativo ou um dispositivo misto. Nenhum modelo de falantes nem diarização do provedor é executado, então várias pessoas em uma mesma fonte compartilham o rótulo dessa fonte.",
+      "sourceChannels": "Enviar cada fonte de captura ao Deepgram em um canal próprio",
+      "sourceChannelsHint": "Mantém separadas as pessoas que falam ao mesmo tempo em fontes diferentes. Exige duas ou mais fontes capturadas separadamente e um modelo Nova; caso contrário, as fontes são mixadas em um único fluxo, como de costume. O Deepgram cobra áudio multicanal por canal.",
+      "sourceChannelsUnavailable": "Apenas o streaming do Deepgram foi verificado para manter os canais separados. Outros provedores recebem as fontes mixadas em um único fluxo.",
       "speakerCount": "Contagem de falantes",
       "speakerCounts": {
         "auto": "Automática",

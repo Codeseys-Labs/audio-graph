@@ -27,6 +27,7 @@ import {
 } from "../generated/endpointCredentialRouting";
 import { WHISPER_SMALL_EN_MODEL_FILENAME } from "../modelConstants";
 import type {
+  AudioRoutingPolicy,
   AwsCredentialSource,
   DiarizationMode,
   DiarizationSpeakerCount,
@@ -149,6 +150,7 @@ export interface SettingsState {
   diarizationMode: DiarizationMode;
   diarizationSpeakerCount: DiarizationSpeakerCount;
   diarizationMaxSpeakers: number;
+  diarizationAudioRouting: AudioRoutingPolicy;
   privacyMode: PrivacyMode;
   // Sherpa-ONNX
   sherpaModelDir: string;
@@ -302,6 +304,7 @@ export const initialSettingsState: SettingsState = {
   diarizationMode: "provider",
   diarizationSpeakerCount: "auto",
   diarizationMaxSpeakers: 0,
+  diarizationAudioRouting: "mixed_mono",
   privacyMode: "byok_cloud",
   sherpaModelDir: defaultModelForProvider("asr.sherpa_onnx"),
   sherpaEndpointDetection: true,

@@ -1,0 +1,283 @@
+{
+  "schema_version": 1,
+  "id": "deepgram_multichannel_overlap",
+  "provider": "deepgram",
+  "description": "Deepgram Nova streaming with multichannel=true&channels=2 (#703). Channel 0 is a microphone and channel 1 a call application's audio; the two speak over each other. Deepgram answers each channel in messages of its own and names the channel in channel_index ([index, count]); UtteranceEnd and SpeechStarted name it in channel. Both channels number their speakers from 0. The last two messages name no channel of the stream and must reach no source.",
+  "channel_map": [
+    {
+      "channel_index": 0,
+      "source_id": "mic",
+      "provenance": "Physical"
+    },
+    {
+      "channel_index": 1,
+      "source_id": "zoom",
+      "provenance": "AppProcessDerived"
+    }
+  ],
+  "messages": [
+    {
+      "raw": "{\"type\":\"Results\",\"is_final\":false,\"speech_final\":false,\"start\":0.0,\"duration\":1.2,\"channel\":{\"alternatives\":[{\"transcript\":\"we should ship\",\"confidence\":0.5,\"words\":[{\"word\":\"we\",\"start\":0.0,\"end\":0.3,\"confidence\":0.5,\"speaker\":0},{\"word\":\"should\",\"start\":0.3,\"end\":0.7,\"confidence\":0.5,\"speaker\":0},{\"word\":\"ship\",\"start\":0.7,\"end\":1.2,\"confidence\":0.5,\"speaker\":0}]}]},\"channel_index\":[1,2]}"
+    },
+    {
+      "raw": "{\"type\":\"Results\",\"is_final\":true,\"speech_final\":true,\"start\":0.4,\"duration\":1.4,\"channel\":{\"alternatives\":[{\"transcript\":\"i agree with that\",\"confidence\":0.5,\"words\":[{\"word\":\"i\",\"start\":0.4,\"end\":0.6,\"confidence\":0.5,\"speaker\":0},{\"word\":\"agree\",\"start\":0.6,\"end\":1.1,\"confidence\":0.5,\"speaker\":0},{\"word\":\"with\",\"start\":1.1,\"end\":1.4,\"confidence\":0.5,\"speaker\":0},{\"word\":\"that\",\"start\":1.4,\"end\":1.8,\"confidence\":0.5,\"speaker\":0}]}]},\"channel_index\":[0,2]}"
+    },
+    {
+      "raw": "{\"type\":\"Results\",\"is_final\":true,\"speech_final\":true,\"start\":0.0,\"duration\":2.0,\"channel\":{\"alternatives\":[{\"transcript\":\"we should ship on friday\",\"confidence\":0.5,\"words\":[{\"word\":\"we\",\"start\":0.0,\"end\":0.3,\"confidence\":0.5,\"speaker\":0},{\"word\":\"should\",\"start\":0.3,\"end\":0.7,\"confidence\":0.5,\"speaker\":0},{\"word\":\"ship\",\"start\":0.7,\"end\":1.2,\"confidence\":0.5,\"speaker\":0},{\"word\":\"on\",\"start\":1.2,\"end\":1.5,\"confidence\":0.5,\"speaker\":0},{\"word\":\"friday\",\"start\":1.5,\"end\":2.0,\"confidence\":0.5,\"speaker\":0}]}]},\"channel_index\":[1,2]}"
+    },
+    {
+      "raw": "{\"type\":\"UtteranceEnd\",\"channel\":[0,2],\"last_word_end\":1.8}"
+    },
+    {
+      "raw": "{\"type\":\"SpeechStarted\",\"channel\":[1,2],\"timestamp\":2.6}"
+    },
+    {
+      "raw": "{\"type\":\"Results\",\"is_final\":true,\"speech_final\":false,\"start\":3.0,\"duration\":0.5,\"channel\":{\"alternatives\":[{\"transcript\":\"stray\",\"confidence\":0.5,\"words\":[{\"word\":\"stray\",\"start\":3.0,\"end\":3.5,\"confidence\":0.5,\"speaker\":0}]}]},\"channel_index\":[2,2]}"
+    },
+    {
+      "raw": "{\"type\":\"Results\",\"is_final\":true,\"speech_final\":false,\"start\":4.0,\"duration\":0.5,\"channel\":{\"alternatives\":[{\"transcript\":\"unscoped\",\"confidence\":0.5,\"words\":[{\"word\":\"unscoped\",\"start\":4.0,\"end\":4.5,\"confidence\":0.5,\"speaker\":0}]}]}}"
+    }
+  ],
+  "expected_events": [
+    {
+      "type": "channel_scope",
+      "channel_index": 1,
+      "channel_count": 2
+    },
+    {
+      "type": "transcript",
+      "text": "we should ship",
+      "confidence": 0.5,
+      "is_final": false,
+      "speech_final": false,
+      "start": 0.0,
+      "duration": 1.2,
+      "words": [
+        {
+          "word": "we",
+          "start": 0.0,
+          "end": 0.3,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "should",
+          "start": 0.3,
+          "end": 0.7,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "ship",
+          "start": 0.7,
+          "end": 1.2,
+          "confidence": 0.5,
+          "speaker": 0
+        }
+      ]
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 0,
+      "channel_count": 2
+    },
+    {
+      "type": "transcript",
+      "text": "i agree with that",
+      "confidence": 0.5,
+      "is_final": true,
+      "speech_final": true,
+      "start": 0.4,
+      "duration": 1.4,
+      "words": [
+        {
+          "word": "i",
+          "start": 0.4,
+          "end": 0.6,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "agree",
+          "start": 0.6,
+          "end": 1.1,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "with",
+          "start": 1.1,
+          "end": 1.4,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "that",
+          "start": 1.4,
+          "end": 1.8,
+          "confidence": 0.5,
+          "speaker": 0
+        }
+      ]
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 0,
+      "channel_count": 2
+    },
+    {
+      "type": "turn",
+      "kind": "speech_final",
+      "text": "i agree with that",
+      "start": 0.4,
+      "end": 1.7999999999999998,
+      "confidence": 0.5,
+      "turn_index": null
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 1,
+      "channel_count": 2
+    },
+    {
+      "type": "transcript",
+      "text": "we should ship on friday",
+      "confidence": 0.5,
+      "is_final": true,
+      "speech_final": true,
+      "start": 0.0,
+      "duration": 2.0,
+      "words": [
+        {
+          "word": "we",
+          "start": 0.0,
+          "end": 0.3,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "should",
+          "start": 0.3,
+          "end": 0.7,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "ship",
+          "start": 0.7,
+          "end": 1.2,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "on",
+          "start": 1.2,
+          "end": 1.5,
+          "confidence": 0.5,
+          "speaker": 0
+        },
+        {
+          "word": "friday",
+          "start": 1.5,
+          "end": 2.0,
+          "confidence": 0.5,
+          "speaker": 0
+        }
+      ]
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 1,
+      "channel_count": 2
+    },
+    {
+      "type": "turn",
+      "kind": "speech_final",
+      "text": "we should ship on friday",
+      "start": 0.0,
+      "end": 2.0,
+      "confidence": 0.5,
+      "turn_index": null
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 0,
+      "channel_count": 2
+    },
+    {
+      "type": "turn",
+      "kind": "utterance_end",
+      "text": null,
+      "start": null,
+      "end": 1.8,
+      "confidence": null,
+      "turn_index": null
+    },
+    {
+      "type": "channel_scope",
+      "channel_index": 1,
+      "channel_count": 2
+    },
+    {
+      "type": "turn",
+      "kind": "speech_started",
+      "text": null,
+      "start": 2.6,
+      "end": null,
+      "confidence": null,
+      "turn_index": null
+    },
+    {
+      "type": "transcript",
+      "text": "stray",
+      "confidence": 0.5,
+      "is_final": true,
+      "speech_final": false,
+      "start": 3.0,
+      "duration": 0.5,
+      "words": [
+        {
+          "word": "stray",
+          "start": 3.0,
+          "end": 3.5,
+          "confidence": 0.5,
+          "speaker": 0
+        }
+      ]
+    },
+    {
+      "type": "transcript",
+      "text": "unscoped",
+      "confidence": 0.5,
+      "is_final": true,
+      "speech_final": false,
+      "start": 4.0,
+      "duration": 0.5,
+      "words": [
+        {
+          "word": "unscoped",
+          "start": 4.0,
+          "end": 4.5,
+          "confidence": 0.5,
+          "speaker": 0
+        }
+      ]
+    }
+  ],
+  "expected_finals": [
+    {
+      "source_id": "mic",
+      "channel": "ch0/2:physical",
+      "text": "i agree with that",
+      "start_time": 0.4,
+      "end_time": 1.8
+    },
+    {
+      "source_id": "zoom",
+      "channel": "ch1/2:app_process_derived",
+      "text": "we should ship on friday",
+      "start_time": 0.0,
+      "end_time": 2.0
+    }
+  ]
+}

@@ -25,6 +25,11 @@ pub mod bus;
 /// engine; live-pipeline wiring is a tracked follow-up.
 pub mod clustering;
 
+/// Zero-ML speaker attribution from capture topology (#703): the speaker of a
+/// transcript is the capture source it came from, qualified by the source's
+/// `AudioChannelProvenanceKind`. Std-only; compiled and tested in every build.
+pub mod source_topology;
+
 /// Pure cross-window speaker-label stabilization + rolling-window scheduling
 /// for live clustering diarization (ADR-0017). Std-only; compiled and tested in
 /// every build regardless of the `diarization-clustering` feature.

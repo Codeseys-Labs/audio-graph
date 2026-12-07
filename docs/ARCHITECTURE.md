@@ -763,13 +763,37 @@ under Seed `audio-graph-eb6c`). Readers should distinguish four distinct concept
   does **not** synthesize one audio channel per diarized speaker. The processed
   pipeline is mono (ADR-0020); diarization is a metadata join over that mono stream,
   with `source_id: None` / `channel: None` for the session-level local timeline. The
-  `DiarizationSpanRevision.channel` field exists so channel-aware providers can be
-  normalized later, but `supports_multichannel` stays `false` until a capture source
-  *and* a provider adapter both prove real, ordered, stable source channels and the
-  session artifact stores the channel map. Speaker-separated PCM lanes are reserved
-  for an explicit future source-separation mode. See
+  `supports_multichannel` stays `false` for a provider until a capture source
+  *and* that provider's adapter both prove real, ordered, stable source channels.
+  Speaker-separated PCM lanes are reserved for an explicit future
+  source-separation mode. See
   [`docs/research/speaker-channel-routing-2026-06-26.md`](research/speaker-channel-routing-2026-06-26.md)
   for the decision and the provider channel-vs-diarization evidence.
+- **Source-mapped multichannel (#703, opt-in, Deepgram only).** With
+  `diarization.audio_routing: source_mapped_multichannel`, a Deepgram Nova
+  session whose capture has two or more verified, separately captured sources
+  sends one interleaved stream with a channel per source
+  (`audio::multichannel_mux`, `multichannel=true&channels=N`) instead of the
+  mixed mono stream. The channel map is fixed at session start, ordered by
+  provenance and then source id, and built only from separately captured
+  sources of known provenance: `Physical`, `VirtualMeetingLane`,
+  `AppProcessDerived`, or a `Mixed` device such as system loopback, which
+  keeps its `mixed` label on its channel. An `Unknown` source, a generated
+  separation lane, the L/R of one stereo stream, or the mixer's own sum never
+  becomes a lane; when one is offered the session falls back to the mixed
+  stream. Each provider answer is routed to the source on the channel it
+  names; an answer that names no channel of the map is dropped, never given to
+  another lane. The map is recorded on the session's speech revisions as the
+  `channel` label (`ch{i}/{N}:{provenance}`) beside `source_id`, and
+  `ChannelMap::from_persisted` rebuilds it from them. Every other provider
+  keeps the mixed stream whatever the setting says. Deepgram bills
+  multichannel audio per channel.
+- **Source-only attribution (#703).** `DiarizationMode::SourceOnly` runs no
+  neural lane, no provider diarization and no RMS/ZCR heuristic. Every
+  transcript is attributed to the capture source it came from
+  (`provider: "source_topology"`), with a speaker id derived from the source id
+  and a label that states the source's provenance. A `Mixed` or `Unknown`
+  source is labelled as mixed or unverified audio, never as one person.
 
 ---
 

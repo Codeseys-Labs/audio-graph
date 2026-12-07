@@ -347,6 +347,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             llm_executor,
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
             local_diarization: Default::default(),
+            capture_manager: Default::default(),
+            source_attribution: Default::default(),
         },
         SpeechConfig {
             local_compute: Default::default(),
@@ -355,6 +357,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
             diarization_mode: crate::settings::DiarizationMode::default(),
+            audio_routing: Default::default(),
         },
         AsrProvider::LocalWhisper,
         "missing-whisper.bin".to_string(),
@@ -543,6 +546,8 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
         llm_executor,
         pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
         local_diarization: Default::default(),
+        capture_manager: Default::default(),
+        source_attribution: Default::default(),
         projection_job_workers: projection_job_workers.clone(),
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
@@ -553,6 +558,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
         llm_allow_cloud_fallbacks: true,
         provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
         diarization_mode: crate::settings::DiarizationMode::default(),
+        audio_routing: Default::default(),
     };
     let source_id_hint = Arc::new(RwLock::new(Some("integration-source".to_string())));
 
@@ -758,6 +764,8 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
         llm_executor,
         pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
         local_diarization: Default::default(),
+        capture_manager: Default::default(),
+        source_attribution: Default::default(),
         projection_job_workers: projection_job_workers.clone(),
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
@@ -768,6 +776,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
         llm_allow_cloud_fallbacks: true,
         provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
         diarization_mode: crate::settings::DiarizationMode::default(),
+        audio_routing: Default::default(),
     };
     let source_id = "integration-source".to_string();
     let source_id_hint = Arc::new(RwLock::new(Some(source_id.clone())));
@@ -1073,6 +1082,7 @@ fn assemblyai_unformatted_final_waits_for_formatted_final_side_effects() {
         graph_snapshot,
         pending_agent_proposals: pending_agent_proposals.clone(),
         pending_extraction: Arc::new(Mutex::new(None)),
+        source_attribution: Default::default(),
     };
     let extraction_count = Arc::new(AtomicU64::new(0));
     let graph_update_count = Arc::new(AtomicU64::new(0));
@@ -1652,6 +1662,8 @@ impl DeepgramReceiverHarness {
             llm_executor,
             pending_agent_proposals: Arc::new(Mutex::new(HashMap::new())),
             local_diarization: Default::default(),
+            capture_manager: Default::default(),
+            source_attribution: Default::default(),
             projection_job_workers: projection_job_workers.clone(),
             projection_lane_stopping: projection_lane_stopping.clone(),
         };
@@ -1662,6 +1674,7 @@ impl DeepgramReceiverHarness {
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
             diarization_mode: crate::settings::DiarizationMode::default(),
+            audio_routing: Default::default(),
         };
         let source_id = "integration-source".to_string();
         let source_id_hint = Arc::new(RwLock::new(Some(source_id.clone())));
@@ -2233,6 +2246,7 @@ fn past_range_pending_span_ids_orders_by_start_ascending() {
             super::PendingInterimSpan {
                 connection: 0,
                 source_id: "src".to_string(),
+                channel: None,
                 text: format!("span at {start}"),
                 start,
                 end_time: start + 0.1,

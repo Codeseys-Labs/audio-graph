@@ -1,0 +1,754 @@
+//! #703: `DiarizationMode::SourceOnly` across the ASR paths, and Deepgram's
+//! source-mapped multichannel answers through the session's channel map.
+
+use super::super::{
+    AsrRevisionMeta, ChannelSpeakerScope, DeepgramSourceRouting, SourceAttribution,
+    SourceChannelRefusal, diarize_utterance, emit_transcript_and_extract_with_meta,
+    run_deepgram_event_receiver_routed, shared_to_transcript_context, source_mapped_channel_map,
+};
+use super::*;
+use crate::asr::deepgram::{DeepgramEvent, DeepgramWord};
+use crate::audio::multichannel_mux::{ChannelMap, ChannelMapError, SourceLane};
+use crate::diarization::source_topology::SOURCE_TOPOLOGY_PROVIDER;
+use crate::diarization::{DiarizationConfig, DiarizationInput, DiarizationWorker};
+use crate::identity::ClusterRef;
+use crate::settings::{AsrProvider, AudioRoutingPolicy, DiarizationMode};
+use crate::state::AudioChannelProvenanceKind::{self, *};
+use std::time::Duration;
+
+fn fixture(relative: &str) -> serde_json::Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(relative);
+    serde_json::from_str(&std::fs::read_to_string(&path).expect("fixture")).expect("fixture parses")
+}
+
+fn text(value: &serde_json::Value, key: &str) -> String {
+    value[key].as_str().expect(key).to_string()
+}
+
+fn number(value: &serde_json::Value, key: &str) -> f64 {
+    value[key].as_f64().expect(key)
+}
+
+fn fixture_sources(fixture: &serde_json::Value) -> Vec<(String, AudioChannelProvenanceKind)> {
+    serde_json::from_value::<Vec<serde_json::Value>>(fixture["sources"].clone())
+        .expect("sources")
+        .iter()
+        .map(|source| {
+            (
+                text(source, "source_id"),
+                serde_json::from_value(source["provenance"].clone()).expect("provenance"),
+            )
+        })
+        .collect()
+}
+
+/// Runs `check` on a fresh session with its own data directory.
+fn with_session(label: &str, check: impl FnOnce(&AppState, &Path)) {
+    let _lock = crate::sessions::TEST_HOME_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = unique_tempdir(label);
+    let _guard = DataDirGuard::set(&dir);
+    let app = AppState::new();
+    app.projection_lane_stopping.store(true, Ordering::SeqCst);
+    check(&app, &dir);
+    drain_app_writers(&app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── SourceOnly ──────────────────────────────────────────────────────────
+
+/// Replays the overlapping microphone + remote transcripts of
+/// `fixtures/source_topology/mic_remote_overlap.json` through the shared
+/// transcript tail as each ASR path would hand them over, in `SourceOnly`.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn source_only_attributes_overlapping_mic_and_remote_to_their_sources_on_every_asr_path() {
+    let fixture = fixture("source_topology/mic_remote_overlap.json");
+    let sources = fixture_sources(&fixture);
+    let transcripts = fixture["transcripts"].as_array().expect("transcripts");
+    let expected = fixture["expected_speakers"]
+        .as_array()
+        .expect("expected_speakers");
+
+    // Local Whisper, cloud batch, and two streaming providers. AssemblyAI is
+    // the one whose turns otherwise carry speaker revisions of their own.
+    for provider in ["local_whisper", "cloud_api", "deepgram", "assemblyai"] {
+        with_session(&format!("source-only-{provider}"), |app, _| {
+            let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+            shared.source_attribution = SourceAttribution::with_sources(sources.clone());
+            let ctx = shared_to_transcript_context(shared, LlmProvider::default(), false, provider);
+            let extractions = Arc::new(AtomicU64::new(0));
+            let updates = Arc::new(AtomicU64::new(0));
+
+            for (index, transcript) in transcripts.iter().enumerate() {
+                let source_id = text(transcript, "source_id");
+                let (start_time, end_time) = (
+                    number(transcript, "start_time"),
+                    number(transcript, "end_time"),
+                );
+                // The path hands the transcript over with a speaker of its
+                // own, on a provider timeline: none of it may survive.
+                let segment = TranscriptSegment {
+                    id: format!("{provider}-segment-{index}"),
+                    source_id: source_id.clone(),
+                    speaker_id: Some("Speaker 9".into()),
+                    speaker_label: Some("Speaker 9".into()),
+                    text: text(transcript, "text"),
+                    start_time,
+                    end_time,
+                    confidence: 0.9,
+                };
+                let meta = AsrRevisionMeta {
+                    speaker_id: Some("provider-speaker-9".into()),
+                    speaker_label: Some("Speaker 9".into()),
+                    speaker_timeline_id: Some("provider-timeline".into()),
+                    ..final_only_revision_meta(provider, &source_id, start_time, end_time)
+                };
+                assert!(
+                    emit_transcript_and_extract_with_meta(
+                        segment,
+                        None,
+                        &ctx,
+                        index as u64 + 1,
+                        index as u64 + 1,
+                        &extractions,
+                        &updates,
+                        meta,
+                    ),
+                    "{provider}: transcript {index} accepted"
+                );
+            }
+
+            let events = load_transcript_events(&app.current_session_id()).unwrap();
+            let timeline = app.speaker_timeline.lock().unwrap();
+            assert_eq!(timeline.latest_spans.len(), expected.len(), "{provider}");
+            // Nothing but the capture topology attributed anything: no
+            // provider speaker, no local cluster.
+            assert!(
+                timeline
+                    .latest_spans
+                    .iter()
+                    .all(|span| span.provider == SOURCE_TOPOLOGY_PROVIDER),
+                "{provider}"
+            );
+
+            let mut clusters = Vec::new();
+            for speaker in expected {
+                let source_id = text(speaker, "source_id");
+                let event = events
+                    .iter()
+                    .find(|event| event.is_final && event.source_id == source_id)
+                    .unwrap_or_else(|| panic!("{provider}: final transcript of {source_id}"));
+                assert_eq!(event.provider, provider);
+                assert_eq!(
+                    event.speaker_id.as_deref(),
+                    Some(text(speaker, "speaker_id").as_str()),
+                    "{provider}"
+                );
+                assert_eq!(
+                    event.speaker_label.as_deref(),
+                    Some(text(speaker, "speaker_label").as_str()),
+                    "{provider}"
+                );
+                // The provenance the attribution rests on travels with it.
+                assert_eq!(
+                    event.channel.as_deref(),
+                    Some(text(speaker, "channel").as_str()),
+                    "{provider}"
+                );
+
+                let span = timeline
+                    .latest_spans
+                    .iter()
+                    .find(|span| span.source_id.as_deref() == Some(source_id.as_str()))
+                    .unwrap_or_else(|| panic!("{provider}: speaker span of {source_id}"));
+                assert_eq!(span.provider, text(speaker, "provider"));
+                assert_eq!(span.span_id, text(speaker, "span_id"), "{provider}");
+                assert_eq!(span.timeline_id, source_id);
+                assert_eq!(span.speaker_id, event.speaker_id);
+                assert_eq!(span.speaker_label, event.speaker_label);
+                assert_eq!(span.channel, event.channel);
+                assert_eq!(span.basis_asr_span_ids, vec![event.span_id.clone()]);
+                clusters.push((
+                    ClusterRef::origin(span).expect("lane cluster"),
+                    span.start_time,
+                    span.end_time,
+                ));
+            }
+            // Two speakers, speaking at once, each on their own lane.
+            let [
+                (first, first_start, first_end),
+                (second, second_start, second_end),
+            ] = clusters.as_slice()
+            else {
+                panic!("the fixture has two lanes");
+            };
+            assert_ne!(first, second, "{provider}");
+            assert!(
+                first_start < second_end && second_start < first_end,
+                "{provider}: the lanes overlap in time"
+            );
+            drop(timeline);
+            drop(ctx);
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn source_only_never_names_a_mixed_or_unknown_source_as_one_speaker() {
+    with_session("source-only-mixed", |app, _| {
+        let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+        shared.source_attribution =
+            SourceAttribution::with_sources([("system", Mixed), ("mic", Physical)]);
+        let ctx = shared_to_transcript_context(shared, LlmProvider::default(), false, "deepgram");
+        let extractions = Arc::new(AtomicU64::new(0));
+        let updates = Arc::new(AtomicU64::new(0));
+        // A loopback device, the mixer's own stream, and an id nothing knows.
+        let sources = [
+            "system",
+            crate::audio::mixer::MIXED_SOURCE_ID,
+            "deepgram-stream",
+        ];
+        for (index, source_id) in sources.iter().enumerate() {
+            let start_time = index as f64;
+            assert!(emit_transcript_and_extract_with_meta(
+                TranscriptSegment {
+                    id: format!("segment-{index}"),
+                    source_id: source_id.to_string(),
+                    speaker_id: None,
+                    speaker_label: None,
+                    text: "several people talking".into(),
+                    start_time,
+                    end_time: start_time + 0.5,
+                    confidence: 0.9,
+                },
+                None,
+                &ctx,
+                index as u64 + 1,
+                0,
+                &extractions,
+                &updates,
+                final_only_revision_meta("deepgram", source_id, start_time, start_time + 0.5),
+            ));
+        }
+        let timeline = app.speaker_timeline.lock().unwrap();
+        let span = |source_id: &str| {
+            timeline
+                .latest_spans
+                .iter()
+                .find(|span| span.source_id.as_deref() == Some(source_id))
+                .unwrap_or_else(|| panic!("span of {source_id}"))
+                .clone()
+        };
+        for source_id in ["system", crate::audio::mixer::MIXED_SOURCE_ID] {
+            let span = span(source_id);
+            assert_eq!(span.provider, SOURCE_TOPOLOGY_PROVIDER);
+            assert_eq!(span.channel.as_deref(), Some("mixed"));
+            let label = span.speaker_label.expect("lane label");
+            assert!(label.starts_with("Mixed audio ["), "{label}");
+            assert!(!label.contains("Speaker"), "{label}");
+        }
+        let stray = span("deepgram-stream");
+        assert_eq!(stray.channel.as_deref(), Some("unknown"));
+        assert!(
+            stray
+                .speaker_label
+                .expect("lane label")
+                .starts_with("Unverified source [")
+        );
+        drop(timeline);
+        drop(ctx);
+    });
+}
+
+#[test]
+fn source_only_asks_no_engine_for_a_speaker() {
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut worker = DiarizationWorker::new(DiarizationConfig::default(), tx);
+    let input = || DiarizationInput {
+        transcript: TranscriptSegment {
+            id: "segment".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "hello".into(),
+            start_time: 0.0,
+            end_time: 1.0,
+            confidence: 0.9,
+        },
+        // Loud enough for the RMS/ZCR heuristic to assign a speaker.
+        speech_audio: (0..16_000)
+            .map(|index| if index % 40 < 20 { 0.4 } else { -0.4 })
+            .collect(),
+        speech_start_time: Duration::ZERO,
+        speech_end_time: Duration::from_secs(1),
+    };
+
+    // Every other mode: the per-utterance heuristic runs, as before.
+    let heuristic = diarize_utterance(&mut worker, &SourceAttribution::default(), input());
+    assert!(heuristic.segment.speaker_id.is_some());
+    assert!(heuristic.speaker_info.is_some());
+
+    // SourceOnly: the transcript leaves untouched, for the tail to attribute.
+    let source_only = SourceAttribution::with_sources([("mic", Physical)]);
+    let untouched = diarize_utterance(&mut worker, &source_only, input());
+    assert_eq!(untouched.segment.speaker_id, None);
+    assert_eq!(untouched.segment.speaker_label, None);
+    assert!(untouched.speaker_info.is_none());
+}
+
+#[test]
+fn source_only_loads_no_engine_and_reports_no_degradation() {
+    // Not even with every model asset in place: nothing is probed.
+    let models_dir = unique_tempdir("mode-source-only");
+    let (config, degradation) = make_diarization_config(&models_dir, DiarizationMode::SourceOnly);
+    assert!(matches!(
+        config.backend,
+        crate::diarization::DiarizationBackend::Simple
+    ));
+    assert_eq!(degradation, None);
+    let _ = std::fs::remove_dir_all(&models_dir);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao App construction must run on the macOS main thread"
+)]
+fn source_only_admits_no_local_diarization_lane() {
+    crate::user_data::in_private_test_process(|| {
+        let app = AppState::new();
+        let models_dir = unique_tempdir("admit-source-only");
+        let providers = [
+            AsrProvider::LocalWhisper,
+            AsrProvider::Api {
+                endpoint: "https://example.invalid/v1".into(),
+                api_key: "key".into(),
+                model: "whisper-1".into(),
+            },
+            AsrProvider::AssemblyAI {
+                api_key: "key".into(),
+                enable_diarization: true,
+            },
+        ];
+        for provider in &providers {
+            assert!(
+                super::super::admit_local_diarization(
+                    &app,
+                    provider,
+                    DiarizationMode::SourceOnly,
+                    &models_dir,
+                )
+                .is_none()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&models_dir);
+    });
+}
+
+// ── Source-mapped multichannel: the decision ────────────────────────────
+
+fn mic_and_zoom() -> Option<HashMap<String, AudioChannelProvenanceKind>> {
+    Some(HashMap::from([
+        ("zoom".to_string(), AppProcessDerived),
+        ("mic".to_string(), Physical),
+    ]))
+}
+
+#[test]
+fn sources_get_channels_only_when_everything_about_them_is_proven() {
+    use AudioRoutingPolicy::{MixedMono, SourceMappedMultichannel};
+
+    // The default routing is the mixed mono stream, whatever the sources.
+    assert_eq!(
+        source_mapped_channel_map(MixedMono, "asr.deepgram", true, mic_and_zoom()),
+        Err(SourceChannelRefusal::NotRequested)
+    );
+
+    // Opted in, on Deepgram's Nova endpoint, with two verified lanes.
+    let map = source_mapped_channel_map(
+        SourceMappedMultichannel,
+        "asr.deepgram",
+        true,
+        mic_and_zoom(),
+    )
+    .expect("a proven channel map");
+    assert_eq!(
+        map,
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source("zoom", AppProcessDerived),
+            ],
+            2,
+        )
+        .unwrap()
+    );
+    assert_eq!(map.entry(0).unwrap().source_id, "mic");
+    assert_eq!(map.entry(1).unwrap().source_id, "zoom");
+
+    // Flux is not proven to answer per channel.
+    assert_eq!(
+        source_mapped_channel_map(
+            SourceMappedMultichannel,
+            "asr.deepgram",
+            false,
+            mic_and_zoom()
+        ),
+        Err(SourceChannelRefusal::EndpointUnproven)
+    );
+    // The sources could not be read.
+    assert_eq!(
+        source_mapped_channel_map(SourceMappedMultichannel, "asr.deepgram", true, None),
+        Err(SourceChannelRefusal::SourcesUnavailable)
+    );
+    // One source is not two lanes.
+    assert_eq!(
+        source_mapped_channel_map(
+            SourceMappedMultichannel,
+            "asr.deepgram",
+            true,
+            Some(HashMap::from([("mic".to_string(), Physical)])),
+        ),
+        Err(SourceChannelRefusal::Lanes(ChannelMapError::TooFewLanes {
+            lanes: 1
+        }))
+    );
+    // A source of unknown provenance is not a lane.
+    assert!(matches!(
+        source_mapped_channel_map(
+            SourceMappedMultichannel,
+            "asr.deepgram",
+            true,
+            Some(HashMap::from([
+                ("mic".to_string(), Physical),
+                ("something".to_string(), Unknown),
+            ])),
+        ),
+        Err(SourceChannelRefusal::Lanes(
+            ChannelMapError::UnverifiedProvenance { .. }
+        ))
+    ));
+}
+
+#[test]
+fn every_provider_whose_adapter_is_mono_keeps_the_mixed_stream() {
+    for descriptor in crate::provider_registry::provider_registry() {
+        if descriptor.id == "asr.deepgram" {
+            continue;
+        }
+        assert_eq!(
+            source_mapped_channel_map(
+                AudioRoutingPolicy::SourceMappedMultichannel,
+                descriptor.id,
+                true,
+                mic_and_zoom(),
+            ),
+            Err(SourceChannelRefusal::ProviderUnproven),
+            "{}",
+            descriptor.id
+        );
+    }
+    // The ones the issue names, by name.
+    for provider in ["asr.assemblyai", "asr.openai_realtime", "asr.soniox"] {
+        assert!(
+            !crate::provider_registry::descriptor_by_id(provider)
+                .audio_input
+                .expect("audio input")
+                .supports_multichannel,
+            "{provider}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_names_no_source() {
+    let refusal = source_mapped_channel_map(
+        AudioRoutingPolicy::SourceMappedMultichannel,
+        "asr.deepgram",
+        true,
+        Some(HashMap::from([
+            ("mic".to_string(), Physical),
+            ("private-device-name".to_string(), Unknown),
+        ])),
+    )
+    .unwrap_err();
+    assert!(!refusal.to_string().contains("private-device-name"));
+}
+
+// ── Source-mapped multichannel: routing an answer to its source ─────────
+
+fn two_channel_map() -> ChannelMap {
+    ChannelMap::from_lanes(
+        [
+            SourceLane::per_source("zoom", AppProcessDerived),
+            SourceLane::per_source("mic", Physical),
+        ],
+        2,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_multichannel_event_reaches_only_the_source_on_the_channel_it_names() {
+    let routing = DeepgramSourceRouting::Multichannel(two_channel_map());
+    let mic = routing.source(Some((0, 2))).expect("channel 0");
+    assert_eq!(mic.source_id, "mic");
+    assert_eq!(mic.channel.as_deref(), Some("ch0/2:physical"));
+    assert_eq!(mic.channel_index, Some(0));
+    let zoom = routing.source(Some((1, 2))).expect("channel 1");
+    assert_eq!(zoom.source_id, "zoom");
+    assert_eq!(zoom.channel.as_deref(), Some("ch1/2:app_process_derived"));
+
+    // No channel, a channel past the map, or a stream of another width:
+    // the event has no source. It is not given to a lane by default.
+    assert!(routing.source(None).is_none());
+    assert!(routing.source(Some((2, 2))).is_none());
+    assert!(routing.source(Some((0, 3))).is_none());
+    assert!(routing.source(Some((1, 4))).is_none());
+}
+
+#[test]
+fn a_mono_session_is_routed_as_it_always_was() {
+    let hint = Arc::new(RwLock::new(None::<String>));
+    let routing = DeepgramSourceRouting::Mono(Arc::clone(&hint));
+    let before = routing.source(None).unwrap();
+    assert_eq!(before.source_id, "deepgram-stream");
+    assert_eq!(before.channel, None);
+    assert_eq!(before.channel_index, None);
+
+    *hint.write().unwrap() = Some("mic".into());
+    // A channel marker means nothing to a mono session.
+    let after = routing.source(Some((1, 2))).unwrap();
+    assert_eq!(after.source_id, "mic");
+    assert_eq!(after.channel, None);
+}
+
+#[test]
+fn two_channels_speaker_zero_are_two_speakers() {
+    let word = |speaker| DeepgramWord {
+        word: "hello".into(),
+        punctuated_word: None,
+        start: 0.0,
+        end: 0.5,
+        confidence: 0.9,
+        speaker,
+    };
+    let mut scope = ChannelSpeakerScope::default();
+    let mut zoom = vec![word(Some(0)), word(Some(1)), word(None)];
+    let mut mic = vec![word(Some(0))];
+    scope.scope_words(Some(1), &mut zoom);
+    scope.scope_words(Some(0), &mut mic);
+    let speakers = |words: &[DeepgramWord]| words.iter().map(|w| w.speaker).collect::<Vec<_>>();
+    assert_eq!(speakers(&zoom), [Some(0), Some(1), None]);
+    assert_eq!(speakers(&mic), [Some(2)]);
+
+    // The numbering is stable for the session.
+    let mut again = vec![word(Some(1)), word(Some(0))];
+    scope.scope_words(Some(1), &mut again);
+    assert_eq!(speakers(&again), [Some(1), Some(0)]);
+
+    // A mono session's speakers are left as the provider numbered them.
+    let mut mono = vec![word(Some(7))];
+    scope.scope_words(None, &mut mono);
+    assert_eq!(speakers(&mono), [Some(7)]);
+}
+
+// ── Source-mapped multichannel: the replay ──────────────────────────────
+
+struct MultichannelReplay {
+    map: ChannelMap,
+    events: Vec<DeepgramEvent>,
+    expected_finals: Vec<serde_json::Value>,
+}
+
+fn multichannel_replay() -> MultichannelReplay {
+    let fixture = fixture("asr/deepgram/multichannel_overlap.json");
+    let map: ChannelMap = serde_json::from_value(fixture["channel_map"].clone()).expect("map");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for message in fixture["messages"].as_array().expect("messages") {
+        crate::asr::deepgram::handle_server_message(message["raw"].as_str().expect("raw"), &tx);
+    }
+    drop(tx);
+    MultichannelReplay {
+        map,
+        events: rx.iter().collect(),
+        expected_finals: fixture["expected_finals"]
+            .as_array()
+            .expect("expected_finals")
+            .clone(),
+    }
+}
+
+/// Feeds the replayed events to the session's event receiver.
+fn receive(
+    app: &AppState,
+    dir: &Path,
+    replay: &MultichannelReplay,
+    attribution: SourceAttribution,
+    provider_diarization: bool,
+) {
+    let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+    shared.source_attribution = attribution;
+    let config = moonshine_speech_config(dir.to_path_buf());
+    let routing = DeepgramSourceRouting::Multichannel(replay.map.clone());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for event in &replay.events {
+        tx.send(event.clone()).unwrap();
+    }
+    drop(tx);
+    run_deepgram_event_receiver_routed(rx, shared, config, routing, 0, provider_diarization);
+}
+
+fn assert_finals_reached_their_sources(
+    replay: &MultichannelReplay,
+    finals: &[&crate::projections::TranscriptEvent],
+) {
+    // The two answers that named no channel of the map reached no source.
+    assert_eq!(finals.len(), replay.expected_finals.len());
+    assert!(
+        finals
+            .iter()
+            .all(|event| event.text != "stray" && event.text != "unscoped")
+    );
+    for expected in &replay.expected_finals {
+        let source_id = text(expected, "source_id");
+        let event = finals
+            .iter()
+            .find(|event| event.source_id == source_id)
+            .unwrap_or_else(|| panic!("final transcript of {source_id}"));
+        assert_eq!(event.text, text(expected, "text"));
+        assert_eq!(
+            event.channel.as_deref(),
+            Some(text(expected, "channel").as_str())
+        );
+        assert!((event.start_time - number(expected, "start_time")).abs() < 1e-9);
+        assert!((event.end_time - number(expected, "end_time")).abs() < 1e-9);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn deepgram_multichannel_answers_reach_the_source_on_their_channel() {
+    let replay = multichannel_replay();
+    with_session("deepgram-multichannel", |app, dir| {
+        receive(app, dir, &replay, SourceAttribution::default(), true);
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let finals: Vec<_> = events.iter().filter(|event| event.is_final).collect();
+        assert_finals_reached_their_sources(&replay, &finals);
+        // The interim that the microphone talked over stayed on its channel.
+        let interim = events
+            .iter()
+            .find(|event| !event.is_final)
+            .expect("zoom's interim");
+        assert_eq!(interim.source_id, "zoom");
+        assert_eq!(interim.text, "we should ship");
+        assert_eq!(
+            interim.channel.as_deref(),
+            Some("ch1/2:app_process_derived")
+        );
+
+        // Both channels' provider speaker 0: two speakers, not one.
+        let speaker = |source_id: &str| {
+            finals
+                .iter()
+                .find(|event| event.source_id == source_id)
+                .and_then(|event| event.speaker_id.clone())
+                .unwrap_or_else(|| panic!("provider speaker of {source_id}"))
+        };
+        assert_ne!(speaker("mic"), speaker("zoom"));
+        let label = |source_id: &str| {
+            finals
+                .iter()
+                .find(|event| event.source_id == source_id)
+                .and_then(|event| event.speaker_label.clone())
+        };
+        assert_ne!(label("mic"), label("zoom"));
+
+        // The session's speaker revisions carry the channel map: it reads
+        // back from them exactly, with no other record of it.
+        let timeline = app.speaker_timeline.lock().unwrap();
+        assert_eq!(timeline.latest_spans.len(), 2);
+        for span in &timeline.latest_spans {
+            assert_eq!(span.provider, "deepgram");
+            assert_eq!(Some(&span.timeline_id), span.source_id.as_ref());
+        }
+        let persisted = ChannelMap::from_persisted(timeline.latest_spans.iter().map(|span| {
+            (
+                span.source_id.as_deref().expect("source"),
+                span.channel.as_deref().expect("channel label"),
+            )
+        }));
+        assert_eq!(persisted.as_ref(), Some(&replay.map));
+        let clusters: Vec<_> = timeline
+            .latest_spans
+            .iter()
+            .map(|span| ClusterRef::origin(span).expect("cluster"))
+            .collect();
+        assert_ne!(clusters[0], clusters[1]);
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn source_only_over_multichannel_attributes_each_channel_to_its_source() {
+    let replay = multichannel_replay();
+    with_session("deepgram-multichannel-source-only", |app, dir| {
+        let attribution = SourceAttribution::with_sources(
+            replay
+                .map
+                .entries()
+                .iter()
+                .map(|entry| (entry.source_id.clone(), entry.provenance)),
+        );
+        receive(app, dir, &replay, attribution, false);
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let finals: Vec<_> = events.iter().filter(|event| event.is_final).collect();
+        assert_finals_reached_their_sources(&replay, &finals);
+
+        let timeline = app.speaker_timeline.lock().unwrap();
+        assert_eq!(timeline.latest_spans.len(), 2);
+        let span = |source_id: &str| {
+            timeline
+                .latest_spans
+                .iter()
+                .find(|span| span.source_id.as_deref() == Some(source_id))
+                .unwrap_or_else(|| panic!("span of {source_id}"))
+        };
+        let (mic, zoom) = (span("mic"), span("zoom"));
+        // The words carried a provider speaker; the lane is the speaker.
+        assert_eq!(mic.provider, SOURCE_TOPOLOGY_PROVIDER);
+        assert_eq!(zoom.provider, SOURCE_TOPOLOGY_PROVIDER);
+        assert_eq!(mic.speaker_id.as_deref(), Some("source-topology:6d6963"));
+        assert_eq!(zoom.speaker_id.as_deref(), Some("source-topology:7a6f6f6d"));
+        assert_eq!(mic.speaker_label.as_deref(), Some("Local input [6d6963]"));
+        assert_eq!(
+            zoom.speaker_label.as_deref(),
+            Some("Remote app audio [7a6f6f6d]")
+        );
+        // The channel label, which names the provenance too, is kept.
+        assert_eq!(mic.channel.as_deref(), Some("ch0/2:physical"));
+        assert_eq!(zoom.channel.as_deref(), Some("ch1/2:app_process_derived"));
+        assert_eq!(mic.span_id, "source_topology:mic:400-1800");
+        assert_eq!(zoom.span_id, "source_topology:zoom:0-2000");
+        assert!(mic.start_time < zoom.end_time && zoom.start_time < mic.end_time);
+    });
+}

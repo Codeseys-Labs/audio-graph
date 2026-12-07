@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "id": "mic_remote_overlap",
+  "description": "A headset microphone and a call application captured as two sources. The application is heard from 0 ms, the microphone joins at 64 ms, and both are heard at once until 192 ms. Each source stamps its chunks on its own capture clock (timestamp_ms); arrival_ms is when a chunk reaches the consumer.",
+  "sources": [
+    {
+      "source_id": "zoom",
+      "provenance": "AppProcessDerived"
+    },
+    {
+      "source_id": "mic",
+      "provenance": "Physical"
+    }
+  ],
+  "chunk_frames": 512,
+  "arrival": [
+    {
+      "arrival_ms": 0,
+      "source_id": "zoom",
+      "timestamp_ms": 1000,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 32,
+      "source_id": "zoom",
+      "timestamp_ms": 1032,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 64,
+      "source_id": "zoom",
+      "timestamp_ms": 1064,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 64,
+      "source_id": "mic",
+      "timestamp_ms": 5064,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 96,
+      "source_id": "zoom",
+      "timestamp_ms": 1096,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 96,
+      "source_id": "mic",
+      "timestamp_ms": 5096,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 128,
+      "source_id": "zoom",
+      "timestamp_ms": 1128,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 128,
+      "source_id": "mic",
+      "timestamp_ms": 5128,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 160,
+      "source_id": "zoom",
+      "timestamp_ms": 1160,
+      "sample": 0.25
+    },
+    {
+      "arrival_ms": 160,
+      "source_id": "mic",
+      "timestamp_ms": 5160,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 192,
+      "source_id": "mic",
+      "timestamp_ms": 5192,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 224,
+      "source_id": "mic",
+      "timestamp_ms": 5224,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 256,
+      "source_id": "mic",
+      "timestamp_ms": 5256,
+      "sample": -0.5
+    },
+    {
+      "arrival_ms": 288,
+      "source_id": "mic",
+      "timestamp_ms": 5288,
+      "sample": -0.5
+    }
+  ],
+  "transcripts": [
+    {
+      "source_id": "zoom",
+      "start_time": 0.0,
+      "end_time": 0.192,
+      "text": "can everyone see my screen"
+    },
+    {
+      "source_id": "mic",
+      "start_time": 0.064,
+      "end_time": 0.32,
+      "text": "yes it just came up"
+    }
+  ],
+  "expected_channel_map": [
+    {
+      "channel_index": 0,
+      "source_id": "mic",
+      "provenance": "Physical"
+    },
+    {
+      "channel_index": 1,
+      "source_id": "zoom",
+      "provenance": "AppProcessDerived"
+    }
+  ],
+  "expected_speakers": [
+    {
+      "source_id": "zoom",
+      "provider": "source_topology",
+      "speaker_id": "source-topology:7a6f6f6d",
+      "speaker_label": "Remote app audio [7a6f6f6d]",
+      "channel": "app_process_derived",
+      "span_id": "source_topology:zoom:0-192"
+    },
+    {
+      "source_id": "mic",
+      "provider": "source_topology",
+      "speaker_id": "source-topology:6d6963",
+      "speaker_label": "Local input [6d6963]",
+      "channel": "physical",
+      "span_id": "source_topology:mic:64-320"
+    }
+  ]
+}

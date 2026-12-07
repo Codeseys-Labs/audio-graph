@@ -101,7 +101,17 @@ export default function SttPanel() {
             >
               {t("settings.diarization.modes.hybrid")}
             </option>
+            {/* #703: needs no provider support and no model, so it is never
+                disabled. */}
+            <option value="source_only">
+              {t("settings.diarization.modes.source_only")}
+            </option>
           </select>
+          {diarizationMode === "source_only" && (
+            <p className="settings-hint">
+              {t("settings.diarization.sourceOnlyHint")}
+            </p>
+          )}
           {/* Cause-specific requirement lines (settings T3, audio-graph-9d2b):
               the disabled options above already show WHICH modes are
               unavailable (disable-with-reason, matching the maxSpeakers
@@ -184,6 +194,37 @@ export default function SttPanel() {
             />
             <p className="settings-hint">
               {t("settings.diarization.maxSpeakersHint")}
+            </p>
+          </div>
+          {/* #703: an opt-in. Only Deepgram's adapter is verified to keep
+              channels apart, so every other provider keeps the mixed stream
+              whatever is stored here. */}
+          <div className="settings-field">
+            <label htmlFor="diarization-source-channels">
+              <input
+                id="diarization-source-channels"
+                type="checkbox"
+                checked={
+                  state.diarizationAudioRouting === "source_mapped_multichannel"
+                }
+                disabled={state.asrType !== "deepgram"}
+                onChange={(e) =>
+                  dispatch(
+                    setField(
+                      "diarizationAudioRouting",
+                      e.target.checked
+                        ? "source_mapped_multichannel"
+                        : "mixed_mono",
+                    ),
+                  )
+                }
+              />
+              &nbsp;{t("settings.diarization.sourceChannels")}
+            </label>
+            <p className="settings-hint">
+              {state.asrType === "deepgram"
+                ? t("settings.diarization.sourceChannelsHint")
+                : t("settings.diarization.sourceChannelsUnavailable")}
             </p>
           </div>
         </AdvancedSettingsDisclosure>

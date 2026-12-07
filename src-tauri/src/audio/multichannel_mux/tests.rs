@@ -1,0 +1,967 @@
+use super::*;
+use crate::audio::pipeline::ProcessedAudioMetadata;
+use AudioChannelProvenanceKind::*;
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+fn chunk_of(source: &str, len: usize, sample: f32, at: Option<Duration>) -> ProcessedAudioChunk {
+    ProcessedAudioChunk {
+        source_id: source.into(),
+        data: vec![sample; len],
+        sample_rate: PROCESSED_AUDIO_SAMPLE_RATE_HZ,
+        num_frames: len,
+        timestamp: at,
+        metadata: ProcessedAudioMetadata::default(),
+    }
+}
+
+fn chunk(source: &str, sample: f32, at_ms: u64) -> ProcessedAudioChunk {
+    chunk_of(source, FRAME, sample, Some(ms(at_ms)))
+}
+
+fn mic_and_zoom() -> ChannelMap {
+    ChannelMap::from_lanes(
+        [
+            SourceLane::per_source("zoom", AppProcessDerived),
+            SourceLane::per_source("mic", Physical),
+        ],
+        2,
+    )
+    .expect("two verified lanes")
+}
+
+fn mux() -> SourceMappedMultichannelMux {
+    SourceMappedMultichannelMux::new(mic_and_zoom())
+}
+
+fn gap(missing_ms: u64, at_ms: u64) -> AudioSegmentBoundary {
+    AudioSegmentBoundary {
+        clock_generation: 0,
+        timestamp: Some(ms(at_ms)),
+        discontinuities: vec![AudioDiscontinuity::Gap {
+            missing_duration: ms(missing_ms),
+        }],
+        previous_input_rate_hz: Some(48_000),
+        discarded_input_frames: 0,
+        contributor_only: false,
+    }
+}
+
+// ── Channel map ─────────────────────────────────────────────────────────
+
+#[test]
+fn the_channel_map_is_the_same_whatever_order_the_sources_are_listed_in() {
+    let lanes = [
+        SourceLane::per_source("zoom", AppProcessDerived),
+        SourceLane::per_source("system", Mixed),
+        SourceLane::per_source("mic", Physical),
+        SourceLane::per_source("teams-lane", VirtualMeetingLane),
+    ];
+    let forward = ChannelMap::from_lanes(lanes.clone(), 20).unwrap();
+    let mut reversed = lanes.to_vec();
+    reversed.reverse();
+    let backward = ChannelMap::from_lanes(reversed, 20).unwrap();
+
+    assert_eq!(forward, backward);
+    assert_eq!(
+        forward
+            .entries()
+            .iter()
+            .map(|entry| (
+                entry.channel_index,
+                entry.source_id.as_str(),
+                entry.provenance
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, "mic", Physical),
+            (1, "teams-lane", VirtualMeetingLane),
+            (2, "zoom", AppProcessDerived),
+            (3, "system", Mixed),
+        ]
+    );
+    assert_eq!(forward.channel_count(), 4);
+    assert_eq!(forward.channel_of("zoom"), Some(2));
+    assert_eq!(forward.channel_of("someone-else"), None);
+    assert_eq!(forward.entry(4), None);
+}
+
+#[test]
+fn a_mixed_source_keeps_its_mixed_provenance_on_its_channel() {
+    let map = ChannelMap::from_lanes(
+        [
+            SourceLane::per_source("mic", Physical),
+            SourceLane::per_source("system", Mixed),
+        ],
+        2,
+    )
+    .unwrap();
+    let loopback = map.entry(1).unwrap();
+    assert_eq!(loopback.source_id, "system");
+    assert_eq!(loopback.provenance, Mixed);
+    assert_eq!(map.channel_label(1).as_deref(), Some("ch1/2:mixed"));
+}
+
+#[test]
+fn the_left_and_right_of_a_stereo_device_are_not_two_lanes() {
+    let stereo = |channel| SourceLane {
+        source_id: "usb-interface".into(),
+        provenance: Physical,
+        origin: SourceLaneOrigin::DeviceChannel { channel },
+    };
+    assert_eq!(
+        ChannelMap::from_lanes([stereo(0), stereo(1)], 2),
+        Err(ChannelMapError::RawDeviceChannel {
+            source_id: "usb-interface".into(),
+            channel: 0,
+        })
+    );
+    // Not even beside a real source.
+    assert!(matches!(
+        ChannelMap::from_lanes([SourceLane::per_source("mic", Physical), stereo(1)], 2),
+        Err(ChannelMapError::RawDeviceChannel { channel: 1, .. })
+    ));
+}
+
+#[test]
+fn unverified_lanes_are_refused() {
+    for provenance in [Unknown, GeneratedSourceSeparation] {
+        assert_eq!(
+            ChannelMap::from_lanes(
+                [
+                    SourceLane::per_source("mic", Physical),
+                    SourceLane::per_source("lane", provenance),
+                ],
+                2,
+            ),
+            Err(ChannelMapError::UnverifiedProvenance {
+                source_id: "lane".into(),
+                provenance,
+            })
+        );
+    }
+    assert_eq!(
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source(MIXED_SOURCE_ID, Mixed),
+            ],
+            2,
+        ),
+        Err(ChannelMapError::SyntheticMixedSource)
+    );
+    assert_eq!(
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source("", Physical),
+            ],
+            2,
+        ),
+        Err(ChannelMapError::EmptySourceId)
+    );
+}
+
+#[test]
+fn a_source_is_on_one_channel_only() {
+    assert_eq!(
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source("mic", Physical),
+            ],
+            2,
+        ),
+        Err(ChannelMapError::DuplicateSource {
+            source_id: "mic".into()
+        })
+    );
+    // The same source under two provenances is still the same source.
+    assert_eq!(
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source("zoom", AppProcessDerived),
+                SourceLane::per_source("mic", Mixed),
+            ],
+            3,
+        ),
+        Err(ChannelMapError::DuplicateSource {
+            source_id: "mic".into()
+        })
+    );
+}
+
+#[test]
+fn the_lane_count_must_fit_the_provider() {
+    assert_eq!(
+        ChannelMap::from_lanes([SourceLane::per_source("mic", Physical)], 2),
+        Err(ChannelMapError::TooFewLanes { lanes: 1 })
+    );
+    assert_eq!(
+        ChannelMap::from_lanes(std::iter::empty(), 2),
+        Err(ChannelMapError::TooFewLanes { lanes: 0 })
+    );
+    assert_eq!(
+        ChannelMap::from_lanes(
+            [
+                SourceLane::per_source("mic", Physical),
+                SourceLane::per_source("zoom", AppProcessDerived),
+                SourceLane::per_source("system", Mixed),
+            ],
+            2,
+        ),
+        Err(ChannelMapError::TooManyLanes {
+            lanes: 3,
+            max_channels: 2
+        })
+    );
+}
+
+#[test]
+fn a_channel_map_error_names_no_source() {
+    let error = ChannelMap::from_lanes(
+        [
+            SourceLane::per_source("mic", Physical),
+            SourceLane::per_source("private-device-name", Unknown),
+        ],
+        2,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "unverified lane (unknown)");
+}
+
+#[test]
+fn the_channel_map_serializes_as_a_list_of_entries() {
+    let map = mic_and_zoom();
+    let json = serde_json::to_value(&map).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([
+            {"channel_index": 0, "source_id": "mic", "provenance": "Physical"},
+            {"channel_index": 1, "source_id": "zoom", "provenance": "AppProcessDerived"},
+        ])
+    );
+    assert_eq!(serde_json::from_value::<ChannelMap>(json).unwrap(), map);
+}
+
+#[test]
+fn channel_labels_persist_the_map() {
+    let map = mic_and_zoom();
+    assert_eq!(map.channel_label(0).as_deref(), Some("ch0/2:physical"));
+    assert_eq!(
+        map.channel_label(1).as_deref(),
+        Some("ch1/2:app_process_derived")
+    );
+    assert_eq!(map.channel_label(2), None);
+    assert_eq!(
+        parse_channel_label("ch1/2:app_process_derived"),
+        Some((1, 2, AppProcessDerived))
+    );
+    for malformed in [
+        "",
+        "physical",
+        "ch2/2:physical",
+        "ch0/2:left",
+        "chx/2:mixed",
+    ] {
+        assert_eq!(parse_channel_label(malformed), None, "{malformed}");
+    }
+
+    // What a session's revisions carry is enough to read its map back,
+    // however many revisions each channel has and in whatever order.
+    let persisted = [
+        ("zoom", "ch1/2:app_process_derived"),
+        ("mic", "ch0/2:physical"),
+        ("zoom", "ch1/2:app_process_derived"),
+    ];
+    assert_eq!(ChannelMap::from_persisted(persisted), Some(map));
+
+    // An incomplete or contradictory record is not a map.
+    assert_eq!(
+        ChannelMap::from_persisted([("mic", "ch0/2:physical")]),
+        None
+    );
+    assert_eq!(
+        ChannelMap::from_persisted([("mic", "ch0/2:physical"), ("zoom", "ch0/2:physical")]),
+        None
+    );
+    assert_eq!(
+        ChannelMap::from_persisted([("mic", "ch0/2:physical"), ("mic", "ch1/2:physical")]),
+        None
+    );
+    assert_eq!(
+        ChannelMap::from_persisted([("mic", "ch0/2:physical"), ("zoom", "ch1/3:mixed")]),
+        None
+    );
+    assert_eq!(ChannelMap::from_persisted(std::iter::empty()), None);
+}
+
+// ── Interleaving and alignment ──────────────────────────────────────────
+
+#[test]
+fn simultaneous_lanes_are_interleaved_sample_for_sample() {
+    let mut mux = mux();
+    let mut mic = chunk("mic", 0.0, 5_000);
+    let mut zoom = chunk("zoom", 0.0, 1_000);
+    for index in 0..FRAME {
+        mic.data[index] = index as f32 / FRAME as f32;
+        zoom.data[index] = -(index as f32) / FRAME as f32;
+    }
+    assert_eq!(mux.ingest(&zoom), IngestOutcome::Accepted);
+    assert_eq!(mux.pop_frame(Pop::Aligned), None, "the mic is waited for");
+    assert_eq!(mux.ingest(&mic), IngestOutcome::Accepted);
+
+    let out = mux
+        .pop_frame(Pop::Aligned)
+        .expect("both lanes have a frame");
+    assert_eq!(out.channels, 2);
+    assert_eq!(out.sample_rate, 16_000);
+    assert_eq!(out.num_frames, FRAME);
+    assert_eq!(out.data.len(), FRAME * 2);
+    assert_eq!(out.frame_index, 0);
+    for index in 0..FRAME {
+        assert_eq!(out.data[index * 2], mic.data[index], "mic is channel 0");
+        assert_eq!(
+            out.data[index * 2 + 1],
+            zoom.data[index],
+            "zoom is channel 1"
+        );
+    }
+    assert_eq!(out.channel(0), mic.data);
+    assert_eq!(out.channel(1), zoom.data);
+    assert!(out.channel(2).is_empty());
+    assert!(out.discontinuities.is_empty());
+    assert_eq!(mux.pop_frame(Pop::Aligned), None);
+    assert!(!mux.has_buffered());
+}
+
+#[test]
+fn each_channel_keeps_its_own_capture_timestamp() {
+    let mut mux = mux();
+    // Two capture clocks that have nothing to do with each other.
+    mux.ingest(&chunk("zoom", 0.25, 1_000));
+    mux.ingest(&chunk("mic", -0.5, 5_000));
+    mux.ingest(&chunk("zoom", 0.25, 1_032));
+    mux.ingest(&chunk("mic", -0.5, 5_032));
+
+    let first = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(
+        first.channel_timestamps,
+        vec![Some(ms(5_000)), Some(ms(1_000))]
+    );
+    assert_eq!(first.timestamp, Some(ms(5_000)), "the lowest channel's");
+    let second = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(
+        second.channel_timestamps,
+        vec![Some(ms(5_032)), Some(ms(1_032))]
+    );
+    assert_eq!(second.frame_index, FRAME as u64);
+}
+
+#[test]
+fn timestamps_follow_the_samples_when_chunks_do_not_fall_on_frames() {
+    let mut mux = mux();
+    // 300 + 724 samples of the mic are two frames; the second frame starts
+    // 212 samples into the second chunk.
+    mux.ingest(&chunk_of("mic", 300, 0.1, Some(ms(2_000))));
+    mux.ingest(&chunk_of(
+        "mic",
+        724,
+        0.2,
+        Some(ms(2_000) + frames_duration(300)),
+    ));
+    mux.ingest(&chunk("zoom", 0.3, 0));
+    mux.ingest(&chunk("zoom", 0.3, 32));
+
+    let first = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(first.channel_timestamps[0], Some(ms(2_000)));
+    assert_eq!(first.channel(0)[299], 0.1);
+    assert_eq!(first.channel(0)[300], 0.2);
+    let second = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(second.channel_timestamps[0], Some(ms(2_032)));
+}
+
+#[test]
+fn a_lane_with_no_timestamps_has_none_and_does_not_borrow_another() {
+    let mut mux = mux();
+    mux.ingest(&chunk_of("mic", FRAME, 0.1, None));
+    mux.ingest(&chunk("zoom", 0.2, 700));
+    let out = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(out.channel_timestamps, vec![None, Some(ms(700))]);
+    assert_eq!(out.timestamp, Some(ms(700)));
+}
+
+#[test]
+fn a_lane_that_stops_is_silence_on_its_channel_and_is_not_waited_for_again() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    mux.ingest(&chunk("zoom", 0.25, 0));
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // Zoom goes quiet. The mic's next frame waits for it once...
+    mux.ingest(&chunk("mic", 0.5, 32));
+    assert_eq!(mux.pop_frame(Pop::Aligned), None);
+    let flushed = mux.pop_frame(Pop::Flush).expect("the flush releases it");
+    assert_eq!(flushed.channel(0), vec![0.5; FRAME]);
+    assert_eq!(flushed.channel(1), vec![0.0; FRAME]);
+    assert_eq!(flushed.channel_timestamps, vec![Some(ms(32)), None]);
+
+    // ...and after that leaves as it arrives.
+    mux.ingest(&chunk("mic", 0.5, 64));
+    let next = mux.pop_frame(Pop::Aligned).expect("zoom is not waited for");
+    assert_eq!(next.channel(1), vec![0.0; FRAME]);
+
+    // Zoom is back: it is waited for again, and its audio follows its silence.
+    mux.ingest(&chunk("zoom", 0.25, 96));
+    mux.ingest(&chunk("mic", 0.5, 96));
+    let back = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(back.channel(1), vec![0.25; FRAME]);
+    assert_eq!(back.frame_index, 3 * FRAME as u64);
+    mux.ingest(&chunk("mic", 0.5, 128));
+    assert_eq!(
+        mux.pop_frame(Pop::Aligned),
+        None,
+        "zoom is waited for again"
+    );
+
+    let stats = mux.stats();
+    assert_eq!(stats.lanes[1].padded_frames, 2 * FRAME as u64);
+    assert_eq!(stats.lanes[0].padded_frames, 0);
+    assert_eq!(stats.emitted_frames, 4 * FRAME as u64);
+}
+
+#[test]
+fn a_lane_that_joins_late_starts_beside_the_audio_that_arrived_with_it() {
+    let mut mux = mux();
+    // Zoom has been heard for three chunks when the mic's first one arrives.
+    mux.ingest(&chunk("zoom", 0.25, 1_000));
+    mux.ingest(&chunk("zoom", 0.25, 1_032));
+    mux.ingest(&chunk("zoom", 0.25, 1_064));
+    mux.ingest(&chunk("mic", -0.5, 5_064));
+
+    let frames: Vec<_> = std::iter::from_fn(|| mux.pop_frame(Pop::Aligned)).collect();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].channel(0), vec![0.0; FRAME]);
+    assert_eq!(frames[1].channel(0), vec![0.0; FRAME]);
+    assert_eq!(frames[2].channel(0), vec![-0.5; FRAME]);
+    assert_eq!(frames[2].channel(1), vec![0.25; FRAME]);
+    // The lead-in is silence, not audio: it has no capture position.
+    assert_eq!(frames[0].channel_timestamps, vec![None, Some(ms(1_000))]);
+    assert_eq!(
+        frames[2].channel_timestamps,
+        vec![Some(ms(5_064)), Some(ms(1_064))]
+    );
+    assert_eq!(mux.stats().lanes[0].lead_in_frames, 2 * FRAME as u64);
+    assert_eq!(mux.stats().lanes[0].padded_frames, 0);
+}
+
+// ── Discontinuities ─────────────────────────────────────────────────────
+
+#[test]
+fn a_reported_gap_is_silence_on_its_channel_and_is_delivered_once() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    mux.ingest(&chunk("zoom", 0.25, 0));
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // The mic lost 64 ms; zoom kept going and both are read together.
+    let mut after_gap = chunk("mic", 0.7, 96);
+    let boundary = gap(64, 96);
+    after_gap.metadata.boundaries = vec![boundary.clone()];
+    mux.ingest(&after_gap);
+    for at in [32, 64, 96] {
+        mux.ingest(&chunk("zoom", 0.25, at));
+    }
+
+    let frames: Vec<_> = std::iter::from_fn(|| mux.pop_frame(Pop::Aligned)).collect();
+    assert_eq!(frames.len(), 3);
+    // Two frames of silence stand where the mic's audio is missing, on the
+    // mic's clock where the hole began...
+    assert_eq!(frames[0].channel(0), vec![0.0; FRAME]);
+    assert_eq!(frames[0].channel_timestamps[0], Some(ms(32)));
+    assert_eq!(frames[1].channel(0), vec![0.0; FRAME]);
+    assert!(frames[0].discontinuities.is_empty());
+    assert!(frames[1].discontinuities.is_empty());
+    // ...and its audio after the hole is beside the zoom audio of that time.
+    assert_eq!(frames[2].channel(0), vec![0.7; FRAME]);
+    assert_eq!(
+        frames[2].channel_timestamps,
+        vec![Some(ms(96)), Some(ms(96))]
+    );
+    assert_eq!(
+        frames[2].discontinuities,
+        vec![ChannelDiscontinuity {
+            channel_index: 0,
+            frame_offset: 0,
+            boundary,
+        }]
+    );
+    assert_eq!(mux.stats().lanes[0].gap_filled_frames, 2 * FRAME as u64);
+
+    // Delivered once.
+    mux.ingest(&chunk("mic", 0.7, 128));
+    mux.ingest(&chunk("zoom", 0.25, 128));
+    assert!(
+        mux.pop_frame(Pop::Aligned)
+            .unwrap()
+            .discontinuities
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_hole_the_timestamps_show_is_reported_as_a_gap() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 1_000));
+    mux.ingest(&chunk("zoom", 0.25, 0));
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // Three chunks of the mic never reached the mux and no boundary says so.
+    mux.ingest(&chunk("mic", 0.7, 1_128));
+    for at in [32, 64, 96, 128] {
+        mux.ingest(&chunk("zoom", 0.25, at));
+    }
+    let frames: Vec<_> = std::iter::from_fn(|| mux.pop_frame(Pop::Aligned)).collect();
+    assert_eq!(frames.len(), 4);
+    for frame in &frames[..3] {
+        assert_eq!(frame.channel(0), vec![0.0; FRAME]);
+    }
+    assert_eq!(frames[3].channel(0), vec![0.7; FRAME]);
+    assert_eq!(
+        frames[3].discontinuities,
+        vec![ChannelDiscontinuity {
+            channel_index: 0,
+            frame_offset: 0,
+            boundary: AudioSegmentBoundary {
+                clock_generation: 0,
+                timestamp: Some(ms(1_128)),
+                discontinuities: vec![AudioDiscontinuity::Gap {
+                    missing_duration: ms(96),
+                }],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            },
+        }]
+    );
+
+    // Jitter inside the pipeline's own allowance is not a gap.
+    mux.ingest(&chunk_of(
+        "mic",
+        FRAME,
+        0.7,
+        Some(Duration::from_micros(1_161_500)),
+    ));
+    mux.ingest(&chunk("zoom", 0.25, 160));
+    assert!(
+        mux.pop_frame(Pop::Aligned)
+            .unwrap()
+            .discontinuities
+            .is_empty()
+    );
+    assert_eq!(mux.stats().lanes[0].gap_filled_frames, 3 * FRAME as u64);
+}
+
+#[test]
+fn silence_already_given_to_a_late_lane_counts_towards_its_hole() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    mux.ingest(&chunk("zoom", 0.25, 0));
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // The mic stalls. Zoom's next two frames leave without it.
+    mux.ingest(&chunk("zoom", 0.25, 32));
+    mux.ingest(&chunk("zoom", 0.25, 64));
+    assert!(mux.pop_frame(Pop::Flush).is_some());
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // It resumes, and its timestamps say it lost exactly those 64 ms: the
+    // padding was the hole, so nothing more is inserted and nothing is skew.
+    let mut resumed = chunk("mic", 0.7, 96);
+    resumed.metadata.boundaries = vec![gap(64, 96)];
+    mux.ingest(&resumed);
+    mux.ingest(&chunk("zoom", 0.25, 96));
+    let frame = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(frame.channel(0), vec![0.7; FRAME]);
+    assert_eq!(frame.frame_index, 3 * FRAME as u64);
+    assert_eq!(frame.discontinuities.len(), 1);
+
+    let mic = mux.stats().lanes[0];
+    assert_eq!(mic.padded_frames, 2 * FRAME as u64);
+    assert_eq!(mic.gap_filled_frames, 0);
+    assert_eq!(mic.skew_frames, 0);
+}
+
+#[test]
+fn padding_the_timestamps_do_not_account_for_is_counted_as_skew() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    mux.ingest(&chunk("zoom", 0.25, 0));
+    assert!(mux.pop_frame(Pop::Aligned).is_some());
+
+    // The mic's chunk is only late: its clock shows no hole.
+    mux.ingest(&chunk("zoom", 0.25, 32));
+    assert!(mux.pop_frame(Pop::Flush).is_some());
+    mux.ingest(&chunk("mic", 0.5, 32));
+
+    let mic = mux.stats().lanes[0];
+    assert_eq!(mic.padded_frames, FRAME as u64);
+    assert_eq!(mic.skew_frames, FRAME as u64);
+    assert_eq!(mic.gap_filled_frames, 0);
+}
+
+#[test]
+fn a_clock_change_is_delivered_at_the_sample_it_precedes() {
+    let mut mux = mux();
+    // The mic's chunks are 300 samples, so the change falls inside a frame.
+    mux.ingest(&chunk_of("mic", 300, 0.1, Some(ms(9_000))));
+    let reset = AudioSegmentBoundary {
+        clock_generation: 1,
+        timestamp: Some(ms(50)),
+        discontinuities: vec![AudioDiscontinuity::ClockReset {
+            previous_expected: ms(9_018),
+            observed: ms(50),
+        }],
+        previous_input_rate_hz: None,
+        discarded_input_frames: 0,
+        contributor_only: false,
+    };
+    let mut restarted = chunk_of("mic", 300, 0.2, Some(ms(50)));
+    restarted.metadata.clock_generation = 1;
+    restarted.metadata.boundaries = vec![reset.clone()];
+    mux.ingest(&restarted);
+    mux.ingest(&chunk("zoom", 0.3, 0));
+
+    let frame = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(
+        frame.discontinuities,
+        vec![ChannelDiscontinuity {
+            channel_index: 0,
+            frame_offset: 300,
+            boundary: reset,
+        }]
+    );
+    // No silence is invented across a clock change: its length is not known.
+    assert_eq!(frame.channel(0)[299], 0.1);
+    assert_eq!(frame.channel(0)[300], 0.2);
+    assert_eq!(mux.stats().lanes[0].gap_filled_frames, 0);
+}
+
+#[test]
+fn a_clock_change_whose_boundary_never_arrived_is_still_reported() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.1, 9_000));
+    let mut restarted = chunk("mic", 0.2, 50);
+    restarted.metadata.clock_generation = 4;
+    mux.ingest(&restarted);
+    for at in [0, 32] {
+        mux.ingest(&chunk("zoom", 0.3, at));
+    }
+    assert!(
+        mux.pop_frame(Pop::Aligned)
+            .unwrap()
+            .discontinuities
+            .is_empty()
+    );
+    let second = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(second.channel_timestamps[0], Some(ms(50)));
+    assert_eq!(
+        second.discontinuities,
+        vec![ChannelDiscontinuity {
+            channel_index: 0,
+            frame_offset: 0,
+            boundary: AudioSegmentBoundary {
+                clock_generation: 4,
+                timestamp: Some(ms(50)),
+                discontinuities: vec![AudioDiscontinuity::ClockReset {
+                    previous_expected: ms(9_032),
+                    observed: ms(50),
+                }],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            },
+        }]
+    );
+}
+
+#[test]
+fn boundaries_of_a_chunk_with_no_audio_wait_for_the_next_audio() {
+    let mut mux = mux();
+    let boundary = gap(0, 10);
+    let mut empty = chunk_of("mic", 0, 0.0, Some(ms(10)));
+    empty.metadata.boundaries = vec![boundary.clone()];
+    assert_eq!(mux.ingest(&empty), IngestOutcome::Accepted);
+    assert!(!mux.has_buffered());
+
+    mux.ingest(&chunk("mic", 0.1, 10));
+    mux.ingest(&chunk("zoom", 0.3, 0));
+    let frame = mux.pop_frame(Pop::Aligned).unwrap();
+    assert_eq!(frame.discontinuities.len(), 1);
+    assert_eq!(frame.discontinuities[0].boundary, boundary);
+}
+
+#[test]
+fn an_overfull_lane_discards_its_oldest_audio_and_reports_the_gap() {
+    let mut mux = mux();
+    // Zoom never arrives and nothing flushes: the mic backs up past the cap.
+    let chunks = MAX_BUFFERED_FRAMES / FRAME + 2;
+    for index in 0..chunks {
+        mux.ingest(&chunk("mic", index as f32 / 100.0, index as u64 * 32));
+    }
+    // What is over the cap is discarded, oldest first.
+    let discarded = chunks * FRAME - MAX_BUFFERED_FRAMES;
+    assert!(discarded > 0 && discarded <= 2 * FRAME);
+    let stats = mux.stats();
+    assert_eq!(stats.lanes[0].discarded_frames, discarded as u64);
+
+    let frame = mux.pop_frame(Pop::Flush).unwrap();
+    // The frame starts at the first sample that was kept, at that sample's
+    // place on the mic's clock, and says how much went missing before it.
+    let kept_from = |sample: usize| (sample / FRAME) as f32 / 100.0;
+    assert_eq!(frame.channel(0)[0], kept_from(discarded));
+    assert_eq!(
+        frame.channel(0)[FRAME - 1],
+        kept_from(discarded + FRAME - 1)
+    );
+    assert_eq!(
+        frame.channel_timestamps[0],
+        Some(frames_duration(discarded as u64))
+    );
+    assert_eq!(frame.discontinuities.len(), 1);
+    assert_eq!(frame.discontinuities[0].frame_offset, 0);
+    assert_eq!(
+        frame.discontinuities[0].boundary.discontinuities,
+        vec![AudioDiscontinuity::Gap {
+            missing_duration: frames_duration(discarded as u64),
+        }]
+    );
+}
+
+// ── Refusals ────────────────────────────────────────────────────────────
+
+#[test]
+fn audio_of_a_source_that_is_on_no_channel_is_refused() {
+    let mut mux = mux();
+    assert_eq!(
+        mux.ingest(&chunk("another-app", 0.9, 0)),
+        IngestOutcome::RejectedUnmapped
+    );
+    // The mixer's stream is not a source either.
+    assert_eq!(
+        mux.ingest(&chunk(MIXED_SOURCE_ID, 0.9, 0)),
+        IngestOutcome::RejectedUnmapped
+    );
+    assert!(!mux.has_buffered());
+    assert_eq!(mux.stats().rejected_unmapped_chunks, 2);
+
+    mux.ingest(&chunk("mic", 0.1, 0));
+    mux.ingest(&chunk("zoom", 0.2, 0));
+    let frame = mux.pop_frame(Pop::Aligned).unwrap();
+    assert!(frame.data.iter().all(|sample| *sample != 0.9));
+}
+
+#[test]
+fn audio_that_is_not_bus_pcm_is_refused() {
+    let mut mux = mux();
+    let mut wrong_rate = chunk("mic", 0.1, 0);
+    wrong_rate.sample_rate = 48_000;
+    assert_eq!(mux.ingest(&wrong_rate), IngestOutcome::RejectedFormat);
+
+    // Interleaved stereo passed off as a mono chunk: twice the samples.
+    let mut stereo = chunk("mic", 0.1, 0);
+    stereo.data = vec![0.1; FRAME * 2];
+    assert_eq!(mux.ingest(&stereo), IngestOutcome::RejectedFormat);
+
+    let mut not_finite = chunk("mic", 0.1, 0);
+    not_finite.data[3] = f32::NAN;
+    assert_eq!(mux.ingest(&not_finite), IngestOutcome::RejectedFormat);
+
+    assert!(!mux.has_buffered());
+    assert_eq!(mux.stats().rejected_format_chunks, 3);
+}
+
+#[test]
+fn draining_flushes_every_lane_padded_to_the_longest() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    mux.ingest(&chunk_of("mic", 100, 0.5, Some(ms(32))));
+    mux.ingest(&chunk_of("zoom", 40, 0.25, Some(ms(0))));
+
+    // Zoom's first 40 samples arrived with the mic's latest, so that is where
+    // they are: at the end, behind silence, not under the mic's oldest audio.
+    let drained = mux.drain();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].num_frames, FRAME);
+    assert_eq!(drained[0].channel(0), vec![0.5; FRAME]);
+    assert_eq!(drained[0].channel(1), vec![0.0; FRAME]);
+    assert_eq!(drained[1].num_frames, 100);
+    assert_eq!(drained[1].data.len(), 200);
+    assert_eq!(drained[1].channel(0), vec![0.5; 100]);
+    assert_eq!(drained[1].channel(1)[..60], [0.0; 60]);
+    assert_eq!(drained[1].channel(1)[60..], [0.25; 40]);
+    assert!(!mux.has_buffered());
+    assert!(mux.drain().is_empty());
+}
+
+// ── Pump ────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_pump_waits_once_for_a_missing_lane_and_flushes_a_quiet_remainder() {
+    let mut pump = MuxPump::new(mic_and_zoom(), ms(80));
+    let start = Instant::now();
+    let mut out = Vec::new();
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.push(chunk);
+        true
+    };
+
+    pump.mux.ingest(&chunk("mic", 0.5, 0));
+    assert!(pump.pump(start, &mut emit));
+    pump.mux.ingest(&chunk("mic", 0.5, 32));
+    assert!(pump.pump(start + ms(79), &mut emit));
+    pump.mux.ingest(&chunk_of("mic", 100, 0.5, Some(ms(64))));
+    assert!(pump.pump(start + ms(80), &mut emit));
+    // Both full frames left; the 100-sample remainder stays for more audio.
+    assert!(pump.pump(start + ms(81), &mut emit));
+    assert!(pump.pump(start + ms(161), &mut emit));
+
+    assert_eq!(
+        out.iter().map(|chunk| chunk.num_frames).collect::<Vec<_>>(),
+        vec![FRAME, FRAME, 100]
+    );
+    assert!(
+        out.iter()
+            .all(|chunk| chunk.channel(1).iter().all(|sample| *sample == 0.0))
+    );
+}
+
+#[test]
+fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let is_transcribing = Arc::new(AtomicBool::new(true));
+    let out = spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom());
+
+    for index in 0..4u64 {
+        tx.send(chunk("zoom", 0.25, index * 32)).unwrap();
+        tx.send(chunk("mic", -0.5, 9_000 + index * 32)).unwrap();
+    }
+    tx.send(chunk("someone-else", 0.9, 0)).unwrap();
+    tx.send(chunk_of("mic", 100, -0.5, Some(ms(9_128))))
+        .unwrap();
+    drop(tx);
+
+    let chunks: Vec<_> = out.iter().collect();
+    let mic: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(0)).collect();
+    let zoom: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(1)).collect();
+    assert_eq!(mic, vec![-0.5; 4 * FRAME + 100]);
+    assert_eq!(zoom[..4 * FRAME], vec![0.25; 4 * FRAME]);
+    assert_eq!(zoom[4 * FRAME..], vec![0.0; 100]);
+    assert!(chunks.iter().all(|chunk| chunk.channels == 2));
+    is_transcribing.store(false, Ordering::Relaxed);
+}
+
+// ── Replay fixture ──────────────────────────────────────────────────────
+
+#[derive(serde::Deserialize)]
+struct OverlapFixture {
+    schema_version: u32,
+    sources: Vec<FixtureSource>,
+    chunk_frames: usize,
+    arrival: Vec<FixtureChunk>,
+    expected_channel_map: ChannelMap,
+}
+
+#[derive(serde::Deserialize)]
+struct FixtureSource {
+    source_id: String,
+    provenance: AudioChannelProvenanceKind,
+}
+
+#[derive(serde::Deserialize)]
+struct FixtureChunk {
+    arrival_ms: u64,
+    source_id: String,
+    timestamp_ms: u64,
+    sample: f32,
+}
+
+fn overlap_fixture() -> OverlapFixture {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/source_topology/mic_remote_overlap.json");
+    let body = std::fs::read_to_string(&path).expect("overlap fixture");
+    let fixture: OverlapFixture = serde_json::from_str(&body).expect("overlap fixture parses");
+    assert_eq!(fixture.schema_version, 1);
+    assert_eq!(fixture.chunk_frames, FRAME);
+    fixture
+}
+
+#[test]
+fn replay_simultaneous_mic_and_remote_stay_on_their_own_channels() {
+    let fixture = overlap_fixture();
+    let map = ChannelMap::from_lanes(
+        fixture
+            .sources
+            .iter()
+            .map(|source| SourceLane::per_source(source.source_id.clone(), source.provenance)),
+        20,
+    )
+    .expect("the fixture's sources are verified lanes");
+    assert_eq!(map, fixture.expected_channel_map);
+    let mic_channel = map.channel_of("mic").unwrap();
+    let zoom_channel = map.channel_of("zoom").unwrap();
+
+    let mut pump = MuxPump::new(map, FLUSH_AFTER);
+    let start = Instant::now();
+    let mut out = Vec::new();
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.push(chunk);
+        true
+    };
+    let mut index = 0;
+    while index < fixture.arrival.len() {
+        let now = fixture.arrival[index].arrival_ms;
+        while let Some(arrived) = fixture.arrival.get(index).filter(|c| c.arrival_ms == now) {
+            pump.mux.ingest(&chunk(
+                &arrived.source_id,
+                arrived.sample,
+                arrived.timestamp_ms,
+            ));
+            index += 1;
+        }
+        assert!(pump.pump(start + ms(now), &mut emit));
+    }
+    assert!(pump.drain(&mut emit));
+
+    // Ten 32 ms frames: the session's 320 ms, each lane where it was heard.
+    assert_eq!(out.len(), 10);
+    assert!(out.iter().all(|chunk| chunk.num_frames == FRAME));
+    let mic: Vec<f32> = out.iter().flat_map(|c| c.channel(mic_channel)).collect();
+    let zoom: Vec<f32> = out.iter().flat_map(|c| c.channel(zoom_channel)).collect();
+    let frames = |from_ms: usize, to_ms: usize| from_ms * 16..to_ms * 16;
+    assert!(mic[frames(0, 64)].iter().all(|s| *s == 0.0));
+    assert!(mic[frames(64, 320)].iter().all(|s| *s == -0.5));
+    assert!(zoom[frames(0, 192)].iter().all(|s| *s == 0.25));
+    assert!(zoom[frames(192, 320)].iter().all(|s| *s == 0.0));
+
+    // The overlap (64 ms to 192 ms) is both lanes at once, neither summed
+    // into the other.
+    for frame in &out[2..6] {
+        assert_eq!(frame.channel(mic_channel), vec![-0.5; FRAME]);
+        assert_eq!(frame.channel(zoom_channel), vec![0.25; FRAME]);
+    }
+    // Each lane's capture clock survives, per channel.
+    assert_eq!(
+        out[2].channel_timestamps,
+        vec![Some(ms(5_064)), Some(ms(1_064))]
+    );
+    assert_eq!(out[0].channel_timestamps, vec![None, Some(ms(1_000))]);
+    assert_eq!(out[9].channel_timestamps, vec![Some(ms(5_288)), None]);
+    assert!(out.iter().all(|chunk| chunk.discontinuities.is_empty()));
+    let stats = pump.mux.stats();
+    assert_eq!(stats.rejected_unmapped_chunks, 0);
+    assert_eq!(stats.lanes[usize::from(mic_channel)].skew_frames, 0);
+}

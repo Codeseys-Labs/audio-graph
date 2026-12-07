@@ -1044,6 +1044,91 @@ describe("useSettingsController — provider selection/config round-trip", () =>
     }
   });
 
+  // #703: `source_only` and the source-mapped multichannel opt-in are part
+  // of the diarization policy the backend reads; both must survive
+  // load → Save unchanged.
+  it("source_only and the source-channel opt-in survive a load → Save round trip", async () => {
+    useAudioGraphStore.setState({
+      settings: {
+        ...deepgramSettings(),
+        diarization: {
+          mode: "source_only",
+          speaker_count: "auto",
+          max_speakers: null,
+          audio_routing: "source_mapped_multichannel",
+        },
+      },
+    } as never);
+
+    const view = await mountDeepgramController("nova-3-medical");
+    await waitFor(() => {
+      expect(view.result.current.diarizationMode).toBe("source_only");
+    });
+    expect(view.result.current.state.diarizationAudioRouting).toBe(
+      "source_mapped_multichannel",
+    );
+    // Needs neither provider diarization nor a local model.
+    expect(view.result.current.diarizationUnavailableReason).toBeNull();
+
+    const saveSettings = useAudioGraphStore.getState()
+      .saveSettings as unknown as ReturnType<typeof vi.fn>;
+    await act(async () => {
+      await view.result.current.handleSave();
+    });
+    const saved = saveSettings.mock.calls[0][0] as AppSettings;
+    expect(saved.diarization).toEqual({
+      mode: "source_only",
+      speaker_count: "auto",
+      max_speakers: null,
+      audio_routing: "source_mapped_multichannel",
+    });
+  });
+
+  it("the default mixed-mono routing is not written, and an unknown value is not an opt-in", async () => {
+    useAudioGraphStore.setState({
+      settings: {
+        ...deepgramSettings(),
+        diarization: {
+          mode: "provider",
+          speaker_count: "auto",
+          max_speakers: null,
+          audio_routing: "stereo_left_right",
+        },
+      },
+    } as never);
+
+    const view = await mountDeepgramController("nova-3-medical");
+    expect(view.result.current.state.diarizationAudioRouting).toBe(
+      "mixed_mono",
+    );
+
+    const saveSettings = useAudioGraphStore.getState()
+      .saveSettings as unknown as ReturnType<typeof vi.fn>;
+    await act(async () => {
+      await view.result.current.handleSave();
+    });
+    const saved = saveSettings.mock.calls[0][0] as AppSettings;
+    expect(saved.diarization).toEqual({
+      mode: "provider",
+      speaker_count: "auto",
+      max_speakers: null,
+    });
+
+    // Opting in from the form writes the one opt-in value.
+    act(() => {
+      view.result.current.dispatch(
+        setField("diarizationAudioRouting", "source_mapped_multichannel"),
+      );
+    });
+    await act(async () => {
+      await view.result.current.handleSave();
+    });
+    const optedIn = saveSettings.mock.calls[1][0] as AppSettings;
+    expect(optedIn.diarization?.audio_routing).toBe(
+      "source_mapped_multichannel",
+    );
+  });
+
   it("save clamps out-of-range Deepgram tuning values into the wire domain", async () => {
     const view = await mountDeepgramController("nova-3-medical");
 

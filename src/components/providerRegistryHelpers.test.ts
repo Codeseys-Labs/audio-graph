@@ -84,9 +84,20 @@ describe("providerRegistryHelpers", () => {
     expect(
       PROVIDER_DESCRIPTORS.get("asr.deepgram")?.audio_input?.attribution,
     ).toMatchObject({
-      mode: "speaker",
-      max_channels: 1,
+      // #703: Deepgram's opt-in source-mapped multichannel. Mono stays the
+      // default, so source-native channels are accepted, not required.
+      mode: "speaker_and_channel",
+      max_channels: 20,
+      accepted_layouts: ["mono", "source_native"],
+      channel_label_semantics: "provider_channel_index",
       requires_source_native_channels: false,
+    });
+    expect(
+      PROVIDER_DESCRIPTORS.get("asr.assemblyai")?.audio_input?.attribution,
+    ).toMatchObject({
+      max_channels: 1,
+      accepted_layouts: ["mono"],
+      channel_label_semantics: "none",
     });
   });
 

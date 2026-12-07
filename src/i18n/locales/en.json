@@ -786,8 +786,13 @@
         "off": "Off",
         "provider": "Provider labels",
         "local": "Local timeline",
-        "hybrid": "Hybrid provider + local"
+        "hybrid": "Hybrid provider + local",
+        "source_only": "Capture sources (no speaker model)"
       },
+      "sourceOnlyHint": "Each transcript is labelled with the capture source it came from: your microphone, an app, or a mixed device. No speaker model or provider diarization runs, so several people on one source share that source's label.",
+      "sourceChannels": "Send each capture source to Deepgram on its own channel",
+      "sourceChannelsHint": "Keeps people who talk over each other on different sources apart. Needs two or more separately captured sources and a Nova model; otherwise the sources are mixed into one stream as usual. Deepgram bills multichannel audio per channel.",
+      "sourceChannelsUnavailable": "Only Deepgram streaming is verified to keep channels apart. Other providers receive the sources mixed into one stream.",
       "speakerCount": "Speaker count",
       "speakerCounts": {
         "auto": "Auto",

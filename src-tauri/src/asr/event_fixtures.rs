@@ -115,6 +115,15 @@ fn deepgram_server_event_fixture_replays_ordered_events() {
     run_fixture("deepgram/server_events.json");
 }
 
+/// #703: a `multichannel=true` stream answers each channel in messages of its
+/// own. Every transcript and turn of such a message is preceded by the
+/// `channel_scope` naming its channel; a message that names no channel of the
+/// stream is replayed with no marker, and so is attributed to no source.
+#[test]
+fn deepgram_multichannel_fixture_scopes_every_event_to_its_channel() {
+    run_fixture("deepgram/multichannel_overlap.json");
+}
+
 #[test]
 fn openai_realtime_server_event_fixture_replays_ordered_events() {
     run_fixture("openai_realtime/server_events.json");

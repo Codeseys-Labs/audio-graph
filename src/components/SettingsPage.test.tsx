@@ -733,7 +733,10 @@ describe("SettingsPage", () => {
     expect(deepgramCard).toHaveTextContent(
       /Resampling\s*No adapter resampling/i,
     );
-    expect(deepgramCard).toHaveTextContent(/Multichannel\s*No/i);
+    // #703: the mono default stays; source-mapped multichannel is an opt-in.
+    expect(deepgramCard).toHaveTextContent(
+      /Multichannel\s*Opt-in, up to 20 channels/i,
+    );
     expect(deepgramCard).toHaveTextContent(
       /Events\s*Transcript partial\/final\/turn events/i,
     );
@@ -4895,6 +4898,35 @@ describe("SettingsPage", () => {
     expect(
       screen.getByText(
         /hybrid needs both a diarization-capable asr provider and the local diarization model/i,
+      ),
+    ).toBeInTheDocument();
+
+    // #703 — "Capture sources" needs neither leg, so it is selectable here,
+    // where every other mode but Off is disabled, and it names what it does
+    // instead of a blocker.
+    const sourceOnly = screen.getByRole("option", {
+      name: /capture sources \(no speaker model\)/i,
+    });
+    expect(sourceOnly).not.toBeDisabled();
+    fireEvent.change(modeSelect, { target: { value: "source_only" } });
+    expect(modeSelect).toHaveValue("source_only");
+    expect(
+      screen.getByText(/labelled with the capture source it came from/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/hybrid needs both/i)).not.toBeInTheDocument();
+
+    // #703 — the source-channel opt-in is Deepgram's alone: with any other
+    // provider it is disabled and says which stream that provider gets.
+    const diarizationSection = settingsSectionForHeading(/^Diarization$/i);
+    const advanced = openSettingsAdvancedControls(diarizationSection);
+    const sourceChannels = within(advanced).getByLabelText(
+      /send each capture source to deepgram on its own channel/i,
+    );
+    expect(sourceChannels).toBeDisabled();
+    expect(sourceChannels).not.toBeChecked();
+    expect(
+      within(advanced).getByText(
+        /only deepgram streaming is verified to keep channels apart/i,
       ),
     ).toBeInTheDocument();
   });
