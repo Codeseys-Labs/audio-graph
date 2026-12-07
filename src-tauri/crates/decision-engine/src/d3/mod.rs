@@ -152,8 +152,8 @@ impl Loaded {
 
 /// FP32 wherever it is cheap; BF16 for the two larger sizes on CUDA (halves memory, about half the
 /// long-prompt time). candle's CPU matmul has no BF16 kernel, so CPU is always FP32.
-fn default_precision(checkpoint: &Checkpoint, provider: ExecutionProvider) -> Precision {
-    match (provider, checkpoint.id) {
+pub fn default_precision(checkpoint_id: &str, provider: ExecutionProvider) -> Precision {
+    match (provider, checkpoint_id) {
         (ExecutionProvider::Cuda, "d3-nano" | "d3-mini") => Precision::Bf16,
         _ => Precision::F32,
     }
@@ -163,6 +163,7 @@ pub struct D3Engine {
     checkpoint: &'static Checkpoint,
     directory: PathBuf,
     provider: ExecutionProvider,
+    workers: Option<Arc<rayon::ThreadPool>>,
     precision: Precision,
     model: Arc<Mutex<Option<Loaded>>>,
 }
@@ -174,8 +175,13 @@ impl D3Engine {
         checkpoint: &'static Checkpoint,
     ) -> Result<Self, DecisionError> {
         // candle has no DirectML/Vulkan backend: point at the GPU path that exists.
-        if matches!(config.execution_provider, ExecutionProvider::DirectMl) {
-            return Err(DecisionError::EngineUnavailable { feature: "cuda" });
+        if matches!(
+            config.execution_provider,
+            ExecutionProvider::DirectMl | ExecutionProvider::CoreMl
+        ) {
+            return Err(DecisionError::EngineUnavailable {
+                feature: "gpu-cuda or gpu-metal",
+            });
         }
         if !config.execution_provider.is_compiled() {
             return Err(DecisionError::EngineUnavailable {
@@ -185,8 +191,18 @@ impl D3Engine {
         Ok(Self {
             checkpoint,
             directory: config.models_dir.join(checkpoint.id),
+            workers: config
+                .cpu_threads
+                .map(|threads| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads.max(1))
+                        .build()
+                        .map(Arc::new)
+                        .map_err(|_| DecisionError::Internal)
+                })
+                .transpose()?,
             provider: config.execution_provider,
-            precision: default_precision(checkpoint, config.execution_provider),
+            precision: default_precision(checkpoint.id, config.execution_provider),
             model: Arc::new(Mutex::new(None)),
         })
     }
@@ -245,7 +261,8 @@ impl DecisionEngine for D3Engine {
         let model = Arc::clone(&self.model);
         let directory = self.directory.clone();
         let (provider, precision, checkpoint) = (self.provider, self.precision, self.checkpoint);
-        tokio::task::spawn_blocking(move || {
+        let workers = self.workers.clone();
+        let infer = move || {
             let mut slot = model.lock().map_err(|_| DecisionError::Internal)?;
             if slot.is_none() {
                 let device = qwen35::device_for(provider)?;
@@ -274,6 +291,10 @@ impl DecisionEngine for D3Engine {
                 engine_id: checkpoint.id.to_owned(),
                 model: checkpoint.repo.to_owned(),
             })
+        };
+        tokio::task::spawn_blocking(move || match workers {
+            Some(pool) => pool.install(infer),
+            None => infer(),
         })
         .await
         .map_err(|_| DecisionError::Internal)?

@@ -1837,8 +1837,42 @@ export interface AudioSettings {
   channels: number;
 }
 
+export type ComputeBackend =
+  | "auto"
+  | "cpu"
+  | "metal"
+  | "vulkan"
+  | "cuda"
+  | "direct_ml"
+  | "core_ml"
+  | "windows_ml";
+
+export type WorkloadKind =
+  | "vad"
+  | "stt_live"
+  | "stt_batch"
+  | "diarization_live"
+  | "diarization_refine"
+  | "llm"
+  | "decision"
+  | "embeddings"
+  | "tts";
+
+export interface LocalComputeSettings {
+  backend: ComputeBackend;
+  preferred_adapter_id: string | null;
+  adapter_index: number | null;
+  performance_tier: "low_power" | "balanced" | "max_performance";
+  max_vram_fraction: number;
+  vram_budget_mib: number | null;
+  max_cpu_threads: number | null;
+  allow_cuda_pack: boolean;
+  per_workload_override: Partial<Record<WorkloadKind, ComputeBackend>>;
+}
+
 /** Top-level application settings (matches Rust AppSettings) */
 export interface AppSettings {
+  local_compute?: LocalComputeSettings;
   self_display_name?: string | null;
   asr_provider: AsrProvider;
   whisper_model: string;

@@ -77,7 +77,7 @@ fn fitted_route(_: &DecisionRouteSettings) -> &'static DecisionRoute {
         digest_pin(
             &route_by_id("route.decision.d3_edge")
                 .unwrap()
-                .pin(&DecisionRouteSettings::default()),
+                .pin(&DecisionRouteSettings::default(), &Default::default()),
         )
     });
     static FIT: LazyLock<[CalibrationRecord; 1]> = LazyLock::new(|| {
@@ -141,7 +141,7 @@ fn table_egress_and_registry_boundaries_are_pinned() {
             route.engine.native()
         );
         if route.engine.native() {
-            let pin = route.pin(&DecisionRouteSettings::default());
+            let pin = route.pin(&DecisionRouteSettings::default(), &Default::default());
             assert_eq!(pin.revision.as_ref().unwrap().len(), 40);
             assert_eq!(pin.precision, "fp32");
             assert!(
@@ -217,6 +217,7 @@ async fn dispatch_outcomes_stamp_raw_calibrated_identity_usage_and_redacted_ledg
         let context = DispatchContext {
             session_id: "session-fixture",
             settings: &settings,
+            local_compute: &Default::default(),
             privacy: PrivacyMode::LocalOnly,
             models_dir: &dir,
             schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
@@ -307,6 +308,7 @@ async fn preflight_and_product_gate_refuse_before_engine_call() {
     let context = DispatchContext {
         session_id: "session-gates",
         settings: &settings,
+        local_compute: &Default::default(),
         privacy: PrivacyMode::LocalOnly,
         models_dir: &dir,
         schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
@@ -399,6 +401,7 @@ async fn normal_shadow_dispatch_admits_native_without_ui_promotion_and_never_gra
     let context = DispatchContext {
         session_id: "normal-shadow",
         settings: &settings,
+        local_compute: &Default::default(),
         privacy: PrivacyMode::LocalOnly,
         models_dir: &dir,
         schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
@@ -533,7 +536,7 @@ async fn non_live_assist_question_family_preserves_parameterized_schema_version(
         digest_pin(
             &route_by_id("route.decision.d3_edge")
                 .unwrap()
-                .pin(&DecisionRouteSettings::default()),
+                .pin(&DecisionRouteSettings::default(), &Default::default()),
         )
     });
     static FIT: LazyLock<[CalibrationRecord; 1]> = LazyLock::new(|| {
@@ -577,6 +580,7 @@ async fn non_live_assist_question_family_preserves_parameterized_schema_version(
     let context_v2 = DispatchContext {
         session_id: "session-speaker-identity",
         settings: &settings,
+        local_compute: &Default::default(),
         privacy: PrivacyMode::LocalOnly,
         models_dir: &dir,
         schema_version: SPEAKER_IDENTITY_SCHEMA_VERSION,
@@ -664,6 +668,7 @@ fn a_stored_decision_record_is_read_by_where_its_model_ran() {
     let context = DispatchContext {
         session_id: "session-stored-record",
         settings: &settings,
+        local_compute: &Default::default(),
         privacy: PrivacyMode::LocalOnly,
         models_dir: &dir,
         schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
@@ -759,6 +764,7 @@ fn a_stored_card_file_is_read_by_where_its_decision_model_ran_and_left_alone() {
     let context = DispatchContext {
         session_id,
         settings: &settings,
+        local_compute: &Default::default(),
         privacy: PrivacyMode::LocalOnly,
         models_dir: &dir,
         schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
@@ -901,7 +907,7 @@ fn a_local_http_model_is_recorded_by_its_display_name() {
             local_http_model: Some(configured.into()),
             ..Default::default()
         };
-        let pin = route.pin(&settings);
+        let pin = route.pin(&settings, &Default::default());
         let digest = digest_pin(&pin);
         let stored = route.stored_pin(pin, &settings);
 
@@ -909,6 +915,9 @@ fn a_local_http_model_is_recorded_by_its_display_name() {
         assert!(!stored.requested.contains(PATH_CANARY), "{configured}");
         assert!(!stored.requested.contains(SECRET_CANARY), "{configured}");
         // The digest calibrations are keyed on is of the pin as configured.
-        assert_eq!(digest, digest_pin(&route.pin(&settings)));
+        assert_eq!(
+            digest,
+            digest_pin(&route.pin(&settings, &Default::default()))
+        );
     }
 }

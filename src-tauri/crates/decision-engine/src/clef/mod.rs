@@ -72,8 +72,13 @@ pub struct ClefEngine {
 impl ClefEngine {
     /// Checks the provider; the model files load on the first request.
     pub fn load(config: &EngineConfig) -> std::result::Result<Self, DecisionError> {
-        if matches!(config.execution_provider, ExecutionProvider::DirectMl) {
-            return Err(DecisionError::EngineUnavailable { feature: "cuda" });
+        if matches!(
+            config.execution_provider,
+            ExecutionProvider::DirectMl | ExecutionProvider::CoreMl
+        ) {
+            return Err(DecisionError::EngineUnavailable {
+                feature: "gpu-cuda or gpu-metal",
+            });
         }
         if !config.execution_provider.is_compiled() {
             return Err(DecisionError::EngineUnavailable {

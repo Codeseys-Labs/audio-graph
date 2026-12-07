@@ -3391,6 +3391,7 @@ export function useSettingsController() {
     };
 
     await saveSettings({
+      local_compute: settings?.local_compute,
       // Speaker identity (#340): `null` (not an empty string) when blank —
       // the backend's `mark_cluster_is_self` treats unset as "not configured".
       self_display_name:

@@ -1281,6 +1281,8 @@ impl Default for AgentAutoAnswerSettings {
 /// cross-cutting cloud-content-egress gate — see [`PrivacyMode`].
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub local_compute: LocalComputeSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_display_name: Option<String>,
     #[serde(default)]
@@ -1397,9 +1399,13 @@ fn default_whisper_model() -> String {
     configured_whisper_model().unwrap_or_else(|| FALLBACK_WHISPER_MODEL.to_string())
 }
 
+pub(crate) mod compute;
+pub use audio_graph_local_compute::LocalComputeSettings;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            local_compute: LocalComputeSettings::default(),
             self_display_name: None,
             asr_provider: AsrProvider::default(),
             whisper_model: default_whisper_model(),
@@ -3612,6 +3618,11 @@ mod tests {
     #[test]
     fn config_yaml_round_trips_redacted_settings() {
         let settings = AppSettings {
+            local_compute: LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            },
             demo_mode: Some(false),
             audio_settings: AudioSettings {
                 sample_rate: 44_100,
@@ -3624,6 +3635,7 @@ mod tests {
             .parse_config_yaml(&yaml)
             .expect("valid config.yaml");
 
+        assert_eq!(parsed.local_compute, settings.local_compute);
         assert_eq!(parsed.demo_mode, Some(false));
         assert_eq!(parsed.audio_settings.sample_rate, 44_100);
         assert_eq!(parsed.audio_settings.channels, 2);
@@ -3842,6 +3854,7 @@ mod tests {
             AppSettings::default().audio_settings.sample_rate
         );
         assert_eq!(parsed.diarization, DiarizationSettings::default());
+        assert_eq!(parsed.local_compute, LocalComputeSettings::default());
         assert!(!parsed.speak_aloud);
         assert!(!parsed.streaming_prefill);
         assert_eq!(parsed.demo_mode, None);

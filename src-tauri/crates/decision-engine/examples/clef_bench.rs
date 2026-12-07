@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider = match args.next().as_deref() {
         Some("cpu") => ExecutionProvider::Cpu,
         Some("cuda") => ExecutionProvider::Cuda,
-        Some("metal") => ExecutionProvider::CoreMl,
+        Some("metal") => ExecutionProvider::Metal,
         _ => return Err(USAGE.into()),
     };
     let precision = match args.next().as_deref() {
@@ -36,7 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Device memory in use (MiB), read through a context of our own; None off CUDA.
     let used_mib = || -> Option<f64> {
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         if provider == ExecutionProvider::Cuda {
             let device = candle_core::Device::new_cuda(0).ok()?;
             let (free, total) = device

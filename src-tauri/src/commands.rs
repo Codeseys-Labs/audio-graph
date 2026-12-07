@@ -4020,6 +4020,7 @@ pub async fn start_transcribe(
             // `make_diarization_config` can consult the user's global
             // diarization policy instead of ignoring it entirely.
             let diarization_mode = settings.diarization.mode;
+            let local_compute = settings.local_compute.clone();
             let whisper_model = settings.whisper_model.clone();
             let llm_provider = settings.llm_provider.clone();
             let llm_allow_cloud_fallbacks = settings
@@ -4042,13 +4043,17 @@ pub async fn start_transcribe(
                 if engine_empty {
                     let models_dir_clone = models_dir.clone();
                     let llm_engine_clone = state.llm_engine.clone();
+                    let compute = local_compute.clone();
                     let model_path = models_dir_clone.join(crate::models::LLM_MODEL_FILENAME);
                     if model_path.exists() {
                         log::info!("Auto-loading local LLM model for LocalLlama provider...");
                         let _ = std::thread::Builder::new()
                             .name("llm-autoload".to_string())
                             .spawn(move || {
-                                match crate::llm::LlmEngine::new(&model_path.to_string_lossy()) {
+                                match crate::llm::LlmEngine::with_compute(
+                                    &model_path.to_string_lossy(),
+                                    &compute,
+                                ) {
                                     Ok(engine) => {
                                         if let Ok(mut guard) = llm_engine_clone.lock() {
                                             *guard = Some(engine);
@@ -4079,6 +4084,7 @@ pub async fn start_transcribe(
                         is_transcribing,
                     };
                     let config = speech::SpeechConfig {
+                        local_compute,
                         models_dir,
                         llm_provider,
                         llm_allow_cloud_fallbacks,
@@ -8721,9 +8727,15 @@ pub async fn load_llm_model(
             });
         }
 
+        let compute = state
+            .app_settings
+            .read()
+            .map_err(|e| e.to_string())?
+            .local_compute
+            .clone();
         let path = model_path.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::llm::LlmEngine::new(&path.to_string_lossy())
+            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute)
         })
         .await
         .map_err(|e| format!("Failed to spawn LLM loading task: {}", e))?
@@ -39321,6 +39333,7 @@ mod tests {
             .decision_shadow
             .set_fixture_engine(Arc::new(DisagreeingEngine));
         let work = ShadowWork {
+            local_compute: Default::default(),
             settings: crate::settings::DecisionRouteSettings {
                 shadow_enabled: true,
                 live_assist_route_id: Some("route.decision.d3_edge".into()),

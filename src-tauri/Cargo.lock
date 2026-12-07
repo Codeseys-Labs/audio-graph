@@ -390,6 +390,7 @@ dependencies = [
  "async-trait",
  "audio-graph-decision-contract",
  "audio-graph-decision-engine",
+ "audio-graph-gpu-pc",
  "audio-graph-ipc-contract",
  "audio-graph-local-compute",
  "audio-graph-provider-contract",
@@ -491,6 +492,8 @@ version = "0.1.0-rc.1"
 dependencies = [
  "async-trait",
  "audio-graph-decision-contract",
+ "audio-graph-gpu-apple",
+ "audio-graph-gpu-pc",
  "candle-core",
  "candle-nn",
  "half",
@@ -501,6 +504,22 @@ dependencies = [
  "tokenizers 0.22.2",
  "tokio",
  "unicode-script",
+]
+
+[[package]]
+name = "audio-graph-gpu-apple"
+version = "0.1.0-rc.1"
+dependencies = [
+ "candle-nn",
+]
+
+[[package]]
+name = "audio-graph-gpu-pc"
+version = "0.1.0-rc.1"
+dependencies = [
+ "candle-nn",
+ "llama-cpp-2",
+ "whisper-rs",
 ]
 
 [[package]]
@@ -525,6 +544,9 @@ dependencies = [
  "libc",
  "metal",
  "num_cpus",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
  "windows 0.62.2",
 ]
 
