@@ -2,6 +2,9 @@
 
 ## Status
 
+The build-time mutual-exclusion clause is superseded by [ADR-0058](0058-share-onnx-runtime.md);
+the remaining diarization decisions below still apply.
+
 Accepted (2026-05-30; originally recorded as Proposed the same day). Records the
 architecture, backed by a feasibility investigation (real API + build probe).
 **Engine + rolling-window worker + model downloads + pipeline wiring all landed

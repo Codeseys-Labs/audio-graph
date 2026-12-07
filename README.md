@@ -82,6 +82,56 @@ loader, so in-process local LLM serving now runs only on llama.cpp. A saved
 `mistralrs` LLM selection still loads, but no build offers it, and starting it
 returns a `provider_deferred` error.
 
+### Optional ONNX engines
+
+`decision-laya` (Laya), `diarization` (Sortformer), `diarization-clustering`
+and `sherpa-streaming` (sherpa-onnx) are opt-in and can be compiled together.
+They use the shared **ONNX Runtime 1.27.0** CPU library shipped in the
+[sherpa-onnx v1.13.4 shared-library releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.4).
+Download the archive for your platform (Linux x64 `linux-x64-shared-lib`,
+macOS `osx-arm64-shared-lib` or `osx-x64-shared-lib`, Windows x64
+`win-x64-shared-MT-Release-lib`, each prefixed by
+`sherpa-onnx-v1.13.4-` and ending in `.tar.bz2`).
+Verify its SHA-256 against the pinned value in the
+[optional-feature CI job](.github/workflows/ci.yml), then extract it.
+Keep the entire `lib` directory together, including the C API, runtime
+and import libraries or symlinks.
+
+Set `SHERPA_ONNX_LIB_DIR` to that **absolute** `lib` directory before
+building a sherpa feature, and use the same directory on the process loader
+path (Windows `PATH`, Linux `LD_LIBRARY_PATH`, macOS `DYLD_LIBRARY_PATH`).
+For example, on Linux/macOS:
+
+```bash
+export SHERPA_ONNX_LIB_DIR=/absolute/path/to/extracted/lib
+# Linux:
+export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR:${LD_LIBRARY_PATH:-}"
+# macOS instead:
+export DYLD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR:${DYLD_LIBRARY_PATH:-}"
+cd src-tauri
+cargo check --locked --no-default-features --features cloud,diarization,diarization-clustering,decision-laya
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:SHERPA_ONNX_LIB_DIR = 'C:\absolute\path\to\extracted\lib'
+$env:PATH = "$env:SHERPA_ONNX_LIB_DIR;$env:PATH"
+cd src-tauri
+cargo check --locked --no-default-features --features cloud,diarization,diarization-clustering,decision-laya
+```
+
+For Laya or Sortformer without sherpa, set `ORT_DYLIB_PATH` to the absolute
+path of `onnxruntime.dll`, `libonnxruntime.so` or `libonnxruntime.dylib`.
+The Rust loader requires C API 24 or newer. A combined sherpa build needs
+1.27.0 (API 27); the older 1.24.4 Laya-only distribution is not sufficient.
+When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset
+or set it to the exact already-loaded file. A mismatch is rejected.
+Libraries must be installed before launching an optional sherpa build;
+an OS loader failure occurs before application diagnostics are available.
+End-user packaging is tracked in #324. See
+[ADR-0058](docs/adr/0058-share-onnx-runtime.md).
+
 ---
 
 ## Quick start
