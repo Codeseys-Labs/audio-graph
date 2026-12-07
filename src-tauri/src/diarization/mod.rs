@@ -20,10 +20,11 @@
 /// Std-only; compiled and tested in every build.
 pub mod bus;
 
-/// Unbounded offline speaker diarization (sherpa-onnx embedding + clustering),
-/// behind the `diarization-clustering` feature (ADR-0017). Self-contained
-/// engine; live-pipeline wiring is a tracked follow-up.
+/// Pyannote segmentation and speaker embedding extraction (ADR-0017).
 pub mod clustering;
+
+/// Pure-Rust speaker clustering over embeddings, available in every build.
+pub mod speaker_clusterer;
 
 /// Pure cross-window speaker-label stabilization + rolling-window scheduling
 /// for live clustering diarization (ADR-0017). Std-only; compiled and tested in
