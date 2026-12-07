@@ -8802,6 +8802,8 @@ pub fn save_settings_cmd<R: tauri::Runtime>(
     settings: crate::settings::AppSettings,
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::credentials::LegacyCredentialError>> {
+    // The shared writer refuses in the read-only install mode as well.
+    crate::settings::refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
     crate::settings::save_settings(&app, &settings)?;
     apply_saved_settings(
         state.inner(),
@@ -9026,6 +9028,8 @@ pub fn set_analytics_enabled(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> AppResult<crate::analytics::AnalyticsInfo> {
+    // Usage reporting stays off in the read-only install mode.
+    crate::settings::refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
     // 1. Apply at runtime. When turning ON, make sure the client exists before
     //    binding it to the hub (it may never have been inited at startup).
     if enabled {
@@ -15948,12 +15952,36 @@ fn endpoint_api_key_from_draft_or_store(
     endpoint: &str,
     api_key: Option<String>,
 ) -> AppResult<Option<String>> {
+    endpoint_api_key_from_draft_or_store_in(
+        endpoint,
+        api_key,
+        crate::storage_roots::read_install_mode(),
+    )
+}
+
+fn endpoint_api_key_from_draft_or_store_in(
+    endpoint: &str,
+    api_key: Option<String>,
+    read_install: bool,
+) -> AppResult<Option<String>> {
     if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
         return Ok(Some(api_key));
     }
 
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(read_install)?;
     Ok(endpoint_api_key_from_store(endpoint, &store))
+}
+
+/// The saved keys, for a command whose endpoint comes from its caller. In the
+/// read-only install mode a saved key never goes to such an endpoint, so
+/// nothing is loaded or sent (#774 binds every saved key to its provider).
+fn saved_keys_for_caller_endpoint(
+    read_install: bool,
+) -> AppResult<crate::credentials::CredentialStore> {
+    if read_install {
+        return Err(crate::credentials::install_read::ENDPOINT_REFUSED.into());
+    }
+    Ok(crate::credentials::try_load_credentials()?)
 }
 
 fn endpoint_api_key_from_store(
@@ -16629,7 +16657,7 @@ pub async fn list_openrouter_models_cmd(
 pub async fn list_openrouter_providers_cmd(
     base_url: Option<String>,
 ) -> AppResult<Vec<OpenRouterProvider>> {
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(crate::storage_roots::read_install_mode())?;
     list_openrouter_providers_with_store(&store, base_url).await
 }
 
@@ -16650,7 +16678,7 @@ pub async fn list_openrouter_model_endpoints_cmd(
     model_id: String,
     base_url: Option<String>,
 ) -> AppResult<OpenRouterModelEndpoints> {
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(crate::storage_roots::read_install_mode())?;
     list_openrouter_model_endpoints_with_store(&store, model_id, base_url).await
 }
 
@@ -16667,10 +16695,17 @@ async fn list_openrouter_model_endpoints_with_store(
 }
 
 fn openrouter_api_key_from_draft_or_store(api_key: Option<String>) -> AppResult<String> {
+    openrouter_api_key_from_draft_or_store_in(api_key, crate::storage_roots::read_install_mode())
+}
+
+fn openrouter_api_key_from_draft_or_store_in(
+    api_key: Option<String>,
+    read_install: bool,
+) -> AppResult<String> {
     if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
         return Ok(api_key);
     }
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(read_install)?;
     openrouter_api_key_from_store(&store)
 }
 
@@ -39817,5 +39852,97 @@ mod tests {
 
             assert_restrictions_reached_the_endpoint(&state, &saved, request_body).await;
         });
+    }
+
+    /// A command that takes its endpoint from the caller never falls back to a
+    /// saved key in the read-only install mode; a key typed in the same request
+    /// still works, and outside the mode the saved key is used as before.
+    #[test]
+    fn a_saved_key_never_goes_to_a_caller_endpoint_in_the_read_install_mode() {
+        let dir = crate::storage_roots::test_root::process_root()
+            .join(format!("caller-endpoint-{}", uuid::Uuid::new_v4()));
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
+        let saved = [
+            ("openai_api_key", "canary-larch-openai"),
+            ("openrouter_api_key", "canary-larch-openrouter"),
+        ];
+        crate::credentials::with_command_test_backend(
+            crate::credentials::install_read::stand_in_backend(
+                &saved,
+                dir.join("credentials-state.yaml"),
+            ),
+            || {
+                let endpoint = "https://caller.example.invalid/v1";
+                let errors = [
+                    endpoint_api_key_from_draft_or_store_in(endpoint, None, true).unwrap_err(),
+                    endpoint_api_key_from_draft_or_store_in(endpoint, Some("  ".into()), true)
+                        .unwrap_err(),
+                    openrouter_api_key_from_draft_or_store_in(None, true).unwrap_err(),
+                    saved_keys_for_caller_endpoint(true).unwrap_err(),
+                ];
+                for error in errors {
+                    let wire = serde_json::to_value(&error).unwrap();
+                    assert_eq!(wire["diagnostic"]["detail"]["code"], "audience_not_allowed");
+                    assert!(!wire.to_string().contains("canary-larch"));
+                }
+                assert_eq!(
+                    endpoint_api_key_from_draft_or_store_in(
+                        endpoint,
+                        Some("canary-larch-typed".into()),
+                        true
+                    )
+                    .unwrap()
+                    .as_deref(),
+                    Some("canary-larch-typed")
+                );
+                assert_eq!(
+                    openrouter_api_key_from_draft_or_store_in(
+                        Some("canary-larch-typed".into()),
+                        true
+                    )
+                    .unwrap(),
+                    "canary-larch-typed"
+                );
+                // Mode off: today's fallback to the saved key.
+                assert_eq!(
+                    endpoint_api_key_from_draft_or_store_in(endpoint, None, false)
+                        .unwrap()
+                        .as_deref(),
+                    Some("canary-larch-openai")
+                );
+                assert_eq!(
+                    openrouter_api_key_from_draft_or_store_in(None, false).unwrap(),
+                    "canary-larch-openrouter"
+                );
+            },
+        );
+    }
+
+    /// `save_credential_cmd` reaches the refusal before any store is called.
+    #[test]
+    fn saving_a_credential_is_refused_by_the_read_only_reader() {
+        let dir = crate::storage_roots::test_root::process_root()
+            .join(format!("credential-refused-{}", uuid::Uuid::new_v4()));
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
+        let state = AppState::new();
+        crate::credentials::with_command_test_backend(
+            crate::credentials::install_read::stand_in_backend(
+                &[],
+                dir.join("credentials-state.yaml"),
+            ),
+            || {
+                let error = save_credential_impl(
+                    "openai_api_key".into(),
+                    "canary-maple-value".into(),
+                    &state,
+                )
+                .unwrap_err();
+                let wire = serde_json::to_value(&error).unwrap();
+                assert_eq!(wire["diagnostic"]["detail"]["code"], "access_denied");
+                assert!(!wire.to_string().contains("canary-maple-value"));
+            },
+        );
+        assert!(!dir.try_exists().unwrap());
+        drain_test_writers(&state);
     }
 }

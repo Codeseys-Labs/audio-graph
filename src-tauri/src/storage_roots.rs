@@ -19,10 +19,18 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+#[cfg(not(test))]
+use std::sync::OnceLock;
 
 /// Moves the data root and log root. Credentials, settings and app data are not affected by it.
 pub const DATA_DIR_ENV: &str = "AUDIOGRAPH_DATA_DIR";
 pub const PROFILE_DIR_ENV: &str = "AUDIOGRAPH_PROFILE_DIR";
+/// Lets an end-to-end build read the install's settings and saved keys, read-only.
+pub const READ_INSTALL_ENV: &str = "AUDIOGRAPH_E2E_READ_INSTALL";
+/// The only value [`READ_INSTALL_ENV`] accepts.
+pub const READ_INSTALL_VALUE: &str = "read-only";
+/// The desktop app's identifier, whose settings folder the read-only mode reads.
+pub(crate) const DESKTOP_IDENTIFIER: &str = "com.rsac.audiograph";
 
 /// Why a root could not be resolved. Carries no path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,8 +41,21 @@ pub enum StorageRootError {
     DataDirRelative,
     ProfileDirEmpty,
     ProfileDirRelative,
-    #[cfg(feature = "wdio-e2e")]
     ProfileDirRequired,
+    /// The read-only install switch is set in a build without `wdio-e2e`.
+    ReadInstallRequiresE2eBuild,
+    /// The read-only install switch has a value other than `read-only`.
+    ReadInstallInvalid,
+    /// The read-only install switch is set under CI.
+    ReadInstallInCi,
+    /// The read-only mode found no canonical `config.yaml` in the install.
+    InstallSettingsMissing,
+    /// The install's `config.yaml` cannot be read or parsed.
+    InstallSettingsUnreadable,
+    /// The install's `config.yaml` carries a credential inline.
+    InstallSettingsInlineCredentials,
+    /// A settings write while the read-only install mode is on.
+    ReadInstallWriteRefused,
     #[cfg(windows)]
     WebviewProfileConflict,
     /// The OS reports no home folder.
@@ -56,8 +77,14 @@ impl StorageRootError {
             Self::DataDirRelative => "data_dir_relative",
             Self::ProfileDirEmpty => "profile_dir_empty",
             Self::ProfileDirRelative => "profile_dir_relative",
-            #[cfg(feature = "wdio-e2e")]
             Self::ProfileDirRequired => "profile_dir_required",
+            Self::ReadInstallRequiresE2eBuild => "read_install_requires_e2e_build",
+            Self::ReadInstallInvalid => "read_install_invalid",
+            Self::ReadInstallInCi => "read_install_in_ci",
+            Self::InstallSettingsMissing => "install_settings_missing",
+            Self::InstallSettingsUnreadable => "install_settings_unreadable",
+            Self::InstallSettingsInlineCredentials => "install_settings_inline_credentials",
+            Self::ReadInstallWriteRefused => "read_install_write_refused",
             #[cfg(windows)]
             Self::WebviewProfileConflict => "webview_profile_conflict",
             Self::HomeUnavailable => "home_unavailable",
@@ -187,6 +214,78 @@ pub(crate) fn profile_root() -> Result<Option<PathBuf>, StorageRootError> {
     if let Some(path) = &path {
         test_root::assert_owned(path);
     }
+    Ok(path)
+}
+
+/// Whether the read-only install mode is on, from the switch's value, the
+/// build, whether a valid profile is set and whether CI is detected.
+pub(crate) fn decide_read_install(
+    value: Option<&std::ffi::OsStr>,
+    e2e_build: bool,
+    profile_valid: bool,
+    in_ci: bool,
+) -> Result<bool, StorageRootError> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    if !e2e_build {
+        Err(StorageRootError::ReadInstallRequiresE2eBuild)
+    } else if value != READ_INSTALL_VALUE {
+        Err(StorageRootError::ReadInstallInvalid)
+    } else if !profile_valid {
+        Err(StorageRootError::ProfileDirRequired)
+    } else if in_ci {
+        Err(StorageRootError::ReadInstallInCi)
+    } else {
+        Ok(true)
+    }
+}
+
+#[cfg(not(test))]
+static READ_INSTALL: OnceLock<bool> = OnceLock::new();
+
+/// Decide the mode from this process's environment and keep the answer for
+/// the life of the process. Called once by `run()`, before anything writes.
+pub(crate) fn establish_read_install(profile_valid: bool) -> Result<bool, StorageRootError> {
+    let in_ci = ["CI", "GITHUB_ACTIONS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    let on = decide_read_install(
+        std::env::var_os(READ_INSTALL_ENV).as_deref(),
+        cfg!(feature = "wdio-e2e"),
+        profile_valid,
+        in_ci,
+    )?;
+    #[cfg(not(test))]
+    return Ok(*READ_INSTALL.get_or_init(|| on));
+    #[cfg(test)]
+    Ok(on)
+}
+
+/// Whether this process runs in the read-only install mode. Always off in a
+/// unit-test build; tests reach the logic through parameters.
+pub(crate) fn read_install_mode() -> bool {
+    #[cfg(not(test))]
+    return READ_INSTALL.get().copied().unwrap_or(false);
+    #[cfg(test)]
+    false
+}
+
+/// The install's own credential folder, never the profile's. Only the
+/// read-only readers use it. Nothing is created.
+pub(crate) fn install_credential_root() -> Result<PathBuf, StorageRootError> {
+    let path = credential_root_in(base::config())?;
+    #[cfg(test)]
+    test_root::assert_owned(&path);
+    Ok(path)
+}
+
+/// The desktop install's settings folder, never the profile's. Only the
+/// read-only readers use it. Nothing is created.
+pub(crate) fn install_settings_root() -> Result<PathBuf, StorageRootError> {
+    let path = settings_root_in(base::config(), DESKTOP_IDENTIFIER)?;
+    #[cfg(test)]
+    test_root::assert_owned(&path);
     Ok(path)
 }
 
@@ -554,6 +653,8 @@ mod tests {
             settings_root(handle).unwrap(),
             app_data_root(handle).unwrap(),
             models_root(handle).unwrap(),
+            install_credential_root().unwrap(),
+            install_settings_root().unwrap(),
         ];
         // Before anything that creates a folder.
         for root in &roots {
@@ -875,6 +976,156 @@ mod tests {
                 assert!(crate::user_data::recovery_roots().is_empty());
             }
         });
+    }
+
+    /// Every row of the switch's table, in a default test build.
+    #[test]
+    fn the_read_install_switch_is_on_only_in_a_valid_e2e_run() {
+        use StorageRootError as E;
+        let on = Some(std::ffi::OsStr::new(READ_INSTALL_VALUE));
+        // Value, `wdio-e2e` build, valid profile, CI, result.
+        type Row = (Option<&'static str>, bool, bool, bool, Result<bool, E>);
+        let cases: &[Row] = &[
+            // Unset: today's behaviour, whatever else holds.
+            (None, false, false, false, Ok(false)),
+            (None, true, true, true, Ok(false)),
+            // A build without `wdio-e2e`.
+            (
+                Some(READ_INSTALL_VALUE),
+                false,
+                true,
+                false,
+                Err(E::ReadInstallRequiresE2eBuild),
+            ),
+            (
+                Some("yes"),
+                false,
+                true,
+                false,
+                Err(E::ReadInstallRequiresE2eBuild),
+            ),
+            // Any other value.
+            (Some(""), true, true, false, Err(E::ReadInstallInvalid)),
+            (
+                Some("read-write"),
+                true,
+                true,
+                false,
+                Err(E::ReadInstallInvalid),
+            ),
+            (
+                Some("Read-Only"),
+                true,
+                true,
+                false,
+                Err(E::ReadInstallInvalid),
+            ),
+            (
+                Some(" read-only"),
+                true,
+                true,
+                false,
+                Err(E::ReadInstallInvalid),
+            ),
+            // No valid profile.
+            (
+                Some(READ_INSTALL_VALUE),
+                true,
+                false,
+                false,
+                Err(E::ProfileDirRequired),
+            ),
+            // Under CI.
+            (
+                Some(READ_INSTALL_VALUE),
+                true,
+                true,
+                true,
+                Err(E::ReadInstallInCi),
+            ),
+            // On.
+            (Some(READ_INSTALL_VALUE), true, true, false, Ok(true)),
+        ];
+        for (value, e2e, profile, ci, expected) in cases {
+            let value = value.map(std::ffi::OsStr::new);
+            assert_eq!(decide_read_install(value, *e2e, *profile, *ci), *expected);
+        }
+        assert_eq!(decide_read_install(on, true, true, false), Ok(true));
+        for (error, code) in [
+            (
+                E::ReadInstallRequiresE2eBuild,
+                "storage_root/read_install_requires_e2e_build",
+            ),
+            (E::ReadInstallInvalid, "storage_root/read_install_invalid"),
+            (E::ReadInstallInCi, "storage_root/read_install_in_ci"),
+            (
+                E::InstallSettingsMissing,
+                "storage_root/install_settings_missing",
+            ),
+            (
+                E::InstallSettingsUnreadable,
+                "storage_root/install_settings_unreadable",
+            ),
+            (
+                E::InstallSettingsInlineCredentials,
+                "storage_root/install_settings_inline_credentials",
+            ),
+        ] {
+            assert_eq!(error.to_string(), code);
+        }
+        // The process-wide answer is off in a test build.
+        assert!(!read_install_mode());
+    }
+
+    /// The install's folders ignore the profile and create nothing.
+    #[test]
+    #[allow(unsafe_code)]
+    fn install_roots_ignore_the_profile_and_create_nothing() {
+        crate::user_data::in_private_test_process(|| {
+            let profile = test_root::process_root().join("profile");
+            // SAFETY: only this test runs in the child process.
+            unsafe { std::env::set_var(PROFILE_DIR_ENV, &profile) };
+            let credentials = install_credential_root().unwrap();
+            let settings = install_settings_root().unwrap();
+            assert_eq!(
+                credentials,
+                test_root::process_root().join("config").join("audio-graph")
+            );
+            assert_eq!(
+                settings,
+                test_root::process_root()
+                    .join("config")
+                    .join(DESKTOP_IDENTIFIER)
+            );
+            for root in [&credentials, &settings] {
+                assert!(!root.starts_with(&profile));
+                assert!(!root.try_exists().unwrap());
+            }
+        });
+    }
+
+    /// CI never sets the switch.
+    #[test]
+    fn no_workflow_names_the_read_install_switch() {
+        fn visit(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if std::fs::read(&path)
+                    .unwrap()
+                    .windows(READ_INSTALL_ENV.len())
+                    .any(|window| window == READ_INSTALL_ENV.as_bytes())
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let github = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github");
+        assert!(github.join("workflows").is_dir());
+        let mut found = Vec::new();
+        visit(&github, &mut found);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

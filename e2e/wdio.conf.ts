@@ -69,6 +69,8 @@ export const config: WebdriverIO.Config = {
     process.env.AUDIOGRAPH_PROFILE_DIR = profile;
     // WebView2 gives an inherited folder precedence over Tauri's builder.
     delete process.env.WEBVIEW2_USER_DATA_FOLDER;
+    // This suite never reads the install's settings or saved keys.
+    delete process.env.AUDIOGRAPH_E2E_READ_INSTALL;
     process.env.AUDIOGRAPH_E2E_HOME_DIGEST = realDataFingerprint();
   },
   // Resolved relative to THIS config file's own directory (`e2e/`), not the

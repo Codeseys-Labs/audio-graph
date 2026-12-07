@@ -34,6 +34,25 @@ Set `AUDIOGRAPH_PROFILE_DIR` to an absolute directory to isolate a run. This tak
 
 On Windows, a conflicting `WEBVIEW2_USER_DATA_FOLDER` fails startup with `storage_root/webview_profile_conflict`. WDIO clears that inherited variable. On macOS, WKWebView provides a nonpersistent website data store for the isolated window. Its browsing state lasts only for the run. [Tauri webview options](https://docs.rs/tauri/2.11.5/tauri/webview/struct.WebviewWindowBuilder.html#method.incognito)
 
+### Read-only install mode
+
+A real-provider run of the `wdio-e2e` build can use the install's own settings and saved keys without changing them. It sets `AUDIOGRAPH_E2E_READ_INSTALL=read-only` together with a profile. The decision is made once at startup, before the crash hook and the logger, and a later change of the environment does not change it. The repository's own end-to-end configuration removes the variable, and no CI workflow sets it. [Panel decision](reviews/2026-12-07-panel-real-provider-runs-under-profile-isolation.md)
+
+| Situation | Startup result |
+| --- | --- |
+| Unset | Unchanged behaviour |
+| Set in a build without `wdio-e2e` | `storage_root/read_install_requires_e2e_build` |
+| Set to anything but `read-only` | `storage_root/read_install_invalid` |
+| Set without a valid profile | The profile codes above |
+| Set while `CI` or `GITHUB_ACTIONS` is set | `storage_root/read_install_in_ci` |
+| The install has no canonical `config.yaml` | `storage_root/install_settings_missing` |
+| The install's `config.yaml` cannot be read or parsed | `storage_root/install_settings_unreadable` |
+| The install's `config.yaml` carries a credential inline | `storage_root/install_settings_inline_credentials` |
+
+While the mode is on, the app reads each allowed key once from the OS keychain under service `audio-graph`. It also reads the install's `credentials-state.yaml`, and a key marked deleted there reads as missing. It never opens `credentials.yaml`, so a key saved only in that legacy file reads as missing. To fix that, save the key once in the desktop app's Settings. When the profile has no `settings/config.yaml`, the app reads the install's canonical `config.yaml` in the `com.rsac.audiograph` settings folder. It never reads the legacy `settings.json`. Usage reporting is off in that copy.
+
+Every credential save, set and delete is refused with `credential/access_denied` before any store is called. Every settings write, including `save_settings_cmd` and the usage-reporting toggle, is refused with `storage_root/read_install_write_refused`. A command that takes an endpoint or a base URL from its caller does not use a saved key; without a key typed in the same request it returns `credential/audience_not_allowed` and sends nothing. Nothing is written to the install or the keychain, and the profile's `credentials/` folder stays empty.
+
 To compare real storage around a run, use `python scripts/real-folder-fingerprint.py --snapshot before.json`, then `--compare before.json` after the process exits. Store the snapshot outside the compared directories. A mismatch exits with status 1 and names the affected group. The script reads entry metadata only. `--self-test` checks additions, edits and removals in temporary fixtures.
 
 ## Credentials

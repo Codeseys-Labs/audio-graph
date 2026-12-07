@@ -496,6 +496,10 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         // WebView2 gives this environment variable precedence over the builder.
         return Err(storage_roots::StorageRootError::WebviewProfileConflict);
     }
+    // Decided once for the process; the environment cannot change it later.
+    if storage_roots::establish_read_install(profile.is_some())? {
+        settings::check_install_settings()?;
+    }
     storage_roots::data_root()?;
     // Install the global panic hook before anything else so panics during
     // Tauri startup (builder, state init, plugin load) get captured too.

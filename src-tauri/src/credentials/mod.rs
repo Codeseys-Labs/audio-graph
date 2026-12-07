@@ -36,6 +36,7 @@ pub(crate) mod domain;
 mod fake;
 #[allow(dead_code)]
 pub(crate) mod filesystem_policy;
+pub(crate) mod install_read;
 #[allow(dead_code)]
 pub(crate) mod runtime;
 #[allow(dead_code)]
@@ -1795,6 +1796,9 @@ fn with_backend<T>(op: impl FnOnce(&dyn CredentialBackend) -> T) -> T {
     if COMMAND_TEST_BACKEND.with_borrow(Option::is_some) {
         return COMMAND_TEST_BACKEND.with_borrow(|slot| op(slot.as_deref().unwrap()));
     }
+    if crate::storage_roots::read_install_mode() {
+        return op(&install_read::InstallReadBackend::os());
+    }
     op(&default_backend())
 }
 
@@ -1961,6 +1965,9 @@ pub fn try_load_credentials() -> Result<CredentialStore, LegacyCredentialError> 
 
 pub fn try_load_credentials_with_source() -> Result<CredentialSnapshot, LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::CredentialBoundary, || {
+        if crate::storage_roots::read_install_mode() {
+            return install_read::InstallReadBackend::os().load_with_source();
+        }
         default_backend().load_with_source()
     })
 }
@@ -2019,6 +2026,7 @@ pub fn save_typesafe_credential_from_reader(
     reader: impl std::io::Read,
 ) -> Result<(), LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::CredentialBoundary, || {
+        typesafe_saver_allowed(crate::storage_roots::profile_root())?;
         let backend = DefaultCredentialBackend {
             keychain: KeychainCredentialBackend::default(),
             yaml: YamlCredentialBackend::default(),
@@ -2028,6 +2036,17 @@ pub fn save_typesafe_credential_from_reader(
         };
         save_typesafe_from_reader(&backend, reader)
     })
+}
+
+/// The typed saver writes to the desktop keychain, so it refuses in a profile
+/// (and so in the read-only install mode, which needs one).
+fn typesafe_saver_allowed(
+    profile: Result<Option<PathBuf>, crate::storage_roots::StorageRootError>,
+) -> Result<(), LegacyCredentialError> {
+    match profile {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) | Err(_) => Err(LegacyCredentialError(Code::StoreUnsupported)),
+    }
 }
 
 fn save_typesafe_from_reader(
