@@ -129,6 +129,10 @@ When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset
 or set it to the exact already-loaded file. A mismatch is rejected.
 Libraries must be installed before launching an optional sherpa build;
 an OS loader failure occurs before application diagnostics are available.
+On Windows, keep the pinned DLLs beside the executable (for Cargo test
+binaries, `src-tauri/target/debug/deps`); PATH alone cannot override an
+older ONNX Runtime in System32. The optional CI gate stages the verified
+library files there.
 End-user packaging is tracked in #324. See
 [ADR-0058](docs/adr/0058-share-onnx-runtime.md).
 

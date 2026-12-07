@@ -1102,6 +1102,19 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --no-default-features --features "${{ matrix.features }}"
 
+      - name: Stage verified native DLLs beside Windows test executables
+        if: matrix.os == 'windows' && (matrix.profile == 'shared-onnx' || matrix.profile == 'diarization-clustering' || matrix.profile == 'sherpa-streaming')
+        working-directory: audio-graph/src-tauri
+        shell: pwsh
+        run: |
+          # sherpa-onnx-sys copies DLLs to target/debug and examples, not
+          # target/debug/deps. Windows searches System32 before PATH, where
+          # an incompatible onnxruntime.dll may shadow the pinned release.
+          $deps = Join-Path (Get-Location) 'target/debug/deps'
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          Get-ChildItem -LiteralPath $env:SHERPA_ONNX_LIB_DIR -Filter '*.dll' |
+            Copy-Item -Destination $deps -Force
+
       - name: Cargo test (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
         working-directory: audio-graph/src-tauri
