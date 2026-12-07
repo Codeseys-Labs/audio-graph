@@ -3383,7 +3383,9 @@ impl MaterializedGraph {
                         entity_type,
                         description.clone(),
                         evidence,
-                        speaker_origin.as_ref(),
+                        speaker_origin
+                            .as_ref()
+                            .map_or(NodeTie::Untied, NodeTie::Origin),
                         evidence_basis,
                         &basis,
                         patch,
@@ -3607,7 +3609,9 @@ impl MaterializedGraph {
     /// It never takes over a node by its name, so a speaker renamed between
     /// two jobs stays one node and two speakers who carry one label stay two.
     /// An upsert without an origin follows the tiers and keeps the origin of
-    /// the node it lands on.
+    /// the node it lands on. A split's replacement follows the tiers among
+    /// untied nodes only, so it never lands on a node that stands for a
+    /// speaker and never carries an origin.
     #[allow(clippy::too_many_arguments)]
     fn upsert_node(
         &mut self,
@@ -3616,36 +3620,46 @@ impl MaterializedGraph {
         entity_type: &str,
         description: Option<String>,
         evidence: &crate::claim_evidence::EvidenceAnchor,
-        speaker_origin: Option<&crate::identity::ClusterRef>,
+        tie: NodeTie<'_>,
         evidence_basis: Option<&BTreeMap<&str, &TranscriptEvent>>,
         basis: &Arc<ProjectionBasis>,
         patch: &ProjectionPatch,
     ) -> String {
-        let target_index = match speaker_origin {
-            Some(origin) => self
+        let target_index = match tie {
+            NodeTie::Origin(origin) => self
                 .nodes
                 .iter()
                 .position(|node| node.speaker_origin.as_ref() == Some(origin)),
-            None => self
-                .nodes
-                .iter()
-                .position(|node| node.id == id && fuzzy_entity_name_match(&node.name, name))
-                .or_else(|| {
-                    self.nodes.iter().position(|node| {
-                        node.valid_until_ms.is_none()
-                            && node.entity_type.eq_ignore_ascii_case(entity_type)
-                            && fuzzy_entity_name_match(&node.name, name)
+            NodeTie::Untied | NodeTie::SplitReplacement => {
+                let open = |node: &MaterializedGraphNode| {
+                    !matches!(tie, NodeTie::SplitReplacement) || node.speaker_origin.is_none()
+                };
+                self.nodes
+                    .iter()
+                    .position(|node| {
+                        open(node) && node.id == id && fuzzy_entity_name_match(&node.name, name)
                     })
-                }),
+                    .or_else(|| {
+                        self.nodes.iter().position(|node| {
+                            open(node)
+                                && node.valid_until_ms.is_none()
+                                && node.entity_type.eq_ignore_ascii_case(entity_type)
+                                && fuzzy_entity_name_match(&node.name, name)
+                        })
+                    })
+            }
         };
 
         let final_id = match target_index {
             Some(index) => self.nodes[index].id.clone(),
             None => self.disambiguated_new_node_id(id),
         };
-        let speaker_origin = speaker_origin
-            .cloned()
-            .or_else(|| target_index.and_then(|index| self.nodes[index].speaker_origin.clone()));
+        let speaker_origin = match tie {
+            NodeTie::Origin(origin) => Some(origin.clone()),
+            NodeTie::Untied | NodeTie::SplitReplacement => {
+                target_index.and_then(|index| self.nodes[index].speaker_origin.clone())
+            }
+        };
 
         let next = MaterializedGraphNode {
             id: final_id.clone(),
@@ -3912,6 +3926,8 @@ impl MaterializedGraph {
         // `EvidenceAnchor::default()` + no basis is therefore correct here,
         // not a shortcut: there is nothing to resolve. Replacement nodes carry
         // no speaker origin (#735): which of them is the speaker is not known.
+        // They also never land on a tied node by its id or its name, which
+        // would put one speaker's split into another speaker's node.
         for replacement in replacement_nodes {
             self.upsert_node(
                 &replacement.id,
@@ -3919,7 +3935,7 @@ impl MaterializedGraph {
                 &replacement.entity_type,
                 replacement.description.clone(),
                 &crate::claim_evidence::EvidenceAnchor::default(),
-                None,
+                NodeTie::SplitReplacement,
                 None,
                 basis,
                 patch,
@@ -5103,6 +5119,20 @@ fn resolve_graph_node_id(
 /// org), which is the safe direction to be wrong in for an AUTOMATIC,
 /// unsupervised merge.
 const FUZZY_ENTITY_NAME_MIN_PREFIX_RATIO: f64 = 0.6;
+
+/// How a node upsert relates to speakers (#735).
+#[derive(Clone, Copy)]
+enum NodeTie<'a> {
+    /// Accepted with this speaker's origin: it lands on that origin's node and
+    /// on no other.
+    Origin(&'a crate::identity::ClusterRef),
+    /// No origin: the id and name tiers, keeping the origin of the node it
+    /// lands on.
+    Untied,
+    /// A replacement of a split node: the id and name tiers among untied
+    /// nodes only.
+    SplitReplacement,
+}
 
 /// Case/whitespace-normalized name for EXACT-match comparisons: trim,
 /// collapse internal whitespace runs to a single space, lowercase.

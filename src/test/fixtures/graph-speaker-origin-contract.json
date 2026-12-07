@@ -221,6 +221,43 @@
           ]
         }
       ]
+    },
+    {
+      "name": "a split's replacement that carries another speaker's name does not land on that speaker's node",
+      "sequence": 9,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "upsert_graph_node",
+          "id": "n-s1",
+          "name": "Name A",
+          "entity_type": "Person",
+          "description": null,
+          "speaker_origin": {
+            "provider": "local_clustering",
+            "timeline_id": "mic",
+            "speaker_id": "speaker-a"
+          }
+        },
+        {
+          "type": "split_graph_node",
+          "id": "n-guest",
+          "replacement_nodes": [
+            {
+              "id": "n-part-a",
+              "name": "Name A",
+              "entity_type": "Person",
+              "description": null
+            },
+            {
+              "id": "n-part-b",
+              "name": "Panel",
+              "entity_type": "Person",
+              "description": null
+            }
+          ]
+        }
+      ]
     }
   ],
   "expected": {
@@ -229,7 +266,7 @@
         "id": "n-s1",
         "name": "Name A",
         "entity_type": "Person",
-        "active": false,
+        "active": true,
         "speaker_origin": {
           "provider": "local_clustering",
           "timeline_id": "mic",
@@ -261,7 +298,7 @@
         "id": "n-guest",
         "name": "Speaker 1",
         "entity_type": "Person",
-        "active": true,
+        "active": false,
         "speaker_origin": {
           "provider": "local_clustering",
           "timeline_id": "system",
@@ -281,6 +318,20 @@
         "entity_type": "Person",
         "active": true,
         "speaker_origin": null
+      },
+      {
+        "id": "n-part-a",
+        "name": "Name A",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-part-b",
+        "name": "Panel",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": null
       }
     ],
     "edges": [
@@ -296,7 +347,7 @@
         "source": "n-guest",
         "target": "n-topic",
         "relation_type": "DISCUSSES",
-        "active": true
+        "active": false
       },
       {
         "id": "e3",

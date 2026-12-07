@@ -1098,7 +1098,8 @@ function disambiguatedNewNodeId(graph: MaterializedGraph, id: string): string {
  * An upsert with a `speakerOrigin` (#735) lands on the node tied to that
  * origin, active or not, and otherwise makes a new node; it never takes over
  * a node by name. One without an origin keeps the origin of the node it
- * lands on.
+ * lands on. A split's replacement (`untiedRowsOnly`) matches among untied
+ * nodes only, so it never lands on a node that stands for a speaker.
  */
 function upsertMaterializedGraphNodeByName(
   graph: MaterializedGraph,
@@ -1108,7 +1109,10 @@ function upsertMaterializedGraphNodeByName(
   entityType: string,
   description: string | null | undefined,
   speakerOrigin?: ClusterRef | null,
+  untiedRowsOnly = false,
 ): string {
+  const open = (node: MaterializedGraphNode) =>
+    !untiedRowsOnly || node.speaker_origin == null;
   // Matches a node under this exact id regardless of active status — NOT
   // just active rows (audio-graph-e700 replay-compatibility fix). A
   // pre-e700 accepted log commonly contains an
@@ -1123,7 +1127,10 @@ function upsertMaterializedGraphNodeByName(
     speakerOrigin != null
       ? -1
       : graph.nodes.findIndex(
-          (node) => node.id === id && fuzzyEntityNameMatch(node.name, name),
+          (node) =>
+            open(node) &&
+            node.id === id &&
+            fuzzyEntityNameMatch(node.name, name),
         );
   const targetIndex =
     speakerOrigin != null
@@ -1134,6 +1141,7 @@ function upsertMaterializedGraphNodeByName(
         ? sameIdIndex
         : graph.nodes.findIndex(
             (node) =>
+              open(node) &&
               node.valid_until_ms == null &&
               node.entity_type.toLowerCase() === entityType.toLowerCase() &&
               fuzzyEntityNameMatch(node.name, name),
@@ -1501,6 +1509,7 @@ function applyProjectionGraphPatch(
         // audio-graph-e700), mirroring `MaterializedGraph::split_node`'s
         // Rust implementation, which delegates its replacement inserts to
         // `upsert_node` rather than a raw id-keyed insert.
+        // A replacement never lands on a node tied to a speaker (#735).
         for (const replacement of operation.replacement_nodes) {
           upsertMaterializedGraphNodeByName(
             graph,
@@ -1509,6 +1518,8 @@ function applyProjectionGraphPatch(
             replacement.name,
             replacement.entity_type,
             replacement.description,
+            null,
+            true,
           );
         }
         break;
