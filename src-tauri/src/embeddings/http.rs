@@ -341,24 +341,6 @@ impl EmbeddingProvider for EmbeddingHttpProvider {
                 None,
             )
         })?;
-        response.data.sort_unstable_by_key(|item| item.index);
-        if response
-            .data
-            .iter()
-            .enumerate()
-            .any(|(index, item)| item.index != index)
-        {
-            return Err(self.error(
-                request.source_data_classes.clone(),
-                failure(RuntimeErrorCode::InvalidResponse),
-                None,
-            ));
-        }
-        let vectors = response
-            .data
-            .into_iter()
-            .map(|item| item.embedding)
-            .collect();
         let usage = UsageReport {
             input_tokens: response.usage.as_ref().and_then(|u| u.prompt_tokens),
             total_tokens: response.usage.as_ref().and_then(|u| u.total_tokens),
@@ -367,17 +349,35 @@ impl EmbeddingProvider for EmbeddingHttpProvider {
         };
         let receipt = self.receipt(
             request.source_data_classes.clone(),
-            response.model,
+            response.model.take(),
             usage,
             None,
         );
-        EmbeddingResponse::try_new(&request, self.spec(), vectors, receipt).map_err(|error| {
-            self.error(
-                request.source_data_classes.clone(),
-                failure(RuntimeErrorCode::InvalidResponse),
-                Some(error),
-            )
-        })
+        // The endpoint answered and may have billed the call, so an answer
+        // rejected below keeps the usage and served model it reported.
+        let rejected = |receipt: DataMovementReceipt, invalid_response| EmbeddingCallError {
+            receipt: Box::new(DataMovementReceipt {
+                terminal_diagnostic: Some(failure(RuntimeErrorCode::InvalidResponse)),
+                ..receipt
+            }),
+            invalid_response,
+        };
+        response.data.sort_unstable_by_key(|item| item.index);
+        if response
+            .data
+            .iter()
+            .enumerate()
+            .any(|(index, item)| item.index != index)
+        {
+            return Err(rejected(receipt, None));
+        }
+        let vectors = response
+            .data
+            .into_iter()
+            .map(|item| item.embedding)
+            .collect();
+        EmbeddingResponse::try_new(&request, self.spec(), vectors, receipt.clone())
+            .map_err(|error| rejected(receipt, Some(error)))
     }
 }
 

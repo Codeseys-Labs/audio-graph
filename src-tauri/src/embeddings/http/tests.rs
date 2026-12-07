@@ -232,6 +232,47 @@ async fn malformed_vectors_are_typed_errors_with_attempted_receipts() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn a_rejected_answer_keeps_the_usage_and_served_model_it_reported() {
+    // One vector for two inputs, then two vectors whose indexes skip an input.
+    for (body, invalid_response) in [
+        (
+            r#"{"data":[{"index":0,"embedding":[1,2]}],"model":"served-model","usage":{"prompt_tokens":5,"total_tokens":6}}"#,
+            Some(EmbeddingResponseError::VectorCount),
+        ),
+        (
+            r#"{"data":[{"index":0,"embedding":[1,2]},{"index":2,"embedding":[3,4]}],"model":"served-model","usage":{"prompt_tokens":5,"total_tokens":6}}"#,
+            None,
+        ),
+    ] {
+        let (listener, base) = fixture().await;
+        let provider = make_provider(
+            EmbeddingRouteKind::VllmLoopback,
+            base,
+            ProviderContentEgressPolicy::allow("byok_cloud"),
+        );
+        let server = tokio::spawn(serve(listener, body));
+        let error = provider
+            .embed(request(&provider), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.invalid_response, invalid_response);
+        let receipt = error.receipt;
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            Some(failure(RuntimeErrorCode::InvalidResponse))
+        );
+        assert_eq!(receipt.usage.input_tokens, Some(5));
+        assert_eq!(receipt.usage.total_tokens, Some(6));
+        assert_eq!(receipt.usage.embedding_inputs, Some(2));
+        assert_eq!(receipt.served_model.as_deref(), Some("served-model"));
+        assert_eq!(receipt.model_identity_source, ModelIdentitySource::Served);
+        assert_eq!(receipt.data_classes, vec![DataClass::TranscriptText]);
+        server.await.unwrap();
+    }
+}
+
 #[test]
 fn endpoint_admission_rejects_non_loopback_names_cloud_tags_and_insecure_cloud() {
     let spec = EmbeddingModelSpec {
