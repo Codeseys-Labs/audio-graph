@@ -557,8 +557,10 @@ mod engine {
     enum LaneEngine {
         #[cfg(feature = "diarization-clustering")]
         Clustering(clustering::ClusteringLane),
+        // Boxed: several times the size of the clustering lane, which is only
+        // handles to its worker threads.
         #[cfg(feature = "diarization")]
-        Sortformer(sortformer::SortformerLane),
+        Sortformer(Box<sortformer::SortformerLane>),
     }
 
     /// One source's lane.
@@ -638,7 +640,7 @@ mod engine {
                 &shared.local_resource_scheduler,
                 emitter,
             )
-            .map(LaneEngine::Sortformer),
+            .map(|lane| LaneEngine::Sortformer(Box::new(lane))),
             _ => Err(crate::diarization::bus::LaneOpenError::Permanent(
                 "No neural backend",
             )),
