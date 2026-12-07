@@ -583,7 +583,7 @@ The app logs its close as fixed codes. `logscan.ts` counts each one per launch, 
 
 - `close.hidden_capturing`, `close.capturing_no_tray`, `close.exit_requested`, `close.hide_failed`;
 - `shutdown.begin`, `shutdown.exit`, `shutdown.exit.deadline`, `shutdown.watchdog_unavailable`, `shutdown.capture_ledger_uncertain`, `shutdown.capture_ledger_failed`;
-- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `capture`, `status`, `session_workers`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary`, `app_workers` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
+- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `process_services`, `capture`, `status`, `session_workers`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary`, `app_workers` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
 - `shutdown.transcript_rows_unwritten count=<n>`, summed into `transcriptRowsUnwritten`;
 - `capture_stop.transcript_tail_unconfirmed` and `capture_stop.session_workers_pending`. The latter records that Stop reached its deadline with session workers still running.
 
@@ -3559,6 +3559,7 @@ const bump = (o: Record<string, number>, k: string) => {
 // shutdown.rs, and the Stop codes from commands.rs. A line is one code, whole.
 const EXIT_STEPS = [
   "pre_exit_analytics",
+  "process_services",
   "capture",
   "status",
   "session_workers",
