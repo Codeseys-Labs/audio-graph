@@ -75,6 +75,7 @@ use tokio_tungstenite::{
 // Closed, content-free runtime diagnostics (issue #145). Every error this
 // module logs or emits carries one of these typed envelopes instead of raw
 // provider / transport text.
+use crate::gemini::event_sender::RealtimeEventSender;
 use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnostic, RuntimeDiagnosticContext, RuntimeErrorCode, RuntimeErrorDiagnostic,
     RuntimeOperation, RuntimeRetryDelayBucket, RuntimeSafeRecoveryAction, RuntimeStatusClass,
@@ -719,22 +720,16 @@ impl OpenAiRealtimeClient {
             let (atx, arx) = tokio_mpsc::channel::<AudioCmd>(OPENAI_S2S_AUDIO_QUEUE_CAP);
 
             let session_handle = tokio::spawn(async move {
+                let events = RealtimeEventSender::new(event_tx.clone(), session_cancel.clone());
                 tokio::select! {
                     biased;
-                    _ = session_cancel.cancelled() => {
-                        connected.store(false, Ordering::SeqCst);
-                        user_disconnected.store(true, Ordering::SeqCst);
-                        if !disconnected_emitted.swap(true, Ordering::SeqCst) {
-                            let _ = event_tx.try_send(OpenAiRealtimeEvent::Disconnected);
-                        }
-                        task_accounting.record_terminal(realtime::cancelled());
-                    }
+                    _ = session_cancel.cancelled() => {},
                     _ = session_task(OpenAiRealtimeSessionCtx {
                         writer,
                         reader,
                         audio_rx: arx,
                         config,
-                        event_tx: event_tx.clone(),
+                        event_tx: events,
                         connected: connected.clone(),
                         user_disconnected: user_disconnected.clone(),
                         disconnected_emitted: disconnected_emitted.clone(),
@@ -744,6 +739,14 @@ impl OpenAiRealtimeClient {
                         #[cfg(test)]
                         run_io_entries: None,
                     }) => {},
+                }
+                if session_cancel.is_cancelled() {
+                    connected.store(false, Ordering::SeqCst);
+                    user_disconnected.store(true, Ordering::SeqCst);
+                    if !disconnected_emitted.swap(true, Ordering::SeqCst) {
+                        let _ = event_tx.try_send(OpenAiRealtimeEvent::Disconnected);
+                    }
+                    task_accounting.record_terminal(realtime::cancelled());
                 }
             });
 
@@ -911,6 +914,7 @@ impl RealtimeAgentSession for OpenAiRealtimeClient {
                     Err(_) => {
                         cancel.cancel();
                         handle.abort();
+                        let _ = handle.await;
                         Err(realtime::cancelled())
                     }
                 }
@@ -935,6 +939,7 @@ impl Drop for OpenAiRealtimeClient {
             let _ = tx.try_send(AudioCmd::Stop);
         }
         self.audio_tx = None;
+        self.cancel.cancel();
 
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(std::time::Duration::from_secs(3));
@@ -1202,14 +1207,13 @@ fn backoff_for_attempt(attempt: u32) -> Option<u64> {
 /// places that can observe a single teardown. Returns `true` if this call was
 /// the one that actually emitted.
 fn emit_disconnected_once(
-    event_tx: &crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    event_tx: &RealtimeEventSender<OpenAiRealtimeEvent>,
     disconnected_emitted: &Arc<AtomicBool>,
 ) -> bool {
     if disconnected_emitted.swap(true, Ordering::SeqCst) {
         return false;
     }
-    let _ = event_tx.send(OpenAiRealtimeEvent::Disconnected);
-    true
+    event_tx.send(OpenAiRealtimeEvent::Disconnected)
 }
 
 /// Bundles everything `session_task` owns for a single S2S session. Collapses a
@@ -1220,7 +1224,7 @@ struct OpenAiRealtimeSessionCtx {
     reader: WsReader,
     audio_rx: tokio_mpsc::Receiver<AudioCmd>,
     config: OpenAiRealtimeConfig,
-    event_tx: crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    event_tx: RealtimeEventSender<OpenAiRealtimeEvent>,
     connected: Arc<AtomicBool>,
     user_disconnected: Arc<AtomicBool>,
     disconnected_emitted: Arc<AtomicBool>,
@@ -1275,6 +1279,9 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
             accounting: accounting.as_ref(),
         })
         .await;
+        if event_tx.is_cancelled() {
+            break;
+        }
 
         connected.store(false, Ordering::SeqCst);
 
@@ -1316,16 +1323,16 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                         log::warn!(
                             "OpenAI Realtime S2S session: reconnect budget exhausted ({reconnect_attempts} attempts)"
                         );
-                        let _ = event_tx.send(OpenAiRealtimeEvent::error(
-                            OpenAiRealtimeErrorSite::ReconnectExhausted,
-                            OpenAiRealtimeErrorCategory::Network,
-                            OpenAiRealtimeErrorCategory::Network.runtime_diagnostic(),
-                        ));
                         if let Some(accounting) = &accounting {
                             accounting.record_terminal(
                                 OpenAiRealtimeErrorCategory::Network.runtime_diagnostic(),
                             );
                         }
+                        let _ = event_tx.send(OpenAiRealtimeEvent::error(
+                            OpenAiRealtimeErrorSite::ReconnectExhausted,
+                            OpenAiRealtimeErrorCategory::Network,
+                            OpenAiRealtimeErrorCategory::Network.runtime_diagnostic(),
+                        ));
                         break false;
                     };
 
@@ -1393,6 +1400,14 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                                 "OpenAI Realtime S2S session: reconnect attempt {reconnect_attempts} failed ({:?})",
                                 e.category,
                             );
+                            if matches!(
+                                e.category,
+                                OpenAiRealtimeErrorCategory::Auth
+                                    | OpenAiRealtimeErrorCategory::AuthExpired
+                            ) && let Some(accounting) = &accounting
+                            {
+                                accounting.record_terminal(e.diagnostic.clone());
+                            }
                             let _ = event_tx.send(OpenAiRealtimeEvent::error(
                                 OpenAiRealtimeErrorSite::ReconnectFailed,
                                 e.category.clone(),
@@ -1423,7 +1438,7 @@ struct RunIoCtx<'a> {
     writer: &'a mut WsWriter,
     reader: &'a mut WsReader,
     audio_rx: &'a mut tokio_mpsc::Receiver<AudioCmd>,
-    event_tx: &'a crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    event_tx: &'a RealtimeEventSender<OpenAiRealtimeEvent>,
     /// Flipped to `true` when this socket's `session.updated` is parsed.
     connected: &'a Arc<AtomicBool>,
     user_disconnected: &'a Arc<AtomicBool>,
@@ -1460,6 +1475,9 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
     let mut session_confirmed = false;
 
     loop {
+        if event_tx.is_cancelled() {
+            return DisconnectKind::UserRequested;
+        }
         tokio::select! {
             cmd = audio_rx.recv() => {
                 match cmd {
@@ -1586,12 +1604,16 @@ pub(crate) fn handle_server_message(
     text: &str,
     tx: &crossbeam_channel::Sender<OpenAiRealtimeEvent>,
 ) -> bool {
-    handle_server_message_accounted(text, tx, None)
+    handle_server_message_accounted(
+        text,
+        &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
+        None,
+    )
 }
 
 fn handle_server_message_accounted(
     text: &str,
-    tx: &crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    tx: &RealtimeEventSender<OpenAiRealtimeEvent>,
     accounting: Option<&RealtimeSessionAccounting>,
 ) -> bool {
     let parsed: Value = match serde_json::from_str(text) {
@@ -1660,6 +1682,13 @@ fn handle_server_message_accounted(
             // Issue #145: classify structurally; the event message is the
             // closed site token and the provider body is never echoed.
             let (category, diagnostic) = classify_error_frame(parsed.get("error"));
+            if matches!(
+                category,
+                OpenAiRealtimeErrorCategory::Auth | OpenAiRealtimeErrorCategory::AuthExpired
+            ) && let Some(accounting) = accounting
+            {
+                accounting.record_terminal(diagnostic.clone());
+            }
             let _ = tx.send(OpenAiRealtimeEvent::error(
                 OpenAiRealtimeErrorSite::ErrorFrame,
                 category,
@@ -1875,6 +1904,12 @@ mod tests {
             ] {
                 socket.send(Message::Text(payload.to_string().into())).await.unwrap();
             }
+            let frame = Message::Text(json!({"type":"response.output_audio_transcript.delta","delta":"queued"}).to_string().into());
+            for _ in 0..500 {
+                if socket.send(frame.clone()).await.is_err() {
+                    return;
+                }
+            }
             let _ = socket.next().await;
         }).await;
         let receipt = tokio::task::spawn_blocking(move || {
@@ -1895,9 +1930,19 @@ mod tests {
                     break;
                 }
             }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !rx.is_full() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rx.is_full(), "fixture must saturate the event queue");
+            let started = std::time::Instant::now();
             cancel.cancel();
             assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
             let receipt = client.finish().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancellation must unblock event delivery"
+            );
             assert!(!client.is_connected());
             receipt
         })
@@ -1913,6 +1958,59 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_finish_preserves_terminal_provider_diagnostic() {
+        for (code, category) in [
+            ("session_expired", OpenAiRealtimeErrorCategory::AuthExpired),
+            ("invalid_api_key", OpenAiRealtimeErrorCategory::Auth),
+        ] {
+            let (url, server) = ws_fixture::spawn_server(move |mut socket| async move {
+                socket.send(Message::Text(json!({"type":"session.updated"}).to_string().into())).await.unwrap();
+                socket.send(Message::Text(json!({"type":"error","error":{"code":code,"message":"private-provider-message"}}).to_string().into())).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }).await;
+            let receipt = tokio::task::spawn_blocking(move || {
+                let mut client = OpenAiRealtimeClient::new(test_config());
+                client
+                    .connect_authorized(
+                        authorized_request(),
+                        CancellationToken::new(),
+                        async |_| Ok(ws_fixture::connect_client(&url).await.split()),
+                    )
+                    .unwrap();
+                let rx = client.event_rx();
+                loop {
+                    if matches!(
+                        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                        OpenAiRealtimeEvent::Error { .. }
+                    ) {
+                        break;
+                    }
+                }
+                client.finish().unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                receipt.terminal_diagnostic,
+                Some(category.runtime_diagnostic())
+            );
+            assert!(
+                !serde_json::to_string(&receipt)
+                    .unwrap()
+                    .contains("private-provider-message")
+            );
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     async fn recv_event(
@@ -2650,6 +2748,7 @@ mod tests {
     #[test]
     fn emit_disconnected_once_dedupes() {
         let (tx, rx) = crossbeam_channel::bounded(16);
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
         let guard = Arc::new(AtomicBool::new(false));
         assert!(emit_disconnected_once(&tx, &guard));
         assert!(!emit_disconnected_once(&tx, &guard));
@@ -2664,6 +2763,7 @@ mod tests {
     #[test]
     fn emit_disconnected_once_re_arms_per_session() {
         let (tx, rx) = crossbeam_channel::bounded(16);
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
         let guard = Arc::new(AtomicBool::new(false));
         assert!(emit_disconnected_once(&tx, &guard));
         assert!(matches!(
@@ -2825,7 +2925,7 @@ mod tests {
             reader,
             audio_rx,
             config: test_config(),
-            event_tx,
+            event_tx: RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected: Arc::clone(&connected),
             user_disconnected: Arc::clone(&user_disconnected),
             disconnected_emitted,
@@ -2992,7 +3092,7 @@ mod tests {
             reader,
             audio_rx,
             config: test_config(),
-            event_tx,
+            event_tx: RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected: Arc::clone(&connected),
             user_disconnected: Arc::clone(&user_disconnected),
             disconnected_emitted,
@@ -3104,7 +3204,7 @@ mod tests {
                 writer: &mut writer,
                 reader: &mut reader,
                 audio_rx: &mut audio_rx,
-                event_tx: &event_tx,
+                event_tx: &RealtimeEventSender::new(event_tx, CancellationToken::new()),
                 connected: &connected,
                 user_disconnected: &user_disconnected,
                 ready_event: &ready_event,

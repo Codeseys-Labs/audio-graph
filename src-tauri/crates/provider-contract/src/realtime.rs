@@ -131,7 +131,11 @@ impl RealtimeSessionAccounting {
     }
 
     pub fn record_terminal(&self, diagnostic: RuntimeDiagnostic) {
-        self.0.lock().expect("receipt lock").terminal_diagnostic = Some(diagnostic);
+        self.0
+            .lock()
+            .expect("receipt lock")
+            .terminal_diagnostic
+            .get_or_insert(diagnostic);
     }
 
     pub fn receipt(&self) -> DataMovementReceipt {

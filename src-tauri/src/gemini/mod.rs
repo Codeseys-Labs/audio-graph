@@ -79,6 +79,8 @@ use audio_graph_provider_contract::{
         RealtimeSessionAccounting, RealtimeSessionRequest,
     },
 };
+pub(crate) mod event_sender;
+use event_sender::RealtimeEventSender;
 const PROVIDER: ProviderId = ProviderId("realtime_agent.gemini_live");
 const ROUTE: RouteId = RouteId("route.realtime_agent.gemini_live");
 // ---------------------------------------------------------------------------
@@ -873,17 +875,19 @@ impl GeminiLiveClient {
             // Spawn the session task, which owns both halves of the socket
             // and handles reconnects (including full setup-handshake replay).
             let session_handle = tokio::spawn(async move {
+                let events = RealtimeEventSender::new(event_tx.clone(), session_cancel.clone());
                 tokio::select! {
                     biased;
-                    _ = session_cancel.cancelled() => {
-                        connected.store(false, Ordering::SeqCst);
-                        user_disconnected.store(true, Ordering::SeqCst);
-                        let _ = event_tx.try_send(GeminiEvent::Disconnected);
-                        task_accounting.record_terminal(realtime::cancelled());
-                    }
-                    _ = session_task(writer, reader, arx, config, event_tx.clone(),
+                    _ = session_cancel.cancelled() => {},
+                    _ = session_task(writer, reader, arx, config, events,
                         connected.clone(), user_disconnected.clone(), resumption_handle,
                         Some(&task_accounting)) => {},
+                }
+                if session_cancel.is_cancelled() {
+                    connected.store(false, Ordering::SeqCst);
+                    user_disconnected.store(true, Ordering::SeqCst);
+                    let _ = event_tx.try_send(GeminiEvent::Disconnected);
+                    task_accounting.record_terminal(realtime::cancelled());
                 }
             });
 
@@ -1066,6 +1070,7 @@ impl RealtimeAgentSession for GeminiLiveClient {
                     Err(_) => {
                         cancel.cancel();
                         handle.abort();
+                        let _ = handle.await;
                         Err(realtime::cancelled())
                     }
                 }
@@ -1093,6 +1098,7 @@ impl Drop for GeminiLiveClient {
             let _ = tx.try_send(AudioCmd::Stop);
         }
         self.audio_tx = None;
+        self.cancel.cancel();
 
         // Shut down the tokio runtime (this joins background tasks).
         if let Some(rt) = self.rt.take() {
@@ -1720,7 +1726,7 @@ async fn session_task(
     initial_reader: WsReader,
     mut audio_rx: tokio_mpsc::Receiver<AudioCmd>,
     config: GeminiConfig,
-    event_tx: crossbeam_channel::Sender<GeminiEvent>,
+    event_tx: RealtimeEventSender<GeminiEvent>,
     connected: Arc<AtomicBool>,
     user_disconnected: Arc<AtomicBool>,
     resumption_handle: Arc<std::sync::Mutex<Option<String>>>,
@@ -1745,6 +1751,9 @@ async fn session_task(
             accounting,
         )
         .await;
+        if event_tx.is_cancelled() {
+            break;
+        }
 
         // Any fresh disconnect resets the "connected" flag so the rest of
         // the app knows we're recovering. `send_audio` tolerates this.
@@ -1779,15 +1788,15 @@ async fn session_task(
                     log::warn!(
                         "Gemini session: reconnect budget exhausted ({reconnect_attempts} attempts)"
                     );
+                    if let Some(accounting) = accounting {
+                        accounting
+                            .record_terminal(GeminiErrorCategory::Network.runtime_diagnostic());
+                    }
                     let _ = event_tx.send(GeminiEvent::error(
                         GeminiErrorSite::ReconnectExhausted,
                         GeminiErrorCategory::Network,
                         GeminiErrorCategory::Network.runtime_diagnostic(),
                     ));
-                    if let Some(accounting) = accounting {
-                        accounting
-                            .record_terminal(GeminiErrorCategory::Network.runtime_diagnostic());
-                    }
                     break;
                 };
 
@@ -1856,6 +1865,13 @@ async fn session_task(
                             "Gemini session: reconnect attempt {reconnect_attempts} failed ({:?})",
                             e.category,
                         );
+                        if matches!(
+                            e.category,
+                            GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired
+                        ) && let Some(accounting) = accounting
+                        {
+                            accounting.record_terminal(e.diagnostic.clone());
+                        }
                         let _ = event_tx.send(GeminiEvent::error(
                             GeminiErrorSite::ReconnectFailed,
                             e.category.clone(),
@@ -1884,13 +1900,16 @@ async fn run_io(
     writer: &mut WsWriter,
     reader: &mut WsReader,
     audio_rx: &mut tokio_mpsc::Receiver<AudioCmd>,
-    event_tx: &crossbeam_channel::Sender<GeminiEvent>,
+    event_tx: &RealtimeEventSender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
     user_disconnected: &Arc<AtomicBool>,
     content_egress_policy: ProviderContentEgressPolicy,
     accounting: Option<&RealtimeSessionAccounting>,
 ) -> DisconnectKind {
     loop {
+        if event_tx.is_cancelled() {
+            return DisconnectKind::UserRequested;
+        }
         tokio::select! {
             // Writer side: audio command from the caller.
             cmd = audio_rx.recv() => {
@@ -2000,10 +2019,16 @@ async fn run_io(
                         match category {
                             Some(category) => {
                                 log::warn!("Gemini: server closed connection ({category:?})");
+                                let diagnostic = close_frame_diagnostic(&category);
+                                if matches!(category, GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired)
+                                    && let Some(accounting) = accounting
+                                {
+                                    accounting.record_terminal(diagnostic.clone());
+                                }
                                 let _ = event_tx.send(GeminiEvent::error(
                                     GeminiErrorSite::ServerClose,
                                     category.clone(),
-                                    close_frame_diagnostic(&category),
+                                    diagnostic,
                                 ));
                                 return DisconnectKind::ServerClose {
                                     category: Some(category),
@@ -2057,12 +2082,17 @@ fn handle_server_message(
     tx: &crossbeam_channel::Sender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
 ) {
-    handle_server_message_accounted(text, tx, resumption_handle, None);
+    handle_server_message_accounted(
+        text,
+        &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
+        resumption_handle,
+        None,
+    );
 }
 
 fn handle_server_message_accounted(
     text: &str,
-    tx: &crossbeam_channel::Sender<GeminiEvent>,
+    tx: &RealtimeEventSender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
     accounting: Option<&RealtimeSessionAccounting>,
 ) {
@@ -2384,6 +2414,16 @@ mod tests {
                 "serverContent": {"turnComplete": true, "modelTurn": {"parts": [{"text":"private-transcript"}]}},
                 "usageMetadata": {"promptTokenCount": 5, "responseTokenCount": 3, "totalTokenCount": 8}
             }).to_string().into())).await.unwrap();
+            let frame = Message::Text(
+                json!({"serverContent":{"modelTurn":{"parts":[{"text":"queued"}]}}})
+                    .to_string()
+                    .into(),
+            );
+            for _ in 0..300 {
+                if socket.send(frame.clone()).await.is_err() {
+                    return;
+                }
+            }
             let _ = socket.next().await;
         });
         let receipt = tokio::task::spawn_blocking(move || {
@@ -2406,9 +2446,19 @@ mod tests {
                     break;
                 }
             }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !rx.is_full() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rx.is_full(), "fixture must saturate the event queue");
+            let started = std::time::Instant::now();
             cancel.cancel();
             assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
             let receipt = client.finish().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancellation must unblock event delivery"
+            );
             assert!(!client.is_connected());
             receipt
         })
@@ -2892,7 +2942,7 @@ mod tests {
                 },
                 "gemini-3.1-flash-live-preview",
             ),
-            event_tx,
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
             task_connected,
             task_user_disconnected,
             task_resumption_handle,
@@ -2997,7 +3047,7 @@ mod tests {
             &mut writer,
             &mut reader,
             &mut audio_rx,
-            &event_tx,
+            &RealtimeEventSender::new(event_tx, CancellationToken::new()),
             &resumption_handle,
             &user_disconnected,
             ProviderContentEgressPolicy::block("local_only"),
@@ -3252,7 +3302,7 @@ mod tests {
                 },
                 "gemini-3.1-flash-live-preview",
             ),
-            event_tx,
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected.clone(),
             user_disconnected.clone(),
             resumption_handle.clone(),
