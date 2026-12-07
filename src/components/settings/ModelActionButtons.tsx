@@ -63,20 +63,25 @@ export default function ModelActionButtons({
     downloadProgress !== null &&
     downloadProgress.status !== "complete";
   const isThisDeleting = isDeletingModel === model.filename;
+  const retryReplacement = model.is_downloaded && model.has_partial_download;
 
   return (
     <>
       <div className="model-card__actions">
-        {!model.is_downloaded && (
+        {(!model.is_downloaded || retryReplacement) && (
           <Button
             variant="primary"
             className="settings-model-action"
             onClick={() => downloadModel(model.filename)}
-            disabled={isDownloading}
+            disabled={isDownloading || isThisDeleting}
           >
             {isThisDownloading
               ? t("settings.buttons.downloading")
-              : t("settings.buttons.download")}
+              : t(
+                  retryReplacement
+                    ? "notifications.retry"
+                    : "settings.buttons.download",
+                )}
           </Button>
         )}
         {(model.is_downloaded || model.has_partial_download) && (

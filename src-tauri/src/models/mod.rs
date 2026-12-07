@@ -722,29 +722,28 @@ fn verify_archive_dir(path: &Path, required_files: &[&str]) -> bool {
         })
 }
 
-fn component_digest_matches(path: &Path, expected: &str) -> bool {
+fn component_digest_matches(path: &Path, expected: &str) -> std::io::Result<bool> {
     let mut expected_bytes = [0_u8; 32];
     if hex::decode_to_slice(expected, &mut expected_bytes).is_err() {
-        return false;
+        return Ok(false);
     }
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
+    let mut file = fs::File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 65_536];
     loop {
         match std::io::Read::read(&mut file, &mut buffer) {
             Ok(0) => break,
             Ok(count) => digest.update(&buffer[..count]),
-            Err(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
-    digest.finalize()[..] == expected_bytes
+    Ok(digest.finalize()[..] == expected_bytes)
 }
 
 pub fn silero_vad_valid(path: &Path) -> bool {
     verify_model_file(path, Some(SILERO_VAD_SIZE))
-        && component_digest_matches(path, SILERO_VAD_SHA256)
+        && component_digest_matches(path, SILERO_VAD_SHA256).unwrap_or(false)
 }
 
 fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) -> bool {
@@ -757,7 +756,8 @@ fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) ->
             _ => None,
         };
         if let Some(pin) = pin {
-            return verify_model_file(path, expected_size) && component_digest_matches(path, pin);
+            return verify_model_file(path, expected_size)
+                && component_digest_matches(path, pin).unwrap_or(false);
         }
     }
     if filename == SILERO_VAD_FILENAME {
@@ -768,24 +768,25 @@ fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) ->
 }
 
 fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
+    // An unavailable link still owns the filename and can be explicitly deleted.
+    if fs::symlink_metadata(path).is_err() {
+        return (false, false);
+    }
     if let Some(required) = def.archive_required_files {
-        let exists = path.exists();
-        return (exists, exists && verify_archive_dir(path, required));
+        return (true, verify_archive_dir(path, required));
     }
     if let Some(required) = def.component_required_files {
-        let exists = path.exists();
         let valid = if is_laya_checkpoint(def.filename) {
             LayaLayout::detect(def.filename, path).is_some()
         } else {
             verify_archive_dir(path, required)
         };
-        return (exists, exists && valid);
+        return (true, valid);
     }
 
-    let exists = path.exists();
     (
-        exists,
-        exists && verify_bare_model(path, def.filename, def.expected_size),
+        true,
+        verify_bare_model(path, def.filename, def.expected_size),
     )
 }
 
@@ -1025,8 +1026,8 @@ pub fn delete_model<R: tauri::Runtime>(
     }
 
     let models_dir = resolve_models_dir(app)?;
-    if !models_dir.join(format!(".{filename}.transfer")).exists()
-        && !crate::storage_roots::model_path(&models_dir, filename).exists()
+    if transfer::entry(&models_dir.join(format!(".{filename}.transfer")))?.is_none()
+        && transfer::entry(&crate::storage_roots::model_path(&models_dir, filename))?.is_none()
     {
         return Err(format!("Model file not found: {filename}"));
     }

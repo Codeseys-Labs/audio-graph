@@ -327,7 +327,9 @@ Laya import writes `.audiograph-laya-imported` alongside the checkpoint files. D
 
 Before opening a transfer, the installer checks free bytes on the destination volume for remaining payloads plus archive expansion. A model-scoped OS lock protects resumable partials and publication. Retries request the remaining byte range and validate the response boundaries. The complete SHA-256 covers the retained prefix and every new byte. Only verified files are renamed into place. Replacing a non-empty directory uses a recoverable rename pair. If the process exits between those renames, the next claim restores the previous installation.
 
-After an interrupted download, Settings offers Download to resume and Delete to discard the saved files. Confirming Delete removes the model and its saved transfer data. On a default Windows profile this includes any copy with the same filename in the legacy Roaming store. The filename lock prevents deletion during an active installation.
+After an interrupted first download, choose Download to resume. If the previous model is still installed and the replacement is staged, choose Retry. A complete verified stage can be published offline. If a file is temporarily unreadable, the installer keeps it for the next retry.
+
+Confirming Delete removes the model and its saved transfer data. For an unavailable model link, Delete removes the link itself. On a default Windows profile, deletion includes any copy with the same filename in the legacy Roaming store. The filename lock prevents deletion during an active installation.
 
 ---
 

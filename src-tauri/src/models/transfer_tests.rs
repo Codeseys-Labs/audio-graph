@@ -661,6 +661,70 @@ fn restart_discard_removes_a_stage_only_download_under_the_filename_claim() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn unreadable_verified_component_survives_for_offline_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    let mut def = bare("offline");
+    def.component_required_files = Some(&["a"]);
+    let pins = Manifest {
+        files: BTreeMap::from([("a".into(), pin(DATA))]),
+        ..Default::default()
+    };
+    for staged in [true, false] {
+        let store = Store::new();
+        let target = store.0.join(def.filename);
+        write_bundle(&target, &[("a", b"old")]);
+        let claim = Workspace::claim(&store.0, def.filename).unwrap();
+        let workspace = store.0.join(".fixture.transfer");
+        let file = if staged {
+            fs::create_dir(workspace.join("ready")).unwrap();
+            workspace.join("ready/a")
+        } else {
+            workspace.join(format!("0-{}.part", pin(DATA).sha256))
+        };
+        fs::write(&file, DATA).unwrap();
+        drop(claim);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .open(&file)
+            .unwrap();
+        assert!(fs::File::open(&file).is_err());
+        assert!(install(&def, &pins, &store.0, |_| {}).await.is_err());
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"old");
+        drop(held);
+        assert_eq!(fs::read(&file).unwrap(), DATA);
+        install(&def, &pins, &store.0, |_| {}).await.unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), DATA);
+    }
+}
+
+#[tokio::test]
+async fn cached_archive_retry_reclaims_compressed_partial_after_publication() {
+    let store = Store::new();
+    let mut def = bare("offline");
+    def.archive_required_files = Some(&["weights.onnx"]);
+    let archive = archive();
+    let pins = Manifest {
+        payload: Some(pin(&archive)),
+        files: BTreeMap::from([("weights.onnx".into(), pin(DATA))]),
+    };
+    let claim = Workspace::claim(&store.0, def.filename).unwrap();
+    let workspace = store.0.join(".fixture.transfer");
+    let target = store.0.join(def.filename);
+    write_bundle(&workspace.join("previous"), &[("weights.onnx", b"old")]);
+    write_bundle(&target, &[("weights.onnx", DATA)]);
+    let part = workspace.join(format!("0-{}.part", pin(&archive).sha256));
+    fs::write(&part, archive).unwrap();
+    drop(claim);
+    install(&def, &pins, &store.0, |_| {}).await.unwrap();
+    assert_eq!(fs::read(target.join("weights.onnx")).unwrap(), DATA);
+    assert!(!Workspace::has_partial(&store.0, def.filename));
+    assert!(!workspace.join("previous").exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn restart_after_windows_denies_publication_preserves_both_installations() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ};
@@ -728,23 +792,62 @@ fn each_compiled_catalog_entry_has_complete_integrity_metadata() {
 }
 
 #[cfg(any(windows, unix))]
+fn link_directory(parent: &Path, name: &str, destination: &Path) {
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/j", name])
+            .arg(destination.components().collect::<PathBuf>())
+            .current_dir(parent)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(destination, parent.join(name)).unwrap();
+}
+
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn dangling_laya_link_is_listed_as_invalid_and_can_be_deleted() {
+    let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+    ctx.config_mut().identifier = format!("ag.laya-link-{}", uuid::Uuid::new_v4());
+    let app = tauri::test::mock_builder().build(ctx).unwrap();
+    let root = get_models_dir(app.handle()).unwrap();
+    let backing = root.join("original");
+    let detached = root.join("detached");
+    for attempt_download in [false, true] {
+        write_laya_files(&backing, LAYA_BUNDLE_FILES, b"custom");
+        link_directory(&root, LAYA_ENGLISH, Path::new("original"));
+        fs::rename(&backing, &detached).unwrap();
+        let model = list_models(app.handle())
+            .unwrap()
+            .into_iter()
+            .find(|model| model.filename == LAYA_ENGLISH)
+            .unwrap();
+        assert!(model.is_downloaded && !model.is_valid);
+        if attempt_download {
+            let error = laya_install_without_http(&root, LAYA_ENGLISH)
+                .await
+                .unwrap_err();
+            assert!(error.contains("delete"), "{error}");
+        }
+        delete_model(app.handle(), LAYA_ENGLISH).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(root.join(LAYA_ENGLISH))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(detached.join("laya.onnx")).unwrap(), b"custom");
+        fs::rename(&detached, &backing).unwrap();
+    }
+}
+
+#[cfg(any(windows, unix))]
 #[tokio::test]
 async fn restart_does_not_follow_a_workspace_or_stage_directory_link() {
-    fn link(parent: &Path, name: &str, destination: &Path) {
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/d", "/c", "mklink", "/j", name])
-                .arg(destination.components().collect::<PathBuf>())
-                .current_dir(parent)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(destination, parent.join(name)).unwrap();
-    }
     let store = Store::new();
     let root = store.0.join("models");
     fs::create_dir(&root).unwrap();
@@ -753,7 +856,7 @@ async fn restart_does_not_follow_a_workspace_or_stage_directory_link() {
         &foreign,
         &[("previous/a", b"old"), ("lock", b""), ("keep", DATA)],
     );
-    link(&root, ".fixture.transfer", Path::new("../other-profile"));
+    link_directory(&root, ".fixture.transfer", Path::new("../other-profile"));
     assert!(!crate::storage_roots::model_path(&root, "fixture").exists());
     assert!(Workspace::claim(&root, "fixture").is_err());
     let workspace = root.join(".fixture.transfer");
@@ -762,7 +865,7 @@ async fn restart_does_not_follow_a_workspace_or_stage_directory_link() {
     let claim = Workspace::claim(&root, "fixture").unwrap();
     let stage = workspace.join("ready");
     fs::create_dir(&stage).unwrap();
-    link(&stage, "sub", Path::new("../../../other-profile"));
+    link_directory(&stage, "sub", Path::new("../../../other-profile"));
     drop(claim);
     let mut def = bare("offline");
     def.component_required_files = Some(&["sub/keep"]);

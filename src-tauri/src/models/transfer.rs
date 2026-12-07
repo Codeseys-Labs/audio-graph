@@ -13,10 +13,29 @@ pub(super) struct Pin {
 }
 
 impl Pin {
-    fn verifies(&self, path: &Path) -> bool {
-        fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.bytes)
-            && component_digest_matches(path, &self.sha256)
+    fn verifies(&self, path: &Path) -> Result<bool, String> {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() == self.bytes => {
+                component_digest_matches(path, &self.sha256).map_err(io_error)
+            }
+            Ok(_) => Ok(false),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(io_error(error)),
+        }
     }
+}
+
+fn files_verified(root: &Path, files: &BTreeMap<String, Pin>) -> Result<bool, String> {
+    for (name, pin) in files {
+        if !pin.verifies(&root.join(name))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -59,15 +78,10 @@ impl Manifest {
         components: Option<&[&str]>,
         archive: Option<&[&str]>,
     ) -> Result<bool, String> {
-        let files_verified = || {
-            self.files
-                .iter()
-                .all(|(name, pin)| pin.verifies(&target.join(name)))
-        };
+        if entry(target)?.is_none() {
+            return Ok(false);
+        }
         if is_laya_checkpoint(name) {
-            if entry(target)?.is_none() {
-                return Ok(false);
-            }
             let Some(layout) = LayaLayout::detect(name, target) else {
                 return Err("Existing Laya checkpoint is incomplete. To download a replacement, delete it first.".into());
             };
@@ -75,22 +89,18 @@ impl Manifest {
             // filenames are indistinguishable from damaged managed bytes on a pin mismatch.
             if (name == LAYA_MULTILINGUAL && layout == LayaLayout::Export)
                 || entry(&target.join(LAYA_IMPORT_MARKER))?.is_some_and(|m| m.is_file())
-                || files_verified()
+                || files_verified(target, &self.files)?
             {
                 return Ok(true);
             }
             return Err("Existing Laya checkpoint differs from the pinned download. To download a replacement, delete it first.".into());
         }
-        if !target.exists() {
-            return Ok(false);
-        }
         if components.is_some() || archive.is_some() {
-            return Ok(files_verified());
+            return files_verified(target, &self.files);
         }
-        Ok(self
-            .payload
+        self.payload
             .as_ref()
-            .is_some_and(|pin| pin.verifies(target)))
+            .map_or(Ok(false), |pin| pin.verifies(target))
     }
 }
 
@@ -107,7 +117,7 @@ fn io_error(error: std::io::Error) -> String {
     format!("Model storage error: {error}")
 }
 
-fn entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
+pub(super) fn entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -309,9 +319,8 @@ fn retain_verified_files(
             retain_verified_files(stage, &relative, pins, verified)?;
         } else if metadata.is_file()
             && !crate::sessions::is_reparse_point(&metadata)
-            && pins
-                .get(relative.as_path())
-                .is_some_and(|pin| pin.verifies(&path))
+            && let Some(pin) = pins.get(relative.as_path())
+            && pin.verifies(&path)?
         {
             verified.insert(relative);
         } else {
@@ -348,7 +357,7 @@ fn check_space(dir: &Path, needed: u64) -> Result<(), String> {
 
 async fn verified(path: &Path, pin: &Pin) -> Result<bool, String> {
     let (pin, path) = (pin.clone(), path.to_owned());
-    download_disk_work(move || Ok(pin.verifies(&path))).await
+    download_disk_work(move || pin.verifies(&path)).await
 }
 
 fn range_end(header: Option<&str>, offset: u64, total: u64) -> Option<u64> {
@@ -498,10 +507,7 @@ fn unpack(archive: &Path, stage: &Path, files: &BTreeMap<String, Pin>) -> Result
         std::io::copy(&mut item, &mut file).map_err(io_error)?;
         file.flush().map_err(io_error)?;
     }
-    if !files
-        .iter()
-        .all(|(name, pin)| pin.verifies(&stage.join(name)))
-    {
+    if !files_verified(stage, files)? {
         return Err("Extracted model SHA-256 verification failed".into());
     }
     Ok(())
@@ -530,7 +536,7 @@ pub(super) async fn install(
                 .installed(&existing, name, components, archive)?
                 .then_some(existing);
             let staged = if cached.is_some() {
-                workspace.discard("ready")?;
+                workspace.discard_partials()?;
                 Default::default()
             } else {
                 let staged = workspace.verified_stage(&pins.files)?;
