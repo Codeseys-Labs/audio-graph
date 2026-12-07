@@ -56,6 +56,70 @@ fn request() -> DecisionRequest {
 }
 
 #[tokio::test]
+async fn system_one_pre_cancelled_never_dispatches_http() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = SystemOneHttpEngine::new(
+        EndpointKind::Vllm {
+            url: format!("http://{}/v1/systemone", listener.local_addr().unwrap()),
+            model: "fixture".to_owned(),
+        },
+        None,
+    )
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
+    let cancel = audio_graph_provider_contract::CancellationToken::new();
+    cancel.cancel();
+    assert!(matches!(
+        engine.system_one_cancellable(&request(), cancel).await,
+        Err(DecisionError::Cancelled)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn system_one_cancels_in_flight_http_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.unwrap();
+        let _ = accepted_tx.send(());
+        std::future::pending::<()>().await;
+    });
+
+    let engine = SystemOneHttpEngine::new(
+        EndpointKind::Vllm {
+            url: format!("http://{address}/v1/systemone"),
+            model: "fixture".to_owned(),
+        },
+        None,
+    )
+    .unwrap()
+    .with_content_egress_policy(ProviderContentEgressPolicy::allow());
+
+    let cancel = audio_graph_provider_contract::CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let trigger = tokio::spawn(async move {
+        accepted_rx.await.unwrap();
+        cancel_trigger.cancel();
+    });
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.system_one_cancellable(&request(), cancel),
+    )
+    .await
+    .expect("in-flight cancellation must return promptly");
+    trigger.await.unwrap();
+    server.abort();
+    assert!(matches!(result, Err(DecisionError::Cancelled)));
+}
+
+#[tokio::test]
 async fn shadow_privacy_policy_blocks_cloud_http_before_connect_or_body() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut engine =
