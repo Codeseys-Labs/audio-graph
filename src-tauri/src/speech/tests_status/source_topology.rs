@@ -1109,6 +1109,62 @@ fn a_final_superseding_a_promoted_deepgram_interim_is_counted_once_on_its_lane()
     });
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn deepgram_review_past_range_promotion_stays_on_the_finals_channel() {
+    for multichannel in [false, true] {
+        with_session("deepgram-channel-promotion", |app, dir| {
+            let routing = if multichannel {
+                DeepgramSourceRouting::Multichannel(two_channel_map())
+            } else {
+                DeepgramSourceRouting::Mono(Arc::new(RwLock::new(Some("mic".into()))))
+            };
+            let route = |channel, event| {
+                if multichannel {
+                    on_channel(channel, 2, event)
+                } else {
+                    event
+                }
+            };
+            let events = [
+                route(0, result("draft", 0.0, 0.5, false, false, None)),
+                route(1, result("remote draft", 1.0, 0.5, false, false, None)),
+                route(1, result("later", 5.0, 0.5, true, false, None)),
+                route(0, result("corrected", 0.0, 1.0, true, false, None)),
+            ];
+            receive_events(
+                app,
+                dir,
+                routing,
+                events,
+                SourceAttribution::default(),
+                false,
+            );
+            let events = load_transcript_events(&app.current_session_id()).unwrap();
+            let promoted: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.raw_event_ref.as_deref() == Some("deepgram.results.interim-promoted")
+                })
+                .map(|event| event.text.as_str())
+                .collect();
+            if multichannel {
+                assert_eq!(promoted, ["remote draft"]);
+            } else {
+                assert_eq!(promoted, ["draft", "remote draft"]);
+            }
+            let corrected = events
+                .iter()
+                .find(|event| event.is_final && event.text == "corrected")
+                .expect("mic final");
+            assert_eq!(corrected.revision_number, if multichannel { 2 } else { 3 });
+        });
+    }
+}
+
 /// CodeRabbit speech/mod.rs:9273. `disconnect()` sends its fallback
 /// `Disconnected` from the caller's thread when the session task has not
 /// finished in time, so it can land anywhere among the session's own events.

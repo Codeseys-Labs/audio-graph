@@ -2265,7 +2265,7 @@ fn past_range_pending_span_ids_orders_by_start_ascending() {
         );
     }
 
-    let ordered = super::past_range_pending_span_ids(&pending, "current-final-span", 100.0);
+    let ordered = super::past_range_pending_span_ids(&pending, "current-final-span", None, 100.0);
 
     let mut sorted_starts = starts;
     sorted_starts.sort_by(|a, b| a.total_cmp(b));

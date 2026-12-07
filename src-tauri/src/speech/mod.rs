@@ -8797,21 +8797,23 @@ const PENDING_INTERIM_MAX_AGE_SECS: f64 = 5.0;
 
 /// Pending span_ids whose retained interim is now provably in the past
 /// relative to `current_final_start` (the `start` of a final for some OTHER
-/// span), sorted by `start` ascending for deterministic promotion order when
-/// one final's arrival proves multiple pending spans stale at once (review
-/// finding: `HashMap` iteration order is randomized per process; the
-/// session-end flush already sorts for this same reason). Excludes
+/// span on the same channel), sorted by `start` ascending for deterministic
+/// promotion order when one final's arrival proves multiple pending spans
+/// stale at once (review finding: `HashMap` iteration order is randomized per
+/// process; the session-end flush already sorts for this same reason). Excludes
 /// `current_span_id` itself — that one is cleared directly by the final path
 /// via `pending_interims_by_span.remove` regardless of this heuristic.
 fn past_range_pending_span_ids(
     pending_interims_by_span: &HashMap<String, PendingInterimSpan>,
     current_span_id: &str,
+    current_channel: Option<&str>,
     current_final_start: f64,
 ) -> Vec<String> {
     let mut matches: Vec<(String, f64)> = pending_interims_by_span
         .iter()
         .filter(|(span_id, pending)| {
             span_id.as_str() != current_span_id
+                && pending.channel.as_deref() == current_channel
                 && pending.end_time + PAST_RANGE_PROMOTION_MARGIN_SECS <= current_final_start
         })
         .map(|(span_id, pending)| (span_id.clone(), pending.start))
@@ -9553,11 +9555,14 @@ fn run_deepgram_event_receiver_routed(
                 // its own TranscriptSegment(s) for this exact span_id.
                 pending_interims_by_span.remove(&span_id);
 
-                // Release older pending spans before publishing this final.
-                // Their own finals can still arrive later on this socket.
-                for stale_span_id in
-                    past_range_pending_span_ids(&pending_interims_by_span, &span_id, start)
-                {
+                // Release older pending spans on this channel before publishing
+                // this final. Their own finals can still arrive later on this socket.
+                for stale_span_id in past_range_pending_span_ids(
+                    &pending_interims_by_span,
+                    &span_id,
+                    channel.as_deref(),
+                    start,
+                ) {
                     if let Some(stale_pending) = pending_interims_by_span.remove(&stale_span_id) {
                         promote_pending_interim(
                             stale_span_id,
