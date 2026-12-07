@@ -145,8 +145,8 @@ impl ShutdownHandles {
 
     fn save_step(
         self: &Arc<Self>,
-        late: &mut Vec<(&'static str, std::sync::mpsc::Receiver<bool>)>,
         name: &'static str,
+        late: &mut Vec<(&'static str, std::sync::mpsc::Receiver<bool>)>,
         deadline: Instant,
         work: impl FnOnce(&Self) -> Outcome + Send + 'static,
     ) {
@@ -298,8 +298,8 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     // Its callback can still append the display row and submit extraction.
     let (canonical_done, canonical_completion) = std::sync::mpsc::channel();
     handles.save_step(
-        &mut late,
         "transcript_event_writer",
+        &mut late,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         move |h| {
             let outcome = match take_writer(&h.transcript_event_writer) {
@@ -311,8 +311,8 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         },
     );
     handles.save_step(
-        &mut late,
         "transcript_writer",
+        &mut late,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         move |h| {
             // A late canonical writer still owns its accepted display rows.
@@ -326,8 +326,8 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         },
     );
     handles.save_step(
-        &mut late,
         "projection_event_writer",
+        &mut late,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         |h| match take_writer(&h.projection_event_writer) {
             Some(writer) => Outcome::writer(writer.shutdown_result(None)),
@@ -361,7 +361,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     );
     // Both graph writers serialize on the graph mutex. A late or panicked
     // periodic worker must never suppress the final snapshot.
-    handles.save_step(&mut late, "graph_save", cutoff(GRAPH_SAVE_BUDGET), |h| {
+    handles.save_step("graph_save", &mut late, cutoff(GRAPH_SAVE_BUDGET), |h| {
         let ok = crate::persistence::autosave_final_save(
             &h.session_id,
             &h.knowledge_graph,
@@ -369,7 +369,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         );
         if ok { Outcome::Done } else { Outcome::Failed }
     });
-    handles.save_step(&mut late, "finalize", cutoff(STEP_BUDGET), |h| {
+    handles.save_step("finalize", &mut late, cutoff(STEP_BUDGET), |h| {
         let session = h
             .session_id
             .read()
