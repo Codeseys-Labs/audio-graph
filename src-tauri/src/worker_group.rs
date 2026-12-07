@@ -574,6 +574,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_seals_old_admission_when_stop_returns_before_the_drain() {
+        static LANE: Lane = Lane::new("restart-test", 1, 0);
+        let generation = WorkerGeneration::default();
+        let old = generation.current();
+        let runtime = Handle::current();
+        let (release, held) = tokio::sync::oneshot::channel();
+        assert!(old.spawn_task_on(&runtime, async { held.await.unwrap() }));
+        // Stop has signalled its producers, but its waiter never entered the drain.
+        old.stop_producers();
+        assert!(generation.begin().is_err());
+        let accepted_late_work = old.submit(&runtime, &LANE, async {});
+        release.send(()).unwrap();
+        assert!(old.drain_session(Duration::from_secs(1)).await);
+        assert!(!accepted_late_work);
+        generation.begin().unwrap();
+        let current = generation.current();
+        assert!(current.submit(&runtime, &LANE, async {}));
+        assert!(current.drain(Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
     async fn saturation_cancelled_wait_and_panicked_worker_preserve_admission() {
         static LANE: Lane = Lane::new("test", 1, 1);
         let generation = WorkerGeneration::default();

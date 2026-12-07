@@ -18821,9 +18821,9 @@ mod tests_status {
                 if reason == "session workers still own the active generation"
         ));
         release.send(()).unwrap();
-        assert!(crate::shared_runtime::block_on(
-            workers.drain_session(std::time::Duration::from_secs(3))
-        ));
+        // Rotation can retire a live receiver. Stop would instead wait for the
+        // publisher that this fixture keeps alive to deliver the stale receipt.
+        wait_until("old burst workers to finish", || workers.pending() == 0);
         assert!(matches!(
             app.rotate_session("rotated-burst"),
             crate::state::RotateOutcome::Rotated(_)
