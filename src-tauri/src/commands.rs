@@ -4063,13 +4063,14 @@ pub async fn start_transcribe(
                 let engine_empty = state
                     .llm_engine
                     .lock()
-                    .map(|g| g.is_none())
+                    .map(|g| g.as_ref().is_none_or(|engine| !engine.is_loaded()))
                     .unwrap_or(false);
                 if engine_empty {
                     let models_dir_clone = models_dir.clone();
                     let llm_engine_clone = state.llm_engine.clone();
                     let generation = state.llm_load_generation.clone();
                     let compute = local_compute.clone();
+                    let scheduler = state.local_resource_scheduler.clone();
                     let model_path = models_dir_clone.join(crate::models::LLM_MODEL_FILENAME);
                     if model_path.exists() {
                         log::info!("Auto-loading local LLM model for LocalLlama provider...");
@@ -4079,10 +4080,13 @@ pub async fn start_transcribe(
                                 match crate::llm::LlmEngine::with_compute(
                                     &model_path.to_string_lossy(),
                                     &compute,
+                                    &scheduler,
                                 ) {
                                     Ok(engine) => {
                                         if let Ok(mut guard) = llm_engine_clone.lock()
-                                            && guard.is_none()
+                                            && guard
+                                                .as_ref()
+                                                .is_none_or(|engine| !engine.is_loaded())
                                             && install_llm_if_current(
                                                 &mut guard,
                                                 &generation,
@@ -8801,8 +8805,9 @@ pub async fn load_llm_model(
             .local_compute
             .clone();
         let path = model_path.clone();
+        let scheduler = state.local_resource_scheduler.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute)
+            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute, &scheduler)
         })
         .await
         .map_err(|e| format!("Failed to spawn LLM loading task: {}", e))?

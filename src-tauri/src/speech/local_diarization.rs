@@ -628,10 +628,13 @@ mod engine {
             )
             .map(LaneEngine::Clustering),
             #[cfg(feature = "diarization")]
-            DiarizationBackend::Sortformer { model_path } => {
-                sortformer::SortformerLane::open(model_path, local_compute, emitter)
-                    .map(LaneEngine::Sortformer)
-            }
+            DiarizationBackend::Sortformer { model_path } => sortformer::SortformerLane::open(
+                model_path,
+                local_compute,
+                &shared.local_resource_scheduler,
+                emitter,
+            )
+            .map(LaneEngine::Sortformer),
             _ => None,
         }?;
         Some(LocalLane {
@@ -920,9 +923,10 @@ mod engine {
             pub(super) fn open(
                 model_path: &Path,
                 local_compute: &crate::settings::LocalComputeSettings,
+                scheduler: &audio_graph_local_compute::LocalResourceScheduler,
                 emitter: LocalSpanEmitter,
             ) -> Option<Self> {
-                match SortformerStream::new(model_path, local_compute) {
+                match SortformerStream::new(model_path, local_compute, scheduler) {
                     Ok(stream) => {
                         log::info!("Sortformer diarization lane opened");
                         // The engine reports spans of the window it holds: one
@@ -938,8 +942,8 @@ mod engine {
                             failures: FeedFailureBudget::default(),
                         })
                     }
-                    Err(_) => {
-                        log::warn!("Sortformer diarization engine unavailable");
+                    Err(error) => {
+                        log::warn!("Sortformer diarization engine unavailable: {error}");
                         None
                     }
                 }

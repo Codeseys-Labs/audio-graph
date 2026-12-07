@@ -6935,11 +6935,28 @@ fn run_asr_worker(
     use whisper_rs::{WhisperContext, WhisperContextParameters};
 
     // ── Load Whisper model on this thread ────────────────────────────────
-    let (profile, device) = crate::settings::compute::ggml_profile(
+    use audio_graph_local_compute::WorkloadKind;
+    let bytes = std::fs::metadata(&model_path_str).map_or(0, |m| m.len());
+    let request = crate::settings::compute::model_request(WorkloadKind::SttLive, bytes, false);
+    let (profile, device, mut lease) = match crate::settings::compute::ggml_admit(
+        &shared.local_resource_scheduler,
         &config.local_compute,
-        audio_graph_local_compute::WorkloadKind::SttLive,
+        WorkloadKind::SttLive,
         whisper_devices(),
-    );
+        request,
+    ) {
+        Ok(admitted) => admitted,
+        Err(code) => {
+            let diagnostic = RuntimeErrorDiagnostic::new(
+                code,
+                true,
+                audio_graph_ipc_contract::runtime_diagnostic::RuntimeSafeRecoveryAction::RetryAfterDelay,
+                RuntimeDiagnosticContext::new(RuntimeOperation::Transcription).with_transport(RuntimeTransport::Native),
+            ).into();
+            set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
+            return;
+        }
+    };
     let mut params = WhisperContextParameters::default();
     params
         .use_gpu(device.is_some())
@@ -6971,6 +6988,7 @@ fn run_asr_worker(
             return;
         }
     };
+    lease.mark_loaded();
 
     let mut asr_worker = AsrWorker::new(asr_config);
 
@@ -6987,6 +7005,7 @@ fn run_asr_worker(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut asr_count: u64 = 0;
@@ -7248,6 +7267,7 @@ pub(crate) fn run_speech_processor_diarization_only(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut count: u64 = 0;
@@ -7666,6 +7686,7 @@ fn run_cloud_asr_worker(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut asr_count: u64 = 0;

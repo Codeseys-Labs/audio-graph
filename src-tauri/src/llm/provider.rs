@@ -1179,7 +1179,11 @@ impl LocalLlamaLlm {
             return Err(engine_failure(Code::Internal));
         };
         match slot.lock() {
-            Ok(guard) => guard.as_ref().cloned().ok_or_else(engine_not_loaded),
+            Ok(guard) => guard
+                .as_ref()
+                .filter(|engine| engine.is_loaded())
+                .cloned()
+                .ok_or_else(engine_not_loaded),
             Err(_) => Err(engine_failure(Code::Internal)),
         }
     }

@@ -565,18 +565,102 @@ impl From<StoredDecisionRecord> for DecisionRecord {
 }
 
 struct CachedNativeEngine {
-    profile: audio_graph_local_compute::ExecutionProfile,
+    settings: crate::settings::LocalComputeSettings,
     route_id: &'static str,
     models_dir: PathBuf,
-    engine: Arc<dyn DecisionEngine>,
+    engine: audio_graph_local_compute::IdleResident<Arc<dyn DecisionEngine>>,
 }
-#[derive(Default)]
+
+struct ActiveNative {
+    settings: crate::settings::LocalComputeSettings,
+    route_id: &'static str,
+    models_dir: PathBuf,
+    cache: Arc<Mutex<Option<CachedNativeEngine>>>,
+    engine: Option<Arc<dyn DecisionEngine>>,
+    lease: Mutex<Option<audio_graph_local_compute::ResidentLease>>,
+    loaded: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for ActiveNative {
+    fn drop(&mut self) {
+        let engine = self.engine.take().unwrap();
+        let lease = self.lease.get_mut().unwrap().take().unwrap();
+        if self.loaded.load(std::sync::atomic::Ordering::Acquire)
+            && let Ok(mut cache) = self.cache.lock()
+            && cache.is_none()
+        {
+            *cache = Some(CachedNativeEngine {
+                settings: self.settings.clone(),
+                route_id: self.route_id,
+                models_dir: self.models_dir.clone(),
+                engine: lease.park(engine),
+            });
+        } else {
+            drop(engine);
+            drop(lease);
+        }
+    }
+}
+
+struct NativeGuard(Arc<ActiveNative>);
+
+#[audio_graph_decision_contract::async_trait]
+impl DecisionEngine for NativeGuard {
+    fn id(&self) -> &str {
+        self.0.engine.as_ref().unwrap().id()
+    }
+    fn egress(&self) -> Egress {
+        Egress::Local
+    }
+    fn limits(&self) -> EngineLimits {
+        self.0.engine.as_ref().unwrap().limits()
+    }
+    async fn system_one(
+        &self,
+        request: &DecisionRequest,
+    ) -> Result<DecisionResponse, audio_graph_decision_contract::DecisionError> {
+        let active = self.0.clone();
+        let request = request.clone();
+        // Keep the reservation alive even if the awaiting caller is cancelled.
+        tokio::spawn(async move {
+            let result = active.engine.as_ref().unwrap().system_one(&request).await;
+            if result.is_ok()
+                && !active
+                    .loaded
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                active.lease.lock().unwrap().as_mut().unwrap().mark_loaded();
+            }
+            result
+        })
+        .await
+        .map_err(|_| audio_graph_decision_contract::DecisionError::Internal)?
+    }
+}
+
 pub struct EngineCache {
-    cached: Mutex<Option<CachedNativeEngine>>,
+    cached: Arc<Mutex<Option<CachedNativeEngine>>>,
+    scheduler: audio_graph_local_compute::LocalResourceScheduler,
     #[cfg(test)]
     fixture: Mutex<Option<Arc<dyn DecisionEngine>>>,
 }
+
+impl Default for EngineCache {
+    fn default() -> Self {
+        Self::with_scheduler(crate::settings::compute::scheduler())
+    }
+}
 impl EngineCache {
+    pub(crate) fn with_scheduler(
+        scheduler: audio_graph_local_compute::LocalResourceScheduler,
+    ) -> Self {
+        Self {
+            cached: Arc::default(),
+            scheduler,
+            #[cfg(test)]
+            fixture: Mutex::default(),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn set_fixture(&self, engine: Arc<dyn DecisionEngine>) {
         assert_eq!(engine.egress(), Egress::Local);
@@ -592,43 +676,74 @@ impl EngineCache {
         if let Some(engine) = self.fixture.lock().unwrap().clone() {
             return Ok(engine);
         }
+        use audio_graph_decision_contract::DecisionError;
         use audio_graph_decision_engine::ExecutionProvider;
-        use audio_graph_local_compute::ComputeBackend;
-        let profile = authorized.route.compute_profile(settings);
-        let mut cached = self
-            .cached
-            .lock()
-            .map_err(|_| audio_graph_decision_contract::DecisionError::Internal)?;
-        if let Some(slot) = cached.as_ref().filter(|slot| {
-            slot.route_id == authorized.route.id
-                && slot.models_dir == models_dir
-                && slot.profile == profile
-        }) {
-            return Ok(slot.engine.clone());
-        }
-        crate::settings::compute::log_placement(&profile);
-        let mut config = audio_graph_decision_engine::EngineConfig::new(models_dir.to_path_buf());
-        config.execution_provider = match profile.resolved_backend {
-            ComputeBackend::Cpu => ExecutionProvider::Cpu,
-            ComputeBackend::Cuda => ExecutionProvider::Cuda,
-            ComputeBackend::Metal => ExecutionProvider::Metal,
-            ComputeBackend::DirectMl => ExecutionProvider::DirectMl,
-            ComputeBackend::CoreMl => ExecutionProvider::CoreMl,
-            _ => return Err(audio_graph_decision_contract::DecisionError::Internal),
+        use audio_graph_local_compute::{ComputeBackend, WorkloadKind};
+        let route = authorized.route;
+        let mut cached = self.cached.lock().map_err(|_| DecisionError::Internal)?;
+        let resident = cached
+            .take()
+            .filter(|slot| {
+                slot.route_id == route.id
+                    && slot.models_dir == models_dir
+                    && slot.settings == *settings
+            })
+            .and_then(|slot| slot.engine.resume());
+        let was_loaded = resident.is_some();
+        let (engine, lease) = match resident {
+            Some(resident) => resident,
+            None => {
+                let (_, files) = crate::models::decision_model_metadata(route.model)
+                    .ok_or(DecisionError::Internal)?;
+                let bytes = files
+                    .iter()
+                    .try_fold(0u64, |total, file| {
+                        std::fs::metadata(models_dir.join(route.model).join(file))
+                            .map(|m| total.saturating_add(m.len()))
+                    })
+                    .map_err(|_| DecisionError::Internal)?;
+                let candle = route.engine == EngineKind::NativeD3;
+                let bytes = if candle {
+                    bytes.saturating_mul(2)
+                } else {
+                    bytes
+                };
+                let request =
+                    crate::settings::compute::model_request(WorkloadKind::Decision, bytes, candle);
+                let (mut profile, lease) = crate::settings::compute::admit(&self.scheduler, settings, WorkloadKind::Decision, route.compiled_backends(), request)
+                    .map_err(|code| match code {
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalVramExhausted => DecisionError::LocalVramExhausted,
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy => DecisionError::LocalResourceBusy,
+                        _ => DecisionError::Internal,
+                    })?;
+                route.set_precision(&mut profile);
+                let mut config =
+                    audio_graph_decision_engine::EngineConfig::new(models_dir.to_path_buf());
+                config.execution_provider = match profile.resolved_backend {
+                    ComputeBackend::Cpu => ExecutionProvider::Cpu,
+                    ComputeBackend::Cuda => ExecutionProvider::Cuda,
+                    ComputeBackend::Metal => ExecutionProvider::Metal,
+                    ComputeBackend::DirectMl => ExecutionProvider::DirectMl,
+                    ComputeBackend::CoreMl => ExecutionProvider::CoreMl,
+                    _ => return Err(DecisionError::Internal),
+                };
+                config.cpu_threads = Some(usize::from(profile.cpu_threads));
+                #[cfg_attr(not(feature = "decision-d3"), allow(unused_mut))]
+                let mut registry = audio_graph_decision_engine::EngineRegistry::default();
+                #[cfg(feature = "decision-d3")]
+                audio_graph_decision_engine::d3::register(&mut registry);
+                (registry.create(route.engine_id, &config)?, lease)
+            }
         };
-        config.cpu_threads = Some(usize::from(profile.cpu_threads));
-        #[cfg_attr(not(feature = "decision-d3"), allow(unused_mut))]
-        let mut registry = audio_graph_decision_engine::EngineRegistry::default();
-        #[cfg(feature = "decision-d3")]
-        audio_graph_decision_engine::d3::register(&mut registry);
-        let engine = registry.create(authorized.route.engine_id, &config)?;
-        *cached = Some(CachedNativeEngine {
-            profile,
-            route_id: authorized.route.id,
+        Ok(Arc::new(NativeGuard(Arc::new(ActiveNative {
+            settings: settings.clone(),
+            route_id: route.id,
             models_dir: models_dir.to_path_buf(),
-            engine: engine.clone(),
-        });
-        Ok(engine)
+            cache: self.cached.clone(),
+            engine: Some(engine),
+            lease: Mutex::new(Some(lease)),
+            loaded: std::sync::atomic::AtomicBool::new(was_loaded),
+        }))))
     }
 }
 
@@ -900,8 +1015,14 @@ pub async fn dispatch(
         Ok(engine) => {
             dispatch_authorized(&authorized, engine.as_ref(), request, context, records).await
         }
-        Err(_) => {
-            fail(&mut records, "engine_unavailable", start);
+        Err(error) => {
+            use audio_graph_decision_contract::DecisionError;
+            let code = match error {
+                DecisionError::LocalVramExhausted => "local_vram_exhausted",
+                DecisionError::LocalResourceBusy => "local_resource_busy",
+                _ => "engine_unavailable",
+            };
+            fail(&mut records, code, start);
             if let Some(record) = records.first() {
                 let _ = movement(
                     context,

@@ -1,7 +1,162 @@
+use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode;
 use audio_graph_local_compute::{
     BackendCapability, ExecutionProfile, LocalComputeSettings, WorkloadKind, physical_cores,
     resolve_execution_profile,
 };
+use audio_graph_local_compute::{
+    ComputeBackend, GpuPolicy, LocalResourceScheduler, MIB, PlatformVramProbe, Priority, Request,
+    ResidentLease, ThreadPartition, VramBudget, VramProbe,
+};
+
+struct AdmissionProbe(Option<PlatformVramProbe>);
+
+impl VramProbe for AdmissionProbe {
+    fn sample(&self) -> Option<VramBudget> {
+        self.0.as_ref()?.sample()
+    }
+}
+
+pub(crate) fn scheduler() -> LocalResourceScheduler {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    LocalResourceScheduler::new(
+        AdmissionProbe(None),
+        system.total_memory(),
+        physical_cores(),
+    )
+}
+
+/// Unknown layer layout: reserve the entire checkpoint as one indivisible
+/// offload unit rather than guessing an average layer size.
+pub(crate) fn model_request(workload: WorkloadKind, bytes: u64, candle: bool) -> Request {
+    let mut threads = ThreadPartition::default();
+    let priority = match workload {
+        WorkloadKind::Llm => {
+            threads.llama = 1;
+            Priority::P4Elastic
+        }
+        WorkloadKind::SttLive => {
+            threads.whisper = 1;
+            Priority::P1LiveStt
+        }
+        WorkloadKind::DiarizationLive => {
+            threads.ort = 1;
+            Priority::P2LiveDiarization
+        }
+        WorkloadKind::Decision => {
+            if candle {
+                threads.scoped_rayon = 1;
+            } else {
+                threads.ort = 1;
+            }
+            Priority::P3SystemOne
+        }
+        _ => unreachable!("unsupported model loader"),
+    };
+    Request {
+        priority,
+        gpu: GpuPolicy::PreferGpu,
+        host_bytes: bytes.saturating_add(512 * MIB),
+        gpu_overhead: 512 * MIB,
+        layers: 1,
+        bytes_per_layer: bytes.max(1),
+        threads,
+    }
+}
+
+pub(crate) fn admit(
+    scheduler: &LocalResourceScheduler,
+    settings: &LocalComputeSettings,
+    workload: WorkloadKind,
+    backends: &[BackendCapability<'_>],
+    request: Request,
+) -> Result<(ExecutionProfile, ResidentLease), RuntimeErrorCode> {
+    if backends.is_empty() {
+        return admit_with_probe(
+            scheduler,
+            settings,
+            workload,
+            backends,
+            request,
+            &AdmissionProbe(None),
+        );
+    }
+    // DirectML's default device is a DXGI ordinal. Other backend ordinals
+    // cannot establish physical identity on multi-GPU systems.
+    let inventory = crate::commands::hardware_inventory(env!("CARGO_PKG_VERSION"));
+    let singleton = inventory.adapters.len() == 1;
+    let directml = backends
+        .iter()
+        .any(|c| c.backend == ComputeBackend::DirectMl);
+    let adapter = inventory.adapters.iter().find(|a| {
+        settings
+            .preferred_adapter_id
+            .as_ref()
+            .is_none_or(|id| id == &a.id)
+            && (singleton || (directml && a.directml_available && a.platform_index == 0))
+    });
+    let probe = AdmissionProbe(adapter.map(PlatformVramProbe::for_inventory_adapter));
+    let budget = probe.sample();
+    let bindings: Vec<_> = backends
+        .iter()
+        .filter(|c| c.adapter_index == 0)
+        .filter_map(|c| {
+            let adapter = adapter?;
+            let budget = budget?;
+            let compatible = match c.backend {
+                ComputeBackend::DirectMl => {
+                    adapter.directml_available && adapter.platform_index == c.adapter_index
+                }
+                ComputeBackend::Cuda => singleton && adapter.vendor_id == Some(0x10de),
+                ComputeBackend::Vulkan => singleton && adapter.vulkan_available,
+                ComputeBackend::Metal => singleton && inventory.drivers.metal_available,
+                ComputeBackend::CoreMl => singleton && inventory.drivers.metal_available,
+                _ => false,
+            };
+            if !compatible {
+                return None;
+            }
+            Some(BackendCapability {
+                adapter_id: Some(&adapter.id),
+                memory_bytes: Some(budget.total),
+                ..*c
+            })
+        })
+        .collect();
+    admit_with_probe(scheduler, settings, workload, &bindings, request, &probe)
+}
+
+fn admit_with_probe(
+    scheduler: &LocalResourceScheduler,
+    settings: &LocalComputeSettings,
+    workload: WorkloadKind,
+    bindings: &[BackendCapability<'_>],
+    mut request: Request,
+    probe: &dyn VramProbe,
+) -> Result<(ExecutionProfile, ResidentLease), RuntimeErrorCode> {
+    let chosen = profile(settings, workload, bindings);
+    if chosen.resolved_backend == ComputeBackend::Cpu {
+        request.gpu = GpuPolicy::CpuOnly;
+    }
+    let lease = scheduler.admit_with_limits(request, probe, settings)?;
+    let allocation = lease.allocation();
+    let mut profile = resolve_execution_profile(
+        settings,
+        bindings,
+        std::env::consts::OS,
+        physical_cores(),
+        workload,
+        Some(&allocation),
+    );
+    if request.layers == 1
+        && allocation.n_gpu_layers == 1
+        && profile.resolved_backend != ComputeBackend::Cpu
+    {
+        profile.n_gpu_layers = audio_graph_local_compute::GpuLayerBudget::All;
+    }
+    log_placement(&profile);
+    Ok((profile, lease))
+}
 
 /// Resolve against this loader's supported backends. Features for a different
 /// inference library must never make a backend appear available here. Positive
@@ -73,11 +228,9 @@ fn ggml_backend_rank(backend: audio_graph_local_compute::ComputeBackend) -> usiz
 /// (all registered devices). Keep the index from the binding that will use it,
 /// and order candidates by [`ggml_backend_rank`] so runtime and doctor agree.
 #[cfg(any(feature = "llm-llama", feature = "asr-whisper"))]
-pub(crate) fn ggml_profile(
-    settings: &LocalComputeSettings,
-    workload: WorkloadKind,
+fn ggml_devices(
     devices: impl IntoIterator<Item = (usize, String)>,
-) -> (ExecutionProfile, Option<usize>) {
+) -> Vec<(BackendCapability<'static>, usize)> {
     use audio_graph_local_compute::ComputeBackend;
     let mut entries: Vec<(BackendCapability<'static>, usize)> = Vec::new();
     for (index, name) in devices {
@@ -102,18 +255,51 @@ pub(crate) fn ggml_profile(
         ));
     }
     entries.sort_by_key(|(cap, _)| ggml_backend_rank(cap.backend));
-    let capabilities: Vec<BackendCapability<'static>> =
-        entries.iter().map(|(cap, _)| *cap).collect();
-    let profile = profile(settings, workload, &capabilities);
-    let index = entries
+    entries
+}
+
+#[cfg(any(feature = "llm-llama", feature = "asr-whisper"))]
+fn ggml_device_index(
+    entries: &[(BackendCapability<'_>, usize)],
+    profile: &ExecutionProfile,
+    settings: &LocalComputeSettings,
+) -> Option<usize> {
+    entries
         .iter()
         .find(|(c, _)| {
             c.backend == profile.resolved_backend
                 && settings.adapter_index.is_none_or(|i| i == c.adapter_index)
         })
-        .map(|(_, idx)| *idx);
-    log_placement(&profile);
+        .map(|(_, idx)| *idx)
+}
+
+#[cfg(all(test, any(feature = "llm-llama", feature = "asr-whisper")))]
+pub(crate) fn ggml_profile(
+    settings: &LocalComputeSettings,
+    workload: WorkloadKind,
+    devices: impl IntoIterator<Item = (usize, String)>,
+) -> (ExecutionProfile, Option<usize>) {
+    let entries = ggml_devices(devices);
+    let capabilities: Vec<_> = entries.iter().map(|(cap, _)| *cap).collect();
+    let profile = profile(settings, workload, &capabilities);
+    let index = ggml_device_index(&entries, &profile, settings);
     (profile, index)
+}
+
+#[cfg(any(feature = "llm-llama", feature = "asr-whisper"))]
+pub(crate) fn ggml_admit(
+    scheduler: &LocalResourceScheduler,
+    settings: &LocalComputeSettings,
+    workload: WorkloadKind,
+    devices: impl IntoIterator<Item = (usize, String)>,
+    request: Request,
+) -> Result<(ExecutionProfile, Option<usize>, ResidentLease), RuntimeErrorCode> {
+    let entries = ggml_devices(devices);
+    let capabilities: Vec<BackendCapability<'static>> =
+        entries.iter().map(|(cap, _)| *cap).collect();
+    let (profile, lease) = admit(scheduler, settings, workload, &capabilities, request)?;
+    let index = ggml_device_index(&entries, &profile, settings);
+    Ok((profile, index, lease))
 }
 
 #[cfg(test)]
@@ -158,5 +344,112 @@ mod tests {
         for pair in GGML.windows(2) {
             assert!(ggml_backend_rank(pair[0].backend) < ggml_backend_rank(pair[1].backend));
         }
+    }
+}
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use audio_graph_local_compute::{GpuLayerBudget, MemoryKind};
+
+    #[derive(Clone, Copy)]
+    struct Probe;
+    impl VramProbe for Probe {
+        fn sample(&self) -> Option<VramBudget> {
+            Some(VramBudget {
+                kind: MemoryKind::Discrete,
+                total: 8192 * MIB,
+                free: 8192 * MIB,
+            })
+        }
+    }
+
+    #[test]
+    fn llm_fallback_estimate_spills_and_releases_pending_reservation() {
+        let scheduler = LocalResourceScheduler::new(Probe, 16 * 1024 * MIB, 8);
+        let backend = if cfg!(target_os = "macos") {
+            ComputeBackend::Metal
+        } else {
+            ComputeBackend::Vulkan
+        };
+        let bindings = [BackendCapability {
+            memory_bytes: Some(8192 * MIB),
+            ..BackendCapability::default_adapter(backend)
+        }];
+        let request = model_request(WorkloadKind::Llm, 1024 * MIB, false);
+        let mut settings = LocalComputeSettings {
+            backend,
+            vram_budget_mib: Some(2048),
+            max_vram_fraction: 0.5,
+            ..Default::default()
+        };
+        let (profile, mut lease) = admit_with_probe(
+            &scheduler,
+            &settings,
+            WorkloadKind::Llm,
+            &bindings,
+            request,
+            &Probe,
+        )
+        .unwrap();
+        assert_eq!(profile.n_gpu_layers, GpuLayerBudget::All);
+        let pending = scheduler.try_snapshot().unwrap();
+        assert_eq!(pending.pending_vram_bytes, 1536 * MIB);
+        assert_eq!(pending.reserved_threads, 1);
+        lease.mark_loaded();
+        assert_eq!(scheduler.try_snapshot().unwrap().pending_vram_bytes, 0);
+        settings.vram_budget_mib = Some(1024);
+        let (profile, spilled) = admit_with_probe(
+            &scheduler,
+            &settings,
+            WorkloadKind::Llm,
+            &bindings,
+            request,
+            &Probe,
+        )
+        .unwrap();
+        assert_eq!(profile.n_gpu_layers, GpuLayerBudget::None);
+        assert_eq!(profile.resolved_backend, ComputeBackend::Cpu);
+        assert_eq!(spilled.allocation().vram, 0);
+        drop((lease, spilled));
+        settings.vram_budget_mib = None;
+        settings.max_vram_fraction = 0.1;
+        let (profile, pending) = admit_with_probe(
+            &scheduler,
+            &settings,
+            WorkloadKind::Llm,
+            &bindings,
+            request,
+            &Probe,
+        )
+        .unwrap();
+        assert_eq!(profile.n_gpu_layers, GpuLayerBudget::None);
+        drop(pending);
+        let ledger = scheduler.try_snapshot().unwrap();
+        assert_eq!(
+            (
+                ledger.active_residents,
+                ledger.reserved_ram_bytes,
+                ledger.reserved_threads,
+                ledger.reserved_vram_bytes,
+                ledger.pending_vram_bytes
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        settings.max_vram_fraction = 0.5;
+        let (_, failed_load) = admit_with_probe(
+            &scheduler,
+            &settings,
+            WorkloadKind::Llm,
+            &bindings,
+            request,
+            &Probe,
+        )
+        .unwrap();
+        assert_eq!(
+            scheduler.try_snapshot().unwrap().pending_vram_bytes,
+            1536 * MIB
+        );
+        drop(failed_load);
+        assert_eq!(scheduler.try_snapshot().unwrap().pending_vram_bytes, 0);
     }
 }

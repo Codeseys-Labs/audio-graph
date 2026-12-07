@@ -23,11 +23,15 @@ impl VramBudget {
     /// The static cap counts all reservations. Live headroom also accounts for
     /// loads still in flight, whose allocations may not yet appear in the driver.
     pub fn available(self, reserved: u64, pending: u64) -> u64 {
+        self.available_with_limit(reserved, pending, u64::MAX)
+    }
+
+    pub(crate) fn available_with_limit(self, reserved: u64, pending: u64, limit: u64) -> u64 {
         let percent = match self.kind {
             MemoryKind::Discrete => 75u128,
             MemoryKind::Unified => 60,
         };
-        let cap = (u128::from(self.total) * percent / 100) as u64;
+        let cap = ((u128::from(self.total) * percent / 100) as u64).min(limit);
         cap.saturating_sub(reserved)
             .min(self.free.saturating_sub(512 * MIB).saturating_sub(pending))
     }

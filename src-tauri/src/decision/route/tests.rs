@@ -71,6 +71,90 @@ impl DecisionEngine for Fake {
         })
     }
 }
+
+#[tokio::test]
+async fn native_guard_parks_only_successful_loads_and_releases_evicted_residents() {
+    use audio_graph_local_compute::{
+        GpuPolicy, LocalResourceScheduler, Priority, Request, ThreadPartition, VramBudget,
+        VramProbe,
+    };
+    struct Cpu;
+    impl VramProbe for Cpu {
+        fn sample(&self) -> Option<VramBudget> {
+            None
+        }
+    }
+    let scheduler = LocalResourceScheduler::new(Cpu, 4096, 3);
+    let cache = EngineCache::with_scheduler(scheduler.clone());
+    let request_resources = Request {
+        priority: Priority::P3SystemOne,
+        gpu: GpuPolicy::CpuOnly,
+        host_bytes: 1024,
+        gpu_overhead: 0,
+        layers: 0,
+        bytes_per_layer: 0,
+        threads: ThreadPartition {
+            ort: 1,
+            ..Default::default()
+        },
+    };
+    let guard = |fail| {
+        NativeGuard(Arc::new(ActiveNative {
+            settings: Default::default(),
+            route_id: "route.decision.d3_edge",
+            models_dir: PathBuf::new(),
+            cache: cache.cached.clone(),
+            engine: Some(Arc::new(Fake {
+                probability: 0.8,
+                fail,
+                calls: AtomicUsize::new(0),
+                limit: 20,
+            })),
+            lease: Mutex::new(Some(scheduler.admit(request_resources).unwrap())),
+            loaded: Default::default(),
+        }))
+    };
+    let failed = guard(true);
+    assert!(failed.system_one(&request()).await.is_err());
+    drop(failed);
+    assert_eq!(scheduler.try_snapshot().unwrap().reserved_ram_bytes, 0);
+
+    let active = guard(false);
+    let realtime = Request {
+        priority: Priority::P1LiveStt,
+        ..request_resources
+    };
+    assert_eq!(
+        scheduler.admit(realtime).err(),
+        Some(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy)
+    );
+    active.system_one(&request()).await.unwrap();
+    drop(active);
+    let ledger = scheduler.try_snapshot().unwrap();
+    assert_eq!(
+        (
+            ledger.idle_residents,
+            ledger.active_residents,
+            ledger.reserved_threads
+        ),
+        (1, 0, 1)
+    );
+    let realtime = scheduler.admit(realtime).unwrap();
+    assert_eq!(scheduler.try_snapshot().unwrap().idle_residents, 0);
+    drop(realtime);
+    assert_eq!(scheduler.try_snapshot().unwrap().reserved_ram_bytes, 0);
+    assert!(
+        cache
+            .cached
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .engine
+            .resume()
+            .is_none()
+    );
+}
 fn fitted_route(_: &DecisionRouteSettings) -> &'static DecisionRoute {
     use std::sync::LazyLock;
     static PIN: LazyLock<String> = LazyLock::new(|| {

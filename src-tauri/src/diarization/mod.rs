@@ -231,6 +231,7 @@ pub struct DiarizedTranscript {
 #[cfg(feature = "diarization")]
 struct SortformerEngine {
     engine: parakeet_rs::sortformer::Sortformer,
+    _lease: audio_graph_local_compute::ResidentLease,
 }
 
 #[cfg(feature = "diarization")]
@@ -238,14 +239,25 @@ impl SortformerEngine {
     fn new(
         model_path: &std::path::Path,
         settings: &crate::settings::LocalComputeSettings,
+        scheduler: &audio_graph_local_compute::LocalResourceScheduler,
     ) -> Result<Self, String> {
         use parakeet_rs::sortformer::{DiarizationConfig as SfConfig, Sortformer};
 
         use crate::settings::compute;
         use audio_graph_local_compute::{ComputeBackend, WorkloadKind};
         use parakeet_rs::{ExecutionConfig, ExecutionProvider};
-        let profile = compute::profile(settings, WorkloadKind::DiarizationLive, compute::ORT);
-        compute::log_placement(&profile);
+        let bytes = std::fs::metadata(model_path)
+            .map_err(|_| "Sortformer model unavailable")?
+            .len();
+        let request = compute::model_request(WorkloadKind::DiarizationLive, bytes, false);
+        let (profile, mut lease) = compute::admit(
+            scheduler,
+            settings,
+            WorkloadKind::DiarizationLive,
+            compute::ORT,
+            request,
+        )
+        .map_err(|code| format!("runtime/{code}"))?;
         let provider = match profile.resolved_backend {
             ComputeBackend::Cpu => ExecutionProvider::Cpu,
             #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
@@ -266,7 +278,7 @@ impl SortformerEngine {
             });
         }
         let engine = Sortformer::with_config(model_path, Some(execution), SfConfig::callhome())
-            .map_err(|e| format!("Failed to load Sortformer model: {}", e))?;
+            .map_err(|_| "Sortformer model load failed".to_string())?;
 
         log::info!(
             "SortformerEngine loaded: chunk_len={}, right_context={}, latency={:.2}s",
@@ -275,7 +287,11 @@ impl SortformerEngine {
             engine.latency(),
         );
 
-        Ok(Self { engine })
+        lease.mark_loaded();
+        Ok(Self {
+            engine,
+            _lease: lease,
+        })
     }
 
     /// Feed an audio chunk and get back speaker segments.
@@ -314,8 +330,9 @@ impl SortformerStream {
     pub fn new(
         model_path: &std::path::Path,
         settings: &crate::settings::LocalComputeSettings,
+        scheduler: &audio_graph_local_compute::LocalResourceScheduler,
     ) -> Result<Self, String> {
-        SortformerEngine::new(model_path, settings).map(|engine| Self { engine })
+        SortformerEngine::new(model_path, settings, scheduler).map(|engine| Self { engine })
     }
 
     /// Feed the next samples of the stream. Returns the speaker spans the
@@ -381,7 +398,12 @@ impl DiarizationWorker {
     /// If the `Sortformer` backend is requested but the model fails to load
     /// (or the `diarization` feature is not enabled), falls back to `Simple`.
     pub fn new(config: DiarizationConfig, output_tx: Sender<DiarizedTranscript>) -> Self {
-        Self::with_compute(config, output_tx, &Default::default())
+        Self::with_compute(
+            config,
+            output_tx,
+            &Default::default(),
+            &crate::settings::compute::scheduler(),
+        )
     }
 
     // `config` is mutated only when `diarization-clustering` is OFF (the Clustering
@@ -392,6 +414,7 @@ impl DiarizationWorker {
         mut config: DiarizationConfig,
         output_tx: Sender<DiarizedTranscript>,
         _settings: &crate::settings::LocalComputeSettings,
+        _scheduler: &audio_graph_local_compute::LocalResourceScheduler,
     ) -> Self {
         log::info!(
             "DiarizationWorker created (backend={:?}, threshold={}, max_speakers={}, gap={}s)",
@@ -404,7 +427,7 @@ impl DiarizationWorker {
         #[cfg(feature = "diarization")]
         let sortformer = match &config.backend {
             DiarizationBackend::Sortformer { model_path } => {
-                match SortformerEngine::new(model_path, _settings) {
+                match SortformerEngine::new(model_path, _settings, _scheduler) {
                     Ok(engine) => {
                         log::info!("DiarizationWorker: Sortformer engine loaded successfully");
                         Some(engine)

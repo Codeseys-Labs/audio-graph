@@ -166,7 +166,11 @@ pub(super) fn collect(app: &tauri::AppHandle) -> AppResult<LocalComputeStatus> {
         Some(&state.local_resource_scheduler),
     );
     // A busy slot is unknown. Never queue the diagnostic behind inference.
-    status.llm_resident = state.llm_engine.try_lock().ok().map(|slot| slot.is_some());
+    status.llm_resident = state
+        .llm_engine
+        .try_lock()
+        .ok()
+        .map(|slot| slot.as_ref().is_some_and(crate::llm::LlmEngine::is_loaded));
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     if system.total_memory() != 0 {
@@ -206,7 +210,7 @@ mod tests {
             )
         };
         assert_eq!(status().ledger.unwrap().active_residents, 0);
-        let lease = state
+        let mut lease = state
             .local_resource_scheduler
             .admit(Request {
                 priority: Priority::P4Elastic,
@@ -221,16 +225,22 @@ mod tests {
                 },
             })
             .unwrap();
+        lease.mark_loaded();
         let ledger = status().ledger.unwrap();
         assert_eq!(ledger.reserved_ram_bytes, 4096);
         assert_eq!(ledger.reserved_threads, 1);
         assert_eq!(ledger.active_residents, 1);
         drop(lease);
-        assert_eq!(status().ledger.unwrap().reserved_ram_bytes, 0);
+        let ledger = status().ledger.unwrap();
+        assert_eq!(ledger.reserved_ram_bytes, 0);
+        assert_eq!(ledger.reserved_vram_bytes, 0);
+        assert_eq!(ledger.pending_vram_bytes, 0);
+        assert_eq!(ledger.reserved_threads, 0);
+        assert_eq!(ledger.active_residents, 0);
     }
 
     #[test]
-    fn doctor_uses_runtime_fallbacks_for_pinned_local_workloads() {
+    fn doctor_uses_unbound_projections_for_pinned_local_workloads() {
         use WorkloadKind::*;
         let mut app = AppSettings::default();
         app.local_compute.preferred_adapter_id = Some("gpu".into());

@@ -169,7 +169,7 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn plan(&self, r: Request, usage: Usage, gpu: Option<VramBudget>) -> Result<Allocation, Error> {
+    fn plan(&self, r: Request, usage: Usage, gpu: Option<VramBudget>, limit: u64) -> Result<Allocation, Error> {
         let vad = r.priority == Priority::P0PinnedVad;
         let workers = usage.threads
             + r.threads.total()
@@ -177,7 +177,7 @@ impl Scheduler {
         if workers > self.workers || (vad && usage.vad) {
             return Err(Error::LocalResourceBusy);
         }
-        let free = gpu.map_or(0, |b| b.available(usage.vram, usage.pending));
+        let free = gpu.map_or(0, |b| b.available_with_limit(usage.vram, usage.pending, limit));
         let remaining = self.ram_limit.saturating_sub(usage.ram);
         // On shared memory moving weights between CPU and GPU saves no RAM.
         // If only the additional GPU context would exceed the host limit, a
@@ -233,6 +233,7 @@ impl Scheduler {
         request: Request,
         mut usage: Usage,
         mut budget: Option<VramBudget>,
+        limit: u64,
         current: Option<Allocation>,
     ) -> Option<usize> {
         let current_layers = current.map(|allocation| allocation.n_gpu_layers);
@@ -255,7 +256,7 @@ impl Scheduler {
             if let Some(b) = &mut budget {
                 b.free = b.free.saturating_add(resident.allocation.vram).min(b.total);
             }
-            if let Ok(projected) = self.plan(request, usage, budget)
+            if let Ok(projected) = self.plan(request, usage, budget, limit)
                 && Some(projected.n_gpu_layers) > current_layers
             {
                 return oldest;
@@ -303,6 +304,18 @@ impl LocalResourceScheduler {
 
     /// Reserve before allocating. Failed loads release their reservation on drop.
     pub fn admit(&self, request: Request) -> Result<ResidentLease, Error> {
+        let settings = crate::LocalComputeSettings { max_vram_fraction: 1.0, ..Default::default() };
+        self.admit_with_limits(request, self.0.probe.as_ref(), &settings)
+    }
+
+    /// Apply the current user's limits and sample the selected adapter on every
+    /// admission without replacing the shared ledger or invalidating older leases.
+    pub fn admit_with_limits(
+        &self,
+        request: Request,
+        probe: &dyn VramProbe,
+        settings: &crate::LocalComputeSettings,
+    ) -> Result<ResidentLease, Error> {
         let vad = request.priority == Priority::P0PinnedVad;
         if (vad && (request.gpu != GpuPolicy::CpuOnly || request.threads.total() != 0))
             || (!vad && request.threads.total() == 0)
@@ -317,12 +330,20 @@ impl LocalResourceScheduler {
             let budget = if request.gpu == GpuPolicy::CpuOnly || request.layers == 0 {
                 None
             } else {
-                self.0.probe.sample()
+                probe.sample()
             };
-            let plan = self.0.plan(request, usage, budget);
+            let limit = budget.map_or(0, |b| {
+                let fraction = settings.max_vram_fraction;
+                if !(0.0..=1.0).contains(&fraction) {
+                    return 0;
+                }
+                ((b.total as f64 * f64::from(fraction)) as u64)
+                    .min(settings.vram_budget_mib.map_or(u64::MAX, |mib| mib.saturating_mul(crate::MIB)))
+            });
+            let plan = self.0.plan(request, usage, budget, limit);
             if let Some(index) =
                 self.0
-                    .eviction_candidate(&state, request, usage, budget, plan.ok())
+                    .eviction_candidate(&state, request, usage, budget, limit, plan.ok())
             {
                 let (id, payload) = state.idle.remove(index).unwrap();
                 drop(state);
