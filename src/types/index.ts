@@ -1872,6 +1872,85 @@ export interface LocalComputeSettings {
   per_workload_override: Partial<Record<WorkloadKind, ComputeBackend>>;
 }
 
+export interface HardwareInventory {
+  os: string;
+  cache_key: {
+    app_version: string;
+    os_build: string;
+    adapter_luids: string[];
+    driver_versions: string[];
+  };
+  adapters: GpuAdapterInfo[];
+  cpu: {
+    logical_cores: number;
+    physical_cores: number;
+    performance_cores: number | null;
+    efficiency_cores: number | null;
+    simd: Record<"avx2" | "fma" | "avx512f" | "neon", boolean>;
+  };
+  drivers: {
+    vulkan_available: boolean;
+    cuda_driver_version: string | null;
+    cuda_runtime_eligible: boolean;
+    directml_available: boolean;
+    metal_available: boolean;
+    coreml_ane_available: boolean;
+    winml_available: boolean;
+  };
+}
+
+export interface GpuAdapterInfo {
+  id: string;
+  name: string;
+  platform_index: number;
+  vendor_id: number | null;
+  device_id: number | null;
+  dedicated_vram_bytes: number | null;
+  used_vram_bytes: number | null;
+  shared_memory_bytes: number | null;
+  recommended_working_set_bytes: number | null;
+  unified_memory: boolean | null;
+  driver_version: string | null;
+  vulkan_available: boolean;
+  directml_available: boolean;
+}
+
+export interface ExecutionProfile {
+  workload: WorkloadKind;
+  resolved_backend: Exclude<ComputeBackend, "auto">;
+  adapter_id: string | null;
+  precision: "model_default" | "fp32" | "bf16";
+  n_gpu_layers: "all" | "none" | { partial: number };
+  cpu_threads: number;
+  fixed_shape_padding: boolean;
+  fallback_reason: string | null;
+}
+
+export interface ResourceLedgerSnapshot {
+  reserved_vram_bytes: number;
+  pending_vram_bytes: number;
+  reserved_ram_bytes: number;
+  reserved_threads: number;
+  active_residents: number;
+  idle_residents: number;
+}
+
+export interface LocalComputeStatus {
+  inventory: HardwareInventory;
+  profiles: ExecutionProfile[];
+  vram_budget_adapter_id: string | null;
+  vram_budget: {
+    kind: "unified" | "discrete";
+    total: number;
+    free: number;
+  } | null;
+  host_memory: { total_bytes: number; available_bytes: number } | null;
+  ledger: ResourceLedgerSnapshot | null;
+  llm_resident: boolean | null;
+  degraded_notice: string | null;
+  settings: LocalComputeSettings;
+}
+
 /** Top-level application settings (matches Rust AppSettings) */
 export interface AppSettings {
   local_compute?: LocalComputeSettings;

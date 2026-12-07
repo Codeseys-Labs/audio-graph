@@ -39,6 +39,42 @@ fn request(priority: Priority) -> Request {
 }
 
 #[test]
+fn ledger_counts_loaded_pending_and_parked_reservations() {
+    for kind in [MemoryKind::Discrete, MemoryKind::Unified] {
+        let scheduler =
+            LocalResourceScheduler::new(Probe::new(kind, 16 * GIB, 16 * GIB), 16 * GIB, 8);
+        let reader = scheduler.clone();
+        let r = request(Priority::P4Elastic);
+        let mut active = scheduler.admit(r).unwrap();
+        active.mark_loaded();
+        let pending = scheduler.admit(Request { layers: 2, ..r }).unwrap();
+        let parked = scheduler
+            .admit(Request { layers: 3, ..r })
+            .unwrap()
+            .park(());
+        let expected_ram = 3 * 64 * MIB
+            + if kind == MemoryKind::Unified {
+                6 * GIB
+            } else {
+                0
+            };
+        assert_eq!(
+            reader.try_snapshot(),
+            Some(ResourceLedgerSnapshot {
+                reserved_vram_bytes: 6 * GIB,
+                pending_vram_bytes: 2 * GIB,
+                reserved_ram_bytes: expected_ram,
+                reserved_threads: 3,
+                active_residents: 2,
+                idle_residents: 1,
+            })
+        );
+        drop((active, pending, parked));
+        assert_eq!(reader.try_snapshot().unwrap().reserved_vram_bytes, 0);
+    }
+}
+
+#[test]
 fn discrete_profiles_choose_whole_layers_after_context_and_driver_margin() {
     for (gb, layers) in [(4, 2), (8, 6), (16, 14), (32, 24)] {
         let probe = Probe::new(MemoryKind::Discrete, gb * GIB, gb / 2 * GIB);

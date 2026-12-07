@@ -9,28 +9,38 @@ pub(super) struct Device {
     total: u64,
 }
 
+pub(crate) fn unified_memory(adapter: &IDXGIAdapter1) -> Option<bool> {
+    // The architecture query describes node zero of this specific D3D12 device.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        device?
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE,
+                (&raw mut arch).cast(),
+                size_of_val(&arch) as u32,
+            )
+            .ok()?;
+        Some(arch.UMA.as_bool())
+    }
+}
+
 impl Device {
-    pub fn open(index: u32) -> Option<Self> {
+    pub fn open(index: u32, id: Option<&str>) -> Option<Self> {
         // SAFETY: COM wrappers own the returned interfaces. All output buffers
         // live across the call; CheckFeatureSupport takes the exact struct size.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
             let adapter = factory.EnumAdapters1(index).ok()?;
             let desc = adapter.GetDesc1().ok()?;
+            if id.is_some_and(|id| id != crate::hardware::luid(&desc)) {
+                return None;
+            }
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 return None;
             }
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-            device?
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_ARCHITECTURE,
-                    (&raw mut arch).cast(),
-                    size_of_val(&arch) as u32,
-                )
-                .ok()?;
-            let (kind, total) = if arch.UMA.as_bool() {
+            let (kind, total) = if unified_memory(&adapter)? {
                 let mut memory = MEMORYSTATUSEX {
                     dwLength: size_of::<MEMORYSTATUSEX>() as u32,
                     ..Default::default()

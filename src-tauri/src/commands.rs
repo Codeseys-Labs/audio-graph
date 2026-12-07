@@ -10,6 +10,9 @@ use crate::note_speakers::{
     NoteDisplay, NoteSpeakerLabels, NoteSpeakerResolveStats, display_note, note_anchors,
     render_note_text, resolve_note_speaker_labels,
 };
+mod local_compute;
+pub use local_compute::LocalComputeStatus;
+pub(crate) use local_compute::hardware_inventory;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -8730,6 +8733,14 @@ pub async fn download_model_cmd(
 #[tauri::command]
 pub fn get_model_status(app: tauri::AppHandle) -> AppResult<crate::models::ModelStatus> {
     Ok(crate::models::get_model_status(&app)?)
+}
+
+/// Project local placements and sample memory without starting an inference engine.
+#[tauri::command]
+pub async fn get_local_compute_status(app: tauri::AppHandle) -> AppResult<LocalComputeStatus> {
+    tauri::async_runtime::spawn_blocking(move || local_compute::collect(&app))
+        .await
+        .map_err(|e| format!("Local compute probe task failed: {e}"))?
 }
 
 #[cfg(any(feature = "llm-llama", test))]

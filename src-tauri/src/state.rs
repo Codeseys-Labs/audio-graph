@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::audio::AudioCaptureManager;
@@ -366,6 +366,9 @@ pub struct AppState {
 
     /// Native LLM engine for entity extraction + chat.
     pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    /// Shared owner of local admission reservations. Initializing the native
+    /// probe is deferred so constructing AppState does not open a GPU device.
+    pub local_resource_scheduler: LazyLock<audio_graph_local_compute::LocalResourceScheduler>,
     /// Advanced under the engine lock when an explicit reload begins.
     pub llm_load_generation: Arc<AtomicU64>,
 
@@ -1185,6 +1188,14 @@ impl AppState {
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
             llm_engine,
+            local_resource_scheduler: LazyLock::new(|| {
+                let mut system = sysinfo::System::new();
+                system.refresh_memory();
+                audio_graph_local_compute::LocalResourceScheduler::for_adapter(
+                    0,
+                    system.total_memory(),
+                )
+            }),
             llm_load_generation: Arc::default(),
             api_client,
             openrouter_client,

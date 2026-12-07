@@ -136,6 +136,30 @@ struct State {
     idle: VecDeque<(u64, Box<dyn Any + Send>)>,
 }
 
+impl State {
+    fn usage(&self) -> Usage {
+        self.residents
+            .values()
+            .fold(Usage::default(), |mut usage, &resident| {
+                usage.add(resident);
+                usage
+            })
+    }
+}
+
+/// Charges held by the scheduler, including parked models and loads in flight.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ResourceLedgerSnapshot {
+    pub reserved_vram_bytes: u64,
+    /// Subset of reserved VRAM that may not yet appear in driver telemetry.
+    pub pending_vram_bytes: u64,
+    pub reserved_ram_bytes: u64,
+    pub reserved_threads: usize,
+    /// Non-parked reservations, including pending loads and teardown in progress.
+    pub active_residents: usize,
+    pub idle_residents: usize,
+}
+
 struct Scheduler {
     state: Mutex<State>,
     probe: Box<dyn VramProbe>,
@@ -264,6 +288,19 @@ impl LocalResourceScheduler {
         )
     }
 
+    pub fn try_snapshot(&self) -> Option<ResourceLedgerSnapshot> {
+        let state = self.0.state.try_lock().ok()?;
+        let usage = state.usage();
+        Some(ResourceLedgerSnapshot {
+            reserved_vram_bytes: usage.vram,
+            pending_vram_bytes: usage.pending,
+            reserved_ram_bytes: usage.ram,
+            reserved_threads: usage.threads,
+            active_residents: state.residents.len() - state.idle.len(),
+            idle_residents: state.idle.len(),
+        })
+    }
+
     /// Reserve before allocating. Failed loads release their reservation on drop.
     pub fn admit(&self, request: Request) -> Result<ResidentLease, Error> {
         let vad = request.priority == Priority::P0PinnedVad;
@@ -276,13 +313,7 @@ impl LocalResourceScheduler {
         }
         loop {
             let mut state = self.0.state.lock().unwrap();
-            let usage = state
-                .residents
-                .values()
-                .fold(Usage::default(), |mut usage, &r| {
-                    usage.add(r);
-                    usage
-                });
+            let usage = state.usage();
             let budget = if request.gpu == GpuPolicy::CpuOnly || request.layers == 0 {
                 None
             } else {
@@ -413,5 +444,25 @@ impl<T> Drop for IdleResident<T> {
             drop(state);
             self.scheduler.unload(id, model);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ledger_is_unknown_while_admission_holds_the_lock() {
+        struct NoGpu;
+        impl VramProbe for NoGpu {
+            fn sample(&self) -> Option<VramBudget> {
+                None
+            }
+        }
+        let scheduler = LocalResourceScheduler::new(NoGpu, 1024, 4);
+        let guard = scheduler.0.state.lock().unwrap();
+        assert_eq!(scheduler.try_snapshot(), None);
+        drop(guard);
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
     }
 }
