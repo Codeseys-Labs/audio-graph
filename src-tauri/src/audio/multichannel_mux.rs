@@ -40,10 +40,11 @@
 //! that arrived with it.
 //!
 //! Audio that is already queued is read before any lane is given silence. A
-//! source's chunks can sit together in the queue, so a lane that is not being
-//! waited for is padded only once the queue is empty. The exception is a lane
-//! half-way to its cap: while one is, the others are not waited for, and the
-//! frames that bring it back under leave with them silent.
+//! source's chunks can sit together in the queue, so while the queue is being
+//! read no lane is padded, waited for or not: its audio may be the next chunk.
+//! The exception is a lane with no room left for the chunk about to be read.
+//! Frames then leave, the other lanes silent, until the chunk fits, because
+//! the alternative is to discard that lane's oldest audio.
 //!
 //! Lanes are aligned by when their audio arrives, as in the mixer. Capture
 //! timestamps are per source and are not compared across sources: two devices
@@ -883,6 +884,21 @@ impl SourceMappedMultichannelMux {
         std::iter::from_fn(|| self.pop_frame(Pop::Flush)).collect()
     }
 
+    /// `true` when buffering `chunk` now would take its lane past the cap,
+    /// so that [`Self::ingest`] would discard the lane's oldest audio.
+    fn would_overflow(&self, chunk: &ProcessedAudioChunk) -> bool {
+        let past_the_cap = self
+            .map
+            .channel_of(&chunk.source_id)
+            .is_some_and(|channel| {
+                self.lanes[usize::from(channel)].samples.len() + chunk.data.len()
+                    > MAX_BUFFERED_FRAMES
+            });
+        // A chunk the mux refuses is never buffered.
+        past_the_cap && chunk.matches_processed_audio_contract()
+    }
+
+    #[cfg(test)]
     fn max_buffered_frames(&self) -> usize {
         self.lanes
             .iter()
@@ -937,51 +953,49 @@ impl MuxPump {
         true
     }
 
-    /// Emit what can leave while more input is still queued behind the chunk
-    /// just ingested. `false` when the output closed or the session stopped.
+    /// Buffer one chunk read off the queue and emit what can leave while more
+    /// input may still be queued behind it. `None` when the output closed or
+    /// the session stopped.
     ///
-    /// Frames every lane has audio for leave at once, so a burst longer than
-    /// the lane cap loses nothing. A lane that is not being waited for is
-    /// still not padded here: its audio may be the next chunk in the queue,
-    /// and silence put before audio that has already arrived moves that lane
-    /// behind the others for good. It is padded once the queue is empty
+    /// Frames every lane has audio for leave at once, so a burst of all lanes
+    /// longer than the lane cap loses nothing. No lane is padded here, waited
+    /// for or not: its audio may be the next chunk in the queue, and silence
+    /// put before audio that has already arrived moves that lane behind the
+    /// others for good. Lanes are padded once the queue is empty
     /// ([`Self::pump`]).
     ///
-    /// The exception is a lane half-way to its cap, where holding frames back
-    /// would discard them. While one is, the others stop being waited for: a
-    /// second of one lane with none of another is a late lane, not one read
-    /// second, whatever the wall clock says of a burst read in an instant. A
-    /// lane with nothing is flushed without, as [`Self::pump`] does when its
-    /// wait runs out. The pressure is looked at before every frame, so only
-    /// the frames that bring the backlog back under half the cap leave padded.
+    /// The exception is a chunk its lane has no room for. A backlog alone does
+    /// not show that the other lanes are late, but past the cap the lane's
+    /// oldest audio would be discarded, so frames leave first until the chunk
+    /// fits: with the lanes that are not waited for silent, or flushed without
+    /// the others, as [`Self::pump`] does when its wait runs out.
     ///
-    /// With no room in the output nothing is offered until a lane is half-way
-    /// to its cap; from there the mux waits for room instead of discarding.
-    fn pump_queued(
+    /// With no room in the output nothing is offered until a lane is full;
+    /// from there the mux waits for room instead of discarding.
+    fn take_queued(
         &mut self,
+        chunk: &ProcessedAudioChunk,
         output_has_room: bool,
         emit: &mut impl FnMut(MultichannelAudioChunk) -> bool,
-    ) -> bool {
-        loop {
-            let pressed = self.mux.max_buffered_frames() >= MAX_BUFFERED_FRAMES / 2;
-            if !output_has_room && !pressed {
-                return true;
-            }
-            let due = if pressed {
-                self.mux
-                    .pop_frame(Pop::Aligned)
-                    .or_else(|| self.mux.pop_frame(Pop::Flush))
-            } else {
-                self.mux.pop_frame(Pop::Complete)
-            };
-            let Some(chunk) = due else {
-                return true;
+    ) -> Option<IngestOutcome> {
+        while self.mux.would_overflow(chunk) {
+            let Some(frame) = self
+                .mux
+                .pop_frame(Pop::Aligned)
+                .or_else(|| self.mux.pop_frame(Pop::Flush))
+            else {
+                break;
             };
             self.waiting_since = None;
-            if !emit(chunk) {
-                return false;
+            if !emit(frame) {
+                return None;
             }
         }
+        let outcome = self.mux.ingest(chunk);
+        if output_has_room && !self.emit_due(Pop::Complete, emit) {
+            return None;
+        }
+        Some(outcome)
     }
 
     /// Emit every frame due at `now`. `false` when the output closed.
@@ -1132,8 +1146,8 @@ fn run_multichannel_mux(
     // capturing later is on no channel and its audio is not sent: say so
     // once, without naming it.
     let mut warned_unmapped = false;
-    let mut ingest = |mux: &mut SourceMappedMultichannelMux, chunk: &ProcessedAudioChunk| {
-        if mux.ingest(chunk) == IngestOutcome::RejectedUnmapped && !warned_unmapped {
+    let mut note = |outcome: IngestOutcome| {
+        if outcome == IngestOutcome::RejectedUnmapped && !warned_unmapped {
             warned_unmapped = true;
             log::warn!(
                 "Multichannel mux: audio from a source that is on no channel is not \
@@ -1147,9 +1161,9 @@ fn run_multichannel_mux(
     );
     // Nothing is taken off the queue once the mux has been stopped.
     while !stopped() {
-        match input_rx.recv_timeout(MUX_POLL) {
-            Ok(chunk) => ingest(&mut pump.mux, &chunk),
-            Err(RecvTimeoutError::Timeout) => {}
+        let mut queued = match input_rx.recv_timeout(MUX_POLL) {
+            Ok(chunk) => Some(chunk),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 // Nothing more is coming: what is buffered leaves now
                 // instead of being dropped with the worker. A stopped
@@ -1159,19 +1173,22 @@ fn run_multichannel_mux(
                 }
                 break;
             }
-        }
+        };
         // Take everything already queued, so the lanes are aligned on what
         // has arrived and not on the order it is read in. Frames every lane
-        // has audio for leave while a large burst is read, before the
-        // per-lane cap discards them.
+        // has audio for leave while a large burst is read, and a lane is
+        // given room before a chunk would take it past its cap.
         let mut closed = false;
-        while !stopped()
-            && let Ok(chunk) = input_rx.try_recv()
-        {
-            ingest(&mut pump.mux, &chunk);
-            if !pump.pump_queued(!out_tx.is_full(), &mut emit) {
-                closed = true;
-                break;
+        while let Some(chunk) = queued.take() {
+            match pump.take_queued(&chunk, !out_tx.is_full(), &mut emit) {
+                Some(outcome) => note(outcome),
+                None => {
+                    closed = true;
+                    break;
+                }
+            }
+            if !stopped() {
+                queued = input_rx.try_recv().ok();
             }
         }
         if closed || !pump.pump(Instant::now(), &mut emit) {
