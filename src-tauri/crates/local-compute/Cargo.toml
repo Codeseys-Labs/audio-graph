@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 default = []
 vad-silero = ["dep:tract-onnx"]
-onnx-runtime = ["dep:ort"]
+onnx-runtime = ["dep:ort", "dep:same-file"]
 embed-onnx = ["onnx-runtime", "dep:tokenizers", "dep:audio-graph-provider-contract", "dep:async-trait", "dep:sha2", "dep:tokio"]
 # sherpa-onnx 1.13.4 is compiled against ORT 1.27, not just ort's API 24.
 sherpa-onnx-runtime = ["onnx-runtime"]
@@ -19,6 +19,7 @@ num_cpus = "1.17"
 tract-onnx = { version = "=0.23.11", default-features = false, optional = true }
 ort = { workspace = true, optional = true }
 libloading = "=0.8.9"
+same-file = { version = "1", optional = true }
 tokenizers = { version = "=0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 audio-graph-provider-contract = { path = "../provider-contract", optional = true }
 async-trait = { version = "0.1", optional = true }
@@ -26,6 +27,7 @@ sha2 = { version = "0.10", optional = true }
 tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
 
 [dev-dependencies]
+tempfile = "3"
 serde_json = "1"
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]

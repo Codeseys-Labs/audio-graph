@@ -102,14 +102,19 @@ and import libraries or symlinks.
 Set `SHERPA_ONNX_LIB_DIR` to that **absolute** `lib` directory before
 building a sherpa feature, and use the same directory on the process loader
 path (Windows `PATH`, Linux `LD_LIBRARY_PATH`, macOS `DYLD_LIBRARY_PATH`).
+Alternatively, set `SHERPA_ONNX_ARCHIVE_DIR` to the directory containing the
+verified archive. Build from inside this checkout so Cargo reads its
+configuration. Without either setting the build fails and points here.
+When Cargo runs outside the checkout, it can miss that configuration and
+`sherpa-onnx-sys` can download an unchecked archive before our build script runs.
 For example, on Linux/macOS:
 
 ```bash
 export SHERPA_ONNX_LIB_DIR=/absolute/path/to/extracted/lib
 # Linux:
-export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # macOS instead:
-export DYLD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR:${DYLD_LIBRARY_PATH:-}"
+export DYLD_LIBRARY_PATH="$SHERPA_ONNX_LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 cd src-tauri
 cargo check --locked --no-default-features --features cloud,diarization,diarization-clustering,decision-laya
 ```
@@ -125,9 +130,22 @@ cargo check --locked --no-default-features --features cloud,diarization,diarizat
 
 For Laya, Sortformer, or embeddings without sherpa, set `ORT_DYLIB_PATH` to the absolute
 path of `onnxruntime.dll`, `libonnxruntime.so` or `libonnxruntime.dylib`.
-A relative path is refused, and an empty value counts as unset. Set it
-explicitly on Windows: without it the search can find the older
-`onnxruntime.dll` in `System32` first and stop there (#799).
+A nonempty override is authoritative and must name a compatible library.
+With it unset or empty and no runtime already loaded, the app tries the
+executable directory, then absolute entries of `PATH` on Windows,
+`LD_LIBRARY_PATH` on Linux, or `DYLD_LIBRARY_PATH` followed by
+`DYLD_FALLBACK_LIBRARY_PATH` on macOS. It skips copies that fail to load
+or lack the required C API.
+Implicit discovery uses absolute paths and skips the working directory itself,
+even when a search entry names it by an absolute path or alias.
+The executable directory is the exception: the copy beside the executable is
+tried first even when the app is started from its own folder.
+The last locations are `/usr/local/lib` and `/usr/lib` on macOS.
+Linux also checks the GNU x86-64 or arm64 multiarch directory where applicable,
+`/usr/lib64` on 64-bit builds, and `/lib`. Use the override for custom loader-cache
+or ELF runpath installations. On macOS, dyld can redirect even an absolute
+lookup. An empty or relative dyld entry, or one naming the working directory,
+disables implicit discovery, including the search beside the executable.
 The Rust loader requires C API 24 or newer. A combined sherpa build needs
 1.27.0 (API 27); the older 1.24.4 Laya-only distribution is not sufficient.
 When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset

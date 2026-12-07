@@ -1,0 +1,6 @@
+[env]
+# sherpa-onnx-sys 1.13.4 downloads an unchecked archive if both inputs
+# are absent. Default its lower-priority input to a missing archive directory
+# so its own build script fails with the setup instructions in the error.
+# An explicit archive directory overrides this default; LIB_DIR wins over both.
+SHERPA_ONNX_ARCHIVE_DIR = "README.md#optional-onnx-engines"

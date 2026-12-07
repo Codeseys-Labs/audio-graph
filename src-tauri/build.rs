@@ -13,6 +13,8 @@ const CMAKE_MSVC_RUNTIME_LIBRARY: &str = "CMAKE_MSVC_RUNTIME_LIBRARY";
 const GITHUB_ACTIONS: &str = "GITHUB_ACTIONS";
 
 fn main() {
+    #[cfg(any(feature = "sherpa-streaming", feature = "diarization-clustering"))]
+    require_sherpa_input();
     println!("cargo::rerun-if-env-changed={EMBED_WINDOWS_TEST_MANIFEST}");
     println!("cargo::rerun-if-env-changed={CMAKE_MSVC_RUNTIME_LIBRARY}");
     println!("cargo::rerun-if-env-changed={GITHUB_ACTIONS}");
@@ -23,6 +25,25 @@ fn main() {
     embed_windows_test_manifest();
     warn_windows_debug_crt_skew();
     tauri_build::build();
+}
+
+#[cfg(any(feature = "sherpa-streaming", feature = "diarization-clustering"))]
+fn require_sherpa_input() {
+    // Upstream can reuse its target cache before consulting the archive
+    // directory. Require explicit provisioning even on a warm build.
+    println!("cargo::rerun-if-env-changed=SHERPA_ONNX_LIB_DIR");
+    println!("cargo::rerun-if-env-changed=SHERPA_ONNX_ARCHIVE_DIR");
+    let archive = env::var_os("SHERPA_ONNX_ARCHIVE_DIR");
+    assert!(
+        match env::var_os("SHERPA_ONNX_LIB_DIR") {
+            // The pinned dependency checks LIB_DIR first, including when
+            // it is empty. An archive cannot override an empty LIB_DIR.
+            Some(dir) => !dir.is_empty(),
+            None => archive
+                .is_some_and(|dir| !dir.is_empty() && dir != "README.md#optional-onnx-engines"),
+        },
+        "Set SHERPA_ONNX_LIB_DIR or SHERPA_ONNX_ARCHIVE_DIR. See README.md#optional-onnx-engines."
+    );
 }
 
 fn is_truthy(s: &str) -> bool {
