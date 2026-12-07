@@ -85,6 +85,10 @@ function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
   let sessionId: string | null = null;
   let running = false;
   let wanted = false;
+  // Whether the read that is wanted was asked for at once. It is kept while
+  // another read runs, so a patch that arrives then is read when that one
+  // ends and does not wait out the interval.
+  let urgent = false;
   let startedAt = Number.NEGATIVE_INFINITY;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const clearTimer = () => {
@@ -95,6 +99,7 @@ function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
     const id = sessionId;
     if (id === null || !wanted || running) return;
     wanted = false;
+    urgent = false;
     running = true;
     startedAt = Date.now();
     const done = (view: MaterializedGraph | null | undefined) => {
@@ -108,8 +113,11 @@ function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
     }).then(done, () => done(undefined));
   };
   const schedule = (now: boolean) => {
+    if (now) urgent = true;
     if (running) return;
-    const wait = now ? 0 : startedAt + GRAPH_VIEW_READ_INTERVAL_MS - Date.now();
+    const wait = urgent
+      ? 0
+      : startedAt + GRAPH_VIEW_READ_INTERVAL_MS - Date.now();
     if (wait <= 0) {
       clearTimer();
       start();
@@ -130,6 +138,7 @@ function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
     stop() {
       sessionId = null;
       wanted = false;
+      urgent = false;
       clearTimer();
     },
   };

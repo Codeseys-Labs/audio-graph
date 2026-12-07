@@ -500,6 +500,68 @@ fn graph_view_link_and_separate_preserve_canonical_ids_and_first_edges() {
 }
 
 #[test]
+fn graph_view_fold_moves_the_ends_of_invalidated_edges_and_keeps_their_rows() {
+    use crate::graph_speakers::resolve_graph_view;
+    use crate::identity::ManualEdit;
+    use crate::timeline::test_support::rename;
+    let (mut graph, mut speakers, first, second) = graph_view_fixture();
+    let a = ClusterRef::origin(&first).unwrap();
+    let b = ClusterRef::origin(&second).unwrap();
+    // Two invalidated edges that start at the node the fold hides: one runs
+    // parallel to an active edge, the other ends on the node that is kept.
+    let mut old = graph.edges[0].clone();
+    old.id = "old".into();
+    old.valid_until_ms = Some(1);
+    let mut old_between = old.clone();
+    old_between.id = "old-between".into();
+    old_between.target = "n-s2".into();
+    graph.edges.extend([old, old_between]);
+    rename(&mut speakers, &second, "Name B");
+    graph_view_edit(&mut speakers, &a, ManualEdit::Merge(b));
+    let linked = resolve_graph_view(graph.clone(), Some(&speakers));
+    let shown: std::collections::HashSet<&str> =
+        linked.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(
+        linked
+            .edges
+            .iter()
+            .all(|e| shown.contains(e.source.as_str()) && shown.contains(e.target.as_str())),
+        "every edge, active or not, ends on a node the view holds"
+    );
+    assert_eq!(
+        linked
+            .edges
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>(),
+        ["e1", "old", "old-between"],
+        "an invalidated edge is neither merged into an active one nor dropped as a self-edge"
+    );
+    assert_eq!(linked.edges[1].source, "n-s2");
+    assert!(linked.edges[1].valid_until_ms.is_some());
+    assert_eq!(
+        (
+            linked.edges[2].source.as_str(),
+            linked.edges[2].target.as_str()
+        ),
+        ("n-s2", "n-s2")
+    );
+}
+
+#[test]
+fn graph_view_without_speaker_history_shows_fallback_labels_and_says_so_by_code() {
+    let (graph, _, _, _) = graph_view_fixture();
+    let capture = crate::test_log_capture::ThreadLogCapture::start();
+    let view = crate::graph_speakers::resolve_graph_view(graph.clone(), None);
+    let logs = crate::test_log_capture::render(&capture.finish());
+    assert!(logs.contains("graph_speaker_labels_unavailable"));
+    assert_eq!(view.nodes.len(), graph.nodes.len());
+    let origin = graph.nodes[0].speaker_origin.as_ref().unwrap();
+    assert_eq!(view.nodes[0].name, origin.fallback_label());
+    assert_eq!(view.edges, graph.edges);
+}
+
+#[test]
 fn graph_view_no_origins_is_byte_identical() {
     let (mut graph, speakers, _, _) = graph_view_fixture();
     for node in &mut graph.nodes {

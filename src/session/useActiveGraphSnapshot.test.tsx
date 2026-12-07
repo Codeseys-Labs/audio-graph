@@ -523,6 +523,42 @@ describe("speaker-resolved live graph", () => {
     expect(graphViewReads()).toBe(2);
     expect(result.current.materialized?.last_sequence).toBe(2);
   });
+  it("reads a patch that arrived during a read as soon as that read ends", async () => {
+    vi.useFakeTimers();
+    const first = materializedGraph({ nodes: [TIED] });
+    const next = materializedGraph({
+      last_sequence: 2,
+      nodes: [TIED, { ...TIED, id: "topic", speaker_origin: undefined }],
+    });
+    let release: (view: MaterializedGraph) => void = () => {};
+    const mock = vi.mocked(invoke);
+    mock.mockImplementation(async () => next);
+    mock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: first,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    expect(graphViewReads()).toBe(1);
+    act(() =>
+      useAudioGraphStore.setState({ materializedProjectionGraph: next }),
+    );
+    expect(graphViewReads()).toBe(1);
+    // No time passes: the queued read must not wait out the interval.
+    await act(async () => {
+      release(first);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(graphViewReads()).toBe(2);
+    expect(result.current.materialized?.last_sequence).toBe(2);
+  });
   it("shows the stored graph while a read is pending and when it fails", async () => {
     const stored = materializedGraph({ nodes: [TIED] });
     let fail: (reason: unknown) => void = () => {};

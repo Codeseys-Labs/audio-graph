@@ -12,6 +12,11 @@ pub(crate) fn resolve_graph_view(
         return graph;
     }
     let speakers = speakers.filter(|s| s.session_id == graph.session_id);
+    if speakers.is_none() {
+        // The speaker history could not be read, so tied nodes show their
+        // fallback labels and nothing is folded. Said by code only.
+        log::warn!("graph_speaker_labels_unavailable");
+    }
     let cohesion = speakers.map(origin_cohesion).unwrap_or_default();
     let ledger = speakers.map(SessionIdentityLedger::from_timeline);
     let mut representatives: HashMap<&ClusterRef, usize> = HashMap::new();
@@ -81,15 +86,18 @@ pub(crate) fn resolve_graph_view(
         .collect();
     let mut seen = HashSet::new();
     graph.edges.retain_mut(|edge| {
-        if edge.valid_until_ms.is_some() {
-            return true;
-        }
         let was_self = edge.source == edge.target;
         if let Some(id) = redirects.get(&edge.source) {
             edge.source.clone_from(id);
         }
         if let Some(id) = redirects.get(&edge.target) {
             edge.target.clone_from(id);
+        }
+        // An invalidated edge keeps its row and follows the node that is
+        // kept, so no edge names a node the view does not hold. Only active
+        // edges are dropped or merged.
+        if edge.valid_until_ms.is_some() {
+            return true;
         }
         if !was_self && edge.source == edge.target {
             return false;
