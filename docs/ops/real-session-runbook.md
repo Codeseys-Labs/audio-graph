@@ -14,11 +14,12 @@ The run drives the real compiled app through its own UI with the embedded Webdri
 
 ### What the run promises about settings and credentials
 
-The driver calls no settings or credential command and never opens Settings. The app itself calls `load_settings_cmd` at startup (the credential probe in `src/App.tsx` and the settings load in `src/store/index.ts`). That command loads the whole settings object, can save it during a legacy credential migration, and reads credentials. So the run cannot promise that settings and credential files stay unchanged. It promises:
+The app runs in an isolated per-run profile (`AUDIOGRAPH_PROFILE_DIR=<run>\profile`) with the explicit read-only install switch (`AUDIOGRAPH_E2E_READ_INSTALL=read-only`). The switch is accepted only by an end-to-end (`wdio-e2e`) build with a valid profile and never in CI (`CI` or `GITHUB_ACTIONS`). While the mode is on:
 
-1. The driver adds no settings or credential call of its own beyond what launching the app does.
-2. `run.sh` records the name, size and modification time (never the contents) of the files in `%APPDATA%\com.rsac.audiograph\` and `%APPDATA%\audio-graph\` before and after, and reports only `config_files_unchanged: true|false` in `evidence/run.json`. On the E1 machine the app rewrites `credentials-state.yaml` at every launch, so `false` is the expected reading there; it says the app wrote, not that the driver did.
-3. The real session root `~\.audiograph` is untouched, checked with the metadata fingerprint in `e2e/dataRoot.ts` (`real_root_unchanged`).
+1. **What the app reads from the install, and how.** Through its own code, the app reads the desktop install's canonical `config.yaml` (under identifier `com.rsac.audiograph`) when the profile has none, with usage reporting off in the copy it uses; it never reads legacy `settings.json` and refuses to start if `config.yaml` is missing, unreadable or carries inline credentials. For provider keys, a separate read-only reader performs one OS keychain read per allowed key under the install's service name and reads `credentials-state.yaml` for deletion marks (without creating its folder); `credentials.yaml` is never opened, so a key kept only there reads as missing. Nothing is copied into the profile and nothing is written to the install or the keychain.
+2. **What is refused while the mode is on.** Every credential save, set or delete is refused with a closed code before any store is called; `save_settings_cmd` is refused with a closed code; and any command that takes an endpoint or base URL from its caller refuses to fall back to a saved key.
+3. **What the driver still never does.** The driver calls no settings or credential command and never opens Settings. It reads the planned-route chip after the app's own startup probe settles, and stops before playback with `failure_reason: "providers_not_ready"` if the strip still reads `planned: not configured`.
+4. **What the kit checks afterwards.** Before the first launch and after the last process has gone, `run.sh` runs `scripts/real-folder-fingerprint.py` from the checkout (entry metadata only; no file contents, no path printed) and records `config_files_unchanged` (`true`, `false` or `"unavailable"`) and `config_files_changed_group` (`"none"`, the changed group name(s) or `"unavailable"`) in `evidence/run.json`. With the read-only mode nothing in the real folders may change, so `config_files_unchanged: true` is required on every machine and anything else fails acceptance. `run.sh` also checks that `<run>\profile\credentials` is absent or empty by listing count only (`profile_credentials_empty: true`, never opening any file) and fails acceptance on `false`. The real session root `~\.audiograph` is also checked with the metadata fingerprint in `e2e/dataRoot.ts` (`real_root_unchanged`).
 
 The providers are recorded from what the UI already shows: the planned-route chip on the strip ("planned: Deepgram → OpenRouter"). The strip does not show models. If a report needs the model, read it by eye in Settings before the run, without saving, and write it into the report by hand.
 
@@ -126,7 +127,7 @@ bash "$KIT/run.sh" reconnect-smoke # dry run of reconnect, about 20 minutes end 
 
 `reconnect-smoke` is a dry run of the mechanics of `reconnect`: the same driver steps, check i, exit grading and relaunch, so a fault in them shows up before a 25-minute run is spent on it. It is not a rehearsal. On the rehearsal audio its capture ends long before the bands the fixture's `coverage` step needs, so check c's Notes part stays `not_testable`, and `coverage` refuses the run (`run_not_full_reconnect`). It captures 11 minutes because the interface waits must all fit after the drop: the drop comes at the first sample from 3.5 min (up to 15 s later), and the waits can add up to 370 s (notice and marker 120, quick link 120, its click 10, the link 30, Undo 30, then 30 for the second link's button and 30 for the link). That ends by about 9.9 min, before the naming step's last chance 30 s before Stop (10.5 min); a 10-minute capture would not hold it. A naming or rename still due runs just before the drop and moves it later, normally by seconds. If those ran long as well, nothing is cut off: Stop is clicked only after the steps end, and the capture runs longer.
 
-`run.sh` picks its own data root and refuses to start if `AUDIOGRAPH_DATA_DIR` is set. The app rejects empty or relative values for this variable. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE`, `RS_OUTPUT_ENDPOINT`, and the two of the late re-link below. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The two reconnect modes need a test build and a Deepgram streaming route. Each requests one socket drop at the first live sample at or after its minute in the table.
+`run.sh` picks its own isolated profile (`<run>\profile`, with data root `<run>\profile\data`) and refuses to start if `AUDIOGRAPH_PROFILE_DIR`, `AUDIOGRAPH_DATA_DIR` or `AUDIOGRAPH_E2E_READ_INSTALL` is already set. It unsets `WEBVIEW2_USER_DATA_FOLDER` before each launch, and `wdio.conf.ts` sets `AUDIOGRAPH_PROFILE_DIR` and `AUDIOGRAPH_E2E_READ_INSTALL=read-only` while deleting `WEBVIEW2_USER_DATA_FOLDER` and `AUDIOGRAPH_DATA_DIR`. See `src-tauri/src/storage_roots.rs`. The script also refuses `E1_*` and `RS_*` environment variables except `RS_MUTE`, `RS_AUDIO_SOURCE`, `RS_OUTPUT_ENDPOINT`, and the two of the late re-link below. Set `RS_MUTE=0` to keep output unmuted at 5 % on devices whose loopback goes silent when muted. The two reconnect modes need a test build and a Deepgram streaming route. Each requests one socket drop at the first live sample at or after its minute in the table.
 
 ### Optional late re-link
 
@@ -219,11 +220,14 @@ Read `audioReachedPipeline` (section 7) to see whether audio reached the app.
 
 #### How a failed live phase ends
 
-`player_exited_early`, `player_spawn_failed`, `player_not_advancing`,
+`providers_not_ready`, `player_exited_early`, `player_spawn_failed`, `player_not_advancing`,
 `player_stalled` and `no_first_transcript` all take the same path: the driver
 records a `failure` row with the closed reason, stops the player, clicks Stop if
 Start was clicked and Stop was not, waits for an idle Ready, closes the app and
-records the close. The live phase writes no `done` record, so the relaunch phase
+records the close. For `providers_not_ready` (when the strip still reads
+`planned: not configured` after the app's startup probe settles), the driver
+stops before starting the player, and `run.json` records `providers_not_ready`
+in both `failure_reason` and `live_failure`. The live phase writes no `done` record, so the relaunch phase
 does not run; the live log is still scanned and `run.json` and `summary.json`
 are still written. `run.json` holds the reason in `live_failure`, the player
 rows in `player`, and `summary.json` repeats it in `checks.a.liveFailure`.
@@ -325,24 +329,27 @@ Keep the generated audio, metadata, and run-local coverage private; do not
 commit any of them. Preserve the graded evidence until independent regrading.
 
 For fixture shutdown and chronology diagnostics, `inspect --run <run>` finds the
-live launch's log in `<run>\data\logs\`, by its level counts and forced-drop
+live launch's log in `<run>\profile\data\logs\` (or legacy `<run>\data\logs\`
+for runs recorded before profile isolation; refused with
+`ambiguous_run_data_root` if both exist), by its level counts and forced-drop
 marker against the kit's live log extract, and counts flat and canonical rows
 and first-final arrival-order decreases. It prints them and writes them to
 `evidence/fixture-inspection.json`. For a regrade, add `--read-only`: it prints
 the counts and writes nothing. `--out <file>` writes them instead to a new file
 under `%TEMP%` and outside the run folder, with nothing written into the run
 folder. The two options are not taken together (`read_only_with_out`):
-`--read-only` writes nothing anywhere. `--log` names one file of `<run>\data\logs\` and takes no file
-elsewhere. Closed refusals: `no_run_logs_folder`, `no_run_log_file`,
+`--read-only` writes nothing anywhere. `--log` names one file of the run's logs
+folder (`<run>\profile\data\logs\` or legacy `<run>\data\logs\`) and takes no file
+elsewhere. Closed refusals: `ambiguous_run_data_root`, `no_run_logs_folder`, `no_run_log_file`,
 `log_outside_run_data_root`, `live_log_not_scanned`, `live_log_identity_mismatch`,
 `live_log_ambiguous`, `extra_run_log` (the summary's rule on the two scans'
 archive counts, or more than one archived log in the folder now),
 `read_only_with_out`, `out_inside_run`, `out_exists`. The close of each launch is
 in `summary.json` (section 7, "Exit").
 
-A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"`, and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
+A phase counts as finished when the driver writes its `done` record. Either playback route exiting before the planned Stop records `player_exited_early` and fails the live phase; a spawn failure records `player_spawn_failed`. The exit record contains the numeric exit code or signal (not process output). Cleanup distinguishes an already exited player from a requested stop. Player failures appear in `run.player` and `run.live_failure`, not in the setup-only `run.failure_reason`; a provider route that stays unconfigured after startup records `providers_not_ready` in both `live_failure` and `failure_reason` before playback starts. The other closed live-phase reasons are under "How a failed live phase ends" above. The spec closes the app itself. If WebdriverIO teardown fails after a finished phase, `run.sh` reports the exit status and uses the completed evidence. If the app exits before the embedded WebDriver is ready, `run.json` records `startup_code`: the single closed `storage_root/<code_name>` line from the app's captured stderr, `none` when the app started, or `unknown` otherwise; no other stderr text is copied into `run.json` or `summary.json`. If audio is unavailable or too short, the run stops before touching the output device or launching the app. `evidence/run.json` records `started: false` with `audio_source_unavailable` or `audio_too_short`. A run that starts records `started: true`, `failure_reason: "none"` (unless stopped by `providers_not_ready`), and `audio_source` as `downloaded`, `cached`, or `notes_fixture`.
 
-The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
+The exit status is non-zero when a phase did not finish (WebdriverIO's status, or 1), when `summary.json` could not be written, when `config_files_unchanged` is not `true`, when `profile_credentials_empty` is not `true`, when the audio restore failed, or when the script itself failed. `evidence/run.json` records every status, WebdriverIO's included.
 
 ## 5. What `run.sh` does
 
@@ -351,24 +358,26 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
    | Path | Holds | Leaves the machine |
    |---|---|---|
-   | `data\` | the app's data root (`AUDIOGRAPH_DATA_DIR`): the session itself, transcripts included | never |
-   | `data\logs\` | the app's logs of this run, at its saved level | never; counted in place |
+   | `profile\` | the app's isolated profile (`AUDIOGRAPH_PROFILE_DIR`); `profile\credentials\` must remain absent or empty | never |
+   | `profile\data\` | the app's data root inside the profile: the session itself, transcripts included | never |
+   | `profile\data\logs\` | the app's logs of this run, at its saved level | never; counted in place |
    | `download\` | the feed and the full episode while it is cut | deleted at the end |
-   | `private\` | the endpoint snapshot, session and cluster identities, player PID, player stop file and progress counts (explicit route; a `.tmp` beside it if a replace failed), run-local comparison key and digest, optional corpus counts | never |
+   | `private\` | the endpoint snapshot, session and cluster identities, player PID, player stop file and progress counts (explicit route; a `.tmp` beside it if a replace failed), `private\wdio\<phase>\` captured backend/WebdriverIO logs, run-local comparison key and digest, optional corpus counts | never |
    | `evidence\metrics.jsonl` | the driver's scrubbed records | no; summarize it |
    | `evidence\summary.json` | the check table | **yes, this is the export** |
    | `evidence\log-*.json` | counts from the app log | through `summary.json` |
-   | `evidence\run.json`, `phases.jsonl`, `audio-*.json`, `loopback.json` | run status, close and restore outcomes, levels | through `summary.json` |
-   | `evidence\wdio-*.log`, `evidence\wdio\`, `download.log` | WebdriverIO output, and `curl` and `ffmpeg` errors; may hold exception messages | never |
+   | `evidence\real-folders-before.json` | per-group SHA-256 metadata snapshot from `scripts/real-folder-fingerprint.py` (no paths) | never |
+   | `evidence\run.json`, `phases.jsonl`, `audio-*.json`, `loopback.json` | run status, close, isolation and restore outcomes, `startup_code`, levels | through `summary.json` |
+   | `evidence\wdio-*.log`, `download.log` | WebdriverIO runner output, and `curl` and `ffmpeg` errors; may hold exception messages | never |
 
-   The data root must be exactly `<run>\data`, an absolute Windows path, outside the checkout and not the real root. `wdio.conf.ts` checks the same again before it starts the app.
-3. **Before anything changes.** Records the real-root fingerprint and the settings-file metadata, then installs the cleanup handler (step 9) for exit, Ctrl+C and termination.
+   The profile must be exactly `<run>\profile` and the data root must be exactly `<run>\profile\data`, both absolute Windows paths inside the run directory under `%TEMP%`, outside the checkout and not the real root. `wdio.conf.ts` checks both paths again before it starts the app, sets `AUDIOGRAPH_PROFILE_DIR` and `AUDIOGRAPH_E2E_READ_INSTALL=read-only`, and deletes `WEBVIEW2_USER_DATA_FOLDER` and `AUDIOGRAPH_DATA_DIR`.
+3. **Before anything changes.** Records the real-root fingerprint and takes the real-folders metadata snapshot with `scripts/real-folder-fingerprint.py --snapshot` into `evidence\real-folders-before.json`, then installs the cleanup handler (step 9) for exit, Ctrl+C and termination.
 4. **Audio.** Reuses `<kit>\audio\podcast-first-34min.mp3` if it exists and is at least the capture length plus 2 minutes long. Otherwise it fetches the feed `https://api.substack.com/feed/podcast/69345.rss` with `curl` (https only, redirects followed only to https, no cookies) into `download\`, finds the item whose guid is `substack:post:176425744` (the Dwarkesh Patel episode with Andrej Karpathy, two speakers), downloads its `audio/` enclosure, cuts the first 34 minutes to a partial file in the kit, checks that it holds the full 34 minutes (whatever the mode, since later long runs reuse it), and only then moves it into place. Any failure here ends the run as not started (section 4). E1 played the YouTube copy of the same episode, so later runs hear the same conversation but not byte-identical audio.
 5. **Driver directory.** Creates `e2e/real-session-<stamp>/` in the checkout with `mkdir` (it fails if the directory exists), copies in `wdio.conf.ts` and `session.e2e.ts`, and remembers exactly those two files.
-6. **Output device.** Saves the selected output endpoint's id, mute bit and volume, and the default endpoint state to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback from that endpoint, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On the E1 machine (a virtual output device) the muted endpoint still delivered the full tone to loopback.
-7. **Live phase.** Runs WebdriverIO with the live phase (section 6), keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the run's own app log in place (section 7).
-8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same data root, reads the stored session (section 6), closes the app, and scans that launch's log.
-9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player and waits for it (default: recorded PID of an `ffplay` process; explicit: private stop file, then only an owned helper process matching that run); closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute), reads it back, and ends the optional default-state monitor, warning loudly if either fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the fingerprint and settings metadata; writes `run.json`; writes `summary.json`.
+6. **Output device.** Saves the selected output endpoint's id, mute bit and volume, and the default endpoint state to `private\endpoint.json` (refusing if it exists), then on that endpoint sets volume 5 % and mutes it (unless `RS_MUTE=0`), and reads both back. It plays a 6-second test tone, records 3 seconds of loopback from that endpoint, waits for the tone player to exit, and aborts if the loopback level is below 0.005 RMS. On a second virtual output device that is not the system default, a muted endpoint can still deliver the full tone to loopback.
+7. **Live phase.** Unsets `WEBVIEW2_USER_DATA_FOLDER`, runs WebdriverIO with the live phase (section 6) using the run's profile and `AUDIOGRAPH_E2E_READ_INSTALL=read-only`, keeps its exit status, then makes sure the app it launched is gone (step 9's close), checks whether the default output endpoint changed during the run, and scans the run's own app log in `<run>\profile\data\logs\` in place (section 7).
+8. **Relaunch phase.** Only if the live phase wrote its `done` record: launches the same binary on the same profile (`<run>\profile`) with `AUDIOGRAPH_E2E_READ_INSTALL=read-only`, reads the stored session (section 6), closes the app, and scans that launch's log in `<run>\profile\data\logs\`.
+9. **Cleanup, on every exit.** In order: stops the tone player; stops the podcast player and waits for it (default: recorded PID of an `ffplay` process; explicit: private stop file, then only an owned helper process matching that run); closes any `audio-graph.exe` whose executable path is this checkout's build (never another copy), first with `CloseMainWindow` and a 30-second wait, then forced, and records which; restores the saved endpoint (volume first, then mute), reads it back, and ends the optional default-state monitor, warning loudly if either fails; deletes a partial audio cut if one was left; deletes the two driver files and removes the driver directory only if it is then empty; deletes `download\`; compares the real-root fingerprint and runs `scripts/real-folder-fingerprint.py --compare`, checks by listing count that `<run>\profile\credentials` is absent or empty, derives `startup_code` if a launch failed before WebDriver became ready; writes `run.json`; writes `summary.json`.
 
 ## 6. What the driver does
 
@@ -376,8 +385,8 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
 **Live phase**
 
-1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
-2. Records the planned-route chip. Aborts if the strip says the route is not configured.
+1. Waits for the shell and for the app's startup probe (`data-onboarding-probe`) to settle; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
+2. Records the planned-route chip. If the strip still reads `planned: not configured` (for example when a required key is absent from the OS keychain in read-only install mode), records `failure` with `providers_not_ready` and aborts before selecting audio sources or starting the player.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
 4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`). `firstTranscript.msFromStart` counts from the Start click and `msFromLive` from the moment the strip read Live session.
 5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold. Each saved graph read is also reduced per speaker group inside the WebView: a group is a cluster from `list_session_speaker_clusters` with the speakers linked into it, and each group's counts leave the page with no label or origin (section 7, "Check c saved graph"). The driver keeps every sample's group counts in its memory; when a rename makes a group a target, it records that target's counts from the earlier samples as one `graphSpeakerBefore` record, and later samples carry them under `materializedGraph.speakers`. Saved reads also count the notes still active (`notes.active`) and read the saved timeline the way the Timeline lens does, at most 200 entries (`timeline.entries`, with the session's `total`).
@@ -401,11 +410,11 @@ These steps happen at the forced reconnect, inside step 5, and again in the rela
 
 **Relaunch phase**
 
-1. Starts the same binary on the same data root, waits for the shell, installs the observer.
+1. Starts the same binary on the same profile (`<run>\profile`), waits for the shell, installs the observer.
 2. Reads the stored session's index row, notes, saved timeline and materialized graph counts (per target too, with the groups taken from the verified speaker history in the export), then repeats the note display probe and records whether the private digest agrees. The active-cluster IPC is scoped to the active session. Check c derives reload identities from the verified speaker history in the export of the stored session.
 3. Reviews the four lenses as in step 8, then closes the app the same way.
 
-Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `evidence/wdio/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
+Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `private/wdio/<phase>/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
 
 ## 7. Reading the checks
 
@@ -485,7 +494,7 @@ For a qualifying long run, verify two commitments by each speaker before and two
 
 `checks.c.clustersAfterRelaunch` records the result of `list_session_speaker_clusters` after the relaunch. Because that command is scoped to the live session, a fresh launch refuses the stored session with the closed code `speaker_session_changed`, so this field records `{"error": "speaker_session_changed"}` (reported, never graded; reload identities come from the verified export).
 
-A check whose evidence is missing (no +120 s sample, no relaunch record or exit scan for g, no log scan for h) reads `not_testable`, never `pass`. When `run.live_failure` is set and no transcript row was ever seen, b and d read `not_testable`: there was nothing to diarize or to take notes from. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
+A check whose evidence is missing (no +120 s sample, no relaunch record or exit scan for g, no log scan for h) reads `not_testable`, never `pass`. When `run.live_failure` is set and no transcript row was ever seen, b and d read `not_testable`: there was nothing to diarize or to take notes from. Also in `summary.json`: `route` (provider names from the strip), `run` (exit statuses, close and restore outcomes, `real_root_unchanged`, `config_files_unchanged`, `config_files_changed_group`, `profile_credentials_empty`, `startup_code`), `isolation` (the acceptance verdict over `real_root_unchanged`, `config_files_unchanged` and `profile_credentials_empty`), `redactedStrings` (should be 0; anything else means a reducer let text through and must be fixed before the evidence is used), and `logLive` / `logRelaunch`.
 
 **Read `run.live_failure` first.** If it is not null the live phase ended early, and the `result` of checks b to h describes a run that was never completed, not the app. `checks.a.liveFailure` repeats the first such reason. For `player_not_advancing` and `player_stalled` the kit's playback failed, so check a is `not_testable` unless something else settles it.
 
@@ -511,11 +520,11 @@ Beside the lanes, `format` is `fail` when any of these lines is not exactly its 
 
 **Projection coverage latency.** `coverageLatency` comes from the live launch's `projection.coverage_latency lane=<notes|graph> key=<integer> ...` lines, one per accepted projection patch (the app change is [#683](https://github.com/Codeseys-Labs/audio-graph/pull/683)). For each lane it holds `lines` and, for every key found, the count, minimum, median, 90th percentile (nearest rank) and maximum. The kit does not list the keys, so an added or renamed field appears under its own name. `malformed` counts lines with the marker but another lane, or anything that is not one `key=<non-negative integer>` per key after the lane; nothing from such a line is read. `coverageLatency` is null when the log has no such line (an app build without it, or no INFO lines), and a lane is null when it has no well-formed line. It is reported and never graded.
 
-**Stop coverage per lane.** `stopCoverage` comes from the scheduler snapshot the app saves in the run's data root (`data\projections\<session>.scheduler_queue.json`, field `stop_coverage`), read after the last sample after Stop. `result` is `read`, `no_snapshot`, `no_stop_pass` (the app ran none), `unreadable` or `no_session`. With `read`, `notes` and `graph` each hold the app's word: `covered`, `job_failed`, `deadline_exceeded`, `superseded` or `pending` (not settled when read); `unknown` is a word the kit does not know. Reported, never graded. `stopCoverage` is null when the live phase never got that far.
+**Stop coverage per lane.** `stopCoverage` comes from the scheduler snapshot the app saves in the run's data root (`profile\data\projections\<session>.scheduler_queue.json`, field `stop_coverage`), read after the last sample after Stop. `result` is `read`, `no_snapshot`, `no_stop_pass` (the app ran none), `unreadable` or `no_session`. With `read`, `notes` and `graph` each hold the app's word: `covered`, `job_failed`, `deadline_exceeded`, `superseded` or `pending` (not settled when read); `unknown` is a word the kit does not know. Reported, never graded. `stopCoverage` is null when the live phase never got that far.
 
 **Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, `graph_speaker_labels_unavailable`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. `projectionProblemsBeforeForcedReconnect` and `projectionProblemsAfterForcedReconnect` split the failed Notes and Graph job lines (WARN and ERROR, by template, lane and `error_code`) at the forced reconnect's log line; the older names `projectionProblemsBefore` and `projectionProblemsAfter` hold the same counts for one more release, and `summary.json` adds the new names to a scan that has only the old ones. `graphSpeakerOrigins` counts the Graph job's `projection.graph_speaker_origins lane=graph tied=<n> shared_label_untied=<n> tied_merges_refused=<n>` lines and sums each field (null with no line); `malformed` counts lines with the marker in another form. `logging` counts the file logger's `logging/file_enabled mode=<archive|overwrite>`, `logging/level_applied level=<OFF|ERROR|WARN|INFO|DEBUG|TRACE>` and `logging/archives_purged` lines; a value outside those sets is counted as `unlisted_value` and other forms as `malformed`. `summary.json` reports both per launch as `graphSpeakerOrigins` and `logging`. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+**The app log.** With `AUDIOGRAPH_PROFILE_DIR` set to `<run>\profile`, the app writes its data under `<run>\profile\data\` and its log under `<run>\profile\data\logs\audio-graph.log`, at its saved level (which at trace can include provider payload fragments), and archives it at the next launch on the same profile, leaving `%APPDATA%\audio-graph\logs\` untouched. `logscan.ts` is given the profile's data root (`<run>\profile\data`) and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, `graph_speaker_labels_unavailable`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. `projectionProblemsBeforeForcedReconnect` and `projectionProblemsAfterForcedReconnect` split the failed Notes and Graph job lines (WARN and ERROR, by template, lane and `error_code`) at the forced reconnect's log line; the older names `projectionProblemsBefore` and `projectionProblemsAfter` hold the same counts for one more release, and `summary.json` adds the new names to a scan that has only the old ones. `graphSpeakerOrigins` counts the Graph job's `projection.graph_speaker_origins lane=graph tied=<n> shared_label_untied=<n> tied_merges_refused=<n>` lines and sums each field (null with no line); `malformed` counts lines with the marker in another form. `logging` counts the file logger's `logging/file_enabled mode=<archive|overwrite>`, `logging/level_applied level=<OFF|ERROR|WARN|INFO|DEBUG|TRACE>` and `logging/archives_purged` lines; a value outside those sets is counted as `unlisted_value` and other forms as `malformed`. `summary.json` reports both per launch as `graphSpeakerOrigins` and `logging`. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
 
 **Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0), except the retry lines below, which `projectionStop.retry` counts. `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
@@ -614,11 +623,19 @@ jq -c 'select(.kind=="nameResult")' "$M"
 
 - `audio_restore` is 0. If not, the terminal says `AUDIO NOT RESTORED`; set the output device back by hand.
 - `ffplay_processes_left` is 0 and `app_close_at_cleanup` is `none` (the phases already closed the app) or `graceful`.
-- `real_root_unchanged` is `true`.
+- `real_root_unchanged` is `true`, `config_files_unchanged` is `true` (`config_files_changed_group` is `"none"`), and `profile_credentials_empty` is `true`. `summary.json` carries the same verdict in `isolation.result` (`"pass"`).
+- `startup_code` is `"none"`.
 - `build` names what ran, taken before the live phase: `app_sha256` (the app executable), `kit_sha256` (each kit file; null for one that is not there), `commit` (the checkout's `HEAD`) and `tree_clean` (whether `git status` showed nothing). It is null when the identity could not be taken.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
-Left on the machine by design: the run directory (data root with the run's app logs, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, a build that logs under the data root writes no log files into `%APPDATA%\audio-graph\logs\`. A build from before [#724](https://github.com/Codeseys-Labs/audio-graph/pull/724) leaves the run's log in that default folder, where deleting the run directory does not remove it. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
+Left on the machine by design: the run directory (`profile\` with the data root `<run>\profile\data\` and the run's app logs `<run>\profile\data\logs\`, `private\` with the player's progress counts on the explicit route and captured WebdriverIO backend logs, and `evidence\`) and the kit with its cached audio. With `AUDIOGRAPH_PROFILE_DIR` set to `<run>\profile` and `AUDIOGRAPH_E2E_READ_INSTALL=read-only`, the app writes no files into the real per-user folders and leaves `<run>\profile\credentials\` absent or empty. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
+
+### Troubleshooting
+
+- **The app exits at startup before the embedded WebDriver is ready.** Read `startup_code` in `evidence/run.json`. It holds the single closed `storage_root/<code_name>` code printed on stderr (for example `storage_root/profile_dir_required`, `storage_root/read_install_requires_e2e_build`, `storage_root/read_install_invalid`, `storage_root/read_install_in_ci`, `storage_root/install_settings_missing`, `storage_root/install_settings_unreadable` or `storage_root/install_settings_inline_credentials`), or `"unknown"` if stderr held something else. No other stderr text is copied into `run.json` or `summary.json`.
+- **`failure_reason: "providers_not_ready"` before playback starts.** The planned-route chip stayed `planned: not configured` after the app's startup probe settled. In read-only install mode the app reads keys only from the OS keychain (honoring deletion marks in `credentials-state.yaml`) and never opens `credentials.yaml`. Save any missing key once in the desktop app's Settings so it is stored in the OS keychain, then re-run `smoke`.
+- **`config_files_unchanged` is `false` or `"unavailable"`.** Read `config_files_changed_group` in `evidence/run.json`. A group name (`session data`, `credentials and logs`, `settings`, `models`, `local app data` or `test identifiers`) says which real storage group changed across the run; `"unavailable"` means the before/after metadata comparison could not run and does not count as unchanged.
+- **`profile_credentials_empty` is `false`.** An entry appeared in `<run>\profile\credentials\` during the run, which is forbidden while read-only install mode is active.
 
 ## 9. Changes since E1
 
@@ -641,6 +658,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - Up to 2026-12-05 the kit clicked Start 3 s after launching the player, kept capturing with no first transcript, and sampled `capture` and `pipeline` stage counts that are always zero. One run captured for 25 minutes from a hung player. Now the explicit route requires progress, a missing first transcript ends the live phase, and those two counts are gone.
 - Up to 2026-12-05 the kit counted three shutdown INFO templates and graded no part of the close, and had no check i. Now it counts the app's exit codes, check g fails on an unclean close, and a `reconnect` run drives the restart notice and one re-link.
 - Up to the Goal 4 rehearsal of 2026-12-05 the kit scanned the log under `%APPDATA%`, did not count the holdback and Stop codes, filed failed jobs under no lane (the app has named it `lane=` since [#671](https://github.com/Codeseys-Labs/audio-graph/pull/671)), read no cause or token count of a job, recorded no Stop coverage per lane, and always linked at once. `inspect` always wrote into the run folder. Now the log is the run's own, and a run of an app build that does not log there has no log evidence.
+- Up to [#772](https://github.com/Codeseys-Labs/audio-graph/issues/772), the kit set only `AUDIOGRAPH_DATA_DIR=<run>\data` and compared two roaming folders one level deep (`cfg_meta`), expecting `config_files_unchanged: false`. Now each run uses an isolated profile (`AUDIOGRAPH_PROFILE_DIR=<run>\profile`, data root `<run>\profile\data`, logs `<run>\profile\data\logs`) with `AUDIOGRAPH_E2E_READ_INSTALL=read-only`, unsets `WEBVIEW2_USER_DATA_FOLDER` and `AUDIOGRAPH_DATA_DIR`, compares all real storage groups with `scripts/real-folder-fingerprint.py` (requiring `config_files_unchanged: true` and `profile_credentials_empty: true`), records `startup_code` on early exit, and stops before playback with `providers_not_ready` when the planned route stays unconfigured.
 
 ## Offline kit tests
 
@@ -711,7 +729,10 @@ lower_win() { cygpath -w -l "$1" | tr '[:upper:]' '[:lower:]' | sed 's/\\$//'; }
 inside() { local c p; c=$(lower_win "$1"); p=$(lower_win "$2"); [[ "$c" == "$p" || "$c" == "$p"\\* ]]; }
 
 # ── Preflight: environment, checkout, tools, temp root ─────────────────────
-[[ -z "${AUDIOGRAPH_DATA_DIR+x}" ]] || die "AUDIOGRAPH_DATA_DIR is set (the run picks its own data root); unset it"
+for v in AUDIOGRAPH_PROFILE_DIR AUDIOGRAPH_DATA_DIR AUDIOGRAPH_E2E_READ_INSTALL; do
+  [[ -z "${!v+x}" ]] || die "$v is set (the run sets its own profile and read-only install mode); unset it"
+done
+unset WEBVIEW2_USER_DATA_FOLDER
 for v in $(compgen -v | grep -E '^(E1_|RS_)' || true); do
   [[ "$v" == RS_MUTE || "$v" == RS_AUDIO_SOURCE || "$v" == RS_OUTPUT_ENDPOINT || "$v" == RS_RELINK_MIN_S || "$v" == RS_RELINK_MAX_S ]] \
     || die "$v is set; the run derives every path itself, unset it"
@@ -741,7 +762,7 @@ KITW=$(cygpath -w "$KIT")
 CHECKOUT=$(git rev-parse --show-toplevel 2>/dev/null) || die "run from inside the audio-graph checkout"
 CHECKOUT=$(cd "$CHECKOUT" && pwd -P)
 [[ "$(pwd -P)" == "$CHECKOUT" ]] || die "run from the checkout root ($CHECKOUT)"
-[[ -f "$CHECKOUT/src-tauri/tauri.e2e.conf.json" && -f "$CHECKOUT/e2e/dataRoot.ts" && -d "$CHECKOUT/node_modules/@wdio/tauri-service" ]] \
+[[ -f "$CHECKOUT/src-tauri/tauri.e2e.conf.json" && -f "$CHECKOUT/e2e/dataRoot.ts" && -f "$CHECKOUT/scripts/real-folder-fingerprint.py" && -d "$CHECKOUT/node_modules/@wdio/tauri-service" ]] \
   || die "not an audio-graph checkout with bun install done"
 inside "$KIT" "$CHECKOUT" && die "the kit directory is inside the checkout"
 for tool in bun node curl ffmpeg ffprobe ffplay powershell cygpath git; do
@@ -765,9 +786,8 @@ TEMPW=$(ps1 '[IO.Path]::GetTempPath()')
 TEMPU=$(cygpath -u "$TEMPW")
 [[ -d "$TEMPU" ]] || die "%TEMP% ($TEMPW) is not a directory"
 inside "$TEMPU" "$CHECKOUT" && die "%TEMP% is inside the checkout"
-PROFILEW=$(ps1 "[Environment]::GetFolderPath('UserProfile')")
-REAL_ROOT="$(cygpath -u "$PROFILEW")/.audiograph"
-APPDATAU=$(cygpath -u "$(ps1 "[Environment]::GetFolderPath('ApplicationData')")")
+HOMEW=$(ps1 "[Environment]::GetFolderPath('UserProfile')")
+REAL_ROOT="$(cygpath -u "$HOMEW")/.audiograph"
 if [[ "$MODE" == preflight ]]; then
   note "preflight passed: checkout $CHECKOUT, temp $TEMPW, app present, no app running"
   exit 0
@@ -780,16 +800,28 @@ mkdir "$RUN" || die "$RUN already exists"
 RUN=$(cd "$RUN" && pwd -P)
 inside "$RUN" "$TEMPU" || die "run directory escaped %TEMP%"
 inside "$RUN" "$CHECKOUT" && die "run directory is inside the checkout"
-mkdir "$RUN/data" "$RUN/download" "$RUN/evidence" "$RUN/private"
+mkdir "$RUN/profile" "$RUN/profile/data" "$RUN/download" "$RUN/evidence" "$RUN/private"
 RUNW=$(cygpath -w -l "$RUN")
-DATAW="$RUNW\\data"
-[[ "$DATAW" =~ ^[A-Za-z]:\\ ]] || die "data root is not an absolute Windows path"
-inside "$RUN/data" "$CHECKOUT" && die "data root is inside the checkout"
-[[ "$(lower_win "$RUN/data")" != "$(cygpath -w "$REAL_ROOT" | tr '[:upper:]' '[:lower:]')" ]] || die "data root is the real root"
+PROFILEW="$RUNW\\profile"
+DATAW="$PROFILEW\\data"
+check_run_path() {
+  local label=$1 dirp=$2 winp=$3
+  [[ "$winp" =~ ^[A-Za-z]:\\ ]] || die "$label is not an absolute Windows path"
+  inside "$dirp" "$RUN" || die "$label escaped the run directory"
+  inside "$dirp" "$TEMPU" || die "$label escaped %TEMP%"
+  inside "$dirp" "$CHECKOUT" && die "$label is inside the checkout"
+  [[ "$(lower_win "$dirp")" != "$(cygpath -w "$REAL_ROOT" | tr '[:upper:]' '[:lower:]')" ]] || die "$label is the real root"
+}
+check_run_path "profile" "$RUN/profile" "$PROFILEW"
+check_run_path "data root" "$RUN/profile/data" "$DATAW"
+inside "$RUN/profile/data" "$RUN/profile" || die "data root escaped the profile"
 DRV="$CHECKOUT/e2e/real-session-$STAMP"
 RUN_START_MS=$(( $(date +%s) * 1000 ))
 EV="$RUN/evidence"
 PLAYER_STOP=$(cygpath -w "$RUN/private/player-stop")
+REAL_FOLDERS_SCRIPTW=$(cygpath -w "$CHECKOUT/scripts/real-folder-fingerprint.py")
+REAL_FOLDERS_SNAPW="$RUNW\\evidence\\real-folders-before.json"
+REAL_FOLDERS_SNAP_OK=false
 note "run directory $RUNW"
 
 STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DEFAULT_STATUS= MONITOR_PID= MONITOR_STATUS= DRV_FILES=()
@@ -812,9 +844,54 @@ build_identity() {
   fi
   printf '{"app_sha256":%s,"kit_sha256":{%s},"commit":%s,"tree_clean":%s}' "$(sha "$APP")" "$kit" "$commit" "$clean"
 }
-cfg_meta() {
-  find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
-    | sort | sha256sum | cut -c1-64
+snapshot_real_folders() {
+  "$PY" -I "$REAL_FOLDERS_SCRIPTW" --snapshot "$REAL_FOLDERS_SNAPW" 2>/dev/null
+}
+# Compare real per-user folders with scripts/real-folder-fingerprint.py.
+# Prints "<unchanged_json>|<changed_group>" (closed values only, never raw stderr).
+compare_real_folders() {
+  if [[ "$REAL_FOLDERS_SNAP_OK" != true || ! -f "$EV/real-folders-before.json" ]]; then
+    echo '"unavailable"|unavailable'
+    return 0
+  fi
+  local err rc=0
+  err=$("$PY" -I "$REAL_FOLDERS_SCRIPTW" --compare "$REAL_FOLDERS_SNAPW" 2>&1 >/dev/null) || rc=$?
+  err=$(printf '%s' "$err" | tr -d '\r')
+  if [[ "$rc" == 0 ]]; then
+    echo 'true|none'
+    return 0
+  fi
+  local pat='^AudioGraph storage changed in: (.+)$'
+  if [[ "$rc" == 1 && "$err" != *$'\n'* && "$err" =~ $pat ]]; then
+    local groups="${BASH_REMATCH[1]}" g ok=true
+    local IFS=','
+    for g in $groups; do
+      g="${g# }"
+      case "$g" in
+        "session data"|"credentials and logs"|"settings"|"models"|"local app data"|"test identifiers") ;;
+        *) ok=false; break ;;
+      esac
+    done
+    if [[ "$ok" == true ]]; then
+      printf 'false|%s\n' "$groups"
+      return 0
+    fi
+  fi
+  echo '"unavailable"|unavailable'
+}
+# Check <run>\profile\credentials by listing count only; never open any file.
+profile_credentials_empty() {
+  bun -e '
+    const fs = require("node:fs");
+    const p = process.argv.at(-1);
+    try {
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink() || !st.isDirectory()) { console.log("false"); process.exit(0); }
+      console.log(fs.readdirSync(p).length === 0 ? "true" : "false");
+    } catch (e) {
+      console.log(e && e.code === "ENOENT" ? "true" : "false");
+    }
+  ' "$PROFILEW\\credentials" 2>/dev/null || echo false
 }
 fingerprint() { (cd "$CHECKOUT" && bun -e 'import {realDataFingerprint} from "./e2e/dataRoot.ts"; console.log(realDataFingerprint())'); }
 owned_app_pids() {
@@ -887,11 +964,15 @@ cleanup() {
   for f in "${DRV_FILES[@]}"; do rm -f -- "$f"; done
   [[ -d "$DRV" ]] && { rmdir -- "$DRV" || note "left $DRV: it holds files this run did not create"; }
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
-  local fp_after cfg_after
-  fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s,"build":%s}\n' \
+  local fp_after cfg_cmp cfg_unchanged cfg_changed_group creds_empty
+  fp_after=$(fingerprint)
+  cfg_cmp=$(compare_real_folders)
+  cfg_unchanged=${cfg_cmp%%|*}
+  cfg_changed_group=${cfg_cmp#*|}
+  creds_empty=$(profile_credentials_empty)
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s,"config_files_changed_group":"%s","profile_credentials_empty":%s,"startup_code":"none","build":%s}\n' \
     "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$SPECIFIC_OUTPUT" "${MONITOR_STATUS:-null}" "${DEFAULT_STATUS:-null}" "${targeted_left:-null}" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
-    "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" "$BUILD_JSON" \
+    "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$cfg_unchanged" "$cfg_changed_group" "$creds_empty" "$BUILD_JSON" \
     > "$EV/run.json"
   bun -e '
       const fs = require("node:fs");
@@ -909,6 +990,41 @@ cleanup() {
           ({kind, result, exitCode, signal, early, specific, condition, retired, attempt, frames, ended}));
       // The closed reason that failed the live phase, a player one or not.
       run.live_failure = metrics.find(r => r.phase === "live" && r.kind === "failure")?.condition ?? null;
+      if (run.failure_reason === "none" && run.live_failure === "providers_not_ready") {
+        run.failure_reason = "providers_not_ready";
+      }
+      // If a launch exited before the embedded WebDriver was ready, read the single
+      // closed storage_root/* code from captured backend stderr; copy no other text.
+      const startupCode = (phase) => {
+        const wdioDir = path.join(path.dirname(ev), "private", "wdio", phase);
+        const files = [];
+        if (fs.existsSync(wdioDir)) {
+          for (const name of fs.readdirSync(wdioDir).sort()) {
+            if (/^wdio-.*\.log$/.test(name)) files.push(path.join(wdioDir, name));
+          }
+        }
+        const readBackend = (filePaths) => {
+          const out = [];
+          for (const p of filePaths) {
+            for (const line of fs.readFileSync(p, "utf8").replace(/\r\n/g, "\n").split("\n")) {
+              const m = line.match(/\[Tauri:Backend(?::[^\]]+)?\] (.*)$/);
+              if (m && m[1].trim()) out.push(m[1].trim());
+            }
+          }
+          return out;
+        };
+        let lines = readBackend(files);
+        if (lines.length === 0) {
+          const fallback = path.join(ev, `wdio-${phase}.log`);
+          if (fs.existsSync(fallback)) lines = readBackend([fallback]);
+        }
+        return lines.length === 1 && /^storage_root\/[a-z][a-z0-9_]*$/.test(lines[0]) ? lines[0] : "unknown";
+      };
+      const failedStart = ["live", "relaunch"].find((phase) =>
+        (phase === "live" ? run.wdio_live : run.wdio_relaunch) !== null &&
+        !metrics.some((r) => r.phase === phase),
+      );
+      run.startup_code = failedStart ? startupCode(failedStart) : "none";
       run.phase_closes = ["live", "relaunch"].map(phase => {
         const row = metrics.find(r => r.phase === phase && r.kind === "appClose");
         const cleanup = phases.find(r => r.phase === phase)?.app_close ?? null;
@@ -937,18 +1053,22 @@ cleanup() {
     [[ $p == live ]] && w=$WDIO_LIVE || w=$WDIO_RELAUNCH
     [[ -z "$w" ]] && continue
     if ! phase_done "$p"; then
-      note "$p phase did not finish (wdio exit $w)"
+      local sc
+      sc=$(bun -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv.at(-1), "utf8")); console.log(r.startup_code ?? "unknown");' "$RUNW\\evidence\\run.json" 2>/dev/null || echo unknown)
+      note "$p phase did not finish (wdio exit $w, startup_code $sc)"
       exit $(( w == 0 ? 1 : w ))
     fi
     [[ "$w" == 0 ]] || note "$p phase finished, but WebdriverIO exited $w; read appClose and phase_closes before interpreting teardown; see wdio-$p.log"
   done
   [[ -f "$EV/summary.json" || ! -f "$EV/metrics.jsonl" ]] || { note "summary.json was not written"; exit 1; }
+  [[ "$cfg_unchanged" == true ]] || { note "real folders changed or comparison unavailable ($cfg_changed_group)"; exit 1; }
+  [[ "$creds_empty" == true ]] || { note "profile credentials folder is not empty"; exit 1; }
   for s in "${RESTORE_STATUS:-0}" "${MONITOR_STATUS:-0}" "${DEFAULT_STATUS:-0}" "$status"; do [[ "$s" == 0 ]] || exit "$s"; done
   [[ "$targeted_left" == null || "$targeted_left" == 0 ]] || exit 1
   exit 0
 }
 FP_BEFORE=$(fingerprint)
-CFG_BEFORE=$(cfg_meta)
+if snapshot_real_folders; then REAL_FOLDERS_SNAP_OK=true; fi
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
@@ -1042,7 +1162,9 @@ awk -v r="$RMS" 'BEGIN { exit !(r >= 0.005) }' \
 run_phase() {
   local phase=$1 status
   set +e
-  env RS_PHASE="$phase" RS_RUN="$RUNW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
+  unset WEBVIEW2_USER_DATA_FOLDER
+  env -u WEBVIEW2_USER_DATA_FOLDER -u AUDIOGRAPH_DATA_DIR -u AUDIOGRAPH_PROFILE_DIR -u AUDIOGRAPH_E2E_READ_INSTALL \
+    RS_PHASE="$phase" RS_RUN="$RUNW" RS_PROFILE="$PROFILEW" RS_DATA="$DATAW" RS_APP="$APPW" RS_CHECKOUT="$(cygpath -w -l "$CHECKOUT")" \
     RS_AUDIO="$(cygpath -w "$AUDIO")" RS_CAPTURE_MIN="$CAPTURE_MIN" RS_NAME_AT_MIN="$NAME_AT_MIN" RS_SAMPLE_S="$SAMPLE_S" \
     RS_PYTHON="$(cygpath -w "$PY")" RS_AUDIO_PY="$KITW\\audio.py" RS_PLAYER_STOP="$PLAYER_STOP" \
     RS_FORCE_RECONNECT_AT_MIN="$FORCE_RECONNECT_AT_MIN" \
@@ -1062,7 +1184,7 @@ echo "{\"phase\":\"live\",\"app_close\":\"$(stop_owned_app)\"}" >> "$EV/phases.j
 }
 bun "$KITW\\logscan.ts" "$DATAW" "$RUN_START_MS" > "$EV/log-live.json" || { rm -f "$EV/log-live.json"; note "LOG SCAN FAILED for the live phase; check h will read not_testable"; }
 
-# ── Phase 2: relaunch on the same data root, read the stored session ───────
+# ── Phase 2: relaunch on the same profile, read the stored session ─────────
 phase_done live || die "live phase did not finish (wdio exit $WDIO_LIVE); relaunch skipped, see $EV/wdio-live.log"
 RELAUNCH_START_MS=$(( $(date +%s) * 1000 ))
 WDIO_RELAUNCH=$(run_phase relaunch)
@@ -1394,10 +1516,11 @@ if __name__ == "__main__":
 <!-- kit: wdio.conf.ts -->
 ```ts
 /**
- * Real-session WebdriverIO config (#605). run.sh copies it into a fresh
+ * Real-session WebdriverIO config (#605, #772). run.sh copies it into a fresh
  * e2e/real-session-<stamp>/ directory and passes every path in RS_* variables.
- * It refuses to start unless the data root is the run's own data directory.
+ * It refuses to start unless the profile and data root match the run directory.
  */
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { TauriCapabilities } from "@wdio/tauri-service";
 
@@ -1408,28 +1531,48 @@ function required(name: string): string {
 }
 const lower = (p: string) => p.toLowerCase().replace(/\\+$/, "");
 const run = required("RS_RUN");
+const profile = required("RS_PROFILE");
 const data = required("RS_DATA");
 const checkout = required("RS_CHECKOUT");
 const app = required("RS_APP");
-// The app rejects an empty or relative AUDIOGRAPH_DATA_DIR
-// (src-tauri/src/storage_roots.rs) and then saves nothing, so check the exact
-// value. A build from before that check used the real ~\.audiograph instead.
-if (!/^[A-Za-z]:\\/.test(data) || lower(data) !== lower(`${run}\\data`)) {
-  throw new Error("RS_DATA must be the run directory's data folder");
+const phase = process.env.RS_PHASE === "relaunch" ? "relaunch" : "live";
+const realRoot = lower(join(homedir(), ".audiograph"));
+// The wdio-e2e build requires an absolute AUDIOGRAPH_PROFILE_DIR and reads
+// install settings/keys read-only behind AUDIOGRAPH_E2E_READ_INSTALL=read-only.
+if (!/^[A-Za-z]:\\/.test(profile) || lower(profile) !== lower(`${run}\\profile`)) {
+  throw new Error("RS_PROFILE must be the run directory's profile folder");
 }
-if (lower(data).startsWith(`${lower(checkout)}\\`)) {
+if (lower(profile) === lower(checkout) || lower(profile).startsWith(`${lower(checkout)}\\`)) {
+  throw new Error("RS_PROFILE is inside the checkout");
+}
+if (lower(profile) === realRoot) {
+  throw new Error("RS_PROFILE is the real root");
+}
+if (!/^[A-Za-z]:\\/.test(data) || lower(data) !== lower(`${profile}\\data`)) {
+  throw new Error("RS_DATA must be the profile directory's data folder");
+}
+if (lower(data) === lower(checkout) || lower(data).startsWith(`${lower(checkout)}\\`)) {
   throw new Error("RS_DATA is inside the checkout");
+}
+if (lower(data) === realRoot) {
+  throw new Error("RS_DATA is the real root");
 }
 
 const caps: TauriCapabilities = {
   browserName: "tauri",
   "tauri:options": { application: app },
+  // Capture backend stderr into private\wdio\<phase>\ so run.sh can read a
+  // single closed storage_root/* startup failure code without leaking stderr.
+  "wdio:tauriServiceOptions": { captureBackendLogs: true, backendLogLevel: "info" },
 };
 
 export const config: WebdriverIO.Config = {
   runner: "local",
   onPrepare() {
-    process.env.AUDIOGRAPH_DATA_DIR = data;
+    process.env.AUDIOGRAPH_PROFILE_DIR = profile;
+    process.env.AUDIOGRAPH_E2E_READ_INSTALL = "read-only";
+    delete process.env.WEBVIEW2_USER_DATA_FOLDER;
+    delete process.env.AUDIOGRAPH_DATA_DIR;
   },
   specs: ["./session.e2e.ts"],
   maxInstances: 1,
@@ -1438,13 +1581,15 @@ export const config: WebdriverIO.Config = {
       "@wdio/tauri-service",
       {
         appBinaryPath: app,
-        env: { AUDIOGRAPH_DATA_DIR: data },
+        env: {
+          AUDIOGRAPH_PROFILE_DIR: profile,
+          AUDIOGRAPH_E2E_READ_INSTALL: "read-only",
+        },
         driverProvider: "embedded",
         startTimeout: 120000,
-        // Off: captured app lines would land in the evidence folder verbatim.
-        // logscan.ts reads the app's own log in place instead.
-        captureBackendLogs: false,
+        captureBackendLogs: true,
         captureFrontendLogs: false,
+        backendLogLevel: "info",
       },
     ],
   ],
@@ -1452,7 +1597,7 @@ export const config: WebdriverIO.Config = {
   framework: "mocha",
   reporters: ["spec"],
   mochaOpts: { ui: "bdd", timeout: 3 * 60 * 60 * 1000 },
-  outputDir: join(run, "evidence", "wdio"),
+  outputDir: join(run, "private", "wdio", phase),
   logLevel: "warn",
   bail: 1,
   waitforTimeout: 15000,
@@ -1466,7 +1611,7 @@ export const config: WebdriverIO.Config = {
 /**
  * Real-session driver (#605). run.sh copies it into a fresh
  * e2e/real-session-<stamp>/ directory, runs it twice (RS_PHASE=live, then
- * RS_PHASE=relaunch on the same data root) and deletes it afterwards.
+ * RS_PHASE=relaunch on the same profile) and deletes it afterwards.
  *
  * Content-bearing fields are reduced inside the WebView. Session and rename
  * target identities and the keyed display digest go only to private state.
@@ -2403,6 +2548,13 @@ async function waitFor(pred: () => Promise<boolean>, timeoutMs: number, stepMs =
 
 async function shellReady(): Promise<void> {
   await $("#workspace-tab-capture").waitForDisplayed({ timeout: 90000 });
+  // Wait for the app's startup credential/settings probe to settle so the
+  // planned-route chip reflects saved keys rather than the empty initial state.
+  await waitFor(
+    async () => Boolean(await browser.execute(() => !document.querySelector('[data-onboarding-probe="pending"]'))),
+    30000,
+    250,
+  );
   record("shell", { msFromDriverStart: Date.now() - t0 });
   // The `wide` tier (>= 1280 px) pins the Speaker identity panel.
   await browser.setWindowSize(1680, 1050).catch(() => record("note", { setWindowSize: "failed" }));
@@ -3119,7 +3271,10 @@ describe(`real session (${PHASE})`, () => {
         return { configured: false };
       })) as unknown as { configured: boolean; route?: string };
       record("route", route);
-      if (!route.configured) throw new Error("no configured route on the strip");
+      if (!route.configured) {
+        record("failure", { condition: "providers_not_ready" });
+        throw new Error("providers_not_ready");
+      }
 
       // In the optional route, bind the app's Device source to the exact
       // privately resolved render endpoint id, not a second name match.
@@ -3264,7 +3419,7 @@ describe(`real session (${PHASE})`, () => {
       record("done");
     });
   } else {
-    it("relaunches on the same data root and reviews the stored session", async () => {
+    it("relaunches on the same profile and reviews the stored session", async () => {
       const sessionId = readState().sessionId;
       if (typeof sessionId !== "string") throw new Error("no session id from the live phase");
       await shellReady();
@@ -3303,8 +3458,8 @@ if (!dataRoot || !since) {
   console.error("usage: bun logscan.ts <run data root> <since-ms>");
   process.exit(64);
 }
-// Where the app writes its log under its data root when AUDIOGRAPH_DATA_DIR is
-// set. The names are the app's, and this scan is where they are matched.
+// Where the app writes its log under its profile data root (<profile>\data\logs).
+// The names are the app's, and this scan is where they are matched.
 const LOG_FOLDER = "logs";
 const LOG_NAME = "audio-graph.log";
 // A launch renames the log it finds to this. Counted, never read.
@@ -4557,11 +4712,33 @@ const i = {
   errors: m.filter((r) => r.kind === "reconnectInterfaceError").map((r) => r.step),
 };
 
+const isolationFailures: string[] = [];
+if (runInfo?.real_root_unchanged === false) isolationFailures.push("real_root_changed");
+if (runInfo?.config_files_unchanged === false) isolationFailures.push("real_folders_changed");
+else if (runInfo?.config_files_unchanged === "unavailable") isolationFailures.push("real_folders_unavailable");
+if (runInfo?.profile_credentials_empty === false) isolationFailures.push("profile_credentials_not_empty");
+const isolation = {
+  result: verdict(
+    isolationFailures.length > 0 ? false
+      : runInfo?.real_root_unchanged === true &&
+        runInfo?.config_files_unchanged === true &&
+        runInfo?.profile_credentials_empty === true ? true
+      : null,
+  ),
+  failures: isolationFailures,
+  realRootUnchanged: flag(runInfo?.real_root_unchanged),
+  configFilesUnchanged: runInfo?.config_files_unchanged === true || runInfo?.config_files_unchanged === false || runInfo?.config_files_unchanged === "unavailable"
+    ? runInfo.config_files_unchanged : null,
+  configFilesChangedGroup: typeof runInfo?.config_files_changed_group === "string" ? runInfo.config_files_changed_group : null,
+  profileCredentialsEmpty: flag(runInfo?.profile_credentials_empty),
+};
+
 console.log(
   JSON.stringify(
     {
       route: one(live, "route")?.route ?? null,
       run: runInfo,
+      isolation,
       redactedStrings: m.filter((r) => JSON.stringify(r).includes("<redacted>")).length,
       audioReachedPipeline,
       playback,

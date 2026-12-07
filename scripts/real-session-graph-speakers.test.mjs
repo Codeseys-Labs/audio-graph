@@ -777,7 +777,7 @@ test("run.json holds the build's identity, taken before the driver files enter t
     // Where run.sh takes it: before the driver directory is made, and into run.json.
     assert.ok(runSh.indexOf("BUILD_JSON=$(build_identity) || BUILD_JSON=null") < runSh.indexOf('mkdir "$DRV" || die'));
     assert.ok(runSh.indexOf("BUILD_JSON=$(build_identity)") < runSh.indexOf("WDIO_LIVE=$(run_phase live)"));
-    assert.match(runSh, /"config_files_unchanged":%s,"build":%s\}\\n'/);
+    assert.match(runSh, /"config_files_unchanged":%s,"config_files_changed_group":"%s","profile_credentials_empty":%s,"startup_code":"none","build":%s\}\\n'/);
     assert.match(runSh, /"\$BUILD_JSON" \\\n {4}> "\$EV\/run\.json"/);
 });
 
