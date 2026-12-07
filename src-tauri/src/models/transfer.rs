@@ -106,15 +106,11 @@ pub(super) struct Workspace {
 impl Workspace {
     pub(super) fn claim(root: &Path, name: &str) -> Result<Self, String> {
         let dir = root.join(format!(".{name}.transfer"));
-        match fs::create_dir(&dir) {
-            Ok(()) => (),
-            Err(e)
-                if e.kind() == ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) =>
-            {
-                ()
-            }
-            Err(e) => return Err(io_error(e)),
+        if let Err(error) = fs::create_dir(&dir)
+            && (error.kind() != ErrorKind::AlreadyExists
+                || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()))
+        {
+            return Err(io_error(error));
         }
         let path = dir.join("lock");
         if entry(&path)?.is_some_and(|m| !m.is_file()) {
