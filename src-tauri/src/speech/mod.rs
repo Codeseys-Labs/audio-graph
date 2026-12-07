@@ -12888,6 +12888,7 @@ mod tests_status {
                 .unwrap();
             assert!(stopped.elapsed() < Duration::from_secs(6));
             let fenced = crate::commands::ensure_session_workers_quiesced(&app).is_err();
+            assert!(app.speech_workers.begin().is_err());
             resume.send(()).unwrap();
             wait_until("recovered final", || {
                 !app.transcript_buffer.read().unwrap().is_empty()

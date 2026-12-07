@@ -500,13 +500,15 @@ impl WorkerGeneration {
 
     pub(crate) fn begin(&self) -> crate::error::Result<()> {
         let mut group = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        group.stop_producers();
+        group.begin_session_drain();
+        group.signal_services(false);
+        // Reaping the last producer also closes follow-up admission under
+        // the members lock, before another submit can race the replacement.
         if group.pending() != 0 {
             return Err(crate::error::AppError::SessionInvalid {
                 reason: "Previous session workers are still stopping".into(),
             });
         }
-        group.close();
         *group = Arc::default();
         Ok(())
     }
