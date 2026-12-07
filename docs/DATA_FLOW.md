@@ -755,7 +755,10 @@ sequenceDiagram
   `commands.rs:3572`, `gemini-event-receiver` `:3656`); the client builds no
   runtime: `connect_authorized` spawns one `session_task` on the application's
   shared tokio runtime (`shared_runtime::handle()`, #717), driving reader+writer
-  in a single `select!`.
+  in a single `select!`. Like every streaming session task it reports through
+  an outbox (`session_events::run_session`): a full event queue holds the task
+  back at an await point instead of blocking a runtime worker, and a stop or a
+  cancellation still reaches it.
 - **Feeds the same graph:** Gemini transcripts run through the identical
   `speech::spawn_extraction_task` path as Track A, but with a hardcoded speaker
   `"Gemini"` and no diarization context (`commands.rs:3694`).
