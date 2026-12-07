@@ -77,12 +77,11 @@ asr-moonshine = []
 # of its own — so normal/cloud builds never open an audio device. Enabled only
 # by the `live-audio-smoke` CI job; the test it gates is `audio::live_audio_smoke`.
 live-audio-smoke = []
-# Unbounded speaker diarization via sherpa-onnx OfflineSpeakerDiarization
-# (pyannote segmentation + 3D-Speaker embedding + FastClustering with an
-# unknown speaker count). Uses sherpa-onnx's ONNX Runtime, so it is MUTUALLY
-# EXCLUSIVE with the parakeet-rs `diarization` feature (ORT link conflict) but
+# Unbounded speaker diarization via sherpa-onnx pyannote segmentation and
+# speaker embedding extraction, with Rust-native clustering. Uses sherpa's
+# ONNX Runtime, mutually exclusive with parakeet-rs `diarization`, and
 # composes with `sherpa-streaming`. ADR-0017.
-diarization-clustering = ["dep:sherpa-onnx"]
+diarization-clustering = ["dep:sherpa-onnx", "dep:prost"]
 
 # Portable desktop shell E2E (seed audio-graph-f9e0, Wave 3): registers the
 # `@wdio/tauri-service` embedded-provider plugins (`tauri-plugin-wdio` +
@@ -286,6 +285,10 @@ rayon = "1.10"
 # Graph data structure
 petgraph = "0.8.3"
 
+# Pure-Rust speaker clustering, also available in cloud-only builds.
+kodama = "0.3"
+nalgebra = { version = "0.33.2", default-features = false, features = ["std"] }
+
 # Logging
 log = "0.4.29"
 env_logger = "0.11.9"
@@ -356,7 +359,10 @@ parakeet-rs = { version = "0.3", features = [
 ], default-features = false, optional = true }
 
 # Streaming ASR via sherpa-onnx (Zipformer transducer)
-sherpa-onnx = { version = "1.13", optional = true }
+# Pin the single-window segmentation behavior used by the diarization adapter.
+sherpa-onnx = { version = "=1.13.4", optional = true }
+# Read only the ONNX model metadata to enforce the segmentation window contract.
+prost = { version = "0.14", optional = true }
 
 # Provider WebSockets (Gemini Live, OpenAI Realtime, streaming ASR, Aura TTS).
 # rustls with the OS root store, like reqwest, so no build pulls native-tls or

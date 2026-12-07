@@ -1,18 +1,11 @@
-//! Unbounded offline speaker diarization via sherpa-onnx (ADR-0017).
+//! Pyannote segmentation and speaker embeddings via sherpa-onnx, with
+//! Rust-native anonymous speaker clustering (ADR-0017).
 //!
-//! Production passes pyannote segmentation and NeMo TitaNet-small embeddings
-//! (`DIAR_EMB_TITANET_FILENAME`) to sherpa-onnx 1.13.4's `FastClustering` via
-//! `sherpa_onnx::OfflineSpeakerDiarization`. With `num_clusters = -1`, a distance
-//! threshold determines the speaker count — unlike Sortformer, which is hard-capped
-//! at 4 by its model. This is *offline*: feed a complete mono 16 kHz f32
-//! waveform to [`ClusteringDiarizer::diarize`] and get back speaker-labeled
-//! segments. The live-pipeline (rolling-window) integration is tracked
-//! separately (ADR-0017 §"streaming integration").
-//!
-//! Requires the `diarization-clustering` Cargo feature, which pulls `sherpa-onnx`
-//! and its ONNX Runtime. That ORT conflicts with `parakeet-rs`, so this feature
-//! is mutually exclusive with the `diarization` (Sortformer) feature — enforced
-//! by a `compile_error!` in `lib.rs`.
+//! Sherpa 1.13.4 exposes segmentation only through OfflineSpeakerDiarization.
+//! Its single-model-window path returns the local powerset labels without
+//! invoking FastClustering. The managed pyannote segmentation-3.0 model has a
+//! 10 s window; we feed exactly that size, embed each local speaker, and
+//! cluster across windows ourselves.
 
 /// One diarized span: `[start, end]` seconds attributed to a cluster id.
 /// `speaker` is 0-based; the number of distinct ids equals the detected speaker
@@ -24,11 +17,9 @@ pub struct ClusterSegment {
     pub speaker: i32,
 }
 
-/// Complete-linkage distance cut: sherpa's `FastClustering` uses
-/// `HCLUST_METHOD_COMPLETE` on `max(0, 1 - cosine)`. Smaller ⇒ more speakers.
-/// The 0.5 default is not calibrated for TitaNet-small. Recalibration or a
-/// linkage change is gated on audio-graph-60ea; see
-/// `docs/research/diarization-clustering-bench-2026-11-22.md`.
+/// Average-linkage cosine distance cut (smaller ⇒ more speakers).
+/// Retain the existing operating point pending meeting-domain calibration #345;
+/// the research benchmark's dev thresholds are not production defaults.
 pub const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.5;
 
 /// Sample rate (Hz) the segmentation + embedding models expect. Inputs must be
@@ -38,30 +29,86 @@ pub const CLUSTERING_SAMPLE_RATE: i32 = 16_000;
 #[cfg(feature = "diarization-clustering")]
 mod imp {
     use super::{CLUSTERING_SAMPLE_RATE, ClusterSegment};
-    use std::path::Path;
+    use crate::diarization::speaker_clusterer::{ClustererConfig, cluster_embeddings};
+    use crate::diarization::worker::{cluster_sample_ranges, gather_cluster_samples};
+    use std::{collections::HashMap, path::Path};
 
     use sherpa_onnx::{
-        FastClusteringConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
+        OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
         OfflineSpeakerSegmentationModelConfig, OfflineSpeakerSegmentationPyannoteModelConfig,
-        SpeakerEmbeddingExtractorConfig,
+        SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig,
     };
 
-    /// Offline, unbounded-speaker diarizer backed by sherpa-onnx.
-    ///
-    /// `OfflineSpeakerDiarization` is `Send + Sync`, so this can be held in a
-    /// worker or moved across threads (single-object use).
+    // Model contract: sherpa-onnx v1.13.4 scripts/pyannote/segmentation/export-onnx.py.
+    const MODEL_WINDOW: usize = CLUSTERING_SAMPLE_RATE as usize * 10;
+    const CONTEXT: usize = CLUSTERING_SAMPLE_RATE as usize;
+
+    // ONNX ModelProto.metadata_props (field 14) contains StringStringEntryProto
+    // messages. Prost skips the graph and weights; no second inference runtime.
+    #[derive(prost::Message)]
+    struct ModelMetadata {
+        #[prost(message, repeated, tag = "14")]
+        properties: Vec<ModelProperty>,
+    }
+
+    #[derive(prost::Message)]
+    struct ModelProperty {
+        #[prost(string, tag = "1")]
+        key: String,
+        #[prost(string, tag = "2")]
+        value: String,
+    }
+
+    fn check_segmentation_window(path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read segmentation model: {e}"))?;
+        validate_segmentation_window(&bytes)
+    }
+
+    fn validate_segmentation_window(bytes: &[u8]) -> Result<(), String> {
+        use prost::Message;
+        let metadata = ModelMetadata::decode(bytes)
+            .map_err(|e| format!("decode segmentation model metadata: {e}"))?;
+        let window = metadata
+            .properties
+            .iter()
+            .find(|p| p.key == "window_size")
+            .and_then(|p| p.value.parse::<usize>().ok());
+        if window != Some(MODEL_WINDOW) {
+            return Err(format!(
+                "expected a {MODEL_WINDOW}-sample pyannote segmentation window, got {window:?}"
+            ));
+        }
+        Ok(())
+    }
+
     pub struct ClusteringDiarizer {
-        inner: OfflineSpeakerDiarization,
+        segmenter: OfflineSpeakerDiarization,
+        embedder: SpeakerEmbeddingExtractor,
+        config: ClustererConfig,
     }
 
     impl ClusteringDiarizer {
-        /// Build a diarizer from a pyannote segmentation model + a speaker
-        /// embedding model, with an unknown speaker count (`num_clusters = -1`)
-        /// controlled by `threshold` (cosine distance; smaller ⇒ more speakers).
         pub fn new(
             segmentation_model: &Path,
             embedding_model: &Path,
             threshold: f32,
+        ) -> Result<Self, String> {
+            Self::with_config(
+                segmentation_model,
+                embedding_model,
+                ClustererConfig {
+                    distance_threshold: threshold,
+                    ..Default::default()
+                },
+            )
+        }
+
+        /// Configure AHC for bounded live windows or NME-SC for offline refinement.
+        /// The segmentation model must be the managed 10 s pyannote-3.0 export.
+        pub fn with_config(
+            segmentation_model: &Path,
+            embedding_model: &Path,
+            config: ClustererConfig,
         ) -> Result<Self, String> {
             for (label, p) in [
                 ("segmentation", segmentation_model),
@@ -74,64 +121,259 @@ mod imp {
                     ));
                 }
             }
-
-            let config = OfflineSpeakerDiarizationConfig {
+            check_segmentation_window(segmentation_model)?;
+            let embedding = SpeakerEmbeddingExtractorConfig {
+                model: Some(embedding_model.display().to_string()),
+                ..Default::default()
+            };
+            let segmenter = OfflineSpeakerDiarization::create(&OfflineSpeakerDiarizationConfig {
                 segmentation: OfflineSpeakerSegmentationModelConfig {
                     pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
                         model: Some(segmentation_model.display().to_string()),
                     },
                     ..Default::default()
                 },
-                embedding: SpeakerEmbeddingExtractorConfig {
-                    model: Some(embedding_model.display().to_string()),
-                    ..Default::default()
-                },
-                clustering: FastClusteringConfig {
-                    num_clusters: -1, // unknown / unbounded speaker count
-                    threshold,
-                },
+                embedding: embedding.clone(),
                 ..Default::default()
-            };
-
-            let inner = OfflineSpeakerDiarization::create(&config).ok_or_else(|| {
-                "failed to create sherpa-onnx OfflineSpeakerDiarization (bad/missing models?)"
-                    .to_string()
-            })?;
-            Ok(Self { inner })
+            })
+            .ok_or_else(|| "failed to create pyannote segmentation model".to_string())?;
+            let embedder = SpeakerEmbeddingExtractor::create(&embedding)
+                .ok_or_else(|| "failed to create speaker embedding extractor".to_string())?;
+            Ok(Self {
+                segmenter,
+                embedder,
+                config,
+            })
         }
 
-        /// Sample rate the segmentation model expects (16 kHz).
         pub fn sample_rate(&self) -> i32 {
-            self.inner.sample_rate()
+            self.segmenter.sample_rate()
         }
 
-        /// Diarize a complete mono 16 kHz f32 waveform. Returns segments sorted
-        /// by start time, each labeled with a 0-based speaker id; the distinct
-        /// id count is the detected speaker count (may exceed 4).
-        pub fn diarize(&self, samples_16k_mono: &[f32]) -> Result<Vec<ClusterSegment>, String> {
-            if self.inner.sample_rate() != CLUSTERING_SAMPLE_RATE {
+        pub(crate) fn embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
+            if samples.is_empty() {
+                return None;
+            }
+            let stream = self.embedder.create_stream()?;
+            stream.accept_waveform(CLUSTERING_SAMPLE_RATE, samples);
+            stream.input_finished();
+            if !self.embedder.is_ready(&stream) {
+                return None;
+            }
+            self.embedder.compute(&stream)
+        }
+
+        /// Diarize mono PCM. Overlapping context is used for segmentation and
+        /// embeddings, but each tile owns disjoint output time.
+        pub fn diarize(&self, samples: &[f32]) -> Result<Vec<ClusterSegment>, String> {
+            if self.sample_rate() != CLUSTERING_SAMPLE_RATE {
                 return Err(format!(
-                    "diarizer expects {} Hz, model reports {}",
-                    CLUSTERING_SAMPLE_RATE,
-                    self.inner.sample_rate()
+                    "diarizer expects {CLUSTERING_SAMPLE_RATE} Hz, model reports {}",
+                    self.sample_rate()
                 ));
             }
-            if samples_16k_mono.is_empty() {
+            if samples.is_empty() {
                 return Ok(Vec::new());
             }
-            let result = self
-                .inner
-                .process(samples_16k_mono)
-                .ok_or_else(|| "sherpa-onnx diarization failed".to_string())?;
-            Ok(result
-                .sort_by_start_time()
-                .into_iter()
-                .map(|s| ClusterSegment {
-                    start: s.start,
-                    end: s.end,
-                    speaker: s.speaker,
-                })
-                .collect())
+            let sr = CLUSTERING_SAMPLE_RATE as f32;
+            let core_size = if samples.len() <= MODEL_WINDOW {
+                MODEL_WINDOW
+            } else {
+                MODEL_WINDOW - 2 * CONTEXT
+            };
+            let mut embeddings = Vec::new();
+            let mut observations = Vec::new();
+            let mut padded = vec![0.0; MODEL_WINDOW];
+            for core_start in (0..samples.len()).step_by(core_size) {
+                let core_end = (core_start + core_size).min(samples.len());
+                let start = core_start.saturating_sub(CONTEXT);
+                let end = (core_end + CONTEXT).min(samples.len());
+                let chunk = &samples[start..end];
+                padded[..chunk.len()].copy_from_slice(chunk);
+                padded[chunk.len()..].fill(0.0);
+                let result = self
+                    .segmenter
+                    .process(&padded)
+                    .ok_or_else(|| "pyannote segmentation failed".to_string())?;
+                let duration = chunk.len() as f32 / sr;
+                let segments: Vec<_> = result
+                    .sort_by_start_time()
+                    .into_iter()
+                    .filter_map(|s| {
+                        let start = s.start.max(0.0).min(duration);
+                        let end = s.end.min(duration);
+                        (end > start).then_some(ClusterSegment {
+                            start,
+                            end,
+                            speaker: s.speaker,
+                        })
+                    })
+                    .collect();
+                let core_from = (core_start - start) as f32 / sr;
+                let core_to = (core_end - start) as f32 / sr;
+                for group in
+                    cluster_sample_ranges(&segments, CLUSTERING_SAMPLE_RATE as u32, chunk.len())
+                {
+                    let spans: Vec<_> = segments
+                        .iter()
+                        .filter(|s| s.speaker == group.local_speaker)
+                        .filter_map(|s| {
+                            let from = s.start.max(core_from);
+                            let to = s.end.min(core_to);
+                            (to > from).then_some(ClusterSegment {
+                                start: from + start as f32 / sr,
+                                end: to + start as f32 / sr,
+                                speaker: s.speaker,
+                            })
+                        })
+                        .collect();
+                    if spans.is_empty() {
+                        continue;
+                    }
+                    // Use only exclusive speech for clustering evidence. Keep
+                    // overlapping output spans even if no clean embedding exists.
+                    let ranges = exclusive_ranges(&segments, group.local_speaker, chunk.len());
+                    let audio = gather_cluster_samples(chunk, &ranges);
+                    embeddings.push(self.embed(&audio).unwrap_or_default());
+                    observations.push(spans);
+                }
+            }
+            Ok(relabel_observations(
+                observations,
+                cluster_embeddings(&embeddings, self.config),
+            ))
+        }
+    }
+
+    fn relabel_observations(
+        observations: Vec<Vec<ClusterSegment>>,
+        labels: Vec<Option<usize>>,
+    ) -> Vec<ClusterSegment> {
+        let mut next = labels.iter().flatten().max().map_or(0, |x| x + 1);
+        let mut output = Vec::new();
+        for (spans, label) in observations.into_iter().zip(labels) {
+            // An absent embedding must not merge unrelated local speakers.
+            let id = label.unwrap_or_else(|| {
+                let id = next;
+                next += 1;
+                id
+            });
+            output.extend(spans.into_iter().map(|s| ClusterSegment {
+                speaker: id as i32,
+                ..s
+            }));
+        }
+        output.sort_by(|a, b| a.speaker.cmp(&b.speaker).then(a.start.total_cmp(&b.start)));
+        let mut merged: Vec<ClusterSegment> = Vec::with_capacity(output.len());
+        for span in output {
+            if let Some(last) = merged.last_mut()
+                && last.speaker == span.speaker
+                && span.start <= last.end + 1.0 / CLUSTERING_SAMPLE_RATE as f32
+            {
+                last.end = last.end.max(span.end);
+            } else {
+                merged.push(span);
+            }
+        }
+        merged.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.speaker.cmp(&b.speaker)));
+        let mut canonical = HashMap::new();
+        for span in &mut merged {
+            let next = canonical.len() as i32;
+            span.speaker = *canonical.entry(span.speaker).or_insert(next);
+        }
+        merged
+    }
+
+    fn exclusive_ranges(
+        segments: &[ClusterSegment],
+        speaker: i32,
+        len: usize,
+    ) -> Vec<(usize, usize)> {
+        let sr = CLUSTERING_SAMPLE_RATE as f32;
+        let mut ranges = Vec::new();
+        for span in segments.iter().filter(|s| s.speaker == speaker) {
+            let mut start = span.start;
+            for other in segments
+                .iter()
+                .filter(|s| s.speaker != speaker && s.end > span.start && s.start < span.end)
+            {
+                let end = other.start.min(span.end);
+                if end > start {
+                    ranges.push((
+                        (start * sr).round() as usize,
+                        ((end * sr).round() as usize).min(len),
+                    ));
+                }
+                start = start.max(other.end);
+            }
+            if span.end > start {
+                ranges.push((
+                    (start * sr).round() as usize,
+                    ((span.end * sr).round() as usize).min(len),
+                ));
+            }
+        }
+        ranges
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use prost::Message;
+
+        fn span(start: f32, end: f32, speaker: i32) -> ClusterSegment {
+            ClusterSegment {
+                start,
+                end,
+                speaker,
+            }
+        }
+
+        #[test]
+        fn segmentation_window_contract_rejects_other_models() {
+            let metadata = |window: usize| {
+                ModelMetadata {
+                    properties: vec![ModelProperty {
+                        key: "window_size".into(),
+                        value: window.to_string(),
+                    }],
+                }
+                .encode_to_vec()
+            };
+            assert!(validate_segmentation_window(&metadata(MODEL_WINDOW)).is_ok());
+            assert!(validate_segmentation_window(&metadata(MODEL_WINDOW / 2)).is_err());
+            assert!(validate_segmentation_window(&[]).is_err());
+        }
+
+        #[test]
+        fn exclusive_samples_exclude_union_of_other_speakers() {
+            let spans = [span(0.0, 5.0, 0), span(1.0, 3.0, 1), span(2.0, 4.0, 2)];
+            assert_eq!(
+                exclusive_ranges(&spans, 0, 80_000),
+                vec![(0, 16_000), (64_000, 80_000)]
+            );
+            assert!(exclusive_ranges(&spans, 1, 80_000).is_empty());
+        }
+
+        #[test]
+        fn clustered_tiles_stitch_and_unembedded_speakers_do_not_merge() {
+            let groups = vec![
+                vec![span(0.0, 2.0, 1)],
+                vec![span(1.0, 3.0, 0)],
+                vec![span(2.0, 5.0, 2)],
+                vec![span(4.0, 6.0, 1)],
+                vec![span(6.0, 7.0, 1)],
+            ];
+            let actual = relabel_observations(groups, vec![Some(1), Some(0), Some(1), None, None]);
+            assert_eq!(
+                actual,
+                vec![
+                    span(0.0, 5.0, 0),
+                    span(1.0, 3.0, 1),
+                    span(4.0, 6.0, 2),
+                    span(6.0, 7.0, 3)
+                ]
+            );
         }
     }
 }
@@ -158,6 +400,13 @@ impl ClusteringDiarizer {
              the `diarization-clustering` feature)"
                 .to_string(),
         )
+    }
+    pub fn with_config(
+        _segmentation_model: &std::path::Path,
+        _embedding_model: &std::path::Path,
+        _config: super::speaker_clusterer::ClustererConfig,
+    ) -> Result<Self, String> {
+        Err("clustering diarization is not included in this build".to_string())
     }
     pub fn sample_rate(&self) -> i32 {
         CLUSTERING_SAMPLE_RATE
