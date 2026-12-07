@@ -294,3 +294,16 @@ action before its content can enter a model again.
 - Seeds: `ad44` (closed — data model), `6f39`/`60ca` (closed — replay
   report/fixture), `9c89` (open — session artifact migration), `0d1c` (this
   supersession).
+
+**2026-12-06 — speaker-resolved graph reads (#735):** A materialized node with
+`speaker_origin` displays the current user-confirmed group name only when
+all spans of that origin agree on a group; otherwise it displays its
+anonymous label. Linked active nodes in one confirmed group display as the
+canonical origin's node (the earliest graph-order node if absent); edges
+follow the representative, newly collapsed self-edges disappear, existing
+self-edges remain, and duplicate folded relations keep the first edge id.
+The live saved-graph view refreshes on speaker revisions independent of
+Graph patches, as do reads after Stop, historical review, and session
+export. Resolution is a view: materialized files, patch logs, and reducer
+state retain stored names and bytes. Untied nodes and origin-free older
+graphs are unchanged. See [panel Question A](../reviews/2026-12-06-panel-goal-6-designs.md#question-a-how-does-a-speaker-rename-reach-the-saved-graph-735).

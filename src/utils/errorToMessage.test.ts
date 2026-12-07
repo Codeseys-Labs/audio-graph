@@ -193,6 +193,38 @@ describe("errorToMessage", () => {
     expect(errorToMessage(error)).toBe(copy);
   });
 
+  it.each([
+    [
+      { code: "speaker_session_changed" },
+      "This is no longer the current session. Speaker links can be changed only in the current session.",
+    ],
+    [
+      { code: "speaker_cluster_unknown" },
+      "That speaker is no longer in this session.",
+    ],
+    [{ code: "speaker_not_linked" }, "That speaker is not linked to a name."],
+    [
+      { code: "speaker_edit_not_saved" },
+      "The change could not be saved, so nothing was changed. Try again.",
+    ],
+    [
+      { code: "speaker_invalid_name" },
+      "That name cannot be used. Choose another.",
+    ],
+    [{ code: "speaker_self_name_missing" }, "Set your display name first."],
+    [
+      { code: "speaker_state_unavailable" },
+      "Could not change this speaker. Try again.",
+    ],
+    // The write may have landed: not the text that says nothing was changed.
+    [
+      { code: "speaker_edit_outcome_unknown" },
+      "Could not change this speaker. Try again.",
+    ],
+  ])("localizes the closed speaker refusal %o", (error, copy) => {
+    expect(errorToMessage(error)).toBe(copy);
+  });
+
   it("localizes a capture start failure by its closed reason and fails closed on an unknown one", () => {
     const failure = (reason: unknown) =>
       errorToMessage({

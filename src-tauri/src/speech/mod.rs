@@ -761,12 +761,39 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
     outcome
 }
 
+/// The closed code for a failed speaker edit. Every failure of
+/// [`emit_and_dispatch_speaker_relabel_batch`] happens before the live
+/// timeline is changed, so the only one that can leave something behind is an
+/// append whose outcome is not known. That one must not become
+/// `SpeakerEditNotSaved`, which tells the user that nothing was changed.
+pub(crate) fn speaker_relabel_error(error: &str) -> crate::error::AppError {
+    use crate::error::AppError;
+    if error.starts_with(crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN) {
+        return AppError::SpeakerEditOutcomeUnknown;
+    }
+    match error {
+        "speaker session has changed" => AppError::SpeakerSessionChanged,
+        "speaker_cluster_unknown"
+        | "unknown speaker cluster"
+        | "unknown surviving speaker cluster" => AppError::SpeakerClusterUnknown,
+        // Unlinking a speaker that has no link is the same refusal as
+        // separating one.
+        "speaker_not_linked" | "speaker is already anonymous" => AppError::SpeakerNotLinked,
+        "invalid or reserved speaker name" => AppError::SpeakerInvalidName,
+        "transcript ledger unavailable"
+        | "speaker timeline unavailable"
+        | "knowledge graph unavailable" => AppError::SpeakerStateUnavailable,
+        // A refusal before the write, or an append the log rejected.
+        _ => AppError::SpeakerEditNotSaved,
+    }
+}
+
 pub(crate) fn separate_speaker_cluster(
     state: &crate::state::AppState,
     app: &AppHandle,
     session_id: &str,
     cluster: &crate::identity::ClusterRef,
-) -> Result<usize, &'static str> {
+) -> crate::error::Result<usize> {
     emit_and_dispatch_speaker_relabel_batch(
         state,
         app,
@@ -774,12 +801,7 @@ pub(crate) fn separate_speaker_cluster(
         cluster,
         crate::identity::ManualEdit::Separate,
     )
-    .map_err(|error| match error.as_str() {
-        "speaker session has changed" => "speaker_session_changed",
-        "speaker_cluster_unknown" => "speaker_cluster_unknown",
-        "speaker_not_linked" => "speaker_not_linked",
-        _ => "speaker_edit_not_saved",
-    })
+    .map_err(|error| speaker_relabel_error(&error))
 }
 
 /// Commit a user edit in the same timeline admission order as incoming spans.
@@ -3338,6 +3360,11 @@ fn observe_projection_schedulers_for_asr_revision(
                 poisoned.into_inner()
             }
         };
+        if projection_dispatch
+            .is_some_and(|dispatch| dispatch.projection_lane_stopping.load(Ordering::SeqCst))
+        {
+            return;
+        }
         let observation = schedulers.observe_ledger(&ledger, current_unix_millis());
         log_attempt_budget_exhausted(
             &observation.notes,
@@ -3474,7 +3501,7 @@ fn abandon_discarded_deferred_retry(
 #[derive(Debug, Clone, Copy)]
 enum ProjectionJobCompletion {
     Completed,
-    Failed,
+    Failed(crate::projection_scheduler::StopFailure),
 }
 
 /// Remove the `(kind, job_id)` entry from the live projection-job registry,
@@ -3527,6 +3554,14 @@ impl Drop for ProjectionJobRegistrationGuard {
 }
 
 fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) -> bool {
+    spawn_projection_job_with_stop_token(dispatch, job, None)
+}
+
+fn spawn_projection_job_with_stop_token(
+    dispatch: ProjectionDispatchContext,
+    job: ProjectionJob,
+    stop_retry: Option<Arc<()>>,
+) -> bool {
     let failure_dispatch = dispatch.clone();
     let failure_job = job.clone();
     let job_id = job.id.clone();
@@ -3551,6 +3586,22 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
         .name(thread_name)
         .spawn(move || {
             let _ = registered_rx.recv();
+            if let Some(token) = stop_retry {
+                let ledger = dispatch
+                    .transcript_ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut lanes = dispatch
+                    .projection_schedulers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !lanes.start_stop_retry_call(&token, &job, &ledger, std::time::Instant::now()) {
+                    drop(lanes);
+                    drop(ledger);
+                    deregister_projection_job(&dispatch.projection_job_workers, &job.kind, &job.id);
+                    return;
+                }
+            }
             run_projection_job(dispatch, job)
         }) {
         Ok(handle) => {
@@ -3567,7 +3618,9 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
             finish_projection_scheduler_job(
                 failure_dispatch,
                 &failure_job,
-                ProjectionJobCompletion::Failed,
+                ProjectionJobCompletion::Failed(
+                    crate::projection_scheduler::StopFailure::terminal("executor_unavailable"),
+                ),
             );
             false
         }
@@ -3884,7 +3937,9 @@ fn trigger_deferred_projection_retry(
             ProjectionKind::Notes => schedulers.notes(),
             ProjectionKind::Graph => schedulers.graph(),
         };
-        if !lane.owns_deferred_retry(failed_job_id) {
+        if dispatch.projection_lane_stopping.load(Ordering::SeqCst)
+            || !lane.owns_deferred_retry(failed_job_id)
+        {
             return;
         }
         let now_ms = current_unix_millis();
@@ -4288,6 +4343,15 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 &job,
                 patch,
             ) else {
+                if dispatch
+                    .projection_schedulers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_deadline_elapsed(&job.kind)
+                {
+                    tokens.finish(ProjectionJobOutcome::Superseded);
+                    return;
+                }
                 tokens.finish(ProjectionJobOutcome::Superseded);
                 finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Completed);
                 return;
@@ -4368,6 +4432,22 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         }
                     }
                     tokens.finish(ProjectionJobOutcome::Accepted);
+                    if let crate::projections::MaterializedProjectionApplyOutcome::Graph {
+                        refused_tied_merges,
+                        ..
+                    } = result.outcome
+                    {
+                        log::info!(
+                            "{}",
+                            crate::llm::projection_job_log::graph_speaker_origins_line(
+                                &crate::llm::projection_job_log::GraphSpeakerOriginCounts {
+                                    tied: speakers.graph_origins_tied,
+                                    shared_label_untied: speakers.graph_shared_labels_untied,
+                                    tied_merges_refused: refused_tied_merges,
+                                }
+                            )
+                        );
+                    }
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
@@ -4456,11 +4536,17 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         "Projection job apply failed lane={} error_code={error_code} apply_cause={apply_cause} operation={operation}",
                         projection_kind_key(&job.kind)
                     );
+                    let cause = match &error {
+                        ProjectionRuntimeApplyError::Apply { error } => {
+                            crate::projection_scheduler::StopFailure::apply(error)
+                        }
+                        _ => crate::projection_scheduler::StopFailure::terminal(error_code),
+                    };
                     tokens.finish(ProjectionJobOutcome::ApplyFailed);
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
-                        ProjectionJobCompletion::Failed,
+                        ProjectionJobCompletion::Failed(cause),
                     );
                 }
             }
@@ -4497,7 +4583,9 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 finish_projection_scheduler_job_with_staleness(
                     dispatch,
                     &job,
-                    ProjectionJobCompletion::Failed,
+                    ProjectionJobCompletion::Failed(
+                        crate::projection_scheduler::StopFailure::terminal("stale_basis"),
+                    ),
                     Some((StaleDiscardPhase::BeforePrompt, staleness)),
                 );
             } else {
@@ -4509,7 +4597,13 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     error.failure
                 );
                 tokens.finish(ProjectionJobOutcome::GenerationFailed);
-                finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Failed);
+                finish_projection_scheduler_job(
+                    dispatch,
+                    &job,
+                    ProjectionJobCompletion::Failed(
+                        crate::projection_scheduler::StopFailure::generation(error.failure),
+                    ),
+                );
             }
         }
     }
@@ -4679,13 +4773,22 @@ fn finish_projection_scheduler_job_with_staleness(
             (ProjectionKind::Graph, ProjectionJobCompletion::Completed) => {
                 schedulers.complete_graph_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
-            (ProjectionKind::Notes, ProjectionJobCompletion::Failed) => {
+            (ProjectionKind::Notes, ProjectionJobCompletion::Failed(_)) => {
                 schedulers.fail_notes_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
-            (ProjectionKind::Graph, ProjectionJobCompletion::Failed) => {
+            (ProjectionKind::Graph, ProjectionJobCompletion::Failed(_)) => {
                 schedulers.fail_graph_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
         };
+        let cause = match completion {
+            ProjectionJobCompletion::Failed(cause) => Some(cause),
+            ProjectionJobCompletion::Completed => {
+                explicit.map(|_| crate::projection_scheduler::StopFailure::terminal("stale_basis"))
+            }
+        };
+        if let Some(cause) = cause {
+            schedulers.record_job_failure(job, cause, &decision, &ledger);
+        }
         if let Some((_, staleness)) = explicit {
             schedulers.record_explicit_stale_discard(&job.kind, staleness, &decision);
         }
@@ -6788,6 +6891,35 @@ pub(crate) fn run_moonshine_speech_processor_with_worker<A: MoonshineStreamingAd
 // ASR + Processing worker (runs on dedicated thread)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "asr-whisper")]
+fn whisper_devices() -> Vec<(usize, String)> {
+    use whisper_rs::whisper_rs_sys as sys;
+    // SAFETY: ggml owns the process-lifetime backend registry and its C strings.
+    // Use the same GPU-only ordinal as whisper_backend_init_gpu in whisper.cpp.
+    unsafe {
+        (0..sys::ggml_backend_dev_count())
+            .map(|i| sys::ggml_backend_dev_get(i))
+            .filter(|&d| {
+                matches!(
+                    sys::ggml_backend_dev_type(d),
+                    sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU
+                        | sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+                )
+            })
+            .enumerate()
+            .map(|(i, d)| {
+                let name = sys::ggml_backend_reg_name(sys::ggml_backend_dev_backend_reg(d));
+                (
+                    i,
+                    std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
 /// ASR worker thread: receives accumulated segments, runs Whisper transcription,
 /// diarization, stores results, emits events, and fires off extraction as
 /// fire-and-forget tasks to avoid blocking the processing loop.
@@ -6798,29 +6930,37 @@ fn run_asr_worker(
     shared: SpeechShared,
     config: SpeechConfig,
     model_path_str: String,
-    asr_config: AsrConfig,
+    mut asr_config: AsrConfig,
 ) {
     use whisper_rs::{WhisperContext, WhisperContextParameters};
 
     // ── Load Whisper model on this thread ────────────────────────────────
-    let ctx =
-        match WhisperContext::new_with_params(&model_path_str, WhisperContextParameters::default())
-        {
-            Ok(ctx) => {
-                log::info!("ASR worker: Whisper model loaded");
-                ctx
-            }
-            Err(_) => {
-                let diagnostic = RuntimeErrorDiagnostic::invalid_configuration(
-                    RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
-                        .with_transport(RuntimeTransport::Native),
-                )
-                .into();
-                log::error!("ASR worker: Whisper model load failed diagnostic={diagnostic}");
-                set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
-                return;
-            }
-        };
+    let (profile, device) = crate::settings::compute::ggml_profile(
+        &config.local_compute,
+        audio_graph_local_compute::WorkloadKind::SttLive,
+        whisper_devices(),
+    );
+    let mut params = WhisperContextParameters::default();
+    params
+        .use_gpu(device.is_some())
+        .gpu_device(device.unwrap_or(0) as i32);
+    asr_config.n_threads = i32::from(profile.cpu_threads);
+    let ctx = match WhisperContext::new_with_params(&model_path_str, params) {
+        Ok(ctx) => {
+            log::info!("ASR worker: Whisper model loaded");
+            ctx
+        }
+        Err(_) => {
+            let diagnostic = RuntimeErrorDiagnostic::invalid_configuration(
+                RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
+                    .with_transport(RuntimeTransport::Native),
+            )
+            .into();
+            log::error!("ASR worker: Whisper model load failed diagnostic={diagnostic}");
+            set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
+            return;
+        }
+    };
 
     let mut whisper_state = match ctx.create_state() {
         Ok(s) => s,
@@ -6843,9 +6983,10 @@ fn run_asr_worker(
     // a lane's label replaces it once the lane has covered the transcript.
     let local_labels = LocalLaneLabels::for_shared(&shared);
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(
+    let mut diarization_worker = DiarizationWorker::with_compute(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
+        &config.local_compute,
     );
 
     let mut asr_count: u64 = 0;
@@ -7103,9 +7244,10 @@ pub(crate) fn run_speech_processor_diarization_only(
     // comment there for rationale. Simple backend only: the neural engines run
     // as bus lanes (`local_diarization`).
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(
+    let mut diarization_worker = DiarizationWorker::with_compute(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
+        &config.local_compute,
     );
 
     let mut count: u64 = 0;
@@ -7520,9 +7662,10 @@ fn run_cloud_asr_worker(
     // source's local lane (`local_diarization`) once it has covered the time.
     let local_labels = LocalLaneLabels::for_shared(&shared);
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(
+    let mut diarization_worker = DiarizationWorker::with_compute(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
+        &config.local_compute,
     );
 
     let mut asr_count: u64 = 0;
@@ -10757,6 +10900,7 @@ mod tests_provider_dispatch {
 // layer; the pure write half is tested here.
 #[cfg(test)]
 mod tests_status {
+    mod stop_retry;
     mod stopped_review;
     use super::{
         AGENT_SIGNAL_MIN_CHARS, AGENT_SIGNAL_MIN_TOKENS, AsrReconnectStatus,
@@ -11630,6 +11774,7 @@ mod tests_status {
                     job.basis.span_revisions.len()
                 )),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         };
         ProjectionPatch {
@@ -12800,6 +12945,7 @@ mod tests_status {
         app.decision_shadow
             .set_fixture_engine(Arc::new(DisagreeingEngine));
         let work = ShadowWork {
+            local_compute: Default::default(),
             settings: crate::settings::DecisionRouteSettings {
                 shadow_enabled: true,
                 live_assist_route_id: Some("route.decision.d3_edge".into()),
@@ -12887,6 +13033,7 @@ mod tests_status {
 
     fn moonshine_speech_config(models_dir: PathBuf) -> SpeechConfig {
         SpeechConfig {
+            local_compute: Default::default(),
             models_dir,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
@@ -14144,7 +14291,9 @@ mod tests_status {
         super::finish_projection_scheduler_job_with_staleness(
             dispatch.clone(),
             &notes,
-            super::ProjectionJobCompletion::Failed,
+            super::ProjectionJobCompletion::Failed(
+                crate::projection_scheduler::StopFailure::terminal("stale_basis"),
+            ),
             Some((super::StaleDiscardPhase::BeforePrompt, &append)),
         );
         let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);
@@ -15707,6 +15856,43 @@ mod tests_status {
     }
 
     #[test]
+    fn speaker_edit_codes_keep_an_uncertain_write_apart_from_a_refusal() {
+        use crate::error::AppError;
+        use crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN;
+        let code = |error: &str| {
+            serde_json::to_value(super::speaker_relabel_error(error)).unwrap()["code"].clone()
+        };
+        // The record may be on disk: never the code whose text says nothing changed.
+        let uncertain = format!("{SPEAKER_WRITE_UNCERTAIN}: OutcomeUncertain(..)");
+        assert!(matches!(
+            super::speaker_relabel_error(&uncertain),
+            AppError::SpeakerEditOutcomeUnknown
+        ));
+        assert_eq!(code(&uncertain), "speaker_edit_outcome_unknown");
+        // An append the log rejected wrote nothing, and so did a refusal before it.
+        assert_eq!(
+            code("speaker append: Rejected(EventIdConflict)"),
+            "speaker_edit_not_saved"
+        );
+        assert_eq!(
+            code("cannot merge a cluster into itself"),
+            "speaker_edit_not_saved"
+        );
+        // Unlinking a speaker with no link is told so, not asked to save again.
+        assert_eq!(code("speaker is already anonymous"), "speaker_not_linked");
+        assert_eq!(code("speaker_not_linked"), "speaker_not_linked");
+        assert_eq!(code("unknown speaker cluster"), "speaker_cluster_unknown");
+        assert_eq!(
+            code("invalid or reserved speaker name"),
+            "speaker_invalid_name"
+        );
+        assert_eq!(
+            code("speaker timeline unavailable"),
+            "speaker_state_unavailable"
+        );
+    }
+
+    #[test]
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn deepgram_reconnect_preserves_final_timeline_and_identity() {
         use crate::asr::deepgram::DeepgramEvent;
@@ -15964,22 +16150,32 @@ mod tests_status {
         let path = crate::persistence::diarization_events_path(&session).unwrap();
         let before = std::fs::read(&path).unwrap();
         let timeline_before = app.speaker_timeline.lock().unwrap().clone();
+        let separate_code = |id, cluster: &ClusterRef| {
+            let err = separate(id, cluster).expect_err("expected refusal");
+            serde_json::to_value(&err).unwrap()
+        };
         assert_eq!(
-            separate("changed", &replacement),
-            Err("speaker_session_changed")
+            separate_code("changed", &replacement),
+            serde_json::json!({"code": "speaker_session_changed"})
         );
         let mut unknown = original.clone();
         unknown.speaker_id.clear();
-        assert_eq!(separate(&session, &unknown), Err("speaker_cluster_unknown"));
-        assert_eq!(separate(&session, &original), Err("speaker_not_linked"));
+        assert_eq!(
+            separate_code(&session, &unknown),
+            serde_json::json!({"code": "speaker_cluster_unknown"})
+        );
+        assert_eq!(
+            separate_code(&session, &original),
+            serde_json::json!({"code": "speaker_not_linked"})
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Occupy the append path with a directory in this test's isolated root.
         let saved = path.with_extension("saved");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
-            separate(&session, &replacement),
-            Err("speaker_edit_not_saved")
+            separate_code(&session, &replacement),
+            serde_json::json!({"code": "speaker_edit_not_saved"})
         );
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
         std::fs::remove_dir(&path).unwrap();
@@ -17983,6 +18179,7 @@ mod tests_status {
                 },
                 moonshine_shared_for_app(&app, super::shared_test_app_handle()),
                 SpeechConfig {
+                    local_compute: Default::default(),
                     models_dir: crate::storage_roots::test_root::process_root().join("models"),
                     llm_provider: LlmProvider::default(),
                     llm_allow_cloud_fallbacks: false,
@@ -18094,6 +18291,7 @@ mod tests_status {
             },
             moonshine_shared_for_app(&app, super::shared_test_app_handle()),
             SpeechConfig {
+                local_compute: Default::default(),
                 models_dir: dir.clone(),
                 llm_provider: LlmProvider::default(),
                 llm_allow_cloud_fallbacks: false,

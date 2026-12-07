@@ -147,6 +147,29 @@ async function expectReviewOwnData(): Promise<void> {
   }
 }
 
+/** B's resident transcript: `count` lines, oldest first. */
+function residentLines(count: number) {
+  return Array.from({ length: count }, (_, i) =>
+    segment(`b-${i + 1}`, `${B_TEXT} ${i + 1}`, {
+      start_time: i,
+      end_time: i + 1,
+    }),
+  );
+}
+
+/** B as saved: `count` lines, oldest first, which is more than the store holds. */
+function savedB(count: number): LoadedSession {
+  return {
+    ...loadedSession("b-1", "unused", "Alice"),
+    transcript: Array.from({ length: count }, (_, i) =>
+      segment(`b-${i + 1}`, `saved line ${i + 1}`, {
+        start_time: i,
+        end_time: i + 1,
+      }),
+    ),
+  };
+}
+
 /** Resident B just stopped: capture off, slot names B, nav routed to B. */
 function seedJustStoppedB(rows: SessionMetadata[]): void {
   useAudioGraphStore.setState({
@@ -157,6 +180,9 @@ function seedJustStoppedB(rows: SessionMetadata[]): void {
     loadedSessionId: null,
     pendingFinalizingSession: PENDING_B,
     transcriptSegments: [segment("b-1", B_TEXT)],
+    // Only a loaded session has a timeline fold in the store.
+    sessionTimeline: null,
+    sessionTimelineTotalCount: null,
     nav: { dest: "sessions", sessionId: "session-b", lens: "notes" },
   });
 }
@@ -171,7 +197,21 @@ function mockBackend(load?: (id: string) => Promise<LoadedSession>) {
     }
     if (cmd === "purge_expired_sessions") return [];
     if (cmd === "build_session_timeline_cmd")
-      return { entries: [], total_count: 0 };
+      return {
+        entries: [
+          {
+            span_id: "span-1",
+            start_ms: 0,
+            end_ms: 1000,
+            received_at_ms: 1,
+            speaker_id: null,
+            speaker_label: null,
+            text: "saved timeline line",
+            related_edge_ids: [],
+          },
+        ],
+        total_count: 1,
+      };
     if (cmd === "load_session_notes_artifacts_cmd")
       return { notes: null, projection_events: [] };
     if (cmd === "load_session_graph_artifact_cmd") return null;
@@ -485,25 +525,13 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
   it.each([
     "before",
     "after",
-  ] as const)("keeps Transcript selected when the pointer is released %s the row load finishes", async (timing) => {
+  ] as const)("keeps Transcript selected when the pointer is released %s the saved version replaces the resident lens", async (timing) => {
     seedJustStoppedB([SESSION_B]);
     const user = userEvent.setup();
-    const rowLoad = deferred<LoadedSession>();
     const reviewLoad = deferred<LoadedSession>();
-    const snapshot: LoadedSession = {
-      transcript: [],
-      transcript_events: [],
-      graph: useAudioGraphStore.getInitialState().graphSnapshot,
-    };
-    mockBackend(
-      vi
-        .fn()
-        .mockReturnValueOnce(rowLoad.promise)
-        .mockReturnValue(reviewLoad.promise),
-    );
+    mockBackend(() => reviewLoad.promise);
     render(<SessionsBrowser />);
-    fireEvent.click(await screen.findByTestId("session-select-session-b"));
-    expect(loadSessionIds()).toEqual([SESSION_B.id]);
+    await screen.findByTestId("session-select-session-b");
 
     const tab = () => screen.getByRole("tab", { name: /^transcript$/i });
     const pointer = (keys: string) =>
@@ -513,22 +541,19 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
       await pointer("[/MouseLeft]");
       expect(tab()).toHaveAttribute("aria-selected", "true");
     }
-    await act(async () => rowLoad.resolve(snapshot));
-    expect(loadSessionIds()).toEqual([SESSION_B.id, SESSION_B.id]);
+    fireEvent.click(screen.getByTestId("sessions-saved-view"));
     if (timing === "after") {
       await pointer("[/MouseLeft]");
     }
     expect(screen.getByRole("tabpanel")).toHaveTextContent(
       i18n.t("sessions.review.loading"),
     );
-    await act(async () => reviewLoad.resolve(snapshot));
+    await act(async () => reviewLoad.resolve(savedB(1)));
     expect(tab()).toHaveAttribute("aria-selected", "true");
     expect(document.getElementById("sessions-lens-panel-transcript")).toBe(
       screen.getByRole("tabpanel"),
     );
-    expect(screen.getByRole("tabpanel")).toHaveTextContent(
-      i18n.t("sessions.review.emptyTranscript"),
-    );
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("saved line 1");
   });
 
   it("selecting A loads A (clearing the slot), and returning to B loads B through the ordinary click path", async () => {
@@ -559,40 +584,226 @@ describe("SessionsBrowser: the just-stopped session's resident data", () => {
     expect(moreActions()).toBeNull();
   });
 
-  // The real-session kit relies on this order and on `data-review-session-id`
-  // (docs/ops/real-session-runbook.md, driver step 8).
-  it("selecting the indexed just-stopped row replaces its resident transcript with a Review pane, which loads before it shows rows", async () => {
-    const rowsLoad = deferred<LoadedSession>();
-    const paneLoad = deferred<LoadedSession>();
-    const loads = [rowsLoad, paneLoad];
-    mockBackend(() => {
-      const next = loads.shift();
-      if (!next) throw new Error("unexpected load_session");
-      return next.promise;
-    });
+  it("keeps the resident transcript rows, the earlier-segments window and the summary when the indexed just-stopped row is selected, and loads nothing", async () => {
     seedJustStoppedB([SESSION_B]);
+    useAudioGraphStore.setState({ transcriptSegments: residentLines(450) });
     render(<SessionsBrowser />);
     const select = await screen.findByTestId("session-select-session-b");
+    fireEvent.click(screen.getByRole("tab", { name: /^transcript$/i }));
     const panel = () => screen.getByRole("tabpanel");
     const rows = () => panel().querySelectorAll("[data-segment-id]").length;
-    const reviewPane = () => panel().querySelector("[data-review-session-id]");
+    expect(rows()).toBe(200);
+    fireEvent.click(
+      within(panel()).getByRole("button", { name: /show 200 earlier/i }),
+    );
+    expect(rows()).toBe(400);
+    const log = within(panel()).getByRole("log");
 
-    fireEvent.click(select);
+    await act(async () => {
+      fireEvent.click(select);
+    });
+
+    // The same log element, with the window the reader opened.
+    expect(within(panel()).getByRole("log")).toBe(log);
+    expect(rows()).toBe(400);
+    expect(panel().querySelector("[data-review-session-id]")).toBeNull();
+    expect(panel()).not.toHaveTextContent(i18n.t("sessions.review.loading"));
+    expect(moreActions()).not.toBeNull();
+    expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
+    expect(useAudioGraphStore.getState().pendingFinalizingSession?.id).toBe(
+      SESSION_B.id,
+    );
+    expect(mockedInvoke).not.toHaveBeenCalledWith(
+      "load_session",
+      expect.anything(),
+    );
+    expect(loadSessionIds()).toEqual([]);
+  });
+
+  it.each([
+    ["indexed", [SESSION_A, SESSION_B]],
+    ["optimistic", [SESSION_A]],
+  ] as const)("drops another row's load that is still in flight when the %s just-stopped row is selected again", async (_kind, rows) => {
+    seedJustStoppedB([...rows]);
+    const loadA = deferred<LoadedSession>();
+    mockBackend((id) =>
+      id === SESSION_A.id ? loadA.promise : Promise.resolve(savedB(1)),
+    );
+    render(<SessionsBrowser />);
+    await screen.findByTestId("session-select-session-b");
+
+    fireEvent.click(screen.getByTestId("session-select-session-a"));
+    fireEvent.click(screen.getByTestId("session-select-session-b"));
+    await act(async () =>
+      loadA.resolve(loadedSession("a-1", "text of session-a", "Alice")),
+    );
+
+    // A's late answer did not land: B is still resident, with its summary.
+    const state = useAudioGraphStore.getState();
+    expect(state.loadedSessionId).toBeNull();
+    expect(state.pendingFinalizingSession?.id).toBe(SESSION_B.id);
+    expect(state.transcriptSegments.map((s) => s.text)).toEqual([B_TEXT]);
+    await expectResident();
+    expect(moreActions()).not.toBeNull();
+    expect(loadSessionIds()).not.toContain(SESSION_B.id);
+  });
+
+  it("offers B's saved version on the indexed row only, and reads it once without touching the store", async () => {
+    seedJustStoppedB([]);
+    useAudioGraphStore.setState({
+      transcriptSegments: residentLines(500),
+      pendingFinalizingSession: PENDING_B,
+    });
+    mockBackend(() => Promise.resolve(savedB(600)));
+    render(<SessionsBrowser />);
+    await screen.findByTestId("session-session-b");
+    // The optimistic row may not be on disk yet.
+    expect(screen.queryByTestId("sessions-saved-view")).toBeNull();
+
+    act(() => {
+      useAudioGraphStore.setState({ sessions: [SESSION_B] });
+    });
+    const savedView = await screen.findByTestId("sessions-saved-view");
+    expect(savedView).toHaveAttribute("aria-pressed", "false");
+    const panel = () => screen.getByRole("tabpanel");
+
+    // Resident: the store holds the latest 500 segments and no timeline fold.
+    fireEvent.click(screen.getByRole("tab", { name: /^timeline$/i }));
+    expect(panel()).toHaveTextContent(i18n.t("seekTimeline.emptyTitle"));
     fireEvent.click(screen.getByRole("tab", { name: /^transcript$/i }));
-    // While the row's load runs, the lens still shows the resident rows.
-    expect(rows()).toBe(1);
-    expect(reviewPane()).toBeNull();
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(
+        within(panel()).getByRole("button", { name: /show \d+ earlier/i }),
+      );
+    }
+    expect(
+      within(panel()).getByTestId("transcript-window-notice"),
+    ).toHaveTextContent(
+      i18n.t("transcript.earlierUnavailableLive", { count: 500 }),
+    );
 
-    const stored = loadedSession("session-b-1", "text of session-b", "Alice");
-    await act(async () => rowsLoad.resolve(stored));
-    // The load swaps in the Review pane, which reads the session again.
+    await act(async () => {
+      fireEvent.click(savedView);
+    });
+    expect(savedView).toHaveAttribute("aria-pressed", "true");
+    const reviewPane = () => panel().querySelector("[data-review-session-id]");
     expect(reviewPane()).not.toBeNull();
-    expect(rows()).toBe(0);
-    expect(panel()).toHaveTextContent(i18n.t("sessions.review.loading"));
+    // One read of the session opens it, and the store is not written.
+    expect(loadSessionIds()).toEqual([SESSION_B.id]);
+    // Every saved segment is reachable, which the resident store cannot hold.
+    const rows = () => panel().querySelectorAll("[data-segment-id]").length;
+    for (let i = 0; i < 2; i++) {
+      expect(rows()).toBeLessThan(600);
+      fireEvent.click(
+        within(panel()).getByRole("button", { name: /show \d+ earlier/i }),
+      );
+    }
+    expect(rows()).toBe(600);
+    expect(panel().querySelector('[data-segment-id="b-1"]')).not.toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: /^timeline$/i }));
+    await waitFor(() =>
+      expect(panel()).toHaveTextContent(
+        i18n.t("seekTimeline.rangeLabel", { start: "0:00", end: "0:01" }),
+      ),
+    );
+    expect(panel()).not.toHaveTextContent(i18n.t("seekTimeline.emptyTitle"));
+    expect(mockedInvoke).toHaveBeenCalledWith("build_session_timeline_cmd", {
+      sessionId: SESSION_B.id,
+      limit: expect.anything(),
+    });
+    // No write to the store. The summary is withheld while the saved version
+    // is on: its Notes pane would show neither the result nor an error.
+    expect(useAudioGraphStore.getState().loadedSessionId).toBeNull();
+    expect(moreActions()).toBeNull();
 
-    await act(async () => paneLoad.resolve(stored));
-    expect(rows()).toBe(1);
-    expect(panel()).toHaveTextContent("text of session-b");
+    // The resident view is one press away again.
+    fireEvent.click(savedView);
+    expect(savedView).toHaveAttribute("aria-pressed", "false");
+    expect(panel().querySelector("[data-review-session-id]")).toBeNull();
+    expect(moreActions()).not.toBeNull();
+  });
+
+  it("still shows B's Graph coverage notice after its row is selected, in the resident view and in the saved version", async () => {
+    useAudioGraphStore
+      .getState()
+      .setPipelineStatus(snapshot({ session: { id: SESSION_B.id, epoch: 0 } }));
+    seedJustStoppedB([SESSION_B]);
+    const backend = mockBackend(() => Promise.resolve(savedB(3)));
+    const readGraph = vi.fn(() => ({
+      nodes: [],
+      edges: [],
+      transcript_coverage: "behind_transcript",
+    }));
+    mockedInvoke.mockImplementation((cmd, args) =>
+      cmd === "load_session_graph_artifact_cmd"
+        ? Promise.resolve(readGraph())
+        : backend(cmd, args),
+    );
+    render(<SessionsBrowser />);
+    const notice = i18n.t("sessions.review.projectionBehindTranscript");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("tab", { name: /^graph$/i }));
+    });
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(readGraph).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("session-select-session-b"));
+    });
+    // The notice is kept, and was not read again.
+    expect(screen.getByText(notice)).toBeVisible();
+    expect(readGraph).toHaveBeenCalledTimes(1);
+    expect(loadSessionIds()).toEqual([]);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("sessions-saved-view"));
+    });
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(loadSessionIds()).toEqual([SESSION_B.id]);
+  });
+
+  it("selecting any other row still loads it and shows it as a review", async () => {
+    seedJustStoppedB([SESSION_A, SESSION_B]);
+    render(<SessionsBrowser />);
+    await screen.findByTestId("session-session-b");
+
+    fireEvent.click(screen.getByTestId("session-select-session-a"));
+    await waitFor(() =>
+      expect(useAudioGraphStore.getState().loadedSessionId).toBe("session-a"),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^transcript$/i }));
+    const panel = screen.getByRole("tabpanel");
+    expect(await within(panel).findByText("text of session-a")).toBeVisible();
+    expect(panel.querySelector("[data-review-session-id]")).not.toBeNull();
+    expect(loadSessionIds()).toContain("session-a");
+    // Not resident, so no saved-version switch and no summary.
+    expect(screen.queryByTestId("sessions-saved-view")).toBeNull();
+    expect(moreActions()).toBeNull();
+  });
+
+  it("opens a session after a relaunch, with no resident data, as a review", async () => {
+    useAudioGraphStore.setState({
+      sessions: [SESSION_B],
+      sessionsLoading: false,
+      isCapturing: false,
+      isTranscribing: false,
+      loadedSessionId: null,
+      pendingFinalizingSession: null,
+      transcriptSegments: [],
+      nav: { dest: "sessions", sessionId: null, lens: "notes" },
+    });
+    render(<SessionsBrowser />);
+
+    fireEvent.click(await screen.findByTestId("session-select-session-b"));
+    await waitFor(() =>
+      expect(useAudioGraphStore.getState().loadedSessionId).toBe("session-b"),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^transcript$/i }));
+    const panel = screen.getByRole("tabpanel");
+    expect(await within(panel).findByText("text of session-b")).toBeVisible();
+    expect(panel.querySelector("[data-review-session-id]")).not.toBeNull();
+    expect(loadSessionIds()).toContain("session-b");
+    expect(screen.queryByTestId("sessions-saved-view")).toBeNull();
   });
 
   it("shows B's own data from Review after a sample preview is entered and left, never the sample's or an empty resident view", async () => {

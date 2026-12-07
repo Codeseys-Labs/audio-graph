@@ -22,7 +22,7 @@ const BF16_PICK_MARGIN: f64 = 0.05;
 fn provider() -> ExecutionProvider {
     match std::env::var("AUDIOGRAPH_D3_EP").as_deref() {
         Ok("cuda") => ExecutionProvider::Cuda,
-        Ok("metal") => ExecutionProvider::CoreMl,
+        Ok("metal") => ExecutionProvider::Metal,
         _ => ExecutionProvider::Cpu,
     }
 }
@@ -229,7 +229,7 @@ fn encoder_causal_mode_matches_the_reference_causal_run() {
     )
     .join("d3-edge");
     let device = match provider() {
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         ExecutionProvider::Cuda => Device::new_cuda(0).unwrap(),
         _ => Device::Cpu,
     };

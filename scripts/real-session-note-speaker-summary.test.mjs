@@ -44,7 +44,7 @@ test("records the speaker chips after revealing the earlier transcript rows", (t
     writeFileSync(probe, [
         "let expanded = false;",
         "const rows = [];",
-        "const $ = async () => ({click: async () => {}, waitForDisplayed: async () => {}, isExisting: async () => true});",
+        "const $ = async () => ({click: async () => {}, waitForDisplayed: async () => {}, waitForExist: async () => {}, getAttribute: async () => 'true', isExisting: async () => true});",
         "const lensState = async () => ({state: 'loaded', chips: expanded ? {'E1 Host': 1, 'E1 Guest': 1} : {'Speaker 2': 2}});",
         "const firstSegmentAccess = async () => { expanded = true; return {firstSavedMounted: true, presses: 1}; };",
         "const record = (_, row) => rows.push(row);",
@@ -232,8 +232,13 @@ function passedRecord() {
     };
 }
 
+// A saved graph whose node tied to each target shows its name (#735).
+const tiedNamed = { tiedNodes: 1, tiedNamed: 1, tiedAnonymous: 0, tiedEdges: 1, tiedUpdatedBySequence: 4,
+    oldLabelNodes: 0, oldLabelEdges: 0, oldLabelTied: 0, untiedPersonNamed: 0 };
+
 function summaryFixture({ kit, ev, dir }, patch = {}) {
     const named = { "E1 Host": 4, "E1 Guest": 4 };
+    const speakers = { host: tiedNamed, guest: tiedNamed };
     const post = { ...passedRecord(), ...patch.stop };
     const reload = { ...passedRecord(), displayMatchesStop: true, ...patch.reload };
     const live = (kind, fields) => ({ phase: "live", kind, ...fields });
@@ -242,12 +247,12 @@ function summaryFixture({ kit, ev, dir }, patch = {}) {
         ...labels.map((label, i) => live("nameResult", {
             label, outcome: "renamed", verified: true, t: 480 + i, audioRenameFromS: 483 + i, audioRenameToS: 484 + i,
         })),
-        live("sample", { stage: "live", t: 490, dom: { chips: named, observedToasts: {} } }),
+        live("sample", { stage: "live", t: 490, dom: { chips: named, observedToasts: {} }, materializedGraph: { speakers } }),
         live("stop", { captureS: 1500, audioCaptureToS: 1503 }),
-        live("sample", { stage: "post-stop+120s", graph: { labelNodes: patch.liveNodes ?? [true, true] },
-            materializedGraph: { labelNodes: [true, true] },
+        live("sample", { stage: "post-stop+120s", t: 1700, graph: { labelNodes: patch.liveNodes ?? [true, true] },
+            materializedGraph: { labelNodes: [true, true], speakers },
             dom: { observedToasts: patch.toasts ?? {} }, notesSpeakerRefs: patch.legacy ? undefined : post }),
-        { phase: "relaunch", kind: "relaunchRow", notesSpeakerRefs: patch.legacy ? undefined : reload },
+        { phase: "relaunch", kind: "relaunchRow", notesSpeakerRefs: patch.legacy ? undefined : reload, materializedGraph: { speakers } },
         { phase: "relaunch", kind: "lens", lens: "transcript", chips: named },
     ];
     if (patch.reconnect) records.push(live("forcedReconnect", { accepted: true }));

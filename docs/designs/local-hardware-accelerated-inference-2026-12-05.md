@@ -140,7 +140,7 @@ Prevents OOMs and CPU core oversubscription when VAD + STT + Diarization + LLM +
 | **P4 (Elastic)** | **Local LLM & Embeddings** | 0.35–6.0 GiB | Computes exact `n_gpu_layers` from remaining `VramBudget`; evicts idle chat model for higher priority; supports `unload_local_model`. |
 | **P5 (Deferred)** | **Batch Refine / Unbounded Diarization / TTS** | 0.2–3.0 GiB | Runs post-stop or opportunistically; may evict idle P3/P4 leases. |
 
-- **Live OS free-VRAM safety margin:** Before GPU admission, query live free VRAM (`IDXGIAdapter3::QueryVideoMemoryInfo` / `cuMemGetInfo` / Metal `recommendedMaxWorkingSetSize - currentAllocatedSize`) and cap admission at `min(budget_remaining, os_free - 512 MiB)` so external apps (video calls, browser) never trigger GPU TDR.
+- **Live OS free-VRAM safety margin:** Before GPU admission, query live free VRAM (`IDXGIAdapter3::QueryVideoMemoryInfo` / Vulkan `VK_EXT_memory_budget` / macOS `min(host_statistics64(HOST_VM_INFO64) free+reclaimable unified memory, Metal recommendedMaxWorkingSetSize - currentAllocatedSize)`) and cap admission at `min(budget_remaining, os_free - 512 MiB)` so external apps (video calls, browser) never trigger GPU TDR or unified-memory pressure.
 - **CPU Thread Partitioning:** Reserve 2 physical cores for OS + UI + `rsac` audio capture + `rubato` + P0 VAD; partition remaining `N - 2` cores explicitly across `LlamaContextParams::with_n_threads`, `WhisperFullParams::set_n_threads`, `ORT intra_op_num_threads`, and scoped `rayon::ThreadPool`s (never global Rayon).
 - **Closed diagnostics:** GPU/RAM exhaustion returns a closed `LocalVramExhausted` / `LocalResourceBusy` diagnostic rather than cloud `capacity_exhausted` (`#597`).
 

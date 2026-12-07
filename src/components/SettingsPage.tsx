@@ -51,6 +51,7 @@ function SettingsPage() {
           requestClose,
           saveError,
           setConfirmingClose,
+          settings,
           settingsLoading,
           t,
           tabButtonId,
@@ -198,7 +199,7 @@ function SettingsPage() {
                         type="button"
                         className="settings-btn settings-btn--primary"
                         onClick={handleSave}
-                        disabled={settingsLoading}
+                        disabled={settingsLoading || !settings}
                       >
                         {t("settings.buttons.save")}
                       </button>

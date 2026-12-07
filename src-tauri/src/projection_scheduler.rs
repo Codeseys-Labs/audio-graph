@@ -388,6 +388,7 @@ pub struct ProjectionScheduler {
     last_completed_basis: Option<ProjectionBasis>,
     completed_revisions: std::collections::BTreeSet<(String, u64)>,
     last_failed_basis: Option<ProjectionBasis>,
+    last_failure: Option<StopFailure>,
     // Invariant: meaningful only while `last_failed_basis` is `Some`. Set to
     // 1 on the first failure for a (new) basis, incremented on each
     // consecutive failure of that same basis, and zeroed — together with
@@ -464,6 +465,7 @@ impl ProjectionScheduler {
             last_completed_basis: None,
             completed_revisions: Default::default(),
             last_failed_basis: None,
+            last_failure: None,
             failed_attempts: 0,
             deferred_retry_at_ms: None,
             discarded_retry_at_stop_ms: None,
@@ -755,15 +757,7 @@ impl ProjectionScheduler {
                 if !due {
                     return ProjectionSchedulerDecision::Idle;
                 }
-                let job = self.start_job(basis.clone(), ProjectionPriority::Realtime, now_ms);
-                // Load-bearing ordering: `start_job` just cleared
-                // `last_failed_basis` to `None` (it clears it on every job
-                // start). Restoring it here — rather than leaving it
-                // cleared — is what makes the *next* failure's
-                // `last_failed_basis.as_ref() == Some(&failed.basis)` check
-                // in `fail_in_flight` take the increment branch instead of
-                // the restart-at-one branch.
-                self.last_failed_basis = Some(basis);
+                let job = self.start_failed_basis_job(basis, now_ms);
                 return ProjectionSchedulerDecision::StartJob { job };
             }
             self.metrics.attempts_exhausted = self.metrics.attempts_exhausted.saturating_add(1);
@@ -946,6 +940,7 @@ impl ProjectionScheduler {
                     self.failed_attempts = PROJECTION_LANE_ATTEMPT_BUDGET;
                 }
                 self.last_failed_basis = Some(failed.basis);
+                self.last_failure = None;
                 // ADR-0045 decision 3 (audio-graph-bf5d): arm exactly one
                 // deferred retry while this basis still has budget left.
                 // `dispatch_projection_decision` (speech/mod.rs) reads this
@@ -1098,6 +1093,13 @@ impl ProjectionScheduler {
             projection_kind_key(&self.kind),
             self.next_job_index
         )
+    }
+
+    fn start_failed_basis_job(&mut self, basis: ProjectionBasis, now_ms: u64) -> ProjectionJob {
+        let job = self.start_job(basis.clone(), ProjectionPriority::Realtime, now_ms);
+        // A new job consumes its deferral but inherits this basis's attempt count.
+        self.last_failed_basis = Some(basis);
+        job
     }
 
     fn start_job(
@@ -1367,6 +1369,7 @@ pub struct SchedulerQueueState {
 
 mod stop_coverage;
 pub use stop_coverage::StopCoverage;
+pub(crate) use stop_coverage::StopFailure;
 use stop_coverage::StopPass;
 
 #[derive(Debug, Clone)]
@@ -1519,9 +1522,9 @@ impl ProjectionSchedulers {
         now_ms: u64,
     ) -> ProjectionSchedulersObservation {
         self.holdback_due_ms = self.holdback_deadline(ledger, now_ms);
-        if self.stop_settlement.is_some() {
-            // The last producer still owns an unconfirmed tail. The Stop
-            // settlement task, not another live observation, owns admission.
+        if self.stop_pass.is_some() || self.stop_settlement.is_some() {
+            // The Stop settlement task owns admission during producer drain
+            // and while settling its frozen basis.
             return ProjectionSchedulersObservation {
                 notes: ProjectionSchedulerDecision::Idle,
                 graph: ProjectionSchedulerDecision::Idle,
@@ -2069,6 +2072,7 @@ pub fn derive_coverage_heads(
 
 #[cfg(test)]
 mod tests {
+    mod stop_retry;
     use super::*;
     use crate::projections::{TranscriptEvent, TranscriptEventStability};
 
@@ -4703,6 +4707,7 @@ mod tests {
                     entity_type: "fixture".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 }]
             }
         };
@@ -5191,6 +5196,7 @@ mod tests {
                         entity_type: "milestone".to_string(),
                         description: Some(text.clone()),
                         evidence,
+                        speaker_origin: None,
                     }]
                 }
             };

@@ -237,7 +237,7 @@ impl SystemOneHttpEngine {
     ) -> Result<WireResponse, DecisionError> {
         self.content_egress_policy
             .check_text(self.id())
-            .map_err(|_| self.diagnostic("Decision content blocked by privacy policy"))?;
+            .map_err(|_| DecisionError::PolicyBlocked)?;
         self.limits().validate(req)?;
         if !matches!(self.kind, EndpointKind::Vllm { .. }) {
             for (id, question) in &req.questions {
@@ -418,6 +418,18 @@ impl DecisionEngine for SystemOneHttpEngine {
         let mut response = self.evaluate_wire(req).await?.into_typed();
         response.engine_id = self.id().to_owned();
         Ok(response)
+    }
+
+    async fn system_one_cancellable(
+        &self,
+        req: &DecisionRequest,
+        cancel: audio_graph_provider_contract::CancellationToken,
+    ) -> Result<DecisionResponse, DecisionError> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(DecisionError::Cancelled),
+            result = self.system_one(req) => result,
+        }
     }
 }
 

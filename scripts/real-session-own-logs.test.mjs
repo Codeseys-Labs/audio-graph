@@ -15,6 +15,7 @@ const runbook = text("../docs/ops/real-session-runbook.md");
 const block = (name) => runbook.match(new RegExp(`<!-- kit: ${name.replaceAll(".", "\\.")} -->\\n\`{3}\\w+\\n([\\s\\S]*?)\\n\`{3}\\n`))[1];
 const scanner = block("logscan.ts");
 const summarizer = block("summarize.ts");
+const driver = block("session.e2e.ts");
 const runSh = block("run.sh");
 const canary = "synthetic-private-CANARY";
 
@@ -69,8 +70,8 @@ test("a log that is empty or starts before the phase counts nothing", (t) => {
 });
 
 test("archived logs are counted by the app's name for them and never read", (t) => {
-    const others = ["audio-graph-1.log", "audio-graph-20260101-000000.log.bak", "other-20260101-000000.log"];
-    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260102-030405.log"];
+    const others = ["audio-graph-1.log", "audio-graph-20260101-000000_1.log", "audio-graph-20260101-000000.log.bak", "other-20260101-000000.log"];
+    const archived = ["audio-graph-20260101-000000.log", "audio-graph-20260101-000000_0000000001.log"];
     const report = scan(t, [line("synthetic heartbeat")], { also: [...archived, ...others] });
     assert.deepEqual([report.archivedLogs, report.levels], [2, { INFO: 1 }]);
     assert.equal(scan(t, [line("synthetic heartbeat")]).archivedLogs, 0);
@@ -256,10 +257,9 @@ test("no kit script names the real logs folder", () => {
     for (const name of ["run.sh", "audio.py", "wdio.conf.ts", "session.e2e.ts", "logscan.ts", "summarize.ts"]) {
         assert.doesNotMatch(block(name), /audio-graph[\\/]+logs|[\\/]logs[\\/]+audio-graph|^LOG=/m, name);
     }
-    // What the run still reads beside the settings is names, sizes and times of the
-    // files directly in those two folders, which leaves their logs folder out.
-    assert.equal((runSh.match(/\$APPDATAU/g) ?? []).length, 2);
-    assert.match(runSh, /find "\$APPDATAU\/com\.rsac\.audiograph" "\$APPDATAU\/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\\n'/);
+    // Real per-user folder comparisons go through scripts/real-folder-fingerprint.py, never $APPDATAU.
+    assert.equal((runSh.match(/\$APPDATAU/g) ?? []).length, 0);
+    assert.match(runSh, /scripts\/real-folder-fingerprint\.py/);
 });
 
 // Git's own bash, which runs run.sh. A bare "bash" can be another system's.
@@ -350,10 +350,11 @@ test("the log's folder and name in the source are the ones the scan reads", () =
         ? text("../src-tauri/src/storage_roots.rs").match(/\nfn logs_root_in\([\s\S]*?\n\}\n/)[0] : resolver;
     assert.match(joined, new RegExp(`\\.join\\("${scanner.match(/^const LOG_FOLDER = "([^"]+)";/m)[1]}"\\)`));
     // The name an earlier log is moved to is the one the scan counts.
-    assert.match(logging, /let stamp = chrono::Local::now\(\)\.format\("%Y%m%d-%H%M%S"\);\n\s*let archived = dir\.join\(format!\("audio-graph-\{stamp\}\.log"\)\);/);
-    assert.match(scanner, /^const ARCHIVED_LOG = \/\^audio-graph-\\d\{8\}-\\d\{6\}\\\.log\$\/;$/m);
+    assert.match(logging, /chrono::Local::now\(\)\.format\("%Y%m%d-%H%M%S"\)/);
+    assert.ok(logging.includes('format!("audio-graph-{stamp}.log")'));
+    assert.ok(logging.includes('format!("audio-graph-{stamp}_{sequence:010}.log")'));
     // The inspection looks for the same names, archived ones included.
-    assert.match(text("./notes-fixture.py"), /folder = run \/ "data" \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
+    assert.match(text("./notes-fixture.py"), /data_root = run_data_root\(run\)\n\s+folder = data_root \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
 });
 
 // ── Holdback and Stop codes ────────────────────────────────────────────────
@@ -378,7 +379,8 @@ test("each holdback and Stop code is counted by its own name", (t) => {
 
 test("a log without them counts zero of each", (t) => {
     const report = scan(t, [line("synthetic heartbeat")]);
-    assert.deepEqual(report.projectionStop, { codes: Object.fromEntries(listed.map((code) => [code, 0])), unknown: 0 });
+    assert.deepEqual(report.projectionStop, { codes: Object.fromEntries(listed.map((code) => [code, 0])), unknown: 0,
+        retry: { started: [], outcomes: [], notRetried: [], malformed: 0 } });
 });
 
 test("a failed job is filed under the lane its line names", (t) => {
@@ -460,11 +462,108 @@ test("run.sh hands both times to the driver, empty when unset", (t) => {
     const runPhase = runSh.match(/^run_phase\(\) \{\n[\s\S]*?^\}\n/m)[0];
     const passed = (setup) => {
         const result = bash(`env() { printf '%s\\n' "$@"; }\ncygpath() { echo "\${!#}"; }\n` +
-            `RUNW=r DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
+            `RUNW=r PROFILEW=p DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
             `FORCE_RECONNECT_AT_MIN=0 DRV=v\n${setup}\n${runPhase}run_phase live`, [], { EV: ev });
         assert.equal(result.status, 0, result.stderr);
         return readFileSync(join(ev, "wdio-live.log"), "utf8").split("\n").filter((l) => l.startsWith("RS_RELINK_"));
     };
     assert.deepEqual(passed("RS_RELINK_MIN_S=60 RS_RELINK_MAX_S=300"), ["RS_RELINK_MIN_S=60", "RS_RELINK_MAX_S=300"]);
     assert.deepEqual(passed("RS_RELINK_MIN_S= RS_RELINK_MAX_S="), ["RS_RELINK_MIN_S=", "RS_RELINK_MAX_S="]);
+});
+
+// ── Export log templates and speaker-cluster refusal (#736) ────────────────
+const exportCounts = "live_graph_bytes=12 diarization_events_bytes=34 projection_events_bytes=56 " +
+    "materialized_notes_bytes=78 materialized_graph_bytes=90 response_bytes=4194305 elapsed_ms=17";
+
+test("session_export_bundle INFO and large-response WARN templates are known and reject session ids", (t) => {
+    const infoLine = line(`session_export_bundle ${exportCounts}`, "INFO", "audio_graph_lib::commands");
+    const warnSmall = line(`session_export_bundle ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const warnLarge = line(`session_export_bundle.response_large ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const legacyWithId = line(`session_export_bundle session_id=${canary} ${exportCounts}`, "WARN", "audio_graph_lib::commands");
+    const largeWithTrailing = line(`session_export_bundle.response_large ${exportCounts} ${canary}`, "WARN", "audio_graph_lib::commands");
+
+    const clean = scan(t, [infoLine, warnLarge]);
+    assert.deepEqual(clean.levels, { INFO: 1, WARN: 1 });
+    assert.deepEqual(clean.problems, { "WARN audio_graph_lib::commands session_export_bundle.response_large": 1 });
+
+    const both = scan(t, [warnSmall, warnLarge, legacyWithId, largeWithTrailing]);
+    assert.deepEqual(both.problems, {
+        "WARN audio_graph_lib::commands session_export_bundle": 1,
+        "WARN audio_graph_lib::commands session_export_bundle.response_large": 1,
+        "WARN audio_graph_lib::commands unlisted": 2,
+    });
+    assert.doesNotMatch(JSON.stringify(both), /CANARY/);
+});
+
+test("session_export_bundle in the source omits session_id and matches the scan templates", () => {
+    const commands = text("../src-tauri/src/commands.rs");
+    const formatter = commands.match(/\nfn session_export_bundle_log_line\([\s\S]*?\n\}\n/)[0];
+    assert.doesNotMatch(formatter, /session_id=/);
+    assert.match(formatter, /"session_export_bundle\.response_large \{counts\}"/);
+    assert.match(formatter, /"session_export_bundle \{counts\}"/);
+    assert.match(formatter, /live_graph_bytes=\{live_graph_bytes\} diarization_events_bytes=\{diarization_bytes\} projection_events_bytes=\{projection_events_bytes\} materialized_notes_bytes=\{notes_bytes\} materialized_graph_bytes=\{materialized_graph_bytes\} response_bytes=\{response_bytes\} elapsed_ms=\{elapsed_ms\}/);
+});
+
+test("probe and summary classify speaker_session_changed on relaunch without leaking bare strings", (t) => {
+    const dir = dirFor(t);
+    mkdirSync(join(dir, "evidence"));
+    mkdirSync(join(dir, "private"));
+    const script = join(dir, "probe-clusters.ts");
+    const imports = /^import [^\n]*\n/gm;
+    const harness = [
+        'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const rejections = JSON.parse(process.argv[2]);',
+        'let currentRejection: unknown = null;',
+        'globalThis.document = { querySelector: () => null, querySelectorAll: () => [] };',
+        'globalThis.window = { crypto: { subtle: { digest: async () => new Uint8Array([1, 2, 3, 4]).buffer } }, __rs: { counts: {} } };',
+        'const browser = { tauri: { execute: async (fn: any, a: any) => fn({ core: { invoke: async (cmd: string) => {',
+        '  if (cmd === "list_session_speaker_clusters") throw currentRejection;',
+        '  if (cmd === "get_transcript" || cmd === "load_session_transcript" || cmd === "list_sessions") return [];',
+        '  if (cmd === "get_graph_snapshot") return { nodes: [], links: [] };',
+        '  if (cmd === "get_pipeline_status") return {};',
+        '  if (cmd === "get_projection_runtime_status_cmd") return { transcript_span_count: 0, materialized: {}, schedulers: {} };',
+        '  if (cmd === "load_session_notes_artifacts_cmd") return { notes: { notes: [], last_sequence: 0 }, projection_events: [] };',
+        '  if (cmd === "load_session_graph_artifact_cmd") return null;',
+        '  throw new Error("unexpected " + cmd);',
+        '} } }, a) } };',
+        'function describe() {}',
+    ].join("\n");
+    const runProbe = [
+        'const results = [];',
+        'for (const rejection of rejections) {',
+        '  currentRejection = rejection;',
+        '  const s = await probe({ sessionId: "reviewed-session", labels: LABELS, checkSaved: false });',
+        '  const before = redactions;',
+        '  const scrubbed = scrub(s.clusters);',
+        '  results.push({ clusters: scrubbed, redactions: redactions - before });',
+        '}',
+        'console.log(JSON.stringify(results));',
+    ].join("\n");
+    writeFileSync(script, `${harness}\n${driver.replace(imports, "")}\n${runProbe}`);
+    const results = bun([script, JSON.stringify([
+        { code: "speaker_session_changed" },
+        "speaker session has changed",
+        canary,
+    ])], { RS_RUN: dir, RS_PHASE: "relaunch" });
+    assert.deepEqual(results, [
+        { clusters: { error: "speaker_session_changed" }, redactions: 0 },
+        { clusters: { error: "unclassified" }, redactions: 0 },
+        { clusters: { error: "unclassified" }, redactions: 0 },
+    ]);
+    assert.doesNotMatch(JSON.stringify(results), /CANARY/);
+
+    // Summary copies the closed refusal into checks.c.clustersAfterRelaunch with zero redactions.
+    const rows = metrics().map((row) => row.kind === "relaunchRow" ? { ...row, clusters: results[0].clusters } : row);
+    const clean = scan(t, cleanLines);
+    const summary = summarize(t, { live: clean, relaunch: clean }, rows);
+    assert.deepEqual(summary.checks.c.clustersAfterRelaunch, { error: "speaker_session_changed" });
+    assert.equal(summary.redactedStrings, 0);
+
+    // Source-lock: list_session_speaker_clusters returns AppError::SpeakerSessionChanged.
+    const commands = text("../src-tauri/src/commands.rs");
+    const listImpl = commands.match(/\nfn list_session_speaker_clusters_impl\([\s\S]*?\n\}\n/)[0];
+    assert.match(listImpl, /return Err\(AppError::SpeakerSessionChanged\);/);
+    const errors = text("../src-tauri/src/error.rs");
+    assert.match(errors, /AppError::SpeakerSessionChanged,\s*serde_json::json!\(\{"code": "speaker_session_changed"\}\)/);
 });

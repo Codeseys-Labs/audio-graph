@@ -6,7 +6,7 @@
 .DESCRIPTION
   The crate's own `cargo test` binary aborts at load with
   STATUS_ENTRYPOINT_NOT_FOUND (0xC0000139) on this/likely-any Windows box: the
-  native ML libs (whisper-rs / llama-cpp-2 / mistralrs, all linking heavy MSVC
+  native ML libs (whisper-rs / llama-cpp-2, all linking heavy MSVC
   C++ runtimes + OpenMP) produce a test-harness link the loader can't satisfy.
   This is pre-existing and environmental — it hits the untouched audio::pipeline
   tests identically. The proper permanent fix is ADR-0007 (feature-gate the ML

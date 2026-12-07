@@ -127,6 +127,7 @@ impl SpeechShared {
 /// based on which of these configs the caller supplies.
 #[derive(Clone)]
 pub(crate) struct SpeechConfig {
+    pub local_compute: crate::settings::LocalComputeSettings,
     pub models_dir: PathBuf,
     pub llm_provider: LlmProvider,
     /// Whether the session's privacy mode allows session content to leave the

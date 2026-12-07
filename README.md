@@ -15,7 +15,7 @@ AudioGraph is being shaped around two related product modes:
 
 | Mode | What it does | Local Options | Cloud Options |
 |---|---|---|---|
-| **Speech-to-notes / speech-to-temporal-graph** | Captures desktop audio, transcribes it, extracts entities/relations, updates the temporal graph, and lets chat recall the session later. | rsac capture, local fixed-window turn fallback, Whisper, Sherpa-ONNX, local diarization, llama.cpp, mistral.rs | Groq/OpenAI-compatible ASR, AWS Transcribe/Bedrock, Deepgram, AssemblyAI, OpenAI-compatible LLMs, vLLM, planned OpenAI Realtime STT |
+| **Speech-to-notes / speech-to-temporal-graph** | Captures desktop audio, transcribes it, extracts entities/relations, updates the temporal graph, and lets chat recall the session later. | rsac capture, local fixed-window turn fallback, Whisper, Sherpa-ONNX, local diarization, llama.cpp | Groq/OpenAI-compatible ASR, AWS Transcribe/Bedrock, Deepgram, AssemblyAI, OpenAI-compatible LLMs, vLLM, planned OpenAI Realtime STT |
 | **Parallel speech-to-speech agent** | Listens beside the graph pipeline, responds in realtime, and proposes graph/chat actions without blocking durable memory construction. | Rust fan-out, local LLM/vLLM reasoning, future local STT/TTS chain | Gemini Live today, planned OpenAI Realtime `gpt-realtime-2`, hybrid routes using cloud STT/TTS such as Deepgram, provider tool calls routed through backend approvals |
 
 Both modes share the same selected audio source, credential store, latency
@@ -72,10 +72,15 @@ cargo +1.95.0 check --locked --no-default-features --features cloud
 cargo +1.95.0 test --locked --no-default-features --features cloud
 ```
 
-Cloud-only builds omit `whisper-rs`, `llama-cpp-2`, and `mistralrs`. If a user
-selects Local Whisper, Local llama.cpp, or Mistral.rs in that build, commands
-return a structured `provider_unavailable` error naming the provider and the
-feature to enable (`local-ml`, `asr-whisper`, `llm-llama`, or `llm-mistralrs`).
+Cloud-only builds omit `whisper-rs` and `llama-cpp-2`. If a user selects Local
+Whisper or Local llama.cpp in that build, commands return a structured
+`provider_unavailable` error naming the provider and the feature to enable
+(`local-ml`, `asr-whisper`, or `llm-llama`).
+
+The mistral.rs (Candle) backend was retired in #695. It never had a production
+loader, so in-process local LLM serving now runs only on llama.cpp. A saved
+`mistralrs` LLM selection still loads, but no build offers it, and starting it
+returns a `provider_deferred` error.
 
 ---
 
@@ -206,7 +211,7 @@ API-key, and Windows/WSL2 notes.
 ### Provider support at a glance
 
 - **ASR:** local Whisper, local Sherpa-ONNX (Zipformer, behind `sherpa-streaming` feature flag), Groq/OpenAI, AWS Transcribe, Deepgram, AssemblyAI.
-- **LLM (extraction + chat):** local llama.cpp, local Mistral.rs (Candle), OpenAI-compatible HTTP (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Together, Groq), AWS Bedrock.
+- **LLM (extraction + chat):** local llama.cpp, OpenAI-compatible HTTP (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Together, Groq), AWS Bedrock.
 - **Gemini Live:** AI Studio API key or Vertex AI service account.
 - **Planned realtime voice alternative:** OpenAI Realtime (`gpt-realtime-whisper` for streaming STT and `gpt-realtime-2` for speech-to-speech voice-agent mode).
 

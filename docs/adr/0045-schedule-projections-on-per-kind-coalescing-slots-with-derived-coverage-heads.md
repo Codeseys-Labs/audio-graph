@@ -165,3 +165,20 @@ but resolves only its own basis's covered events. The apply classifier,
 basis representation and hash, and durable event format are unchanged.
 Archived offline evaluation fixtures continue to reproduce their explicit
 scheduling steps; they are not live-clock simulations.
+
+### Amendment, 2026-12-06 — one retry at Stop
+
+Stop Transcription and capture Stop may each settle a capture's last durable
+transcript. Once Stop is requested, each lane may start at most one new job
+on its already-failed final basis. The same rule covers a failure during the
+pass, a deferred retry still waiting, and a deferral discarded during the
+producer drain. [Panel decision, Question B](../reviews/2026-12-06-panel-goal-6-designs.md#question-b-should-stop-retry-a-failed-final-notes-or-graph-job-once-679).
+
+| Condition | Decision |
+|---|---|
+| Basis and attempts | Require the frozen basis to be current and an attempt to remain in the three-attempt budget. Generate a new draft under a new job ID. |
+| Time and ownership | Keep the original 60-second deadline. Allow a short pause of at most one second after a provider or transport failure. Recheck ownership, basis and at least 15 seconds remaining before starting the retry. |
+| Eligible | A model-written missing target or invalid patch shape, a transient provider timeout, lost connection, rate limit or server failure, or `completion_transport_lost`, `completion_failed`, `repair_exhausted`, `draft_unusable`. |
+| Ineligible | Truncation, refusal, request or prompt construction, repair prompt construction, stale basis or sequence, local engine or executor, storage, commit, save, session, uncertain write, supersession, or unknown cause. |
+| Writer | No patch may be submitted to the writer after the deadline or supersession. A previously admitted write may finish, including receipt recovery and materialization exactly once. An uncertain write never triggers another job. |
+| Status | Keep the lane running during the pause and the job. Publish the existing coverage statuses and notices at settlement. |

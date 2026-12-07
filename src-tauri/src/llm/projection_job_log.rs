@@ -480,6 +480,30 @@ pub fn job_tokens_line(
     )
 }
 
+/// How an accepted Graph job tied its nodes to speakers (#735). Numbers only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphSpeakerOriginCounts {
+    /// Node upserts tied to a speaker origin at acceptance.
+    pub tied: u32,
+    /// `person` upserts whose name was a label that different speakers
+    /// shared, left untied.
+    pub shared_label_untied: u32,
+    /// Model merges of two nodes tied to different speakers, not applied.
+    pub tied_merges_refused: u32,
+}
+
+/// The body of the INFO line an accepted Graph job logs after its
+/// `projection.job_tokens` line:
+/// `projection.graph_speaker_origins lane=graph tied=<n>
+/// shared_label_untied=<n> tied_merges_refused=<n>`
+pub fn graph_speaker_origins_line(counts: &GraphSpeakerOriginCounts) -> String {
+    format!(
+        "projection.graph_speaker_origins lane=graph tied={} shared_label_untied={} \
+         tied_merges_refused={}",
+        counts.tied, counts.shared_label_untied, counts.tied_merges_refused
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +674,20 @@ mod tests {
             "projection.job_tokens lane=graph outcome=accepted calls=1 repair_calls=0 \
              usage_reports=1 input_tokens=7 output_tokens=3 total_tokens=10 \
              cached_input_tokens=unknown"
+        );
+    }
+
+    #[test]
+    fn the_graph_speaker_origins_line_has_the_documented_shape() {
+        let counts = GraphSpeakerOriginCounts {
+            tied: 3,
+            shared_label_untied: 1,
+            tied_merges_refused: 2,
+        };
+        assert_eq!(
+            graph_speaker_origins_line(&counts),
+            "projection.graph_speaker_origins lane=graph tied=3 shared_label_untied=1 \
+             tied_merges_refused=2"
         );
     }
 }

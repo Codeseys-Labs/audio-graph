@@ -937,6 +937,8 @@
     },
     "ask": "Ask",
     "rowActionsLabel": "Actions for {{title}}",
+    "savedView": "Saved version",
+    "savedViewTitle": "Show this session as it was saved: the whole transcript, the timeline, and the saved notes and graph.",
     "detailActionsLabel": "More actions",
     "generateProseSummary": "Generate prose summary",
     "status": {
@@ -1741,6 +1743,8 @@
       "permission_denied": "The provider denied access to this operation. Check your account permissions or plan.",
       "invalid_configuration": "The provider configuration is invalid. Check the model, region, or endpoint in Settings.",
       "capacity_exhausted": "Your account has reached a quota or concurrency limit, or its balance is depleted. Check your plan and balance, or try again later.",
+      "local_vram_exhausted": "There is not enough graphics memory available for this local model.",
+      "local_resource_busy": "Local memory or CPU threads are in use. Try again when the current workload finishes.",
       "policy_blocked": "The current policy blocks this operation.",
       "unsupported": "The provider does not support this operation.",
       "cancelled": "The operation was cancelled.",
@@ -1755,6 +1759,8 @@
     "providerDeferred": "{{provider}} is not available for new sessions in the current MVP. Your saved settings are unchanged.",
     "providerSettingsLoading": "Provider settings are still loading. Try again shortly.",
     "artifactTooLarge": "This artifact is {{sizeMb}} MB, over the {{ceilingMb}} MB limit.",
+    "openLogsDirFailed": "Open the logs folder manually using the path shown in Settings.",
+    "openLogFileFailed": "Could not open the log file for writing.",
     "sessionArtifactBusy": "This session is still being written. Try again.",
     "sessionArtifactUnreadable": "Part of this session couldn't be read.",
     "captureStop": {

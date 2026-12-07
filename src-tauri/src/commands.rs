@@ -866,6 +866,18 @@ fn provider_content_egress_policy_from_settings(
     )
 }
 
+fn realtime_content_egress_policy(
+    settings: &crate::settings::AppSettings,
+) -> audio_graph_provider_contract::ProviderContentEgressPolicy {
+    use audio_graph_provider_contract::ProviderContentEgressPolicy;
+    let mode = settings.privacy_mode;
+    if mode.allows_session_cloud_content_transfer() {
+        ProviderContentEgressPolicy::allow(mode.as_str())
+    } else {
+        ProviderContentEgressPolicy::block(mode.as_str())
+    }
+}
+
 fn read_settings_for_session_content(
     state: &AppState,
     action: &str,
@@ -1094,18 +1106,12 @@ fn local_llm_provider_availability_error(
                 None
             }
         }
+        // mistral.rs was retired (#695): no build compiles a loader, so a
+        // persisted `MistralRs` selection fails closed with the registry-owned
+        // `ProviderDeferred` error instead of naming a Cargo feature that no
+        // longer exists.
         crate::settings::LlmProvider::MistralRs { .. } => {
-            #[cfg(not(feature = "llm-mistralrs"))]
-            {
-                Some(AppError::ProviderUnavailable {
-                    provider: "MistralRs".to_string(),
-                    required_feature: "local-ml or llm-mistralrs".to_string(),
-                })
-            }
-            #[cfg(feature = "llm-mistralrs")]
-            {
-                None
-            }
+            crate::provider_registry::ensure_llm_provider_start_enabled(provider).err()
         }
         _ => None,
     }
@@ -1308,7 +1314,7 @@ fn drain_projection_job_workers(
 
 /// Report the lanes whose retry clocks stopped or were discarded during the drain.
 /// Persist the deadlines for diagnostics. Restart derives coverage from accepted patches.
-fn log_abandoned_deferred_retries_after_stop(
+pub(crate) fn log_abandoned_deferred_retries_after_stop(
     schedulers: &Arc<Mutex<crate::projection_scheduler::ProjectionSchedulers>>,
     session_id: &str,
 ) {
@@ -3264,7 +3270,9 @@ async fn end_capture(
             // that ordering is what makes a still-armed
             // `deferred_retry_at_ms` mean "abandoned" rather than "clock
             // still running".
-            log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
+            if !settle_projections {
+                log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
+            }
             // audio-graph-64e3: same ordering requirement as the call above —
             // must run strictly after the sp/asr joins so a still-draining
             // deepgram receiver has already had its bounded chance to catch
@@ -3658,6 +3666,8 @@ pub async fn start_transcribe(
     // Product enablement is the first content-route decision. Reading the
     // in-memory settings is passive; reject a persisted deferred route before
     // synchronizing clients or starting any content consumer.
+    // Capture before reading compute settings, even if preflight delays the autoload.
+    let autoload_generation = state.llm_load_generation.load(Ordering::Acquire);
     let settings = read_settings_for_session_content(state.inner(), "asr_session")?;
     enforce_transcribe_provider_start(&settings)?;
 
@@ -4032,6 +4042,7 @@ pub async fn start_transcribe(
             // `make_diarization_config` can consult the user's global
             // diarization policy instead of ignoring it entirely.
             let diarization_mode = settings.diarization.mode;
+            let local_compute = settings.local_compute.clone();
             let whisper_model = settings.whisper_model.clone();
             let llm_provider = settings.llm_provider.clone();
             let llm_allow_cloud_fallbacks = settings
@@ -4054,16 +4065,28 @@ pub async fn start_transcribe(
                 if engine_empty {
                     let models_dir_clone = models_dir.clone();
                     let llm_engine_clone = state.llm_engine.clone();
+                    let generation = state.llm_load_generation.clone();
+                    let compute = local_compute.clone();
                     let model_path = models_dir_clone.join(crate::models::LLM_MODEL_FILENAME);
                     if model_path.exists() {
                         log::info!("Auto-loading local LLM model for LocalLlama provider...");
                         let _ = std::thread::Builder::new()
                             .name("llm-autoload".to_string())
                             .spawn(move || {
-                                match crate::llm::LlmEngine::new(&model_path.to_string_lossy()) {
+                                match crate::llm::LlmEngine::with_compute(
+                                    &model_path.to_string_lossy(),
+                                    &compute,
+                                ) {
                                     Ok(engine) => {
-                                        if let Ok(mut guard) = llm_engine_clone.lock() {
-                                            *guard = Some(engine);
+                                        if let Ok(mut guard) = llm_engine_clone.lock()
+                                            && guard.is_none()
+                                            && install_llm_if_current(
+                                                &mut guard,
+                                                &generation,
+                                                autoload_generation,
+                                                engine,
+                                            )
+                                        {
                                             log::info!("Local LLM model auto-loaded successfully");
                                         }
                                     }
@@ -4097,6 +4120,7 @@ pub async fn start_transcribe(
                         is_transcribing,
                     };
                     let config = speech::SpeechConfig {
+                        local_compute,
                         models_dir,
                         llm_provider,
                         llm_allow_cloud_fallbacks,
@@ -4242,7 +4266,6 @@ pub(crate) async fn stop_transcribe_impl(
         .unwrap_or_else(|p| p.into_inner())
         .cancel_coverage_check();
     let projection_job_workers = state.projection_job_workers.clone();
-    let projection_schedulers = state.projection_schedulers.clone();
 
     // Join the worker threads (bounded) instead of just dropping the handles.
     // Dropping without joining let a fast Stop→Start race leave the OLD worker
@@ -4285,7 +4308,6 @@ pub(crate) async fn stop_transcribe_impl(
             PROJECTION_JOB_FLUSH_TIMEOUT,
             &retired_speech_workers,
         );
-        log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
         // audio-graph-64e3: `stop_capture_impl` is not the only session-end
         // transition that joins sp/asr through the same bounded-join/receiver
         // tail — a transcribe-only session ends here instead. Without this
@@ -4933,8 +4955,9 @@ async fn collect_chat_reply(
 /// Returns `true` when the active LLM provider has a streaming code path.
 /// Api/OpenRouter stream provider chunks directly; LocalLlama uses the explicit
 /// backend-handle request path and emits one honest local delta until the local
-/// engine exposes token callbacks; MistralRs streams token deltas through its
-/// gated `stream_chat` engine path ([`crate::llm::streaming::run_mistralrs_stream`]);
+/// engine exposes token callbacks; MistralRs is retired (#695) and its bridge
+/// ([`crate::llm::streaming::run_mistralrs_stream`]) only reports the
+/// missing-or-unloaded engine terminal;
 /// AwsBedrock drives the `ConverseStream` event stream via the on-demand
 /// `aws_sdk_bedrockruntime` adapter ([`crate::llm::bedrock`]).
 fn provider_supports_streaming(p: &crate::settings::LlmProvider) -> bool {
@@ -5533,7 +5556,7 @@ pub async fn send_chat_message(
     // (correlation proxy for Ask-AI on a question card; see card_telemetry's
     // module doc for why this is not attribution).
     crate::card_telemetry::log_chat_invoked(&state.current_session_id());
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+    let session_lifecycle = state.session_lifecycle.lock().await;
 
     let settings = read_settings_for_session_content(state.inner(), "llm_chat")?;
     enforce_chat_provider_start(&settings)?;
@@ -5560,6 +5583,9 @@ pub async fn send_chat_message(
         user_turn,
         history_generation,
     } = prepare_chat_request(state.inner(), message, history_generation)?;
+    // Usage belongs to the session that supplied the request. History's
+    // generation rejects a reply after rotation, even back to the same id.
+    let session_id = state.current_session_id();
 
     // Streaming path — accumulate to full text via the same producer the
     // event-driven command uses. The shim doesn't fire IPC events itself;
@@ -5587,7 +5613,7 @@ pub async fn send_chat_message(
         .with_content_egress_policy(content_egress_policy)
         .with_backend_handles(stream_backend_handles_from_state(state.inner()))
         .with_source_metadata(StreamSourceMetadata {
-            session_id: Some(state.current_session_id()),
+            session_id: Some(session_id.clone()),
             source_id: None,
             request_id: None,
         });
@@ -5598,6 +5624,7 @@ pub async fn send_chat_message(
         let cancel = tokio_util::sync::CancellationToken::new();
         let _chat_request =
             register_chat_request(state.inner(), &cancel, history_generation, false);
+        drop(session_lifecycle);
         let rx = stream_chat_with_request(request, cancel.clone());
         let _cancel_on_exit = cancel.drop_guard();
         // Chat history keeps neither turn of a call that did not complete.
@@ -5612,7 +5639,8 @@ pub async fn send_chat_message(
             collect_chat_reply(LlmStreamFrames::new(rx), CHAT_STREAM_IDLE_TIMEOUT)
                 .await
                 .map_err(fail)?;
-        persist_llm_usage_for_session(&app, &state.current_session_id(), tokens_used);
+        let _session_lifecycle = state.session_lifecycle.lock().await;
+        persist_llm_usage_for_session(&app, &session_id, tokens_used);
         let assistant_msg =
             record_chat_turn(state.inner(), history_generation, user_turn, reply).map_err(fail)?;
         return Ok(ChatResponse {
@@ -5632,6 +5660,7 @@ pub async fn send_chat_message(
     // above. It is told the client that gate approved, and refuses any other.
     let executor = state.llm_executor.clone();
     let admitted = LlmClientTargets::from_settings(&settings).admitted();
+    drop(session_lifecycle);
     let outcome = bounded_blocking_llm_call(
         &state.blocking_llm_calls,
         BLOCKING_LLM_CALL_TIMEOUT,
@@ -5642,7 +5671,8 @@ pub async fn send_chat_message(
         log::warn!("send_chat_message failed: {diagnostic}");
         AppError::from(diagnostic)
     })?;
-    persist_llm_usage_for_session(&app, &state.current_session_id(), outcome.tokens_used);
+    let _session_lifecycle = state.session_lifecycle.lock().await;
+    persist_llm_usage_for_session(&app, &session_id, outcome.tokens_used);
     let assistant_msg =
         record_chat_turn(state.inner(), history_generation, user_turn, outcome.text).map_err(
             |diagnostic| {
@@ -5977,6 +6007,7 @@ fn approved_agent_projection_patch(
                     entity_type: "Question".to_string(),
                     description: Some(proposal.body.clone()),
                     evidence: evidence.clone(),
+                    speaker_origin: None,
                 }],
                 "live-assist-question-approval",
             )
@@ -5989,6 +6020,7 @@ fn approved_agent_projection_patch(
                 entity_type: "LiveAssistSuggestion".to_string(),
                 description: Some(proposal.body.clone()),
                 evidence,
+                speaker_origin: None,
             }],
             "live-assist-graph-suggestion-approval",
         ),
@@ -6328,18 +6360,25 @@ fn add_question_to_graph_impl(
 pub fn list_session_speaker_clusters(
     session_id: String,
     state: State<'_, AppState>,
-) -> Result<Vec<crate::identity::SessionSpeakerCluster>, String> {
+) -> AppResult<Vec<crate::identity::SessionSpeakerCluster>> {
+    list_session_speaker_clusters_impl(&session_id, state.inner())
+}
+
+fn list_session_speaker_clusters_impl(
+    session_id: &str,
+    state: &AppState,
+) -> AppResult<Vec<crate::identity::SessionSpeakerCluster>> {
     let sources = state
         .capture_manager
         .lock()
-        .map_err(|_| "capture metadata unavailable")?
+        .map_err(|_| AppError::SpeakerStateUnavailable)?
         .speaker_channel_kinds();
     let timeline = state
         .speaker_timeline
         .lock()
-        .map_err(|_| "speaker timeline unavailable")?;
+        .map_err(|_| AppError::SpeakerStateUnavailable)?;
     if timeline.session_id != session_id {
-        return Err("speaker session has changed".into());
+        return Err(AppError::SpeakerSessionChanged);
     }
     let candidates = crate::identity::channel::self_candidates(&timeline, &sources);
     Ok(crate::identity::session_speaker_clusters(
@@ -6354,7 +6393,7 @@ pub fn relabel_speaker_cluster(
     label: String,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6362,6 +6401,7 @@ pub fn relabel_speaker_cluster(
         &cluster,
         crate::identity::ManualEdit::Name(label),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn mark_cluster_is_self(
@@ -6369,14 +6409,14 @@ pub fn mark_cluster_is_self(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     let label = state
         .app_settings
         .read()
-        .map_err(|_| "settings unavailable")?
+        .map_err(|_| AppError::SpeakerStateUnavailable)?
         .self_display_name
         .clone()
-        .ok_or("set your display name first")?;
+        .ok_or(AppError::SpeakerSelfNameMissing)?;
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6384,6 +6424,7 @@ pub fn mark_cluster_is_self(
         &cluster,
         crate::identity::ManualEdit::MarkSelf(label),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn merge_speaker_clusters(
@@ -6392,7 +6433,7 @@ pub fn merge_speaker_clusters(
     into: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6400,6 +6441,7 @@ pub fn merge_speaker_clusters(
         &cluster,
         crate::identity::ManualEdit::Merge(into),
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn unbind_speaker_cluster(
@@ -6407,7 +6449,7 @@ pub fn unbind_speaker_cluster(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> AppResult<usize> {
     crate::speech::emit_and_dispatch_speaker_relabel_batch(
         &state,
         &app,
@@ -6415,6 +6457,7 @@ pub fn unbind_speaker_cluster(
         &cluster,
         crate::identity::ManualEdit::Unbind,
     )
+    .map_err(|error| crate::speech::speaker_relabel_error(&error))
 }
 #[tauri::command]
 pub fn separate_speaker_cluster(
@@ -6422,7 +6465,7 @@ pub fn separate_speaker_cluster(
     cluster: crate::identity::ClusterRef,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<usize, &'static str> {
+) -> AppResult<usize> {
     crate::speech::separate_speaker_cluster(&state, &app, &session_id, &cluster)
 }
 
@@ -8689,6 +8732,25 @@ pub fn get_model_status(app: tauri::AppHandle) -> AppResult<crate::models::Model
     Ok(crate::models::get_model_status(&app)?)
 }
 
+#[cfg(any(feature = "llm-llama", test))]
+fn begin_explicit_llm_load<T>(slot: &Mutex<Option<T>>, generation: &AtomicU64) -> AppResult<u64> {
+    let _guard = slot.lock().map_err(|e| e.to_string())?;
+    Ok(generation.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+fn install_llm_if_current<T>(
+    slot: &mut std::sync::MutexGuard<'_, Option<T>>,
+    generation: &AtomicU64,
+    expected: u64,
+    engine: T,
+) -> bool {
+    if generation.load(Ordering::Acquire) != expected {
+        return false;
+    }
+    **slot = Some(engine);
+    true
+}
+
 /// Load the native LLM model into memory (G2).
 ///
 /// Resolves the model path from the app data directory, then loads it on a
@@ -8720,16 +8782,27 @@ pub async fn load_llm_model(
             });
         }
 
+        let generation = begin_explicit_llm_load(&state.llm_engine, &state.llm_load_generation)?;
+        let compute = state
+            .app_settings
+            .read()
+            .map_err(|e| e.to_string())?
+            .local_compute
+            .clone();
         let path = model_path.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::llm::LlmEngine::new(&path.to_string_lossy())
+            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute)
         })
         .await
         .map_err(|e| format!("Failed to spawn LLM loading task: {}", e))?
         .map_err(|e| format!("Failed to load LLM model: {}", e))?;
 
         let mut guard = state.llm_engine.lock().map_err(|e| e.to_string())?;
-        *guard = Some(engine);
+        if !install_llm_if_current(&mut guard, &state.llm_load_generation, generation, engine) {
+            return Err("LLM model load superseded by a newer request"
+                .to_string()
+                .into());
+        }
 
         Ok("LLM model loaded successfully".to_string())
     }
@@ -8798,10 +8871,12 @@ pub fn load_settings_cmd(
 #[tauri::command]
 pub fn save_settings_cmd<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    settings: crate::settings::AppSettings,
+    settings: crate::settings::SettingsSaveRequest,
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::credentials::LegacyCredentialError>> {
-    crate::settings::save_settings(&app, &settings)?;
+    // The shared writer refuses in the read-only install mode as well.
+    crate::settings::refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
+    let settings = settings.save(&app)?;
     apply_saved_settings(
         state.inner(),
         &settings,
@@ -8968,20 +9043,24 @@ pub fn purge_logs_cmd() -> AppResult<usize> {
 /// Open the logs directory in the OS file explorer.
 #[tauri::command]
 pub fn open_logs_dir() -> AppResult<String> {
-    let dir = crate::logging::logs_dir()?;
-    let dir_str = dir.display().to_string();
     #[cfg(target_os = "windows")]
-    let result = std::process::Command::new("explorer").arg(&dir).spawn();
+    let opener = "explorer";
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(&dir).spawn();
+    let opener = "open";
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    let opener = "xdg-open";
+    open_logs_dir_with(opener.as_ref())
+}
+
+fn open_logs_dir_with(opener: &std::ffi::OsStr) -> AppResult<String> {
+    let dir = crate::logging::logs_dir()?;
     // explorer.exe returns a non-zero exit code even on success, so we only
     // treat a spawn failure as an error.
-    match result {
-        Ok(_) => Ok(dir_str),
-        Err(e) => Err(format!("Failed to open logs dir: {e}").into()),
-    }
+    std::process::Command::new(opener)
+        .arg(&dir)
+        .spawn()
+        .map_err(|_| "logging/open_logs_dir_failed")?;
+    Ok(dir.display().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -9021,6 +9100,8 @@ pub fn set_analytics_enabled(
     enabled: bool,
     state: State<'_, AppState>,
 ) -> AppResult<crate::analytics::AnalyticsInfo> {
+    // Usage reporting stays off in the read-only install mode.
+    crate::settings::refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
     // 1. Apply at runtime. When turning ON, make sure the client exists before
     //    binding it to the hub (it may never have been inited at startup).
     if enabled {
@@ -9299,17 +9380,17 @@ async fn start_gemini_impl(
     // historical default); converse-mode native audio-out (ADR-0018) flips
     // this to `GeminiConfig::audio(..)` once the converse start path lands.
     let mut config = GeminiConfig::text(gemini_settings.auth.clone(), gemini_settings.model);
-    config.content_egress_policy = provider_content_egress_policy_from_settings(&settings, true);
-    let mut client = GeminiLiveClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            GEMINI_NOTES_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: `connect()` already returns the closed typed
-        // `RuntimeDiagnostic` AppError — forward it unchanged.
-        return Err(err);
-    }
+    config.content_egress_policy = realtime_content_egress_policy(&settings);
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                GEMINI_NOTES_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
 
     let event_rx = client.event_rx();
 
@@ -10060,16 +10141,17 @@ async fn start_converse_impl(
         gemini_settings.model,
         gemini_settings.voice,
     );
-    config.content_egress_policy = provider_content_egress_policy_from_settings(&settings, true);
-    let mut client = GeminiLiveClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: forward the closed typed RuntimeDiagnostic AppError.
-        return Err(err);
-    }
+    config.content_egress_policy = realtime_content_egress_policy(&settings);
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
     let event_rx = client.event_rx();
 
     // Open the 24 kHz mono playback stream for assistant audio (step 4).
@@ -10669,18 +10751,17 @@ async fn start_openai_realtime_impl(
     // S2S voice config with the configured voice; thread the runtime egress
     // policy from the user's privacy mode (defense in depth) before connecting.
     let config = OpenAiRealtimeConfig::audio(api_key, agent_settings.model, agent_settings.voice)
-        .with_content_egress_policy(provider_content_egress_policy_from_settings(
-            &settings, true,
-        ));
-    let mut client = OpenAiRealtimeClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            OPENAI_REALTIME_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: forward the closed typed RuntimeDiagnostic AppError.
-        return Err(err);
-    }
+        .with_content_egress_policy(realtime_content_egress_policy(&settings));
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                OPENAI_REALTIME_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
     let event_rx = client.event_rx();
 
     // Open the 24 kHz mono playback stream for assistant audio.
@@ -12616,9 +12697,12 @@ fn gather_projection_lens_state(
     let has_refs = lens == crate::projections::ProjectionKind::Notes
         && history.patches.iter().flat_map(|p| &p.operations).any(|op| matches!(op,
             crate::projections::ProjectionOperation::UpsertNote { speaker_refs, .. } if !speaker_refs.is_empty()));
-    let display_speakers = speakers.as_ref().filter(|_| has_refs).and_then(|rows| {
-        crate::projections::SpeakerTimeline::replay(session_id, rows.iter().cloned()).ok()
-    });
+    let display_speakers = speakers
+        .as_ref()
+        .filter(|_| has_refs || lens == crate::projections::ProjectionKind::Graph)
+        .and_then(|rows| {
+            crate::projections::SpeakerTimeline::replay(session_id, rows.iter().cloned()).ok()
+        });
     let view = rebuild_projection_view(session_id, &history, &transcript, speakers)?;
     Ok((history, view, display_speakers))
 }
@@ -12828,6 +12912,51 @@ pub async fn load_session_graph_artifact_cmd(
     Ok(result)
 }
 
+/// Read the current graph and speaker state without replacing either reducer.
+#[tauri::command]
+pub async fn read_live_graph_view(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<Option<crate::projections::MaterializedGraph>> {
+    let lifecycle = state.session_lifecycle.lock().await;
+    if let Some(graph) = live_graph_view_for_state(&state, &session_id) {
+        return Ok(Some(graph));
+    }
+    drop(lifecycle);
+    load_session_graph_artifact_impl(session_id)
+}
+
+fn live_graph_view_for_state(
+    state: &AppState,
+    session_id: &str,
+) -> Option<crate::projections::MaterializedGraph> {
+    if state.current_session_id() != session_id {
+        return None;
+    }
+    // One lock at a time: the graph is copied and its lock released before the
+    // speaker lock is taken, so this read sets no order between the two.
+    let graph = state
+        .materialized_projection_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .graph
+        .clone();
+    if graph.session_id != session_id {
+        return None;
+    }
+    let speakers = state
+        .speaker_timeline
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if speakers.session_id != session_id {
+        return None;
+    }
+    Some(crate::graph_speakers::resolve_graph_view(
+        graph,
+        Some(&speakers),
+    ))
+}
+
 fn load_session_graph_artifact_impl(
     session_id: String,
 ) -> AppResult<Option<crate::projections::MaterializedGraph>> {
@@ -12869,9 +12998,34 @@ fn load_session_graph_artifact_for_admitted_session(
     let loaded_graph = repository
         .read_materialized_graph_classified(session_id)
         .map_err(|error| lens_read_failed("materialized_graph", error.fault))?;
-    let (history, view, _) =
+    let (history, view, display_speakers) =
         gather_projection_lens_state(session_id, crate::projections::ProjectionKind::Graph)?;
-    let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present);
+    let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present)
+        .map(|graph| {
+            if !graph.nodes.iter().any(|node| node.speaker_origin.is_some()) {
+                return graph;
+            }
+            let speakers = if history.present {
+                display_speakers
+            } else {
+                let path = crate::user_data::resolve_diarization_events_path(session_id).ok();
+                path.and_then(|path| {
+                    enforce_artifact_ceiling(
+                        &path,
+                        MAX_DIARIZATION_EVENTS_BYTES,
+                        "diarization_events",
+                    )
+                    .ok()?;
+                    let rows = repository
+                        .load_speaker_revision_stream(session_id)
+                        .ok()?
+                        .speaker_history(session_id)
+                        .ok()??;
+                    crate::projections::SpeakerTimeline::replay(session_id, rows).ok()
+                })
+            };
+            crate::graph_speakers::resolve_graph_view(graph, speakers.as_ref())
+        });
     if history.basis_unavailable.is_some() {
         return Ok(materialized_graph);
     }
@@ -13054,7 +13208,18 @@ fn session_export_for_admitted_session(
         repository.load_materialized_graph(session_id)?,
         Some(&view),
         history.present,
-    );
+    )
+    .map(|graph| {
+        if !graph.nodes.iter().any(|node| node.speaker_origin.is_some()) {
+            return graph;
+        }
+        let speakers = crate::projections::SpeakerTimeline::replay(
+            session_id,
+            diarization_events.iter().cloned(),
+        )
+        .ok();
+        crate::graph_speakers::resolve_graph_view(graph, speakers.as_ref())
+    });
 
     let labels = historical_note_labels(session_id, notes.as_ref(), || {
         crate::projections::SpeakerTimeline::replay(session_id, diarization_events.iter().cloned())
@@ -13120,15 +13285,42 @@ fn session_export_for_admitted_session(
     }
     let response_bytes = response_len_for_log(&bundle);
     let elapsed_ms = read_start.elapsed().as_millis();
-    let log_line = format!(
-        "session_export_bundle session_id={session_id} live_graph_bytes={live_graph_bytes} diarization_events_bytes={diarization_bytes} projection_events_bytes={projection_events_bytes} materialized_notes_bytes={notes_bytes} materialized_graph_bytes={materialized_graph_bytes} response_bytes={response_bytes} elapsed_ms={elapsed_ms}"
+    let (level, log_line) = session_export_bundle_log_line(
+        live_graph_bytes,
+        diarization_bytes,
+        projection_events_bytes,
+        notes_bytes,
+        materialized_graph_bytes,
+        response_bytes,
+        elapsed_ms,
+    );
+    log::log!(level, "{log_line}");
+    Ok(bundle)
+}
+
+/// Format the session-export size/duration log line without any session id.
+/// Exports above [`RESPONSE_SIZE_WARN_THRESHOLD_BYTES`] emit WARN with the
+/// closed code `session_export_bundle.response_large`.
+fn session_export_bundle_log_line(
+    live_graph_bytes: u64,
+    diarization_bytes: u64,
+    projection_events_bytes: u64,
+    notes_bytes: u64,
+    materialized_graph_bytes: u64,
+    response_bytes: usize,
+    elapsed_ms: u128,
+) -> (log::Level, String) {
+    let counts = format!(
+        "live_graph_bytes={live_graph_bytes} diarization_events_bytes={diarization_bytes} projection_events_bytes={projection_events_bytes} materialized_notes_bytes={notes_bytes} materialized_graph_bytes={materialized_graph_bytes} response_bytes={response_bytes} elapsed_ms={elapsed_ms}"
     );
     if response_bytes > RESPONSE_SIZE_WARN_THRESHOLD_BYTES {
-        log::warn!("{log_line}");
+        (
+            log::Level::Warn,
+            format!("session_export_bundle.response_large {counts}"),
+        )
     } else {
-        log::info!("{log_line}");
+        (log::Level::Info, format!("session_export_bundle {counts}"))
     }
-    Ok(bundle)
 }
 
 /// Export the portable core session bundle: transcript segments, transcript
@@ -15237,6 +15429,14 @@ fn readiness_failure_diagnostic(error: &AppError) -> RuntimeDiagnostic {
         | AppError::TranscriptionRefused(_)
         | AppError::CaptureAttachSuperseded
         | AppError::StaleCommand(_)
+        | AppError::SpeakerSessionChanged
+        | AppError::SpeakerClusterUnknown
+        | AppError::SpeakerNotLinked
+        | AppError::SpeakerEditNotSaved
+        | AppError::SpeakerEditOutcomeUnknown
+        | AppError::SpeakerInvalidName
+        | AppError::SpeakerSelfNameMissing
+        | AppError::SpeakerStateUnavailable
         | AppError::Unknown(_) => RuntimeDiagnostic::internal(context),
     }
 }
@@ -15574,9 +15774,24 @@ fn list_aws_profiles_from_paths(
 /// existence check; it never resolves the credential chain or contacts AWS.
 #[tauri::command]
 pub fn list_aws_profiles() -> Vec<String> {
-    let config_path = aws_profile_path("AWS_CONFIG_FILE", "config");
-    let credentials_path = aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials");
+    let (config_path, credentials_path) =
+        aws_profile_files(crate::storage_roots::read_install_mode());
     list_aws_profiles_from_paths(config_path.as_deref(), credentials_path.as_deref())
+}
+
+/// The two shared AWS files the profile list is read from. None in the
+/// read-only install mode: it refuses AWS profiles, so it does not open the
+/// machine's AWS files to list them either.
+fn aws_profile_files(
+    read_install: bool,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    if read_install {
+        return (None, None);
+    }
+    (
+        aws_profile_path("AWS_CONFIG_FILE", "config"),
+        aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -15824,12 +16039,51 @@ fn endpoint_api_key_from_draft_or_store(
     endpoint: &str,
     api_key: Option<String>,
 ) -> AppResult<Option<String>> {
+    endpoint_api_key_from_draft_or_store_in(
+        endpoint,
+        api_key,
+        crate::storage_roots::read_install_mode(),
+    )
+}
+
+fn endpoint_api_key_from_draft_or_store_in(
+    endpoint: &str,
+    api_key: Option<String>,
+    read_install: bool,
+) -> AppResult<Option<String>> {
+    if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
+        return Ok(Some(api_key));
+    }
+
+    let store = saved_keys_for_caller_endpoint(read_install)?;
+    Ok(endpoint_api_key_from_store(endpoint, &store))
+}
+
+/// The key for a command that calls a provider's own compile-time URL. Its
+/// caller chooses no destination, so the saved key is used in the read-only
+/// install mode too.
+fn provider_api_key_from_draft_or_store(
+    provider_url: &'static str,
+    api_key: Option<String>,
+) -> AppResult<Option<String>> {
     if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
         return Ok(Some(api_key));
     }
 
     let store = crate::credentials::try_load_credentials()?;
-    Ok(endpoint_api_key_from_store(endpoint, &store))
+    Ok(endpoint_api_key_from_store(provider_url, &store))
+}
+
+/// The saved keys, for a command whose endpoint comes from its caller. In the
+/// read-only install mode a saved key never goes to such an endpoint, so
+/// nothing is loaded or sent (#774 binds every saved key to its provider).
+fn saved_keys_for_caller_endpoint(
+    read_install: bool,
+) -> AppResult<crate::credentials::CredentialStore> {
+    if read_install {
+        return Err(crate::credentials::install_read::ENDPOINT_REFUSED.into());
+    }
+    Ok(crate::credentials::try_load_credentials()?)
 }
 
 fn endpoint_api_key_from_store(
@@ -16132,7 +16386,7 @@ pub async fn list_soniox_models_cmd(
 #[tauri::command]
 pub async fn test_cerebras_connection_cmd(api_key: Option<String>) -> AppResult<String> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
     let model_catalog = fetch_openai_compatible_model_catalog_with_default(
         crate::settings::CEREBRAS_BASE_URL,
         api_key.as_deref(),
@@ -16151,7 +16405,7 @@ pub async fn list_cerebras_models_cmd(
     api_key: Option<String>,
 ) -> AppResult<Vec<ProviderModelCatalogItem>> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
     fetch_openai_compatible_model_catalog_with_default(
         crate::settings::CEREBRAS_BASE_URL,
         api_key.as_deref(),
@@ -16164,7 +16418,7 @@ pub async fn list_cerebras_models_cmd(
 #[tauri::command]
 pub async fn test_sambanova_connection_cmd(api_key: Option<String>) -> AppResult<String> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
     let model_catalog = fetch_openai_compatible_model_catalog_with_default(
         crate::settings::SAMBANOVA_BASE_URL,
         api_key.as_deref(),
@@ -16183,7 +16437,7 @@ pub async fn list_sambanova_models_cmd(
     api_key: Option<String>,
 ) -> AppResult<Vec<ProviderModelCatalogItem>> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
     fetch_openai_compatible_model_catalog_with_default(
         crate::settings::SAMBANOVA_BASE_URL,
         api_key.as_deref(),
@@ -16505,7 +16759,7 @@ pub async fn list_openrouter_models_cmd(
 pub async fn list_openrouter_providers_cmd(
     base_url: Option<String>,
 ) -> AppResult<Vec<OpenRouterProvider>> {
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(crate::storage_roots::read_install_mode())?;
     list_openrouter_providers_with_store(&store, base_url).await
 }
 
@@ -16526,7 +16780,7 @@ pub async fn list_openrouter_model_endpoints_cmd(
     model_id: String,
     base_url: Option<String>,
 ) -> AppResult<OpenRouterModelEndpoints> {
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(crate::storage_roots::read_install_mode())?;
     list_openrouter_model_endpoints_with_store(&store, model_id, base_url).await
 }
 
@@ -16543,10 +16797,17 @@ async fn list_openrouter_model_endpoints_with_store(
 }
 
 fn openrouter_api_key_from_draft_or_store(api_key: Option<String>) -> AppResult<String> {
+    openrouter_api_key_from_draft_or_store_in(api_key, crate::storage_roots::read_install_mode())
+}
+
+fn openrouter_api_key_from_draft_or_store_in(
+    api_key: Option<String>,
+    read_install: bool,
+) -> AppResult<String> {
     if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
         return Ok(api_key);
     }
-    let store = crate::credentials::try_load_credentials()?;
+    let store = saved_keys_for_caller_endpoint(read_install)?;
     openrouter_api_key_from_store(&store)
 }
 
@@ -16677,6 +16938,36 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
+
+    #[test]
+    fn newer_explicit_llm_load_invalidates_an_older_autoload() {
+        let slot = std::sync::Mutex::new(None);
+        let generation = AtomicU64::new(0);
+        let autoload = generation.load(Ordering::Acquire);
+        let install = |ticket, engine| {
+            install_llm_if_current(&mut slot.lock().unwrap(), &generation, ticket, engine)
+        };
+        assert!(install(autoload, "initial"));
+        assert_eq!(slot.lock().unwrap().take(), Some("initial"));
+        let explicit = begin_explicit_llm_load(&slot, &generation).unwrap();
+        assert!(!install(autoload, "stale"));
+        assert!(slot.lock().unwrap().is_none());
+        assert!(install(explicit, "explicit"));
+        assert!(!install(autoload, "stale"));
+        assert_eq!(*slot.lock().unwrap(), Some("explicit"));
+    }
+
+    #[test]
+    fn open_logs_dir_spawn_failure_returns_closed_code() {
+        crate::user_data::in_private_test_process(|| {
+            let missing = crate::logging::logs_dir().unwrap().join("missing-opener");
+            let err = open_logs_dir_with(missing.as_os_str()).unwrap_err();
+            assert_eq!(
+                serde_json::to_value(err).unwrap(),
+                serde_json::json!({"code": "unknown", "message": "logging/open_logs_dir_failed"})
+            );
+        });
+    }
 
     #[test]
     fn stopped_session_index_reopens_in_place_and_survives_relaunch() {
@@ -18264,6 +18555,7 @@ mod tests {
                 entity_type: "PrivateEntity".to_string(),
                 description: Some("Private graph description".to_string()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
             confidence: 0.86,
             provenance: crate::projections::ProjectionProvenance {
@@ -18883,6 +19175,7 @@ mod tests {
                 model_placement: None,
             },
             evidence: None,
+            speaker_origin: None,
         });
         graph
     }
@@ -18944,6 +19237,7 @@ mod tests {
                 basis,
                 provenance,
                 evidence: None,
+                speaker_origin: None,
             });
         state
     }
@@ -21016,6 +21310,156 @@ mod tests {
     }
 
     #[test]
+    fn list_session_speaker_clusters_refuses_mismatched_session_with_closed_code() {
+        let state = AppState::new();
+        let Err(err) =
+            list_session_speaker_clusters_impl("reviewed-session-after-relaunch", &state)
+        else {
+            panic!("a fresh launch must refuse clusters for a different session");
+        };
+        assert!(
+            matches!(err, AppError::SpeakerSessionChanged),
+            "expected SpeakerSessionChanged, got: {err:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&err).expect("AppError serializes"),
+            serde_json::json!({"code": "speaker_session_changed"})
+        );
+    }
+
+    #[test]
+    fn list_session_speaker_clusters_returns_clusters_for_live_session() {
+        let state = AppState::new();
+        let session_id = state.current_session_id();
+        let mut revision = projection_status_test_speaker_revision("live-span-1");
+        revision.speaker_label = Some("Speaker 1".to_string());
+        state
+            .speaker_timeline
+            .lock()
+            .unwrap()
+            .apply_event(revision)
+            .expect("apply speaker revision");
+
+        let clusters = list_session_speaker_clusters_impl(&session_id, &state)
+            .expect("live session cluster read succeeds");
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].cluster.provider, "test-diarizer");
+        assert_eq!(clusters[0].cluster.timeline_id, "session");
+        assert_eq!(clusters[0].cluster.speaker_id, "speaker-1");
+        assert_eq!(clusters[0].label, "Speaker 1");
+        assert_eq!(clusters[0].span_count, 1);
+    }
+
+    #[test]
+    fn session_export_bundle_log_omits_session_id_and_warns_with_closed_code_when_large() {
+        use crate::test_log_capture::ThreadLogCapture;
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("export-bundle-log");
+        let _guard = HomeGuard::set(&dir);
+        let repository = FileMemoryRepository::user_data();
+
+        // Small export: INFO line with byte counts and duration, no session id.
+        let small_session = "export-log-small-canary";
+        let small_event = projection_status_test_event("small-span-1");
+        repository
+            .append_transcript_event(small_session, &small_event)
+            .expect("append small transcript event");
+        let capture = ThreadLogCapture::start();
+        let _bundle = session_export_bundle(small_session).expect("small export succeeds");
+        let records = capture.finish();
+        let export_line = records
+            .iter()
+            .find(|r| r.message.starts_with("session_export_bundle "))
+            .expect("expected session_export_bundle INFO line");
+        assert_eq!(export_line.level, log::Level::Info);
+        assert!(
+            export_line
+                .message
+                .starts_with("session_export_bundle live_graph_bytes="),
+            "unexpected INFO format: {}",
+            export_line.message
+        );
+        assert!(export_line.message.contains("response_bytes="));
+        assert!(export_line.message.contains("elapsed_ms="));
+        for record in &records {
+            assert!(
+                !record.message.contains("session_id=") && !record.message.contains(small_session),
+                "export log leaked session id: {}",
+                record.message
+            );
+        }
+
+        // Threshold boundary check on the formatter itself.
+        let (at_level, at_line) =
+            session_export_bundle_log_line(1, 2, 3, 4, 5, RESPONSE_SIZE_WARN_THRESHOLD_BYTES, 6);
+        assert_eq!(at_level, log::Level::Info);
+        assert_eq!(
+            at_line,
+            format!(
+                "session_export_bundle live_graph_bytes=1 diarization_events_bytes=2 projection_events_bytes=3 materialized_notes_bytes=4 materialized_graph_bytes=5 response_bytes={} elapsed_ms=6",
+                RESPONSE_SIZE_WARN_THRESHOLD_BYTES
+            )
+        );
+        let (over_level, over_line) = session_export_bundle_log_line(
+            1,
+            2,
+            3,
+            4,
+            5,
+            RESPONSE_SIZE_WARN_THRESHOLD_BYTES + 1,
+            6,
+        );
+        assert_eq!(over_level, log::Level::Warn);
+        assert_eq!(
+            over_line,
+            format!(
+                "session_export_bundle.response_large live_graph_bytes=1 diarization_events_bytes=2 projection_events_bytes=3 materialized_notes_bytes=4 materialized_graph_bytes=5 response_bytes={} elapsed_ms=6",
+                RESPONSE_SIZE_WARN_THRESHOLD_BYTES + 1
+            )
+        );
+
+        // Large export (> 4 MiB serialized response): WARN with closed code, no session id.
+        let large_session = "export-log-large-canary";
+        let mut large_event = projection_status_test_event("large-span-1");
+        large_event.text = "a".repeat(2_500_000);
+        repository
+            .append_transcript_event(large_session, &large_event)
+            .expect("append large transcript event");
+        let capture = ThreadLogCapture::start();
+        let _bundle = session_export_bundle(large_session).expect("large export succeeds");
+        let records = capture.finish();
+        let warn_line = records
+            .iter()
+            .find(|r| {
+                r.message
+                    .starts_with("session_export_bundle.response_large ")
+            })
+            .expect("expected session_export_bundle.response_large WARN line");
+        assert_eq!(warn_line.level, log::Level::Warn);
+        assert!(
+            warn_line
+                .message
+                .starts_with("session_export_bundle.response_large live_graph_bytes="),
+            "unexpected WARN format: {}",
+            warn_line.message
+        );
+        assert!(warn_line.message.contains("response_bytes="));
+        assert!(warn_line.message.contains("elapsed_ms="));
+        for record in &records {
+            assert!(
+                !record.message.contains("session_id=") && !record.message.contains(large_session),
+                "large export log leaked session id: {}",
+                record.message
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_session_returns_isolated_historical_payloads_without_rebinding_runtime() {
         // Review isolation guard: loading two different historical sessions in
         // sequence returns each session's own replayed payload. The command has
@@ -22146,6 +22590,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphNode {
                     id: "person:alicia".to_string(),
@@ -22153,6 +22598,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphNode {
                     id: "project:audio-graph".to_string(),
@@ -22160,6 +22606,7 @@ mod tests {
                     entity_type: "project".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphEdge {
                     id: "edge:alice:owns".to_string(),
@@ -23120,51 +23567,48 @@ mod tests {
         assert!(local_asr_provider_availability_error(&provider).is_none());
     }
 
-    #[cfg(not(any(feature = "llm-llama", feature = "llm-mistralrs")))]
+    #[cfg(not(feature = "llm-llama"))]
     #[test]
-    fn cloud_only_local_llms_return_provider_unavailable() {
-        for (provider, expected_provider, expected_feature) in [
-            (
-                crate::settings::LlmProvider::LocalLlama,
-                "LocalLlama",
-                "local-ml or llm-llama",
-            ),
-            (
-                crate::settings::LlmProvider::MistralRs {
-                    model_id: "mistralrs-qwen".to_string(),
-                },
-                "MistralRs",
-                "local-ml or llm-mistralrs",
-            ),
-        ] {
-            let error = local_llm_provider_availability_error(&provider)
-                .expect("cloud-only local LLM should be unavailable");
-            match error {
-                AppError::ProviderUnavailable {
-                    provider,
-                    required_feature,
-                } => {
-                    assert_eq!(provider, expected_provider);
-                    assert_eq!(required_feature, expected_feature);
-                }
-                other => panic!("expected ProviderUnavailable, got {other:?}"),
+    fn cloud_only_local_llama_returns_provider_unavailable() {
+        let error =
+            local_llm_provider_availability_error(&crate::settings::LlmProvider::LocalLlama)
+                .expect("cloud-only local llama.cpp should be unavailable");
+        match error {
+            AppError::ProviderUnavailable {
+                provider,
+                required_feature,
+            } => {
+                assert_eq!(provider, "LocalLlama");
+                assert_eq!(required_feature, "local-ml or llm-llama");
             }
+            other => panic!("expected ProviderUnavailable, got {other:?}"),
         }
     }
 
-    #[cfg(all(feature = "llm-llama", feature = "llm-mistralrs"))]
+    #[cfg(feature = "llm-llama")]
     #[test]
-    fn local_ml_local_llms_are_provider_available() {
+    fn local_ml_local_llama_is_provider_available() {
         assert!(
             local_llm_provider_availability_error(&crate::settings::LlmProvider::LocalLlama)
                 .is_none()
         );
-        assert!(
+    }
+
+    /// mistral.rs is retired in every build (#695): a persisted selection is
+    /// refused with the registry-owned deferral, never treated as available.
+    #[test]
+    fn retired_mistralrs_is_deferred_in_every_build() {
+        let error =
             local_llm_provider_availability_error(&crate::settings::LlmProvider::MistralRs {
                 model_id: "mistralrs-qwen".to_string(),
             })
-            .is_none()
-        );
+            .expect("retired mistral.rs must never be available");
+        match error {
+            AppError::ProviderDeferred { provider_id, .. } => {
+                assert_eq!(provider_id, "llm.mistralrs");
+            }
+            other => panic!("expected ProviderDeferred, got {other:?}"),
+        }
     }
 
     #[test]
@@ -23406,7 +23850,8 @@ mod tests {
         assert!(state.api_client.lock().unwrap().is_some());
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         crate::credentials::with_partially_locked_keychain(Some("canary-cedar-old"), || {
-            let warning = save_settings_cmd(app.handle().clone(), settings, app.state())
+            let request = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            let warning = save_settings_cmd(app.handle().clone(), request, app.state())
                 .unwrap()
                 .expect("nonfatal credential warning");
             crate::credentials::assert_closed(
@@ -36801,6 +37246,157 @@ mod tests {
         )
     }
 
+    #[derive(Clone, Copy)]
+    enum BlockingChatLifecycle {
+        Unchanged,
+        Stop,
+        NewSession,
+        RotateBack,
+    }
+
+    fn blocking_chat_during_lifecycle_change(step: BlockingChatLifecycle) {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("blocking-chat-lifecycle");
+        let _guard = HomeGuard::set(&dir);
+        let manager = tauri::test::mock_app();
+        manager.manage(AppState::new());
+        let state = manager.state::<AppState>();
+        let app = crate::speech::shared_test_app_handle();
+        let original = state.current_session();
+        let prior = seed_chat_session(&state);
+        let rt = current_thread_runtime();
+
+        rt.block_on(async {
+            let id = attach(&state);
+            if matches!(step, BlockingChatLifecycle::Stop) {
+                let _controls = script_capture(
+                    &state,
+                    vec![ScriptedStart::Ready],
+                    SCRIPTED_BOUND,
+                    SCRIPTED_BOUND,
+                );
+                start_capture_impl(id(1), capture_requests(&["system"]), &state, &app)
+                    .await
+                    .expect("start scripted capture");
+            }
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (endpoint, contacted, release) = spawn_held_http_mock(response).await;
+            point_state_at_mock_llm_provider(&state, endpoint);
+            let mut call = std::pin::pin!(send_chat_message(
+                "question".to_string(),
+                app.clone(),
+                manager.state(),
+            ));
+            tokio::select! {
+                _ = &mut call => panic!("chat returned before the provider was released"),
+                contact = tokio::time::timeout(Duration::from_secs(20), contacted) => {
+                    contact.expect("provider contact in time").expect("provider contacted");
+                }
+            }
+            match step {
+                BlockingChatLifecycle::Unchanged => {
+                    assert!(state.session_lifecycle.try_lock().is_ok(), "lifecycle free during chat");
+                }
+                BlockingChatLifecycle::Stop => {
+                    let stopped = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        stop_capture(after(id(1)), manager.state()),
+                    )
+                    .await
+                    .expect("Stop completes before the provider replies")
+                    .expect("Stop succeeds");
+                    assert_eq!(stopped.outcome, StopOutcome::Stopped);
+                    assert_eq!(state.current_session(), original);
+                }
+                BlockingChatLifecycle::NewSession => {
+                    tokio::time::timeout(
+                        Duration::from_secs(20),
+                        new_session_cmd(id(1), manager.state(), app.clone()),
+                    )
+                    .await
+                    .expect("New Session completes before the provider replies")
+                    .expect("New Session succeeds");
+                    assert_ne!(state.current_session().0, original.0);
+                }
+                BlockingChatLifecycle::RotateBack => {
+                    let _lifecycle = state.session_lifecycle.try_lock().expect("lifecycle free");
+                    for destination in ["rotated", original.0.as_str()] {
+                        assert!(matches!(state.rotate_session(destination), crate::state::RotateOutcome::Rotated(_)));
+                    }
+                    assert_ne!(state.current_session(), original);
+                }
+            }
+            let history_before_reply = chat_history_json(&state);
+            release.send(()).expect("release provider reply");
+            let result = tokio::time::timeout(Duration::from_secs(20), call)
+                .await
+                .expect("chat completes");
+            if matches!(step, BlockingChatLifecycle::Unchanged | BlockingChatLifecycle::Stop) {
+                let reply = result.expect("same session receives its answer");
+                assert_eq!(reply.message.content, "answer");
+                assert_eq!(reply.tokens_used, 5);
+                let mut expected = prior.as_array().unwrap().clone();
+                expected.extend([
+                    serde_json::json!({ "role": "user", "content": "question" }),
+                    serde_json::json!({ "role": "assistant", "content": "answer" }),
+                ]);
+                assert_eq!(chat_history_json(&state), serde_json::Value::Array(expected));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "runtime/cancelled");
+                assert_eq!(chat_history_json(&state), history_before_reply);
+                assert_eq!(history_before_reply, serde_json::json!([]));
+            }
+            assert_eq!(crate::sessions::usage::load_usage(&original.0).llm_total, 5);
+            if matches!(step, BlockingChatLifecycle::NewSession) {
+                assert_eq!(crate::sessions::usage::load_usage(&state.current_session_id()).llm_total, 0);
+            }
+        });
+        drain_test_writers(&state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_releases_the_lifecycle_while_the_model_runs() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::Unchanged);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_allows_stop_before_the_model_replies() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::Stop);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_does_not_record_a_reply_in_a_new_session() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::NewSession);
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "Tauri/Tao App construction must run on the macOS main thread"
+    )]
+    fn blocking_chat_does_not_record_a_reply_after_rotating_back() {
+        blocking_chat_during_lifecycle_change(BlockingChatLifecycle::RotateBack);
+    }
+
     /// What happens to a streaming chat after it read the history and before
     /// its task first runs. A current-thread runtime runs the spawned stream
     /// task only at the test's next await, so each step lands inside the
@@ -38900,6 +39496,7 @@ mod tests {
             .decision_shadow
             .set_fixture_engine(Arc::new(DisagreeingEngine));
         let work = ShadowWork {
+            local_compute: Default::default(),
             settings: crate::settings::DecisionRouteSettings {
                 shadow_enabled: true,
                 live_assist_route_id: Some("route.decision.d3_edge".into()),
@@ -39396,5 +39993,129 @@ mod tests {
 
             assert_restrictions_reached_the_endpoint(&state, &saved, request_body).await;
         });
+    }
+
+    /// A command that takes its endpoint from the caller never falls back to a
+    /// saved key in the read-only install mode; a key typed in the same request
+    /// still works, and outside the mode the saved key is used as before.
+    #[test]
+    fn a_saved_key_never_goes_to_a_caller_endpoint_in_the_read_install_mode() {
+        let dir = crate::storage_roots::test_root::process_root()
+            .join(format!("caller-endpoint-{}", uuid::Uuid::new_v4()));
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
+        let saved = [
+            ("openai_api_key", "canary-larch-openai"),
+            ("openrouter_api_key", "canary-larch-openrouter"),
+            ("cerebras_api_key", "canary-larch-cerebras"),
+        ];
+        crate::credentials::with_command_test_backend(
+            crate::credentials::install_read::stand_in_backend(
+                &saved,
+                dir.join("credentials-state.yaml"),
+            ),
+            || {
+                let endpoint = "https://caller.example.invalid/v1";
+                let errors = [
+                    endpoint_api_key_from_draft_or_store_in(endpoint, None, true).unwrap_err(),
+                    endpoint_api_key_from_draft_or_store_in(endpoint, Some("  ".into()), true)
+                        .unwrap_err(),
+                    openrouter_api_key_from_draft_or_store_in(None, true).unwrap_err(),
+                    saved_keys_for_caller_endpoint(true).unwrap_err(),
+                ];
+                for error in errors {
+                    let wire = serde_json::to_value(&error).unwrap();
+                    assert_eq!(wire["diagnostic"]["detail"]["code"], "audience_not_allowed");
+                    assert!(!wire.to_string().contains("canary-larch"));
+                }
+                assert_eq!(
+                    endpoint_api_key_from_draft_or_store_in(
+                        endpoint,
+                        Some("canary-larch-typed".into()),
+                        true
+                    )
+                    .unwrap()
+                    .as_deref(),
+                    Some("canary-larch-typed")
+                );
+                assert_eq!(
+                    openrouter_api_key_from_draft_or_store_in(
+                        Some("canary-larch-typed".into()),
+                        true
+                    )
+                    .unwrap(),
+                    "canary-larch-typed"
+                );
+                // Mode off: today's fallback to the saved key.
+                assert_eq!(
+                    endpoint_api_key_from_draft_or_store_in(endpoint, None, false)
+                        .unwrap()
+                        .as_deref(),
+                    Some("canary-larch-openai")
+                );
+                assert_eq!(
+                    openrouter_api_key_from_draft_or_store_in(None, false).unwrap(),
+                    "canary-larch-openrouter"
+                );
+                // A provider's own compile-time URL is not a caller's choice:
+                // the read-only reader serves its saved key, and only its own.
+                assert_eq!(
+                    provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, None)
+                        .unwrap()
+                        .as_deref(),
+                    Some("canary-larch-cerebras")
+                );
+                assert_eq!(
+                    provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, None)
+                        .unwrap(),
+                    None
+                );
+            },
+        );
+    }
+
+    /// The profile list opens no shared AWS file in the read-only install mode.
+    #[test]
+    fn the_aws_profile_list_reads_nothing_in_the_read_install_mode() {
+        // The paths below are built from the home folder, twice.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(aws_profile_files(true), (None, None));
+        // Outside the mode: the same two paths as before (built, not opened).
+        assert_eq!(
+            aws_profile_files(false),
+            (
+                aws_profile_path("AWS_CONFIG_FILE", "config"),
+                aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+            )
+        );
+    }
+
+    /// `save_credential_cmd` reaches the refusal before any store is called.
+    #[test]
+    fn saving_a_credential_is_refused_by_the_read_only_reader() {
+        let dir = crate::storage_roots::test_root::process_root()
+            .join(format!("credential-refused-{}", uuid::Uuid::new_v4()));
+        let _cleanup = crate::storage_roots::test_root::RemoveOnDrop(dir.clone());
+        let state = AppState::new();
+        crate::credentials::with_command_test_backend(
+            crate::credentials::install_read::stand_in_backend(
+                &[],
+                dir.join("credentials-state.yaml"),
+            ),
+            || {
+                let error = save_credential_impl(
+                    "openai_api_key".into(),
+                    "canary-maple-value".into(),
+                    &state,
+                )
+                .unwrap_err();
+                let wire = serde_json::to_value(&error).unwrap();
+                assert_eq!(wire["diagnostic"]["detail"]["code"], "access_denied");
+                assert!(!wire.to_string().contains("canary-maple-value"));
+            },
+        );
+        assert!(!dir.try_exists().unwrap());
+        drain_test_writers(&state);
     }
 }

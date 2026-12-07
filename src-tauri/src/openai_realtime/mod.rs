@@ -75,11 +75,21 @@ use tokio_tungstenite::{
 // Closed, content-free runtime diagnostics (issue #145). Every error this
 // module logs or emits carries one of these typed envelopes instead of raw
 // provider / transport text.
+use crate::gemini::event_sender::RealtimeEventSender;
 use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnostic, RuntimeDiagnosticContext, RuntimeErrorCode, RuntimeErrorDiagnostic,
     RuntimeOperation, RuntimeRetryDelayBucket, RuntimeSafeRecoveryAction, RuntimeStatusClass,
     RuntimeTransport,
 };
+use audio_graph_provider_contract::{
+    CancellationToken, DataClass, DataMovementReceipt, PrivacyMode, ProviderCapabilities,
+    ProviderContentEgressPolicy, ProviderId, RouteId, UsageReport,
+    realtime::{
+        self, RealtimeAgentProvider, RealtimeAgentSession, RealtimeEvent,
+        RealtimeSessionAccounting, RealtimeSessionRequest,
+    },
+};
+const ROUTE: RouteId = RouteId("route.realtime_agent.openai_realtime");
 
 // ---------------------------------------------------------------------------
 // Public constants
@@ -353,6 +363,48 @@ impl OpenAiRealtimeEvent {
     }
 }
 
+impl From<OpenAiRealtimeEvent> for RealtimeEvent {
+    fn from(event: OpenAiRealtimeEvent) -> Self {
+        match event {
+            OpenAiRealtimeEvent::Audio {
+                data_base64,
+                sample_rate,
+            } => Self::Audio {
+                data_base64,
+                sample_rate,
+            },
+            OpenAiRealtimeEvent::OutputTranscription { text } => Self::OutputTranscription { text },
+            OpenAiRealtimeEvent::UserSpeechStarted => Self::UserSpeechStarted,
+            OpenAiRealtimeEvent::UserSpeechStopped => Self::UserSpeechStopped,
+            OpenAiRealtimeEvent::TurnComplete { usage } => Self::TurnComplete {
+                usage: usage.as_ref().map(Into::into),
+            },
+            OpenAiRealtimeEvent::Error { diagnostic, .. } => Self::Diagnostic(diagnostic),
+            OpenAiRealtimeEvent::Connected => Self::Connected,
+            OpenAiRealtimeEvent::Disconnected => Self::Disconnected,
+            OpenAiRealtimeEvent::Reconnecting {
+                attempt,
+                backoff_secs,
+            } => Self::Reconnecting {
+                attempt,
+                backoff_secs,
+            },
+            OpenAiRealtimeEvent::Reconnected { resumed } => Self::Reconnected { resumed },
+        }
+    }
+}
+
+impl From<&UsageMetadata> for UsageReport {
+    fn from(usage: &UsageMetadata) -> Self {
+        Self {
+            input_tokens: usage.input_tokens.map(u64::from),
+            output_tokens: usage.output_tokens.map(u64::from),
+            total_tokens: usage.total_tokens.map(u64::from),
+            ..Self::default()
+        }
+    }
+}
+
 /// Token usage metadata parsed from a `response.done` frame.
 ///
 /// OpenAI reports usage under `response.usage` with `input_tokens`,
@@ -392,7 +444,7 @@ pub struct OpenAiRealtimeConfig {
     /// sending.
     pub sample_rate: u32,
     /// Runtime privacy guard for session audio egress.
-    pub content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    pub content_egress_policy: ProviderContentEgressPolicy,
 }
 
 impl std::fmt::Debug for OpenAiRealtimeConfig {
@@ -417,7 +469,7 @@ impl Default for OpenAiRealtimeConfig {
             model: DEFAULT_MODEL.to_string(),
             voice: DEFAULT_VOICE.to_string(),
             sample_rate: REALTIME_SAMPLE_RATE,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::default(),
+            content_egress_policy: ProviderContentEgressPolicy::default(),
         }
     }
 }
@@ -444,7 +496,7 @@ impl OpenAiRealtimeConfig {
             model: model.into(),
             voice,
             sample_rate: REALTIME_SAMPLE_RATE,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::default(),
+            content_egress_policy: ProviderContentEgressPolicy::default(),
         }
     }
 
@@ -458,17 +510,62 @@ impl OpenAiRealtimeConfig {
             model: model.into(),
             voice: DEFAULT_VOICE.to_string(),
             sample_rate: REALTIME_SAMPLE_RATE,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::default(),
+            content_egress_policy: ProviderContentEgressPolicy::default(),
         }
     }
 
     /// Set the runtime content-egress policy (builder-style).
-    pub fn with_content_egress_policy(
-        mut self,
-        policy: crate::asr::ProviderContentEgressPolicy,
-    ) -> Self {
+    pub fn with_content_egress_policy(mut self, policy: ProviderContentEgressPolicy) -> Self {
         self.content_egress_policy = policy;
         self
+    }
+
+    pub fn open(&self) -> Result<OpenAiRealtimeClient, crate::error::AppError> {
+        self.validate_auth()?;
+        let request = RealtimeSessionRequest::authorize_cloud(
+            ProviderId(PROVIDER),
+            ROUTE,
+            crate::provider_registry::descriptor_by_id(PROVIDER).ui_selectable,
+            if self.content_egress_policy.privacy_mode() == "byok_cloud" {
+                PrivacyMode::ByokCloud
+            } else {
+                PrivacyMode::LocalOnly
+            },
+            self.content_egress_policy,
+        )?;
+        self.open_session(request, CancellationToken::new())
+            .map_err(Into::into)
+    }
+
+    fn validate_auth(&self) -> Result<(), RuntimeDiagnostic> {
+        if self.api_key.trim().is_empty() {
+            return Err(RuntimeErrorDiagnostic::invalid_configuration(realtime_context()).into());
+        }
+        Ok(())
+    }
+}
+
+impl RealtimeAgentProvider for OpenAiRealtimeConfig {
+    type Session = OpenAiRealtimeClient;
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        realtime::cloud_capabilities(ProviderId(PROVIDER))
+    }
+
+    fn open_session(
+        &self,
+        request: RealtimeSessionRequest,
+        cancel: CancellationToken,
+    ) -> Result<Self::Session, RuntimeDiagnostic> {
+        request.check_cloud(ProviderId(PROVIDER), ROUTE)?;
+        if !crate::provider_registry::descriptor_by_id(PROVIDER).ui_selectable {
+            return Err(realtime::policy_blocked());
+        }
+        realtime::check_cloud_content(self.content_egress_policy, DataClass::Prompts)?;
+        self.validate_auth()?;
+        let mut client = OpenAiRealtimeClient::new(self.clone());
+        client.connect_authorized(request, cancel, async |config| open_ws(config).await)?;
+        Ok(client)
     }
 }
 
@@ -514,6 +611,8 @@ type WsReader = futures_util::stream::SplitStream<
 /// threads run in `std::thread`.
 pub struct OpenAiRealtimeClient {
     config: OpenAiRealtimeConfig,
+    cancel: CancellationToken,
+    accounting: Option<RealtimeSessionAccounting>,
     /// crossbeam event channel — writer side (background reader task pushes here).
     event_tx: crossbeam_channel::Sender<OpenAiRealtimeEvent>,
     /// crossbeam event channel — reader side (command layer clones this).
@@ -527,7 +626,7 @@ pub struct OpenAiRealtimeClient {
     user_disconnected: Arc<AtomicBool>,
     /// One-shot guard ensuring `Disconnected` is emitted **at most once** per
     /// teardown (mirrors the STT sibling's `emit_disconnected_once`).
-    disconnected_emitted: Arc<AtomicBool>,
+    disconnected_emitted: Arc<std::sync::Mutex<bool>>,
     /// Tokio runtime that owns the WebSocket tasks.
     rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands → async writer task.
@@ -543,11 +642,13 @@ impl OpenAiRealtimeClient {
         let (event_tx, event_rx) = crossbeam_channel::bounded(256);
         Self {
             config,
+            cancel: CancellationToken::new(),
+            accounting: None,
             event_tx,
             event_rx,
             connected: Arc::new(AtomicBool::new(false)),
             user_disconnected: Arc::new(AtomicBool::new(false)),
-            disconnected_emitted: Arc::new(AtomicBool::new(false)),
+            disconnected_emitted: Arc::new(std::sync::Mutex::new(false)),
             rt: None,
             audio_tx: None,
             _session_handle: None,
@@ -558,27 +659,23 @@ impl OpenAiRealtimeClient {
     // Connect
     // ------------------------------------------------------------------
 
-    /// Connect to the OpenAI Realtime API and configure an S2S voice session.
-    ///
-    /// Blocks the caller until the WebSocket is open and the `session.update`
-    /// has been sent, then spawns a background session task on an internal
-    /// tokio runtime. The session task handles audio writing, server message
-    /// reading, and automatic reconnect with exponential backoff (re-sending
-    /// `session.update` on each reconnect — there is no server-side resume).
-    /// Issue #145: `connect` returns a closed [`AppError`] (typed
-    /// `RuntimeDiagnostic` variant) — never a raw provider or transport
-    /// string.
-    pub fn connect(&mut self) -> Result<(), crate::error::AppError> {
-        if self.config.api_key.trim().is_empty() {
-            // Issue #145: closed `invalid_configuration` diagnostic, no
-            // prose.
-            return Err(
-                RuntimeDiagnostic::Runtime(RuntimeErrorDiagnostic::invalid_configuration(
-                    realtime_context(),
-                ))
-                .into(),
-            );
+    /// Open the admitted native session and start the WebSocket worker.
+    fn connect_authorized(
+        &mut self,
+        request: RealtimeSessionRequest,
+        cancel: CancellationToken,
+        open: impl std::ops::AsyncFnOnce(
+            &OpenAiRealtimeConfig,
+        )
+            -> Result<(WsWriter, WsReader), OpenAiRealtimeConnectError>,
+    ) -> Result<(), RuntimeDiagnostic> {
+        if cancel.is_cancelled() {
+            return Err(realtime::cancelled());
         }
+        self.cancel = cancel.child_token();
+        let session_cancel = self.cancel.clone();
+        let accounting = RealtimeSessionAccounting::new(&request);
+        let task_accounting = accounting.clone();
 
         // Build a dedicated multi-threaded (1 worker) tokio runtime for the WS.
         // Issue #145: unclassified native failure → closed `internal`
@@ -588,13 +685,7 @@ impl OpenAiRealtimeClient {
             .enable_all()
             .thread_name("openai-realtime-s2s-rt")
             .build()
-            .map_err(|e| {
-                crate::error::AppError::from_unclassified_runtime_error(
-                    &e,
-                    RuntimeDiagnosticContext::new(RuntimeOperation::RealtimeConversation)
-                        .with_transport(RuntimeTransport::Native),
-                )
-            })?;
+            .map_err(|_| realtime::operation_failed())?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -606,7 +697,7 @@ impl OpenAiRealtimeClient {
         // `session.updated`.
         user_disconnected.store(false, Ordering::SeqCst);
         connected.store(false, Ordering::SeqCst);
-        disconnected_emitted.store(false, Ordering::SeqCst);
+        *disconnected_emitted.lock().expect("disconnect state") = false;
 
         // Perform the blocking initial connect + session.update inside the
         // runtime so the caller sees auth / network errors immediately rather
@@ -615,39 +706,58 @@ impl OpenAiRealtimeClient {
         // sent-but-not-acked; the session task emits `Connected` once the
         // server confirms with `session.updated`.
         let (audio_tx, session_handle) = rt.block_on(async move {
-            let (writer, reader) = open_ws(&config).await.map_err(|e| {
-                // Issue #145: log only the closed category and return the
-                // closed diagnostic envelope; the connect error's raw source
-                // never crossed this boundary.
-                log::warn!("OpenAI Realtime S2S: connect failed ({:?})", e.category);
-                crate::error::AppError::from(e.diagnostic)
-            })?;
+            let (writer, reader) = tokio::select! {
+                biased;
+                _ = session_cancel.cancelled() => return Err(realtime::cancelled()),
+                result = open(&config) => result.map_err(|e| {
+                    log::warn!("OpenAI Realtime S2S: connect failed ({:?})", e.category);
+                    e.diagnostic
+                })?,
+            };
 
             log::info!("OpenAI Realtime S2S: WebSocket open; awaiting session.updated");
 
             let (atx, arx) = tokio_mpsc::channel::<AudioCmd>(OPENAI_S2S_AUDIO_QUEUE_CAP);
 
-            let session_handle = tokio::spawn(session_task(OpenAiRealtimeSessionCtx {
-                writer,
-                reader,
-                audio_rx: arx,
-                config,
-                event_tx,
-                connected,
-                user_disconnected,
-                disconnected_emitted,
-                #[cfg(test)]
-                reconnect_opener: None,
-                #[cfg(test)]
-                run_io_entries: None,
-            }));
+            let session_handle = tokio::spawn(async move {
+                let events = RealtimeEventSender::new(event_tx.clone(), session_cancel.clone());
+                tokio::select! {
+                    biased;
+                    _ = session_cancel.cancelled() => {},
+                    _ = session_task(OpenAiRealtimeSessionCtx {
+                        writer,
+                        reader,
+                        audio_rx: arx,
+                        config,
+                        event_tx: events,
+                        connected: connected.clone(),
+                        user_disconnected: user_disconnected.clone(),
+                        disconnected_emitted: disconnected_emitted.clone(),
+                        accounting: Some(task_accounting.clone()),
+                        #[cfg(test)]
+                        reconnect_opener: None,
+                        #[cfg(test)]
+                        run_io_entries: None,
+                    }) => {},
+                }
+                if session_cancel.is_cancelled() {
+                    let mut delivered = disconnected_emitted.lock().expect("disconnect state");
+                    connected.store(false, Ordering::SeqCst);
+                    user_disconnected.store(true, Ordering::SeqCst);
+                    if !*delivered {
+                        *delivered = event_tx.try_send(OpenAiRealtimeEvent::Disconnected).is_ok();
+                    }
+                    task_accounting.record_terminal(realtime::cancelled());
+                }
+            });
 
-            Ok::<_, crate::error::AppError>((atx, session_handle))
+            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
         })?;
 
         self.audio_tx = Some(audio_tx);
         self._session_handle = Some(session_handle);
         self.rt = Some(rt);
+        self.accounting = Some(accounting);
 
         Ok(())
     }
@@ -666,21 +776,19 @@ impl OpenAiRealtimeClient {
     /// Only `user_disconnected` is checked — not the transient `connected` flag
     /// — so the caller can keep streaming audio during a reconnect cycle; queued
     /// chunks flush as soon as the new socket is open.
-    pub fn send_audio(&self, audio: &[f32]) -> Result<(), String> {
-        if self.user_disconnected.load(Ordering::SeqCst) {
-            return Err("OpenAI Realtime S2S client has been disconnected".to_string());
+    pub fn send_audio(&self, audio: &[f32]) -> Result<(), RuntimeDiagnostic> {
+        if self.cancel.is_cancelled() || self.user_disconnected.load(Ordering::SeqCst) {
+            return Err(realtime::cancelled());
         }
-
         if audio.is_empty() {
             return Ok(());
         }
-
-        self.config.content_egress_policy.check_audio(PROVIDER)?;
+        realtime::check_cloud_content(self.config.content_egress_policy, DataClass::AudioStream)?;
 
         let tx = self
             .audio_tx
             .as_ref()
-            .ok_or_else(|| "Audio channel not initialized".to_string())?;
+            .ok_or_else(realtime::operation_failed)?;
 
         // f32 16 kHz → 24 kHz → i16 LE PCM → base64.
         let resampled = resample_linear(audio, PIPELINE_SAMPLE_RATE, self.config.sample_rate);
@@ -704,9 +812,7 @@ impl OpenAiRealtimeClient {
                 }
                 Ok(())
             }
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                Err("Audio channel closed".to_string())
-            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => Err(realtime::operation_failed()),
         }
     }
 
@@ -716,23 +822,22 @@ impl OpenAiRealtimeClient {
     ///
     /// Best-effort, like [`Self::send_audio`]: a full queue drops the signal
     /// (server VAD still ends the turn); a closed channel is a real error.
-    pub fn end_user_turn(&self) -> Result<(), String> {
-        if self.user_disconnected.load(Ordering::SeqCst) {
-            return Err("OpenAI Realtime S2S client has been disconnected".to_string());
+    pub fn end_user_turn(&self) -> Result<(), RuntimeDiagnostic> {
+        if self.cancel.is_cancelled() || self.user_disconnected.load(Ordering::SeqCst) {
+            return Err(realtime::cancelled());
         }
+        realtime::check_cloud_content(self.config.content_egress_policy, DataClass::AudioStream)?;
         let tx = self
             .audio_tx
             .as_ref()
-            .ok_or_else(|| "Audio channel not initialized".to_string())?;
+            .ok_or_else(realtime::operation_failed)?;
         match tx.try_send(AudioCmd::EndTurn) {
             Ok(()) => Ok(()),
             Err(tokio_mpsc::error::TrySendError::Full(_)) => {
                 log::warn!("OpenAI Realtime S2S: end_user_turn dropped (outbound queue full)");
                 Ok(())
             }
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                Err("Audio channel closed".to_string())
-            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => Err(realtime::operation_failed()),
         }
     }
 
@@ -766,29 +871,78 @@ impl OpenAiRealtimeClient {
     pub fn disconnect(&self) {
         log::info!("OpenAiRealtimeClient (S2S): disconnecting (user-initiated)");
 
-        self.user_disconnected.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
-
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.try_send(AudioCmd::Stop);
+        {
+            let mut delivered = self.disconnected_emitted.lock().expect("disconnect state");
+            if self.user_disconnected.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.connected.store(false, Ordering::SeqCst);
+            if !*delivered {
+                *delivered = self
+                    .event_tx
+                    .try_send(OpenAiRealtimeEvent::Disconnected)
+                    .is_ok();
+            }
         }
 
-        // Emit `Disconnected` through the one-shot guard so the session task —
-        // which will independently observe this teardown — does not emit a
-        // second one.
-        emit_disconnected_once(&self.event_tx, &self.disconnected_emitted);
+        if let Some(tx) = &self.audio_tx
+            && tx.try_send(AudioCmd::Stop).is_err()
+        {
+            self.cancel.cancel();
+        }
+    }
+}
+
+impl RealtimeAgentSession for OpenAiRealtimeClient {
+    fn push_audio(&self, samples: &[f32]) -> Result<(), RuntimeDiagnostic> {
+        self.send_audio(samples)
+    }
+
+    fn end_turn(&self) -> Result<(), RuntimeDiagnostic> {
+        self.end_user_turn()
+    }
+
+    fn try_event(&self) -> Option<RealtimeEvent> {
+        self.event_rx.try_recv().ok().map(Into::into)
+    }
+
+    fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
+        if !self.cancel.is_cancelled() {
+            self.disconnect();
+        }
+        if let (Some(rt), Some(handle)) = (self.rt.as_ref(), self._session_handle.take()) {
+            let result = crate::gemini::event_sender::finish_worker(
+                rt,
+                handle,
+                &self.event_tx,
+                &self.event_rx,
+                self.cancel.clone(),
+                |event| matches!(event, OpenAiRealtimeEvent::Disconnected),
+            );
+            if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
+                accounting.record_terminal(diagnostic);
+            }
+        }
+        self.accounting
+            .as_ref()
+            .map(RealtimeSessionAccounting::receipt)
+            .ok_or_else(realtime::operation_failed)
     }
 }
 
 impl Drop for OpenAiRealtimeClient {
     fn drop(&mut self) {
-        self.user_disconnected.store(true, Ordering::SeqCst);
-        self.connected.store(false, Ordering::SeqCst);
+        {
+            let _guard = self.disconnected_emitted.lock().expect("disconnect state");
+            self.user_disconnected.store(true, Ordering::SeqCst);
+            self.connected.store(false, Ordering::SeqCst);
+        }
 
         if let Some(ref tx) = self.audio_tx {
             let _ = tx.try_send(AudioCmd::Stop);
         }
         self.audio_tx = None;
+        self.cancel.cancel();
 
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(std::time::Duration::from_secs(3));
@@ -827,17 +981,6 @@ enum DisconnectKind {
     /// Writer task exhausted the audio command stream (caller dropped the
     /// sender). No reconnect — session is genuinely over.
     WriterEnded,
-}
-
-/// Closed diagnostic for a content-egress policy block (issue #145).
-fn policy_blocked_diagnostic() -> RuntimeDiagnostic {
-    realtime_diagnostic(
-        RuntimeErrorCode::PolicyBlocked,
-        false,
-        RuntimeSafeRecoveryAction::ReviewPolicy,
-        None,
-        None,
-    )
 }
 
 /// Classify a `tungstenite::Error` into the closed
@@ -985,6 +1128,12 @@ async fn open_ws_url(
     config: &OpenAiRealtimeConfig,
     url_str: &str,
 ) -> Result<(WsWriter, WsReader), OpenAiRealtimeConnectError> {
+    realtime::check_cloud_content(config.content_egress_policy, DataClass::Prompts).map_err(
+        |diagnostic| OpenAiRealtimeConnectError {
+            category: OpenAiRealtimeErrorCategory::Unknown,
+            diagnostic,
+        },
+    )?;
     // `IntoClientRequest` fills in the mandatory WebSocket upgrade headers; we
     // only layer `Authorization` on top. NO `OpenAI-Beta` header (GA only).
     // Issue #145: every failure below classifies structurally into the
@@ -1011,13 +1160,12 @@ async fn open_ws_url(
     // guard so a blocked privacy policy cannot leak the session config.
     // Issue #145: the policy reason text is dropped; only the closed
     // `policy_blocked` diagnostic crosses.
-    config
-        .content_egress_policy
-        .check_json(PROVIDER)
-        .map_err(|_| OpenAiRealtimeConnectError {
+    realtime::check_cloud_content(config.content_egress_policy, DataClass::Prompts).map_err(
+        |diagnostic| OpenAiRealtimeConnectError {
             category: OpenAiRealtimeErrorCategory::Unknown,
-            diagnostic: policy_blocked_diagnostic(),
-        })?;
+            diagnostic,
+        },
+    )?;
     let update = session_update_payload(config).to_string();
     writer
         .send(Message::Text(update.into()))
@@ -1062,14 +1210,27 @@ fn backoff_for_attempt(attempt: u32) -> Option<u64> {
 /// places that can observe a single teardown. Returns `true` if this call was
 /// the one that actually emitted.
 fn emit_disconnected_once(
-    event_tx: &crossbeam_channel::Sender<OpenAiRealtimeEvent>,
-    disconnected_emitted: &Arc<AtomicBool>,
+    event_tx: &RealtimeEventSender<OpenAiRealtimeEvent>,
+    disconnected_emitted: &Arc<std::sync::Mutex<bool>>,
 ) -> bool {
-    if disconnected_emitted.swap(true, Ordering::SeqCst) {
-        return false;
+    while !event_tx.is_cancelled() {
+        {
+            let mut delivered = disconnected_emitted.lock().expect("disconnect state");
+            if *delivered {
+                return false;
+            }
+            match event_tx.try_send(OpenAiRealtimeEvent::Disconnected) {
+                Ok(()) => {
+                    *delivered = true;
+                    return true;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+                Err(crossbeam_channel::TrySendError::Full(_)) => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    let _ = event_tx.send(OpenAiRealtimeEvent::Disconnected);
-    true
+    false
 }
 
 /// Bundles everything `session_task` owns for a single S2S session. Collapses a
@@ -1080,10 +1241,11 @@ struct OpenAiRealtimeSessionCtx {
     reader: WsReader,
     audio_rx: tokio_mpsc::Receiver<AudioCmd>,
     config: OpenAiRealtimeConfig,
-    event_tx: crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    event_tx: RealtimeEventSender<OpenAiRealtimeEvent>,
     connected: Arc<AtomicBool>,
     user_disconnected: Arc<AtomicBool>,
-    disconnected_emitted: Arc<AtomicBool>,
+    disconnected_emitted: Arc<std::sync::Mutex<bool>>,
+    accounting: Option<RealtimeSessionAccounting>,
     #[cfg(test)]
     reconnect_opener: Option<ReconnectOpener>,
     #[cfg(test)]
@@ -1104,11 +1266,13 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
     let connected = ctx.connected;
     let user_disconnected = ctx.user_disconnected;
     let disconnected_emitted = ctx.disconnected_emitted;
+    let accounting = ctx.accounting;
     #[cfg(test)]
     let reconnect_opener = ctx.reconnect_opener;
     #[cfg(test)]
     let run_io_entries = ctx.run_io_entries;
     let mut reconnect_attempts: u32 = 0;
+    let mut pending_auth = None;
     // The readiness event `run_io` should emit when the server confirms the
     // session: `Connected` for the first session, then `Reconnected` after each
     // successful reconnect.
@@ -1129,14 +1293,27 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
             user_disconnected: &user_disconnected,
             ready_event: &ready_event,
             disconnected_emitted: &disconnected_emitted,
+            content_egress_policy: config.content_egress_policy,
+            accounting: accounting.as_ref(),
+            pending_auth: &mut pending_auth,
         })
         .await;
+        if event_tx.is_cancelled() {
+            break;
+        }
 
-        connected.store(false, Ordering::SeqCst);
+        if connected.swap(false, Ordering::SeqCst) {
+            reconnect_attempts = 0;
+        }
 
         match disconnect {
             DisconnectKind::UserRequested | DisconnectKind::WriterEnded => {
                 log::info!("OpenAI Realtime S2S session: ending ({disconnect:?})");
+                if let (Some(accounting), Some((_, diagnostic))) =
+                    (&accounting, pending_auth.take())
+                {
+                    accounting.record_terminal(diagnostic);
+                }
                 emit_disconnected_once(&event_tx, &disconnected_emitted);
                 break;
             }
@@ -1144,6 +1321,9 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                 // Issue #145: log + emit only the closed diagnostic envelope;
                 // the policy reason text never crossed `run_io`.
                 log::warn!("OpenAI Realtime S2S session: content egress blocked");
+                if let Some(accounting) = &accounting {
+                    accounting.record_terminal(diagnostic.clone());
+                }
                 let _ = event_tx.send(OpenAiRealtimeEvent::error(
                     OpenAiRealtimeErrorSite::PolicyBlocked,
                     OpenAiRealtimeErrorCategory::Unknown,
@@ -1154,6 +1334,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
             }
             _ => {
                 if user_disconnected.load(Ordering::SeqCst) {
+                    if let (Some(accounting), Some((_, diagnostic))) =
+                        (&accounting, pending_auth.take())
+                    {
+                        accounting.record_terminal(diagnostic);
+                    }
                     emit_disconnected_once(&event_tx, &disconnected_emitted);
                     break;
                 }
@@ -1169,10 +1354,19 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                         log::warn!(
                             "OpenAI Realtime S2S session: reconnect budget exhausted ({reconnect_attempts} attempts)"
                         );
+                        let (category, diagnostic) = pending_auth.take().unwrap_or_else(|| {
+                            (
+                                OpenAiRealtimeErrorCategory::Network,
+                                OpenAiRealtimeErrorCategory::Network.runtime_diagnostic(),
+                            )
+                        });
+                        if let Some(accounting) = &accounting {
+                            accounting.record_terminal(diagnostic.clone());
+                        }
                         let _ = event_tx.send(OpenAiRealtimeEvent::error(
                             OpenAiRealtimeErrorSite::ReconnectExhausted,
-                            OpenAiRealtimeErrorCategory::Network,
-                            OpenAiRealtimeErrorCategory::Network.runtime_diagnostic(),
+                            category,
+                            diagnostic,
                         ));
                         break false;
                     };
@@ -1195,6 +1389,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                                 if user_disconnected.load(Ordering::SeqCst) {
                                     log::info!("OpenAI Realtime S2S session: user cancelled during backoff");
+                                    if let (Some(accounting), Some((_, diagnostic))) =
+                                        (&accounting, pending_auth.take())
+                                    {
+                                        accounting.record_terminal(diagnostic);
+                                    }
                                     emit_disconnected_once(&event_tx, &disconnected_emitted);
                                     return;
                                 }
@@ -1206,6 +1405,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                         log::info!(
                             "OpenAI Realtime S2S session: user cancelled before reconnect open"
                         );
+                        if let (Some(accounting), Some((_, diagnostic))) =
+                            (&accounting, pending_auth.take())
+                        {
+                            accounting.record_terminal(diagnostic);
+                        }
                         emit_disconnected_once(&event_tx, &disconnected_emitted);
                         return;
                     }
@@ -1229,7 +1433,6 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                             log::info!(
                                 "OpenAI Realtime S2S session: socket reopened on attempt {reconnect_attempts}; awaiting session.updated"
                             );
-                            reconnect_attempts = 0;
                             break true;
                         }
                         Err(e) => {
@@ -1241,6 +1444,13 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                                 "OpenAI Realtime S2S session: reconnect attempt {reconnect_attempts} failed ({:?})",
                                 e.category,
                             );
+                            if matches!(
+                                e.category,
+                                OpenAiRealtimeErrorCategory::Auth
+                                    | OpenAiRealtimeErrorCategory::AuthExpired
+                            ) {
+                                pending_auth = Some((e.category.clone(), e.diagnostic.clone()));
+                            }
                             let _ = event_tx.send(OpenAiRealtimeEvent::error(
                                 OpenAiRealtimeErrorSite::ReconnectFailed,
                                 e.category.clone(),
@@ -1271,7 +1481,7 @@ struct RunIoCtx<'a> {
     writer: &'a mut WsWriter,
     reader: &'a mut WsReader,
     audio_rx: &'a mut tokio_mpsc::Receiver<AudioCmd>,
-    event_tx: &'a crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+    event_tx: &'a RealtimeEventSender<OpenAiRealtimeEvent>,
     /// Flipped to `true` when this socket's `session.updated` is parsed.
     connected: &'a Arc<AtomicBool>,
     user_disconnected: &'a Arc<AtomicBool>,
@@ -1280,7 +1490,10 @@ struct RunIoCtx<'a> {
     ready_event: &'a OpenAiRealtimeEvent,
     /// Re-armed when readiness is confirmed so a later terminal stop after a
     /// successful reconnect can emit a fresh `Disconnected`.
-    disconnected_emitted: &'a Arc<AtomicBool>,
+    disconnected_emitted: &'a Arc<std::sync::Mutex<bool>>,
+    content_egress_policy: ProviderContentEgressPolicy,
+    accounting: Option<&'a RealtimeSessionAccounting>,
+    pending_auth: &'a mut Option<(OpenAiRealtimeErrorCategory, RuntimeDiagnostic)>,
 }
 
 /// Pumps audio out and assistant events back for a single WebSocket instance.
@@ -1297,6 +1510,9 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
         user_disconnected,
         ready_event,
         disconnected_emitted,
+        content_egress_policy,
+        accounting,
+        pending_auth,
     } = ctx;
 
     // Tracks whether this socket's `session.updated` has been seen so the
@@ -1304,10 +1520,16 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
     let mut session_confirmed = false;
 
     loop {
+        if event_tx.is_cancelled() {
+            return DisconnectKind::UserRequested;
+        }
         tokio::select! {
             cmd = audio_rx.recv() => {
                 match cmd {
                     Some(AudioCmd::Chunk(b64)) => {
+                        if let Err(diagnostic) = realtime::check_cloud_content(content_egress_policy, DataClass::AudioStream) {
+                            return DisconnectKind::PolicyBlocked(diagnostic);
+                        }
                         let payload = json!({ "type": "input_audio_buffer.append", "audio": b64 });
                         if let Err(e) = writer.send(Message::Text(payload.to_string().into())).await {
                             // Issue #145: classify structurally; drop the
@@ -1318,6 +1540,9 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
                         }
                     }
                     Some(AudioCmd::EndTurn) => {
+                        if let Err(diagnostic) = realtime::check_cloud_content(content_egress_policy, DataClass::AudioStream) {
+                            return DisconnectKind::PolicyBlocked(diagnostic);
+                        }
                         // Commit the buffered audio + ask the model to respond,
                         // WITHOUT closing the socket (the session stays open for
                         // the assistant reply + the next turn).
@@ -1360,11 +1585,39 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
 
                 match result {
                     Ok(Message::Text(text)) => {
-                        if handle_server_message(&text, event_tx) && !session_confirmed {
-                            session_confirmed = true;
-                            connected.store(true, Ordering::SeqCst);
-                            disconnected_emitted.store(false, Ordering::SeqCst);
-                            let _ = event_tx.send(ready_event.clone());
+                        if handle_server_message_accounted(
+                            &text,
+                            event_tx,
+                            accounting,
+                            Some(pending_auth),
+                        ) && !session_confirmed
+                        {
+                            loop {
+                                {
+                                    let mut delivered = disconnected_emitted.lock().expect("disconnect state");
+                                    if user_disconnected.load(Ordering::SeqCst) || event_tx.is_cancelled() {
+                                        break;
+                                    }
+                                    // Only the worker and disconnect() publish under
+                                    // this gate; consumers can only free space.
+                                    if !event_tx.is_full() {
+                                        connected.store(true, Ordering::SeqCst);
+                                        match event_tx.try_send(ready_event.clone()) {
+                                            Ok(()) => {
+                                                session_confirmed = true;
+                                                *delivered = false;
+                                                *pending_auth = None;
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                connected.store(false, Ordering::SeqCst);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
                         }
                     }
                     Ok(Message::Close(_)) => {
@@ -1414,14 +1667,29 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
 /// events.
 ///
 /// Returns `true` iff the message is a session-readiness frame
-/// (`session.updated` / `session.created`), signalling the caller that the
+/// (`session.updated`), signalling the caller that the
 /// session is now configured and it may emit `Connected`/`Reconnected`. The
 /// readiness *event* is emitted by the caller (so the once-only gating lives
 /// next to the `connected` flag), keeping this parser free of cross-message
 /// state.
+#[cfg(test)]
 pub(crate) fn handle_server_message(
     text: &str,
     tx: &crossbeam_channel::Sender<OpenAiRealtimeEvent>,
+) -> bool {
+    handle_server_message_accounted(
+        text,
+        &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
+        None,
+        None,
+    )
+}
+
+fn handle_server_message_accounted(
+    text: &str,
+    tx: &RealtimeEventSender<OpenAiRealtimeEvent>,
+    accounting: Option<&RealtimeSessionAccounting>,
+    pending_auth: Option<&mut Option<(OpenAiRealtimeErrorCategory, RuntimeDiagnostic)>>,
 ) -> bool {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1479,6 +1747,9 @@ pub(crate) fn handle_server_message(
                 .get("response")
                 .and_then(|r| r.get("usage"))
                 .and_then(|u| serde_json::from_value::<UsageMetadata>(u.clone()).ok());
+            if let (Some(accounting), Some(usage)) = (accounting, usage.as_ref()) {
+                accounting.record_usage(&usage.into());
+            }
             let _ = tx.send(OpenAiRealtimeEvent::TurnComplete { usage });
             false
         }
@@ -1486,6 +1757,13 @@ pub(crate) fn handle_server_message(
             // Issue #145: classify structurally; the event message is the
             // closed site token and the provider body is never echoed.
             let (category, diagnostic) = classify_error_frame(parsed.get("error"));
+            if matches!(
+                category,
+                OpenAiRealtimeErrorCategory::Auth | OpenAiRealtimeErrorCategory::AuthExpired
+            ) && let Some(slot) = pending_auth
+            {
+                *slot = Some((category.clone(), diagnostic.clone()));
+            }
             let _ = tx.send(OpenAiRealtimeEvent::error(
                 OpenAiRealtimeErrorSite::ErrorFrame,
                 category,
@@ -1493,8 +1771,12 @@ pub(crate) fn handle_server_message(
             ));
             false
         }
-        "session.updated" | "session.created" => {
-            log::debug!("OpenAI Realtime S2S: {msg_type} (session configured)");
+        "session.created" => {
+            log::debug!("OpenAI Realtime S2S: session.created; awaiting session.updated");
+            false
+        }
+        "session.updated" => {
+            log::debug!("OpenAI Realtime S2S: session.updated (session configured)");
             true
         }
         _ => {
@@ -1647,35 +1929,264 @@ mod tests {
             model: DEFAULT_MODEL.into(),
             voice: DEFAULT_VOICE.into(),
             sample_rate: REALTIME_SAMPLE_RATE,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
+            content_egress_policy: ProviderContentEgressPolicy::allow("byok_cloud"),
         }
     }
 
     fn with_blocked_content_egress(mut config: OpenAiRealtimeConfig) -> OpenAiRealtimeConfig {
         config.api_key = "openai-private-s2s-key-sentinel".into();
-        config.content_egress_policy = crate::asr::ProviderContentEgressPolicy::block("local_only");
+        config.content_egress_policy = ProviderContentEgressPolicy::block("local_only");
         config
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum ClientContentFrame {
-        Text,
-        Binary { byte_len: usize },
+    fn authorized_request() -> RealtimeSessionRequest {
+        RealtimeSessionRequest::authorize_cloud(
+            ProviderId(PROVIDER),
+            ROUTE,
+            true,
+            PrivacyMode::ByokCloud,
+            ProviderContentEgressPolicy::allow("byok_cloud"),
+        )
+        .unwrap()
     }
 
-    async fn first_client_content_frame(
-        mut websocket: ws_fixture::ServerSocket,
-    ) -> Option<ClientContentFrame> {
-        match tokio::time::timeout(Duration::from_millis(250), websocket.next()).await {
-            Ok(Some(Ok(Message::Text(_)))) => Some(ClientContentFrame::Text),
-            Ok(Some(Ok(Message::Binary(bytes)))) => Some(ClientContentFrame::Binary {
-                byte_len: bytes.len(),
-            }),
-            Ok(Some(Ok(Message::Close(_))))
-            | Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))))
-            | Ok(Some(Err(_)))
-            | Ok(None)
-            | Err(_) => None,
+    #[test]
+    fn realtime_cancellation_interrupts_open() {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (started, observed) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let mut client = OpenAiRealtimeClient::new(test_config());
+            client.connect_authorized(authorized_request(), token, async |_| {
+                started.send(()).unwrap();
+                std::future::pending().await
+            })
+        });
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancel.cancel();
+        assert_eq!(worker.join().unwrap(), Err(realtime::cancelled()));
+        assert_eq!(
+            with_blocked_content_egress(test_config())
+                .open_session(authorized_request(), CancellationToken::new())
+                .err(),
+            Some(realtime::policy_blocked())
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_late_readiness_cannot_rearm_after_user_stop() {
+        let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+            for payload in [
+                json!({"type":"session.updated"}),
+                json!({"type":"response.output_audio_transcript.delta","delta":"after-ready"}),
+            ] {
+                socket
+                    .send(Message::Text(payload.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+        let (mut writer, mut reader) = ws_fixture::connect_client(&url).await.split();
+        let (audio_tx, mut audio_rx) = tokio_mpsc::channel(8);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let events = RealtimeEventSender::new(tx, CancellationToken::new());
+        let connected = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::new(AtomicBool::new(true));
+        let disconnected = Arc::new(std::sync::Mutex::new(true));
+        let mut pending_auth = None;
+        let task = run_io(RunIoCtx {
+            writer: &mut writer,
+            reader: &mut reader,
+            audio_rx: &mut audio_rx,
+            event_tx: &events,
+            connected: &connected,
+            user_disconnected: &stopping,
+            ready_event: &OpenAiRealtimeEvent::Connected,
+            disconnected_emitted: &disconnected,
+            content_egress_policy: ProviderContentEgressPolicy::allow("byok_cloud"),
+            accounting: None,
+            pending_auth: &mut pending_auth,
+        });
+        let observe = async {
+            assert!(matches!(
+                recv_event(&rx, Duration::from_secs(1)).await,
+                OpenAiRealtimeEvent::OutputTranscription { .. }
+            ));
+            assert!(!connected.load(Ordering::SeqCst));
+            assert!(*disconnected.lock().unwrap());
+            audio_tx.send(AudioCmd::Stop).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(task, observe);
+        assert!(matches!(result, DisconnectKind::UserRequested));
+        assert!(rx.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_cancelled_session_returns_content_free_receipt() {
+        realtime_backpressured_session(true).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_finish_reaches_stop_and_delivers_disconnect_with_full_event_queue() {
+        realtime_backpressured_session(false).await;
+    }
+
+    async fn realtime_backpressured_session(cancelled: bool) {
+        let (url, server) = ws_fixture::spawn_server(move |mut socket| async move {
+            for payload in [
+                json!({"type":"session.updated"}),
+                json!({"type":"response.output_audio_transcript.delta","delta":"private-transcript"}),
+                json!({"type":"response.done","response":{"usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8}}}),
+            ] {
+                socket.send(Message::Text(payload.to_string().into())).await.unwrap();
+            }
+            let frame = Message::Text(json!({"type":"response.output_audio_transcript.delta","delta":"queued"}).to_string().into());
+            for _ in 0..500 {
+                if socket.send(frame.clone()).await.is_err() {
+                    if cancelled {
+                        return;
+                    }
+                    break;
+                }
+            }
+            if cancelled {
+                let _ = socket.next().await;
+            } else {
+                let mut committed = false;
+                while let Some(Ok(message)) = socket.next().await {
+                    match message {
+                        Message::Text(text) => committed |= text.contains("input_audio_buffer.commit"),
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                assert!(committed, "graceful stop must commit trailing audio");
+            }
+        }).await;
+        let receipt = tokio::task::spawn_blocking(move || {
+            let cancel = CancellationToken::new();
+            let mut client = OpenAiRealtimeClient::new(test_config());
+            client
+                .connect_authorized(authorized_request(), cancel.clone(), async |_| {
+                    let socket = ws_fixture::connect_client(&url).await;
+                    Ok(socket.split())
+                })
+                .unwrap();
+            let rx = client.event_rx();
+            loop {
+                if matches!(
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    OpenAiRealtimeEvent::TurnComplete { .. }
+                ) {
+                    break;
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !rx.is_full() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rx.is_full(), "fixture must saturate the event queue");
+            let started = std::time::Instant::now();
+            if cancelled {
+                cancel.cancel();
+                assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
+            } else {
+                client.disconnect();
+                assert!(
+                    !*client.disconnected_emitted.lock().unwrap(),
+                    "full queue cannot deliver disconnect"
+                );
+            }
+            let receipt = client.finish().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancellation must unblock event delivery"
+            );
+            assert!(!client.is_connected());
+            if !cancelled {
+                assert_eq!(
+                    rx.try_iter()
+                        .filter(|event| matches!(event, OpenAiRealtimeEvent::Disconnected))
+                        .count(),
+                    1
+                );
+            }
+            receipt
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.usage.total_tokens, Some(8));
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            cancelled.then(realtime::cancelled)
+        );
+        assert_eq!(receipt.provider_id, PROVIDER);
+        let wire = serde_json::to_string(&receipt).unwrap();
+        assert!(!wire.contains("private-transcript"));
+        assert!(!wire.contains("openai-test-key-sentinel"));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_finish_preserves_terminal_provider_diagnostic() {
+        for (code, category) in [
+            ("session_expired", OpenAiRealtimeErrorCategory::AuthExpired),
+            ("invalid_api_key", OpenAiRealtimeErrorCategory::Auth),
+        ] {
+            let (url, server) = ws_fixture::spawn_server(move |mut socket| async move {
+                socket.send(Message::Text(json!({"type":"session.updated"}).to_string().into())).await.unwrap();
+                socket.send(Message::Text(json!({"type":"error","error":{"code":code,"message":"private-provider-message"}}).to_string().into())).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }).await;
+            let receipt = tokio::task::spawn_blocking(move || {
+                let mut client = OpenAiRealtimeClient::new(test_config());
+                client
+                    .connect_authorized(
+                        authorized_request(),
+                        CancellationToken::new(),
+                        async |_| Ok(ws_fixture::connect_client(&url).await.split()),
+                    )
+                    .unwrap();
+                let rx = client.event_rx();
+                loop {
+                    if matches!(
+                        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                        OpenAiRealtimeEvent::Error { .. }
+                    ) {
+                        break;
+                    }
+                }
+                client.finish().unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                receipt.terminal_diagnostic,
+                Some(category.runtime_diagnostic())
+            );
+            assert!(
+                !serde_json::to_string(&receipt)
+                    .unwrap()
+                    .contains("private-provider-message")
+            );
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 
@@ -1704,11 +2215,10 @@ mod tests {
         assert_eq!(cfg.voice, "alloy");
         assert_eq!(cfg.sample_rate, 24_000);
         // Default policy must require an explicit allow (defense in depth).
-        let error = cfg
-            .content_egress_policy
-            .check_audio(PROVIDER)
-            .expect_err("default config must require explicit content-egress allow");
-        assert!(error.contains("explicit_policy_required"));
+        assert_eq!(
+            realtime::check_cloud_content(cfg.content_egress_policy, DataClass::AudioStream),
+            Err(realtime::policy_blocked())
+        );
     }
 
     #[test]
@@ -1731,8 +2241,11 @@ mod tests {
     #[test]
     fn with_content_egress_policy_overrides() {
         let cfg = OpenAiRealtimeConfig::audio("openai-config-key-sentinel", "m", "v")
-            .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
-        assert!(cfg.content_egress_policy.check_audio(PROVIDER).is_ok());
+            .with_content_egress_policy(ProviderContentEgressPolicy::allow("byok_cloud"));
+        assert!(
+            realtime::check_cloud_content(cfg.content_egress_policy, DataClass::AudioStream)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1797,12 +2310,11 @@ mod tests {
     fn connect_fails_without_api_key() {
         let mut config = test_config();
         config.api_key.clear();
-        let mut client = OpenAiRealtimeClient::new(config);
-        let result = client.connect();
+        let result = config.open();
         assert!(result.is_err());
         // Issue #145: closed `invalid_configuration` diagnostic, never prose.
         assert!(matches!(
-            result.unwrap_err(),
+            result.err().expect("invalid configuration"),
             crate::error::AppError::RuntimeDiagnostic(
                 audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
                     audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
@@ -1892,8 +2404,7 @@ mod tests {
     fn connect_fails_with_whitespace_api_key() {
         let mut config = test_config();
         config.api_key = "   ".into();
-        let mut client = OpenAiRealtimeClient::new(config);
-        assert!(client.connect().is_err());
+        assert!(config.open().is_err());
     }
 
     #[test]
@@ -1906,10 +2417,7 @@ mod tests {
     fn blocked_policy_rejects_non_empty_audio_before_channel_initialization() {
         let client = OpenAiRealtimeClient::new(with_blocked_content_egress(test_config()));
         let error = client.send_audio(&[0.5, -0.3]).unwrap_err();
-        assert!(error.contains("Privacy policy blocked"));
-        assert!(error.contains(PROVIDER));
-        assert!(error.contains("local_only"));
-        assert!(!error.contains("Audio channel not initialized"));
+        assert_eq!(error, realtime::policy_blocked());
     }
 
     #[test]
@@ -1924,7 +2432,7 @@ mod tests {
         let error = client.send_audio(&[0.5, -0.3]).unwrap_err();
         for forbidden in ["openai-private-s2s-key-sentinel", "0.5", "-0.3"] {
             assert!(
-                !error.contains(forbidden),
+                !serde_json::to_string(&error).unwrap().contains(forbidden),
                 "privacy error leaked {forbidden}: {error}"
             );
         }
@@ -2330,13 +2838,13 @@ mod tests {
     }
 
     #[test]
-    fn session_updated_and_created_signal_readiness() {
+    fn session_updated_signals_readiness_and_session_created_waits() {
         let (tx, rx) = crossbeam_channel::bounded(16);
         assert!(handle_server_message(
             r#"{"type":"session.updated","session":{}}"#,
             &tx
         ));
-        assert!(handle_server_message(
+        assert!(!handle_server_message(
             r#"{"type":"session.created","session":{}}"#,
             &tx
         ));
@@ -2417,7 +2925,8 @@ mod tests {
     #[test]
     fn emit_disconnected_once_dedupes() {
         let (tx, rx) = crossbeam_channel::bounded(16);
-        let guard = Arc::new(AtomicBool::new(false));
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
+        let guard = Arc::new(std::sync::Mutex::new(false));
         assert!(emit_disconnected_once(&tx, &guard));
         assert!(!emit_disconnected_once(&tx, &guard));
         assert!(!emit_disconnected_once(&tx, &guard));
@@ -2431,14 +2940,15 @@ mod tests {
     #[test]
     fn emit_disconnected_once_re_arms_per_session() {
         let (tx, rx) = crossbeam_channel::bounded(16);
-        let guard = Arc::new(AtomicBool::new(false));
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
+        let guard = Arc::new(std::sync::Mutex::new(false));
         assert!(emit_disconnected_once(&tx, &guard));
         assert!(matches!(
             rx.try_recv().unwrap(),
             OpenAiRealtimeEvent::Disconnected
         ));
         // run_io re-arms the guard for a fresh session after readiness.
-        guard.store(false, Ordering::SeqCst);
+        *guard.lock().unwrap() = false;
         assert!(emit_disconnected_once(&tx, &guard));
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -2449,20 +2959,18 @@ mod tests {
     // -- open_ws egress guard (in-process socket) ---------------------------
 
     #[tokio::test(flavor = "current_thread")]
-    async fn open_ws_blocked_policy_writes_no_session_update_frame() {
+    async fn open_ws_blocked_policy_never_connects() {
         let capture = crate::test_log_capture::ThreadLogCapture::start();
-        let (frame_tx, frame_rx) = tokio::sync::oneshot::channel();
-        let (url, server) = ws_fixture::spawn_server(move |websocket| async move {
-            let _ = frame_tx.send(first_client_content_frame(websocket).await);
-        })
-        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
 
         const BLOCKED_KEY: &str = "canary-blocked-policy-credential";
         let mut config = with_blocked_content_egress(test_config());
         config.api_key = BLOCKED_KEY.into();
-        let error = open_ws_url(&config, &url)
+        let error = tokio::time::timeout(Duration::from_secs(1), open_ws_url(&config, &url))
             .await
-            .expect_err("blocked policy should reject S2S session.update write");
+            .expect("policy check must return before handshake")
+            .expect_err("blocked policy must reject before connect");
 
         // Issue #145: the failure is the closed `policy_blocked` diagnostic
         // — the raw policy reason (which quotes the provider and mode) is
@@ -2514,19 +3022,12 @@ mod tests {
         let logs = crate::test_log_capture::render(&capture.finish());
         assert!(!logs.contains(BLOCKED_KEY), "{logs}");
 
-        let observed = tokio::time::timeout(Duration::from_secs(1), frame_rx)
-            .await
-            .expect("server should report whether a content frame arrived")
-            .expect("server frame channel should not drop");
-        assert_eq!(
-            observed, None,
-            "blocked session.update must not write a content frame"
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "blocked policy must not initiate a TCP connection"
         );
-
-        tokio::time::timeout(Duration::from_secs(1), server)
-            .await
-            .expect("server task should finish")
-            .expect("server task panicked");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2563,6 +3064,61 @@ mod tests {
 
     // -- session_task: reconnect ladder (mockable, NO live key) -------------
 
+    #[tokio::test]
+    async fn realtime_reconnect_exhaustion_preserves_auth_cause() {
+        let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+            let _ = socket.close(None).await;
+        })
+        .await;
+        let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+        let (_audio_tx, audio_rx) = tokio_mpsc::channel(8);
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
+        let opener_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opener: ReconnectOpener = {
+            let calls = opener_calls.clone();
+            Arc::new(move |_| {
+                let category = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    OpenAiRealtimeErrorCategory::Auth
+                } else {
+                    OpenAiRealtimeErrorCategory::Network
+                };
+                Box::pin(async move { Err(OpenAiRealtimeConnectError::new(category)) })
+            })
+        };
+        tokio::time::timeout(
+            Duration::from_secs(22),
+            session_task(OpenAiRealtimeSessionCtx {
+                writer,
+                reader,
+                audio_rx,
+                config: test_config(),
+                event_tx: RealtimeEventSender::new(tx, CancellationToken::new()),
+                connected: Arc::new(AtomicBool::new(true)),
+                user_disconnected: Arc::new(AtomicBool::new(false)),
+                disconnected_emitted: Arc::new(std::sync::Mutex::new(false)),
+                accounting: Some(accounting.clone()),
+                reconnect_opener: Some(opener),
+                run_io_entries: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opener_calls.load(Ordering::SeqCst), 4);
+        let diagnostic = OpenAiRealtimeErrorCategory::Auth.runtime_diagnostic();
+        assert_eq!(
+            accounting.receipt().terminal_diagnostic,
+            Some(diagnostic.clone())
+        );
+        assert!(
+            rx.try_iter()
+                .any(|event| matches!(event, OpenAiRealtimeEvent::Error {
+            category: OpenAiRealtimeErrorCategory::Auth, message, diagnostic: observed,
+        } if message == "reconnect_exhausted" && observed == diagnostic))
+        );
+        server.await.unwrap();
+    }
+
     /// A reconnect open failure must NOT re-enter `run_io` with the stale
     /// (closed) socket halves — it stays in the reconnect ladder. Reuses the
     /// injectable `ReconnectOpener` + in-process fixture pattern from the STT
@@ -2580,7 +3136,7 @@ mod tests {
         let (event_tx, event_rx) = crossbeam_channel::bounded(16);
         let connected = Arc::new(AtomicBool::new(true));
         let user_disconnected = Arc::new(AtomicBool::new(false));
-        let disconnected_emitted = Arc::new(AtomicBool::new(false));
+        let disconnected_emitted = Arc::new(std::sync::Mutex::new(false));
         let run_io_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let opener_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let opener: ReconnectOpener = {
@@ -2601,10 +3157,11 @@ mod tests {
             reader,
             audio_rx,
             config: test_config(),
-            event_tx,
+            event_tx: RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected: Arc::clone(&connected),
             user_disconnected: Arc::clone(&user_disconnected),
             disconnected_emitted,
+            accounting: None,
             reconnect_opener: Some(opener),
             run_io_entries: Some(Arc::clone(&run_io_entries)),
         }));
@@ -2686,7 +3243,7 @@ mod tests {
         let (event_tx, event_rx) = crossbeam_channel::bounded(32);
         let connected = Arc::new(AtomicBool::new(true));
         let user_disconnected = Arc::new(AtomicBool::new(false));
-        let disconnected_emitted = Arc::new(AtomicBool::new(false));
+        let disconnected_emitted = Arc::new(std::sync::Mutex::new(false));
         let run_io_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let opener_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (text_frames_tx, mut text_frames_rx) =
@@ -2698,7 +3255,11 @@ mod tests {
                 let opener_calls = Arc::clone(&opener_calls);
                 let text_frames_tx = text_frames_tx.clone();
                 Box::pin(async move {
-                    opener_calls.fetch_add(1, Ordering::SeqCst);
+                    if opener_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(OpenAiRealtimeConnectError::new(
+                            OpenAiRealtimeErrorCategory::Auth,
+                        ));
+                    }
                     let (url, _server) =
                         ws_fixture::spawn_server(move |mut websocket| async move {
                             let mut text_frames = Vec::new();
@@ -2745,12 +3306,10 @@ mod tests {
 
                     let socket = ws_fixture::connect_client(&url).await;
                     let (mut writer, reader) = socket.split();
-                    config
-                        .content_egress_policy
-                        .check_json(PROVIDER)
-                        .map_err(|_| OpenAiRealtimeConnectError {
+                    realtime::check_cloud_content(config.content_egress_policy, DataClass::Prompts)
+                        .map_err(|diagnostic| OpenAiRealtimeConnectError {
                             category: OpenAiRealtimeErrorCategory::Unknown,
-                            diagnostic: policy_blocked_diagnostic(),
+                            diagnostic,
                         })?;
                     let update = session_update_payload(&config).to_string();
                     writer
@@ -2764,15 +3323,17 @@ mod tests {
             })
         };
 
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
         let handle = tokio::spawn(session_task(OpenAiRealtimeSessionCtx {
             writer,
             reader,
             audio_rx,
             config: test_config(),
-            event_tx,
+            event_tx: RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected: Arc::clone(&connected),
             user_disconnected: Arc::clone(&user_disconnected),
             disconnected_emitted,
+            accounting: Some(accounting.clone()),
             reconnect_opener: Some(opener),
             run_io_entries: Some(Arc::clone(&run_io_entries)),
         }));
@@ -2785,7 +3346,19 @@ mod tests {
             OpenAiRealtimeEvent::Reconnecting { attempt, .. } => assert_eq!(attempt, 1),
             other => panic!("expected first Reconnecting, got {other:?}"),
         }
-        match recv_event(&event_rx, Duration::from_secs(3)).await {
+        match recv_event(&event_rx, Duration::from_secs(2)).await {
+            OpenAiRealtimeEvent::Error {
+                category: OpenAiRealtimeErrorCategory::Auth,
+                ..
+            } => {}
+            other => panic!("expected transient auth error, got {other:?}"),
+        }
+        assert_eq!(accounting.receipt().terminal_diagnostic, None);
+        match recv_event(&event_rx, Duration::from_secs(1)).await {
+            OpenAiRealtimeEvent::Reconnecting { attempt: 2, .. } => {}
+            other => panic!("expected second attempt, got {other:?}"),
+        }
+        match recv_event(&event_rx, Duration::from_secs(4)).await {
             OpenAiRealtimeEvent::Reconnected { resumed } => assert!(
                 !resumed,
                 "OpenAI Realtime has no resume — reconnect must report resumed=false"
@@ -2806,7 +3379,8 @@ mod tests {
             .expect("session task should exit after stop")
             .expect("session task panicked");
         assert!(!connected.load(Ordering::SeqCst));
-        assert_eq!(opener_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(opener_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(accounting.receipt().terminal_diagnostic, None);
         assert_eq!(
             run_io_entries.load(Ordering::SeqCst),
             2,
@@ -2865,7 +3439,7 @@ mod tests {
         let (event_tx, _event_rx) = crossbeam_channel::bounded(16);
         let connected = Arc::new(AtomicBool::new(false));
         let user_disconnected = Arc::new(AtomicBool::new(false));
-        let disconnected_emitted = Arc::new(AtomicBool::new(false));
+        let disconnected_emitted = Arc::new(std::sync::Mutex::new(false));
         let ready_event = OpenAiRealtimeEvent::Connected;
 
         audio_tx
@@ -2880,11 +3454,14 @@ mod tests {
                 writer: &mut writer,
                 reader: &mut reader,
                 audio_rx: &mut audio_rx,
-                event_tx: &event_tx,
+                event_tx: &RealtimeEventSender::new(event_tx, CancellationToken::new()),
                 connected: &connected,
                 user_disconnected: &user_disconnected,
                 ready_event: &ready_event,
                 disconnected_emitted: &disconnected_emitted,
+                content_egress_policy: ProviderContentEgressPolicy::allow("byok_cloud"),
+                accounting: None,
+                pending_auth: &mut None,
             }),
         )
         .await

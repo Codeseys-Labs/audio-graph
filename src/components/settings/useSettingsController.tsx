@@ -2942,7 +2942,7 @@ export function useSettingsController() {
     patch.logLevel = LOG_LEVELS.includes(raw) ? raw : "info";
     // Speaker identity (#340): the configured display name backs "This is me"
     // in the Speaker identity panel (`mark_cluster_is_self` reads it backend-
-    // side and rejects with "set your display name first" while unset). Plain
+    // side and rejects with `speaker_self_name_missing` while unset). Plain
     // text, not a secret — this is the one non-credential settings field.
     patch.selfDisplayName = settings.self_display_name ?? "";
 
@@ -3391,6 +3391,7 @@ export function useSettingsController() {
     };
 
     await saveSettings({
+      local_compute: settings?.local_compute,
       // Speaker identity (#340): `null` (not an empty string) when blank —
       // the backend's `mark_cluster_is_self` treats unset as "not configured".
       self_display_name:
@@ -3475,6 +3476,10 @@ export function useSettingsController() {
   // inline, humanized error region instead of failing silently (seed 9289 /
   // ADR-0011). A prior error is cleared on entry so a retry starts clean.
   const handleSave = async () => {
+    if (!settings) {
+      setSaveError(t("errors.providerSettingsLoading"));
+      return;
+    }
     setSaveError(null);
     fenceProviderReadiness();
     try {

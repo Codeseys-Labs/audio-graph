@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider = match args.next().as_deref() {
         Some("cpu") => ExecutionProvider::Cpu,
         Some("cuda") => ExecutionProvider::Cuda,
-        Some("metal") => ExecutionProvider::CoreMl,
+        Some("metal") => ExecutionProvider::Metal,
         _ => return Err(USAGE.into()),
     };
     let precision = match args.next().as_deref() {

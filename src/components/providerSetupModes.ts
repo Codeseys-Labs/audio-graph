@@ -273,10 +273,9 @@ const CLOUD_ASR_PROVIDER_PRIORITY = [
   "asr.aws_transcribe",
 ] as const;
 
-const LOCAL_LLM_PROVIDER_PRIORITY = [
-  "llm.local_llama",
-  "llm.mistralrs",
-] as const;
+// In-process local LLM serving is consolidated on llama.cpp; mistral.rs was
+// retired (#695) and is never selectable.
+const LOCAL_LLM_PROVIDER_PRIORITY = ["llm.local_llama"] as const;
 
 const CLOUD_LLM_PROVIDER_PRIORITY = [
   "llm.openrouter",

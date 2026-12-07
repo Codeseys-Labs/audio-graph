@@ -71,6 +71,18 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeOperation, RuntimeRetryDelayBucket, RuntimeSafeRecoveryAction, RuntimeStatusClass,
     RuntimeTransport,
 };
+use audio_graph_provider_contract::{
+    CancellationToken, DataClass, DataMovementReceipt, PrivacyMode, ProviderCapabilities,
+    ProviderContentEgressPolicy, ProviderId, RouteId, UsageReport,
+    realtime::{
+        self, RealtimeAgentProvider, RealtimeAgentSession, RealtimeEvent,
+        RealtimeSessionAccounting, RealtimeSessionRequest,
+    },
+};
+pub(crate) mod event_sender;
+use event_sender::RealtimeEventSender;
+const PROVIDER: ProviderId = ProviderId("realtime_agent.gemini_live");
+const ROUTE: RouteId = RouteId("route.realtime_agent.gemini_live");
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -443,6 +455,72 @@ impl GeminiEvent {
     }
 }
 
+impl From<GeminiEvent> for RealtimeEvent {
+    fn from(event: GeminiEvent) -> Self {
+        match event {
+            GeminiEvent::Transcription { text, is_final } => {
+                Self::InputTranscription { text, is_final }
+            }
+            GeminiEvent::ModelResponse { text } => Self::ModelResponse { text },
+            GeminiEvent::OutputTranscription { text } => Self::OutputTranscription { text },
+            GeminiEvent::AudioChunk {
+                data_base64,
+                sample_rate,
+            } => Self::Audio {
+                data_base64,
+                sample_rate,
+            },
+            GeminiEvent::TurnComplete { usage } => Self::TurnComplete {
+                usage: usage.as_ref().map(Into::into),
+            },
+            GeminiEvent::Error { diagnostic, .. } => Self::Diagnostic(diagnostic),
+            GeminiEvent::Connected => Self::Connected,
+            GeminiEvent::Disconnected => Self::Disconnected,
+            GeminiEvent::Reconnecting {
+                attempt,
+                backoff_secs,
+            } => Self::Reconnecting {
+                attempt,
+                backoff_secs,
+            },
+            GeminiEvent::Reconnected { resumed } => Self::Reconnected { resumed },
+            GeminiEvent::Interrupted => Self::Interrupted,
+            GeminiEvent::GenerationComplete => Self::GenerationComplete,
+        }
+    }
+}
+
+impl From<&UsageMetadata> for UsageReport {
+    fn from(usage: &UsageMetadata) -> Self {
+        Self {
+            input_tokens: usage.prompt_token_count.map(u64::from),
+            output_tokens: usage.response_token_count.map(u64::from),
+            total_tokens: usage.total_token_count.map(u64::from),
+            cache_read_tokens: usage.cached_content_token_count.map(u64::from),
+            ..Self::default()
+        }
+    }
+}
+
+/// Usage metadata reports cumulative socket totals. Omitted counters do not
+/// reset their baseline; repeated or regressed snapshots add no usage.
+fn usage_delta(previous: &mut UsageReport, current: UsageReport) -> UsageReport {
+    fn delta(previous: &mut Option<u64>, current: Option<u64>) -> Option<u64> {
+        current.map(|value| {
+            let old = previous.unwrap_or_default();
+            *previous = Some(old.max(value));
+            value.saturating_sub(old)
+        })
+    }
+    UsageReport {
+        input_tokens: delta(&mut previous.input_tokens, current.input_tokens),
+        output_tokens: delta(&mut previous.output_tokens, current.output_tokens),
+        total_tokens: delta(&mut previous.total_tokens, current.total_tokens),
+        cache_read_tokens: delta(&mut previous.cache_read_tokens, current.cache_read_tokens),
+        ..UsageReport::default()
+    }
+}
+
 /// Token usage metadata parsed from a Gemini Live server message.
 ///
 /// Mirrors the `usageMetadata` block documented at
@@ -544,7 +622,7 @@ pub struct GeminiConfig {
     /// back to [`DEFAULT_GEMINI_VOICE`].
     pub voice_name: String,
     /// Runtime privacy guard for session audio egress.
-    pub content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    pub content_egress_policy: ProviderContentEgressPolicy,
 }
 
 impl std::fmt::Debug for GeminiConfig {
@@ -568,9 +646,7 @@ impl GeminiConfig {
             model: model.into(),
             response_modality: ResponseModality::Text,
             voice_name: DEFAULT_GEMINI_VOICE.to_string(),
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::block(
-                EXPLICIT_POLICY_REQUIRED,
-            ),
+            content_egress_policy: ProviderContentEgressPolicy::block(EXPLICIT_POLICY_REQUIRED),
         }
     }
 
@@ -592,10 +668,52 @@ impl GeminiConfig {
             model: model.into(),
             response_modality: ResponseModality::Audio,
             voice_name,
-            content_egress_policy: crate::asr::ProviderContentEgressPolicy::block(
-                EXPLICIT_POLICY_REQUIRED,
-            ),
+            content_egress_policy: ProviderContentEgressPolicy::block(EXPLICIT_POLICY_REQUIRED),
         }
+    }
+
+    pub fn open(&self) -> Result<GeminiLiveClient, crate::error::AppError> {
+        validate_auth_configuration(&self.auth)?;
+        let request = RealtimeSessionRequest::authorize_cloud(
+            PROVIDER,
+            ROUTE,
+            crate::provider_registry::descriptor_by_id(PROVIDER.0).ui_selectable,
+            if self.content_egress_policy.privacy_mode() == "byok_cloud" {
+                PrivacyMode::ByokCloud
+            } else {
+                PrivacyMode::LocalOnly
+            },
+            self.content_egress_policy,
+        )?;
+        self.open_session(request, CancellationToken::new())
+            .map_err(Into::into)
+    }
+}
+
+impl RealtimeAgentProvider for GeminiConfig {
+    type Session = GeminiLiveClient;
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        realtime::cloud_capabilities(PROVIDER)
+    }
+
+    fn open_session(
+        &self,
+        request: RealtimeSessionRequest,
+        cancel: CancellationToken,
+    ) -> Result<Self::Session, RuntimeDiagnostic> {
+        request.check_cloud(PROVIDER, ROUTE)?;
+        if !crate::provider_registry::descriptor_by_id(PROVIDER.0).ui_selectable {
+            return Err(realtime::policy_blocked());
+        }
+        realtime::check_cloud_content(self.content_egress_policy, DataClass::Prompts)?;
+        validate_auth_configuration(&self.auth).map_err(|err| match err {
+            crate::error::AppError::RuntimeDiagnostic(diagnostic) => diagnostic,
+            _ => realtime::operation_failed(),
+        })?;
+        let mut client = GeminiLiveClient::new(self.clone());
+        client.connect_authorized(request, cancel, async |config| open_ws(config, None).await)?;
+        Ok(client)
     }
 }
 
@@ -649,6 +767,8 @@ type WsReader = futures_util::stream::SplitStream<
 /// model used by `commands.rs` where worker threads run in `std::thread`.
 pub struct GeminiLiveClient {
     config: GeminiConfig,
+    cancel: CancellationToken,
+    accounting: Option<RealtimeSessionAccounting>,
     /// crossbeam event channel — writer side (background reader task pushes here).
     event_tx: crossbeam_channel::Sender<GeminiEvent>,
     /// crossbeam event channel — reader side (command layer clones this).
@@ -689,6 +809,8 @@ impl GeminiLiveClient {
         let (event_tx, event_rx) = crossbeam_channel::bounded(128);
         Self {
             config,
+            cancel: CancellationToken::new(),
+            accounting: None,
             event_tx,
             event_rx,
             connected: Arc::new(AtomicBool::new(false)),
@@ -704,21 +826,22 @@ impl GeminiLiveClient {
     // Connect
     // ------------------------------------------------------------------
 
-    /// Connect to the Gemini Live API.
-    ///
-    /// Blocks the caller until the WebSocket is open and `setupComplete` has
-    /// been received, then spawns a background session task on an internal
-    /// tokio runtime. The session task handles audio writing, server message
-    /// reading, and automatic reconnection with exponential backoff if the
-    /// WebSocket drops mid-session (see `session_task` in this module).
-    /// Issue #145: `connect` returns a closed [`AppError`] (typed
-    /// `RuntimeDiagnostic` variant) — never a raw provider or transport
-    /// string. The command layer forwards it to the frontend, which routes
-    /// it through `runtimeDiagnosticPresentation` for localized copy.
-    pub fn connect(&mut self) -> Result<(), crate::error::AppError> {
-        // Validate auth configuration before proceeding. Issue #145: closed
-        // `invalid_configuration` diagnostic, no prose.
-        validate_auth_configuration(&self.config.auth)?;
+    /// Open the admitted native session and start the WebSocket worker.
+    fn connect_authorized(
+        &mut self,
+        request: RealtimeSessionRequest,
+        cancel: CancellationToken,
+        open: impl std::ops::AsyncFnOnce(
+            &GeminiConfig,
+        ) -> Result<(WsWriter, WsReader), GeminiConnectError>,
+    ) -> Result<(), RuntimeDiagnostic> {
+        if cancel.is_cancelled() {
+            return Err(realtime::cancelled());
+        }
+        self.cancel = cancel.child_token();
+        let session_cancel = self.cancel.clone();
+        let accounting = RealtimeSessionAccounting::new(&request);
+        let task_accounting = accounting.clone();
 
         // Build a dedicated single-threaded tokio runtime for the WebSocket.
         // Issue #145: unclassified native failure → closed `internal`
@@ -728,13 +851,7 @@ impl GeminiLiveClient {
             .enable_all()
             .thread_name("gemini-ws-rt")
             .build()
-            .map_err(|e| {
-                crate::error::AppError::from_unclassified_runtime_error(
-                    &e,
-                    RuntimeDiagnosticContext::new(RuntimeOperation::RealtimeConversation)
-                        .with_transport(RuntimeTransport::Native),
-                )
-            })?;
+            .map_err(|_| realtime::operation_failed())?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -757,15 +874,14 @@ impl GeminiLiveClient {
         let (audio_tx, session_handle) = rt.block_on(async move {
             // No handle on the very first connect — request resumption so
             // the server will start sending `sessionResumptionUpdate` frames.
-            let (writer, reader) = open_ws(&config, None).await.map_err(|e| {
-                // Issue #145: log only the closed category; the connect
-                // error's raw source never crossed this boundary (it was
-                // dropped inside `open_ws`). Return the closed diagnostic
-                // envelope so the command layer / frontend classify
-                // structurally.
-                log::warn!("Gemini Live: connect failed ({:?})", e.category);
-                crate::error::AppError::from(e.diagnostic)
-            })?;
+            let (writer, reader) = tokio::select! {
+                biased;
+                _ = session_cancel.cancelled() => return Err(realtime::cancelled()),
+                result = open(&config) => result.map_err(|e| {
+                    log::warn!("Gemini Live: connect failed ({:?})", e.category);
+                    e.diagnostic
+                })?,
+            };
 
             log::info!("Gemini Live: setup complete");
             connected.store(true, Ordering::SeqCst);
@@ -777,23 +893,30 @@ impl GeminiLiveClient {
 
             // Spawn the session task, which owns both halves of the socket
             // and handles reconnects (including full setup-handshake replay).
-            let session_handle = tokio::spawn(session_task(
-                writer,
-                reader,
-                arx,
-                config,
-                event_tx,
-                connected,
-                user_disconnected,
-                resumption_handle,
-            ));
+            let session_handle = tokio::spawn(async move {
+                let events = RealtimeEventSender::new(event_tx.clone(), session_cancel.clone());
+                tokio::select! {
+                    biased;
+                    _ = session_cancel.cancelled() => {},
+                    _ = session_task(writer, reader, arx, config, events,
+                        connected.clone(), user_disconnected.clone(), resumption_handle,
+                        Some(&task_accounting), open_ws, backoff_for_attempt) => {},
+                }
+                if session_cancel.is_cancelled() {
+                    connected.store(false, Ordering::SeqCst);
+                    user_disconnected.store(true, Ordering::SeqCst);
+                    let _ = event_tx.try_send(GeminiEvent::Disconnected);
+                    task_accounting.record_terminal(realtime::cancelled());
+                }
+            });
 
-            Ok::<_, crate::error::AppError>((atx, session_handle))
+            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
         })?;
 
         self.audio_tx = Some(audio_tx);
         self._session_handle = Some(session_handle);
         self.rt = Some(rt);
+        self.accounting = Some(accounting);
 
         Ok(())
     }
@@ -817,23 +940,19 @@ impl GeminiLiveClient {
     /// Callers never see a spurious "Not connected" error for a transient
     /// network hiccup. Note: the receiving model is a fresh instance, so any
     /// in-flight turn from the old socket is lost (see module-level docs).
-    pub fn send_audio(&self, audio: &[f32]) -> Result<(), String> {
-        if self.user_disconnected.load(Ordering::SeqCst) {
-            return Err("Gemini client has been disconnected".to_string());
+    pub fn send_audio(&self, audio: &[f32]) -> Result<(), RuntimeDiagnostic> {
+        if self.cancel.is_cancelled() || self.user_disconnected.load(Ordering::SeqCst) {
+            return Err(realtime::cancelled());
         }
-
         if audio.is_empty() {
             return Ok(());
         }
-
-        self.config
-            .content_egress_policy
-            .check_audio("gemini.live")?;
+        realtime::check_cloud_content(self.config.content_egress_policy, DataClass::AudioStream)?;
 
         let tx = self
             .audio_tx
             .as_ref()
-            .ok_or_else(|| "Audio channel not initialized".to_string())?;
+            .ok_or_else(realtime::operation_failed)?;
 
         // f32 → i16 LE PCM → base64
         let pcm_bytes = f32_to_i16_le_bytes(audio);
@@ -856,9 +975,7 @@ impl GeminiLiveClient {
                 }
                 Ok(())
             }
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                Err("Audio channel closed".to_string())
-            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => Err(realtime::operation_failed()),
         }
     }
 
@@ -872,23 +989,22 @@ impl GeminiLiveClient {
     /// makes the explicit FSM-driven boundary deterministic. Best-effort, like
     /// [`Self::send_audio`]: a full queue drops the signal (the next turn's VAD
     /// still ends it); a closed channel is a real error.
-    pub fn end_user_turn(&self) -> Result<(), String> {
-        if self.user_disconnected.load(Ordering::SeqCst) {
-            return Err("Gemini client has been disconnected".to_string());
+    pub fn end_user_turn(&self) -> Result<(), RuntimeDiagnostic> {
+        if self.cancel.is_cancelled() || self.user_disconnected.load(Ordering::SeqCst) {
+            return Err(realtime::cancelled());
         }
+        realtime::check_cloud_content(self.config.content_egress_policy, DataClass::AudioStream)?;
         let tx = self
             .audio_tx
             .as_ref()
-            .ok_or_else(|| "Audio channel not initialized".to_string())?;
+            .ok_or_else(realtime::operation_failed)?;
         match tx.try_send(AudioCmd::EndTurn) {
             Ok(()) => Ok(()),
             Err(tokio_mpsc::error::TrySendError::Full(_)) => {
                 log::warn!("Gemini: end_user_turn dropped (outbound queue full)");
                 Ok(())
             }
-            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                Err("Audio channel closed".to_string())
-            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => Err(realtime::operation_failed()),
         }
     }
 
@@ -927,21 +1043,62 @@ impl GeminiLiveClient {
 
         // Mark this teardown as user-initiated so the session task does not
         // try to reconnect after the close frame is observed.
-        self.user_disconnected.store(true, Ordering::SeqCst);
+        if self.user_disconnected.swap(true, Ordering::SeqCst) {
+            return;
+        }
 
         // Signal not connected first (stops send_audio calls).
         self.connected.store(false, Ordering::SeqCst);
 
         // Tell the writer task to send audioStreamEnd + close.
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.try_send(AudioCmd::Stop);
+        if let Some(tx) = &self.audio_tx
+            && tx.try_send(AudioCmd::Stop).is_err()
+        {
+            self.cancel.cancel();
         }
 
-        let _ = self.event_tx.send(GeminiEvent::Disconnected);
+        let _ = self.event_tx.try_send(GeminiEvent::Disconnected);
 
         // The runtime and task handles are cleaned up on Drop. We don't
         // block here because disconnect() is called from a Mutex guard in
         // stop_gemini and we want to avoid deadlock with the rt shutdown.
+    }
+}
+
+impl RealtimeAgentSession for GeminiLiveClient {
+    fn push_audio(&self, samples: &[f32]) -> Result<(), RuntimeDiagnostic> {
+        self.send_audio(samples)
+    }
+
+    fn end_turn(&self) -> Result<(), RuntimeDiagnostic> {
+        self.end_user_turn()
+    }
+
+    fn try_event(&self) -> Option<RealtimeEvent> {
+        self.event_rx.try_recv().ok().map(Into::into)
+    }
+
+    fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
+        if !self.cancel.is_cancelled() {
+            self.disconnect();
+        }
+        if let (Some(rt), Some(handle)) = (self.rt.as_ref(), self._session_handle.take()) {
+            let result = event_sender::finish_worker(
+                rt,
+                handle,
+                &self.event_tx,
+                &self.event_rx,
+                self.cancel.clone(),
+                |event| matches!(event, GeminiEvent::Disconnected),
+            );
+            if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
+                accounting.record_terminal(diagnostic);
+            }
+        }
+        self.accounting
+            .as_ref()
+            .map(RealtimeSessionAccounting::receipt)
+            .ok_or_else(realtime::operation_failed)
     }
 }
 
@@ -957,6 +1114,7 @@ impl Drop for GeminiLiveClient {
             let _ = tx.try_send(AudioCmd::Stop);
         }
         self.audio_tx = None;
+        self.cancel.cancel();
 
         // Shut down the tokio runtime (this joins background tasks).
         if let Some(rt) = self.rt.take() {
@@ -1387,10 +1545,28 @@ async fn connect_gemini_ws(
     Ok(ws_stream.split())
 }
 
+/// Vertex credentials come from the machine (application default credentials
+/// or a service-account file), not from the app's store. The read-only install
+/// mode takes credentials through its own reader only, so it refuses the
+/// Vertex route before any credential is looked for.
+fn vertex_allowed(read_install: bool) -> Result<(), GeminiConnectError> {
+    if read_install {
+        Err(GeminiConnectError::auth_configuration())
+    } else {
+        Ok(())
+    }
+}
+
 async fn open_ws(
     config: &GeminiConfig,
     resumption_handle: Option<&str>,
 ) -> Result<(WsWriter, WsReader), GeminiConnectError> {
+    realtime::check_cloud_content(config.content_egress_policy, DataClass::Prompts).map_err(
+        |diagnostic| GeminiConnectError {
+            category: GeminiErrorCategory::Unknown,
+            diagnostic,
+        },
+    )?;
     // ── Open WebSocket ─────────────────────────────────────────────────
     let (mut writer, reader) = match &config.auth {
         crate::settings::GeminiAuthMode::ApiKey { api_key } => {
@@ -1417,6 +1593,7 @@ async fn open_ws(
             location,
             service_account_path,
         } => {
+            vertex_allowed(crate::storage_roots::read_install_mode())?;
             let scopes = &["https://www.googleapis.com/auth/cloud-platform"];
             let token = if let Some(sa_path) = service_account_path.as_deref().map(str::trim)
                 && !sa_path.is_empty()
@@ -1466,6 +1643,12 @@ async fn open_ws(
     };
 
     // ── Send setup message ─────────────────────────────────────────────
+    realtime::check_cloud_content(config.content_egress_policy, DataClass::Prompts).map_err(
+        |diagnostic| GeminiConnectError {
+            category: GeminiErrorCategory::Unknown,
+            diagnostic,
+        },
+    )?;
     let setup_msg = build_setup_message(config, resumption_handle);
     writer
         .send(Message::Text(setup_msg.to_string().into()))
@@ -1572,10 +1755,16 @@ async fn session_task(
     initial_reader: WsReader,
     mut audio_rx: tokio_mpsc::Receiver<AudioCmd>,
     config: GeminiConfig,
-    event_tx: crossbeam_channel::Sender<GeminiEvent>,
+    event_tx: RealtimeEventSender<GeminiEvent>,
     connected: Arc<AtomicBool>,
     user_disconnected: Arc<AtomicBool>,
     resumption_handle: Arc<std::sync::Mutex<Option<String>>>,
+    accounting: Option<&RealtimeSessionAccounting>,
+    reconnect_open: impl AsyncFn(
+        &GeminiConfig,
+        Option<&str>,
+    ) -> Result<(WsWriter, WsReader), GeminiConnectError>,
+    retry_backoff: impl Fn(u32) -> Option<u64>,
 ) {
     let mut writer = initial_writer;
     let mut reader = initial_reader;
@@ -1593,12 +1782,25 @@ async fn session_task(
             &resumption_handle,
             &user_disconnected,
             config.content_egress_policy,
+            accounting,
         )
         .await;
+        if event_tx.is_cancelled() {
+            break;
+        }
 
         // Any fresh disconnect resets the "connected" flag so the rest of
         // the app knows we're recovering. `send_audio` tolerates this.
         connected.store(false, Ordering::SeqCst);
+
+        let mut pending_auth = match &disconnect {
+            DisconnectKind::ServerClose {
+                category:
+                    Some(category @ (GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired)),
+                diagnostic,
+            } => Some((category.clone(), diagnostic.clone())),
+            _ => None,
+        };
 
         match disconnect {
             DisconnectKind::UserRequested | DisconnectKind::WriterEnded => {
@@ -1620,96 +1822,116 @@ async fn session_task(
                 log::warn!("Gemini session: disconnected — {disconnect:?}");
                 let _ = event_tx.send(GeminiEvent::Disconnected);
 
-                reconnect_attempts += 1;
-                let Some(backoff) = backoff_for_attempt(reconnect_attempts) else {
-                    // Budget exhausted — surface a closed fatal error and stop.
-                    // Issue #145: the event `message` is a stable site token,
-                    // and the diagnostic envelope carries the closed
-                    // classification; no reconnect prose crosses.
-                    log::warn!(
-                        "Gemini session: reconnect budget exhausted ({reconnect_attempts} attempts)"
-                    );
-                    let _ = event_tx.send(GeminiEvent::error(
-                        GeminiErrorSite::ReconnectExhausted,
-                        GeminiErrorCategory::Network,
-                        GeminiErrorCategory::Network.runtime_diagnostic(),
-                    ));
-                    break;
-                };
-
-                log::info!(
-                    "Gemini session: reconnecting (attempt {reconnect_attempts}, backoff {backoff}s)"
-                );
-                let _ = event_tx.send(GeminiEvent::Reconnecting {
-                    attempt: reconnect_attempts,
-                    backoff_secs: backoff,
-                });
-
-                // Sleep for the backoff window, but bail out early if the
-                // user cancels during the wait.
-                let sleep = tokio::time::sleep(Duration::from_secs(backoff));
-                tokio::pin!(sleep);
                 loop {
-                    tokio::select! {
-                        _ = &mut sleep => break,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            if user_disconnected.load(Ordering::SeqCst) {
-                                log::info!("Gemini session: user cancelled during backoff");
-                                let _ = event_tx.send(GeminiEvent::Disconnected);
-                                return;
+                    reconnect_attempts += 1;
+                    let Some(backoff) = retry_backoff(reconnect_attempts) else {
+                        // Budget exhausted — surface a closed fatal error and stop.
+                        // Issue #145: the event `message` is a stable site token,
+                        // and the diagnostic envelope carries the closed
+                        // classification; no reconnect prose crosses.
+                        log::warn!(
+                            "Gemini session: reconnect budget exhausted ({reconnect_attempts} attempts)"
+                        );
+                        let (category, diagnostic) = pending_auth.take().unwrap_or_else(|| {
+                            (
+                                GeminiErrorCategory::Network,
+                                GeminiErrorCategory::Network.runtime_diagnostic(),
+                            )
+                        });
+                        if let Some(accounting) = accounting {
+                            accounting.record_terminal(diagnostic.clone());
+                        }
+                        let _ = event_tx.send(GeminiEvent::error(
+                            GeminiErrorSite::ReconnectExhausted,
+                            category,
+                            diagnostic,
+                        ));
+                        return;
+                    };
+
+                    log::info!(
+                        "Gemini session: reconnecting (attempt {reconnect_attempts}, backoff {backoff}s)"
+                    );
+                    let _ = event_tx.send(GeminiEvent::Reconnecting {
+                        attempt: reconnect_attempts,
+                        backoff_secs: backoff,
+                    });
+
+                    // Sleep for the backoff window, but bail out early if the
+                    // user cancels during the wait.
+                    let sleep = tokio::time::sleep(Duration::from_secs(backoff));
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                if user_disconnected.load(Ordering::SeqCst) {
+                                    log::info!("Gemini session: user cancelled during backoff");
+                                    let _ = event_tx.send(GeminiEvent::Disconnected);
+                                    return;
+                                }
                             }
                         }
                     }
-                }
 
-                // Snapshot the latest resumption handle under lock, then
-                // drop the guard before awaiting the (potentially slow)
-                // reconnect — the reader side may need to grab the same
-                // mutex if a `sessionResumptionUpdate` arrives mid-flight
-                // on a future socket.
-                let handle_snapshot = resumption_handle.lock().ok().and_then(|g| g.clone());
-                if handle_snapshot.is_some() {
-                    log::info!("Gemini session: reconnecting with resumption handle");
-                } else {
-                    log::info!(
-                        "Gemini session: reconnecting without resumption handle (new session)"
-                    );
-                }
-
-                // Attempt the reconnect. Unlike Deepgram, this also replays
-                // the `BidiGenerateContentSetup` frame and waits for a fresh
-                // `setupComplete` — all hidden inside `open_ws`. If a
-                // resumption handle is available, it is sent in the setup
-                // payload so the server restores the prior session state.
-                let resumed = handle_snapshot.is_some();
-                match open_ws(&config, handle_snapshot.as_deref()).await {
-                    Ok((new_writer, new_reader)) => {
-                        writer = new_writer;
-                        reader = new_reader;
-                        connected.store(true, Ordering::SeqCst);
+                    // Snapshot the latest resumption handle under lock, then
+                    // drop the guard before awaiting the (potentially slow)
+                    // reconnect — the reader side may need to grab the same
+                    // mutex if a `sessionResumptionUpdate` arrives mid-flight
+                    // on a future socket.
+                    let handle_snapshot = resumption_handle.lock().ok().and_then(|g| g.clone());
+                    if handle_snapshot.is_some() {
+                        log::info!("Gemini session: reconnecting with resumption handle");
+                    } else {
                         log::info!(
-                            "Gemini session: reconnected on attempt {reconnect_attempts} (resumed={resumed})"
+                            "Gemini session: reconnecting without resumption handle (new session)"
                         );
-                        let _ = event_tx.send(GeminiEvent::Reconnected { resumed });
-                        reconnect_attempts = 0;
-                        // Loop around to resume run_io with the new halves.
                     }
-                    Err(e) => {
-                        // Issue #145: log + emit only the closed category and
-                        // diagnostic envelope; the event `message` is a
-                        // stable site token, never the connect error text.
-                        log::warn!(
-                            "Gemini session: reconnect attempt {reconnect_attempts} failed ({:?})",
-                            e.category,
-                        );
-                        let _ = event_tx.send(GeminiEvent::error(
-                            GeminiErrorSite::ReconnectFailed,
-                            e.category.clone(),
-                            e.diagnostic.clone(),
-                        ));
-                        // Skip run_io next iteration — just try the next
-                        // backoff step directly.
-                        continue;
+
+                    // Attempt the reconnect. Unlike Deepgram, this also replays
+                    // the `BidiGenerateContentSetup` frame and waits for a fresh
+                    // `setupComplete` — all hidden inside `open_ws`. If a
+                    // resumption handle is available, it is sent in the setup
+                    // payload so the server restores the prior session state.
+                    let resumed = handle_snapshot.is_some();
+                    if user_disconnected.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match reconnect_open(&config, handle_snapshot.as_deref()).await {
+                        Ok((new_writer, new_reader)) => {
+                            writer = new_writer;
+                            reader = new_reader;
+                            connected.store(true, Ordering::SeqCst);
+                            log::info!(
+                                "Gemini session: reconnected on attempt {reconnect_attempts} (resumed={resumed})"
+                            );
+                            let _ = event_tx.send(GeminiEvent::Reconnected { resumed });
+                            reconnect_attempts = 0;
+                            break;
+                        }
+                        Err(e) => {
+                            // Issue #145: log + emit only the closed category and
+                            // diagnostic envelope; the event `message` is a
+                            // stable site token, never the connect error text.
+                            log::warn!(
+                                "Gemini session: reconnect attempt {reconnect_attempts} failed ({:?})",
+                                e.category,
+                            );
+                            if matches!(
+                                e.category,
+                                GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired
+                            ) {
+                                pending_auth = Some((e.category.clone(), e.diagnostic.clone()));
+                            }
+                            let _ = event_tx.send(GeminiEvent::error(
+                                GeminiErrorSite::ReconnectFailed,
+                                e.category.clone(),
+                                e.diagnostic.clone(),
+                            ));
+                            // Skip run_io next iteration — just try the next
+                            // backoff step directly.
+                            continue;
+                        }
                     }
                 }
             }
@@ -1730,12 +1952,17 @@ async fn run_io(
     writer: &mut WsWriter,
     reader: &mut WsReader,
     audio_rx: &mut tokio_mpsc::Receiver<AudioCmd>,
-    event_tx: &crossbeam_channel::Sender<GeminiEvent>,
+    event_tx: &RealtimeEventSender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
     user_disconnected: &Arc<AtomicBool>,
-    content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    content_egress_policy: ProviderContentEgressPolicy,
+    accounting: Option<&RealtimeSessionAccounting>,
 ) -> DisconnectKind {
+    let mut usage_baseline = UsageReport::default();
     loop {
+        if event_tx.is_cancelled() {
+            return DisconnectKind::UserRequested;
+        }
         tokio::select! {
             // Writer side: audio command from the caller.
             cmd = audio_rx.recv() => {
@@ -1750,7 +1977,7 @@ async fn run_io(
                         // payload). We drop the frame WITHOUT tearing down the
                         // socket — a blocked policy is a steady-state condition,
                         // not a transport failure to reconnect around.
-                        if content_egress_policy.check_audio("gemini.live").is_err() {
+                        if realtime::check_cloud_content(content_egress_policy, DataClass::AudioStream).is_err() {
                             continue;
                         }
                         let payload = json!({
@@ -1776,6 +2003,9 @@ async fn run_io(
                         }
                     }
                     Some(AudioCmd::EndTurn) => {
+                        if realtime::check_cloud_content(content_egress_policy, DataClass::AudioStream).is_err() {
+                            continue;
+                        }
                         // Per-turn end-of-user-input (B18): send audioStreamEnd
                         // so the model starts generating, but KEEP the socket
                         // open for the assistant reply + the next turn.
@@ -1818,7 +2048,7 @@ async fn run_io(
 
                 match result {
                     Ok(Message::Text(text)) => {
-                        handle_server_message(&text, event_tx, resumption_handle);
+                        handle_server_message_accounted(&text, event_tx, resumption_handle, accounting, &mut usage_baseline);
                     }
                     Ok(Message::Close(frame)) => {
                         if user_disconnected.load(Ordering::SeqCst) {
@@ -1842,14 +2072,15 @@ async fn run_io(
                         match category {
                             Some(category) => {
                                 log::warn!("Gemini: server closed connection ({category:?})");
+                                let diagnostic = close_frame_diagnostic(&category);
                                 let _ = event_tx.send(GeminiEvent::error(
                                     GeminiErrorSite::ServerClose,
                                     category.clone(),
-                                    close_frame_diagnostic(&category),
+                                    diagnostic.clone(),
                                 ));
                                 return DisconnectKind::ServerClose {
                                     category: Some(category),
-                                    diagnostic: GeminiErrorCategory::Network.runtime_diagnostic(),
+                                    diagnostic,
                                 };
                             }
                             None => {
@@ -1893,10 +2124,27 @@ async fn run_io(
 }
 
 /// Parse a single server JSON message and emit appropriate events.
+#[cfg(test)]
 fn handle_server_message(
     text: &str,
     tx: &crossbeam_channel::Sender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
+) {
+    handle_server_message_accounted(
+        text,
+        &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
+        resumption_handle,
+        None,
+        &mut UsageReport::default(),
+    );
+}
+
+fn handle_server_message_accounted(
+    text: &str,
+    tx: &RealtimeEventSender<GeminiEvent>,
+    resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
+    accounting: Option<&RealtimeSessionAccounting>,
+    usage_baseline: &mut UsageReport,
 ) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1921,6 +2169,9 @@ fn handle_server_message(
     let usage = parsed
         .get("usageMetadata")
         .and_then(|v| serde_json::from_value::<UsageMetadata>(v.clone()).ok());
+    if let (Some(accounting), Some(usage)) = (accounting, usage.as_ref()) {
+        accounting.record_usage(&usage_delta(usage_baseline, usage.into()));
+    }
 
     // ── serverContent envelope ──────────────────────────────────────────
     if let Some(server_content) = parsed.get("serverContent") {
@@ -2138,7 +2389,7 @@ mod tests {
             },
             "model",
         );
-        config.content_egress_policy = crate::asr::ProviderContentEgressPolicy::block("local_only");
+        config.content_egress_policy = ProviderContentEgressPolicy::block("local_only");
         config
     }
 
@@ -2149,8 +2400,310 @@ mod tests {
             },
             "model",
         );
-        config.content_egress_policy = crate::asr::ProviderContentEgressPolicy::allow();
+        config.content_egress_policy = ProviderContentEgressPolicy::allow("byok_cloud");
         config
+    }
+
+    fn authorized_request() -> RealtimeSessionRequest {
+        RealtimeSessionRequest::authorize_cloud(
+            PROVIDER,
+            ROUTE,
+            true,
+            PrivacyMode::ByokCloud,
+            ProviderContentEgressPolicy::allow("byok_cloud"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn realtime_cumulative_usage_counts_each_counter_once_per_socket() {
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
+        let resumption = Arc::new(std::sync::Mutex::new(None));
+        let mut baseline = UsageReport::default();
+        for frame in [
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":5,"responseTokenCount":3,"totalTokenCount":8,"cachedContentTokenCount":2}}"#,
+            r#"{"usageMetadata":{"promptTokenCount":5,"responseTokenCount":3,"totalTokenCount":8,"cachedContentTokenCount":2}}"#,
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":9,"totalTokenCount":15}}"#,
+            r#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":7,"totalTokenCount":17,"cachedContentTokenCount":4}}"#,
+        ] {
+            handle_server_message_accounted(
+                frame,
+                &tx,
+                &resumption,
+                Some(&accounting),
+                &mut baseline,
+            );
+        }
+        assert_eq!(
+            accounting.receipt().usage,
+            UsageReport {
+                input_tokens: Some(10),
+                output_tokens: Some(7),
+                total_tokens: Some(17),
+                cache_read_tokens: Some(4),
+                ..Default::default()
+            }
+        );
+        // A new socket has its own cumulative counting session.
+        handle_server_message_accounted(
+            r#"{"usageMetadata":{"promptTokenCount":2,"responseTokenCount":1,"totalTokenCount":3,"cachedContentTokenCount":1}}"#,
+            &tx,
+            &resumption,
+            Some(&accounting),
+            &mut UsageReport::default(),
+        );
+        assert_eq!(
+            accounting.receipt().usage,
+            UsageReport {
+                input_tokens: Some(12),
+                output_tokens: Some(8),
+                total_tokens: Some(20),
+                cache_read_tokens: Some(5),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_reconnect_auth_failures_are_pending_until_recovery() {
+        realtime_reconnect_auth_failures(true).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_reconnect_exhaustion_preserves_auth_cause() {
+        realtime_reconnect_auth_failures(false).await;
+    }
+
+    async fn realtime_reconnect_auth_failures(recovers: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(Message::Close(Some(tungstenite::protocol::CloseFrame {
+                    code: tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    reason: "invalid api key".into(),
+                })))
+                .await
+                .unwrap();
+            if !recovers {
+                return;
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (writer, reader) = socket.split();
+        let (audio_tx, audio_rx) = tokio_mpsc::channel(8);
+        let (event_tx, event_rx) = crossbeam_channel::bounded(16);
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let reconnect = async |_: &GeminiConfig, _: Option<&str>| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(GeminiConnectError::new(GeminiErrorCategory::Auth));
+            }
+            if !recovers {
+                return Err(GeminiConnectError::new(GeminiErrorCategory::Network));
+            }
+            let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            Ok(socket.split())
+        };
+        let task = session_task(
+            writer,
+            reader,
+            audio_rx,
+            allowed_gemini_config(),
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::Mutex::new(None)),
+            Some(&accounting),
+            reconnect,
+            |attempt| (attempt <= 2).then_some(1),
+        );
+        let observe = async {
+            let mut auth_errors = 0;
+            loop {
+                match recv_event(&event_rx, Duration::from_secs(4)).await {
+                    GeminiEvent::Error {
+                        category: GeminiErrorCategory::Auth,
+                        message,
+                        diagnostic,
+                    } => {
+                        if message == "reconnect_exhausted" {
+                            assert!(!recovers);
+                            assert_eq!(diagnostic, GeminiErrorCategory::Auth.runtime_diagnostic());
+                            break;
+                        }
+                        auth_errors += 1;
+                        assert_eq!(accounting.receipt().terminal_diagnostic, None);
+                    }
+                    GeminiEvent::Reconnected { .. } => {
+                        assert!(recovers);
+                        audio_tx.send(AudioCmd::Stop).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(auth_errors, 2);
+        };
+        tokio::join!(task, observe);
+        assert_eq!(
+            accounting.receipt().terminal_diagnostic,
+            (!recovers).then(|| GeminiErrorCategory::Auth.runtime_diagnostic())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn realtime_blocked_policy_precedes_auth_and_socket() {
+        let mut config = blocked_gemini_config();
+        config.auth = crate::settings::GeminiAuthMode::ApiKey {
+            api_key: "invalid\nheader".into(),
+        };
+        let error = open_ws(&config, None)
+            .await
+            .expect_err("blocked before header or socket");
+        assert_eq!(error.diagnostic, realtime::policy_blocked());
+        assert_eq!(
+            config
+                .open_session(authorized_request(), CancellationToken::new())
+                .err(),
+            Some(realtime::policy_blocked())
+        );
+    }
+
+    #[test]
+    fn realtime_cancellation_interrupts_open() {
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (started, observed) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let mut client = GeminiLiveClient::new(allowed_gemini_config());
+            client.connect_authorized(authorized_request(), token, async |_| {
+                started.send(()).unwrap();
+                std::future::pending().await
+            })
+        });
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        cancel.cancel();
+        assert_eq!(worker.join().unwrap(), Err(realtime::cancelled()));
+    }
+
+    #[tokio::test]
+    async fn realtime_cancelled_session_returns_content_free_receipt() {
+        realtime_backpressured_session(true).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_finish_reaches_stop_with_full_event_queue() {
+        realtime_backpressured_session(false).await;
+    }
+
+    async fn realtime_backpressured_session(cancelled: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.send(Message::Text(json!({
+                "serverContent": {"turnComplete": true, "modelTurn": {"parts": [{"text":"private-transcript"}]}},
+                "usageMetadata": {"promptTokenCount": 5, "responseTokenCount": 3, "totalTokenCount": 8}
+            }).to_string().into())).await.unwrap();
+            let frame = Message::Text(
+                json!({"serverContent":{"modelTurn":{"parts":[{"text":"queued"}]}}})
+                    .to_string()
+                    .into(),
+            );
+            for _ in 0..300 {
+                if socket.send(frame.clone()).await.is_err() {
+                    if cancelled {
+                        return;
+                    }
+                    break;
+                }
+            }
+            if !cancelled {
+                let mut ended = false;
+                while let Some(Ok(message)) = socket.next().await {
+                    match message {
+                        Message::Text(text) => ended |= text.contains("audioStreamEnd"),
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                assert!(ended, "graceful stop must send audioStreamEnd");
+            } else {
+                let _ = socket.next().await;
+            }
+        });
+        let receipt = tokio::task::spawn_blocking(move || {
+            let cancel = CancellationToken::new();
+            let mut client = GeminiLiveClient::new(allowed_gemini_config());
+            client
+                .connect_authorized(authorized_request(), cancel.clone(), async |_| {
+                    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                        .await
+                        .unwrap();
+                    Ok(socket.split())
+                })
+                .unwrap();
+            let rx = client.event_rx();
+            loop {
+                if matches!(
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                    GeminiEvent::TurnComplete { .. }
+                ) {
+                    break;
+                }
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            while !rx.is_full() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rx.is_full(), "fixture must saturate the event queue");
+            let started = std::time::Instant::now();
+            if cancelled {
+                cancel.cancel();
+                assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
+            }
+            let receipt = client.finish().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "cancellation must unblock event delivery"
+            );
+            assert!(!client.is_connected());
+            receipt
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.usage.total_tokens, Some(8));
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            cancelled.then(realtime::cancelled)
+        );
+        assert_eq!(receipt.provider_id, PROVIDER.0);
+        let wire = serde_json::to_string(&receipt).unwrap();
+        assert!(!wire.contains("private-transcript"));
+        assert!(!wire.contains("api_key"));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Regression for audio-graph-7086 / review B2: drive the PRODUCTION
@@ -2281,13 +2834,10 @@ mod tests {
         );
 
         for config in [text_config, audio_config] {
-            let error = config
-                .content_egress_policy
-                .check_audio("gemini.live")
-                .unwrap_err();
-            assert!(error.contains("Privacy policy blocked audio egress"));
-            assert!(error.contains("gemini.live"));
-            assert!(error.contains(EXPLICIT_POLICY_REQUIRED));
+            assert_eq!(
+                realtime::check_cloud_content(config.content_egress_policy, DataClass::AudioStream),
+                Err(realtime::policy_blocked())
+            );
         }
     }
 
@@ -2622,10 +3172,13 @@ mod tests {
                 },
                 "gemini-3.1-flash-live-preview",
             ),
-            event_tx,
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
             task_connected,
             task_user_disconnected,
             task_resumption_handle,
+            None,
+            open_ws,
+            backoff_for_attempt,
         ));
 
         match recv_event(&event_rx, Duration::from_secs(1)).await {
@@ -2726,10 +3279,11 @@ mod tests {
             &mut writer,
             &mut reader,
             &mut audio_rx,
-            &event_tx,
+            &RealtimeEventSender::new(event_tx, CancellationToken::new()),
             &resumption_handle,
             &user_disconnected,
-            crate::asr::ProviderContentEgressPolicy::block("local_only"),
+            ProviderContentEgressPolicy::block("local_only"),
+            None,
         )
         .await;
 
@@ -2775,18 +3329,18 @@ mod tests {
 
     #[test]
     fn connect_fails_without_api_key() {
-        let mut client = GeminiLiveClient::new(GeminiConfig::text(
+        let config = GeminiConfig::text(
             crate::settings::GeminiAuthMode::ApiKey {
                 api_key: String::new(),
             },
             "model",
-        ));
-        let result = client.connect();
+        );
+        let result = config.open();
         assert!(result.is_err());
         // Issue #145: the failure is the closed `invalid_configuration`
         // diagnostic — never a prose string.
         assert!(matches!(
-            result.unwrap_err(),
+            result.err().expect("invalid configuration"),
             crate::error::AppError::RuntimeDiagnostic(
                 audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
                     audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
@@ -2800,19 +3354,19 @@ mod tests {
 
     #[test]
     fn connect_fails_without_vertex_config() {
-        let mut client = GeminiLiveClient::new(GeminiConfig::text(
+        let config = GeminiConfig::text(
             crate::settings::GeminiAuthMode::VertexAI {
                 project_id: String::new(),
                 location: String::new(),
                 service_account_path: None,
             },
             "model",
-        ));
-        let result = client.connect();
+        );
+        let result = config.open();
         assert!(result.is_err());
         // Issue #145: same closed `invalid_configuration` diagnostic.
         assert!(matches!(
-            result.unwrap_err(),
+            result.err().expect("invalid configuration"),
             crate::error::AppError::RuntimeDiagnostic(
                 audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
                     audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
@@ -2858,6 +3412,25 @@ mod tests {
             api_key: "key".into()
         }));
         assert!(validate_auth_configuration(&vertex("project", "us-central1")).is_ok());
+    }
+
+    /// The Vertex route is refused in the read-only install mode with the
+    /// closed `invalid_configuration`, and is unchanged outside it.
+    #[test]
+    fn the_vertex_route_is_refused_only_in_the_read_install_mode() {
+        use audio_graph_ipc_contract::runtime_diagnostic::{
+            RuntimeDiagnostic, RuntimeErrorCode, RuntimeErrorDiagnostic,
+        };
+        let refused = vertex_allowed(true).unwrap_err();
+        assert_eq!(refused.category, GeminiErrorCategory::Auth);
+        assert!(matches!(
+            refused.diagnostic,
+            RuntimeDiagnostic::Runtime(RuntimeErrorDiagnostic {
+                code: RuntimeErrorCode::InvalidConfiguration,
+                ..
+            })
+        ));
+        assert!(vertex_allowed(false).is_ok());
     }
 
     /// Sibling of the OpenAI Realtime
@@ -2980,10 +3553,13 @@ mod tests {
                 },
                 "gemini-3.1-flash-live-preview",
             ),
-            event_tx,
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
             connected.clone(),
             user_disconnected.clone(),
             resumption_handle.clone(),
+            None,
+            open_ws,
+            backoff_for_attempt,
         ));
 
         // Require the full error event before cancelling.
@@ -3075,10 +3651,7 @@ mod tests {
 
         let error = client.send_audio(&[0.5, -0.3]).unwrap_err();
 
-        assert!(error.contains("Privacy policy blocked"));
-        assert!(error.contains("gemini.live"));
-        assert!(error.contains(EXPLICIT_POLICY_REQUIRED));
-        assert!(!error.contains("Audio channel not initialized"));
+        assert_eq!(error, realtime::policy_blocked());
     }
 
     #[test]
@@ -3087,10 +3660,7 @@ mod tests {
 
         let error = client.send_audio(&[0.5, -0.3]).unwrap_err();
 
-        assert!(error.contains("Privacy policy blocked"));
-        assert!(error.contains("gemini.live"));
-        assert!(error.contains("local_only"));
-        assert!(!error.contains("Audio channel not initialized"));
+        assert_eq!(error, realtime::policy_blocked());
     }
 
     #[test]
@@ -3113,7 +3683,7 @@ mod tests {
             "patient said private diagnosis",
         ] {
             assert!(
-                !error.contains(forbidden),
+                !serde_json::to_string(&error).unwrap().contains(forbidden),
                 "privacy error leaked {forbidden}: {error}"
             );
         }

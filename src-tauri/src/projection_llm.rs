@@ -378,11 +378,12 @@ pub struct ProjectionPatchDraft {
     pub confidence: Option<f32>,
 }
 
-/// The model has no authority to submit speaker references. Ignore the complete
-/// value (even null or ill-typed data) while forwarding the other JSON fields
-/// to the existing typed deserializer, including its duplicate-field checks.
-/// This adapter is specific to model drafts. Canonical replay reads the actual
-/// operation and validates and retains its typed references.
+/// The model has no authority to submit speaker references or a graph node's
+/// speaker origin. Ignore the complete value (even null or ill-typed data)
+/// while forwarding the other JSON fields to the existing typed deserializer,
+/// including its duplicate-field checks. This adapter is specific to model
+/// drafts. Canonical replay reads the actual operation and validates and
+/// retains its typed references and origins.
 fn deserialize_model_operations<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Vec<ProjectionOperation>, D::Error> {
@@ -400,7 +401,7 @@ fn deserialize_model_operations<'de, D: serde::Deserializer<'de>>(
             seed: K,
         ) -> Result<Option<K::Value>, Self::Error> {
             while let Some(key) = self.0.next_key::<String>()? {
-                if key == "speaker_refs" {
+                if key == "speaker_refs" || key == "speaker_origin" {
                     self.0.next_value::<IgnoredAny>()?;
                 } else {
                     return seed.deserialize(key.into_deserializer()).map(Some);
@@ -1528,14 +1529,17 @@ pub fn trusted_projection_patch_from_model_json<'a>(
     // as a typed draft error instead of a stale discard downstream.
     let mut events = basis_events(job, ledger)?;
     let speakers = session_speakers(job, ledger, snapshot.speakers);
-    if job.kind == ProjectionKind::Graph {
-        resolve_prompt_speakers(&mut events, speakers);
-    }
+    let turn_origins = if job.kind == ProjectionKind::Graph {
+        resolve_prompt_speakers(&mut events, speakers)
+    } else {
+        BTreeMap::new()
+    };
     let basis: BTreeMap<&str, &TranscriptEvent> = events
         .iter()
         .map(|event| (event.span_id.as_str(), event))
         .collect();
     let mut draft = parse_projection_patch_draft(raw, &job.kind, &basis)?;
+    let graph_origins = bind_graph_speaker_origins(&mut draft.operations, &events, &turn_origins);
     let offers = speakers
         .filter(|_| job.kind == ProjectionKind::Notes)
         .map_or_else(NoteSpeakerOffers::default, |s| {
@@ -1634,6 +1638,8 @@ pub fn trusted_projection_patch_from_model_json<'a>(
             clamped_atoms: faults.clamped_atoms,
             numbered_labels_accepted: faults.numbered_labels,
             offer_collisions: offers.collision_count(),
+            graph_origins_tied: graph_origins.tied,
+            graph_shared_labels_untied: graph_origins.shared_label_untied,
             ..Default::default()
         },
         speaker_fault_count: faults.total(),
@@ -2819,14 +2825,25 @@ fn prompt_events_and_facts(
     Ok((events, facts))
 }
 
+/// The speaker of one turn in a Graph prompt: the origin that spoke it and
+/// the canonical origin of the linked group that origin's span belongs to
+/// (the origin itself when it is linked to nobody).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TurnOrigin {
+    origin: crate::identity::ClusterRef,
+    group: crate::identity::ClusterRef,
+}
+
 /// Apply the same latest-wins, source-aware segment-then-span join as the
 /// session timeline: [`crate::timeline::resolve_speaker`] (#498), on the same
-/// [`crate::timeline::speaker_attribution_index`] winners map.
+/// [`crate::timeline::speaker_attribution_index`] winners map. Returns, by
+/// span id, the speaker origin of every turn the join resolved.
 fn resolve_prompt_speakers(
     events: &mut [TranscriptEvent],
     speakers: Option<&crate::projections::SpeakerTimeline>,
-) {
+) -> BTreeMap<String, TurnOrigin> {
     let winners = speakers.map(crate::timeline::speaker_attribution_index);
+    let mut turn_origins = BTreeMap::new();
     // Old ASR rows can reuse a numbered placeholder on another source. Keep the
     // first source's name stable when a second source starts speaking later.
     let mut confirmed = BTreeSet::new();
@@ -2843,6 +2860,13 @@ fn resolve_prompt_speakers(
             event.speaker_label = winner.speaker_label.clone();
             if winner.identity.is_some() {
                 confirmed.insert(event.span_id.clone());
+            }
+            if let Some(origin) = crate::identity::ClusterRef::origin(winner) {
+                let group = winner
+                    .identity
+                    .as_ref()
+                    .map_or_else(|| origin.clone(), |stamp| stamp.cluster_ref.clone());
+                turn_origins.insert(event.span_id.clone(), TurnOrigin { origin, group });
             }
         }
     }
@@ -2867,6 +2891,94 @@ fn resolve_prompt_speakers(
             event.speaker_label = Some(label);
         }
     }
+    turn_origins
+}
+
+/// What [`bind_graph_speaker_origins`] did to one accepted Graph draft.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GraphOriginBinding {
+    /// Node upserts tied to a speaker origin.
+    tied: u32,
+    /// `person` upserts whose name was a label that different speakers
+    /// carried in the prompt, left untied because the turn they cite was not
+    /// spoken by one of them.
+    shared_label_untied: u32,
+}
+
+/// Ties each `person` node of an accepted Graph draft to the speaker whose
+/// label it names (#735), from the labels this job's own prompt showed:
+/// `events` after [`resolve_prompt_speakers`], and the origin of each turn it
+/// returned. Runs once, at acceptance; the origin is stored in the operation,
+/// so an apply (live or on replay) never reads later speaker state.
+///
+/// The candidates are the origins of the turns whose label equals the node's
+/// name under the graph's exact name comparison
+/// ([`crate::projections::normalized_entity_name`]). When they are one
+/// speaker (one origin, or origins of one linked group), the node is tied to
+/// the origin that spoke the turn it cites when that turn is a candidate, and
+/// to the group's canonical origin otherwise. When they are different
+/// speakers, the node is tied only to the speaker of the turn it cites, if it
+/// is a candidate. With no candidate the node stays untied.
+fn bind_graph_speaker_origins(
+    operations: &mut [ProjectionOperation],
+    events: &[TranscriptEvent],
+    turn_origins: &BTreeMap<String, TurnOrigin>,
+) -> GraphOriginBinding {
+    let mut binding = GraphOriginBinding::default();
+    if turn_origins.is_empty() {
+        return binding;
+    }
+    for operation in operations {
+        let ProjectionOperation::UpsertGraphNode {
+            name,
+            entity_type,
+            evidence,
+            speaker_origin,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        if !entity_type.eq_ignore_ascii_case("person") {
+            continue;
+        }
+        let name = crate::projections::normalized_entity_name(name);
+        let candidate = |event: &&TranscriptEvent| {
+            event
+                .speaker_label
+                .as_deref()
+                .is_some_and(|label| crate::projections::normalized_entity_name(label) == name)
+        };
+        let candidates: Vec<&TurnOrigin> = events
+            .iter()
+            .filter(candidate)
+            .filter_map(|event| turn_origins.get(&event.span_id))
+            .collect();
+        let Some(first) = candidates.first() else {
+            continue;
+        };
+        let cited = evidence.span_id.as_deref().and_then(|span_id| {
+            events
+                .iter()
+                .filter(candidate)
+                .find(|event| event.span_id == span_id)
+                .and_then(|event| turn_origins.get(&event.span_id))
+        });
+        let one_speaker = candidates.iter().all(|turn| turn.group == first.group);
+        let origin = match cited {
+            Some(turn) => Some(turn.origin.clone()),
+            None if one_speaker => Some(first.group.clone()),
+            None => None,
+        };
+        match origin {
+            Some(origin) => {
+                *speaker_origin = Some(origin);
+                binding.tied += 1;
+            }
+            None => binding.shared_label_untied += 1,
+        }
+    }
+    binding
 }
 
 fn format_transcript_events_json(events: &[TranscriptEvent]) -> String {
@@ -7207,5 +7319,249 @@ mod tests {
             "expected a substantial (not marginal) reduction on this representative fixture, \
              got only {delta} chars"
         );
+    }
+
+    /// One spoken turn of a Graph origin case: span id suffix, source, the
+    /// diarizer's speaker id and the label it carries.
+    type OriginTurn<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+    fn origin_ledger(turns: &[OriginTurn<'_>]) -> TranscriptLedger {
+        let mut ledger = TranscriptLedger::new("session-1");
+        for (index, (id, source, _, _)) in turns.iter().enumerate() {
+            let mut turn = event(&format!("asr:{id}"), 1, &format!("turn {id}"));
+            turn.source_id = (*source).into();
+            turn.start_time = index as f64;
+            turn.end_time = turn.start_time + 1.;
+            ledger.apply_event(turn).unwrap();
+        }
+        ledger
+    }
+
+    fn origin_timeline(turns: &[OriginTurn<'_>]) -> crate::projections::SpeakerTimeline {
+        let spans = turns.iter().map(|(id, source, speaker, label)| {
+            let mut span = crate::identity::tests::span(id, source);
+            span.speaker_id = Some((*speaker).into());
+            span.speaker_label = Some((*label).into());
+            span
+        });
+        crate::projections::SpeakerTimeline::replay("session-1", spans).unwrap()
+    }
+
+    fn origin(source: &str, speaker: &str) -> crate::identity::ClusterRef {
+        crate::identity::ClusterRef {
+            provider: "local_clustering".into(),
+            timeline_id: source.into(),
+            speaker_id: speaker.into(),
+        }
+    }
+
+    fn person(id: &str, name: &str, entity_type: &str, cited: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "upsert_graph_node",
+            "id": id,
+            "name": name,
+            "entity_type": entity_type,
+            "description": null,
+            "evidence": {"claim_class": "grounded_inference", "span_id": format!("asr:{cited}")}
+        })
+    }
+
+    /// The origin each upsert of the accepted patch carries, by node id.
+    fn accepted_origins(
+        ledger: &TranscriptLedger,
+        timeline: &crate::projections::SpeakerTimeline,
+        nodes: Vec<serde_json::Value>,
+    ) -> (
+        BTreeMap<String, Option<crate::identity::ClusterRef>>,
+        NoteSpeakerDiagnostics,
+    ) {
+        let raw = serde_json::json!({ "operations": nodes }).to_string();
+        let trusted = trusted_projection_patch_from_model_json(
+            &raw,
+            &job(ProjectionKind::Graph, ledger),
+            ledger,
+            ProjectionContext {
+                notes: None,
+                speakers: Some(timeline),
+            },
+            context(),
+            SpeakerFaultPolicy::Repair,
+        )
+        .expect("graph patch accepted");
+        let origins = trusted
+            .patch
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                ProjectionOperation::UpsertGraphNode {
+                    id, speaker_origin, ..
+                } => Some((id.clone(), speaker_origin.clone())),
+                _ => None,
+            })
+            .collect();
+        (origins, trusted.speaker_diagnostics)
+    }
+
+    #[test]
+    fn a_model_supplied_speaker_origin_is_removed_before_anything_reads_it() {
+        let turns = [("000", "mic", "spk-a", "Name A")];
+        let ledger = origin_ledger(&turns);
+        let timeline = origin_timeline(&turns);
+        let mut forged = person("n-forged", "Someone Else", "person", "000");
+        forged["speaker_origin"] = serde_json::to_value(origin("mic", "spk-a")).unwrap();
+        let mut ill_typed = person("n-topic", "Name A", "topic", "000");
+        ill_typed["speaker_origin"] = serde_json::json!(5);
+        let (origins, diagnostics) = accepted_origins(&ledger, &timeline, vec![forged, ill_typed]);
+        assert_eq!(origins["n-forged"], None);
+        assert_eq!(origins["n-topic"], None);
+        assert_eq!(diagnostics.graph_origins_tied, 0);
+        // The pinned schema bytes of `note_speaker_refs_preserve_prechange_model_schema_bytes`
+        // hold with the field present, so the model is never offered it.
+        let schema = serde_json::to_string(&projection_patch_draft_json_schema().unwrap()).unwrap();
+        assert!(!schema.contains("speaker_origin"));
+    }
+
+    #[test]
+    fn a_unique_label_ties_whatever_turn_the_node_cites() {
+        let turns = [
+            ("000", "mic", "spk-a", "Name A"),
+            ("001", "system", "spk-b", "Name B"),
+        ];
+        let ledger = origin_ledger(&turns);
+        let timeline = origin_timeline(&turns);
+        let (origins, diagnostics) = accepted_origins(
+            &ledger,
+            &timeline,
+            vec![
+                person("n-a", "  name   A ", "Person", "001"),
+                person("n-topic", "Name A", "topic", "000"),
+                person("n-other", "Name C", "person", "000"),
+                person("n-prefix", "Name", "person", "000"),
+            ],
+        );
+        assert_eq!(origins["n-a"], Some(origin("mic", "spk-a")));
+        assert_eq!(origins["n-topic"], None, "only a person is tied");
+        assert_eq!(origins["n-other"], None, "a name no label carries");
+        assert_eq!(origins["n-prefix"], None, "no prefix match");
+        assert_eq!(
+            (
+                diagnostics.graph_origins_tied,
+                diagnostics.graph_shared_labels_untied
+            ),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn a_label_two_speakers_share_ties_only_by_the_cited_turn() {
+        let turns = [
+            ("000", "mic", "spk-a", "Guest"),
+            ("001", "system", "spk-b", "Guest"),
+            ("002", "mic", "spk-c", "Host"),
+        ];
+        let ledger = origin_ledger(&turns);
+        let timeline = origin_timeline(&turns);
+        let (origins, diagnostics) = accepted_origins(
+            &ledger,
+            &timeline,
+            vec![
+                person("n-cited-a", "Guest", "person", "000"),
+                person("n-cited-b", "Guest", "person", "001"),
+                person("n-cited-other", "Guest", "person", "002"),
+            ],
+        );
+        assert_eq!(origins["n-cited-a"], Some(origin("mic", "spk-a")));
+        assert_eq!(origins["n-cited-b"], Some(origin("system", "spk-b")));
+        assert_eq!(origins["n-cited-other"], None);
+        assert_eq!(
+            (
+                diagnostics.graph_origins_tied,
+                diagnostics.graph_shared_labels_untied
+            ),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn two_origins_of_one_linked_group_tie_by_the_cited_turn_then_the_canonical_origin() {
+        use crate::identity::{ManualEdit, manual_batch};
+        let turns = [
+            ("000", "mic", "spk-a", "Speaker 1"),
+            ("001", "system", "spk-b", "Speaker 2"),
+            ("002", "mic", "spk-c", "Speaker 3"),
+        ];
+        let ledger = origin_ledger(&turns);
+        let mut timeline = origin_timeline(&turns);
+        let canonical = origin("mic", "spk-a");
+        let member = origin("system", "spk-b");
+        let rename = manual_batch(
+            &timeline,
+            &canonical,
+            ManualEdit::Name("Name A".into()),
+            10,
+            || unreachable!(),
+        )
+        .unwrap();
+        timeline.apply_batch(&rename).unwrap();
+        let link = manual_batch(
+            &timeline,
+            &member,
+            ManualEdit::Merge(canonical.clone()),
+            11,
+            || unreachable!(),
+        )
+        .unwrap();
+        timeline.apply_batch(&link).unwrap();
+        let (origins, diagnostics) = accepted_origins(
+            &ledger,
+            &timeline,
+            vec![
+                person("n-cited-member", "Name A", "person", "001"),
+                person("n-cited-elsewhere", "Name A", "person", "002"),
+            ],
+        );
+        assert_eq!(origins["n-cited-member"], Some(member));
+        assert_eq!(origins["n-cited-elsewhere"], Some(canonical));
+        assert_eq!(
+            (
+                diagnostics.graph_origins_tied,
+                diagnostics.graph_shared_labels_untied
+            ),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn the_graph_origin_log_line_carries_counts_and_never_the_label() {
+        const CANARY: &str = "Canary Qz7f3a9c";
+        let turns = [
+            ("000", "mic", "spk-a", CANARY),
+            ("001", "system", "spk-b", CANARY),
+        ];
+        let ledger = origin_ledger(&turns);
+        let timeline = origin_timeline(&turns);
+        let (_, diagnostics) = accepted_origins(
+            &ledger,
+            &timeline,
+            vec![
+                person("n-a", CANARY, "person", "000"),
+                person("n-b", CANARY, "person", "001"),
+            ],
+        );
+        let line = crate::llm::projection_job_log::graph_speaker_origins_line(
+            &crate::llm::projection_job_log::GraphSpeakerOriginCounts {
+                tied: diagnostics.graph_origins_tied,
+                shared_label_untied: diagnostics.graph_shared_labels_untied,
+                tied_merges_refused: 0,
+            },
+        );
+        assert_eq!(
+            line,
+            "projection.graph_speaker_origins lane=graph tied=2 shared_label_untied=0 \
+             tied_merges_refused=0"
+        );
+        for word in CANARY.split_whitespace() {
+            assert!(!line.contains(word), "{word}");
+        }
     }
 }

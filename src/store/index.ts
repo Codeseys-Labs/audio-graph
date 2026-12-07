@@ -89,6 +89,7 @@ import type {
   ChatThreadMessage,
   ChatTokenDeltaEvent,
   ChatTokenDoneEvent,
+  ClusterRef,
   CommandId,
   DiarizationSpanRevisionEvent,
   GeminiTranscriptEntry,
@@ -131,7 +132,10 @@ import {
   isAppErrorPayload,
   notifyCredentialWarning,
 } from "../utils/errorToMessage";
-import { fuzzyEntityNameMatch } from "../utils/materializedGraph";
+import {
+  fuzzyEntityNameMatch,
+  sameSpeakerOrigin,
+} from "../utils/materializedGraph";
 import {
   normalizeRuntimeDiagnostic,
   parseRuntimeDiagnosticAppError,
@@ -1017,6 +1021,7 @@ function projectionGraphPatchNode(
   name: string,
   entityType: string,
   description?: string | null,
+  speakerOrigin?: ClusterRef | null,
 ): MaterializedGraphNode {
   return {
     id,
@@ -1030,6 +1035,7 @@ function projectionGraphPatchNode(
     updated_at_ms: patch.created_at_ms,
     basis: patch.basis,
     provenance: patch.provenance,
+    ...(speakerOrigin != null ? { speaker_origin: speakerOrigin } : {}),
   };
 }
 
@@ -1088,6 +1094,12 @@ function disambiguatedNewNodeId(graph: MaterializedGraph, id: string): string {
  * the id the node was ACTUALLY persisted under, so callers can remap
  * same-patch node-id references (an edge created right after the node it
  * connects to) the same way `apply_patch`'s `id_overrides` does.
+ *
+ * An upsert with a `speakerOrigin` (#735) lands on the node tied to that
+ * origin, active or not, and otherwise makes a new node; it never takes over
+ * a node by name. One without an origin keeps the origin of the node it
+ * lands on. A split's replacement (`untiedRowsOnly`) matches among untied
+ * nodes only, so it never lands on a node that stands for a speaker.
  */
 function upsertMaterializedGraphNodeByName(
   graph: MaterializedGraph,
@@ -1096,7 +1108,11 @@ function upsertMaterializedGraphNodeByName(
   name: string,
   entityType: string,
   description: string | null | undefined,
+  speakerOrigin?: ClusterRef | null,
+  untiedRowsOnly = false,
 ): string {
+  const open = (node: MaterializedGraphNode) =>
+    !untiedRowsOnly || node.speaker_origin == null;
   // Matches a node under this exact id regardless of active status — NOT
   // just active rows (audio-graph-e700 replay-compatibility fix). A
   // pre-e700 accepted log commonly contains an
@@ -1107,18 +1123,29 @@ function upsertMaterializedGraphNodeByName(
   // check still guards against treating an UNRELATED entity minted under
   // this same (invalidated) id as the original — mirrors
   // `MaterializedGraph::upsert_node`'s tier 1 in the Rust backend exactly.
-  const sameIdIndex = graph.nodes.findIndex(
-    (node) => node.id === id && fuzzyEntityNameMatch(node.name, name),
-  );
-  const targetIndex =
-    sameIdIndex >= 0
-      ? sameIdIndex
+  const sameIdIndex =
+    speakerOrigin != null
+      ? -1
       : graph.nodes.findIndex(
           (node) =>
-            node.valid_until_ms == null &&
-            node.entity_type.toLowerCase() === entityType.toLowerCase() &&
+            open(node) &&
+            node.id === id &&
             fuzzyEntityNameMatch(node.name, name),
         );
+  const targetIndex =
+    speakerOrigin != null
+      ? graph.nodes.findIndex((node) =>
+          sameSpeakerOrigin(node.speaker_origin, speakerOrigin),
+        )
+      : sameIdIndex >= 0
+        ? sameIdIndex
+        : graph.nodes.findIndex(
+            (node) =>
+              open(node) &&
+              node.valid_until_ms == null &&
+              node.entity_type.toLowerCase() === entityType.toLowerCase() &&
+              fuzzyEntityNameMatch(node.name, name),
+          );
 
   const finalId =
     targetIndex >= 0
@@ -1131,6 +1158,8 @@ function upsertMaterializedGraphNodeByName(
     name,
     entityType,
     description,
+    speakerOrigin ??
+      (targetIndex >= 0 ? graph.nodes[targetIndex].speaker_origin : null),
   );
   if (targetIndex >= 0) graph.nodes[targetIndex] = next;
   else graph.nodes.push(next);
@@ -1299,6 +1328,7 @@ function applyProjectionGraphPatch(
           operation.name,
           operation.entity_type,
           operation.description,
+          operation.speaker_origin,
         );
         if (finalId !== operation.id) {
           idOverrides.set(operation.id, finalId);
@@ -1405,7 +1435,31 @@ function applyProjectionGraphPatch(
         }
         const sourceIndex = activeMaterializedNodeIndex(graph, sourceId);
         if (sourceIndex < 0) break;
+        // Two nodes tied to different speakers are never merged (#735);
+        // mirrors `MaterializedGraph::apply_patch_counted`.
+        const targetIndex = activeMaterializedNodeIndex(graph, targetId);
+        const sourceOrigin = graph.nodes[sourceIndex].speaker_origin;
+        const targetOrigin = graph.nodes[targetIndex].speaker_origin;
+        if (
+          sourceOrigin != null &&
+          targetOrigin != null &&
+          !sameSpeakerOrigin(sourceOrigin, targetOrigin)
+        ) {
+          break;
+        }
         invalidateMaterializedNodeAt(graph, sourceIndex, patch);
+        // The survivor takes a tied source's origin when it has none.
+        if (sourceOrigin != null) {
+          const { speaker_origin: _moved, ...retired } =
+            graph.nodes[sourceIndex];
+          graph.nodes[sourceIndex] = retired;
+          if (targetOrigin == null) {
+            graph.nodes[targetIndex] = {
+              ...graph.nodes[targetIndex],
+              speaker_origin: sourceOrigin,
+            };
+          }
+        }
         for (let index = 0; index < graph.edges.length; index += 1) {
           const edge = graph.edges[index];
           if (edge.valid_until_ms != null) continue;
@@ -1455,15 +1509,26 @@ function applyProjectionGraphPatch(
         // audio-graph-e700), mirroring `MaterializedGraph::split_node`'s
         // Rust implementation, which delegates its replacement inserts to
         // `upsert_node` rather than a raw id-keyed insert.
+        // A replacement never lands on a node tied to a speaker (#735). One
+        // that reuses a tied node's id gets an id of its own, and in the rest
+        // of this patch the model's id means the replacement.
         for (const replacement of operation.replacement_nodes) {
-          upsertMaterializedGraphNodeByName(
+          const reusesTiedId = graph.nodes.some(
+            (node) => node.id === replacement.id && node.speaker_origin != null,
+          );
+          const finalId = upsertMaterializedGraphNodeByName(
             graph,
             patch,
             replacement.id,
             replacement.name,
             replacement.entity_type,
             replacement.description,
+            null,
+            true,
           );
+          if (reusesTiedId && finalId !== replacement.id) {
+            idOverrides.set(replacement.id, finalId);
+          }
         }
         break;
       }
@@ -4722,9 +4787,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
         // a later re-select of that id goes through `loadSession` instead
         // of trusting now-stale resident data. (SessionsBrowser's
         // `handleSelect` never reaches this call for the pending row's OWN
-        // id while it's still `optimistic`, so the branch below is
-        // effectively "always clear" in production; it stays conditional
-        // as a no-op-safe guard rather than an unconditional `null`.)
+        // id while the slot names it, so the branch below is effectively
+        // "always clear" in production; it stays conditional as a no-op-safe
+        // guard rather than an unconditional `null`.)
         pendingFinalizingSession:
           state.pendingFinalizingSession?.id === sessionId
             ? state.pendingFinalizingSession
@@ -4740,6 +4805,9 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       set({ error: errorToMessage(e) });
       return null;
     }
+  },
+  cancelPendingSessionLoad: () => {
+    historicalLoadGeneration += 1;
   },
   // Soft-delete: flips `deleted = true` in the index; files stay on disk.
   deleteSession: async (sessionId: string) => {

@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Retired the un-wired mistral.rs (Candle) local LLM backend (#695). `local-ml` is now `asr-whisper` + `llm-llama`. The `mistralrs` dependency and the `llm-mistralrs` feature are removed, which drops 184 crates from `Cargo.lock` and takes `zip` out of the default build. The `fxhash` and `number_prefix` audit ignores are gone too. The `zip 7.2` ignores stay for the opt-in `decision-d3`/`decision-clef` candle builds. `llm.mistralrs` is now `Planned` and not selectable, with a roadmap reason that points to Local llama.cpp. A saved `mistralrs` selection still deserializes, and starting it returns `provider_deferred`.
+
 - Finals enter Notes and Graph projection jobs only after about four seconds of holdback and can then wait behind a running job, reducing wasted work after late final results. Stop and resume repair do not wait for this holdback. A final with an unknown receipt time (zero or later than now) counts as old enough, but still waits behind an earlier final that is not (#665).
 
 - Live diarization now chooses the highest-scoring one-to-one speaker assignment

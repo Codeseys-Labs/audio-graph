@@ -47,7 +47,10 @@ const runtimeDiagnostic = (code = "timeout") => ({
 describe("generated runtime diagnostic contract", () => {
   it("exports the closed runtime diagnostic vocabularies", () => {
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.schema_version).toBe(1);
-    expect(RUNTIME_DIAGNOSTIC_CONTRACT.error_codes).toHaveLength(16);
+    expect(RUNTIME_DIAGNOSTIC_CONTRACT.error_codes).toHaveLength(18);
+    expect(RUNTIME_DIAGNOSTIC_CONTRACT.error_codes).toEqual(
+      expect.arrayContaining(["local_vram_exhausted", "local_resource_busy"]),
+    );
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.recovery_actions).toHaveLength(10);
     expect(RUNTIME_DIAGNOSTIC_CONTRACT.operations).toEqual([
       "provider_readiness",

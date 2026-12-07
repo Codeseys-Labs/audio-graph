@@ -171,3 +171,14 @@ CI matrix:
 - `docs/WINDOWS_QUICKSTART.md`
 - seeds: AG-WIN-001 (filed this loop)
 - `src-tauri/Cargo.toml` lines 116 / 128 / 136
+
+## Amendment (2026-12-06, #695): mistral.rs retired
+
+`llm-mistralrs` was dropped from `local-ml`, and the optional `mistralrs`
+dependency and its feature were removed. `MistralRsEngine::new` never had a
+production caller, the backend was CPU-only, it could not support ADR-0012
+incremental prefill, and it pulled `zip 7.2` advisories (#443). `local-ml` is
+now `asr-whisper` + `llm-llama`. `MistralRsEngine` survives as a fail-closed
+stub, and `llm.mistralrs` is `Planned` and not selectable, so persisted
+settings still deserialize. In-process local LLM serving is consolidated on
+llama.cpp.

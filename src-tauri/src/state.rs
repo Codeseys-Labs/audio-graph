@@ -366,6 +366,8 @@ pub struct AppState {
 
     /// Native LLM engine for entity extraction + chat.
     pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    /// Advanced under the engine lock when an explicit reload begins.
+    pub llm_load_generation: Arc<AtomicU64>,
 
     /// OpenAI-compatible API client (alternative to native LLM).
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
@@ -1183,6 +1185,7 @@ impl AppState {
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
             llm_engine,
+            llm_load_generation: Arc::default(),
             api_client,
             openrouter_client,
             mistralrs_engine,
@@ -1833,6 +1836,7 @@ mod rotation_tests {
                 entity_type: "Product".into(),
                 description: Some("Streaming speech knowledge graph app.".into()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
             confidence: 0.87,
             provenance: crate::projections::ProjectionProvenance {
@@ -2257,6 +2261,7 @@ mod rotation_tests {
                 last_sequence: 1,
                 node_count: 1,
                 edge_count: 0,
+                refused_tied_merges: 0,
             }
         );
 

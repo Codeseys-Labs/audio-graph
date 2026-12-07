@@ -122,6 +122,10 @@ jobs:
         working-directory: audio-graph
         run: node scripts/check-docs-secret-hygiene.mjs
 
+      - name: Test the release layout ADR gate
+        working-directory: audio-graph
+        run: python3 scripts/test-check-release-layout-adr.py
+
       # Reads files only (no toolchain, well under a second). Pins the
       # manifest and workflow lines the native durability evidence depends on.
       - name: Native durability evidence contract
@@ -194,10 +198,7 @@ jobs:
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"windows", runner:$windows},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"linux",   runner:$linux},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"macos",   runner:$macos},
-              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"linux",   runner:$linux},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"macos",   runner:$macos},
-              {profile:"llm-mistralrs",          features:"cloud,llm-mistralrs",          test_filter:"mistralrs_engine",   os:"windows", runner:$windows}
+              {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows}
             ]')
 
           # Live audio smoke: Linux nightly (flex); macOS weekly on the Sunday
@@ -344,13 +345,13 @@ jobs:
           # by Vite), Rust files imported directly by Vitest via `?raw`, and the
           # contract crates generating `src/generated/*`.
           frontend_re='^(src/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|[^/]+\.ts$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
-          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types)\.py$)'
+          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types|real-folder-fingerprint)\.py$)'
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           # Kit tests read only 4 frontend files plus Rust backend sources and
           # the runtime diagnostic contract crate (#740).
-          kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
+          kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-folder-fingerprint\.py|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
           cargo_manifest_re='^src-tauri/(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$'
-          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming|mistralrs_engine)\.rs))|\.github/workflows/ci\.yml)$'
+          default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming)\.rs))|\.github/workflows/ci\.yml)$'
           opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
 
           declare -A opt_pattern=(
@@ -358,7 +359,6 @@ jobs:
             [sherpa-streaming]='^src-tauri/src/asr/sherpa_streaming\.rs$'
             [diarization-clustering]='^src-tauri/src/diarization/'
             [llm-llama]='^src-tauri/src/llm/(engine|streaming)\.rs$'
-            [llm-mistralrs]='^src-tauri/src/llm/mistralrs_engine\.rs$'
           )
 
           while IFS= read -r -d '' path; do
@@ -588,20 +588,22 @@ jobs:
             echo "decision-engine zero-egress OK: ${label}"
           done
 
-      - name: Verify provider-contract zero-egress dependency graph (ADR-0049)
+      - name: Verify provider-contract and local-compute zero-egress dependency graphs (ADR-0049)
         working-directory: audio-graph/src-tauri
         shell: bash
         run: |
           set -euo pipefail
-          forbidden_re='^(reqwest|hyper|tokio-tungstenite|tungstenite|ureq|curl|rustls|native-tls|openssl|hf-hub|aws|gcp_auth|tauri)(-|$)'
-          tree=$(cargo tree --locked -p audio-graph-provider-contract --all-features --target all --edges normal,build,dev --format '{p}' --prefix none)
-          hits=$(printf '%s\n' "$tree" | awk -v re="$forbidden_re" '$1 ~ re { print $1 " " $2 }' | sort -u)
-          if [ -n "$hits" ]; then
-            echo "::error::ADR-0049 provider-contract zero-egress violation:"
-            printf '%s\n' "$hits"
-            exit 1
-          fi
-          cargo test --locked -p audio-graph-provider-contract
+          forbidden_re='^(reqwest|hyper|tokio-tungstenite|tungstenite|ureq|curl|rustls|native-tls|openssl|hf-hub|aws|gcp_auth|tauri|socket2|quinn|h2|http|audio-graph-providers-net)(-|$)'
+          for crate in audio-graph-provider-contract audio-graph-local-compute; do
+            tree=$(cargo tree --locked -p "$crate" --all-features --target all --edges normal,build,dev --format '{p}' --prefix none)
+            hits=$(printf '%s\n' "$tree" | awk -v re="$forbidden_re" '$1 ~ re { print $1 " " $2 }' | sort -u)
+            if [ -n "$hits" ]; then
+              echo "::error::ADR-0049 zero-egress violation in $crate:"
+              printf '%s\n' "$hits"
+              exit 1
+            fi
+          done
+          cargo test --locked -p audio-graph-provider-contract -p audio-graph-local-compute
 
       - name: Clippy
         working-directory: audio-graph/src-tauri
@@ -800,6 +802,13 @@ jobs:
         working-directory: audio-graph
         run: python3 scripts/check-credential-error-types.py
 
+      - name: Verify planted writes and snapshot real storage
+        id: storage
+        working-directory: audio-graph
+        run: |
+          python3 scripts/real-folder-fingerprint.py --self-test
+          python3 scripts/real-folder-fingerprint.py --snapshot "$RUNNER_TEMP/storage-before.json"
+
       - name: Cargo nextest
         working-directory: audio-graph/src-tauri
         env:
@@ -820,18 +829,6 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo test --locked --doc
 
-      - name: Assert tests left the runner's session storage empty
-        if: always()
-        shell: bash
-        run: |
-          if [[ -d "$HOME/.audiograph" ]]; then
-            entry=$(find "$HOME/.audiograph" -mindepth 1 -print -quit)
-            if [[ -n "$entry" ]]; then
-              echo "::error::Tests wrote to the runner's AudioGraph session storage"
-              exit 1
-            fi
-          fi
-
       - name: Qualify headless GNOME Keyring
         if: github.event_name == 'workflow_dispatch' && inputs.qualify_linux_secret_service
         working-directory: audio-graph/src-tauri
@@ -846,6 +843,11 @@ jobs:
             exit 1
           fi
           cargo test --locked --lib "$test_path" -- --ignored --exact --nocapture --test-threads=1
+
+      - name: Compare real storage after Rust tests
+        if: always() && steps.storage.outcome == 'success'
+        working-directory: audio-graph
+        run: python3 scripts/real-folder-fingerprint.py --compare "$RUNNER_TEMP/storage-before.json"
 
   # ── Stage 2: Cloud-only cross-platform compile + Tauri smoke ───────
   # Verifies `--no-default-features --features cloud` compiles and links the
@@ -920,8 +922,9 @@ jobs:
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --all-targets --no-default-features --features cloud
 
-      # Exercise the `#[cfg(not(feature = "asr-whisper" | "llm-llama" | "llm-mistralrs"))]`
-      # tests and branches that default (local-ml) builds compile out — fast on
+      # Exercise the `#[cfg(not(feature = "asr-whisper" | "llm-llama"))]`
+      # tests and branches that default (local-ml) builds compile out (plus the
+      # retired mistral.rs stub, which every build now compiles) — fast on
       # Linux without duplicating ~3,123 identical tests across macOS/Windows.
       # Assert non-zero passed count so a future rename cannot silently vacuous-pass.
       - name: Cargo test (cloud-only feature-disabled assertions, Linux)
@@ -1336,6 +1339,14 @@ jobs:
           where.exe cmake
           clang --version
 
+      - name: Verify planted writes and snapshot real storage
+        id: storage
+        working-directory: audio-graph
+        run: |
+          python scripts/real-folder-fingerprint.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/real-folder-fingerprint.py --snapshot "$env:RUNNER_TEMP/storage-before.json"
+
       - name: Cargo clippy
         working-directory: audio-graph/src-tauri
         # Native MSVC clippy for #[cfg(windows)] targets & test fixtures (#236).
@@ -1344,6 +1355,11 @@ jobs:
       - name: Cargo nextest
         working-directory: audio-graph/src-tauri
         run: cargo nextest run --locked --profile ci
+
+      - name: Compare real storage after Rust tests
+        if: always() && steps.storage.outcome == 'success'
+        working-directory: audio-graph
+        run: python scripts/real-folder-fingerprint.py --compare "$env:RUNNER_TEMP/storage-before.json"
 
   # ── Legacy Seed 2b2c — SurrealDB file-backed storage-engine probe ──
   # ADR-0021 is superseded by ADR-0027, so this probe is manual opt-in ONLY

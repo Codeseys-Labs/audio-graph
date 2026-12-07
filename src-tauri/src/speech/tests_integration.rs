@@ -349,6 +349,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             local_diarization: Default::default(),
         },
         SpeechConfig {
+            local_compute: Default::default(),
             models_dir,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
@@ -546,6 +547,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
     let config = SpeechConfig {
+        local_compute: Default::default(),
         models_dir: models_dir.clone(),
         llm_provider: LlmProvider::default(),
         llm_allow_cloud_fallbacks: true,
@@ -760,6 +762,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
         projection_lane_stopping: projection_lane_stopping.clone(),
     };
     let config = SpeechConfig {
+        local_compute: Default::default(),
         models_dir: models_dir.clone(),
         llm_provider: LlmProvider::default(),
         llm_allow_cloud_fallbacks: true,
@@ -1653,6 +1656,7 @@ impl DeepgramReceiverHarness {
             projection_lane_stopping: projection_lane_stopping.clone(),
         };
         let config = SpeechConfig {
+            local_compute: Default::default(),
             models_dir: models_dir.clone(),
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,

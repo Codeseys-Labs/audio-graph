@@ -432,13 +432,20 @@ impl LocalDiarizationSession {
         if !is_neural(&diarization_config.backend) {
             return None;
         }
-        Self::spawn(shared, diarization_config.backend, tap, is_transcribing)
+        Self::spawn(
+            shared,
+            diarization_config.backend,
+            config.local_compute.clone(),
+            tap,
+            is_transcribing,
+        )
     }
 
     #[cfg(any(feature = "diarization", feature = "diarization-clustering"))]
     fn spawn(
         shared: &SpeechShared,
         backend: DiarizationBackend,
+        local_compute: crate::settings::LocalComputeSettings,
         tap: DiarizationBusTap,
         is_transcribing: &Arc<AtomicBool>,
     ) -> Option<Self> {
@@ -458,7 +465,13 @@ impl LocalDiarizationSession {
                     let session_id = shared.projection_runtime.current_session_id();
                     let (lanes, stats) =
                         run_bus_consumer(&tap, &stop, &is_transcribing, |source_id| {
-                            engine::open_lane(&backend, &shared, &session_id, source_id)
+                            engine::open_lane(
+                                &backend,
+                                &local_compute,
+                                &shared,
+                                &session_id,
+                                source_id,
+                            )
                         });
                     let lane_count = lanes.len();
                     for lane in lanes {
@@ -502,6 +515,7 @@ impl LocalDiarizationSession {
     fn spawn(
         _shared: &SpeechShared,
         _backend: DiarizationBackend,
+        _local_compute: crate::settings::LocalComputeSettings,
         _tap: DiarizationBusTap,
         _is_transcribing: &Arc<AtomicBool>,
     ) -> Option<Self> {
@@ -592,10 +606,13 @@ mod engine {
     /// cannot be built (logged; the source keeps its Simple fallback labels).
     pub(super) fn open_lane(
         backend: &DiarizationBackend,
+        local_compute: &crate::settings::LocalComputeSettings,
         shared: &SpeechShared,
         session_id: &str,
         source_id: &str,
     ) -> Option<LocalLane> {
+        #[cfg(not(feature = "diarization"))]
+        let _ = local_compute;
         let emitter = LocalSpanEmitter::new(shared, session_id, source_id);
         let engine = match backend {
             #[cfg(feature = "diarization-clustering")]
@@ -612,7 +629,8 @@ mod engine {
             .map(LaneEngine::Clustering),
             #[cfg(feature = "diarization")]
             DiarizationBackend::Sortformer { model_path } => {
-                sortformer::SortformerLane::open(model_path, emitter).map(LaneEngine::Sortformer)
+                sortformer::SortformerLane::open(model_path, local_compute, emitter)
+                    .map(LaneEngine::Sortformer)
             }
             _ => None,
         }?;
@@ -899,8 +917,12 @@ mod engine {
         }
 
         impl SortformerLane {
-            pub(super) fn open(model_path: &Path, emitter: LocalSpanEmitter) -> Option<Self> {
-                match SortformerStream::new(model_path) {
+            pub(super) fn open(
+                model_path: &Path,
+                local_compute: &crate::settings::LocalComputeSettings,
+                emitter: LocalSpanEmitter,
+            ) -> Option<Self> {
+                match SortformerStream::new(model_path, local_compute) {
                     Ok(stream) => {
                         log::info!("Sortformer diarization lane opened");
                         // The engine reports spans of the window it holds: one

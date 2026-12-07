@@ -937,6 +937,8 @@
     },
     "ask": "Perguntar",
     "rowActionsLabel": "Ações para {{title}}",
+    "savedView": "Versão salva",
+    "savedViewTitle": "Mostrar esta sessão como foi salva: a transcrição completa, a linha do tempo e as notas e o grafo salvos.",
     "detailActionsLabel": "Mais ações",
     "generateProseSummary": "Gerar resumo em texto",
     "status": {
@@ -1741,6 +1743,8 @@
       "permission_denied": "O provedor negou o acesso a esta operação. Verifique as permissões ou o plano da sua conta.",
       "invalid_configuration": "A configuração do provedor é inválida. Verifique o modelo, a região ou o endpoint em Configurações.",
       "capacity_exhausted": "Sua conta atingiu um limite de cota ou de uso simultâneo, ou o saldo se esgotou. Verifique seu plano e saldo, ou tente novamente mais tarde.",
+      "local_vram_exhausted": "Não há memória gráfica disponível suficiente para este modelo local.",
+      "local_resource_busy": "A memória local ou as threads da CPU estão em uso. Tente novamente quando a tarefa atual terminar.",
       "policy_blocked": "A política atual bloqueia esta operação.",
       "unsupported": "O provedor não oferece suporte a esta operação.",
       "cancelled": "A operação foi cancelada.",
@@ -1755,6 +1759,8 @@
     "providerDeferred": "{{provider}} não está disponível para novas sessões no MVP atual. Suas configurações salvas permanecem inalteradas.",
     "providerSettingsLoading": "As configurações dos provedores ainda estão carregando. Tente novamente em instantes.",
     "artifactTooLarge": "Este artefato tem {{sizeMb}} MB, acima do limite de {{ceilingMb}} MB.",
+    "openLogsDirFailed": "Abra a pasta de logs manualmente usando o caminho mostrado nas configurações.",
+    "openLogFileFailed": "Não foi possível abrir o arquivo de log para gravação.",
     "sessionArtifactBusy": "Esta sessão ainda está sendo gravada. Tente novamente.",
     "sessionArtifactUnreadable": "Não foi possível ler parte desta sessão.",
     "captureStop": {

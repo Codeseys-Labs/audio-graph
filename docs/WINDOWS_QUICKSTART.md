@@ -190,8 +190,9 @@ pwsh scripts/test-rsac-windows.ps1
 - **Sharing logs as feedback** — file logging is on by default. Find the log at
   `%APPDATA%\audio-graph\logs\audio-graph.log` (Settings → Logging →
   *Open logs folder*). Each launch archives the previous log to
-  `audio-graph-<timestamp>.log` and starts a fresh one; Settings → Logging lets
-  you switch to *overwrite*, change the level, or *purge archived logs*. Attach
+  `audio-graph-<timestamp>.log` and starts a fresh one. Archives created in the
+  same second get a counter suffix starting at `_0000000001`. In Settings →
+  Logging you can switch to *overwrite*, change the level, or *purge archived logs*. Attach
   the active log when reporting an issue.
 
 - **"Debug Assertion Failed! `_CrtIsValidHeapPointer(block)`" dialog on

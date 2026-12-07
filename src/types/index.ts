@@ -1821,7 +1821,7 @@ export type TtsEvent =
       sample_rate: number;
     }
   | ({ type: "status" } & TtsStatusKind)
-  | { type: "error"; kind: TtsErrorKind; diagnostic: RuntimeDiagnostic };
+  | { type: "error"; fatal: boolean; diagnostic: RuntimeDiagnostic };
 
 /** TTS lifecycle / acknowledgement signals (matches Rust `TtsStatus`). */
 export type TtsStatusKind =
@@ -1833,25 +1833,48 @@ export type TtsStatusKind =
   | { kind: "reconnecting"; attempt: number; backoff_secs: number }
   | { kind: "reconnected" };
 
-/** TTS error category surfaced over IPC (matches Rust `TtsErrorKind`). */
-export type TtsErrorKind =
-  | "auth"
-  | "rate_limit"
-  | "bad_request"
-  | "server"
-  | "network"
-  | "protocol"
-  | "exhausted"
-  | "unknown";
-
 /** Audio processing settings */
 export interface AudioSettings {
   sample_rate: number;
   channels: number;
 }
 
+export type ComputeBackend =
+  | "auto"
+  | "cpu"
+  | "metal"
+  | "vulkan"
+  | "cuda"
+  | "direct_ml"
+  | "core_ml"
+  | "windows_ml";
+
+export type WorkloadKind =
+  | "vad"
+  | "stt_live"
+  | "stt_batch"
+  | "diarization_live"
+  | "diarization_refine"
+  | "llm"
+  | "decision"
+  | "embeddings"
+  | "tts";
+
+export interface LocalComputeSettings {
+  backend: ComputeBackend;
+  preferred_adapter_id: string | null;
+  adapter_index: number | null;
+  performance_tier: "low_power" | "balanced" | "max_performance";
+  max_vram_fraction: number;
+  vram_budget_mib: number | null;
+  max_cpu_threads: number | null;
+  allow_cuda_pack: boolean;
+  per_workload_override: Partial<Record<WorkloadKind, ComputeBackend>>;
+}
+
 /** Top-level application settings (matches Rust AppSettings) */
 export interface AppSettings {
+  local_compute?: LocalComputeSettings;
   self_display_name?: string | null;
   asr_provider: AsrProvider;
   whisper_model: string;
@@ -2294,6 +2317,8 @@ export type ProjectionOperation =
       name: string;
       entity_type: string;
       description?: string | null;
+      /** The speaker this node stands for, set by trusted code (#735). */
+      speaker_origin?: ClusterRef | null;
     }
   | {
       type: "remove_graph_node";
@@ -2488,6 +2513,8 @@ export interface MaterializedGraphNode {
   updated_at_ms: number;
   basis: unknown;
   provenance: unknown;
+  /** The speaker this node stands for (#735); absent when untied. */
+  speaker_origin?: ClusterRef | null;
 }
 
 export interface MaterializedGraphEdge {
@@ -3253,6 +3280,14 @@ export type AppErrorPayload =
       message: { reason: StaleCommandReason; snapshot: PipelineStatus };
     }
   | { code: "capture_attach_superseded"; message?: null }
+  | { code: "speaker_session_changed"; message?: null }
+  | { code: "speaker_cluster_unknown"; message?: null }
+  | { code: "speaker_not_linked"; message?: null }
+  | { code: "speaker_edit_not_saved"; message?: null }
+  | { code: "speaker_edit_outcome_unknown"; message?: null }
+  | { code: "speaker_invalid_name"; message?: null }
+  | { code: "speaker_self_name_missing"; message?: null }
+  | { code: "speaker_state_unavailable"; message?: null }
   | { code: "unknown"; message: string };
 
 /** The files behind the Notes and Graph lenses, as their read errors name them. */
@@ -4222,6 +4257,11 @@ export interface AudioGraphStore {
   listSessions: (limit?: number) => Promise<SessionMetadata[]>;
   loadSessionTranscript: (sessionId: string) => Promise<TranscriptSegment[]>;
   loadSession: (sessionId: string) => Promise<LoadedSession | null>;
+  /**
+   * Drop a `loadSession` or `loadSessionTranscript` that is still in flight,
+   * so it cannot land over what the store holds now. Loads nothing.
+   */
+  cancelPendingSessionLoad: () => void;
   /** Soft-delete: flag as trashed, files stay on disk, restorable. */
   deleteSession: (sessionId: string) => Promise<void>;
   /** Restore a soft-deleted session back to the active list. */

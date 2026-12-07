@@ -51,6 +51,7 @@ pub mod events;
 pub mod fs_util;
 pub mod gemini;
 pub mod graph;
+mod graph_speakers;
 pub mod identity;
 mod layout_marker;
 pub mod llm;
@@ -89,6 +90,8 @@ pub mod ws_request;
 mod aec_vad_fixtures;
 #[cfg(test)]
 mod audio_signal_fixtures;
+#[cfg(test)]
+mod graph_speaker_origin_contract_tests;
 #[cfg(test)]
 mod note_speaker_reader_contract_tests;
 #[cfg(test)]
@@ -480,6 +483,25 @@ fn register_global_capture_shortcut(
 /// Initialize and run the Tauri application.
 pub fn run() -> Result<(), storage_roots::StorageRootError> {
     // Check before even the crash hook and file logger can touch this install.
+    let profile = storage_roots::profile_root()?;
+    #[cfg(all(feature = "wdio-e2e", not(test)))]
+    if profile.is_none() {
+        return Err(storage_roots::StorageRootError::ProfileDirRequired);
+    }
+    #[cfg(windows)]
+    if let Some(profile) = &profile
+        && let Some(folder) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER")
+        && std::path::Path::new(&folder) != profile.join("webview")
+    {
+        // WebView2 gives this environment variable precedence over the builder.
+        return Err(storage_roots::StorageRootError::WebviewProfileConflict);
+    }
+    // Decided once for the process; the environment cannot change it later.
+    if storage_roots::establish_read_install(profile.is_some())?
+        && let Some(profile) = &profile
+    {
+        settings::check_read_install_settings(profile)?;
+    }
     storage_roots::data_root()?;
     // Install the global panic hook before anything else so panics during
     // Tauri startup (builder, state init, plugin load) get captured too.
@@ -571,6 +593,18 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         .plugin(tauri_plugin_wdio::init())
         .plugin(tauri_plugin_wdio_webdriver::init());
 
+    let mut context = tauri::generate_context!();
+    // Tauri creates configured windows before setup. Defer those windows so
+    // their very first webview receives the profile's absolute data directory.
+    let mut profile_windows = Vec::new();
+    if profile.is_some() {
+        for window in &mut context.config_mut().app.windows {
+            if window.create {
+                profile_windows.push(window.clone());
+                window.create = false;
+            }
+        }
+    }
     builder
         .manage(app_state)
         // Hide-to-tray on window close while capture is running (audio-graph-a156):
@@ -613,7 +647,18 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
                 );
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(profile) = profile {
+                for window in &profile_windows {
+                    let builder = tauri::WebviewWindowBuilder::from_config(app, window)?;
+                    if cfg!(target_os = "macos") {
+                        // WKWebView has no directory override.
+                        builder.incognito(true).build()?;
+                    } else {
+                        builder.data_directory(profile.join("webview")).build()?;
+                    }
+                }
+            }
             // Load the persisted log-level preference as soon as we have an
             // AppHandle (env_logger::init() already ran — this only nudges
             // log::max_level()). RUST_LOG still wins at startup since
@@ -724,7 +769,7 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
             Ok(())
         })
         .invoke_handler(app_invoke_handler())
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building AudioGraph")
         .run(move |_app_handle, event| match event {
             tauri::RunEvent::ExitRequested { .. } => {
@@ -811,6 +856,7 @@ pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) ->
         commands::load_session_transcript,
         commands::load_session_notes_artifacts_cmd,
         commands::load_session_graph_artifact_cmd,
+        commands::read_live_graph_view,
         commands::export_session_bundle,
         commands::build_session_timeline_cmd,
         commands::load_session_data_movement_cmd,

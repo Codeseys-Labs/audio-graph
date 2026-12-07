@@ -36,6 +36,7 @@ pub(crate) mod domain;
 mod fake;
 #[allow(dead_code)]
 pub(crate) mod filesystem_policy;
+pub(crate) mod install_read;
 #[allow(dead_code)]
 pub(crate) mod runtime;
 #[allow(dead_code)]
@@ -1709,6 +1710,11 @@ enum CredentialBackendMode {
 }
 
 fn credential_backend_mode() -> CredentialBackendMode {
+    // An isolated profile must never probe or mutate the desktop keychain.
+    // Invalid overrides still select files; root resolution returns the error.
+    if env::var_os(crate::storage_roots::PROFILE_DIR_ENV).is_some() {
+        return CredentialBackendMode::File;
+    }
     credential_backend_mode_from_env(credential_backend_env().as_deref())
 }
 
@@ -1789,6 +1795,9 @@ fn with_backend<T>(op: impl FnOnce(&dyn CredentialBackend) -> T) -> T {
     #[cfg(test)]
     if COMMAND_TEST_BACKEND.with_borrow(Option::is_some) {
         return COMMAND_TEST_BACKEND.with_borrow(|slot| op(slot.as_deref().unwrap()));
+    }
+    if crate::storage_roots::read_install_mode() {
+        return op(&install_read::InstallReadBackend::os());
     }
     op(&default_backend())
 }
@@ -1956,6 +1965,9 @@ pub fn try_load_credentials() -> Result<CredentialStore, LegacyCredentialError> 
 
 pub fn try_load_credentials_with_source() -> Result<CredentialSnapshot, LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::CredentialBoundary, || {
+        if crate::storage_roots::read_install_mode() {
+            return install_read::InstallReadBackend::os().load_with_source();
+        }
         default_backend().load_with_source()
     })
 }
@@ -2014,6 +2026,7 @@ pub fn save_typesafe_credential_from_reader(
     reader: impl std::io::Read,
 ) -> Result<(), LegacyCredentialError> {
     with_redacted_panic_scope(RedactedPanicOp::CredentialBoundary, || {
+        typesafe_saver_allowed(crate::storage_roots::profile_root())?;
         let backend = DefaultCredentialBackend {
             keychain: KeychainCredentialBackend::default(),
             yaml: YamlCredentialBackend::default(),
@@ -2023,6 +2036,17 @@ pub fn save_typesafe_credential_from_reader(
         };
         save_typesafe_from_reader(&backend, reader)
     })
+}
+
+/// The typed saver writes to the desktop keychain, so it refuses in a profile
+/// (and so in the read-only install mode, which needs one).
+fn typesafe_saver_allowed(
+    profile: Result<Option<PathBuf>, crate::storage_roots::StorageRootError>,
+) -> Result<(), LegacyCredentialError> {
+    match profile {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) | Err(_) => Err(LegacyCredentialError(Code::StoreUnsupported)),
+    }
 }
 
 fn save_typesafe_from_reader(
@@ -3457,6 +3481,24 @@ mod tests {
             std::panic::catch_unwind(|| CredentialMigrationStateBackend::with_path(&path)).is_err()
         );
         assert_eq!(std::fs::read_dir(fixture).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn isolated_profile_uses_files_even_when_the_environment_requests_keychain() {
+        crate::user_data::in_private_test_process(|| {
+            let profile = crate::storage_roots::test_root::process_root().join("profile");
+            // SAFETY: this private child runs only this test.
+            unsafe {
+                std::env::set_var(crate::storage_roots::PROFILE_DIR_ENV, &profile);
+                std::env::set_var("AUDIO_GRAPH_CREDENTIAL_BACKEND", "os_keychain");
+            }
+            assert_eq!(credential_backend_mode(), CredentialBackendMode::File);
+            assert_eq!(
+                credentials_path().unwrap(),
+                profile.join("credentials/credentials.yaml")
+            );
+        });
     }
 
     #[test]

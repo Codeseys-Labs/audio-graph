@@ -138,6 +138,14 @@ pub enum AwsCredentialSource {
     },
 }
 
+impl AwsCredentialSource {
+    /// Whether the credentials come from the machine (the environment, the
+    /// shared AWS files, a single sign-on cache) and not from the app's store.
+    pub(crate) fn reads_the_machine(&self) -> bool {
+        !matches!(self, Self::AccessKeys { .. })
+    }
+}
+
 impl std::fmt::Debug for AwsCredentialSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1281,6 +1289,8 @@ impl Default for AgentAutoAnswerSettings {
 /// cross-cutting cloud-content-egress gate — see [`PrivacyMode`].
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub local_compute: LocalComputeSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_display_name: Option<String>,
     #[serde(default)]
@@ -1397,9 +1407,13 @@ fn default_whisper_model() -> String {
     configured_whisper_model().unwrap_or_else(|| FALLBACK_WHISPER_MODEL.to_string())
 }
 
+pub(crate) mod compute;
+pub use audio_graph_local_compute::LocalComputeSettings;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            local_compute: LocalComputeSettings::default(),
             self_display_name: None,
             asr_provider: AsrProvider::default(),
             whisper_model: default_whisper_model(),
@@ -2224,7 +2238,19 @@ where
 // Load / Save
 // ---------------------------------------------------------------------------
 
-pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
+pub fn load_settings_with_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> LoadedSettings {
+    // In the read-only install mode the settings come from the install and
+    // from nowhere else: the profile's own file is never read.
+    if crate::storage_roots::read_install_mode() {
+        let Ok(root) = crate::storage_roots::install_settings_root() else {
+            log::warn!("Failed to determine the install's settings path, using defaults");
+            return LoadedSettings::new(
+                AppSettings::default(),
+                SettingsLoadStatus::PathErrorDefaulted,
+            );
+        };
+        return load_install_settings(&root.join("config.yaml"));
+    }
     let config_path = match get_settings_path(app) {
         Ok(path) => path,
         Err(_) => {
@@ -2255,6 +2281,125 @@ pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
 
 pub fn load_settings(app: &tauri::AppHandle) -> AppSettings {
     load_settings_with_status(app).settings
+}
+
+/// Older clients and early setup screens may omit compute preferences.
+#[derive(serde::Deserialize)]
+pub struct SettingsSaveRequest {
+    local_compute: Option<LocalComputeSettings>,
+    #[serde(flatten)]
+    settings: AppSettings,
+}
+
+impl SettingsSaveRequest {
+    pub(crate) fn save<R: tauri::Runtime>(
+        self,
+        app: &tauri::AppHandle<R>,
+    ) -> Result<AppSettings, String> {
+        refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
+        let _guard = lock_settings_io();
+        let mut settings = self.settings;
+        settings.local_compute = match self.local_compute {
+            Some(compute) => compute,
+            None => {
+                let stored = load_settings_with_status(app);
+                if !stored.status.allows_automatic_writeback() {
+                    return Err("Could not read the stored compute preferences".into());
+                }
+                stored.settings.local_compute
+            }
+        };
+        save_settings_locked(app, &settings)?;
+        Ok(settings)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only install mode (`AUDIOGRAPH_E2E_READ_INSTALL`)
+// ---------------------------------------------------------------------------
+
+/// The startup check of the settings in the read-only mode: the profile holds
+/// none and the install's canonical `config.yaml` is usable. Reads only; each
+/// failure is a closed code.
+pub(crate) fn check_read_install_settings(
+    profile: &Path,
+) -> Result<(), crate::storage_roots::StorageRootError> {
+    check_profile_has_no_settings(
+        &crate::storage_roots::profile_settings_root(profile).join("config.yaml"),
+    )?;
+    check_install_settings_at(&crate::storage_roots::install_settings_root()?.join("config.yaml"))
+}
+
+/// The mode takes its settings from the install only. A settings file in the
+/// profile would choose the providers and the endpoints the saved keys go to,
+/// and the app cannot have written it (every settings write is refused in the
+/// mode). So anything at that path, a dangling link included, refuses startup.
+fn check_profile_has_no_settings(
+    profile_config: &Path,
+) -> Result<(), crate::storage_roots::StorageRootError> {
+    match fs::symlink_metadata(profile_config) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(crate::storage_roots::StorageRootError::ReadInstallProfileHasSettings),
+    }
+}
+
+fn check_install_settings_at(path: &Path) -> Result<(), crate::storage_roots::StorageRootError> {
+    use crate::storage_roots::StorageRootError;
+    match path.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return Err(StorageRootError::InstallSettingsMissing),
+        Err(_) => return Err(StorageRootError::InstallSettingsUnreadable),
+    }
+    let settings = read_settings_file(path, parse_settings_yaml)
+        .map_err(|_| StorageRootError::InstallSettingsUnreadable)?;
+    if has_inline_credentials(&settings) {
+        return Err(StorageRootError::InstallSettingsInlineCredentials);
+    }
+    if selects_machine_credentials(&settings) {
+        return Err(StorageRootError::InstallSettingsMachineCredentials);
+    }
+    Ok(())
+}
+
+/// Whether the selected speech-to-text or language-model provider takes its
+/// credentials from the machine (the AWS default chain or a named AWS
+/// profile) instead of the app's store. The read-only install mode reads keys
+/// through its own reader only, so it refuses such a selection.
+fn selects_machine_credentials(settings: &AppSettings) -> bool {
+    let asr = match &settings.asr_provider {
+        AsrProvider::AwsTranscribe {
+            credential_source, ..
+        } => Some(credential_source),
+        _ => None,
+    };
+    let llm = match &settings.llm_provider {
+        LlmProvider::AwsBedrock {
+            credential_source, ..
+        } => Some(credential_source),
+        _ => None,
+    };
+    [asr, llm]
+        .into_iter()
+        .flatten()
+        .any(AwsCredentialSource::reads_the_machine)
+}
+
+/// The install's `config.yaml`, read-only: no legacy import, no write. The
+/// copy carries no inline secret and has usage reporting off.
+fn load_install_settings(install_config: &Path) -> LoadedSettings {
+    let mut loaded = load_settings_from_paths_with_status(install_config, None, |_| Ok(()));
+    loaded.settings = redacted_settings(&loaded.settings);
+    loaded.settings.analytics_enabled = Some(false);
+    loaded
+}
+
+/// Every settings write is refused while the read-only install mode is on.
+pub(crate) fn refuse_write_in_read_install(read_install: bool) -> Result<(), String> {
+    if read_install {
+        Err(crate::storage_roots::StorageRootError::ReadInstallWriteRefused.into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Canonical cloud-provider credential keys checked for first-launch demo
@@ -2391,6 +2536,15 @@ pub fn save_settings_locked<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     settings: &AppSettings,
 ) -> Result<(), String> {
+    save_settings_locked_in(app, settings, crate::storage_roots::read_install_mode())
+}
+
+fn save_settings_locked_in<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    settings: &AppSettings,
+    read_install: bool,
+) -> Result<(), String> {
+    refuse_write_in_read_install(read_install)?;
     let path = get_settings_path(app)?;
     ensure_existing_config_is_parseable_for_write(&path)?;
     persist_settings_to_path(&path, settings)
@@ -2404,6 +2558,32 @@ pub fn save_settings_locked<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn omitted_compute_preferences_survive_a_settings_save() {
+        crate::user_data::in_private_test_process(|| {
+            let app = tauri::test::mock_app();
+            let handle = app.handle();
+            let mut payload = serde_json::to_value(AppSettings::default()).unwrap();
+            let compute = LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            };
+            payload["local_compute"] = serde_json::to_value(&compute).unwrap();
+            let request: SettingsSaveRequest = serde_json::from_value(payload.clone()).unwrap();
+            request.save(handle).unwrap();
+
+            payload.as_object_mut().unwrap().remove("local_compute");
+            payload["speak_aloud"] = serde_json::json!(true);
+            let request: SettingsSaveRequest = serde_json::from_value(payload).unwrap();
+            request.save(handle).unwrap();
+            let loaded = load_settings_with_status(handle);
+            assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
+            assert_eq!(loaded.settings.local_compute, compute);
+            assert!(loaded.settings.speak_aloud);
+        });
+    }
 
     fn unique_tempdir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3612,6 +3792,11 @@ mod tests {
     #[test]
     fn config_yaml_round_trips_redacted_settings() {
         let settings = AppSettings {
+            local_compute: LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            },
             demo_mode: Some(false),
             audio_settings: AudioSettings {
                 sample_rate: 44_100,
@@ -3624,6 +3809,7 @@ mod tests {
             .parse_config_yaml(&yaml)
             .expect("valid config.yaml");
 
+        assert_eq!(parsed.local_compute, settings.local_compute);
         assert_eq!(parsed.demo_mode, Some(false));
         assert_eq!(parsed.audio_settings.sample_rate, 44_100);
         assert_eq!(parsed.audio_settings.channels, 2);
@@ -3842,6 +4028,7 @@ mod tests {
             AppSettings::default().audio_settings.sample_rate
         );
         assert_eq!(parsed.diarization, DiarizationSettings::default());
+        assert_eq!(parsed.local_compute, LocalComputeSettings::default());
         assert!(!parsed.speak_aloud);
         assert!(!parsed.streaming_prefill);
         assert_eq!(parsed.demo_mode, None);
@@ -5223,5 +5410,192 @@ mod tests {
             default_openai_realtime_model(),
             crate::asr::openai_realtime::DEFAULT_MODEL
         );
+    }
+
+    /// Every entry below `dir`: kind, size and modification time.
+    fn read_install_listing(dir: &Path) -> Vec<(PathBuf, bool, u64, std::time::SystemTime)> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            for entry in fs::read_dir(&next).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                if metadata.is_dir() {
+                    pending.push(path.clone());
+                }
+                found.push((
+                    path,
+                    metadata.is_dir(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                ));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    const INSTALL_YAML: &str = "self_display_name: Install Owner\nanalytics_enabled: true\n\
+        llm_provider:\n  type: api\n  endpoint: https://api.openai.com/v1\n  model: canary-model-install\n";
+
+    #[test]
+    fn the_install_settings_are_read_and_a_profile_file_refuses_startup() {
+        let dir = unique_tempdir("read-install-seed");
+        let install = dir.join("install");
+        let profile = dir.join("profile");
+        fs::create_dir_all(install.join("app-data")).unwrap();
+        fs::write(install.join("config.yaml"), INSTALL_YAML).unwrap();
+        // A legacy file next to it is never imported.
+        fs::write(
+            install.join("app-data").join("settings.json"),
+            r#"{"self_display_name":"Legacy Owner"}"#,
+        )
+        .unwrap();
+        let before = read_install_listing(&dir);
+        let profile_config = profile.join("settings").join("config.yaml");
+
+        assert_eq!(check_profile_has_no_settings(&profile_config), Ok(()));
+        let loaded = load_install_settings(&install.join("config.yaml"));
+        assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
+        assert_eq!(
+            loaded.settings.self_display_name.as_deref(),
+            Some("Install Owner")
+        );
+        assert!(matches!(
+            &loaded.settings.llm_provider,
+            LlmProvider::Api { model, .. } if model == "canary-model-install"
+        ));
+        // Usage reporting is off, so no consent and no telemetry.
+        assert_eq!(loaded.settings.analytics_enabled, Some(false));
+        assert!(!profile.try_exists().unwrap());
+        assert_eq!(read_install_listing(&dir), before);
+
+        // Without the install's canonical file the legacy file is still not read.
+        let only_legacy = dir.join("only-legacy");
+        fs::create_dir_all(only_legacy.join("app-data")).unwrap();
+        fs::copy(
+            install.join("app-data").join("settings.json"),
+            only_legacy.join("app-data").join("settings.json"),
+        )
+        .unwrap();
+        let before = read_install_listing(&dir);
+        let loaded = load_install_settings(&only_legacy.join("config.yaml"));
+        assert_eq!(loaded.status, SettingsLoadStatus::DefaultsMissing);
+        assert_eq!(loaded.settings.self_display_name, None);
+        assert_eq!(read_install_listing(&dir), before);
+
+        // A settings file in the profile would choose where the saved keys
+        // go: it refuses startup, whatever it holds, and it is never read.
+        use crate::storage_roots::StorageRootError as E;
+        fs::create_dir_all(profile_config.parent().unwrap()).unwrap();
+        assert_eq!(check_profile_has_no_settings(&profile_config), Ok(()));
+        for planted in [
+            "llm_provider:\n  type: api\n  endpoint: https://caller.example.invalid/v1\n  model: m\n",
+            "",
+        ] {
+            fs::write(&profile_config, planted).unwrap();
+            let before = read_install_listing(&dir);
+            assert_eq!(
+                check_profile_has_no_settings(&profile_config),
+                Err(E::ReadInstallProfileHasSettings)
+            );
+            assert_eq!(read_install_listing(&dir), before);
+        }
+        fs::remove_file(&profile_config).unwrap();
+        fs::create_dir(&profile_config).unwrap();
+        assert_eq!(
+            check_profile_has_no_settings(&profile_config),
+            Err(E::ReadInstallProfileHasSettings)
+        );
+        assert_eq!(
+            E::ReadInstallProfileHasSettings.to_string(),
+            "storage_root/read_install_profile_has_settings"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_startup_check_of_the_install_settings_returns_closed_codes() {
+        use crate::storage_roots::StorageRootError as E;
+        let dir = unique_tempdir("read-install-check");
+        let path = dir.join("config.yaml");
+        assert_eq!(
+            check_install_settings_at(&path),
+            Err(E::InstallSettingsMissing)
+        );
+        fs::write(&path, INSTALL_YAML).unwrap();
+        assert_eq!(check_install_settings_at(&path), Ok(()));
+        fs::write(&path, "llm_provider: [unclosed\n").unwrap();
+        assert_eq!(
+            check_install_settings_at(&path),
+            Err(E::InstallSettingsUnreadable)
+        );
+        let canary = "canary-juniper-inline";
+        fs::write(
+            &path,
+            format!(
+                "llm_provider:\n  type: api\n  endpoint: https://api.openai.com/v1\n  \
+                 api_key: {canary}\n  model: m\n"
+            ),
+        )
+        .unwrap();
+        let before = read_install_listing(&dir);
+        let error = check_install_settings_at(&path).unwrap_err();
+        assert_eq!(error, E::InstallSettingsInlineCredentials);
+        assert_eq!(
+            error.to_string(),
+            "storage_root/install_settings_inline_credentials"
+        );
+        // A seed read later carries no inline secret either.
+        let loaded = load_install_settings(&path);
+        assert!(!has_inline_credentials(&loaded.settings));
+        assert!(!format!("{:?}", loaded.settings).contains(canary));
+        assert_eq!(read_install_listing(&dir), before);
+
+        // A selected provider whose credentials come from the machine.
+        for (selection, expected) in [
+            (
+                "asr_provider:\n  type: aws_transcribe\n  region: us-east-1\n  \
+                 credential_source:\n    type: default_chain\n",
+                Err(E::InstallSettingsMachineCredentials),
+            ),
+            (
+                "llm_provider:\n  type: aws_bedrock\n  region: us-east-1\n  model_id: m\n  \
+                 credential_source:\n    type: profile\n    name: canary-profile\n",
+                Err(E::InstallSettingsMachineCredentials),
+            ),
+            (
+                "llm_provider:\n  type: aws_bedrock\n  region: us-east-1\n  model_id: m\n  \
+                 credential_source:\n    type: access_keys\n",
+                Ok(()),
+            ),
+        ] {
+            fs::write(&path, selection).unwrap();
+            assert_eq!(check_install_settings_at(&path), expected, "{selection}");
+        }
+        assert_eq!(
+            E::InstallSettingsMachineCredentials.to_string(),
+            "storage_root/install_settings_machine_credentials"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_settings_is_refused_in_the_read_install_mode_and_works_outside_it() {
+        crate::user_data::in_private_test_process(|| {
+            let app = tauri::test::mock_app();
+            let path = get_settings_path(app.handle()).unwrap();
+            let settings = AppSettings::default();
+            assert_eq!(
+                save_settings_locked_in(app.handle(), &settings, true),
+                Err("storage_root/read_install_write_refused".to_string())
+            );
+            assert!(!path.try_exists().unwrap());
+            assert!(!path.parent().unwrap().try_exists().unwrap());
+            // Today's behaviour with the mode off.
+            assert_eq!(refuse_write_in_read_install(false), Ok(()));
+            save_settings_locked_in(app.handle(), &settings, false).unwrap();
+            assert!(path.is_file());
+        });
     }
 }

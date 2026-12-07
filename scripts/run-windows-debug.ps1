@@ -22,7 +22,7 @@
 param(
     # Produce a standalone --debug exe instead of running `tauri dev`.
     [switch]$Build,
-    # Build the cloud-only feature set (no whisper/llama/mistralrs). This sidesteps
+    # Build the cloud-only feature set (no whisper/llama). This sidesteps
     # the CRT mismatch entirely (single CRT) and is the fastest debug loop when you
     # don't need local ML. ADR-0007.
     [switch]$Cloud

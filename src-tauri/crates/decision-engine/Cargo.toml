@@ -6,15 +6,25 @@ publish = false
 
 [features]
 default = []
+laya = ["decision-laya"]
+d3 = ["decision-d3"]
 decision-laya = ["dep:ort", "dep:tokenizers", "dep:unicode-script"]
 # Decision 3.0 on candle (docs/designs/d3-native-runtime-2026-10-18.md). candle-core/candle-nn are the
-# versions mistralrs already pins in Cargo.lock.
-decision-d3 = ["dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
+# versions pinned in Cargo.lock (mistralrs, which used to share them, was retired in #695).
+decision-d3 = ["audio-graph-gpu-apple?/candle", "audio-graph-gpu-pc/candle", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
 # Clef-flash on the same candle Qwen3.5 encoder (docs/designs/clef-flash-native-2026-10-18.md).
-decision-clef = ["dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
-cuda = ["ort?/cuda", "candle-core?/cuda", "candle-nn?/cuda"]
-vulkan = ["ort?/directml"]
-metal = ["ort?/coreml", "candle-core?/metal", "candle-nn?/metal"]
+decision-clef = ["audio-graph-gpu-apple?/candle", "audio-graph-gpu-pc/candle", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
+gpu-cuda = ["ort?/cuda", "audio-graph-gpu-pc?/cuda"]
+gpu-directml = ["ort?/directml"]
+gpu-coreml = ["ort?/coreml"]
+gpu-metal = ["dep:audio-graph-gpu-apple"]
+# No Vulkan Candle/ORT provider. WinML catalog registration is tracked in #715.
+gpu-vulkan = []
+gpu-winml = []
+# Deprecated compatibility aliases. Select gpu-directml or gpu-coreml for ORT.
+cuda = ["gpu-cuda"]
+vulkan = ["gpu-vulkan"]
+metal = ["gpu-metal"]
 
 [dependencies]
 audio-graph-decision-contract = { path = "../decision-contract" }
@@ -29,6 +39,14 @@ candle-core = { version = "=0.10.2", optional = true }
 candle-nn = { version = "=0.10.2", optional = true }
 half = { version = "2", optional = true }
 rayon = { version = "1", optional = true }
+
+# Cargo features are additive. Target-specific dependencies keep a foreign SDK
+# out of the native build, including when a caller enables several GPU flags.
+[target.'cfg(target_os = "macos")'.dependencies]
+audio-graph-gpu-apple = { path = "../gpu-apple", optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+audio-graph-gpu-pc = { path = "../gpu-pc", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.50.0", features = ["macros", "rt-multi-thread"] }

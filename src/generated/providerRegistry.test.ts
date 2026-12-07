@@ -28,7 +28,6 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
         "llm.sambanova",
         "llm.openrouter",
         "llm.aws_bedrock",
-        "llm.mistralrs",
         "tts.none",
         "tts.deepgram_aura",
       ]),
@@ -421,10 +420,8 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
       "local-ml",
       "llm-llama",
     ]);
-    expect(providersById.get("llm.mistralrs")?.required_features).toEqual([
-      "local-ml",
-      "llm-mistralrs",
-    ]);
+    // mistral.rs was retired (#695): no Cargo feature enables it any more.
+    expect(providersById.get("llm.mistralrs")?.required_features).toEqual([]);
     expect(
       providersById.get("diarization.sortformer")?.required_features,
     ).toEqual(["diarization"]);
@@ -435,9 +432,29 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
     for (const provider of GENERATED_PROVIDER_REGISTRY.filter(
       (item) => item.transport === "local",
     )) {
-      if (provider.id === "tts.none") continue;
+      if (provider.id === "tts.none" || provider.id === "llm.mistralrs") {
+        continue;
+      }
       expect(provider.required_features.length).toBeGreaterThan(0);
     }
+  });
+
+  it("keeps the retired mistral.rs provider planned and unselectable", () => {
+    const mistralrs = GENERATED_PROVIDER_REGISTRY.find(
+      (provider) => provider.id === "llm.mistralrs",
+    );
+
+    // The descriptor survives so persisted `mistralrs` settings still resolve,
+    // but the UI must never offer an unloadable local LLM (#695).
+    expect(mistralrs?.settings_variant).toBe("mistralrs");
+    expect(mistralrs?.status).toBe("planned");
+    expect(mistralrs?.ui_selectable).toBe(false);
+    expect(mistralrs?.roadmap?.not_selectable_reason).toMatch(/llama\.cpp/);
+    expect(
+      GENERATED_PROVIDER_REGISTRY.find(
+        (provider) => provider.id === "llm.local_llama",
+      )?.ui_selectable,
+    ).toBe(true);
   });
 
   it("captures provider-specific wire audio formats", () => {

@@ -643,3 +643,111 @@ fn historical_projection_losing_speaker_history_preserves_all_revisions_in_a_ret
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn tied_graph_review_and_export_resolve_without_rewriting_saved_graph() {
+    crate::user_data::in_private_test_process(|| {
+        use crate::identity::ClusterRef;
+        use crate::projections::{
+            MaterializedGraph, ProjectionBasis, ProjectionOperation, SpeakerTimeline,
+        };
+        use crate::timeline::test_support::{anonymous_turn, rename};
+        let session = "graph-reader-fixture";
+        let repo = FileMemoryRepository::user_data();
+        let (turn, _, span) = anonymous_turn("fixture-turn", "fixture-source", 1.0);
+        repo.append_transcript_event(session, &turn).unwrap();
+        repo.append_diarization_span_revision(session, &span)
+            .unwrap();
+        let mut timeline = SpeakerTimeline::replay(session, [span.clone()]).unwrap();
+        let batch = rename(&mut timeline, &span, "Name A Canary");
+        repo.append_speaker_relabel_batch(session, &batch).unwrap();
+        let mut patch = report_graph_patch(1, ProjectionBasis::from_transcript_events(&[turn]));
+        let ProjectionOperation::UpsertGraphNode { speaker_origin, .. } = &mut patch.operations[0]
+        else {
+            unreachable!()
+        };
+        *speaker_origin = ClusterRef::origin(&span);
+        let mut graph = MaterializedGraph::new(session);
+        graph.apply_patch(&patch, None).unwrap();
+        repo.save_materialized_graph(session, &graph).unwrap();
+        let path = crate::user_data::resolve_materialized_graph_path(session).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let capture = crate::test_log_capture::ThreadLogCapture::start();
+        let review = load_session_graph_artifact_impl(session.into())
+            .unwrap()
+            .unwrap();
+        let export = session_export_bundle(session)
+            .unwrap()
+            .core
+            .materialized_graph
+            .unwrap();
+        let logs = crate::test_log_capture::render(&capture.finish());
+        assert_eq!(review.nodes[0].name, "Name A Canary");
+        assert_eq!(export.nodes[0].name, "Name A Canary");
+        assert_eq!(review.nodes[0].speaker_origin, ClusterRef::origin(&span));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!logs.contains("Name A Canary"));
+
+        repo.append_projection_patch(session, &patch).unwrap();
+        let patch_path = crate::user_data::resolve_projection_events_path(session).unwrap();
+        let patch_bytes = std::fs::read(&patch_path).unwrap();
+        let replay = load_session_graph_artifact_impl(session.into())
+            .unwrap()
+            .unwrap();
+        let export = session_export_bundle(session)
+            .unwrap()
+            .core
+            .materialized_graph
+            .unwrap();
+        assert_eq!(replay.nodes[0].name, "Name A Canary");
+        assert_eq!(export.nodes[0].name, "Name A Canary");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(patch_path).unwrap(), patch_bytes);
+    });
+}
+
+#[test]
+fn tied_graph_live_read_and_idle_read_follow_speaker_state_not_reducer_name() {
+    crate::user_data::in_private_test_process(|| {
+        use crate::identity::ClusterRef;
+        use crate::projections::{ProjectionBasis, ProjectionOperation, SpeakerTimeline};
+        use crate::timeline::test_support::{anonymous_turn, rename};
+        let state = AppState::new();
+        let session = state.current_session_id();
+        let (turn, _, span) = anonymous_turn("fixture-turn", "fixture-source", 1.0);
+        let mut patch = report_graph_patch(1, ProjectionBasis::from_transcript_events(&[turn]));
+        let ProjectionOperation::UpsertGraphNode { speaker_origin, .. } = &mut patch.operations[0]
+        else {
+            unreachable!()
+        };
+        *speaker_origin = ClusterRef::origin(&span);
+        state
+            .materialized_projection_state
+            .lock()
+            .unwrap()
+            .graph
+            .apply_patch(&patch, None)
+            .unwrap();
+        *state.speaker_timeline.lock().unwrap() =
+            SpeakerTimeline::replay(&session, [span.clone()]).unwrap();
+        assert_eq!(
+            live_graph_view_for_state(&state, &session).unwrap().nodes[0].name,
+            "Speaker 1"
+        );
+        rename(&mut state.speaker_timeline.lock().unwrap(), &span, "Name A");
+        assert_eq!(
+            live_graph_view_for_state(&state, &session).unwrap().nodes[0].name,
+            "Name A"
+        );
+        assert_eq!(
+            state
+                .materialized_projection_state
+                .lock()
+                .unwrap()
+                .graph
+                .nodes[0]
+                .name,
+            "Private Node"
+        );
+    });
+}

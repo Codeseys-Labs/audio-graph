@@ -93,6 +93,7 @@ pub fn checkpoint_for_request(request: &DecisionRequest) -> Checkpoint {
 }
 
 struct Model {
+    fixed_shape_padding: bool,
     session: Session,
     tok: Tokenizer,
     config: Config,
@@ -103,7 +104,10 @@ fn internal<T, E>(result: Result<T, E>) -> Result<T, DecisionError> {
     result.map_err(|_| DecisionError::Internal)
 }
 
-fn provider_builder(provider: ExecutionProvider) -> Result<SessionBuilder, DecisionError> {
+fn provider_builder(
+    provider: ExecutionProvider,
+    threads: Option<usize>,
+) -> Result<SessionBuilder, DecisionError> {
     if !provider.is_compiled() {
         return Err(DecisionError::EngineUnavailable {
             feature: provider.feature().unwrap_or("decision-laya"),
@@ -121,18 +125,21 @@ fn provider_builder(provider: ExecutionProvider) -> Result<SessionBuilder, Decis
     let _ = internal(ort::init_from(library))?
         .with_telemetry(false)
         .commit();
-    let builder = internal(Session::builder())?;
+    let mut builder = internal(Session::builder())?;
+    if let Some(n) = threads {
+        builder = internal(builder.with_intra_threads(n))?;
+    }
     let builder = internal(builder.with_optimization_level(GraphOptimizationLevel::Level3))?;
     match provider {
         ExecutionProvider::Cpu => Ok(builder),
-        #[cfg(all(feature = "cuda", any(target_os = "windows", target_os = "linux")))]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         ExecutionProvider::Cuda => internal(
             builder.with_execution_providers([ort::ep::CUDA::default()
                 .with_tf32(false)
                 .build()
                 .error_on_failure()]),
         ),
-        #[cfg(all(feature = "vulkan", target_os = "windows"))]
+        #[cfg(all(feature = "gpu-directml", target_os = "windows"))]
         ExecutionProvider::DirectMl => {
             let builder = internal(builder.with_parallel_execution(false))?;
             let builder = internal(builder.with_memory_pattern(false))?;
@@ -140,7 +147,7 @@ fn provider_builder(provider: ExecutionProvider) -> Result<SessionBuilder, Decis
                 ort::ep::DirectML::default().build().error_on_failure(),
             ]))
         }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        #[cfg(all(feature = "gpu-coreml", target_os = "macos"))]
         ExecutionProvider::CoreMl => internal(
             builder
                 .with_execution_providers([ort::ep::CoreML::default().build().error_on_failure()]),
@@ -153,7 +160,11 @@ fn provider_builder(provider: ExecutionProvider) -> Result<SessionBuilder, Decis
 }
 
 impl Model {
-    fn load(directory: &Path, provider: ExecutionProvider) -> Result<Self, DecisionError> {
+    fn load(
+        directory: &Path,
+        provider: ExecutionProvider,
+        threads: Option<usize>,
+    ) -> Result<Self, DecisionError> {
         let (graph_file, config_file) = if directory.join("model-fp32.onnx").is_file() {
             ("model-fp32.onnx", "rl_agent_config.json")
         } else {
@@ -197,8 +208,9 @@ impl Model {
             mask,
             mask_text,
         };
-        let session =
-            internal(provider_builder(provider)?.commit_from_file(directory.join(graph_file)))?;
+        let session = internal(
+            provider_builder(provider, threads)?.commit_from_file(directory.join(graph_file)),
+        )?;
         let required_inputs = [
             "input_ids",
             "attention_mask",
@@ -218,6 +230,7 @@ impl Model {
             return Err(DecisionError::Internal);
         }
         Ok(Self {
+            fixed_shape_padding: provider == ExecutionProvider::DirectMl,
             session,
             tok,
             config,
@@ -270,6 +283,13 @@ impl Model {
             .max()
             .unwrap_or(2)
             .max(2);
+        // DirectML reuses compiled graphs across utterances with different token
+        // and marker counts. Attention and marker masks exclude the padding.
+        let (length, width) = if self.fixed_shape_padding {
+            (self.config.max_len, 44)
+        } else {
+            (length, width)
+        };
         let mut ids = vec![self.special.pad; batch * length];
         let mut attention = vec![0_i64; batch * length];
         let mut markers = vec![0_i64; batch * width];
@@ -330,13 +350,16 @@ struct LoadedModels {
 pub struct LayaEngine {
     directory: PathBuf,
     provider: ExecutionProvider,
+    threads: Option<usize>,
     allow_large: bool,
     models: Arc<LoadedModels>,
 }
 
 impl LayaEngine {
     pub fn load(config: &EngineConfig) -> Result<Self, DecisionError> {
-        if !config.execution_provider.is_compiled() {
+        if config.execution_provider == ExecutionProvider::Metal
+            || !config.execution_provider.is_compiled()
+        {
             return Err(DecisionError::EngineUnavailable {
                 feature: config
                     .execution_provider
@@ -347,6 +370,7 @@ impl LayaEngine {
         Ok(Self {
             directory: config.models_dir.clone(),
             provider: config.execution_provider,
+            threads: config.cpu_threads,
             allow_large: config.allow_large_choice_sets,
             models: Arc::default(),
         })
@@ -401,6 +425,7 @@ impl DecisionEngine for LayaEngine {
         let models = Arc::clone(&self.models);
         let directory = self.directory.clone();
         let provider = self.provider;
+        let threads = self.threads;
         let allow_large = self.allow_large;
         tokio::task::spawn_blocking(move || {
             let state = sequence::state_text(&request.state);
@@ -410,7 +435,7 @@ impl DecisionEngine for LayaEngine {
             };
             let mut slot = slot.lock().map_err(|_| DecisionError::Internal)?;
             if slot.is_none() {
-                *slot = Some(Model::load(&directory.join(folder), provider)?);
+                *slot = Some(Model::load(&directory.join(folder), provider, threads)?);
             }
             slot.as_mut()
                 .ok_or(DecisionError::Internal)?

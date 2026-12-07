@@ -20,7 +20,7 @@
 // INSIDE the webview, where both genuinely exist -- so they need a minimal
 // ambient declaration rather than pulling in the full (and here, unwanted)
 // `DOM` lib.
-import { statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { realDataFingerprint } from "../dataRoot.js";
 
@@ -214,11 +214,21 @@ async function installIpcMockBridge(): Promise<void> {
 
 describe("AudioGraph desktop shell (embedded WebdriverIO/Tauri E2E)", () => {
   after(() => {
-    const root = process.env.AUDIOGRAPH_DATA_DIR;
-    if (!root) throw new Error("Missing isolated app data directory");
-    // Registration at app startup exercises the real Rust writer.
-    expect(statSync(join(root, "sessions.json")).isFile()).toBe(true);
+    const profile = process.env.AUDIOGRAPH_PROFILE_DIR;
+    if (!profile) throw new Error("Missing isolated app profile");
+    expect(statSync(join(profile, "data", "sessions.json")).isFile()).toBe(
+      true,
+    );
+    expect(
+      statSync(join(profile, "data", "logs", "audio-graph.log")).isFile(),
+    ).toBe(true);
+    expect(statSync(join(profile, "settings", "config.yaml")).isFile()).toBe(
+      true,
+    );
     expect(realDataFingerprint()).toBe(process.env.AUDIOGRAPH_E2E_HOME_DIGEST);
+    if (process.platform === "win32" || process.platform === "linux") {
+      expect(readdirSync(join(profile, "webview")).length).toBeGreaterThan(0);
+    }
   });
 
   before(async () => {

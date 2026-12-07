@@ -1,5 +1,6 @@
 {
     "$schema": "https://raw.githubusercontent.com/nicegui/nicegui/refs/heads/main/nicegui/templates/tauri_conf_v2_schema.json",
+    "identifier": "com.audiograph.shelle2e",
     "app": {
         "withGlobalTauri": true,
         "security": {
