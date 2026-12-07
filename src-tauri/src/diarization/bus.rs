@@ -24,12 +24,11 @@
 //! others got, so a count each kept for itself could differ; the name on the
 //! chunk cannot.
 //!
-//! Std-only and compiled in every build; the engines behind a lane are
-//! feature-gated elsewhere.
+//! The router is compiled in every build. The engines are feature-gated.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::SessionSpeakerSpan;
 use crate::audio::mixer::MIXED_SOURCE_ID;
@@ -311,6 +310,14 @@ pub enum RouteOutcome {
     Unserved,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum LaneOpenError {
+    #[error("runtime/{0}")]
+    TransientBusy(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode),
+    #[error("{0}")]
+    Permanent(&'static str),
+}
+
 struct LaneSlot<L> {
     clock: DiarizationFeedClock,
     lane: L,
@@ -324,6 +331,7 @@ pub struct PerSourceDiarizationRouter<L> {
     /// `None` records a source whose lane could not be opened, so opening is
     /// not retried on every chunk.
     lanes: HashMap<Arc<str>, Option<LaneSlot<L>>>,
+    retry_at: HashMap<Arc<str>, (Instant, Duration)>,
     stats: DiarizationBusStats,
 }
 
@@ -331,6 +339,7 @@ impl<L> Default for PerSourceDiarizationRouter<L> {
     fn default() -> Self {
         Self {
             lanes: HashMap::new(),
+            retry_at: HashMap::new(),
             stats: DiarizationBusStats::default(),
         }
     }
@@ -346,7 +355,16 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
     pub fn route(
         &mut self,
         chunk: &ProcessedAudioChunk,
-        open_lane: impl FnOnce(&str) -> Option<L>,
+        open_lane: impl FnOnce(&str) -> Result<L, LaneOpenError>,
+    ) -> RouteOutcome {
+        self.route_with_clock(chunk, open_lane, Instant::now)
+    }
+
+    fn route_with_clock(
+        &mut self,
+        chunk: &ProcessedAudioChunk,
+        open_lane: impl FnOnce(&str) -> Result<L, LaneOpenError>,
+        now: impl Fn() -> Instant,
     ) -> RouteOutcome {
         if chunk.source_id.as_ref() == MIXED_SOURCE_ID || !chunk.matches_processed_audio_contract()
         {
@@ -356,19 +374,33 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
         if chunk.data.is_empty() {
             return RouteOutcome::Empty;
         }
-        if !self.lanes.contains_key(&chunk.source_id) {
-            let lane = if self.lanes.len() < MAX_DIARIZATION_LANES {
-                open_lane(&chunk.source_id)
-            } else {
-                None
+        let retry = self.retry_at.get(&chunk.source_id).copied();
+        if (!self.lanes.contains_key(&chunk.source_id) && self.lanes.len() < MAX_DIARIZATION_LANES)
+            || retry.is_some_and(|(deadline, _)| now() >= deadline)
+        {
+            let lane = match open_lane(&chunk.source_id) {
+                Ok(lane) => {
+                    self.retry_at.remove(&chunk.source_id);
+                    Some(LaneSlot {
+                        clock: Default::default(),
+                        lane,
+                    })
+                }
+                Err(LaneOpenError::TransientBusy(_)) => {
+                    let delay = retry.map_or(Duration::from_millis(250), |(_, previous)| {
+                        (previous * 2).min(Duration::from_secs(5))
+                    });
+                    self.retry_at
+                        .insert(chunk.source_id.clone(), (now() + delay, delay));
+                    None
+                }
+                Err(LaneOpenError::Permanent(reason)) => {
+                    log::warn!("Local diarization unavailable: {reason}");
+                    self.retry_at.remove(&chunk.source_id);
+                    None
+                }
             };
-            self.lanes.insert(
-                Arc::clone(&chunk.source_id),
-                lane.map(|lane| LaneSlot {
-                    clock: DiarizationFeedClock::default(),
-                    lane,
-                }),
-            );
+            self.lanes.insert(chunk.source_id.clone(), lane);
         }
         let Some(Some(slot)) = self.lanes.get_mut(&chunk.source_id) else {
             self.stats.unserved_chunks += 1;
@@ -836,7 +868,7 @@ mod tests {
         router: &mut PerSourceDiarizationRouter<RecordingLane>,
         chunk: &ProcessedAudioChunk,
     ) -> RouteOutcome {
-        router.route(chunk, |_| Some(RecordingLane::default()))
+        router.route(chunk, |_| Ok(RecordingLane::default()))
     }
 
     #[test]
@@ -1103,7 +1135,7 @@ mod tests {
         for index in 0..3 {
             let outcome = router.route(&chunk("mic", index, 0.1), |_| {
                 attempts += 1;
-                None
+                Err(LaneOpenError::Permanent("model unavailable"))
             });
             assert_eq!(outcome, RouteOutcome::Unserved);
         }
@@ -1111,6 +1143,42 @@ mod tests {
         assert_eq!(router.stats().unserved_chunks, 3);
         assert_eq!(router.lane_count(), 0);
         assert!(router.into_lanes().is_empty());
+    }
+
+    #[test]
+    fn busy_lane_retries_after_backoff_and_anchors_at_recovery() {
+        use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy;
+        let mut router = PerSourceDiarizationRouter::<RecordingLane>::new();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        assert_eq!(
+            router.route_with_clock(
+                &chunk("mic", 0, 0.1),
+                |_| Err(LaneOpenError::TransientBusy(LocalResourceBusy)),
+                || start
+            ),
+            RouteOutcome::Unserved
+        );
+        assert_eq!(
+            router.route_with_clock(
+                &chunk("mic", 1, 0.1),
+                |_| panic!("retry too early"),
+                || deadline - Duration::from_nanos(1)
+            ),
+            RouteOutcome::Unserved
+        );
+        assert!(matches!(
+            router.route_with_clock(
+                &chunk("mic", 2, 0.1),
+                |_| Ok(RecordingLane::default()),
+                || deadline
+            ),
+            RouteOutcome::Fed(FeedAdvance {
+                step: FeedStep::Anchored,
+                ..
+            })
+        ));
+        assert_eq!(router.lane_count(), 1);
     }
 
     #[test]

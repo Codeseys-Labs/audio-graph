@@ -37,9 +37,12 @@ impl ShadowRuntime {
     ) {
         self.engines.set_fixture(engine);
     }
-    pub fn new(session_id: &str) -> Self {
+    pub(crate) fn with_scheduler(
+        session_id: &str,
+        scheduler: audio_graph_local_compute::LocalResourceScheduler,
+    ) -> Self {
         Self {
-            engines: route::EngineCache::default(),
+            engines: route::EngineCache::with_scheduler(scheduler),
             counters: Mutex::new(SessionCounters {
                 session_id: session_id.into(),
                 questions: BTreeMap::new(),

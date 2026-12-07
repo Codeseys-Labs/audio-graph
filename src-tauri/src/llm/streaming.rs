@@ -1914,7 +1914,7 @@ mod tests {
             StreamParams::default(),
         )
         .with_backend_handles(StreamBackendHandles {
-            local_llama: Some(Arc::new(Mutex::new(None))),
+            local_llama: Some(Arc::default()),
             ..StreamBackendHandles::empty()
         });
 
@@ -1936,9 +1936,7 @@ mod tests {
     }
 
     #[cfg(feature = "llm-llama")]
-    fn local_llama_request(
-        handle: Arc<Mutex<Option<crate::llm::engine::LlmEngine>>>,
-    ) -> StreamChatRequest {
+    fn local_llama_request(handle: Arc<Mutex<crate::llm::engine::LlmSlot>>) -> StreamChatRequest {
         StreamChatRequest::new(
             LlmProvider::LocalLlama,
             None,
@@ -1963,7 +1961,7 @@ mod tests {
             std::time::Duration::ZERO,
             14,
         );
-        let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
+        let request = local_llama_request(Arc::new(Mutex::new(engine.into())));
 
         let (mut rx, _cancel) = stream_chat_for_test(request);
         let mut deltas = Vec::new();
@@ -2017,7 +2015,7 @@ mod tests {
             std::time::Duration::from_millis(50),
             4,
         );
-        let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
+        let request = local_llama_request(Arc::new(Mutex::new(engine.into())));
 
         let (mut rx, cancel) = stream_chat_for_test(request);
         cancel.cancel();
@@ -2040,7 +2038,7 @@ mod tests {
             std::time::Duration::from_millis(100),
             8,
         );
-        let handle = Arc::new(Mutex::new(Some(engine)));
+        let handle = Arc::new(Mutex::new(engine.into()));
 
         let (mut first_rx, first_cancel) =
             stream_chat_for_test(local_llama_request(handle.clone()));
@@ -2105,7 +2103,7 @@ mod tests {
         let engine = crate::llm::engine::LlmEngine::test_with_stream_error(engine_failure(
             Code::InvalidResponse,
         ));
-        let request = local_llama_request(Arc::new(Mutex::new(Some(engine))));
+        let request = local_llama_request(Arc::new(Mutex::new(engine.into())));
 
         let (mut rx, _cancel) = stream_chat_for_test(request);
         match rx.recv().await.expect("error frame") {

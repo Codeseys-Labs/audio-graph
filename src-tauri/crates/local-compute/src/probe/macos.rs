@@ -60,12 +60,14 @@ impl Device {
             }
             let system_free = self.unified_system_free(total)?;
             Some(VramBudget {
+                adapter_id: self.metal.registry_id().into(),
                 kind: MemoryKind::Unified,
                 total,
                 free: system_free.min(metal_free),
             })
         } else {
             Some(VramBudget {
+                adapter_id: self.metal.registry_id().into(),
                 kind: MemoryKind::Discrete,
                 total: working_set,
                 free: metal_free,

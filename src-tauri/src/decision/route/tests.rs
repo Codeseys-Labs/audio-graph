@@ -71,6 +71,109 @@ impl DecisionEngine for Fake {
         })
     }
 }
+
+#[tokio::test]
+async fn native_guard_parks_only_successful_loads_and_releases_evicted_residents() {
+    use audio_graph_local_compute::{
+        GpuPolicy, LocalResourceScheduler, Priority, Request, ThreadPartition, VramBudget,
+        VramProbe,
+    };
+    struct Cpu;
+    impl VramProbe for Cpu {
+        fn sample(&self) -> Option<VramBudget> {
+            None
+        }
+    }
+    let scheduler = LocalResourceScheduler::new(Cpu, 4096, 3);
+    let cache = EngineCache::with_scheduler(scheduler.clone());
+    let request_resources = Request {
+        priority: Priority::P3SystemOne,
+        gpu: GpuPolicy::CpuOnly,
+        host_bytes: 1024,
+        gpu_overhead: 0,
+        layers: 0,
+        bytes_per_layer: 0,
+        host_includes_weights: false,
+        threads: ThreadPartition {
+            ort: 1,
+            ..Default::default()
+        },
+    };
+    let guard = |fail| {
+        let resident = Arc::new(ActiveNative {
+            settings: Default::default(),
+            route_id: "route.decision.d3_edge",
+            models_dir: PathBuf::new(),
+            engine: Arc::new(Fake {
+                probability: 0.8,
+                fail,
+                calls: AtomicUsize::new(0),
+                limit: 20,
+            }),
+            lease: Mutex::new(scheduler.admit(request_resources).unwrap()),
+            loaded: Default::default(),
+        });
+        cache.cached.lock().unwrap().active.push(resident.clone());
+        NativeGuard {
+            resident: Some(resident),
+            cache: cache.cached.clone(),
+        }
+    };
+    let failed = guard(true);
+    assert!(failed.system_one(&request()).await.is_err());
+    drop(failed);
+    assert_eq!(scheduler.try_snapshot().unwrap().reserved_ram_bytes, 0);
+
+    let active = guard(false);
+    let realtime = Request {
+        priority: Priority::P1LiveStt,
+        ..request_resources
+    };
+    assert_eq!(
+        scheduler.admit(realtime).err(),
+        Some(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy)
+    );
+    let route = route_by_id("route.decision.d3_edge").unwrap();
+    let other = cache
+        .native(
+            &AuthorizedDecisionRoute { route, _seal: () },
+            Path::new(""),
+            &Default::default(),
+        )
+        .unwrap();
+    let req = request();
+    let (first, second) = tokio::join!(active.system_one(&req), other.system_one(&req));
+    first.unwrap();
+    second.unwrap();
+    drop(other);
+    assert_eq!(scheduler.try_snapshot().unwrap().idle_residents, 0);
+    drop(active);
+    let ledger = scheduler.try_snapshot().unwrap();
+    assert_eq!(
+        (
+            ledger.idle_residents,
+            ledger.active_residents,
+            ledger.reserved_threads
+        ),
+        (1, 0, 1)
+    );
+    let realtime = scheduler.admit(realtime).unwrap();
+    assert_eq!(scheduler.try_snapshot().unwrap().idle_residents, 0);
+    drop(realtime);
+    assert_eq!(scheduler.try_snapshot().unwrap().reserved_ram_bytes, 0);
+    assert!(
+        cache
+            .cached
+            .lock()
+            .unwrap()
+            .idle
+            .take()
+            .unwrap()
+            .engine
+            .resume()
+            .is_none()
+    );
+}
 fn fitted_route(_: &DecisionRouteSettings) -> &'static DecisionRoute {
     use std::sync::LazyLock;
     static PIN: LazyLock<String> = LazyLock::new(|| {
@@ -327,6 +430,58 @@ async fn dispatch_outcomes_stamp_raw_calibrated_identity_usage_and_redacted_ledg
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+#[cfg(feature = "decision-laya")]
+#[tokio::test]
+async fn multilingual_preflight_keeps_idle_llm_on_one_worker() {
+    use audio_graph_local_compute::*;
+    struct Cpu;
+    impl VramProbe for Cpu {
+        fn sample(&self) -> Option<VramBudget> {
+            None
+        }
+    }
+    let scheduler = LocalResourceScheduler::new(Cpu, 2 << 30, 3);
+    let idle = scheduler
+        .admit(crate::settings::compute::model_request(
+            WorkloadKind::Llm,
+            100,
+            false,
+        ))
+        .unwrap()
+        .park(());
+    let cache = EngineCache::with_scheduler(scheduler.clone());
+    let dir = std::env::temp_dir().join(format!("laya-preflight-{}", uuid::Uuid::new_v4()));
+    let model = "laya-english";
+    let (_, files) = crate::models::decision_model_metadata(model).unwrap();
+    std::fs::create_dir_all(dir.join(model)).unwrap();
+    for file in files {
+        let path = dir.join(model).join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    let repo = FileMemoryRepository::with_data_root(&dir);
+    let context = DispatchContext {
+        session_id: "laya-preflight",
+        settings: &Default::default(),
+        local_compute: &Default::default(),
+        privacy: PrivacyMode::LocalOnly,
+        models_dir: &dir,
+        schema_version: crate::decision::shadow::LIVE_ASSIST_SCHEMA_VERSION,
+        basis: &[],
+        repository: &repo,
+        engines: &cache,
+    };
+    let mut req = request();
+    req.state = DecisionState::Text("\u{4f60}\u{597d}".into());
+    let records = dispatch(Some("route.decision.laya"), &req, &context, &[]).await;
+    assert_eq!(
+        records[0].error_class.as_deref(),
+        Some("multilingual_distribution_deferred")
+    );
+    assert!(idle.resume().is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn preflight_and_product_gate_refuse_before_engine_call() {
     let dir = std::env::temp_dir().join(format!("decision-gates-{}", uuid::Uuid::new_v4()));

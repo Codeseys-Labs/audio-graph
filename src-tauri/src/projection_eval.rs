@@ -815,7 +815,7 @@ mod tests {
             api_key: String::new(),
         };
         let executor = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(Some(
                 OpenRouterClient::new(config)

@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::audio::AudioCaptureManager;
@@ -24,7 +24,7 @@ use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::TemporalKnowledgeGraph;
 use crate::llm::engine::ChatMessage;
 use crate::llm::streaming::StreamRegistry;
-use crate::llm::{ApiClient, LlmEngine, LlmExecutor, MistralRsEngine, OpenRouterClient};
+use crate::llm::{ApiClient, LlmExecutor, LlmSlot, MistralRsEngine, OpenRouterClient};
 use crate::openai_realtime::OpenAiRealtimeClient;
 use crate::persistence::{
     FileMemoryRepository, LocalMemoryRepository, ProjectionEventWriter, TranscriptEventWriter,
@@ -365,12 +365,9 @@ pub struct AppState {
     pub graph_extractor: Arc<RuleBasedExtractor>,
 
     /// Native LLM engine for entity extraction + chat.
-    pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
-    /// Shared owner of local admission reservations. Initializing the native
-    /// probe is deferred so constructing AppState does not open a GPU device.
-    pub local_resource_scheduler: LazyLock<audio_graph_local_compute::LocalResourceScheduler>,
-    /// Advanced under the engine lock when an explicit reload begins.
-    pub llm_load_generation: Arc<AtomicU64>,
+    pub llm_engine: Arc<Mutex<LlmSlot>>,
+    /// Shared owner of local admission reservations across all loaders.
+    pub local_resource_scheduler: audio_graph_local_compute::LocalResourceScheduler,
 
     /// OpenAI-compatible API client (alternative to native LLM).
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
@@ -1149,7 +1146,7 @@ impl AppState {
             log::warn!("Projection event persistence disabled (could not resolve data directory)");
         }
 
-        let llm_engine = Arc::new(Mutex::new(None));
+        let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
         let api_client = Arc::new(Mutex::new(None));
         let openrouter_client = Arc::new(Mutex::new(None));
         let mistralrs_engine = Arc::new(Mutex::new(None));
@@ -1159,7 +1156,11 @@ impl AppState {
             openrouter_client.clone(),
             mistralrs_engine.clone(),
         );
-        let decision_shadow = Arc::new(crate::decision::shadow::ShadowRuntime::new(&session_id));
+        let local_resource_scheduler = crate::settings::compute::scheduler();
+        let decision_shadow = Arc::new(crate::decision::shadow::ShadowRuntime::with_scheduler(
+            &session_id,
+            local_resource_scheduler.clone(),
+        ));
 
         Self {
             session_id: session_id_handle,
@@ -1188,15 +1189,7 @@ impl AppState {
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
             llm_engine,
-            local_resource_scheduler: LazyLock::new(|| {
-                let mut system = sysinfo::System::new();
-                system.refresh_memory();
-                audio_graph_local_compute::LocalResourceScheduler::for_adapter(
-                    0,
-                    system.total_memory(),
-                )
-            }),
-            llm_load_generation: Arc::default(),
+            local_resource_scheduler,
             api_client,
             openrouter_client,
             mistralrs_engine,

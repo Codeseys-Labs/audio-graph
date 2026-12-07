@@ -28,8 +28,8 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use crate::asr::TranscriptTiming;
 use crate::audio::pipeline::ProcessedAudioChunk;
 use crate::diarization::bus::{
-    ClockInterval, ClockStretch, DiarizationBusStats, DiarizationLane, LocalDiarizationSpans,
-    PerSourceDiarizationRouter,
+    ClockInterval, ClockStretch, DiarizationBusStats, DiarizationLane, LaneOpenError,
+    LocalDiarizationSpans, PerSourceDiarizationRouter,
 };
 use crate::diarization::{DiarizationBackend, DiarizationConfig, SessionSpeakerSpan};
 use crate::projections::SpeakerTimeline;
@@ -339,7 +339,7 @@ fn run_bus_consumer<L: DiarizationLane>(
     tap: &DiarizationBusTap,
     stop: &AtomicBool,
     is_transcribing: &AtomicBool,
-    mut open_lane: impl FnMut(&str) -> Option<L>,
+    mut open_lane: impl FnMut(&str) -> Result<L, LaneOpenError>,
 ) -> (Vec<L>, DiarizationBusStats) {
     /// Shuts the gate when the consumer leaves, however it leaves: a lane
     /// that panics must not leave the dispatcher queueing audio nobody reads.
@@ -602,15 +602,15 @@ mod engine {
         }
     }
 
-    /// Open `source_id`'s lane on the configured engine. `None` when the engine
-    /// cannot be built (logged; the source keeps its Simple fallback labels).
+    /// Open the configured engine for this source. Admission pressure is
+    /// retryable while the source continues using Simple fallback labels.
     pub(super) fn open_lane(
         backend: &DiarizationBackend,
         local_compute: &crate::settings::LocalComputeSettings,
         shared: &SpeechShared,
         session_id: &str,
         source_id: &str,
-    ) -> Option<LocalLane> {
+    ) -> Result<LocalLane, crate::diarization::bus::LaneOpenError> {
         #[cfg(not(feature = "diarization"))]
         let _ = local_compute;
         let emitter = LocalSpanEmitter::new(shared, session_id, source_id);
@@ -626,15 +626,23 @@ mod engine {
                 *threshold,
                 emitter,
             )
-            .map(LaneEngine::Clustering),
+            .map(LaneEngine::Clustering)
+            .ok_or(crate::diarization::bus::LaneOpenError::Permanent(
+                "Clustering unavailable",
+            )),
             #[cfg(feature = "diarization")]
-            DiarizationBackend::Sortformer { model_path } => {
-                sortformer::SortformerLane::open(model_path, local_compute, emitter)
-                    .map(LaneEngine::Sortformer)
-            }
-            _ => None,
+            DiarizationBackend::Sortformer { model_path } => sortformer::SortformerLane::open(
+                model_path,
+                local_compute,
+                &shared.local_resource_scheduler,
+                emitter,
+            )
+            .map(LaneEngine::Sortformer),
+            _ => Err(crate::diarization::bus::LaneOpenError::Permanent(
+                "No neural backend",
+            )),
         }?;
-        Some(LocalLane {
+        Ok(LocalLane {
             engine,
             spans: shared.local_diarization.spans.clone(),
             source_id: source_id.to_owned(),
@@ -920,29 +928,23 @@ mod engine {
             pub(super) fn open(
                 model_path: &Path,
                 local_compute: &crate::settings::LocalComputeSettings,
+                scheduler: &audio_graph_local_compute::LocalResourceScheduler,
                 emitter: LocalSpanEmitter,
-            ) -> Option<Self> {
-                match SortformerStream::new(model_path, local_compute) {
-                    Ok(stream) => {
-                        log::info!("Sortformer diarization lane opened");
-                        // The engine reports spans of the window it holds: one
-                        // inference window, plus what was fed while a failed
-                        // run was retried. A second covers the latter.
-                        let retain = stream
-                            .window_samples()
-                            .saturating_add(u64::from(DIARIZATION_BUS_SAMPLE_RATE));
-                        Some(Self {
-                            stream: Some(stream),
-                            clock: StreamClockMap::new(retain),
-                            emitter,
-                            failures: FeedFailureBudget::default(),
-                        })
-                    }
-                    Err(_) => {
-                        log::warn!("Sortformer diarization engine unavailable");
-                        None
-                    }
-                }
+            ) -> Result<Self, crate::diarization::bus::LaneOpenError> {
+                let stream = SortformerStream::new(model_path, local_compute, scheduler)?;
+                log::info!("Sortformer diarization lane opened");
+                // The engine reports spans of the window it holds: one
+                // inference window, plus what was fed while a failed
+                // run was retried. A second covers the latter.
+                let retain = stream
+                    .window_samples()
+                    .saturating_add(u64::from(DIARIZATION_BUS_SAMPLE_RATE));
+                Ok(Self {
+                    stream: Some(stream),
+                    clock: StreamClockMap::new(retain),
+                    emitter,
+                    failures: FeedFailureBudget::default(),
+                })
             }
 
             pub(super) fn set_clock(&mut self, position: u64, interval: ClockInterval) {
@@ -1123,7 +1125,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .insert(source_id.to_owned(), lane.clone());
-                    Some(lane)
+                    Ok(lane)
                 })
                 .1
             }
@@ -1239,13 +1241,13 @@ mod tests {
         router.route(&first, |_| {
             let lane = CountingLane::default();
             lanes.push(lane.clone());
-            Some(lane)
+            Ok(lane)
         });
         for index in 1..=total as u64 {
             bus.registry.dispatch(chunk("mic", index, 0.1));
         }
         for queued in bus.tap.rx.try_iter() {
-            router.route(&queued, |_| None);
+            router.route(&queued, |_| Err(LaneOpenError::Permanent("unavailable")));
         }
 
         let lane = &lanes[0];
@@ -1431,7 +1433,7 @@ mod tests {
             let is_transcribing = bus.is_transcribing.clone();
             move || {
                 run_bus_consumer(&tap, &stop, &is_transcribing, |_| {
-                    Some(CountingLane::default())
+                    Ok(CountingLane::default())
                 })
                 .1
             }

@@ -3688,8 +3688,6 @@ pub async fn start_transcribe(
     // Product enablement is the first content-route decision. Reading the
     // in-memory settings is passive; reject a persisted deferred route before
     // synchronizing clients or starting any content consumer.
-    // Capture before reading compute settings, even if preflight delays the autoload.
-    let autoload_generation = state.llm_load_generation.load(Ordering::Acquire);
     let settings = read_settings_for_session_content(state.inner(), "asr_session")?;
     enforce_transcribe_provider_start(&settings)?;
 
@@ -4075,51 +4073,6 @@ pub async fn start_transcribe(
                     settings.privacy_mode,
                     asr_provider.requires_cloud_content_transfer(),
                 );
-
-            // If the user selected local LLM and the engine is not yet
-            // loaded, attempt to load it now on a blocking background task.
-            if matches!(llm_provider, crate::settings::LlmProvider::LocalLlama) {
-                let engine_empty = state
-                    .llm_engine
-                    .lock()
-                    .map(|g| g.is_none())
-                    .unwrap_or(false);
-                if engine_empty {
-                    let models_dir_clone = models_dir.clone();
-                    let llm_engine_clone = state.llm_engine.clone();
-                    let generation = state.llm_load_generation.clone();
-                    let compute = local_compute.clone();
-                    let model_path = models_dir_clone.join(crate::models::LLM_MODEL_FILENAME);
-                    if model_path.exists() {
-                        log::info!("Auto-loading local LLM model for LocalLlama provider...");
-                        let _ = std::thread::Builder::new()
-                            .name("llm-autoload".to_string())
-                            .spawn(move || {
-                                match crate::llm::LlmEngine::with_compute(
-                                    &model_path.to_string_lossy(),
-                                    &compute,
-                                ) {
-                                    Ok(engine) => {
-                                        if let Ok(mut guard) = llm_engine_clone.lock()
-                                            && guard.is_none()
-                                            && install_llm_if_current(
-                                                &mut guard,
-                                                &generation,
-                                                autoload_generation,
-                                                engine,
-                                            )
-                                        {
-                                            log::info!("Local LLM model auto-loaded successfully");
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!("Failed to auto-load local LLM model: {}", e);
-                                    }
-                                }
-                            });
-                    }
-                }
-            }
 
             let shared = speech::SpeechShared::for_capture(&state, app.clone(), capture.id);
 
@@ -8762,25 +8715,6 @@ pub async fn get_local_compute_status(app: tauri::AppHandle) -> AppResult<LocalC
         .map_err(|e| format!("Local compute probe task failed: {e}"))?
 }
 
-#[cfg(any(feature = "llm-llama", test))]
-fn begin_explicit_llm_load<T>(slot: &Mutex<Option<T>>, generation: &AtomicU64) -> AppResult<u64> {
-    let _guard = slot.lock().map_err(|e| e.to_string())?;
-    Ok(generation.fetch_add(1, Ordering::AcqRel) + 1)
-}
-
-fn install_llm_if_current<T>(
-    slot: &mut std::sync::MutexGuard<'_, Option<T>>,
-    generation: &AtomicU64,
-    expected: u64,
-    engine: T,
-) -> bool {
-    if generation.load(Ordering::Acquire) != expected {
-        return false;
-    }
-    **slot = Some(engine);
-    true
-}
-
 /// Load the native LLM model into memory (G2).
 ///
 /// Resolves the model path from the app data directory, then loads it on a
@@ -8812,27 +8746,18 @@ pub async fn load_llm_model(
             });
         }
 
-        let generation = begin_explicit_llm_load(&state.llm_engine, &state.llm_load_generation)?;
-        let compute = state
-            .app_settings
-            .read()
-            .map_err(|e| e.to_string())?
-            .local_compute
-            .clone();
-        let path = model_path.clone();
-        let engine = tokio::task::spawn_blocking(move || {
-            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute)
+        let slot = state.llm_engine.clone();
+        let spec = crate::llm::engine::LlmLoadSpec {
+            path: model_path,
+            settings: state.app_settings.clone(),
+            scheduler: state.local_resource_scheduler.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::llm::LlmEngine::load_slot(&slot, Some(spec), true)
         })
         .await
-        .map_err(|e| format!("Failed to spawn LLM loading task: {}", e))?
-        .map_err(|e| format!("Failed to load LLM model: {}", e))?;
-
-        let mut guard = state.llm_engine.lock().map_err(|e| e.to_string())?;
-        if !install_llm_if_current(&mut guard, &state.llm_load_generation, generation, engine) {
-            return Err("LLM model load superseded by a newer request"
-                .to_string()
-                .into());
-        }
+        .map_err(|e| format!("Failed to spawn LLM loading task: {e}"))?
+        .map_err(AppError::from)?;
 
         Ok("LLM model loaded successfully".to_string())
     }
@@ -17025,24 +16950,6 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 mod tests {
     use super::*;
     use tauri::Listener;
-
-    #[test]
-    fn newer_explicit_llm_load_invalidates_an_older_autoload() {
-        let slot = std::sync::Mutex::new(None);
-        let generation = AtomicU64::new(0);
-        let autoload = generation.load(Ordering::Acquire);
-        let install = |ticket, engine| {
-            install_llm_if_current(&mut slot.lock().unwrap(), &generation, ticket, engine)
-        };
-        assert!(install(autoload, "initial"));
-        assert_eq!(slot.lock().unwrap().take(), Some("initial"));
-        let explicit = begin_explicit_llm_load(&slot, &generation).unwrap();
-        assert!(!install(autoload, "stale"));
-        assert!(slot.lock().unwrap().is_none());
-        assert!(install(explicit, "explicit"));
-        assert!(!install(autoload, "stale"));
-        assert_eq!(*slot.lock().unwrap(), Some("explicit"));
-    }
 
     #[test]
     fn open_logs_dir_spawn_failure_returns_closed_code() {
