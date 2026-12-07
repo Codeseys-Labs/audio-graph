@@ -231,9 +231,12 @@ pub fn resolve_execution_profile(
         Some("VAD is pinned to CPU")
     } else if !selected.supports_os(os) {
         Some("backend is unavailable on this operating system")
-    } else if !compiled.iter().any(|c| c.backend == selected) {
+    } else if settings.preferred_adapter_id.is_none()
+        && !compiled.iter().any(|c| c.backend == selected)
+    {
         Some("backend is unavailable for this loader in this build")
     } else if candidate.is_none() {
+        // An ID pin needs a loader binding even when native enumeration is empty.
         Some("loader cannot verify the requested adapter")
     } else if allocation.is_some_and(|a| a.n_gpu_layers == 0) {
         Some("scheduler allocated CPU only")

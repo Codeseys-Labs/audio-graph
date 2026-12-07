@@ -205,15 +205,32 @@ fn supports(inventory: &HardwareInventory, a: &GpuAdapterInfo, backend: ComputeB
     }
 }
 
-/// The loader supplies its compiled backends in preference order. Adapter IDs
-/// identify physical hardware; a loader must verify its own ordinal before loading.
+/// Intersect the loader's bindings with the hardware inventory. An inventory
+/// ID alone does not give a loader the ability to select that physical device.
 pub fn select_execution_profile_with_inventory(
     settings: &LocalComputeSettings,
     inventory: &HardwareInventory,
     workload: WorkloadKind,
-    compiled: &[ComputeBackend],
+    compiled: &[BackendCapability<'_>],
 ) -> ExecutionProfile {
     use ComputeBackend::*;
+    let resolve = |bindings: &[BackendCapability<'_>]| {
+        resolve_execution_profile(
+            settings,
+            bindings,
+            &inventory.os,
+            inventory.cpu.physical_cores,
+            workload,
+            None,
+        )
+    };
+    if let Some(id) = settings.preferred_adapter_id.as_deref()
+        && !compiled
+            .iter()
+            .any(|binding| binding.adapter_id == Some(id))
+    {
+        return resolve(compiled);
+    }
     let requested = settings
         .per_workload_override
         .get(&workload)
@@ -221,44 +238,33 @@ pub fn select_execution_profile_with_inventory(
         .unwrap_or(settings.backend);
     let mut unknown_index = false;
     let mut capabilities = Vec::new();
-    for &backend in compiled
+    for binding in compiled
         .iter()
-        .filter(|&&b| requested == Auto || requested == b)
+        .filter(|b| requested == Auto || requested == b.backend)
     {
-        for a in inventory
-            .adapters
-            .iter()
-            .filter(|a| supports(inventory, a, backend))
-        {
-            // DXGI provides DirectML's ordinal. Other loaders may reorder the
-            // inventory. Require a loader-side binding for ambiguous ordinals.
+        let backend = binding.backend;
+        for a in inventory.adapters.iter().filter(|a| {
+            binding.adapter_id.is_none_or(|id| id == a.id) && supports(inventory, a, backend)
+        }) {
+            // Even a single hardware GPU may follow a software device in a
+            // loader's enumeration. Only DXGI or an identified binding proves an ordinal.
             if settings.adapter_index.is_some()
-                && inventory.adapters.len() > 1
                 && backend != DirectMl
+                && binding.adapter_id.is_none()
             {
                 unknown_index = true;
                 continue;
             }
+            if backend == DirectMl && binding.adapter_index != a.platform_index {
+                continue;
+            }
             capabilities.push(BackendCapability {
-                backend,
-                adapter_index: if backend == DirectMl {
-                    a.platform_index
-                } else {
-                    0
-                },
-                adapter_id: Some(&a.id),
                 memory_bytes: a.recommended_working_set_bytes.or(a.dedicated_vram_bytes),
+                ..*binding
             });
         }
     }
-    let mut profile = resolve_execution_profile(
-        settings,
-        &capabilities,
-        &inventory.os,
-        inventory.cpu.physical_cores,
-        workload,
-        None,
-    );
+    let mut profile = resolve(&capabilities);
     if profile.resolved_backend == Cpu
         && requested != Cpu
         && workload != WorkloadKind::Vad
@@ -266,12 +272,14 @@ pub fn select_execution_profile_with_inventory(
         && capabilities.is_empty()
     {
         let reason = if unknown_index {
-            "cannot verify the loader's adapter index on this multi-adapter system"
-        } else if compiled.is_empty() || (requested != Auto && !compiled.contains(&requested)) {
+            "cannot verify the loader's adapter index from the hardware inventory"
+        } else if compiled.is_empty()
+            || (requested != Auto && !compiled.iter().any(|b| b.backend == requested))
+        {
             "no matching GPU backend compiled for this workload"
         } else if inventory.adapters.is_empty() {
             "no hardware GPU adapter detected"
-        } else if (requested == Cuda || compiled == [Cuda])
+        } else if (requested == Cuda || matches!(compiled, [binding] if binding.backend == Cuda))
             && inventory
                 .adapters
                 .iter()

@@ -19,5 +19,5 @@ pub use profile::{
 };
 pub use scheduler::{
     Allocation, GpuPolicy, IdleResident, LocalResourceScheduler, Priority, Request, ResidentLease,
-    ThreadPartition,
+    ResourceLedgerSnapshot, ThreadPartition,
 };

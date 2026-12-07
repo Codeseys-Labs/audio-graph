@@ -1926,6 +1926,15 @@ export interface ExecutionProfile {
   fallback_reason: string | null;
 }
 
+export interface ResourceLedgerSnapshot {
+  reserved_vram_bytes: number;
+  pending_vram_bytes: number;
+  reserved_ram_bytes: number;
+  reserved_threads: number;
+  active_residents: number;
+  idle_residents: number;
+}
+
 export interface LocalComputeStatus {
   inventory: HardwareInventory;
   profiles: ExecutionProfile[];
@@ -1936,6 +1945,7 @@ export interface LocalComputeStatus {
     free: number;
   } | null;
   host_memory: { total_bytes: number; available_bytes: number } | null;
+  ledger: ResourceLedgerSnapshot | null;
   llm_resident: boolean | null;
   degraded_notice: string | null;
   settings: LocalComputeSettings;

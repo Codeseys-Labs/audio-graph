@@ -41,7 +41,11 @@ fn resolve(
         },
         inventory,
         WorkloadKind::Llm,
-        compiled,
+        &compiled
+            .iter()
+            .copied()
+            .map(BackendCapability::default_adapter)
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -81,12 +85,33 @@ fn amd_and_intel_use_only_compatible_adapters_and_compiled_loaders() {
         ..adapter("intel", 0x8086, 4)
     };
     let inv = inventory("windows", vec![amd, intel]);
-    let vulkan = resolve(&inv, Auto, &[Vulkan, DirectMl]);
+    let amd_binding = BackendCapability {
+        adapter_id: Some("amd"),
+        ..BackendCapability::default_adapter(Vulkan)
+    };
+    let intel_binding = BackendCapability {
+        adapter_id: Some("intel"),
+        ..BackendCapability::default_adapter(DirectMl)
+    };
+    let vulkan = select_execution_profile_with_inventory(
+        &LocalComputeSettings {
+            preferred_adapter_id: Some("amd".into()),
+            ..Default::default()
+        },
+        &inv,
+        WorkloadKind::Llm,
+        &[amd_binding, intel_binding],
+    );
     assert_eq!(
         (vulkan.resolved_backend, vulkan.adapter_id.as_deref()),
         (Vulkan, Some("amd"))
     );
-    let ort = resolve(&inv, Auto, &[DirectMl, Cuda]);
+    let ort = select_execution_profile_with_inventory(
+        &LocalComputeSettings::default(),
+        &inv,
+        WorkloadKind::DiarizationLive,
+        &[intel_binding, BackendCapability::default_adapter(Cuda)],
+    );
     assert_eq!(
         (ort.resolved_backend, ort.adapter_id.as_deref()),
         (DirectMl, Some("intel"))
@@ -106,7 +131,7 @@ fn amd_and_intel_use_only_compatible_adapters_and_compiled_loaders() {
         &pinned,
         &inv,
         WorkloadKind::DiarizationLive,
-        &[DirectMl],
+        &[intel_binding],
     );
     assert_eq!(missing.resolved_backend, Cpu);
     assert!(missing.fallback_reason.unwrap().contains("adapter"));
@@ -124,17 +149,100 @@ fn numeric_pins_require_a_known_loader_ordinal_on_mixed_systems() {
         adapter_index: Some(2),
         ..Default::default()
     };
-    let profile = |backends: &[ComputeBackend]| {
+    let profile = |backends: &[BackendCapability<'_>]| {
         select_execution_profile_with_inventory(&settings, &inv, WorkloadKind::SttLive, backends)
     };
-    let ort = profile(&[Vulkan, DirectMl]);
+    let vulkan = BackendCapability::default_adapter(Vulkan);
+    let ort = profile(&[
+        vulkan,
+        BackendCapability {
+            adapter_index: 2,
+            adapter_id: Some("intel"),
+            ..BackendCapability::default_adapter(DirectMl)
+        },
+    ]);
     assert_eq!(
         (ort.resolved_backend, ort.adapter_id.as_deref()),
         (DirectMl, Some("intel"))
     );
-    let unknown = profile(&[Vulkan]);
+    let unknown = profile(&[vulkan]);
     assert_eq!(unknown.resolved_backend, Cpu);
     assert!(unknown.fallback_reason.unwrap().contains("cannot verify"));
+}
+
+#[test]
+fn a_single_inventory_gpu_does_not_prove_vulkan_ordinal_zero() {
+    let inv = inventory("linux", vec![adapter("gpu", 0x1002, 8)]);
+    let settings = LocalComputeSettings {
+        adapter_index: Some(0),
+        ..Default::default()
+    };
+    let profile = select_execution_profile_with_inventory(
+        &settings,
+        &inv,
+        WorkloadKind::Llm,
+        &[BackendCapability::default_adapter(Vulkan)],
+    );
+    assert_eq!(profile.resolved_backend, Cpu);
+    assert!(profile.fallback_reason.unwrap().contains("cannot verify"));
+    assert_eq!(resolve(&inv, Auto, &[Vulkan]).resolved_backend, Vulkan);
+}
+
+#[test]
+fn doctor_matches_idless_loader_bindings_for_ort_and_ggml() {
+    use WorkloadKind::*;
+    let gpu = GpuAdapterInfo {
+        directml_available: true,
+        ..adapter("gpu", 0x1002, 8)
+    };
+    let inv = inventory("windows", vec![gpu]);
+    for (workload, backend) in [
+        (DiarizationLive, DirectMl),
+        (Llm, Vulkan),
+        (SttLive, Vulkan),
+        (SttBatch, Vulkan),
+    ] {
+        let bindings = [BackendCapability::default_adapter(backend)];
+        for requested in [Auto, backend] {
+            for pin in [None, Some("gpu".to_owned())] {
+                let settings = LocalComputeSettings {
+                    backend: requested,
+                    preferred_adapter_id: pin,
+                    ..Default::default()
+                };
+                let doctor =
+                    select_execution_profile_with_inventory(&settings, &inv, workload, &bindings);
+                let runtime = resolve_execution_profile(
+                    &settings,
+                    &bindings,
+                    &inv.os,
+                    inv.cpu.physical_cores,
+                    workload,
+                    None,
+                );
+                assert_eq!(doctor, runtime);
+                if settings.preferred_adapter_id.is_some() {
+                    // GGML may enumerate no usable devices even in a GPU-enabled build.
+                    assert_eq!(
+                        doctor,
+                        resolve_execution_profile(
+                            &settings,
+                            &[],
+                            &inv.os,
+                            inv.cpu.physical_cores,
+                            workload,
+                            None
+                        )
+                    );
+                    assert_eq!(doctor.resolved_backend, Cpu);
+                    assert!(doctor.fallback_reason.unwrap().contains("adapter"));
+                } else {
+                    assert_eq!(doctor.resolved_backend, backend);
+                    assert_eq!(doctor.adapter_id, None);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -173,8 +281,12 @@ fn headless_auto_explains_fallback_and_deliberate_cpu_is_quiet() {
         performance_tier: PerformanceTier::LowPower,
         ..Default::default()
     };
-    let quiet =
-        select_execution_profile_with_inventory(&low, &inv, WorkloadKind::SttLive, &[Vulkan]);
+    let quiet = select_execution_profile_with_inventory(
+        &low,
+        &inv,
+        WorkloadKind::SttLive,
+        &[BackendCapability::default_adapter(Vulkan)],
+    );
     assert_eq!(quiet.resolved_backend, Cpu);
     assert_eq!(quiet.fallback_reason, None);
 }
