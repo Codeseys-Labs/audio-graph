@@ -930,7 +930,7 @@ async fn run_io(
                         .await;
                         let _ = writer.close().await;
                         return DisconnectKind::UserRequested(
-                            drain_diagnostic.or(last_fatal_error),
+                            last_fatal_error.or(drain_diagnostic),
                         );
                     }
                     None => {
@@ -972,7 +972,11 @@ async fn run_io(
                     }
                     Ok(Message::Close(frame)) => {
                         if user_closed.load(Ordering::SeqCst) {
-                            return DisconnectKind::UserRequested(last_fatal_error);
+                            let close_diag = (!pending_flushes.is_empty()).then(|| {
+                                let code = frame.map(|frame| u16::from(frame.code));
+                                classify_close(code).into()
+                            });
+                            return DisconnectKind::UserRequested(last_fatal_error.or(close_diag));
                         }
                         let code = frame.map(|frame| u16::from(frame.code));
                         return DisconnectKind::Disconnected(classify_close(code));
