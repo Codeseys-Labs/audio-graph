@@ -803,24 +803,23 @@ pub fn silero_vad_valid(path: &Path) -> bool {
         && component_digest_matches(path, SILERO_VAD_SHA256)
 }
 
-fn verify_bare_model(path: &Path, def: &ModelDef) -> bool {
+fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) -> bool {
     #[cfg(feature = "embed-onnx")]
     {
         use audio_graph_local_compute::embed::*;
-        let pin = match def.filename {
+        let pin = match filename {
             WEIGHTS_FILE => Some(WEIGHTS_SHA256),
             TOKENIZER_FILE => Some(TOKENIZER_SHA256),
             _ => None,
         };
         if let Some(pin) = pin {
-            return verify_model_file(path, def.expected_size)
-                && component_digest_matches(path, pin);
+            return verify_model_file(path, expected_size) && component_digest_matches(path, pin);
         }
     }
-    if def.filename == SILERO_VAD_FILENAME {
+    if filename == SILERO_VAD_FILENAME {
         silero_vad_valid(path)
     } else {
-        verify_model_file(path, def.expected_size)
+        verify_model_file(path, expected_size)
     }
 }
 
@@ -838,7 +837,10 @@ fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
     }
 
     let exists = path.exists();
-    (exists, exists && verify_bare_model(path, def))
+    (
+        exists,
+        exists && verify_bare_model(path, def.filename, def.expected_size),
+    )
 }
 
 /// Check readiness of a single model file.
@@ -1020,12 +1022,11 @@ async fn create_download_file(
     Ok(tokio::io::BufWriter::with_capacity(64 * 1024, file))
 }
 
-async fn valid_downloaded_file(
-    path: &Path,
-    def: &'static ModelDef<'static>,
-) -> Result<bool, String> {
+async fn valid_downloaded_file(path: &Path, def: &ModelDef<'_>) -> Result<bool, String> {
     let path = path.to_owned();
-    download_disk_work(move || Ok(verify_bare_model(&path, def))).await
+    let filename = def.filename;
+    let size = def.expected_size;
+    download_disk_work(move || Ok(verify_bare_model(&path, filename, size))).await
 }
 
 async fn remove_download_path(path: &Path) -> Result<(), String> {
@@ -1094,18 +1095,31 @@ pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, S
         return download_archive_model(app, def, required, &models_dir, &target_path).await;
     }
 
+    download_bare_model(def, &models_dir, |progress| {
+        let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, progress);
+    })
+    .await
+}
+
+async fn download_bare_model(
+    def: &ModelDef<'_>,
+    models_dir: &Path,
+    mut emit_progress: impl FnMut(&DownloadProgress),
+) -> Result<String, String> {
+    let filename = def.filename;
+    let target_path = models_dir.join(filename);
     if valid_downloaded_file(&target_path, def).await? {
         return Ok(target_path.to_string_lossy().to_string());
     }
 
-    let _ = tokio::fs::remove_file(&target_path).await;
-
+    // Keep the existing entry, including a symlink with an unavailable target,
+    // until the verified file can replace it in one rename.
     // Download to a sibling `.download` temp file and rename onto `target_path`
     // only AFTER verification (P3). Writing straight to `target_path` means a
     // kill mid-download leaves a truncated file that, for `expected_size:None`
     // models, passes `verify_model_file` and is reported ready. The archive
     // path already uses this temp+rename idiom; mirror it here.
-    let download_path = models_dir.join(format!("{}.download", filename));
+    let download_path = models_dir.join(format!("{filename}.download"));
     let _ = tokio::fs::remove_file(&download_path).await;
 
     let client = build_download_client();
@@ -1144,7 +1158,7 @@ pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, S
                 let _ = tokio::fs::remove_file(&download_path).await;
                 let progress =
                     build_progress(def, downloaded, total_size, start.elapsed(), "error");
-                let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+                emit_progress(&progress);
                 return Err(err_msg);
             }
         };
@@ -1161,7 +1175,7 @@ pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, S
         if throttle.should_emit(Instant::now()) {
             let progress =
                 build_progress(def, downloaded, total_size, start.elapsed(), "downloading");
-            let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+            emit_progress(&progress);
         }
     }
     // Finish buffered writes before checking the file size and digest.
@@ -1181,7 +1195,7 @@ pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, S
             filename, actual_size, def.expected_size
         );
         let progress = build_progress(def, downloaded, total_size, start.elapsed(), "error");
-        let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+        emit_progress(&progress);
         return Err(err_msg);
     }
 
@@ -1198,7 +1212,7 @@ pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, S
         percent: 100.0,
         ..progress
     };
-    let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
+    emit_progress(&progress);
 
     Ok(target_path.to_string_lossy().to_string())
 }
@@ -1741,7 +1755,7 @@ mod tests {
             .unwrap();
         fs::write(&path, vec![0; TOKENIZER_SIZE as usize]).unwrap();
         assert!(verify_model_file(&path, Some(TOKENIZER_SIZE)));
-        assert!(!verify_bare_model(&path, def));
+        assert!(!verify_bare_model(&path, def.filename, def.expected_size));
         fs::remove_file(&path).unwrap();
         assert!(
             MODELS
@@ -2377,6 +2391,77 @@ mod tests {
 
     fn fresh_root(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("audiograph-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn bare_model_replaces_the_existing_entry_only_after_verification() {
+        async fn download(root: &Path, url: &str) -> Result<String, String> {
+            let def = ModelDef {
+                name: "fixture",
+                filename: "fixture.onnx",
+                url,
+                expected_size: Some(11),
+                description: "",
+                archive_required_files: None,
+                component_required_files: None,
+            };
+            download_bare_model(&def, root, |_| {}).await
+        }
+
+        let root = fresh_root("verified-replacement");
+        fs::create_dir(&root).unwrap();
+        let target = root.join("fixture.onnx");
+        let backing = root.join("external-model");
+        #[cfg(unix)]
+        let link = std::os::unix::fs::symlink(&backing, &target);
+        #[cfg(windows)]
+        let link = std::os::windows::fs::symlink_file(&backing, &target);
+        let linked = match link {
+            Ok(()) => true,
+            // Windows can require a privilege to create a symlink. Still
+            // exercise failed and successful replacement of a regular file.
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                fs::write(&target, b"old").unwrap();
+                false
+            }
+            Err(error) => panic!("could not create fixture symlink: {error}"),
+        };
+
+        let unavailable = spawn_oneshot_http(503, "Unavailable", "text/plain", "later");
+        assert!(
+            download(&root, &unavailable)
+                .await
+                .unwrap_err()
+                .contains("503")
+        );
+        if linked {
+            // The backing file becomes available again after the failed GET.
+            fs::write(&backing, b"old").unwrap();
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.is_symlink(), linked);
+
+        let invalid = spawn_oneshot_http(200, "OK", "application/octet-stream", "short");
+        assert!(
+            download(&root, &invalid)
+                .await
+                .unwrap_err()
+                .contains("verification failed")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(target.is_symlink(), linked);
+        assert!(!root.join("fixture.onnx.download").exists());
+
+        let verified = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
+        download(&root, &verified).await.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"model-bytes");
+        assert!(!target.is_symlink());
+        if linked {
+            assert_eq!(fs::read(&backing).unwrap(), b"old");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// #717 part 2: a model host's redirect to another host (its CDN) is
