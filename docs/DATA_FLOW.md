@@ -96,7 +96,7 @@ flowchart TD
 
     subgraph TRACKA["TRACK A — Speech-to-graph  (PARALLEL to B)"]
         SPEECH["speech-processor / asr-worker<br/>run_speech_processor speech/mod.rs:2631"]
-        POOLS["extraction pool (4) + agent pool (2)<br/>PARALLEL — rayon<br/>speech/mod.rs:26,42"]
+        POOLS["extraction (4) + agent proposals (2)<br/>shared Tokio runtime<br/>worker_group.rs"]
         GRAPH["Temporal Knowledge Graph<br/>Arc&lt;Mutex&gt;  state.rs:104"]
         SPEECH --> POOLS --> GRAPH
     end
@@ -159,8 +159,8 @@ flagged explicitly.
 | AWS Transcribe session | no task of its own: the session future runs on the `speech-processor` thread | `speech/mod.rs` (`run_aws_transcribe_speech_processor` calls `block_on(run_aws_transcribe_session(..))` on the shared runtime's handle) | AWS SDK event stream; transcript callbacks run on that thread | Polled inline by the calling OS thread |
 | AWS Transcribe audio forwarder | 1 per stream attempt | `asr/aws_transcribe.rs` (`spawn_blocking`) | Blocking `recv_timeout` loop that feeds captured audio to the SDK stream | The shared runtime's **blocking pool** |
 | `deepgram-event-rx` (deepgram/assemblyai) | 1 | `speech/mod.rs:4200` | Consume provider events → finals/partials | Sequential |
-| `extraction-*` pool | 4 | `speech/mod.rs:26` | Background entity extraction | **rayon**, parallel |
-| `agent-react-*` pool | 2 | `speech/mod.rs:42` | Heuristic agent proposals | **rayon**, parallel |
+| Extraction tasks | 4 active | `worker_group.rs` | Background entity extraction | Tokio, 32 waiting places |
+| Agent proposal tasks | 2 active | `worker_group.rs` | Heuristic agent proposals | Tokio, 32 waiting places |
 | `diarization-clustering` | 1 per source lane (live clustering only) | `diarization/worker.rs` (`LiveDiarizationWorker::spawn`) | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
 | `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time; a job's HTTP request (`ApiClient`, `OpenRouterClient`) is awaited with `shared_runtime::block_on`, polled on this thread (#717 part 2) |
 | `cloud-asr-worker` | 1 (cloud batch ASR) | `speech/mod.rs` (`cloud-asr-worker`) | Upload each segment to the OpenAI-compatible `/audio/transcriptions` endpoint | Sequential; each upload is awaited with `shared_runtime::block_on` (#717 part 2) |
@@ -526,7 +526,7 @@ sequenceDiagram
     participant ACC as speech-processor (accumulator)
     participant ASR as asr-worker
     participant DIAR as diarization (inline)
-    participant POOL as extraction(4) + agent(2) pools
+    participant POOL as extraction (4) + agent tasks (2)
     participant G as Knowledge Graph
 
     DISP->>ACC: ProcessedAudioChunk (speech_audio_rx)
@@ -538,7 +538,7 @@ sequenceDiagram
     DIAR->>ASR: Simple speaker label
     ASR->>ASR: local lane span covers this time? → lane's speaker replaces it
     ASR->>ASR: emit turn-event (LocalWindow) + transcript-update
-    ASR->>POOL: spawn extraction + agent tasks (FIRE-AND-FORGET)
+    ASR->>POOL: submit owned extraction and agent tasks
     POOL->>G: entities + relations (parallel, off critical path)
 ```
 
@@ -570,14 +570,12 @@ The batch path is the clearest example of **sequential-then-parallel**:
   diarization-only fallback (`run_speech_processor_diarization_only`, entered
   when a local streaming runtime is unavailable) labels its segments the same
   way. This lookup happens on these paths only.
-- **Parallel after emit:** `emit_transcript_and_extract` (`speech/mod.rs:564`)
-  dispatches two **fire-and-forget** tasks onto bounded rayon pools so the ASR
-  critical path is never blocked by LLM I/O:
-  - **extraction pool** — 4 threads (`extraction-*`, `speech/mod.rs:26`),
-  - **agent-proposal pool** — 2 threads (`agent-react-*`, `speech/mod.rs:42`).
-  rayon was chosen over `std::thread::spawn` to avoid OS-thread exhaustion in
-  long sessions (`speech/mod.rs:14-20`).
-- **Heuristic proposals never hit the network.** The agent-proposal pool
+- **Parallel after emit.** The ASR receiver submits extraction and agent proposals
+  independently to the shared Tokio runtime. Up to four extraction jobs and two
+  agent jobs run at once. Each lane accepts up to 32 more jobs. When full it
+  logs a content-free warning and skips the incoming follow-up. Transcript
+  persistence and event delivery can continue while the LLM is busy.
+- **Heuristic proposals.** The agent task
   classifies each segment by simple rules (Question / Task / Note) and emits an
   `agent-proposal` event — it never calls an LLM, so it never rate-limits.
   **Questions default to the graph:** the frontend auto-calls
@@ -593,7 +591,7 @@ sequenceDiagram
     participant MIX as audio-mixer thread
     participant WS as provider tokio runtime (WS)
     participant RX as event-receiver thread
-    participant POOL as extraction + agent pools
+    participant POOL as extraction and agent tasks
     participant G as Knowledge Graph
 
     DISP->>MIX: per-source ProcessedAudioChunk
@@ -844,7 +842,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    EXTRACT["extraction pool tasks<br/>LlmPriority::Background"] -->|enqueue| BQ
+    EXTRACT["extraction tasks<br/>LlmPriority::Background"] -->|enqueue| BQ
     CHATBLK["blocking chat<br/>(LocalLlama/MistralRs/Bedrock)<br/>LlmPriority::Interactive"] -->|enqueue| IQ
     subgraph EXEC["llm-executor (single thread)  executor.rs:206"]
         IQ["interactive VecDeque"]
@@ -889,7 +887,7 @@ flowchart TD
 ```mermaid
 flowchart LR
     subgraph WRITERS["writers (serialized by Mutex)"]
-        EX["extraction pool"]
+        EX["extraction tasks"]
         GM["gemini-event-receiver"]
         AP["approve_agent_proposal"]
     end
@@ -964,8 +962,8 @@ flowchart LR
 | Track A vs Track B | **Parallel** | both consume cloned chunks concurrently |
 | Batch ASR worker (ASR→diar→emit) | **Sequential** per segment | single thread (`speech/mod.rs:1315`) |
 | Streaming ASR (WS I/O) | **Parallel** | provider tokio runtime + event-receiver thread |
-| Entity extraction | **Parallel** | 4-thread rayon pool (`speech/mod.rs:26`) |
-| Agent proposals | **Parallel** | 2-thread rayon pool (`speech/mod.rs:42`) |
+| Entity extraction | **Parallel** | 4 active Tokio tasks (`worker_group.rs`) |
+| Agent proposals | **Parallel** | 2 active Tokio tasks (`worker_group.rs`) |
 | LLM executor jobs | **Sequential** | single worker, 1 job at a time (`executor.rs:206`) |
 | Streaming chat | **Parallel to executor** | bypasses executor, own tokio task (`streaming.rs:244`) |
 | Graph mutation | **Serialized** | `Arc<Mutex>` (`state.rs:104`) |
@@ -986,7 +984,7 @@ boundary, so a slow consumer can never stall capture:
 | dispatcher → each consumer | per-consumer drop policy in `dispatch`, **drop** + count (log ~every 50) | `consumer.rs:532`, `commands.rs:1017` |
 | accumulator → ASR worker | `try_send`, **drop** segment | `speech/mod.rs:3108` |
 | Gemini audio (to WS task) | bounded(1000) `try_send`, drops if WS backs up | `gemini/mod.rs:556,625` |
-| extraction / agent enqueue | bounded rayon pools (backpressure via pool) | `speech/mod.rs:26,42` |
+| extraction / agent enqueue | bounded Tokio admission, skip incoming follow-up when full | `worker_group.rs` |
 | background extraction (429) | **pause 60 s** | `executor.rs:37,74` |
 | playback ringbuf full | `push_samples` returns count pushed (caller tolerates) | `playback/mod.rs:261` |
 
