@@ -29435,6 +29435,24 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_preserves_graph_when_the_pending_index_is_unreadable() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, graph) = graph_shutdown_fixture();
+            let _producer = state
+                .transcript_producers
+                .register(state.status.read(|s| s.capture_state().id));
+            std::fs::write(crate::sessions::sessions_index_path().unwrap(), b"{").unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            assert!(graph.is_file());
+            assert!(
+                crate::test_log_capture::render(&capture.finish())
+                    .contains("shutdown.graph_save.failed")
+            );
+        });
+    }
+
+    #[test]
     fn shutdown_saves_graph_after_panicked_autosave_join() {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();

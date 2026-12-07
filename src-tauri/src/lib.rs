@@ -439,16 +439,14 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         move |h| {
             // A prior Stop can already have closed the row. Reopen it while an
             // accepted tail is outstanding, including if the watchdog ends recovery.
-            if refresh_snapshot
-                && crate::sessions::update_session_boundary(
+            let index_ready = !refresh_snapshot
+                || crate::sessions::update_session_boundary(
                     &h.current_session_id(),
                     crate::sessions::SessionBoundary::FinalizationPending,
                 )
-                .is_err()
-            {
-                return Outcome::Failed;
-            }
-            save_shutdown_graph(h)
+                .is_ok();
+            let saved = save_shutdown_graph(h);
+            if index_ready { saved } else { Outcome::Failed }
         },
     );
     handles.tracked_step(
