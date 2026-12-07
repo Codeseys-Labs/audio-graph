@@ -1116,14 +1116,22 @@ jobs:
         if: matrix.profile == 'shared-onnx' && matrix.os == 'linux'
         working-directory: audio-graph/src-tauri
         run: |
+          # Upstream can use the verified libraries from its cache, so only
+          # the app's provisioning guard can produce the expected failure.
+          cache="${CARGO_TARGET_DIR:-target}/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.4-linux-x64-shared-lib"
+          mkdir -p "$cache"
+          if [[ ! -d "$cache/lib" ]]; then ln -s "$SHERPA_ONNX_LIB_DIR" "$cache/lib"; fi
           unset SHERPA_ONNX_LIB_DIR SHERPA_ONNX_ARCHIVE_DIR
-          if cargo check --locked --no-default-features --features "${{ matrix.features }}" >"$RUNNER_TEMP/sherpa-check.log" 2>&1; then
-            echo "::error::unprovisioned sherpa build succeeded"
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/sherpa-check.log"
-          grep -Fq 'README.md#optional-onnx-engines' "$RUNNER_TEMP/sherpa-check.log"
-          if grep -Fq 'Downloading sherpa-onnx libs' "$RUNNER_TEMP/sherpa-check.log"; then exit 1; fi
+          for mode in unset empty; do
+            if [[ "$mode" == empty ]]; then export SHERPA_ONNX_ARCHIVE_DIR=''; fi
+            if cargo check --locked --no-default-features --features "${{ matrix.features }}" >"$RUNNER_TEMP/sherpa-check.log" 2>&1; then
+              echo "::error::unprovisioned sherpa build succeeded ($mode archive directory)"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/sherpa-check.log"
+            grep -Fq 'Set SHERPA_ONNX_LIB_DIR or SHERPA_ONNX_ARCHIVE_DIR. See README.md#optional-onnx-engines.' "$RUNNER_TEMP/sherpa-check.log"
+            if grep -Fq 'Downloading sherpa-onnx libs' "$RUNNER_TEMP/sherpa-check.log"; then exit 1; fi
+          done
 
       - name: Stage verified native DLLs beside Windows test executables
         if: matrix.os == 'windows' && (matrix.profile == 'shared-onnx' || matrix.profile == 'diarization-clustering' || matrix.profile == 'sherpa-streaming')

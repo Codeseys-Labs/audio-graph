@@ -61,7 +61,11 @@ impl fmt::Display for OnnxRuntimeError {
                 f.write_str("first failure: ")?;
             }
         }
-        f.write_str(self.reason)
+        f.write_str(self.reason)?;
+        if self.exhausted_search {
+            f.write_str(". Set ORT_DYLIB_PATH to an absolute library path.")?;
+        }
+        Ok(())
     }
 }
 
@@ -100,7 +104,7 @@ static ONNX: OnceLock<Result<SharedOnnxRuntime, OnnxRuntimeError>> = OnceLock::n
 impl LocalComputeRuntime {
     /// Resolve the already-linked sherpa image first, otherwise an explicit
     /// ORT_DYLIB_PATH, then the executable directory and platform library-path
-    /// directories, then the system loader on Linux and macOS. A relative
+    /// directories, then absolute system directories on Linux and macOS. A relative
     /// ORT_DYLIB_PATH is refused, and an empty one counts as unset.
     /// An explicit override must agree with an already loaded image.
     ///
@@ -141,6 +145,9 @@ struct ValidatedLibrary {
 }
 
 fn validate_library(path: &Path) -> Result<ValidatedLibrary, &'static str> {
+    if !path.is_absolute() {
+        return Err("library path is not absolute");
+    }
     // SAFETY: The path has been explicitly provisioned by the developer or
     // resolved from the native loader environment; it is a trusted library.
     // The handle keeps symbols and their API table valid during the checks.
@@ -151,6 +158,17 @@ fn validate_library(path: &Path) -> Result<ValidatedLibrary, &'static str> {
         > = library
             .get(b"OrtGetApiBase")
             .map_err(|_| "library does not export OrtGetApiBase")?;
+        #[cfg(target_os = "macos")]
+        {
+            // dyld may redirect an absolute request to another image. Never
+            // tell ort to initialize a path different from the one validated.
+            let mapped = symbol_path(*get_base as *const libc::c_void)
+                .filter(|p| p.is_absolute())
+                .ok_or("loaded library path is not absolute")?;
+            if !same_file::is_same_file(path, mapped).unwrap_or(false) {
+                return Err("loaded library differs from the selected candidate");
+            }
+        }
         let base = get_base().as_ref().ok_or("null ORT API base")?;
         let version = (base.GetVersionString)();
         if version.is_null() {
@@ -169,21 +187,8 @@ fn validate_library(path: &Path) -> Result<ValidatedLibrary, &'static str> {
         if minor.is_none_or(|n| n < required_api) || (base.GetApi)(required_api).is_null() {
             return Err(incompatible);
         }
-        // ort first tries executable-relative paths for a bare name. Give it
-        // the image the native loader actually chose, even if an incompatible
-        // copy exists beside the executable.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let path = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            symbol_path(*get_base as *const libc::c_void)
-                .and_then(|p| p.canonicalize().ok())
-                .ok_or("system loader returned no resolvable library path")?
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let path = path.to_owned();
         Ok(ValidatedLibrary {
-            path,
+            path: path.to_owned(),
             _handle: library,
         })
     }
@@ -210,19 +215,31 @@ fn explicit_library() -> Result<Option<PathBuf>, OnnxRuntimeError> {
     Ok(Some(path))
 }
 
-fn validate_one(path: PathBuf) -> Result<ValidatedLibrary, OnnxRuntimeError> {
-    validate_library(&path).map_err(|reason| OnnxRuntimeError::single(vec![path], reason))
+fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
+    resolve_with(validate_library)
 }
 
-fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
+fn mapped_absolute_path(loaded: PathBuf) -> Result<PathBuf, OnnxRuntimeError> {
+    if !loaded.is_absolute() {
+        return Err(OnnxRuntimeError::single(
+            vec![loaded],
+            "loaded library path is not absolute",
+        ));
+    }
+    loaded.canonicalize().map_err(|_| {
+        OnnxRuntimeError::single(
+            vec![loaded],
+            "loaded library has no resolvable absolute path",
+        )
+    })
+}
+
+fn resolve_with<T>(
+    mut validate: impl FnMut(&Path) -> Result<T, &'static str>,
+) -> Result<(T, bool), OnnxRuntimeError> {
     let override_path = explicit_library()?;
     if let Some(loaded) = loaded_path()? {
-        let resolved = loaded.canonicalize().map_err(|_| {
-            OnnxRuntimeError::single(
-                vec![loaded],
-                "loaded library has no resolvable absolute path",
-            )
-        })?;
+        let resolved = mapped_absolute_path(loaded)?;
         if let Some(path) = override_path
             && path.canonicalize().ok().as_ref() != Some(&resolved)
         {
@@ -231,7 +248,9 @@ fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
                 "ORT_DYLIB_PATH differs from the already-loaded ONNX Runtime",
             ));
         }
-        return Ok((validate_one(resolved)?, true));
+        return validate(&resolved)
+            .map(|image| (image, true))
+            .map_err(|reason| OnnxRuntimeError::single(vec![resolved], reason));
     }
     if let Some(path) = override_path {
         let resolved = path
@@ -244,7 +263,9 @@ fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
                     "ORT_DYLIB_PATH does not identify a library file",
                 )
             })?;
-        return Ok((validate_one(resolved)?, false));
+        return validate(&resolved)
+            .map(|image| (image, false))
+            .map_err(|reason| OnnxRuntimeError::single(vec![resolved], reason));
     }
     let name = format!(
         "{}onnxruntime{}",
@@ -267,6 +288,23 @@ fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
     let path_vars: [&str; 0] = [];
     for var in path_vars {
         if let Some(paths) = std::env::var_os(var) {
+            // dyld can apply its environment overrides even to an absolute
+            // dlopen path. Refuse implicit discovery if it could redirect a
+            // validated candidate through an unsafe directory.
+            #[cfg(target_os = "macos")]
+            if std::env::split_paths(&paths).any(|dir| {
+                !dir.is_absolute()
+                    || dir.join(&name).canonicalize().is_ok_and(|path| {
+                        path.parent()
+                            .is_none_or(|p| same_file::is_same_file(p, ".").unwrap_or(true))
+                    })
+            }) {
+                return Err(OnnxRuntimeError {
+                    searched: Vec::new(),
+                    reason: "unsafe dyld search directory",
+                    exhausted_search: true,
+                });
+            }
             locations.extend(
                 std::env::split_paths(&paths)
                     .filter(|dir| dir.is_absolute())
@@ -274,12 +312,28 @@ fn resolve() -> Result<(ValidatedLibrary, bool), OnnxRuntimeError> {
             );
         }
     }
-    let candidates = locations
-        .into_iter()
-        .filter_map(|p| p.canonicalize().ok().filter(|p| p.is_file()));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let candidates = candidates.chain(std::iter::once(PathBuf::from(name)));
-    first_valid(candidates, validate_library).map(|library| (library, false))
+    for dir in [
+        "/usr/local/lib",
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        "/usr/lib/x86_64-linux-gnu",
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+        "/usr/lib/aarch64-linux-gnu",
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        "/usr/lib64",
+        "/usr/lib",
+        #[cfg(target_os = "linux")]
+        "/lib",
+    ] {
+        locations.push(Path::new(dir).join(&name));
+    }
+    // Compare directory identity so an absolute alias of the working
+    // directory cannot reintroduce it. Skip on identity lookup failure.
+    let candidates = locations.into_iter().filter_map(|p| {
+        let path = p.canonicalize().ok()?;
+        (path.is_file() && !same_file::is_same_file(path.parent()?, ".").ok()?).then_some(path)
+    });
+    first_valid(candidates, validate).map(|library| (library, false))
 }
 
 fn first_valid<T>(
@@ -299,7 +353,7 @@ fn first_valid<T>(
     }
     Err(OnnxRuntimeError {
         searched,
-        reason: first_failure.unwrap_or("library not found (set ORT_DYLIB_PATH)"),
+        reason: first_failure.unwrap_or("library not found"),
         exhausted_search: true,
     })
 }
@@ -376,6 +430,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relative_mapped_name_is_rejected_before_canonicalization() {
+        let error = mapped_absolute_path(PathBuf::from("Cargo.toml")).unwrap_err();
+        assert_eq!(error.reason(), "loaded library path is not absolute");
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resolver_enumerates_only_safe_candidates_in_order() {
+        const MARKER: &str = "AG_TEST_RESOLVER_DIR";
+        let name = format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        if let Some(root) = std::env::var_os(MARKER) {
+            let root = PathBuf::from(root);
+            // Record exactly what the production resolver hands to the loader.
+            // All fixture files are plain text. No native initializer runs.
+            let error = resolve_with::<()>(|_| Err("fixture rejected")).unwrap_err();
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("AG_TEST_UNSAFE_DYLD").is_some() {
+                assert!(error.searched().is_empty());
+                assert_eq!(error.reason(), "unsafe dyld search directory");
+                return;
+            }
+            let expected = ["exe", "first", "second"]
+                .map(|dir| root.join(dir).join(&name).canonicalize().unwrap());
+            assert!(error.searched().starts_with(&expected), "{error:?}");
+            for path in error.searched() {
+                assert!(path.is_absolute());
+                assert!(!path.starts_with(root.join("cwd").canonicalize().unwrap()));
+            }
+            assert!(error.to_string().contains("ORT_DYLIB_PATH"));
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for dir in ["exe", "first", "second", "cwd", "cwd/relative"] {
+            let dir = root.join(dir);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join(&name), b"candidate marker").unwrap();
+        }
+        let executable = std::env::current_exe().unwrap();
+        let child = root.join("exe").join(executable.file_name().unwrap());
+        std::fs::copy(executable, &child).unwrap();
+        let mut command = std::process::Command::new(child);
+        command
+            .current_dir(root.join("cwd"))
+            .args([
+                "--exact",
+                "onnx::tests::resolver_enumerates_only_safe_candidates_in_order",
+            ])
+            .env_remove("ORT_DYLIB_PATH")
+            .env(MARKER, root);
+        #[cfg(windows)]
+        let var = "PATH";
+        #[cfg(target_os = "linux")]
+        let var = "LD_LIBRARY_PATH";
+        #[cfg(target_os = "macos")]
+        let var = "DYLD_FALLBACK_LIBRARY_PATH";
+        #[cfg(target_os = "macos")]
+        command.env_remove("DYLD_LIBRARY_PATH");
+        for unsafe_entry in [None, Some(""), Some("."), Some("relative")] {
+            let mut paths = vec![root.join("first"), root.join("second")];
+            #[cfg(not(target_os = "macos"))]
+            paths.push(root.join("cwd"));
+            if let Some(entry) = unsafe_entry {
+                paths.push(PathBuf::from(entry));
+                #[cfg(target_os = "macos")]
+                command.env("AG_TEST_UNSAFE_DYLD", "1");
+            }
+            let output = command
+                .env(var, std::env::join_paths(paths).unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
+    #[test]
     fn skips_old_runtime_and_stops_at_first_compatible_candidate() {
         let candidates = ["old", "compatible", "later"].map(PathBuf::from);
         let chosen = first_valid(candidates, |p| match p.to_str().unwrap() {
@@ -391,7 +532,8 @@ mod tests {
     fn skips_a_loadable_library_without_ort_get_api_base() {
         // This OS library loads successfully but does not export the ORT API.
         #[cfg(windows)]
-        let system_library = PathBuf::from("kernel32.dll");
+        let system_library =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/kernel32.dll");
         #[cfg(unix)]
         let system_library = symbol_path(libc::getpid as *const libc::c_void).unwrap();
         let compatible = PathBuf::from("compatible");
@@ -409,6 +551,11 @@ mod tests {
 
     #[test]
     fn exhausted_search_reports_count_and_first_failure_without_paths() {
+        let empty = first_valid::<()>([], |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            empty.to_string(),
+            "ONNX Runtime: candidates tried: 0; library not found. Set ORT_DYLIB_PATH to an absolute library path."
+        );
         let candidates = ["private/first", "private/second"].map(PathBuf::from);
         let error = first_valid(candidates.clone(), |p| {
             Err::<(), _>(if p == candidates[0] {
@@ -421,7 +568,7 @@ mod tests {
         assert_eq!(error.searched(), &candidates);
         assert_eq!(
             error.to_string(),
-            "ONNX Runtime: candidates tried: 2; first failure: library load failed"
+            "ONNX Runtime: candidates tried: 2; first failure: library load failed. Set ORT_DYLIB_PATH to an absolute library path."
         );
     }
 }

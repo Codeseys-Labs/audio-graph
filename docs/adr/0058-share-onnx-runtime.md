@@ -44,9 +44,13 @@ sherpa already caused the OS to map it. Otherwise it resolves an explicit
 `ORT_DYLIB_PATH`, the executable's directory or absolute entries of the
 platform library search environment. An explicit override is authoritative.
 During implicit discovery, validate each existing file in order and take
-the first compatible image. On Linux and macOS, finally try the bare
-library name through the system loader. If every candidate fails, report
-the number tried and the first validation failure. `ORT_DYLIB_PATH` must be absolute: a
+the first compatible image. Use absolute system directories for the final
+Linux and macOS lookups (see README). A bare name delegates the choice to
+ELF runpaths or dyld before validation can run. Exclude the working
+directory, including directory aliases, and reject relative mapped-image
+names. Unsafe dyld search entries disable implicit discovery on macOS.
+An exhausted search reports the count, first failure if present, and
+the `ORT_DYLIB_PATH` remedy. `ORT_DYLIB_PATH` must be absolute: a
 relative value is refused, because it would be resolved against the working
 directory, and an empty value counts as unset. It commits the Rust ORT
 environment with telemetry disabled, once per process, caching success or a

@@ -136,8 +136,13 @@ executable directory, then absolute entries of `PATH` on Windows,
 `LD_LIBRARY_PATH` on Linux, or `DYLD_LIBRARY_PATH` followed by
 `DYLD_FALLBACK_LIBRARY_PATH` on macOS. It skips copies that fail to load
 or lack the required C API.
-On Linux and macOS it finally asks the system loader for the bare library name.
-That lookup follows native loader rules, so use trusted directories on its search path.
+Implicit discovery uses absolute paths and skips the working directory itself,
+even when a search entry names it by an absolute path or alias.
+The last locations are `/usr/local/lib` and `/usr/lib` on macOS.
+Linux also checks the GNU x86-64 or arm64 multiarch directory where applicable,
+`/usr/lib64` on 64-bit builds, and `/lib`. Use the override for custom loader-cache
+or ELF runpath installations. On macOS, empty or relative dyld search entries
+disable implicit discovery because dyld can redirect even an absolute lookup.
 The Rust loader requires C API 24 or newer. A combined sherpa build needs
 1.27.0 (API 27); the older 1.24.4 Laya-only distribution is not sufficient.
 When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset

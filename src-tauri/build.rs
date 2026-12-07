@@ -35,8 +35,13 @@ fn require_sherpa_input() {
     println!("cargo::rerun-if-env-changed=SHERPA_ONNX_ARCHIVE_DIR");
     let archive = env::var_os("SHERPA_ONNX_ARCHIVE_DIR");
     assert!(
-        env::var_os("SHERPA_ONNX_LIB_DIR").is_some()
-            || archive.is_some_and(|dir| dir != "README.md#optional-onnx-engines"),
+        match env::var_os("SHERPA_ONNX_LIB_DIR") {
+            // The pinned dependency checks LIB_DIR first, including when
+            // it is empty. An archive cannot override an empty LIB_DIR.
+            Some(dir) => !dir.is_empty(),
+            None => archive
+                .is_some_and(|dir| !dir.is_empty() && dir != "README.md#optional-onnx-engines"),
+        },
         "Set SHERPA_ONNX_LIB_DIR or SHERPA_ONNX_ARCHIVE_DIR. See README.md#optional-onnx-engines."
     );
 }
