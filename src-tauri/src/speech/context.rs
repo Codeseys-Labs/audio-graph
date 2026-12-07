@@ -80,6 +80,9 @@ pub(crate) struct SpeechShared {
     pub mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
     pub llm_executor: LlmExecutor,
     pub pending_agent_proposals: Arc<Mutex<HashMap<String, AgentProposalPayload>>>,
+    /// The session's end of the processed-audio bus's diarization consumer and
+    /// the spans its per-source lanes publish (#702).
+    pub local_diarization: super::LocalDiarizationShared,
 }
 
 impl SpeechShared {
@@ -112,6 +115,7 @@ impl SpeechShared {
             mistralrs_engine: app.mistralrs_engine.clone(),
             llm_executor: app.llm_executor.clone(),
             pending_agent_proposals: app.pending_agent_proposals.clone(),
+            local_diarization: super::LocalDiarizationShared::for_app(app),
         }
     }
 }

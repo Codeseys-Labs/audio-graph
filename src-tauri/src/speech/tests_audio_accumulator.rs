@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::audio::pipeline::ProcessedAudioChunk;
+use crate::diarization::bus::ClockStretch;
 
 /// Build a `ProcessedAudioChunk` filled with `value` samples.
 fn chunk(
@@ -54,6 +55,18 @@ fn chunk(
         num_frames: frames,
         timestamp: timestamp_ms.map(Duration::from_millis),
         metadata: Default::default(),
+    }
+}
+
+/// Names each chunk's stretch of its source's clock the way the audio
+/// pipeline, the producer of the chunks, does.
+#[derive(Default)]
+struct Producer(crate::diarization::bus::ClockStretchTracker);
+
+impl Producer {
+    fn stamp(&mut self, mut chunk: ProcessedAudioChunk) -> ProcessedAudioChunk {
+        chunk.metadata.clock_restart = self.0.observe(&chunk).restart;
+        chunk
     }
 }
 
@@ -397,6 +410,7 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
         }],
         previous_input_rate_hz: Some(16_000),
         discarded_input_frames: 0,
+        contributor_only: false,
     });
 
     let flushed = acc
@@ -407,6 +421,14 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert_eq!(flushed.end_time, Duration::from_millis(1_064));
     assert!(flushed.end_time >= flushed.start_time);
     assert!(flushed.audio.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+    assert_eq!(
+        flushed.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 0
+        }),
+        "the flushed window is labelled with the clock it was captured on"
+    );
 
     // New generation starts cleanly with zero retained overlap from generation 0.
     let next = acc
@@ -416,6 +438,88 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert_eq!(next.start_time, Duration::from_millis(5));
     assert_eq!(next.end_time, Duration::from_millis(5));
     assert!(next.audio.iter().all(|s| (*s - 0.75).abs() < 1e-6));
+    // Local diarization spans are looked up by this stretch, so a span of
+    // the old clock at the same seconds cannot label this segment (#702).
+    assert_eq!(
+        next.clock_stretch,
+        Some(ClockStretch {
+            generation: 1,
+            restart: 0
+        })
+    );
+}
+
+/// CodeRabbit bus.rs:588. A source steps back without changing its clock
+/// generation. The window before it and the window after it are at the same
+/// seconds of two different stretches of the clock, and each says which.
+#[test]
+fn a_step_back_within_one_generation_gives_each_window_its_own_stretch() {
+    let mut acc = AudioAccumulator::new();
+    let mut producer = Producer::default();
+    let mut bus = |chunk| producer.stamp(chunk);
+    assert!(
+        acc.feed(&bus(chunk("src", 1_024, 0.25, Some(5_200))))
+            .is_none()
+    );
+    assert!(
+        acc.feed(&bus(chunk("src", 1_024, 0.25, Some(5_264))))
+            .is_none()
+    );
+
+    // Same generation, four seconds of capture clock earlier.
+    let before = acc
+        .feed(&bus(chunk("src", 512, 0.75, Some(1_000))))
+        .expect("the window of the earlier stretch is flushed on its own");
+    assert_eq!(before.num_frames, 2_048);
+    assert_eq!(
+        before.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 0
+        })
+    );
+
+    let after = acc.flush().expect("the audio after the step back");
+    assert_eq!(after.num_frames, 512);
+    assert_eq!(
+        after.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 1
+        }),
+        "a span of this stretch cannot label the window queued before it"
+    );
+}
+
+#[test]
+fn a_window_that_spans_a_restart_names_no_stretch() {
+    // Audio with no timestamp, then the source's first timestamp: the clock
+    // re-anchors there, inside one window. The window has no time on either
+    // stretch, so it names none and keeps its fallback speaker label.
+    let mut acc = AudioAccumulator::new();
+    let mut producer = Producer::default();
+    let mut bus = |chunk| producer.stamp(chunk);
+    assert!(acc.feed(&bus(chunk("src", 1_024, 0.1, None))).is_none());
+    assert!(
+        acc.feed(&bus(chunk("src", 1_024, 0.2, Some(9_000))))
+            .is_none()
+    );
+    let remaining = TARGET_FRAMES - 2_048;
+    let mixed = acc
+        .feed(&bus(chunk("src", remaining, 0.2, Some(9_064))))
+        .expect("the window fills");
+    assert_eq!(mixed.clock_stretch, None);
+
+    // The overlap kept for the next window is all from after the restart.
+    let next = acc.flush().expect("retained overlap");
+    assert_eq!(next.num_frames, OVERLAP_FRAMES);
+    assert_eq!(
+        next.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 1
+        })
+    );
 }
 
 #[test]
@@ -446,4 +550,153 @@ fn clock_reset_after_emit_discards_retained_overlap_and_can_emit_both_windows() 
     assert_eq!(emitted[1].start_time, Duration::from_millis(3));
     assert_eq!(emitted[1].end_time, Duration::from_millis(3));
     assert!(emitted[1].audio.iter().all(|s| (*s - 0.9).abs() < 1e-6));
+}
+
+/// CodeRabbit bus.rs:222. Generation 8 starts with a chunk that has no
+/// timestamp, and this reader's queue dropped it. A reader counting restarts
+/// over the chunks it got would call the timed audio the generation's first
+/// stretch; the source's lane, which got the untimed chunk, calls it the
+/// second. The window names what its chunks carry.
+#[test]
+fn a_window_names_the_stretch_its_chunks_carry_whatever_the_queue_dropped() {
+    let mut producer = Producer::default();
+    let mut generation_8 = |mut chunk: ProcessedAudioChunk| {
+        chunk.metadata.clock_generation = 8;
+        producer.stamp(chunk)
+    };
+    let untimed = generation_8(chunk("src", 512, 0.2, None));
+    let timed = generation_8(chunk("src", 512, 0.3, Some(96)));
+    assert_eq!(untimed.metadata.clock_restart, 0);
+    assert_eq!(timed.metadata.clock_restart, 1);
+
+    // `untimed` never reaches the accumulator.
+    let mut acc = AudioAccumulator::new();
+    assert!(acc.feed(&chunk("src", 512, 0.1, Some(0))).is_none());
+    let before = acc
+        .feed(&timed)
+        .expect("the window of the old generation is flushed");
+    assert_eq!(
+        before.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 0
+        })
+    );
+    let window = acc.flush().expect("the timed audio of generation 8");
+    assert_eq!(
+        window.clock_stretch,
+        Some(ClockStretch {
+            generation: 8,
+            restart: 1
+        }),
+        "the restart the dropped chunk began is still counted"
+    );
+}
+
+#[test]
+fn contiguous_audio_has_no_capture_gaps() {
+    let mut acc = AudioAccumulator::new();
+    let mut segments = Vec::new();
+    for index in 0..80u64 {
+        segments.extend(acc.feed(&chunk("src", 512, 0.1, Some(index * 32))));
+    }
+    segments.extend(acc.flush());
+    assert_eq!(segments.len(), 2);
+    for segment in &segments {
+        assert!(segment.capture_gaps.is_empty());
+        assert_eq!(segment.capture_intervals(1.2, 1.4), vec![(1.2, 1.4)]);
+        let start = segment.start_time.as_secs_f64();
+        assert_eq!(
+            segment.capture_coverage(),
+            vec![(start, start + segment.num_frames as f64 / 16_000.0)]
+        );
+    }
+}
+
+/// A forward gap inside a window: the audio on either side of it is joined
+/// end to end in the PCM, and the segment says where the join is.
+#[test]
+fn a_capture_gap_inside_a_window_is_recorded_and_carried_into_the_overlap() {
+    let mut acc = AudioAccumulator::new();
+    // 62 chunks up to 1.984 s, then one more a second later than it is due.
+    for index in 0..62u64 {
+        assert!(
+            acc.feed(&chunk("src", 512, 0.1, Some(index * 32)))
+                .is_none()
+        );
+    }
+    let first = acc
+        .feed(&chunk("src", 512, 0.2, Some(2_984)))
+        .expect("the window fills");
+    assert_eq!(first.num_frames, 63 * 512);
+    assert_eq!(first.start_time, Duration::ZERO);
+    assert_eq!(
+        first.capture_gaps,
+        vec![CaptureGap {
+            at: 62 * 512,
+            missing: 16_000
+        }]
+    );
+    let close = |got: Vec<(f64, f64)>, want: &[(f64, f64)]| {
+        assert_eq!(got.len(), want.len(), "{got:?} is not {want:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "{got:?} is not {want:?}"
+            );
+        }
+    };
+    // Before the gap a PCM offset is the capture time; after it, a second on.
+    close(first.capture_intervals(1.0, 1.5), &[(1.0, 1.5)]);
+    close(first.capture_intervals(1.99, 2.01), &[(2.99, 3.01)]);
+    // A range across the gap is the audio on either side of it. The second
+    // the gap skips is not part of it.
+    let edge = (62 * 512) as f64 / 16_000.0;
+    close(
+        first.capture_intervals(1.9, 2.0),
+        &[(1.9, edge), (edge + 1.0, 3.0)],
+    );
+    // On the gap's edge, a start is after it and an end before it.
+    close(first.capture_intervals(1.9, edge), &[(1.9, edge)]);
+    close(first.capture_intervals(edge, 2.0), &[(edge + 1.0, 3.0)]);
+    // No audio, no capture time.
+    close(first.capture_intervals(edge, edge), &[]);
+    // All of the window's audio: 62 chunks, the gap, then the last one.
+    close(
+        first.capture_coverage(),
+        &[(0.0, edge), (edge + 1.0, edge + 1.0 + 0.032)],
+    );
+
+    // The gap is 512 samples before the end, inside the retained overlap:
+    // the next window has it too, and starts the gap's length earlier.
+    let next = acc.flush().expect("retained overlap");
+    assert_eq!(next.num_frames, OVERLAP_FRAMES);
+    assert_eq!(
+        next.capture_gaps,
+        vec![CaptureGap {
+            at: OVERLAP_FRAMES - 512,
+            missing: 16_000
+        }]
+    );
+    assert_eq!(next.start_time, Duration::from_millis(2_984 - 500 - 1_000));
+}
+
+/// A gap that ends a window (the clock moved on with nothing buffered) is
+/// not inside any segment's audio.
+#[test]
+fn a_gap_before_a_windows_first_audio_is_not_a_gap_inside_it() {
+    let mut acc = AudioAccumulator::new();
+    let first = acc
+        .feed(&chunk("src", TARGET_FRAMES, 0.1, Some(0)))
+        .expect("a full window");
+    assert!(first.capture_gaps.is_empty());
+
+    // A clock change drops the retained overlap; the new window starts on
+    // audio that is ten seconds on.
+    let mut reset = chunk("src", 512, 0.2, Some(10_000));
+    reset.metadata.clock_generation = 1;
+    assert!(acc.feed(&reset).is_none());
+    let window = acc.flush().expect("the new generation's audio");
+    assert_eq!(window.start_time, Duration::from_millis(10_000));
+    assert!(window.capture_gaps.is_empty());
 }

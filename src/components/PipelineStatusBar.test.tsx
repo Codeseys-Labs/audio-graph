@@ -609,6 +609,53 @@ describe("PipelineStatusBar", () => {
     ).toBeInTheDocument();
   });
 
+  it("counts the local diarization consumer with the other audio consumers", () => {
+    // The health payload the backend emits once local diarization lanes run
+    // on their own bus consumer (#702): stage `diarization`, per-source.
+    const health: ProcessedAudioConsumerHealthPayload = {
+      consumers: [
+        {
+          id: "speech",
+          stage: "speech",
+          provider: null,
+          active: true,
+          queue_len: 2,
+          queue_capacity: 1024,
+          sent_chunks: 12,
+          dropped_chunks: 0,
+          drop_policy: "drop_oldest",
+          source_filter: { type: "all" },
+          mixing_mode: "per_source",
+        },
+        {
+          id: "diarization",
+          stage: "diarization",
+          provider: null,
+          active: true,
+          queue_len: 4,
+          queue_capacity: 1024,
+          sent_chunks: 12,
+          dropped_chunks: 3,
+          drop_policy: "drop_oldest",
+          source_filter: { type: "all" },
+          mixing_mode: "per_source",
+        },
+      ],
+    };
+    resetStore({
+      pipelineStatus: forceExpanded(),
+      latestAudioConsumerHealth: health,
+    });
+    render(<PipelineStatusBar />);
+
+    expect(screen.getByText("2/2 on · q 6/2048 · d 3")).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", {
+        name: /Audio consumers: 2\/2 active, queue 6\/2048, 3 dropped/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
   it("surfaces dropped audio-consumer chunks in the status label (and this alone triggers expansion)", () => {
     resetStore({
       latestAudioConsumerHealth: {

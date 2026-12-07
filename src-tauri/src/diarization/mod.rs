@@ -15,6 +15,11 @@
 //!
 //! Both backends produce [`DiarizedTranscript`] values downstream.
 
+/// Per-source feed of the processed-audio bus into local diarization (#702):
+/// the lane clock, the per-source router, and the shared span registry.
+/// Std-only; compiled and tested in every build.
+pub mod bus;
+
 /// Unbounded offline speaker diarization (sherpa-onnx embedding + clustering),
 /// behind the `diarization-clustering` feature (ADR-0017). Self-contained
 /// engine; live-pipeline wiring is a tracked follow-up.
@@ -289,6 +294,64 @@ impl SortformerEngine {
         self.engine
             .flush()
             .map_err(|e| format!("Sortformer flush error: {}", e))
+    }
+}
+
+/// One Sortformer engine run as a continuous stream over a single capture
+/// source's audio (#702).
+///
+/// The engine is stateful and streaming: it must see one source's audio once,
+/// in order. Feed it the non-overlapping per-source chunks of the
+/// processed-audio bus — never ASR accumulation windows (which repeat their
+/// tail) and never two sources interleaved.
+#[cfg(feature = "diarization")]
+pub struct SortformerStream {
+    engine: SortformerEngine,
+}
+
+#[cfg(feature = "diarization")]
+impl SortformerStream {
+    pub fn new(
+        model_path: &std::path::Path,
+        settings: &crate::settings::LocalComputeSettings,
+    ) -> Result<Self, String> {
+        SortformerEngine::new(model_path, settings).map(|engine| Self { engine })
+    }
+
+    /// Feed the next samples of the stream. Returns the speaker spans the
+    /// engine finalized, on its own sample counter (samples since the first
+    /// sample it was fed).
+    pub fn feed(&mut self, audio_16k_mono: &[f32]) -> Result<Vec<bus::StreamSpeakerSpan>, String> {
+        self.engine
+            .feed(audio_16k_mono)
+            .map(|segments| Self::spans(&segments))
+    }
+
+    /// Samples of audio one inference run covers (`chunk_len + right_context`
+    /// frames). The engine buffers that much before it runs, and the spans it
+    /// returns lie within the window it ran over.
+    pub fn window_samples(&self) -> u64 {
+        (f64::from(self.engine.engine.latency()) * f64::from(bus::DIARIZATION_BUS_SAMPLE_RATE))
+            .ceil() as u64
+    }
+
+    /// Finalize the audio the engine still buffers (end of stream).
+    pub fn flush(&mut self) -> Result<Vec<bus::StreamSpeakerSpan>, String> {
+        self.engine.flush().map(|segments| Self::spans(&segments))
+    }
+
+    fn spans(segments: &[parakeet_rs::sortformer::SpeakerSegment]) -> Vec<bus::StreamSpeakerSpan> {
+        segments
+            .iter()
+            .filter(|segment| {
+                segment.end > segment.start && segment.speaker_id < SORTFORMER_MAX_SPEAKERS
+            })
+            .map(|segment| bus::StreamSpeakerSpan {
+                start_sample: segment.start,
+                end_sample: segment.end,
+                speaker: segment.speaker_id as u32,
+            })
+            .collect()
     }
 }
 
@@ -898,6 +961,18 @@ pub fn overlap_speaker_for_segment(
     transcript_end: f64,
     spans: &[SessionSpeakerSpan],
 ) -> Option<u32> {
+    overlap_speaker_for_intervals(&[(transcript_start, transcript_end)], spans)
+}
+
+/// [`overlap_speaker_for_segment`] for a transcript whose audio is not one
+/// stretch of time: `intervals` are the disjoint `[start, end]` stretches it
+/// was captured in, and a speaker's overlap is summed over those alone. Time
+/// between two of them is time the transcript has no audio of, and a speaker
+/// who spoke only then does not count. **Pure.**
+pub fn overlap_speaker_for_intervals(
+    intervals: &[(f64, f64)],
+    spans: &[SessionSpeakerSpan],
+) -> Option<u32> {
     // Aggregate total overlap per speaker, remembering first-seen order so ties
     // resolve to the earliest-seen speaker (insertion order, deterministically).
     let mut totals: Vec<(u32, f64)> = Vec::new();
@@ -905,7 +980,10 @@ pub fn overlap_speaker_for_segment(
         if span.global_speaker == crate::diarization::stabilize::UNKNOWN_SPEAKER {
             continue;
         }
-        let ov = interval_overlap(transcript_start, transcript_end, span.start, span.end);
+        let ov: f64 = intervals
+            .iter()
+            .map(|&(start, end)| interval_overlap(start, end, span.start, span.end))
+            .sum();
         if ov <= 0.0 {
             continue;
         }
