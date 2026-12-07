@@ -234,6 +234,19 @@ fn mapped_absolute_path(loaded: PathBuf) -> Result<PathBuf, OnnxRuntimeError> {
     })
 }
 
+fn is_working_directory(path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        // stat can identify a directory without opening it for reading.
+        use std::os::unix::fs::MetadataExt;
+        let candidate = std::fs::metadata(path)?;
+        let cwd = std::fs::metadata(".")?;
+        Ok((candidate.dev(), candidate.ino()) == (cwd.dev(), cwd.ino()))
+    }
+    #[cfg(not(unix))]
+    same_file::is_same_file(path, ".")
+}
+
 fn resolve_with<T>(
     mut validate: impl FnMut(&Path) -> Result<T, &'static str>,
 ) -> Result<(T, bool), OnnxRuntimeError> {
@@ -296,9 +309,10 @@ fn resolve_with<T>(
             #[cfg(target_os = "macos")]
             if std::env::split_paths(&paths).any(|dir| {
                 !dir.is_absolute()
+                    || is_working_directory(&dir).unwrap_or(false)
                     || dir.join(&name).canonicalize().is_ok_and(|path| {
                         path.parent()
-                            .is_none_or(|p| same_file::is_same_file(p, ".").unwrap_or(true))
+                            .is_none_or(|p| is_working_directory(p).unwrap_or(true))
                     })
             }) {
                 return Err(OnnxRuntimeError {
@@ -332,8 +346,11 @@ fn resolve_with<T>(
     // Compare directory identity so an absolute alias of the working
     // directory cannot reintroduce it. Skip on identity lookup failure.
     let searched = locations.into_iter().filter_map(|p| {
+        if is_working_directory(p.parent()?).ok()? {
+            return None;
+        }
         let path = p.canonicalize().ok()?;
-        (path.is_file() && !same_file::is_same_file(path.parent()?, ".").ok()?).then_some(path)
+        (path.is_file() && !is_working_directory(path.parent()?).ok()?).then_some(path)
     });
     let candidates = beside_executable.into_iter().chain(searched);
     first_valid(candidates, validate).map(|library| (library, false))
@@ -461,6 +478,11 @@ mod tests {
             let expected = ["exe", "first", "second"]
                 .map(|dir| root.join(dir).join(&name).canonicalize().unwrap());
             assert!(error.searched().starts_with(&expected), "{error:?}");
+            assert!(
+                !error
+                    .searched()
+                    .contains(&root.join("outside-marker").canonicalize().unwrap())
+            );
             for path in error.searched() {
                 assert!(path.is_absolute());
                 assert!(!path.starts_with(root.join("cwd").canonicalize().unwrap()));
@@ -476,6 +498,23 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join(&name), b"candidate marker").unwrap();
         }
+        std::fs::write(root.join("outside-marker"), b"candidate marker").unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let marker = root.join("cwd").join(&name);
+            let inside = root.join("cwd/inside-marker");
+            std::fs::rename(&marker, &inside).unwrap();
+            let other = root.join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::os::unix::fs::symlink(inside, other.join(&name)).unwrap();
+            std::os::unix::fs::symlink(root.join("outside-marker"), marker).unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        std::fs::rename(
+            root.join("cwd").join(&name),
+            root.join("cwd/libonnxruntime.1.27.0.dylib"),
+        )
+        .unwrap();
         let executable = std::env::current_exe().unwrap();
         let child = root.join("exe").join(executable.file_name().unwrap());
         std::fs::copy(executable, &child).unwrap();
@@ -496,12 +535,21 @@ mod tests {
         let var = "DYLD_FALLBACK_LIBRARY_PATH";
         #[cfg(target_os = "macos")]
         command.env_remove("DYLD_LIBRARY_PATH");
-        for unsafe_entry in [None, Some(""), Some("."), Some("relative")] {
+        for unsafe_entry in [
+            None,
+            Some(PathBuf::new()),
+            Some(PathBuf::from(".")),
+            Some(PathBuf::from("relative")),
+            #[cfg(target_os = "macos")]
+            Some(root.join("cwd")),
+        ] {
             let mut paths = vec![root.join("first"), root.join("second")];
+            #[cfg(target_os = "linux")]
+            paths.push(root.join("other"));
             #[cfg(not(target_os = "macos"))]
             paths.push(root.join("cwd"));
             if let Some(entry) = unsafe_entry {
-                paths.push(PathBuf::from(entry));
+                paths.push(entry);
                 #[cfg(target_os = "macos")]
                 command.env("AG_TEST_UNSAFE_DYLD", "1");
             }
@@ -516,6 +564,26 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cwd = root.join("cwd");
+            let original = std::fs::metadata(&cwd).unwrap().permissions();
+            let paths = std::env::join_paths([root.join("first"), root.join("second")]).unwrap();
+            std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let result = command
+                .env_remove("AG_TEST_UNSAFE_DYLD")
+                .env(var, paths)
+                .output();
+            std::fs::set_permissions(&cwd, original).unwrap();
+            let output = result.unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
     }
 

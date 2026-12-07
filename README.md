@@ -143,8 +143,9 @@ tried first even when the app is started from its own folder.
 The last locations are `/usr/local/lib` and `/usr/lib` on macOS.
 Linux also checks the GNU x86-64 or arm64 multiarch directory where applicable,
 `/usr/lib64` on 64-bit builds, and `/lib`. Use the override for custom loader-cache
-or ELF runpath installations. On macOS, empty or relative dyld search entries
-disable implicit discovery because dyld can redirect even an absolute lookup.
+or ELF runpath installations. On macOS, dyld can redirect even an absolute
+lookup. An empty or relative dyld entry, or one naming the working directory,
+disables implicit discovery, including the search beside the executable.
 The Rust loader requires C API 24 or newer. A combined sherpa build needs
 1.27.0 (API 27); the older 1.24.4 Laya-only distribution is not sufficient.
 When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset
