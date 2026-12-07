@@ -45,7 +45,7 @@ pub(crate) fn handle() -> tokio::runtime::Handle {
 /// Wait on a plain OS thread for `future`, run on the shared runtime.
 ///
 /// For a synchronous caller of an async HTTP request (#717 part 2): a
-/// dedicated worker thread, a Rayon worker, a `spawn_blocking` thread. The
+/// dedicated OS thread or Rayon worker. The
 /// future is polled on the calling thread, so what it records in a
 /// thread-local (`llm::http_diag::wire_attempts`) is seen by that thread;
 /// the tasks it spawns (a connection's driver) go to the shared runtime.

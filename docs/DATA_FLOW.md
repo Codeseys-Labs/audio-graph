@@ -62,8 +62,8 @@ The backend processing system is **OS-thread based**, not a single async runtime
 communication is almost entirely `crossbeam-channel` bounded queues. Async
 I/O runs on the application's **one shared Tokio runtime**
 (`shared_runtime.rs`, #717): the streaming provider sockets, the realtime
-agents and, since #717 part 2, every HTTP request (no `reqwest::blocking`
-client remains). An OS thread that needs a result waits for it with
+agents, LLM requests, cloud ASR uploads, and model downloads. Sentry uses its
+own transport runtime and still enables reqwest's blocking feature. An OS thread that needs a result waits for it with
 `shared_runtime::block_on` and bridges back to the std-thread world over
 channels.
 
@@ -164,7 +164,7 @@ flagged explicitly.
 | `diarization-clustering` | 1 per source lane (live clustering only) | `diarization/worker.rs` (`LiveDiarizationWorker::spawn`) | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
 | `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time; a job's HTTP request (`ApiClient`, `OpenRouterClient`) is awaited with `shared_runtime::block_on`, polled on this thread (#717 part 2) |
 | `cloud-asr-worker` | 1 (cloud batch ASR) | `speech/mod.rs` (`cloud-asr-worker`) | Upload each segment to the OpenAI-compatible `/audio/transcriptions` endpoint | Sequential; each upload is awaited with `shared_runtime::block_on` (#717 part 2) |
-| model download | 1 per download | `commands.rs` (`download_model`, `spawn_blocking`) | Stream a model to disk, verify size and SHA-256 | The shared runtime's **blocking pool**; each body read waits on the shared runtime (`http_client::DownloadClient`) |
+| model download | 1 task per active filename | `commands.rs` (`download_model_cmd`) | Stream a model to disk, verify it, then install it | The transfer owns the filename until it finishes. HTTP reads are awaited. Buffered file writes, cached-file hashes, and archive extraction use the blocking pool for disk work. |
 | realtime agent session task | 1 task per session, on the shared runtime (#717) | `gemini/mod.rs`, `openai_realtime/mod.rs` (`connect_authorized`) | Gemini Live / OpenAI Realtime WebSocket | **tokio**, the application's shared runtime |
 | `gemini-audio-sender` | 1 | `commands.rs:3572` | Pump PCM to Gemini | Sequential |
 | `gemini-event-receiver` | 1 | `commands.rs:3656` | Consume `GeminiEvent`, feed graph | Sequential |
@@ -875,8 +875,9 @@ flowchart TD
   loopback endpoint). The worker waits for each request with
   `shared_runtime::block_on`, which polls it on the worker thread, so the
   thread-local admission and attempt hooks (`http_diag::wire_attempts`)
-  still see it. A blocking-surface call from a Tauri command runs on a
-  `spawn_blocking` thread (`provider::run_blocking`) and waits the same way.
+  still see it. From an async caller, the HTTP completion runs in a Tokio
+  task that awaits network I/O and carries its attempt accounting across
+  polls. Local inference continues to use the blocking pool.
 - **Fallback chain** (per provider, first success wins, `executor.rs:260`):
   e.g. `LocalLlama → native → openrouter → api → mistralrs`, with rule-based NER
   (`graph/extraction.rs`) as the always-available terminal fallback.

@@ -4,8 +4,7 @@
 //! A `reqwest::blocking::Client` runs a Tokio runtime of its own on a hidden
 //! thread, and panics when it is built, used or dropped inside another
 //! runtime (#516). Every client here is an async `reqwest::Client`. A
-//! synchronous caller (a dedicated worker thread, a Rayon worker, a
-//! `spawn_blocking` thread) waits for a request with
+//! synchronous caller on a dedicated worker or Rayon thread waits with
 //! [`crate::shared_runtime::block_on`]; async code awaits it.
 //!
 //! One [`ClientSpec`] per policy, because the sites differ in redirect policy,
@@ -19,7 +18,7 @@
 //!
 //! Each client is built where it was built before (one per `ApiClient` or
 //! `OpenRouterClient`, one per upload, one per download), so each keeps the
-//! connection pool it had: nothing changes on the wire.
+//! connection pool it had.
 //!
 //! Timeouts that are not client settings are kept where the blocking client
 //! applied them: an LLM request carries its own (`send_admitted` sets it per
@@ -100,8 +99,7 @@ pub(crate) fn build(spec: ClientSpec) -> reqwest::Result<reqwest::Client> {
 // Model download
 // ---------------------------------------------------------------------------
 
-/// A model download client for the synchronous download code in
-/// [`crate::models`], which runs on a `spawn_blocking` thread.
+/// The asynchronous model download client used by [`crate::models`].
 ///
 /// It keeps the blocking client's timeouts: the response headers must arrive
 /// within `read_timeout` of the send, and each read of the body must return
@@ -120,15 +118,13 @@ impl DownloadClient {
     }
 
     /// Send a GET for `url` and wait for its response headers.
-    pub(crate) fn get(&self, url: &str) -> Result<DownloadResponse, DownloadError> {
+    pub(crate) async fn get(&self, url: &str) -> Result<DownloadResponse, DownloadError> {
         let read_timeout = self.read_timeout;
         let request = self.client.get(url);
         // The URL the blocking client named in its timeout error: the one
         // requested, as reqwest parsed it.
         let requested = reqwest::Url::parse(url).ok();
-        let response = crate::shared_runtime::block_on(async move {
-            tokio::time::timeout(read_timeout, request.send()).await
-        });
+        let response = tokio::time::timeout(read_timeout, request.send()).await;
         match response {
             Ok(Ok(response)) => Ok(DownloadResponse {
                 content_length: response.content_length(),
@@ -177,7 +173,7 @@ impl std::fmt::Display for DownloadError {
 
 impl std::error::Error for DownloadError {}
 
-/// A download's response, read synchronously.
+/// A streamed download response.
 ///
 /// The body is read as the blocking client read it: the frames of
 /// `reqwest::Body::wrap` over the response body, so a transfer cut off
@@ -244,8 +240,8 @@ impl std::fmt::Display for BodyReadTimedOut {
 
 impl std::error::Error for BodyReadTimedOut {}
 
-impl std::io::Read for DownloadResponse {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl DownloadResponse {
+    pub(crate) async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -256,12 +252,7 @@ impl std::io::Read for DownloadResponse {
             let Some(body) = self.body.as_mut() else {
                 return Ok(0);
             };
-            // One wait per read, as the blocking client's `Read` did. The
-            // timer is made inside the runtime, which it needs.
-            let read_timeout = self.read_timeout;
-            let next = crate::shared_runtime::block_on(async move {
-                tokio::time::timeout(read_timeout, next_data(body)).await
-            });
+            let next = tokio::time::timeout(self.read_timeout, next_data(body)).await;
             match next {
                 Ok(Ok(Some(data))) => self.pending = data,
                 Ok(Ok(None)) => return Ok(0),

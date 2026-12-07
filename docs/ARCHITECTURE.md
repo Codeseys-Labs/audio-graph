@@ -1426,7 +1426,7 @@ audio-graph/
 | Crate | Version | Purpose |
 |---|---|---|
 | `whisper-rs` | 0.16 | Local Whisper ASR (whisper.cpp bindings) |
-| `reqwest` | 0.13 | Async HTTP client only (no `blocking` feature since #717 part 2): LLM chat, cloud ASR multipart uploads, model downloads. The clients are built by `http_client::build`; OS threads wait with `shared_runtime::block_on` |
+| `reqwest` | 0.13 | LLM chat, cloud ASR uploads, and model downloads use async clients built by `http_client::build`. LLM client instances retain their own pool. Each ASR upload and model download builds a client. Sentry 0.48.4 still enables `reqwest/blocking` transitively. Cross-request pooling and removal of that feature are tracked in #717. |
 | `sherpa-onnx` | 1.13.x | Optional local streaming Zipformer ASR |
 
 #### AWS Integration
