@@ -213,6 +213,51 @@ test("a target's rows from before its rename are recorded once it is known", (t)
     assert.doesNotMatch(metrics, /CANARY|<redacted>|deepgram/);
 });
 
+// The driver's two reads around a rename, with stand-in replies that change in between.
+const renameLauncher = [
+    'import { readFileSync } from "node:fs";',
+    'globalThis.describe = () => {};',
+    'globalThis.window = {};',
+    'const { before, after, cluster } = JSON.parse(readFileSync(process.argv[3], "utf8"));',
+    'let replies = before;',
+    'globalThis.browser = { tauri: { execute: async (fn, args) => {',
+    '  const probe = new Function("return (" + fn.toString() + ")")();',
+    '  const invoke = async (cmd) => { if (!(cmd in replies)) throw { code: "synthetic_refusal" }; return replies[cmd]; };',
+    '  return probe({ core: { invoke } }, args);',
+    '} } };',
+    'const kit = await import(process.argv[2]);',
+    'const first = await kit.graphSpeakerRead("fixture", cluster);',
+    'replies = after;',
+    'await kit.recordGraphAtRename("fixture", "host", cluster, first);',
+    'replies = {};',
+    'console.log(JSON.stringify({ refused: await kit.graphSpeakerRead("fixture", cluster) }));',
+].join("\n");
+
+test("the driver reads a speaker's saved graph right before and right after its rename", (t) => {
+    const dir = dirFor(t);
+    mkdirSync(join(dir, "evidence"));
+    mkdirSync(join(dir, "private"));
+    writeFileSync(join(dir, "private", "state.json"), "{}");
+    const file = join(dir, "session.e2e.ts");
+    writeFileSync(file, `${driver}\nexport { graphSpeakerRead, recordGraphAtRename };\n`);
+    writeFileSync(join(dir, "launch.mjs"), renameLauncher);
+    writeFileSync(join(dir, "input.json"), JSON.stringify({ cluster: H,
+        before: live(graphBefore, anonymousList).replies, after: live(graphAfter, renamedList).replies }));
+    const stdout = bun([join(dir, "launch.mjs"), file, join(dir, "input.json")], { RS_RUN: dir, RS_PHASE: "live", RS_APP: "fixture" });
+    // A read that gives no graph is null, not a row of zeros.
+    assert.deepEqual(JSON.parse(stdout), { refused: null });
+    const metrics = readFileSync(join(dir, "evidence", "metrics.jsonl"), "utf8");
+    const rows = metrics.trim().split("\n").map((row) => JSON.parse(row));
+    assert.deepEqual(rows.map((row) => [row.kind, row.target]), [["graphSpeakerAtRename", "host"]]);
+    const [{ before, after }] = rows;
+    assert.deepEqual([before.lastSequence, before.tied, before.tiedUnknownOrigin, before.sinceStartS], [2, 2, 0, null]);
+    assert.deepEqual([before.speaker.tiedNodes, before.speaker.tiedAnonymous, before.speaker.tiedNamed, before.speaker.tiedUpdatedBySequence], [1, 1, 0, 2]);
+    assert.deepEqual([after.lastSequence, after.tied, after.tiedUnknownOrigin], [4, 4, 1]);
+    assert.deepEqual(after.speaker, expectedHost);
+    assert.ok(Number.isFinite(before.t) && after.t >= before.t);
+    assert.doesNotMatch(metrics, /CANARY|<redacted>|deepgram|Speaker \d|E1 /);
+});
+
 // ── Check c, saved graph, per target ───────────────────────────────────────
 const named = (over = {}) => ({ tiedNodes: 1, tiedNamed: 1, tiedAnonymous: 0, tiedEdges: 1, tiedUpdatedBySequence: 3,
     oldLabelNodes: 0, oldLabelEdges: 0, oldLabelTied: 0, untiedPersonNamed: 0, ...over });
@@ -314,6 +359,28 @@ test("followedWithoutPatch is true, false or null", (t) => {
     const moved = summarize(t, savedGraphRun({ lastSequence: [3, 9, 9] }));
     assert.equal(moved.checks.c.savedGraph.host.followedWithoutPatch, true);
     assert.equal(moved.checks.c.savedGraph.host.followedPair.lastSequenceMoved, true);
+});
+
+test("the two reads around the rename show the name following without a patch, and are not graded", (t) => {
+    const at = (speaker, at, lastSequence) => ({ t: at, sinceStartS: at - 10, lastSequence, tied: 2, tiedUnknownOrigin: 0, speaker });
+    const atRename = (before, after) => ({ phase: "live", kind: "graphSpeakerAtRename", t: 100.6, target: "host",
+        before: at(before, 99, 3), after: at(after, 100.5, 3) });
+    // A patch wrote the node between the last sample before the rename and the first after it...
+    const written = { after: [named({ tiedUpdatedBySequence: 5 }), named({ tiedUpdatedBySequence: 5 })], lastSequence: [3, 5, 5] };
+    assert.equal(summarize(t, savedGraphRun(written)).checks.c.savedGraph.host.followedWithoutPatch, false);
+    // ...but the two reads around the rename saw the name change before that patch.
+    const host = summarize(t, savedGraphRun({ ...written, extra: [atRename(anonymous(), named())] })).checks.c.savedGraph.host;
+    assert.equal(host.followedWithoutPatch, true);
+    assert.deepEqual(host.followedPair, { fromStage: "before_rename", toStage: "after_rename", fromS: 89, toS: 90.5, lastSequenceMoved: false });
+    assert.deepEqual(host.rows.map((r) => [r.stage, r.afterRename]),
+        [["live", false], ["before_rename", false], ["after_rename", true], ["live", true], ["post-stop+120s", true], ["relaunch", true]]);
+    // They are not samples: the counts and the verdict read the samples and the relaunch.
+    assert.deepEqual([host.result, host.samplesAfterRename, host.samplesWithTiedNode], ["pass", 3, 3]);
+    const late = summarize(t, savedGraphRun({ extra: [atRename(anonymous(), anonymous())] })).checks.c.savedGraph.host;
+    assert.deepEqual([late.result, late.failures, late.samplesAfterRename], ["pass", [], 3]);
+    // A read that gave no graph leaves no row.
+    const half = summarize(t, savedGraphRun({ extra: [{ ...atRename(anonymous(), named()), after: null }] })).checks.c.savedGraph.host;
+    assert.deepEqual(half.rows.map((r) => r.stage), ["live", "before_rename", "live", "post-stop+120s", "relaunch"]);
 });
 
 test("untied nodes under an old label or with a confirmed name are reported and change no verdict", (t) => {
@@ -440,6 +507,27 @@ test("the speaker-origin line in the source has the form the scan reads", () => 
     assert.equal(written, "projection.graph_speaker_origins lane=graph tied=1 shared_label_untied=2 tied_merges_refused=3");
     assert.match(written, new RegExp(scanner.match(/^const ORIGINS_LINE = \/(.*)\/;$/m)[1]));
     assert.equal(scanner.match(/^const ORIGINS_MARK = "([^"]+)";$/m)[1], written.split(" ")[0]);
+});
+
+test("a saved graph read without the speaker history is counted under its own name", (t) => {
+    const warn = (message) => line(message, "WARN", "audio_graph_lib::graph_speakers");
+    const report = scan(t, [warn("graph_speaker_labels_unavailable"), warn("graph_speaker_labels_unavailable"),
+        warn(`graph_speaker_labels_unavailable ${canary}`)]);
+    assert.deepEqual(report.problems, {
+        "WARN audio_graph_lib::graph_speakers graph_speaker_labels_unavailable": 2,
+        "WARN audio_graph_lib::graph_speakers unlisted": 1,
+    });
+    // The summary reports it per launch; no scan for the relaunch is null.
+    assert.deepEqual(summarize(t, [], { "log-live.json": report }).graphSpeakerLabelsUnavailable, { live: 2, relaunch: null });
+    assert.equal(summarize(t, [], { "log-live.json": scan(t, []) }).graphSpeakerLabelsUnavailable.live, 0);
+    // A scan by a kit that did not know the line counted it as unlisted: not measured, never zero.
+    const { graphSpeakerOrigins: _unknownToAnEarlierKit, ...earlier } = report;
+    assert.equal(summarize(t, [], { "log-live.json": earlier }).graphSpeakerLabelsUnavailable.live, null);
+});
+
+test("the source logs that line whole, as the scan reads it", () => {
+    assert.match(text("../src-tauri/src/graph_speakers.rs"), /log::warn!\("graph_speaker_labels_unavailable"\);/);
+    assert.match(scanner, /\["graph_speaker_labels_unavailable", \/\^graph_speaker_labels_unavailable\$\/\],/);
 });
 
 const stopSource = () => text("../src-tauri/src/projection_scheduler/stop_coverage.rs").split("\n#[cfg(test)]\nmod tests {")[0];

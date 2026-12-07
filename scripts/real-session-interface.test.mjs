@@ -57,6 +57,11 @@ const playerPause = async (ms) => { clock += ms; };
 delete process.env.RS_RELINK_MIN_S;
 delete process.env.RS_RELINK_MAX_S;
 Object.assign(process.env, scenario.env ?? {});
+// The saved-graph reads around a rename are tested on their own; here they are only numbered.
+let graphReads = 0;
+const graphSpeakerRead = async () => ({ read: ++graphReads });
+const recordGraphAtRename = async (sessionId, target, cluster, before) =>
+    record("graphSpeakerAtRename", { target, before, after: await graphSpeakerRead(sessionId, cluster) });
 // The in-page note reducer is tested on its own; here it is only recognized.
 const collectNotesEvidence = "note-reducer";
 const noteReads = [];
@@ -294,6 +299,9 @@ for (const [name, scenario, expected, saves] of [
         assert.deepEqual(result.renamed, expected);
         assert.equal(result.app.saves, saves);
         assert.ok(result.spentMs <= 91000, String(result.spentMs));
+        // Only a rename that was saved records the saved graph around it: one read before the rename, one after.
+        assert.deepEqual(result.records.filter((row) => row.kind === "graphSpeakerAtRename"), expected.result === "done"
+            ? [{ kind: "graphSpeakerAtRename", target: "kit_speaker", before: { read: 1 }, after: { read: 2 } }] : []);
     });
 }
 

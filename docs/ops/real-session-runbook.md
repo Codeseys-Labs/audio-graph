@@ -381,7 +381,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
 4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`). `firstTranscript.msFromStart` counts from the Start click and `msFromLive` from the moment the strip read Live session.
 5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold. Each saved graph read is also reduced per speaker group inside the WebView: a group is a cluster from `list_session_speaker_clusters` with the speakers linked into it, and each group's counts leave the page with no label or origin (section 7, "Check c saved graph"). The driver keeps every sample's group counts in its memory; when a rename makes a group a target, it records that target's counts from the earlier samples as one `graphSpeakerBefore` record, and later samples carry them under `materializedGraph.speakers`. Saved reads also count the notes still active (`notes.active`) and read the saved timeline the way the Timeline lens does, at most 200 entries (`timeline.entries`, with the session's `total`).
-6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable. Each `nameResult` holds `questionToastsAtRename`, the observer's count of question notifications at that moment.
+6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable. Each `nameResult` holds `questionToastsAtRename`, the observer's count of question notifications at that moment. Right before each rename and right after its read-back, the driver reads the saved graph for that speaker once more; a verified rename records the two reads as one `graphSpeakerAtRename` record, with the counts a sample holds.
 7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". `stop.toReadyMs` counts from when the Stop click returned and `toReadyFromStopClickMs` from just before the click began. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView. After it, the driver records `stopCoverage`: what the app's Stop pass says about each lane (section 7, "Stop coverage per lane").
 8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Right after Stop the app shows the just-stopped session from the data it already holds and does not load it when its row is selected; that view keeps only the latest 500 segments and has no timeline. So the driver waits up to 5 s for the detail's **Saved version** control and, if it is there, presses it (once; it does nothing if the control is already on), which shows the session as saved. After a relaunch there is no such control: selecting the row loads the session. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). The Notes and Timeline lens records also hold `items`: the notes the lens lists, and the timeline blocks it draws. On the Transcript lens the driver also waits, within the same 90 s, for the stored session's Review pane, which loads before it shows rows. An app that offers no saved version keeps the resident view, which is read as it is when the 90 s end. The lens record's `review` says which of the two was read, and its `loadMs` includes this wait. On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
@@ -390,7 +390,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
 These steps happen at the forced reconnect, inside step 5, and again in the relaunch phase. Check i (section 7) grades them. They use the controls a person would use. No suggestion is confirmed or dismissed. Records hold counts, booleans, milliseconds and closed words; no speaker name or transcript text.
 
-1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`); that speaker is then a third target of the saved graph reading (`kit_speaker`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
+1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`); that speaker is then a third target of the saved graph reading (`kit_speaker`), with the same two reads around its rename. `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
 2. **Notice and marker.** Up to 120 s for the restart notice in the page and a restart marker in the live transcript. `reconnectNotice` records whether each was seen, the milliseconds from the forced reconnect, and the marker count.
 3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. With `RS_RELINK_MIN_S` set (section 4, "Optional late re-link"), the driver then waits before the click: until the minimum time since the notice has passed and at least one active note shows the anonymous label of this speaker, or until the maximum. It reads the session export about every 10 s for that, in the page, and keeps counts only. `reconnectLateLink` records `minS`, `maxS`, `waitedMs`, `sinceNoticeMs`, `notesAtLink`, `rowsAtLink` (mounted transcript rows showing that speaker's label), `linked` (whether the button was clicked) and `reason`: `note_shows_label`, `max_wait`, `notes_unreadable` (the maximum passed and the export never gave a count) or `no_notice` (nothing to wait from; it links at once). What the link tracks is read after the wait. 30 s after the click that made the link that stays (the second one, or the first if no Undo was offered), `reconnectLateLinkAfter` records how many notes still show the label (`notes`) and the time since that click (`sinceLinkMs`). Before the click the driver notes the ids of that speaker's rows after the marker (`trackedRows` is their number; the ids stay in its memory). The button is found in that speaker's card by its accessible name and clicked in one page call; if there is not exactly one enabled match for 10 s, the result is `link_gone` and the steps end. It then waits up to 30 s for **Undo** and for the tracked rows to show the name. Recorded: `trackedPresent` and `trackedNamed` (tracked rows still in the page, and those showing the name), `undoPresent`, focus (`undo`, `body` or `other`), whether the speaker's label is `anonymous` or `named`, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
 4. **Undo.** Clicks **Undo** and waits up to 30 s. Recorded: whether Undo is gone (`undoGone`), whether the linked speaker's own card is back (`cardBack`), speaker cards before and after, focus (`card`, `panel`, `body` or `other`), and the same two tracked-row counts.
@@ -465,7 +465,9 @@ Each read also records the graph's `lastSequence`, `tied` (every row with a spea
 - `pass` when nothing failed, a tied node was seen, and the relaunch row has one.
 - `not_testable` otherwise: no tied node after the rename, or no relaunch row (`reloadSample: false`). A target that was not renamed is null.
 
-`checks.c.savedGraph.result` passes when every target passes, fails when one fails, and is otherwise `not_testable`. It is part of check c. Reported with it, never graded: `samplesAfterRename`, `samplesWithTiedNode` and `firstSampleWithTiedNode` (seconds since Start; null without rows); `followedWithoutPatch`, true when the name changed between two rows and the tied node's `updated_by_sequence` did not, false when every such change came with a write, null when no change from the anonymous label to the name was sampled; `followedPair`, the two rows of that change with whether the graph's `lastSequence` moved between them; `oldLabelNodesMax`, `oldLabelEdgesMax` and `untiedPersonNamedMax` over the rows after the rename; and `rows`, every row with `afterRename`. `checks.c.materializedGraphNamed`, whether any saved node had the name at the last sample, is reported and no longer graded.
+`checks.c.savedGraph.result` passes when every target passes, fails when one fails, and is otherwise `not_testable`. It is part of check c. Reported with it, never graded: `samplesAfterRename`, `samplesWithTiedNode` and `firstSampleWithTiedNode` (seconds since Start; null without rows); `followedWithoutPatch`, true when the name changed between two rows and the tied node's `updated_by_sequence` did not, false when every such change came with a write, null when no change from the anonymous label to the name was sampled; `followedPair`, the two rows of that change with whether the graph's `lastSequence` moved between them; `oldLabelNodesMax`, `oldLabelEdgesMax` and `untiedPersonNamedMax` over the rows after the rename; and `rows`, every row with `afterRename`. The two reads around the rename itself are rows too (`stage` `before_rename` and `after_rename`): a few seconds apart, they leave a patch little time to come in between, so `followedWithoutPatch` usually rests on them. They are reported and never graded; the verdict reads the samples and the relaunch. `checks.c.materializedGraphNamed`, whether any saved node had the name at the last sample, is reported and no longer graded.
+
+A saved graph read that could not use the session's speaker history shows tied nodes under their fallback labels and folds nothing; the app then logs `graph_speaker_labels_unavailable` at WARN. `graphSpeakerLabelsUnavailable` in `summary.json` counts those lines per launch (null without a counted log, or from a scan by an earlier kit). Read a `tied_node_not_named` or a `fold_did_not_hold` together with it: a count above zero says the read lacked the history; zero says the history was read and the name still did not show.
 
 `checks.c.questionToastsAfterRename` reports, per rename, the question notifications of any kind the observer counted between that rename and the 120 s sample (null when either count is missing), beside the graded zero of `questionToastsWithRenamedAnonLabel`.
 
@@ -511,7 +513,7 @@ Beside the lanes, `format` is `fail` when any of these lines is not exactly its 
 
 **Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. `projectionProblemsBeforeForcedReconnect` and `projectionProblemsAfterForcedReconnect` split the failed Notes and Graph job lines (WARN and ERROR, by template, lane and `error_code`) at the forced reconnect's log line; the older names `projectionProblemsBefore` and `projectionProblemsAfter` hold the same counts for one more release, and `summary.json` adds the new names to a scan that has only the old ones. `graphSpeakerOrigins` counts the Graph job's `projection.graph_speaker_origins lane=graph tied=<n> shared_label_untied=<n> tied_merges_refused=<n>` lines and sums each field (null with no line); `malformed` counts lines with the marker in another form. `logging` counts the file logger's `logging/file_enabled mode=<archive|overwrite>`, `logging/level_applied level=<OFF|ERROR|WARN|INFO|DEBUG|TRACE>` and `logging/archives_purged` lines; a value outside those sets is counted as `unlisted_value` and other forms as `malformed`. `summary.json` reports both per launch as `graphSpeakerOrigins` and `logging`. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, `graph_speaker_labels_unavailable`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. `projectionProblemsBeforeForcedReconnect` and `projectionProblemsAfterForcedReconnect` split the failed Notes and Graph job lines (WARN and ERROR, by template, lane and `error_code`) at the forced reconnect's log line; the older names `projectionProblemsBefore` and `projectionProblemsAfter` hold the same counts for one more release, and `summary.json` adds the new names to a scan that has only the old ones. `graphSpeakerOrigins` counts the Graph job's `projection.graph_speaker_origins lane=graph tied=<n> shared_label_untied=<n> tied_merges_refused=<n>` lines and sums each field (null with no line); `malformed` counts lines with the marker in another form. `logging` counts the file logger's `logging/file_enabled mode=<archive|overwrite>`, `logging/level_applied level=<OFF|ERROR|WARN|INFO|DEBUG|TRACE>` and `logging/archives_purged` lines; a value outside those sets is counted as `unlisted_value` and other forms as `malformed`. `summary.json` reports both per launch as `graphSpeakerOrigins` and `logging`. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
 
 **Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0), except the retry lines below, which `projectionStop.retry` counts. `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
@@ -1830,6 +1832,30 @@ function recordGraphBefore(): void {
   }
 }
 
+/** When Start was clicked (ms since the epoch); null before it. For reads made outside the sample loop. */
+let startedAt: number | null = null;
+/** One saved-graph read for one speaker's group, outside the sample loop: the
+ * group's counts with the graph's, as a row of `graphSpeakerBefore` holds them.
+ * Null when the read gave no graph.
+ */
+async function graphSpeakerRead(sessionId: string, cluster: ClusterRef): Promise<Record<string, unknown> | null> {
+  const evidence = await browser.tauri.execute(collectGraphEvidence, { sessionId, labels: LABELS, source: "clusters" })
+    .catch(() => null) as unknown as GraphEvidence | null;
+  const graph = evidence?.graph;
+  if (!evidence || !graph || "error" in graph) return null;
+  return {
+    t: (Date.now() - t0) / 1000, sinceStartS: startedAt === null ? null : (Date.now() - startedAt) / 1000,
+    lastSequence: graph.lastSequence ?? null, tied: graph.tied ?? null, tiedUnknownOrigin: graph.tiedUnknownOrigin ?? null,
+    speaker: targetCounts(evidence.groups, cluster),
+  };
+}
+/** The saved graph for one target right before its rename and right after it,
+ * so that the change of name is read with no time for a patch in between.
+ */
+async function recordGraphAtRename(sessionId: string, target: string, cluster: ClusterRef, before: Record<string, unknown> | null): Promise<void> {
+  record("graphSpeakerAtRename", { target, before, after: await graphSpeakerRead(sessionId, cluster) });
+}
+
 // This function is serialized by WebdriverIO. Graph content, names, labels and
 // origins stay in the page; it returns counts, and origin keys the driver keeps
 // to itself. Names are compared exactly, as the app compares them.
@@ -2612,6 +2638,7 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
       continue;
     }
     const li = (await $$(`${panel} li[data-cluster-key]`))[index];
+    const graphBefore = await graphSpeakerRead(sessionId, c.cluster);
     const began = Date.now();
     await (await li.$("button=Rename")).click();
     const input = await li.$("input");
@@ -2653,6 +2680,7 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
       audioRenameFromS: (renameClickAt - playbackAt) / 1000,
       audioRenameToS: (renameStatusAt - playbackAt) / 1000,
     });
+    if (outcome === "renamed" && verified === true) await recordGraphAtRename(sessionId, ["host", "guest"][i], c.cluster, graphBefore);
     await browser.pause(2000);
   }
   const renamed = top.flatMap((c) => c.anon === null ? [] : [c.anon]);
@@ -2798,6 +2826,7 @@ async function renameForReconnect(sessionId: string): Promise<{ result: string; 
   const largest = [...(await list())].sort((x, y) => y.span_count - x.span_count)[0];
   if (!largest) return none("no_speaker");
   const key = [largest.cluster.provider, largest.cluster.timeline_id, largest.cluster.speaker_id].join(":");
+  const graphBefore = await graphSpeakerRead(sessionId, largest.cluster);
   if (!(await pressOnCard(key, "Rename"))) return none("control_missing");
   // Only the card being renamed has an input.
   const input = await $(`${IDENTITY_PANEL} li[data-cluster-key] input`);
@@ -2808,7 +2837,10 @@ async function renameForReconnect(sessionId: string): Promise<{ result: string; 
   let saved = false;
   await waitFor(async () => (saved = await confirmed(KIT_NAME)), 30000, 1000);
   // A third rename target for the saved-graph part of check c; not a Notes target.
-  if (saved) writeState({ reconnectTarget: largest.cluster });
+  if (saved) {
+    writeState({ reconnectTarget: largest.cluster });
+    await recordGraphAtRename(sessionId, "kit_speaker", largest.cluster, graphBefore);
+  }
   return saved ? { result: "done", name: KIT_NAME, by: "kit_name" } : none("refused");
 }
 
@@ -3128,6 +3160,7 @@ describe(`real session (${PHASE})`, () => {
       await start.waitForEnabled({ timeout: 30000 });
       assertPlayerAlive();
       const startAt = Date.now();
+      startedAt = startAt;
       // A remote click may have taken effect even if its reply is lost.
       startClicked = true;
       await start.click();
@@ -3348,6 +3381,8 @@ const TEMPLATES: [string, RegExp][] = [
   ["asr_keepalive_failed", /^[\w ]+: failed to send keepalive/],
   ["session_export_bundle.response_large", new RegExp(`^session_export_bundle\\.response_large ${EXPORT_BUNDLE_COUNTS}$`)],
   ["session_export_bundle", new RegExp(`^session_export_bundle ${EXPORT_BUNDLE_COUNTS}$`)],
+  // A saved graph with tied nodes was read without the session's speaker history (#735), from graph_speakers.rs.
+  ["graph_speaker_labels_unavailable", /^graph_speaker_labels_unavailable$/],
 ];
 const LINE = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{3}) (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$/;
 const bump = (o: Record<string, number>, k: string) => {
@@ -4138,12 +4173,22 @@ function savedGraphTarget(word: string) {
   const graphRow = (graph: Rec | null | undefined) => ({ lastSequence: count(graph?.lastSequence), tied: count(graph?.tied),
     tiedUnknownOrigin: count(graph?.tiedUnknownOrigin) });
   const before = (live.find((r) => r.kind === "graphSpeakerBefore" && r.target === word)?.rows ?? []) as Rec[];
+  // The two reads the driver makes around the rename itself: reported, and
+  // read for `followedWithoutPatch`. The verdict reads the samples.
+  const atRename = live.find((r) => r.kind === "graphSpeakerAtRename" && r.target === word);
+  const around = ([["before_rename", atRename?.before], ["after_rename", atRename?.after]] as [string, Rec | null | undefined][])
+    .flatMap(([stage, r]) => {
+      const counts = speakerCounts(r?.speaker);
+      return r && counts && Number.isFinite(r.t) ? [{ stage, t: r.t, sinceStartS: r.sinceStartS ?? null, ...graphRow(r), ...counts }] : [];
+    });
+  const isAround = (r: Rec) => r.stage === "before_rename" || r.stage === "after_rename";
   const rows: Rec[] = [
     ...before.flatMap((r) => {
       const counts = speakerCounts(r.speaker);
       return counts && Number.isFinite(r.t) ? [{ stage: "live", t: r.t, sinceStartS: r.sinceStartS ?? null,
         ...graphRow(r), ...counts }] : [];
     }),
+    ...around,
     ...samples.flatMap((r) => {
       const counts = speakerCounts(r.materializedGraph?.speakers?.[word]);
       return counts && Number.isFinite(r.t) ? [{ stage: r.stage, t: r.t, sinceStartS: r.sinceStartS ?? null,
@@ -4152,7 +4197,7 @@ function savedGraphTarget(word: string) {
   ].sort((x, y) => x.t - y.t);
   const reload = speakerCounts(relaunchGraph?.speakers?.[word]);
   if (reload) rows.push({ stage: "relaunch", t: null, sinceStartS: null, ...graphRow(relaunchGraph), ...reload });
-  const after = rows.filter((r) => r.stage === "relaunch" || r.t > renameAt);
+  const after = rows.filter((r) => !isAround(r) && (r.stage === "relaunch" || r.t > renameAt));
   const failures = new Set<string>();
   let seen = false;
   for (const r of after) {
@@ -4187,7 +4232,8 @@ function savedGraphTarget(word: string) {
     oldLabelNodesMax: most("oldLabelNodes"),
     oldLabelEdgesMax: most("oldLabelEdges"),
     untiedPersonNamedMax: most("untiedPersonNamed"),
-    rows: rows.map(({ t, ...r }) => ({ ...r, afterRename: r.stage === "relaunch" || t > renameAt })),
+    rows: rows.map(({ t, ...r }) => ({ ...r,
+      afterRename: isAround(r) ? r.stage === "after_rename" : r.stage === "relaunch" || t > renameAt })),
   };
 }
 const savedGraphTargets = Object.fromEntries(["host", "guest", "kit_speaker"].map((word) => [word, savedGraphTarget(word)]));
@@ -4402,6 +4448,11 @@ function launchExit(log: Rec | null, rows: Rec[]) {
   };
 }
 const logRelaunch = scanRelaunch.log;
+// WARN lines `graph_speaker_labels_unavailable` of one launch (#735). Null
+// without a counted log, and for a scan by a kit that did not know the line.
+const labelsUnavailable = (log: Rec | null): number | null => log === null || log.graphSpeakerOrigins === undefined ? null
+  : Object.entries((log.problems ?? {}) as Record<string, number>)
+    .filter(([key]) => key.split(" ").at(-1) === "graph_speaker_labels_unavailable").reduce((sum, [, n]) => sum + n, 0);
 const exit = { live: launchExit(logLive, live), relaunch: launchExit(logRelaunch, relaunch) };
 const exitOk = Object.values(exit).map((launch) => launch.result === "not_testable" ? null : launch.result === "pass");
 
@@ -4521,6 +4572,9 @@ console.log(
       graphSpeakerOrigins: { live: logLive?.graphSpeakerOrigins ?? null, relaunch: logRelaunch?.graphSpeakerOrigins ?? null },
       stopRetry: { live: logLive?.projectionStop?.retry ?? null, relaunch: logRelaunch?.projectionStop?.retry ?? null },
       logging: { live: logLive?.logging ?? null, relaunch: logRelaunch?.logging ?? null },
+      // Per launch, reported: saved graph reads made without the session's
+      // speaker history. Such a read shows tied nodes under their fallback labels.
+      graphSpeakerLabelsUnavailable: { live: labelsUnavailable(logLive), relaunch: labelsUnavailable(logRelaunch) },
       exit,
       checks: {
         a: {
