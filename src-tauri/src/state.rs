@@ -17,7 +17,9 @@ use crate::audio::consumer::{
     ProcessedAudioConsumerRegistry, ProcessedAudioConsumerStage, ProcessedAudioDropPolicy,
     ProcessedAudioMixingMode, ProcessedAudioSourceFilter,
 };
-use crate::audio::pipeline::{AudioPipelineInput, ProcessedAudioChunk, ProcessedPipelineMessage};
+use crate::audio::pipeline::{
+    AudioPipelineInput, PipelineReceiver, ProcessedAudioChunk, ProcessedPipelineMessage,
+};
 use crate::gemini::GeminiLiveClient;
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
@@ -461,13 +463,13 @@ pub struct AppStateInner {
     pub pipeline_tx: crossbeam_channel::Sender<AudioPipelineInput>,
 
     /// Receiver side — cloneable, workers call `.clone()` to get their own handle.
-    pub pipeline_rx: crossbeam_channel::Receiver<AudioPipelineInput>,
+    pub pipeline_rx: PipelineReceiver<AudioPipelineInput>,
 
     /// Sender for processed audio (pipeline → downstream ASR).
     pub processed_tx: crossbeam_channel::Sender<ProcessedPipelineMessage>,
 
     /// Receiver for processed audio — used by the dispatcher thread.
-    pub processed_rx: crossbeam_channel::Receiver<ProcessedPipelineMessage>,
+    pub processed_rx: PipelineReceiver<ProcessedPipelineMessage>,
 
     /// Registry of active processed-audio consumers fed by the dispatcher.
     pub processed_audio_consumers: Arc<ProcessedAudioConsumerRegistry>,
@@ -1233,9 +1235,9 @@ impl AppState {
             card_answer_writers: Arc::new(Mutex::new(HashSet::new())),
             capture_manager: Arc::new(Mutex::new(AudioCaptureManager::new())),
             pipeline_tx,
-            pipeline_rx,
+            pipeline_rx: pipeline_rx.into(),
             processed_tx,
-            processed_rx,
+            processed_rx: processed_rx.into(),
             processed_audio_consumers,
             speech_audio_tx,
             speech_audio_rx,

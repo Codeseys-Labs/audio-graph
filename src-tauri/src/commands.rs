@@ -1290,14 +1290,13 @@ pub(crate) fn join_workers_on_exit(
             .as_ref()
             .is_some_and(|thread| !thread.is_finished());
         if pipeline_running {
-            let _ = state.pipeline_tx.send_timeout(
-                AudioPipelineInput::Shutdown,
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            );
+            state
+                .pipeline_rx
+                .request_exit(&state.pipeline_tx, AudioPipelineInput::Shutdown);
         } else {
-            let _ = state
-                .processed_tx
-                .try_send(ProcessedPipelineMessage::Shutdown);
+            state
+                .processed_rx
+                .request_exit(&state.processed_tx, ProcessedPipelineMessage::Shutdown);
         }
         crate::shared_runtime::block_on(async move {
             let close = async move {
@@ -2480,7 +2479,7 @@ fn ensure_audio_pipeline_workers(state: &AppState, app: &tauri::AppHandle) -> Ap
                 let mut chunks_seen: u64 = 0;
                 let mut total_dropped: u64 = 0;
                 let mut last_health_emit = std::time::Instant::now();
-                while let Ok(message) = processed_rx.recv() {
+                for message in processed_rx.messages() {
                     match message {
                         ProcessedPipelineMessage::Shutdown => break,
                         ProcessedPipelineMessage::Chunk(chunk) => {
