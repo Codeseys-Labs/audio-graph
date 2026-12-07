@@ -77,7 +77,7 @@ use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::{RelabelScope, TemporalKnowledgeGraph};
 use crate::llm::projection_job_log::ProjectionJobOutcome;
 use crate::llm::{
-    ApiClient, LlmEngine, LlmExecutor, LlmPriority, MistralRsEngine, ProjectionPatchAttempt,
+    ApiClient, LlmExecutor, LlmPriority, LlmSlot, MistralRsEngine, ProjectionPatchAttempt,
 };
 #[cfg(not(feature = "diarization-clustering"))]
 use crate::models::SORTFORMER_MODEL_FILENAME;
@@ -2516,7 +2516,7 @@ pub(crate) struct TranscriptProcessingContext {
     pub projection_lane_stopping: Arc<std::sync::atomic::AtomicBool>,
     pub pipeline_status: crate::status::StatusAuthority,
     pub app_handle: AppHandle,
-    pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    pub llm_engine: Arc<Mutex<LlmSlot>>,
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
     pub mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
     pub llm_executor: LlmExecutor,
@@ -21726,7 +21726,7 @@ mod tests_status {
             rt.block_on(spawn_capturing_projection_mock(vec![job_one_response]));
 
         let executor_one = crate::llm::executor::LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_one)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -21819,7 +21819,7 @@ mod tests_status {
             rt.block_on(spawn_capturing_projection_mock(vec![job_two_response]));
 
         let executor_two = crate::llm::executor::LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_two)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),

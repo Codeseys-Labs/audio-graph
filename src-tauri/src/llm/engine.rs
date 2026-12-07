@@ -7,7 +7,7 @@
 //! ## Persistent-context actor (ADR-0012, Phase 0a)
 //!
 //! `LlamaContext` is **not** `Send`, so it cannot live in the
-//! `Arc<Mutex<Option<LlmEngine>>>` shared application state. Previously each
+//! `Arc<Mutex<LlmSlot>>` shared application state. Previously each
 //! inference call created — and threw away — a fresh `LlamaContext`, paying the
 //! KV-cache allocation cost every time. Phase 0a moves the model **and** a
 //! single long-lived `LlamaContext` onto a dedicated thread (an actor); calls
@@ -276,11 +276,110 @@ impl Drop for ResidentClaim {
 }
 
 #[cfg(feature = "llm-llama")]
-#[derive(Clone)]
 pub(crate) struct LlmLoadSpec {
     pub path: std::path::PathBuf,
     pub settings: std::sync::Arc<std::sync::RwLock<crate::settings::AppSettings>>,
     pub scheduler: audio_graph_local_compute::LocalResourceScheduler,
+}
+
+/// The resident handle and the desired model share a lock so concurrent callers
+/// serialize eviction recovery and installation.
+#[derive(Default)]
+pub struct LlmSlot {
+    pub(crate) resident: Option<LlmEngine>,
+    #[cfg(feature = "llm-llama")]
+    desired: Option<LlmLoadSpec>,
+    #[cfg(all(test, feature = "llm-llama"))]
+    test_loader: Option<fn(&LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic>>,
+}
+
+impl LlmSlot {
+    pub(crate) fn has_load_target(&self) -> bool {
+        #[cfg(feature = "llm-llama")]
+        if self.desired.is_some() {
+            return true;
+        }
+        self.resident.is_some()
+    }
+}
+
+#[cfg(test)]
+impl From<LlmEngine> for LlmSlot {
+    fn from(engine: LlmEngine) -> Self {
+        Self {
+            resident: Some(engine),
+            #[cfg(feature = "llm-llama")]
+            desired: None,
+            #[cfg(feature = "llm-llama")]
+            test_loader: None,
+        }
+    }
+}
+
+#[cfg(feature = "llm-llama")]
+impl LlmSlot {
+    pub(super) fn load(
+        &mut self,
+        spec: Option<LlmLoadSpec>,
+        replace: bool,
+    ) -> Result<LlmEngine, RuntimeDiagnostic> {
+        fn load_pinned(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic> {
+            let compute = spec
+                .settings
+                .read()
+                .map_err(|_| engine_failure(Code::Internal))?
+                .local_compute
+                .clone();
+            LlmEngine::load_pinned(&spec.path.to_string_lossy(), &compute, &spec.scheduler)
+        }
+        #[cfg(test)]
+        let load_pinned = self.test_loader.unwrap_or(load_pinned);
+        self.load_with(spec, replace, load_pinned)
+    }
+
+    fn load_with(
+        &mut self,
+        spec: Option<LlmLoadSpec>,
+        replace: bool,
+        load: impl FnOnce(&LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic>,
+    ) -> Result<LlmEngine, RuntimeDiagnostic> {
+        if let Some(engine) = self.resident.as_ref() {
+            if !replace && let Ok(engine) = engine.pinned() {
+                return Ok(engine);
+            }
+            if let Some(residency) = &engine.tx.residency {
+                let mut resident = residency.lock().unwrap();
+                if matches!(*resident, Some(ActorResident::Active { .. })) {
+                    return Err(engine_failure(Code::LocalResourceBusy));
+                }
+                let idle = resident.take();
+                drop(resident);
+                // Dropping the parked token requests shutdown and waits for
+                // native teardown. An eviction in progress owns that token.
+                drop(idle);
+                engine.tx.lifetime.wait();
+            }
+        }
+        self.resident = None;
+        let desired = spec
+            .as_ref()
+            .or(self.desired.as_ref())
+            .ok_or_else(engine_not_loaded)?;
+        let result = load(desired);
+        // Busy admission is retryable even when autoload has never installed a
+        // resident. A permanently invalid replacement keeps the previous target.
+        if spec.is_some()
+            && (result.is_ok()
+                || result.as_ref().err() == Some(&engine_failure(Code::LocalResourceBusy)))
+        {
+            self.desired = spec;
+        }
+        let engine = result?;
+        let mut cached = engine.clone();
+        cached.claim = None;
+        self.resident = Some(cached);
+        Ok(engine)
+    }
 }
 
 /// Native LLM engine using llama.cpp via llama-cpp-2 bindings.
@@ -288,13 +387,11 @@ pub(crate) struct LlmLoadSpec {
 /// A handle to a dedicated actor thread that owns the `LlamaModel` and a
 /// long-lived `LlamaContext` (neither of which needs to be `Send` to cross the
 /// channel — only the request/reply messages do). The handle itself is
-/// `Send + Sync`, so it still lives inside `Arc<Mutex<Option<LlmEngine>>>` in
-/// application state exactly as before.
+/// `Send + Sync` and lives in the application's shared LLM slot.
 #[cfg(feature = "llm-llama")]
 #[derive(Clone)]
 pub struct LlmEngine {
     tx: std::sync::Arc<ActorSender>,
-    load: Option<std::sync::Arc<LlmLoadSpec>>,
     claim: Option<std::sync::Arc<ResidentClaim>>,
 }
 
@@ -454,7 +551,6 @@ impl LlmEngine {
         match ready_rx.recv() {
             Ok(Ok(claim)) => Ok(Self {
                 tx: sender,
-                load: None,
                 claim: Some(std::sync::Arc::new(claim)),
             }),
             Ok(Err(diagnostic)) => {
@@ -472,55 +568,13 @@ impl LlmEngine {
     /// Serialize lookup, replacement and installation on the application slot.
     /// The returned handle pins the resident across the gap to its first send.
     pub(crate) fn load_slot(
-        slot: &std::sync::Mutex<Option<Self>>,
+        slot: &std::sync::Mutex<LlmSlot>,
         spec: Option<LlmLoadSpec>,
         replace: bool,
     ) -> Result<Self, RuntimeDiagnostic> {
-        Self::load_slot_with(slot, spec, replace, |spec| {
-            let compute = spec
-                .settings
-                .read()
-                .map_err(|_| engine_failure(Code::Internal))?
-                .local_compute
-                .clone();
-            Self::load_pinned(&spec.path.to_string_lossy(), &compute, &spec.scheduler)
-        })
-    }
-
-    fn load_slot_with(
-        slot: &std::sync::Mutex<Option<Self>>,
-        spec: Option<LlmLoadSpec>,
-        replace: bool,
-        load: impl FnOnce(&LlmLoadSpec) -> Result<Self, RuntimeDiagnostic>,
-    ) -> Result<Self, RuntimeDiagnostic> {
-        let mut slot = slot.lock().map_err(|_| engine_failure(Code::Internal))?;
-        if let Some(engine) = slot.as_ref() {
-            if !replace && let Ok(engine) = engine.pinned() {
-                return Ok(engine);
-            }
-            if let Some(residency) = &engine.tx.residency {
-                let mut resident = residency.lock().unwrap();
-                if matches!(*resident, Some(ActorResident::Active { .. })) {
-                    return Err(engine_failure(Code::LocalResourceBusy));
-                }
-                let idle = resident.take();
-                drop(resident);
-                // Dropping the parked token requests shutdown and waits for
-                // native teardown. An eviction in progress owns that token.
-                drop(idle);
-                engine.tx.lifetime.wait();
-            }
-        }
-        let spec = spec
-            .map(std::sync::Arc::new)
-            .or_else(|| slot.as_ref().and_then(|engine| engine.load.clone()))
-            .ok_or_else(engine_not_loaded)?;
-        let mut engine = load(&spec)?;
-        engine.load = Some(spec);
-        let mut cached = engine.clone();
-        cached.claim = None;
-        *slot = Some(cached);
-        Ok(engine)
+        slot.lock()
+            .map_err(|_| engine_failure(Code::Internal))?
+            .load(spec, replace)
     }
 
     pub(super) fn pinned(&self) -> Result<Self, RuntimeDiagnostic> {
@@ -758,7 +812,6 @@ impl LlmEngine {
                 lifetime: Default::default(),
                 residency: None,
             }),
-            load: None,
             claim: None,
         }
     }
@@ -1315,6 +1368,86 @@ fn run_inference_inner(
     }))
 }
 
+#[cfg(all(test, feature = "llm-llama"))]
+pub(super) fn scheduled_test_slot() -> (std::sync::Mutex<LlmSlot>, LlmLoadSpec) {
+    use audio_graph_local_compute::{LocalResourceScheduler, VramBudget, VramProbe};
+    struct Cpu;
+    impl VramProbe for Cpu {
+        fn sample(&self) -> Option<VramBudget> {
+            None
+        }
+    }
+    let spec = LlmLoadSpec {
+        path: "desired.gguf".into(),
+        settings: Default::default(),
+        scheduler: LocalResourceScheduler::new(Cpu, 3 << 30, 3),
+    };
+    let slot = LlmSlot {
+        test_loader: Some(scheduled_test_load),
+        ..Default::default()
+    };
+    (std::sync::Mutex::new(slot), spec)
+}
+
+#[cfg(all(test, feature = "llm-llama"))]
+// A scheduled actor with no native model. It has the same shutdown
+// acknowledgement and initial claim as a successful native load.
+fn scheduled_test_load(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic> {
+    use audio_graph_local_compute::WorkloadKind;
+    use std::sync::Arc;
+    let mut lease = spec
+        .scheduler
+        .admit(crate::settings::compute::model_request(
+            WorkloadKind::Llm,
+            100,
+            false,
+        ))
+        .map_err(engine_failure)?;
+    lease.mark_loaded();
+    let lifetime = Arc::new(ActorLifetime::default());
+    let (tx, rx) = channel::<ActorMessage>();
+    let residency: Residency = Default::default();
+    let actor = std::thread::spawn({
+        let lifetime = lifetime.clone();
+        let residency = residency.clone();
+        move || {
+            let _done = ActorDone(lifetime);
+            for message in rx {
+                match message.req {
+                    EngineReq::Shutdown => break,
+                    EngineReq::Chat { reply, .. } => {
+                        let _ = reply.send(Ok(ChatOutcome {
+                            text: "reloaded".into(),
+                            tokens_used: 1,
+                        }));
+                    }
+                    _ => panic!("unexpected test request"),
+                }
+            }
+            residency.lock().unwrap().take();
+        }
+    });
+    let token = IdleActor {
+        tx: tx.clone(),
+        lifetime: lifetime.clone(),
+        actor: actor.thread().id(),
+        armed: false,
+    };
+    *residency.lock().unwrap() = Some(ActorResident::Active {
+        lease,
+        token,
+        claims: 1,
+    });
+    Ok(LlmEngine {
+        tx: Arc::new(ActorSender {
+            tx,
+            lifetime,
+            residency: Some(residency.clone()),
+        }),
+        claim: Some(Arc::new(ResidentClaim(residency))),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Model-backed tests (ADR-0012 Phase 0a)
 //
@@ -1387,7 +1520,6 @@ mod model_backed_tests {
                 lifetime,
                 residency: Some(residency),
             }),
-            load: None,
             claim: None,
         };
         let (events, mut results) = tokio::sync::mpsc::channel(1);
@@ -1417,99 +1549,42 @@ mod model_backed_tests {
     #[test]
     fn concurrent_slot_loads_preserve_the_winner_and_reload_after_eviction() {
         use audio_graph_local_compute::*;
-        use std::sync::{Arc, Mutex};
-        struct Cpu;
-        impl VramProbe for Cpu {
-            fn sample(&self) -> Option<VramBudget> {
-                None
-            }
-        }
-        // A scheduled actor with no native model. It has the same shutdown
-        // acknowledgement and initial claim as a successful native load.
-        fn load(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic> {
-            let lease = spec
-                .scheduler
-                .admit(crate::settings::compute::model_request(
-                    WorkloadKind::Llm,
-                    100,
-                    false,
-                ))
-                .map_err(engine_failure)?;
-            let lifetime = Arc::new(ActorLifetime::default());
-            let (tx, rx) = channel();
-            let residency: Residency = Default::default();
-            let actor = std::thread::spawn({
-                let lifetime = lifetime.clone();
-                let residency = residency.clone();
-                move || {
-                    let _done = ActorDone(lifetime);
-                    assert!(matches!(
-                        rx.recv().unwrap(),
-                        ActorMessage {
-                            req: EngineReq::Shutdown,
-                            ..
-                        }
-                    ));
-                    residency.lock().unwrap().take();
-                }
-            });
-            let token = IdleActor {
-                tx: tx.clone(),
-                lifetime: lifetime.clone(),
-                actor: actor.thread().id(),
-                armed: false,
-            };
-            *residency.lock().unwrap() = Some(ActorResident::Active {
-                lease,
-                token,
-                claims: 1,
-            });
-            Ok(LlmEngine {
-                tx: Arc::new(ActorSender {
-                    tx,
-                    lifetime,
-                    residency: Some(residency.clone()),
-                }),
-                load: None,
-                claim: Some(Arc::new(ResidentClaim(residency))),
-            })
-        }
-
-        let scheduler = LocalResourceScheduler::new(Cpu, 3 << 30, 3);
-        let spec = LlmLoadSpec {
-            path: Default::default(),
-            scheduler: scheduler.clone(),
-            settings: Default::default(),
-        };
-        let slot = Mutex::new(None);
+        use std::sync::Arc;
+        let (slot, spec) = scheduled_test_slot();
+        let scheduler = spec.scheduler.clone();
         let (entered, loading) = sync_channel(0);
         let (release, resume) = sync_channel(0);
         std::thread::scope(|scope| {
             let slot = &slot;
             let first = scope.spawn(move || {
-                LlmEngine::load_slot_with(slot, Some(spec), true, |spec| {
-                    entered.send(()).unwrap();
-                    resume.recv().unwrap();
-                    load(spec)
-                })
-                .unwrap()
+                slot.lock()
+                    .unwrap()
+                    .load_with(Some(spec), true, |spec| {
+                        entered.send(()).unwrap();
+                        resume.recv().unwrap();
+                        scheduled_test_load(spec)
+                    })
+                    .unwrap()
             });
             loading.recv().unwrap();
             assert!(slot.try_lock().is_err());
             let second = scope.spawn(move || {
-                LlmEngine::load_slot_with(slot, None, false, |_| panic!("duplicate load")).unwrap()
+                slot.lock()
+                    .unwrap()
+                    .load_with(None, false, |_| panic!("duplicate load"))
+                    .unwrap()
             });
             release.send(()).unwrap();
             let first = first.join().unwrap();
             let second = second.join().unwrap();
             assert!(Arc::ptr_eq(&first.tx, &second.tx));
             assert_eq!(
-                LlmEngine::load_slot_with(slot, None, true, load).err(),
+                LlmEngine::load_slot(slot, None, true).err(),
                 Some(engine_failure(Code::LocalResourceBusy))
             );
         });
-        let previous = slot.lock().unwrap().clone().unwrap();
-        let replacement = LlmEngine::load_slot_with(&slot, None, true, load).unwrap();
+        let previous = slot.lock().unwrap().resident.clone().unwrap();
+        let replacement = LlmEngine::load_slot(&slot, None, true).unwrap();
         assert!(!previous.is_loaded());
         assert!(replacement.is_loaded());
         drop(replacement);
@@ -1521,13 +1596,41 @@ mod model_backed_tests {
             ))
             .unwrap();
         assert_eq!(
-            LlmEngine::load_slot_with(&slot, None, false, load).err(),
+            LlmEngine::load_slot(&slot, None, false).err(),
             Some(engine_failure(Code::LocalResourceBusy))
         );
         drop(stt);
-        let recovered = LlmEngine::load_slot_with(&slot, None, false, load).unwrap();
+        let recovered = LlmEngine::load_slot(&slot, None, false).unwrap();
         assert!(recovered.is_loaded());
         assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
+    }
+
+    #[test]
+    fn busy_autoload_retains_the_target_for_the_next_load_slot() {
+        let (slot, spec) = scheduled_test_slot();
+        let stt = spec
+            .scheduler
+            .admit(crate::settings::compute::model_request(
+                audio_graph_local_compute::WorkloadKind::SttLive,
+                100,
+                false,
+            ))
+            .unwrap();
+        assert_eq!(
+            LlmEngine::load_slot(&slot, Some(spec), false).err(),
+            Some(engine_failure(Code::LocalResourceBusy))
+        );
+        {
+            let slot = slot.lock().unwrap();
+            assert!(slot.resident.is_none());
+            assert!(slot.has_load_target());
+        }
+        drop(stt);
+        assert!(
+            LlmEngine::load_slot(&slot, None, false)
+                .unwrap()
+                .is_loaded()
+        );
     }
 
     fn test_model_path() -> Option<String> {
@@ -1647,7 +1750,7 @@ mod model_backed_tests {
 
 // ---------------------------------------------------------------------------
 // Stub when local llama is not compiled in (cloud-only build).
-// Keeps the type + API so the Arc<Mutex<Option<LlmEngine>>> plumbing and all
+// Keeps the type + API so the Arc<Mutex<LlmSlot>> plumbing and all
 // call sites compile unchanged; every operation reports `unsupported`.
 // ---------------------------------------------------------------------------
 
@@ -1747,6 +1850,7 @@ mod tests {
             gpu_overhead: 0,
             layers: 0,
             bytes_per_layer: 0,
+            host_includes_weights: false,
             threads: ThreadPartition {
                 llama: 1,
                 ..Default::default()

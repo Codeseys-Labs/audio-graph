@@ -357,6 +357,15 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
         chunk: &ProcessedAudioChunk,
         open_lane: impl FnOnce(&str) -> Result<L, LaneOpenError>,
     ) -> RouteOutcome {
+        self.route_with_clock(chunk, open_lane, Instant::now)
+    }
+
+    fn route_with_clock(
+        &mut self,
+        chunk: &ProcessedAudioChunk,
+        open_lane: impl FnOnce(&str) -> Result<L, LaneOpenError>,
+        now: impl Fn() -> Instant,
+    ) -> RouteOutcome {
         if chunk.source_id.as_ref() == MIXED_SOURCE_ID || !chunk.matches_processed_audio_contract()
         {
             self.stats.rejected_chunks += 1;
@@ -365,10 +374,9 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
         if chunk.data.is_empty() {
             return RouteOutcome::Empty;
         }
-        let now = Instant::now();
         let retry = self.retry_at.get(&chunk.source_id).copied();
         if (!self.lanes.contains_key(&chunk.source_id) && self.lanes.len() < MAX_DIARIZATION_LANES)
-            || retry.is_some_and(|(deadline, _)| now >= deadline)
+            || retry.is_some_and(|(deadline, _)| now() >= deadline)
         {
             let lane = match open_lane(&chunk.source_id) {
                 Ok(lane) => {
@@ -383,7 +391,7 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
                         (previous * 2).min(Duration::from_secs(5))
                     });
                     self.retry_at
-                        .insert(chunk.source_id.clone(), (Instant::now() + delay, delay));
+                        .insert(chunk.source_id.clone(), (now() + delay, delay));
                     None
                 }
                 Err(LaneOpenError::Permanent(reason)) => {
@@ -1141,16 +1149,30 @@ mod tests {
     fn busy_lane_retries_after_backoff_and_anchors_at_recovery() {
         use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy;
         let mut router = PerSourceDiarizationRouter::<RecordingLane>::new();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
         assert_eq!(
-            router.route(&chunk("mic", 0, 0.1), |_| Err(
-                LaneOpenError::TransientBusy(LocalResourceBusy)
-            )),
+            router.route_with_clock(
+                &chunk("mic", 0, 0.1),
+                |_| Err(LaneOpenError::TransientBusy(LocalResourceBusy)),
+                || start
+            ),
             RouteOutcome::Unserved
         );
-        router.route(&chunk("mic", 1, 0.1), |_| panic!("retry too early"));
-        router.retry_at.get_mut("mic").unwrap().0 = Instant::now();
+        assert_eq!(
+            router.route_with_clock(
+                &chunk("mic", 1, 0.1),
+                |_| panic!("retry too early"),
+                || deadline - Duration::from_nanos(1)
+            ),
+            RouteOutcome::Unserved
+        );
         assert!(matches!(
-            route(&mut router, &chunk("mic", 2, 0.1)),
+            router.route_with_clock(
+                &chunk("mic", 2, 0.1),
+                |_| Ok(RecordingLane::default()),
+                || deadline
+            ),
             RouteOutcome::Fed(FeedAdvance {
                 step: FeedStep::Anchored,
                 ..

@@ -19,7 +19,7 @@ use crate::events::AgentProposalPayload;
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::TemporalKnowledgeGraph;
-use crate::llm::{ApiClient, LlmEngine, LlmExecutor, MistralRsEngine};
+use crate::llm::{ApiClient, LlmExecutor, LlmSlot, MistralRsEngine};
 use crate::settings::LlmProvider;
 use crate::state::{ProjectionJobRegistry, ProjectionRuntimeHandle, TranscriptSegment};
 use crate::status::StatusAuthority;
@@ -75,7 +75,7 @@ pub(crate) struct SpeechShared {
     pub knowledge_graph: Arc<Mutex<TemporalKnowledgeGraph>>,
     pub graph_snapshot: Arc<RwLock<GraphSnapshot>>,
     pub graph_extractor: Arc<RuleBasedExtractor>,
-    pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    pub llm_engine: Arc<Mutex<LlmSlot>>,
     pub local_resource_scheduler: audio_graph_local_compute::LocalResourceScheduler,
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
     pub mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
@@ -170,7 +170,7 @@ pub(crate) struct ExtractionDeps<'a> {
     pub turn_speaker_timeline: Option<&'a Arc<Mutex<crate::projections::SpeakerTimeline>>>,
     /// Session generation captured when this extraction task was submitted.
     pub expected_session_id: &'a str,
-    pub llm_engine: &'a Arc<Mutex<Option<LlmEngine>>>,
+    pub llm_engine: &'a Arc<Mutex<LlmSlot>>,
     pub api_client: &'a Arc<Mutex<Option<ApiClient>>>,
     pub mistralrs_engine: &'a Arc<Mutex<Option<MistralRsEngine>>>,
     pub llm_executor: &'a LlmExecutor,

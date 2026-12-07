@@ -36,6 +36,7 @@ fn request(priority: Priority) -> Request {
         gpu_overhead: 0,
         layers: 1,
         bytes_per_layer: GIB,
+        host_includes_weights: false,
         threads: ThreadPartition {
             llama: 1,
             ..Default::default()

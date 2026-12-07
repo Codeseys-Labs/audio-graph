@@ -166,11 +166,11 @@ pub(super) fn collect(app: &tauri::AppHandle) -> AppResult<LocalComputeStatus> {
         Some(&state.local_resource_scheduler),
     );
     // A busy slot is unknown. Never queue the diagnostic behind inference.
-    status.llm_resident = state
-        .llm_engine
-        .try_lock()
-        .ok()
-        .map(|slot| slot.as_ref().is_some_and(crate::llm::LlmEngine::is_loaded));
+    status.llm_resident = state.llm_engine.try_lock().ok().map(|slot| {
+        slot.resident
+            .as_ref()
+            .is_some_and(crate::llm::LlmEngine::is_loaded)
+    });
     let mut system = sysinfo::System::new();
     system.refresh_memory();
     if system.total_memory() != 0 {
@@ -219,6 +219,7 @@ mod tests {
                 gpu_overhead: 0,
                 layers: 0,
                 bytes_per_layer: 0,
+                host_includes_weights: false,
                 threads: ThreadPartition {
                     llama: 1,
                     ..Default::default()

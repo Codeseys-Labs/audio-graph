@@ -93,6 +93,7 @@ async fn native_guard_parks_only_successful_loads_and_releases_evicted_residents
         gpu_overhead: 0,
         layers: 0,
         bytes_per_layer: 0,
+        host_includes_weights: false,
         threads: ThreadPartition {
             ort: 1,
             ..Default::default()

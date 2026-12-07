@@ -60,6 +60,7 @@ pub(crate) fn model_request(workload: WorkloadKind, bytes: u64, candle: bool) ->
         gpu_overhead: 512 * MIB,
         layers: 1,
         bytes_per_layer: bytes.max(1),
+        host_includes_weights: workload == WorkloadKind::Llm,
         threads,
     }
 }
@@ -365,6 +366,44 @@ mod admission_tests {
     }
 
     #[test]
+    fn cpu_only_gguf_charges_one_checkpoint_and_host_overhead() {
+        let gib = 1024 * MIB;
+        let scheduler = LocalResourceScheduler::new(AdmissionProbe(None), 12 * gib, 8);
+        let (_, lease) = admit_with_probe(
+            &scheduler,
+            &LocalComputeSettings::default(),
+            WorkloadKind::Llm,
+            &[],
+            model_request(WorkloadKind::Llm, 8 * gib, false),
+            &AdmissionProbe(None),
+        )
+        .unwrap();
+        assert_eq!(lease.allocation().ram, 8 * gib + 512 * MIB);
+        assert_eq!(lease.allocation().vram, 0);
+    }
+
+    #[test]
+    fn unified_gpu_spills_gguf_when_only_one_copy_fits_host_ram() {
+        struct Unified;
+        impl VramProbe for Unified {
+            fn sample(&self) -> Option<VramBudget> {
+                Some(VramBudget {
+                    adapter_id: 0,
+                    kind: MemoryKind::Unified,
+                    total: 32 << 30,
+                    free: 32 << 30,
+                })
+            }
+        }
+        let scheduler = LocalResourceScheduler::new(Unified, 12 << 30, 8);
+        let lease = scheduler
+            .admit(model_request(WorkloadKind::Llm, 8 << 30, false))
+            .unwrap();
+        assert_eq!(lease.allocation().ram, (8 << 30) + 512 * MIB);
+        assert_eq!(lease.allocation().vram, 0);
+    }
+
+    #[test]
     fn llm_fallback_estimate_spills_and_releases_pending_reservation() {
         let scheduler = LocalResourceScheduler::new(Probe, 16 * 1024 * MIB, 8);
         let backend = if cfg!(target_os = "macos") {
@@ -395,6 +434,7 @@ mod admission_tests {
         assert_eq!(profile.n_gpu_layers, GpuLayerBudget::All);
         let pending = scheduler.try_snapshot().unwrap();
         assert_eq!(pending.pending_vram_bytes, 1536 * MIB);
+        assert_eq!(pending.reserved_ram_bytes, 1536 * MIB);
         assert_eq!(pending.reserved_threads, 1);
         lease.mark_loaded();
         assert_eq!(scheduler.try_snapshot().unwrap().pending_vram_bytes, 0);

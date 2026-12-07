@@ -14,7 +14,7 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use serde::{Deserialize, Serialize};
 
 use crate::asr::ProviderContentEgressPolicy;
-use crate::llm::engine::{ChatMessage, LlmEngine};
+use crate::llm::engine::{ChatMessage, LlmSlot};
 use crate::llm::mistralrs_engine::MistralRsEngine;
 use crate::llm::openrouter::OpenRouterRoutingPolicy;
 use crate::settings::LlmProvider;
@@ -66,7 +66,7 @@ impl Default for StreamParams {
 /// never from a client cache that follows the live settings.
 #[derive(Clone, Default)]
 pub struct StreamBackendHandles {
-    pub local_llama: Option<Arc<Mutex<Option<LlmEngine>>>>,
+    pub local_llama: Option<Arc<Mutex<LlmSlot>>>,
     pub mistralrs_engine: Option<Arc<Mutex<Option<MistralRsEngine>>>>,
 }
 
@@ -76,7 +76,7 @@ impl StreamBackendHandles {
     }
 
     pub fn new(
-        local_llama: Arc<Mutex<Option<LlmEngine>>>,
+        local_llama: Arc<Mutex<LlmSlot>>,
         mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
     ) -> Self {
         Self {

@@ -28,8 +28,8 @@ impl Priority {
     }
 }
 
-/// Set each backend's explicit worker count from this reservation. Zero means
-/// that pool must stay disabled (several native APIs use zero for auto-sizing).
+/// Scheduler worker slots. Each llama actor reserves one slot. The configured
+/// CPU-thread limit and physical core count size its native inference pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadPartition {
     pub whisper: u16,
@@ -67,6 +67,9 @@ pub struct Request {
     pub layers: u32,
     /// Conservative upper bound per layer; non-offloaded layers consume host RAM.
     pub bytes_per_layer: u64,
+    /// When the host keeps the checkpoint even on GPU, its weights are already
+    /// included in host_bytes and spilling a layer needs no additional RAM.
+    pub host_includes_weights: bool,
     /// P0 runs on the reserved capture/VAD core and uses an empty partition.
     pub threads: ThreadPartition,
 }
@@ -196,8 +199,13 @@ impl Scheduler {
         // If only the additional GPU context would exceed the host limit, a
         // CPU placement can still run the entire model.
         let unified = gpu.is_some_and(|b| b.kind == MemoryKind::Unified);
+        let spill_bytes_per_layer = if r.host_includes_weights {
+            0
+        } else {
+            r.bytes_per_layer
+        };
         let cpu_bytes =
-            u128::from(r.host_bytes) + u128::from(r.layers) * u128::from(r.bytes_per_layer);
+            u128::from(r.host_bytes) + u128::from(r.layers) * u128::from(spill_bytes_per_layer);
         let spill_context = unified
             && r.gpu == GpuPolicy::PreferGpu
             && cpu_bytes + u128::from(r.gpu_overhead) > u128::from(remaining);
@@ -209,7 +217,12 @@ impl Scheduler {
         let layers = if vad || r.gpu == GpuPolicy::CpuOnly || spill_context {
             0
         } else {
-            free.saturating_sub(headroom)
+            let mut available = free.saturating_sub(headroom);
+            if unified && r.host_includes_weights {
+                // Offloaded layers still need a second copy in shared memory.
+                available = available.min(remaining.saturating_sub(r.host_bytes));
+            }
+            available
                 .saturating_sub(r.gpu_overhead)
                 .checked_div(r.bytes_per_layer)
                 .unwrap_or(0)
@@ -224,7 +237,7 @@ impl Scheduler {
             r.gpu_overhead + u64::from(layers) * r.bytes_per_layer
         };
         let ram = u64::from(r.layers - layers)
-            .checked_mul(r.bytes_per_layer)
+            .checked_mul(spill_bytes_per_layer)
             .and_then(|spill| r.host_bytes.checked_add(spill))
             .ok_or(Error::LocalResourceBusy)?;
         if ram > remaining || (unified && vram > remaining - ram) {

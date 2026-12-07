@@ -24,7 +24,7 @@ use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::TemporalKnowledgeGraph;
 use crate::llm::engine::ChatMessage;
 use crate::llm::streaming::StreamRegistry;
-use crate::llm::{ApiClient, LlmEngine, LlmExecutor, MistralRsEngine, OpenRouterClient};
+use crate::llm::{ApiClient, LlmExecutor, LlmSlot, MistralRsEngine, OpenRouterClient};
 use crate::openai_realtime::OpenAiRealtimeClient;
 use crate::persistence::{
     FileMemoryRepository, LocalMemoryRepository, ProjectionEventWriter, TranscriptEventWriter,
@@ -365,7 +365,7 @@ pub struct AppState {
     pub graph_extractor: Arc<RuleBasedExtractor>,
 
     /// Native LLM engine for entity extraction + chat.
-    pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    pub llm_engine: Arc<Mutex<LlmSlot>>,
     /// Shared owner of local admission reservations across all loaders.
     pub local_resource_scheduler: audio_graph_local_compute::LocalResourceScheduler,
 
@@ -1146,7 +1146,7 @@ impl AppState {
             log::warn!("Projection event persistence disabled (could not resolve data directory)");
         }
 
-        let llm_engine = Arc::new(Mutex::new(None));
+        let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
         let api_client = Arc::new(Mutex::new(None));
         let openrouter_client = Arc::new(Mutex::new(None));
         let mistralrs_engine = Arc::new(Mutex::new(None));

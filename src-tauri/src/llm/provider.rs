@@ -65,7 +65,7 @@ use crate::llm::stream_contract::{
     FinishReason, StreamChatRequest, StreamContextMetadata, StreamParams, StreamUsage,
 };
 use crate::llm::streaming::{StreamRequest, TokenDelta};
-use crate::llm::{ApiClient, ApiConfig, LlmEngine, MistralRsEngine, OpenRouterClient};
+use crate::llm::{ApiClient, ApiConfig, LlmEngine, LlmSlot, MistralRsEngine, OpenRouterClient};
 use crate::settings::{AwsCredentialSource, LlmProvider as LlmSettings};
 
 /// The data classes a knowledge-graph chat turn carries.
@@ -1154,11 +1154,11 @@ fn stream_params(sampling: LlmSamplingParams, fallback: StreamParams) -> StreamP
 /// The in-process llama.cpp route (`route.local_llama`).
 pub(crate) struct LocalLlamaLlm {
     /// `None` when the caller passed no engine handle with a stream request.
-    pub(crate) engine: Option<Arc<Mutex<Option<LlmEngine>>>>,
+    pub(crate) engine: Option<Arc<Mutex<LlmSlot>>>,
 }
 
 impl LocalLlamaLlm {
-    pub(crate) fn new(engine: Arc<Mutex<Option<LlmEngine>>>) -> Self {
+    pub(crate) fn new(engine: Arc<Mutex<LlmSlot>>) -> Self {
         Self {
             engine: Some(engine),
         }
@@ -1174,26 +1174,45 @@ impl LocalLlamaLlm {
     }
 
     /// The loaded engine, or the closed reason there is none.
-    async fn loaded(&self) -> Result<LlmEngine, RuntimeDiagnostic> {
+    async fn loaded(
+        &self,
+        cancel: &CancellationToken,
+        auth: &AuthorizedDispatch,
+    ) -> Result<LlmEngine, RuntimeDiagnostic> {
+        if cancel.is_cancelled() {
+            return Err(cancelled_diagnostic(auth));
+        }
         let Some(slot) = &self.engine else {
             return Err(engine_failure(Code::Internal));
         };
         #[cfg(feature = "llm-llama")]
         {
             if let Ok(guard) = slot.try_lock()
-                && let Some(engine) = guard.as_ref()
+                && let Some(engine) = guard.resident.as_ref()
                 && let Ok(engine) = engine.pinned()
             {
                 return Ok(engine);
             }
             let slot = slot.clone();
-            tokio::task::spawn_blocking(move || LlmEngine::load_slot(&slot, None, false))
-                .await
-                .map_err(|_| engine_failure(Code::Internal))?
+            let checked = cancel.clone();
+            let cancelled = cancelled_diagnostic(auth);
+            run_blocking(cancel, move || {
+                let mut slot = slot.lock().map_err(|_| engine_failure(Code::Internal))?;
+                if checked.is_cancelled() {
+                    return Err(cancelled);
+                }
+                slot.load(None, false)
+            })
+            .await
+            .map_err(|why| match why {
+                BlockingAbandoned::Cancelled { .. } => cancelled_diagnostic(auth),
+                BlockingAbandoned::Panicked => engine_failure(Code::Internal),
+            })?
         }
         #[cfg(not(feature = "llm-llama"))]
         match slot.lock() {
             Ok(guard) => guard
+                .resident
                 .as_ref()
                 .filter(|engine| engine.is_loaded())
                 .cloned()
@@ -1232,7 +1251,10 @@ impl LlmProvider for LocalLlamaLlm {
         let Some((history, context)) = grounded_turn(request.prompt) else {
             return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
-        let engine = self.loaded().await.map_err(|d| refusal(&template, d))?;
+        let engine = self
+            .loaded(&cancel, &request.auth)
+            .await
+            .map_err(|d| refusal(&template, d))?;
         // The request's sampling, as `stream` honours it.
         let params = stream_params(request.sampling, local_default_params());
         let params = LlmChatParams {
@@ -1302,7 +1324,10 @@ impl LlmProvider for LocalLlamaLlm {
         let Some((history, context)) = grounded_turn(request.prompt) else {
             return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
-        let engine = self.loaded().await.map_err(|d| refusal(&template, d))?;
+        let engine = self
+            .loaded(&cancel, &request.auth)
+            .await
+            .map_err(|d| refusal(&template, d))?;
         if cancel.is_cancelled() {
             return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
         }
@@ -3016,12 +3041,109 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "llm-llama")]
+    #[test]
+    fn evicted_llama_completes_on_an_executor_thread_without_tokio() {
+        std::thread::spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let (slot, spec) = crate::llm::engine::scheduled_test_slot();
+            let scheduler = spec.scheduler.clone();
+            drop(LlmEngine::load_slot(&slot, Some(spec), false).unwrap());
+            let stt = scheduler
+                .admit(crate::settings::compute::model_request(
+                    audio_graph_local_compute::WorkloadKind::SttLive,
+                    100,
+                    false,
+                ))
+                .unwrap();
+            assert!(!slot.lock().unwrap().resident.as_ref().unwrap().is_loaded());
+            drop(stt);
+
+            let local = LocalLlamaLlm::new(Arc::new(slot));
+            let request = local
+                .chat_request(&history(), "graph", Default::default())
+                .unwrap();
+            let answer = block_on(local.complete(request, CancellationToken::new())).unwrap();
+            assert_eq!(answer.text, "reloaded");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "llm-llama")]
+    #[tokio::test]
+    async fn pre_cancelled_local_calls_leave_an_evicted_model_unloaded() {
+        let (slot, spec) = crate::llm::engine::scheduled_test_slot();
+        let scheduler = spec.scheduler.clone();
+        drop(LlmEngine::load_slot(&slot, Some(spec), false).unwrap());
+        let stt = scheduler
+            .admit(crate::settings::compute::model_request(
+                audio_graph_local_compute::WorkloadKind::SttLive,
+                100,
+                false,
+            ))
+            .unwrap();
+        drop(stt);
+        let local = LocalLlamaLlm::new(Arc::new(slot));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let request = || {
+            local
+                .chat_request(&history(), "graph", Default::default())
+                .unwrap()
+        };
+        let error = local.complete(request(), cancel.clone()).await.unwrap_err();
+        assert_eq!(code_of(&error.diagnostic), Some(Code::Cancelled));
+        let error = local.stream(request(), cancel).await.err().unwrap();
+        assert_eq!(code_of(&error.diagnostic), Some(Code::Cancelled));
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+    }
+
+    #[cfg(feature = "llm-llama")]
+    #[tokio::test]
+    async fn cancellation_releases_a_caller_waiting_for_the_load_slot() {
+        let (slot, spec) = crate::llm::engine::scheduled_test_slot();
+        let slot = Arc::new(slot);
+        let local = LocalLlamaLlm::new(slot.clone());
+        let cancel = CancellationToken::new();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = slot.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        ready.await.unwrap();
+        let request = local
+            .chat_request(&history(), "graph", Default::default())
+            .unwrap();
+        let mut call = std::pin::pin!(local.complete(request, cancel.clone()));
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        cancel.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("cancellation must return while the slot is still locked")
+            .unwrap_err();
+        assert_eq!(code_of(&error.diagnostic), Some(Code::Cancelled));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            LlmEngine::load_slot(local.engine.as_ref().unwrap(), Some(spec), false)
+                .unwrap()
+                .is_loaded()
+        );
+    }
+
     /// `complete` honours the request's sampling, as `stream` does.
     #[cfg(feature = "llm-llama")]
     #[test]
     fn the_local_engine_honours_the_request_sampling() {
         let (engine, seen) = LlmEngine::test_recording_chat_params("heron reply");
-        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(engine))));
+        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(engine.into())));
         let sampling = LlmSamplingParams {
             max_tokens: Some(77),
             temperature: Some(0.25),
@@ -3335,7 +3457,7 @@ mod tests {
     #[test]
     fn a_native_stream_dropped_before_its_first_poll_records_its_movement() {
         let (engine, _seen) = LlmEngine::test_recording_chat_params("heron reply");
-        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(engine))));
+        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(engine.into())));
         let request = local
             .chat_request(&history(), "graph", LlmSamplingParams::default())
             .expect("mint");
