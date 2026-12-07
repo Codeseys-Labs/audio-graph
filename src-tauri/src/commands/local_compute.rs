@@ -4,7 +4,7 @@ use crate::{
     settings::{AppSettings, AsrProvider, DiarizationMode, LlmProvider, compute},
 };
 use audio_graph_local_compute::{
-    BackendCapability, CachedHardwareProbe, ComputeBackend, ExecutionProfile, HardwareInventory,
+    CachedHardwareProbe, ComputeBackend, ExecutionProfile, GpuAdapterInfo, HardwareInventory,
     LocalComputeSettings, LocalResourceScheduler, PlatformVramProbe, ResourceLedgerSnapshot,
     VramBudget, VramProbe, WorkloadKind, select_execution_profile_with_inventory,
 };
@@ -40,14 +40,32 @@ struct HostMemory {
     available_bytes: u64,
 }
 
-const GGML: &[BackendCapability<'static>] = &[
-    #[cfg(target_os = "macos")]
-    BackendCapability::default_adapter(ComputeBackend::Metal),
-    #[cfg(feature = "gpu-vulkan")]
-    BackendCapability::default_adapter(ComputeBackend::Vulkan),
-    #[cfg(feature = "gpu-cuda")]
-    BackendCapability::default_adapter(ComputeBackend::Cuda),
-];
+fn select_telemetry_adapter<'a>(
+    settings: &LocalComputeSettings,
+    profiles: &[ExecutionProfile],
+    adapters: &'a [GpuAdapterInfo],
+) -> Option<&'a GpuAdapterInfo> {
+    let selected = profiles
+        .iter()
+        .find_map(|p| p.adapter_id.as_deref())
+        .or(settings.preferred_adapter_id.as_deref());
+    match selected {
+        Some(id) => adapters.iter().find(|a| a.id == id),
+        None => match settings.adapter_index {
+            None => adapters.first(),
+            Some(index)
+                if profiles
+                    .iter()
+                    .any(|p| p.resolved_backend == ComputeBackend::DirectMl) =>
+            {
+                adapters
+                    .iter()
+                    .find(|a| a.directml_available && a.platform_index == index)
+            }
+            Some(_) => None,
+        },
+    }
+}
 
 fn build_local_compute_status(
     app: &AppSettings,
@@ -71,8 +89,8 @@ fn build_local_compute_status(
         Tts,
     ] {
         let backends = match workload {
-            SttLive | SttBatch if cfg!(feature = "asr-whisper") => GGML,
-            Llm if cfg!(feature = "llm-llama") => GGML,
+            SttLive | SttBatch if cfg!(feature = "asr-whisper") => compute::GGML,
+            Llm if cfg!(feature = "llm-llama") => compute::GGML,
             DiarizationLive if cfg!(feature = "diarization") => compute::ORT,
             Decision => route.map_or(&[][..], DecisionRoute::compiled_backends),
             _ => &[],
@@ -157,17 +175,11 @@ pub(super) fn collect(app: &tauri::AppHandle) -> AppResult<LocalComputeStatus> {
             available_bytes: system.available_memory(),
         });
     }
-    let selected = status
-        .profiles
-        .iter()
-        .find_map(|p| p.adapter_id.as_deref())
-        .or(settings.local_compute.preferred_adapter_id.as_deref());
-    let adapters = &status.inventory.adapters;
-    let adapter = match selected {
-        Some(id) => adapters.iter().find(|a| a.id == id),
-        None if settings.local_compute.adapter_index.is_none() => adapters.first(),
-        None => None,
-    };
+    let adapter = select_telemetry_adapter(
+        &settings.local_compute,
+        &status.profiles,
+        &status.inventory.adapters,
+    );
     if let Some(a) = adapter
         && let Some(b) = PlatformVramProbe::for_inventory_adapter(a).sample()
     {
@@ -328,6 +340,134 @@ mod tests {
             build_local_compute_status(&app, HardwareInventory::default(), None, None)
                 .degraded_notice
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn runtime_ggml_order_matches_doctor_when_cuda_precedes_vulkan() {
+        let app = AppSettings::default();
+        let inventory = HardwareInventory {
+            os: std::env::consts::OS.into(),
+            adapters: vec![GpuAdapterInfo {
+                id: "nvidia-gpu".into(),
+                vendor_id: Some(0x10de),
+                vulkan_available: true,
+                directml_available: true,
+                ..Default::default()
+            }],
+            drivers: audio_graph_local_compute::DriverCapabilities {
+                cuda_runtime_eligible: true,
+                metal_available: cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+            cpu: audio_graph_local_compute::CpuInfo {
+                physical_cores: audio_graph_local_compute::physical_cores(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let status = build_local_compute_status(&app, inventory, None, None);
+        assert_eq!(status.profiles.len(), 9);
+        #[cfg(any(feature = "llm-llama", feature = "asr-whisper"))]
+        {
+            let workload = if cfg!(feature = "llm-llama") {
+                WorkloadKind::Llm
+            } else {
+                WorkloadKind::SttLive
+            };
+            // Native ggml enumerates CUDA (0) before Vulkan (1) and Metal (2).
+            let devices = [
+                (0, "CUDA".into()),
+                (1, "Vulkan".into()),
+                (2, "Metal".into()),
+            ];
+            let (runtime, device_idx) =
+                compute::ggml_profile(&app.local_compute, workload, devices);
+            let doctor = status
+                .profiles
+                .iter()
+                .find(|p| p.workload == workload)
+                .unwrap();
+            assert_eq!(runtime.resolved_backend, doctor.resolved_backend);
+            match runtime.resolved_backend {
+                ComputeBackend::Metal => assert_eq!(device_idx, Some(2)),
+                ComputeBackend::Vulkan => assert_eq!(device_idx, Some(1)),
+                ComputeBackend::Cuda => assert_eq!(device_idx, Some(0)),
+                ComputeBackend::Cpu => assert_eq!(device_idx, None),
+                other => panic!("unexpected ggml backend: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_selects_verified_directml_adapter_for_numeric_pin_and_keeps_vulkan_unknown() {
+        let inventory = HardwareInventory {
+            os: "windows".into(),
+            adapters: vec![
+                GpuAdapterInfo {
+                    id: "dxgi-0".into(),
+                    platform_index: 0,
+                    directml_available: true,
+                    vulkan_available: true,
+                    ..Default::default()
+                },
+                GpuAdapterInfo {
+                    id: "dxgi-1".into(),
+                    platform_index: 1,
+                    directml_available: true,
+                    vulkan_available: true,
+                    ..Default::default()
+                },
+            ],
+            cpu: audio_graph_local_compute::CpuInfo {
+                physical_cores: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut settings = LocalComputeSettings {
+            backend: ComputeBackend::DirectMl,
+            adapter_index: Some(0),
+            ..Default::default()
+        };
+        let dml_bindings = [
+            audio_graph_local_compute::BackendCapability::default_adapter(ComputeBackend::DirectMl),
+        ];
+        let directml_profile = select_execution_profile_with_inventory(
+            &settings,
+            &inventory,
+            WorkloadKind::DiarizationLive,
+            &dml_bindings,
+        );
+        assert_eq!(directml_profile.resolved_backend, ComputeBackend::DirectMl);
+        assert_eq!(directml_profile.adapter_id, None);
+        let selected =
+            select_telemetry_adapter(&settings, &[directml_profile], &inventory.adapters);
+        assert_eq!(selected.map(|a| a.id.as_str()), Some("dxgi-0"));
+
+        // An unverified Vulkan numeric pin falls back to CPU and keeps telemetry unknown.
+        settings.backend = ComputeBackend::Vulkan;
+        let vk_bindings = [
+            audio_graph_local_compute::BackendCapability::default_adapter(ComputeBackend::Vulkan),
+        ];
+        let cpu_profile = select_execution_profile_with_inventory(
+            &settings,
+            &inventory,
+            WorkloadKind::Llm,
+            &vk_bindings,
+        );
+        assert_eq!(cpu_profile.resolved_backend, ComputeBackend::Cpu);
+        assert_eq!(
+            select_telemetry_adapter(&settings, &[cpu_profile], &inventory.adapters)
+                .map(|a| a.id.as_str()),
+            None
+        );
+
+        // No numeric pin defaults to the first inventory adapter.
+        settings.adapter_index = None;
+        assert_eq!(
+            select_telemetry_adapter(&settings, &[], &inventory.adapters).map(|a| a.id.as_str()),
+            Some("dxgi-0")
         );
     }
 }
