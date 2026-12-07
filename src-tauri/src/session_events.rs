@@ -104,7 +104,14 @@ impl<T> OutboxState<T> {
     /// session task checks this first, so it cannot overtake them. It never
     /// misses an event that was sent before the check began.
     pub(crate) fn has_waiting(&self) -> bool {
-        self.shared.in_hand.load(Ordering::SeqCst) || !self.staged.is_empty()
+        // `staged` is read first, and the order matters. The pump raises
+        // `in_hand` before it takes an event out of `staged`, and lowers it
+        // only when everything it took is in the consumer's queue or
+        // dropped. So an event already gone from `staged` when it is read
+        // here still shows in `in_hand`, read after it. Read the other way
+        // round, the pump could take the event between the two reads and it
+        // would be seen in neither place.
+        !self.staged.is_empty() || self.shared.in_hand.load(Ordering::SeqCst)
     }
 
     /// How many events were dropped without being delivered.
@@ -655,5 +662,44 @@ mod tests {
         consumer.try_recv().unwrap();
         assert!(!outbox.forward(&out));
         assert!(!state.has_waiting());
+    }
+
+    /// A direct sender that finds nothing waiting has not missed an event
+    /// the pump was moving at that moment: every event sent before its check
+    /// began is by then in the consumer's queue. A stress test, because the
+    /// check and the pump race on two reads and two writes.
+    #[test]
+    fn a_direct_sender_never_misses_an_event_the_pump_is_moving() {
+        const EVENTS: usize = 400_000;
+        let (out, consumer) = crossbeam_channel::bounded(EVENTS);
+        let (events, mut outbox) = outbox::<u32>();
+        let state = outbox.state(&events);
+        let sent = Arc::new(AtomicUsize::new(0));
+        let pump = std::thread::spawn({
+            let sent = Arc::clone(&sent);
+            move || {
+                for event in 0..EVENTS {
+                    events.send(event as u32).unwrap();
+                    sent.store(event + 1, Ordering::SeqCst);
+                    assert!(!outbox.forward(&out));
+                }
+            }
+        });
+
+        loop {
+            let sent_before = sent.load(Ordering::SeqCst);
+            if !state.has_waiting() {
+                let delivered = consumer.len();
+                assert!(
+                    delivered >= sent_before,
+                    "nothing was reported waiting with {sent_before} events sent and only \
+                     {delivered} delivered"
+                );
+            }
+            if sent_before == EVENTS {
+                break;
+            }
+        }
+        pump.join().unwrap();
     }
 }
