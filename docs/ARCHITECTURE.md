@@ -790,9 +790,10 @@ under Seed `audio-graph-eb6c`). Readers should distinguish four distinct concept
   `ChannelMap::from_persisted` rebuilds it from them when every channel
   produced a revision. A source that stayed silent for the whole session
   leaves no label: its revisions aside, the session then has no record of
-  which source was on that channel (#787). Every other provider
-  keeps the mixed stream whatever the setting says. Deepgram bills
-  multichannel audio per channel.
+  which source was on that channel (#787). The setting has no effect on any
+  other provider: each keeps the routing it already has (local Whisper, for
+  one, reads each source into its own accumulator and never used the mixed
+  stream). Deepgram bills multichannel audio per channel.
 - **Source-only attribution (#703).** `DiarizationMode::SourceOnly` runs no
   neural lane, no provider diarization and no RMS/ZCR heuristic. Every
   transcript is attributed to the capture source it came from

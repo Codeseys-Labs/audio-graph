@@ -41,8 +41,9 @@
 //!
 //! Audio that is already queued is read before any lane is given silence. A
 //! source's chunks can sit together in the queue, so a lane that is not being
-//! waited for is padded only once the queue is empty, or when another lane is
-//! half-way to its cap.
+//! waited for is padded only once the queue is empty. The exception is a lane
+//! half-way to its cap: while one is, the others are not waited for, and the
+//! frames that bring it back under leave with them silent.
 //!
 //! Lanes are aligned by when their audio arrives, as in the mixer. Capture
 //! timestamps are per source and are not compared across sources: two devices
@@ -83,7 +84,8 @@ use crate::state::AudioChannelProvenanceKind;
 /// Cap on a lane's backlog (~2 s), as in the mixer.
 pub const MAX_BUFFERED_FRAMES: usize = PROCESSED_AUDIO_SAMPLE_RATE_HZ as usize * 2;
 /// Longest hole filled with silence in one step. A longer hole is filled to
-/// here and the rest counted ([`LaneStats::unfilled_gap_frames`]).
+/// here, or to what fits beside the audio the lane still holds if that is
+/// less, and the rest counted ([`LaneStats::unfilled_gap_frames`]).
 const MAX_GAP_FILL_FRAMES: u64 = MAX_BUFFERED_FRAMES as u64;
 /// Timestamp slack within which a chunk still directly follows the previous
 /// one. Matches the mixer's and the pipeline's jitter allowance.
@@ -749,7 +751,11 @@ impl SourceMappedMultichannelMux {
         let padded = std::mem::take(&mut lane.pad_since_audio);
         lane.stats.skew_frames += padded.saturating_sub(hole_frames);
         let owed = hole_frames.saturating_sub(padded);
-        let fill = owed.min(MAX_GAP_FILL_FRAMES);
+        // Silence never takes the place of audio: the fill is what fits
+        // beside what the lane still holds and this chunk. Past that the cap
+        // would discard the lane's oldest audio to make room for zeros.
+        let room = MAX_BUFFERED_FRAMES.saturating_sub(lane.samples.len() + chunk.data.len()) as u64;
+        let fill = owed.min(MAX_GAP_FILL_FRAMES).min(room);
         lane.stats.unfilled_gap_frames += owed - fill;
         lane.stats.gap_filled_frames += fill;
         lane.push_silence(fill, hole_start);
@@ -939,9 +945,15 @@ impl MuxPump {
     /// still not padded here: its audio may be the next chunk in the queue,
     /// and silence put before audio that has already arrived moves that lane
     /// behind the others for good. It is padded once the queue is empty
-    /// ([`Self::pump`]), or when another lane is half-way to its cap: by then
-    /// the lane is late, not merely read second, and holding the frames back
-    /// would discard them.
+    /// ([`Self::pump`]).
+    ///
+    /// The exception is a lane half-way to its cap, where holding frames back
+    /// would discard them. While one is, the others stop being waited for: a
+    /// second of one lane with none of another is a late lane, not one read
+    /// second, whatever the wall clock says of a burst read in an instant. A
+    /// lane with nothing is flushed without, as [`Self::pump`] does when its
+    /// wait runs out. The pressure is looked at before every frame, so only
+    /// the frames that bring the backlog back under half the cap leave padded.
     ///
     /// With no room in the output nothing is offered until a lane is half-way
     /// to its cap; from there the mux waits for room instead of discarding.
@@ -950,11 +962,26 @@ impl MuxPump {
         output_has_room: bool,
         emit: &mut impl FnMut(MultichannelAudioChunk) -> bool,
     ) -> bool {
-        let pressed = self.mux.max_buffered_frames() >= MAX_BUFFERED_FRAMES / 2;
-        if !output_has_room && !pressed {
-            return true;
+        loop {
+            let pressed = self.mux.max_buffered_frames() >= MAX_BUFFERED_FRAMES / 2;
+            if !output_has_room && !pressed {
+                return true;
+            }
+            let due = if pressed {
+                self.mux
+                    .pop_frame(Pop::Aligned)
+                    .or_else(|| self.mux.pop_frame(Pop::Flush))
+            } else {
+                self.mux.pop_frame(Pop::Complete)
+            };
+            let Some(chunk) = due else {
+                return true;
+            };
+            self.waiting_since = None;
+            if !emit(chunk) {
+                return false;
+            }
         }
-        self.emit_due(if pressed { Pop::Aligned } else { Pop::Complete }, emit)
     }
 
     /// Emit every frame due at `now`. `false` when the output closed.

@@ -36,6 +36,21 @@ fn mux() -> SourceMappedMultichannelMux {
     SourceMappedMultichannelMux::new(mic_and_zoom())
 }
 
+/// Everything a mux thread sends until it closes its output. A mux that
+/// keeps the output open after its input has closed fails the test here
+/// instead of hanging it.
+fn collect_until_closed(out: &Receiver<MultichannelAudioChunk>) -> Vec<MultichannelAudioChunk> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut chunks = Vec::new();
+    loop {
+        match out.recv_deadline(deadline) {
+            Ok(chunk) => chunks.push(chunk),
+            Err(RecvTimeoutError::Disconnected) => return chunks,
+            Err(RecvTimeoutError::Timeout) => panic!("the mux did not close its output"),
+        }
+    }
+}
+
 fn gap(missing_ms: u64, at_ms: u64) -> AudioSegmentBoundary {
     AudioSegmentBoundary {
         clock_generation: 0,
@@ -514,6 +529,38 @@ fn a_reported_gap_is_silence_on_its_channel_and_is_delivered_once() {
     );
 }
 
+/// CodeRabbit multichannel_mux.rs:755. The mic's first chunk is still
+/// buffered (zoom has delivered nothing, so no frame is due) when its next
+/// one arrives after a three-second hole. The silence for the hole is what
+/// fits beside the two chunks: none of the audio is discarded for zeros.
+#[test]
+fn silence_for_a_long_hole_does_not_push_out_audio_the_lane_still_holds() {
+    let mut mux = mux();
+    mux.ingest(&chunk("mic", 0.5, 0));
+    let mut after_gap = chunk("mic", 0.7, 3_032);
+    after_gap.metadata.boundaries = vec![gap(3_000, 3_032)];
+    mux.ingest(&after_gap);
+
+    let hole = 3 * PROCESSED_AUDIO_SAMPLE_RATE_HZ as u64;
+    let room = (MAX_BUFFERED_FRAMES - 2 * FRAME) as u64;
+    let mic = mux.stats().lanes[0];
+    assert_eq!(mic.discarded_frames, 0);
+    assert_eq!(mic.gap_filled_frames, room);
+    assert_eq!(mic.unfilled_gap_frames, hole - room);
+
+    let drained: Vec<f32> = mux
+        .drain()
+        .iter()
+        .flat_map(|chunk| chunk.channel(0))
+        .collect();
+    assert_eq!(drained.len(), MAX_BUFFERED_FRAMES);
+    let (before, rest) = drained.split_at(FRAME);
+    let (silence, after) = rest.split_at(room as usize);
+    assert!(before.iter().all(|sample| *sample == 0.5));
+    assert!(silence.iter().all(|sample| *sample == 0.0));
+    assert!(after.iter().all(|sample| *sample == 0.7));
+}
+
 #[test]
 fn a_hole_the_timestamps_show_is_reported_as_a_gap() {
     let mut mux = mux();
@@ -950,7 +997,70 @@ fn a_long_burst_beside_a_lane_not_waited_for_leaves_before_the_cap_discards_it()
         .iter()
         .flat_map(|chunk| chunk.channel(0))
         .collect();
-    assert_eq!(mic, vec![0.5; (burst as usize + 1) * FRAME]);
+    assert!(mic.len() == (burst as usize + 1) * FRAME && mic.iter().all(|s| *s == 0.5));
+    assert!(
+        out.borrow()
+            .iter()
+            .all(|chunk| chunk.discontinuities.is_empty())
+    );
+}
+
+/// CodeRabbit multichannel_mux.rs:957. Half-way to the cap is where a lane
+/// that is not waited for starts being padded during a burst, and back under
+/// it is where that stops: one frame leaves, not the whole backlog. The rest
+/// waits for the queue to be read, because zoom's audio may be in it.
+#[test]
+fn padding_under_pressure_stops_once_the_backlog_is_back_under_half_the_cap() {
+    let out = std::cell::RefCell::new(Vec::new());
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.borrow_mut().push(chunk);
+        true
+    };
+    let (mut pump, _) = pump_with_starved_zoom(false, &mut emit);
+    assert_eq!(out.borrow().len(), 1);
+
+    let chunks = (MAX_BUFFERED_FRAMES / 2).div_ceil(FRAME);
+    for index in 1..=chunks as u64 {
+        assert_eq!(out.borrow().len(), 1, "nothing leaves under half the cap");
+        pump.mux.ingest(&chunk("mic", 0.5, index * 32));
+        assert!(pump.pump_queued(true, &mut emit));
+    }
+
+    assert_eq!(out.borrow().len(), 2);
+    assert_eq!(pump.mux.max_buffered_frames(), (chunks - 1) * FRAME);
+    // The frame of the timed flush and the one frame of the pressure.
+    assert_eq!(pump.mux.stats().lanes[1].padded_frames, 2 * FRAME as u64);
+}
+
+/// CodeRabbit multichannel_mux.rs:957 (the burst case). Zoom has delivered
+/// nothing and no wait for it has run out, so it is still being waited for
+/// when three seconds of the mic are read in one go. Half-way to the cap the
+/// mic stops waiting, as it would when the timed wait ran out: nothing of the
+/// burst is discarded, with or without room in the output.
+#[test]
+fn a_long_burst_beside_a_lane_still_waited_for_is_flushed_before_the_cap_discards_it() {
+    let out = std::cell::RefCell::new(Vec::new());
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.borrow_mut().push(chunk);
+        true
+    };
+    let mut pump = MuxPump::new(mic_and_zoom(), ms(80));
+    let start = Instant::now();
+
+    let burst = 94u64;
+    assert!(burst as usize * FRAME > MAX_BUFFERED_FRAMES);
+    for index in 0..burst {
+        pump.mux.ingest(&chunk("mic", 0.5, index * 32));
+        assert!(pump.pump_queued(false, &mut emit));
+        assert!(pump.mux.max_buffered_frames() < MAX_BUFFERED_FRAMES / 2);
+    }
+    // Zoom was flushed without, so what is left leaves with the queue empty.
+    assert!(pump.pump(start, &mut emit));
+
+    let stats = pump.mux.stats();
+    assert_eq!(stats.lanes[0].discarded_frames, 0);
+    assert_eq!(stats.emitted_frames, burst * FRAME as u64);
+    assert_eq!(stats.lanes[1].padded_frames, burst * FRAME as u64);
     assert!(
         out.borrow()
             .iter()
@@ -979,7 +1089,7 @@ fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
     let (out, _mux) =
         spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom())
             .expect("spawn mux");
-    let chunks: Vec<_> = out.iter().collect();
+    let chunks = collect_until_closed(&out);
     let mic: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(0)).collect();
     let zoom: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(1)).collect();
     assert_eq!(mic, vec![-0.5; 4 * FRAME + 100]);
@@ -1257,7 +1367,7 @@ fn large_queued_burst_emits_ready_frames_without_hitting_lane_cap() {
     let (out, _mux) =
         spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom())
             .expect("spawn mux");
-    let chunks: Vec<_> = out.iter().collect();
+    let chunks = collect_until_closed(&out);
     let total_frames: usize = chunks.iter().map(|c| c.num_frames).sum();
     assert_eq!(total_frames, 94 * FRAME);
     assert!(chunks.iter().all(|c| c.discontinuities.is_empty()));

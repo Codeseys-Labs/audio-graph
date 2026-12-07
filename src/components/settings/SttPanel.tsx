@@ -197,8 +197,8 @@ export default function SttPanel() {
             </p>
           </div>
           {/* #703: an opt-in. Only Deepgram's adapter is verified to keep
-              channels apart, so every other provider keeps the mixed stream
-              whatever is stored here. */}
+              channels apart, so what is stored here has no effect on any
+              other provider: each keeps the routing it already has. */}
           <div className="settings-field">
             <label htmlFor="diarization-source-channels">
               <input
