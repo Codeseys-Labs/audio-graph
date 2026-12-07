@@ -1302,7 +1302,7 @@ fn drain_projection_job_workers(
 
 /// Report the lanes whose retry clocks stopped or were discarded during the drain.
 /// Persist the deadlines for diagnostics. Restart derives coverage from accepted patches.
-fn log_abandoned_deferred_retries_after_stop(
+pub(crate) fn log_abandoned_deferred_retries_after_stop(
     schedulers: &Arc<Mutex<crate::projection_scheduler::ProjectionSchedulers>>,
     session_id: &str,
 ) {
@@ -3258,7 +3258,9 @@ async fn end_capture(
             // that ordering is what makes a still-armed
             // `deferred_retry_at_ms` mean "abandoned" rather than "clock
             // still running".
-            log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
+            if !settle_projections {
+                log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
+            }
             // audio-graph-64e3: same ordering requirement as the call above —
             // must run strictly after the sp/asr joins so a still-draining
             // deepgram receiver has already had its bounded chance to catch
@@ -4210,7 +4212,6 @@ pub(crate) async fn stop_transcribe_impl(
         .unwrap_or_else(|p| p.into_inner())
         .cancel_coverage_check();
     let projection_job_workers = state.projection_job_workers.clone();
-    let projection_schedulers = state.projection_schedulers.clone();
 
     // Join the worker threads (bounded) instead of just dropping the handles.
     // Dropping without joining let a fast Stop→Start race leave the OLD worker
@@ -4253,7 +4254,6 @@ pub(crate) async fn stop_transcribe_impl(
             PROJECTION_JOB_FLUSH_TIMEOUT,
             &retired_speech_workers,
         );
-        log_abandoned_deferred_retries_after_stop(&projection_schedulers, &stop_session_id);
         // audio-graph-64e3: `stop_capture_impl` is not the only session-end
         // transition that joins sp/asr through the same bounded-join/receiver
         // tail — a transcribe-only session ends here instead. Without this

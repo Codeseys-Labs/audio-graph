@@ -3591,6 +3591,11 @@ fn observe_projection_schedulers_for_asr_revision(
                 poisoned.into_inner()
             }
         };
+        if projection_dispatch
+            .is_some_and(|dispatch| dispatch.projection_lane_stopping.load(Ordering::SeqCst))
+        {
+            return;
+        }
         let observation = schedulers.observe_ledger(&ledger, current_unix_millis());
         log_attempt_budget_exhausted(
             &observation.notes,
@@ -3727,7 +3732,7 @@ fn abandon_discarded_deferred_retry(
 #[derive(Debug, Clone, Copy)]
 enum ProjectionJobCompletion {
     Completed,
-    Failed,
+    Failed(crate::projection_scheduler::StopFailure),
 }
 
 /// Remove the `(kind, job_id)` entry from the live projection-job registry,
@@ -3780,6 +3785,14 @@ impl Drop for ProjectionJobRegistrationGuard {
 }
 
 fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) -> bool {
+    spawn_projection_job_with_stop_token(dispatch, job, None)
+}
+
+fn spawn_projection_job_with_stop_token(
+    dispatch: ProjectionDispatchContext,
+    job: ProjectionJob,
+    stop_retry: Option<Arc<()>>,
+) -> bool {
     let failure_dispatch = dispatch.clone();
     let failure_job = job.clone();
     let job_id = job.id.clone();
@@ -3804,6 +3817,22 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
         .name(thread_name)
         .spawn(move || {
             let _ = registered_rx.recv();
+            if let Some(token) = stop_retry {
+                let ledger = dispatch
+                    .transcript_ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut lanes = dispatch
+                    .projection_schedulers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !lanes.start_stop_retry_call(&token, &job, &ledger, std::time::Instant::now()) {
+                    drop(lanes);
+                    drop(ledger);
+                    deregister_projection_job(&dispatch.projection_job_workers, &job.kind, &job.id);
+                    return;
+                }
+            }
             run_projection_job(dispatch, job)
         }) {
         Ok(handle) => {
@@ -3820,7 +3849,9 @@ fn spawn_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob)
             finish_projection_scheduler_job(
                 failure_dispatch,
                 &failure_job,
-                ProjectionJobCompletion::Failed,
+                ProjectionJobCompletion::Failed(
+                    crate::projection_scheduler::StopFailure::terminal("executor_unavailable"),
+                ),
             );
             false
         }
@@ -4137,7 +4168,9 @@ fn trigger_deferred_projection_retry(
             ProjectionKind::Notes => schedulers.notes(),
             ProjectionKind::Graph => schedulers.graph(),
         };
-        if !lane.owns_deferred_retry(failed_job_id) {
+        if dispatch.projection_lane_stopping.load(Ordering::SeqCst)
+            || !lane.owns_deferred_retry(failed_job_id)
+        {
             return;
         }
         let now_ms = current_unix_millis();
@@ -4541,6 +4574,15 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 &job,
                 patch,
             ) else {
+                if dispatch
+                    .projection_schedulers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_deadline_elapsed(&job.kind)
+                {
+                    tokens.finish(ProjectionJobOutcome::Superseded);
+                    return;
+                }
                 tokens.finish(ProjectionJobOutcome::Superseded);
                 finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Completed);
                 return;
@@ -4709,11 +4751,17 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         "Projection job apply failed lane={} error_code={error_code} apply_cause={apply_cause} operation={operation}",
                         projection_kind_key(&job.kind)
                     );
+                    let cause = match &error {
+                        ProjectionRuntimeApplyError::Apply { error } => {
+                            crate::projection_scheduler::StopFailure::apply(error)
+                        }
+                        _ => crate::projection_scheduler::StopFailure::terminal(error_code),
+                    };
                     tokens.finish(ProjectionJobOutcome::ApplyFailed);
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
-                        ProjectionJobCompletion::Failed,
+                        ProjectionJobCompletion::Failed(cause),
                     );
                 }
             }
@@ -4750,7 +4798,9 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                 finish_projection_scheduler_job_with_staleness(
                     dispatch,
                     &job,
-                    ProjectionJobCompletion::Failed,
+                    ProjectionJobCompletion::Failed(
+                        crate::projection_scheduler::StopFailure::terminal("stale_basis"),
+                    ),
                     Some((StaleDiscardPhase::BeforePrompt, staleness)),
                 );
             } else {
@@ -4762,7 +4812,13 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                     error.failure
                 );
                 tokens.finish(ProjectionJobOutcome::GenerationFailed);
-                finish_projection_scheduler_job(dispatch, &job, ProjectionJobCompletion::Failed);
+                finish_projection_scheduler_job(
+                    dispatch,
+                    &job,
+                    ProjectionJobCompletion::Failed(
+                        crate::projection_scheduler::StopFailure::generation(error.failure),
+                    ),
+                );
             }
         }
     }
@@ -4932,13 +4988,22 @@ fn finish_projection_scheduler_job_with_staleness(
             (ProjectionKind::Graph, ProjectionJobCompletion::Completed) => {
                 schedulers.complete_graph_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
-            (ProjectionKind::Notes, ProjectionJobCompletion::Failed) => {
+            (ProjectionKind::Notes, ProjectionJobCompletion::Failed(_)) => {
                 schedulers.fail_notes_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
-            (ProjectionKind::Graph, ProjectionJobCompletion::Failed) => {
+            (ProjectionKind::Graph, ProjectionJobCompletion::Failed(_)) => {
                 schedulers.fail_graph_in_flight(&job.id, &job.session_id, &ledger, now_ms)
             }
         };
+        let cause = match completion {
+            ProjectionJobCompletion::Failed(cause) => Some(cause),
+            ProjectionJobCompletion::Completed => {
+                explicit.map(|_| crate::projection_scheduler::StopFailure::terminal("stale_basis"))
+            }
+        };
+        if let Some(cause) = cause {
+            schedulers.record_job_failure(job, cause, &decision, &ledger);
+        }
         if let Some((_, staleness)) = explicit {
             schedulers.record_explicit_stale_discard(&job.kind, staleness, &decision);
         }
@@ -10893,6 +10958,7 @@ mod tests_provider_dispatch {
 // layer; the pure write half is tested here.
 #[cfg(test)]
 mod tests_status {
+    mod stop_retry;
     mod stopped_review;
     use super::{
         AGENT_SIGNAL_MIN_CHARS, AGENT_SIGNAL_MIN_TOKENS, AsrReconnectStatus,
@@ -14273,7 +14339,9 @@ mod tests_status {
         super::finish_projection_scheduler_job_with_staleness(
             dispatch.clone(),
             &notes,
-            super::ProjectionJobCompletion::Failed,
+            super::ProjectionJobCompletion::Failed(
+                crate::projection_scheduler::StopFailure::terminal("stale_basis"),
+            ),
             Some((super::StaleDiscardPhase::BeforePrompt, &append)),
         );
         let mut inserted = projection_asr_payload("inserted", 1, "synthetic", true);

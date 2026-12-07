@@ -471,6 +471,24 @@ Beside the lanes, `format` is `fail` when any of these lines is not exactly its 
 
 **Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0). `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
+**Stop retry amendment, 2026-12-06.** Each lane can generate one new draft on
+the failed, still-current final basis within its original attempt and time
+budgets. The running lane keeps its existing status. After the deadline or
+supersession, no patch is submitted to the writer. An admitted write retains
+receipt recovery. The eligibility table is in [ADR-0045](../adr/0045-schedule-projections-on-per-kind-coalescing-slots-with-derived-coverage-heads.md#amendment-2026-12-06--one-retry-at-stop).
+The rationale is in [Question B](../reviews/2026-12-06-panel-goal-6-designs.md).
+
+The app emits these INFO lines. The current kit counts them as unknown Stop
+lines. The lane is `notes` or `graph`.
+
+| Line | Closed fields |
+|---|---|
+| `projection_stop.retry_started lane=<lane> cause=<cause>` | The preceding generation or apply cause. |
+| `projection_stop.retry_outcome lane=<lane> outcome=<outcome>` | `covered`, `deadline_exceeded`, `superseded`. |
+| `projection_stop.retry_outcome lane=<lane> outcome=failed cause=<cause>` | Closed generation, apply or runtime cause, or `unknown`. |
+| `projection_stop.not_retried lane=<lane> reason=<reason>` | `cause_never_retried`, `attempts_used_up`, `too_little_time_left`, `basis_no_longer_current`, `cause_unknown`, `retry_already_used`. |
+
+
 **Projection job log fields** ([#614](https://github.com/Codeseys-Labs/audio-graph/issues/614), [#613](https://github.com/Codeseys-Labs/audio-graph/issues/613)). Three lines say why a Notes or Graph job failed and what it spent. Every value is a closed code or a number; none carries provider text, a path, an id or transcript content. Fields are space-separated `key=value` pairs in the order shown, and every field is always present.
 
 | Line (level, target `audio_graph::speech`) | Fields, in order |

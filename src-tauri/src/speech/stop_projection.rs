@@ -25,6 +25,7 @@ pub(super) fn may_dispatch(dispatch: &ProjectionDispatchContext, job: &Projectio
         {
             return true;
         }
+        lanes.refuse_stop_job_policy(job);
         log::warn!("projection_stop.policy_refused");
     }
     // Decide and release atomically: a concurrent Stop must see either an
@@ -46,6 +47,17 @@ pub(crate) fn finish_capture_projections(
         .unwrap_or_else(|p| p.into_inner())
         .take()
     else {
+        if !state
+            .projection_schedulers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_active_stop_settlement()
+        {
+            crate::commands::log_abandoned_deferred_retries_after_stop(
+                &state.projection_schedulers,
+                &state.current_session_id(),
+            );
+        }
         return;
     };
     let session = state.current_session_id();
@@ -164,7 +176,8 @@ pub(super) fn settle_stop_projection(
         )
     };
     let lanes = dispatch.projection_schedulers.clone();
-    dispatch_projection_observation(dispatch, decisions, None);
+    crate::commands::log_abandoned_deferred_retries_after_stop(&lanes, &session);
+    dispatch_projection_observation(dispatch.clone(), decisions, None);
     let (mut progress, snapshot) = {
         let mut lanes = lanes.lock().unwrap_or_else(|p| p.into_inner());
         let Some(progress) = lanes.stop_progress(&token, Instant::now()) else {
@@ -183,6 +196,18 @@ pub(super) fn settle_stop_projection(
             // A later Start or rotation invalidates the token before we can
             // publish another status or write the outgoing session's snapshot.
             let _visit = lifecycle.lock().await;
+            // One poll gives a provider or transport a short pause without another clock.
+            let jobs = {
+                let ledger = dispatch
+                    .transcript_ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let mut lanes = lanes.lock().unwrap_or_else(|p| p.into_inner());
+                lanes.take_stop_retries(&token, &ledger, Instant::now(), current_unix_millis())
+            };
+            for job in jobs {
+                spawn_projection_job_with_stop_token(dispatch.clone(), job, Some(token.clone()));
+            }
             let changed = {
                 let mut lanes = lanes.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(next) = lanes.stop_progress(&token, Instant::now()) else {
