@@ -583,9 +583,11 @@ The app logs its close as fixed codes. `logscan.ts` counts each one per launch, 
 
 - `close.hidden_capturing`, `close.capturing_no_tray`, `close.exit_requested`, `close.hide_failed`;
 - `shutdown.begin`, `shutdown.exit`, `shutdown.exit.deadline`, `shutdown.watchdog_unavailable`, `shutdown.capture_ledger_uncertain`, `shutdown.capture_ledger_failed`;
-- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `process_services`, `capture`, `status`, `session_workers`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary`, `app_workers` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
+- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `process_services`, `capture`, `status`, `session_workers`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary`, `app_workers` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. The five save steps and `app_workers` can report late outcomes. A timeout starts a late wait against the shared grace deadline. `late_done` confirms completion and `abandoned` means grace expired, including on an armed exit.
 - `shutdown.transcript_rows_unwritten count=<n>`, summed into `transcriptRowsUnwritten`;
 - `capture_stop.transcript_tail_unconfirmed` and `capture_stop.session_workers_pending`. The latter records that Stop reached its deadline with session workers still running.
+
+If an accepted transcript is still recovering, `shutdown.graph_save.done` records the first snapshot. Exit keeps the session row open while callbacks, extraction and proposals drain. Successful finalization saves the settled graph and updates the index counts before marking the row complete. If recovery exhausts grace, the row stays active and the next launch marks it crashed.
 
 Any other line starting `close.` or `shutdown.` is counted in `unknown_exit_code` (expected 0). It means the app gained a code the kit does not know: read the source before trusting the verdict. The offline tests fail when a step name or a code in `src-tauri/src` is unknown to the kit.
 
@@ -601,8 +603,9 @@ Check g grades both launches, on top of its other conditions. `checks.g.exitFail
 | `exit_codes_missing` | The driver closed the app (`graceful` or `timeout`) and the log has INFO lines but no `close.` or `shutdown.` line |
 | `exit_deadline` | `shutdown.exit.deadline`: the 20 s watchdog ended the process. A late save it cut off has no outcome line; that is this failure, not a second one |
 | `exit_not_reached` | A known `close.` or `shutdown.` code with neither `shutdown.exit` nor `shutdown.exit.deadline`. A close that only hid the window (`close.hidden_capturing`, `close.hide_failed`) or only asked for the exit is this |
-| `late_save_failed` | Any `.late_failed` |
-| `late_save_abandoned` | Any `.abandoned` |
+| `late_save_failed` | A step other than `app_workers` reported `.late_failed` |
+| `late_save_abandoned` | A step other than `app_workers` reported `.abandoned` |
+| `worker_drain_incomplete` | `app_workers` reported `failed`, `late_failed` or `abandoned` |
 | `transcript_rows_unwritten` | A positive unwritten row count |
 | `save_step_failed` | `.failed` on one of the five save steps: `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save` or `finalize` |
 
@@ -4597,8 +4600,9 @@ function launchExit(log: Rec | null, rows: Rec[]) {
     // A close or shutdown line, and the exit never finished. The watchdog ending
     // the process is why shutdown.exit is missing after a deadline: one failure.
     [logged(knownLine && n("shutdown.exit") + n("shutdown.exit.deadline") === 0), "exit_not_reached"],
-    [logged(stepsWith("late_failed").length > 0), "late_save_failed"],
-    [logged(stepsWith("abandoned").length > 0), "late_save_abandoned"],
+    [logged(stepsWith("late_failed").some((step) => step !== "app_workers")), "late_save_failed"],
+    [logged(stepsWith("abandoned").some((step) => step !== "app_workers")), "late_save_abandoned"],
+    [logged(["failed", "late_failed", "abandoned"].some((outcome) => n(`shutdown.app_workers.${outcome}`) > 0)), "worker_drain_incomplete"],
     [logged((scan?.transcriptRowsUnwritten ?? 0) > 0), "transcript_rows_unwritten"],
     [logged(stepsWith("failed").some((step) => SAVE_STEPS.includes(step))), "save_step_failed"],
   ] as [boolean, string][]).filter(([failed]) => failed).map(([, reason]) => reason);

@@ -1289,6 +1289,7 @@ pub fn rebuild_index_from_files() -> Result<SessionRecoveryReport, String> {
 }
 
 pub(crate) enum SessionBoundary {
+    FinalizationPending,
     CaptureStarted,
     CaptureStopped,
     RotationOrExit,
@@ -1304,7 +1305,7 @@ pub(crate) fn update_session_boundary(
         return Ok(());
     };
     match boundary {
-        SessionBoundary::CaptureStarted => {
+        SessionBoundary::CaptureStarted | SessionBoundary::FinalizationPending => {
             if entry.status != "complete" {
                 return Ok(());
             }

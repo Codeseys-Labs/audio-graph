@@ -65,7 +65,7 @@ pub(super) fn main_window_close(
     request_exit();
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     Done,
     Timeout,

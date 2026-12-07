@@ -93,6 +93,9 @@ for (const [name, lines, failures] of [
     ["a late save that failed", closing("shutdown.graph_save.late", "shutdown.graph_save.late_failed"), ["late_save_failed"]],
     ["an abandoned save", closing("shutdown.graph_save.late", "shutdown.graph_save.abandoned"), ["late_save_abandoned"]],
     ["another step's late failure", closing("shutdown.finalize.late_failed"), ["late_save_failed"]],
+    ...["failed", "late_failed", "abandoned"].map((outcome) => [
+        `an incomplete worker drain (${outcome})`, closing(`shutdown.app_workers.${outcome}`), ["worker_drain_incomplete"],
+    ]),
     ["rows left unwritten", closing("shutdown.transcript_rows_unwritten count=3"), ["transcript_rows_unwritten"]],
     ["a close that logged nothing", [line("synthetic heartbeat")], ["exit_codes_missing"]],
 ]) {
@@ -120,6 +123,7 @@ for (const step of SAVES) {
 
 test("what is only reported does not fail the reload check", (t) => {
     const { exit, checks } = both(t, closing("shutdown.capture.timeout", "shutdown.graph_save.late", "shutdown.graph_save.late_done",
+        "shutdown.app_workers.late", "shutdown.app_workers.late_done",
         "shutdown.transcript_writer.absent", "shutdown.autosave_join.failed", "shutdown.card_summary.failed", "shutdown.watchdog_unavailable",
         "capture_stop.transcript_tail_unconfirmed", "shutdown.transcript_rows_unwritten count=0"));
     assert.equal(checks.g.result, "pass");
@@ -127,7 +131,7 @@ test("what is only reported does not fail the reload check", (t) => {
     assert.deepEqual(exit.live.timeoutSteps, ["capture"]);
     assert.deepEqual(exit.live.failedSteps, ["autosave_join", "card_summary"]);
     assert.deepEqual(exit.live.absentSteps, ["transcript_writer"]);
-    assert.deepEqual(exit.live.lateCodes, { graph_save: { late: 1, late_done: 1 } });
+    assert.deepEqual(exit.live.lateCodes, { graph_save: { late: 1, late_done: 1 }, app_workers: { late: 1, late_done: 1 } });
     assert.equal(exit.live.watchdogUnavailable, 1);
     assert.equal(exit.live.deadline, 0);
     assert.equal(exit.live.transcriptTailUnconfirmed, 1);
@@ -268,7 +272,7 @@ const lib = withoutTests("../src-tauri/src/lib.rs", /\nmod shutdown_tests \{/);
 const shutdown = withoutTests("../src-tauri/src/shutdown.rs", /\n#\[cfg\(test\)\]\n(?:pub\(crate\) )?mod /);
 const commands = text("../src-tauri/src/commands.rs");
 const found = (source, pattern) => [...new Set([...source.matchAll(pattern)].map((m) => m[1]))].sort();
-const steps = found(lib + shutdown, /(?:save_step|run_step|start_step|step)\(\s*"([a-z_]+)"/g);
+const steps = found(lib + shutdown, /(?:tracked_step|run_step|start_step|step)\(\s*"([a-z_]+)"/g);
 const literals = found(lib + shutdown + commands, /log::(?:error|warn|info|debug|trace)!\(\s*"((?:close|shutdown|capture_stop)\.[^"]*)"/g);
 
 test("every step name and close code in the source is known to the kit", (t) => {
@@ -276,10 +280,11 @@ test("every step name and close code in the source is known to the kit", (t) => 
     assert.ok(steps.length >= 12, steps.join());
     assert.ok(literals.length >= 18, literals.join());
     const outcomes = literals.filter((code) => code.startsWith("shutdown.{name}.")).map((code) => code.split(".").at(-1));
-    // The late ones are format strings, logged for the steps save_step registers.
+    // The late ones are format strings, logged for the steps tracked_step registers.
     assert.deepEqual(outcomes.filter((o) => !["done", "timeout", "failed", "absent"].includes(o)), ["abandoned", "late", "late_done", "late_failed"]);
-    const saves = found(lib, /save_step\(\s*"([a-z_]+)"/g);
-    assert.deepEqual(saves, SAVES);
+    const tracked = found(lib, /tracked_step\(\s*"([a-z_]+)"/g);
+    assert.deepEqual(tracked, ["app_workers", ...SAVES]);
+    const saves = tracked.filter((step) => step !== "app_workers");
     // The graded list is this list: a new save step stops here until it is decided.
     const graded = JSON.parse(summarizer.match(/const SAVE_STEPS = (\[[^\]]*\]);/)[1]);
     assert.deepEqual([...graded].sort(), saves);

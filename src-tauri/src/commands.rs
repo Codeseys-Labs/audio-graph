@@ -29398,25 +29398,18 @@ mod tests {
         });
     }
 
-    fn hold_graph_through_finalization(
+    fn hold_graph_until_late_wait(
         state: &AppState,
         extra: Duration,
     ) -> std::thread::JoinHandle<()> {
         let graph = state.knowledge_graph.clone();
-        let session = state.current_session_id();
         let (started, ready) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _graph = graph.lock().unwrap();
             started.send(()).unwrap();
             let bound = std::time::Instant::now() + Duration::from_secs(15);
-            while !crate::sessions::load_index()
-                .iter()
-                .any(|s| s.id == session && s.status == "complete")
-            {
-                assert!(
-                    std::time::Instant::now() < bound,
-                    "finalization was blocked by graph save"
-                );
+            while !crate::test_log_capture::process_logs_contain("shutdown.graph_save.late") {
+                assert!(std::time::Instant::now() < bound, "missing late graph wait");
                 std::thread::sleep(Duration::from_millis(10));
             }
             std::thread::sleep(extra);
@@ -29485,7 +29478,7 @@ mod tests {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
             // This save outlasts even the unarmed fallback.
-            let holder = hold_graph_through_finalization(&state, Duration::from_millis(1600));
+            let holder = hold_graph_until_late_wait(&state, Duration::from_millis(1600));
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             let handles = Arc::new(crate::ShutdownHandles::new(&state));
             crate::shutdown::main_window_close(
@@ -29514,7 +29507,7 @@ mod tests {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
             std::fs::create_dir_all(&path).unwrap();
-            let holder = hold_graph_through_finalization(&state, Duration::ZERO);
+            let holder = hold_graph_until_late_wait(&state, Duration::ZERO);
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
             holder.join().unwrap();
