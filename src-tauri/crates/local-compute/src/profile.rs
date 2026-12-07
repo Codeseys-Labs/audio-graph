@@ -245,21 +245,18 @@ pub fn resolve_execution_profile(
     };
     let backend = if reason.is_some() { Cpu } else { selected };
     let max_threads = settings.max_cpu_threads.unwrap_or(8).max(1);
-    let workers = allocation.map_or_else(
-        || {
-            physical_cores
-                .saturating_sub(2)
-                .clamp(1, usize::from(u16::MAX)) as u16
-        },
-        |a| match workload {
-            WorkloadKind::SttLive | WorkloadKind::SttBatch => a.threads.whisper,
-            WorkloadKind::Llm => a.threads.llama,
-            WorkloadKind::Decision if matches!(backend, Metal) || a.threads.ort == 0 => {
-                a.threads.scoped_rayon
-            }
-            _ => a.threads.ort,
-        },
-    );
+    let host_workers = physical_cores
+        .saturating_sub(2)
+        .clamp(1, usize::from(u16::MAX)) as u16;
+    let workers = allocation.map_or(host_workers, |a| match workload {
+        WorkloadKind::SttLive | WorkloadKind::SttBatch => a.threads.whisper,
+        // The single llama admission slot represents the actor, not its inference pool.
+        WorkloadKind::Llm => host_workers,
+        WorkloadKind::Decision if matches!(backend, Metal) || a.threads.ort == 0 => {
+            a.threads.scoped_rayon
+        }
+        _ => a.threads.ort,
+    });
     ExecutionProfile {
         workload,
         resolved_backend: backend,

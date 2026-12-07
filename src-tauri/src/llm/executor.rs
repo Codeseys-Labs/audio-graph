@@ -15,6 +15,8 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 use crate::crash_handler::{RedactedPanicOp, catch_redacted_panic};
 use crate::error::AppError;
 use crate::graph::entities::ExtractionResult;
+#[cfg(test)]
+use crate::llm::LlmEngine;
 use crate::llm::admission::SendRefused;
 use crate::llm::engine::{ChatMessage, ChatOutcome, engine_not_loaded};
 use crate::llm::provider::{
@@ -22,7 +24,7 @@ use crate::llm::provider::{
     RetiredMistralRsLlm, RoutedLlm, TRANSCRIPT_DATA_CLASSES, block_on, metered, record_receipt,
     unminted_receipt, usage_from_wire, wire_evidence,
 };
-use crate::llm::{ApiClient, LlmEngine, MistralRsEngine, OpenRouterClient};
+use crate::llm::{ApiClient, LlmSlot, MistralRsEngine, OpenRouterClient};
 use crate::projection_llm::{
     NOTES_PROJECTION_PATCH_PROMPT_ID, NOTES_PROJECTION_PATCH_REPAIR_PROMPT_ID,
     NoteSpeakerDiagnostics, PROJECTION_PATCH_PROMPT_ID, PROJECTION_PATCH_REPAIR_PROMPT_ID,
@@ -224,7 +226,7 @@ enum LlmJob {
 }
 
 impl LlmJob {
-    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<LlmSlot>>> {
         match self {
             Self::Chat { backends, .. }
             | Self::ProjectionPatch { backends, .. }
@@ -302,7 +304,7 @@ struct SharedBackends {
 
 /// The four app slots a route can be served from.
 struct LlmBackendSlots {
-    llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    llm_engine: Arc<Mutex<LlmSlot>>,
     api_client: Arc<Mutex<Option<ApiClient>>>,
     openrouter_client: Arc<Mutex<Option<OpenRouterClient>>>,
     mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
@@ -380,7 +382,7 @@ trait ExecutorLlm: RoutedLlm {
     }
 
     /// The native engine slot a panicking job must release.
-    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<LlmSlot>>> {
         None
     }
 
@@ -431,7 +433,7 @@ pub use crate::llm::provider::AdmittedClients;
 
 impl LlmExecutor {
     pub fn new(
-        llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+        llm_engine: Arc<Mutex<LlmSlot>>,
         api_client: Arc<Mutex<Option<ApiClient>>>,
         openrouter_client: Arc<Mutex<Option<OpenRouterClient>>>,
         mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
@@ -2172,7 +2174,7 @@ fn projection_native(
     let guard = slot
         .lock()
         .map_err(|e| ProjectionGenerationError::before_call(Cause::ClientRefused, e.to_string()))?;
-    let engine = guard.as_ref().ok_or_else(|| {
+    let engine = guard.resident.as_ref().ok_or_else(|| {
         ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
     })?;
     let template = local_call_template(
@@ -2296,7 +2298,7 @@ fn prompt_tuples(messages: &[ChatMessage]) -> Vec<(String, String)> {
 /// A panic that unwound through this lock left the backend in a state nobody
 /// inspected. Chat and projection refuse such a slot. Extraction falls back to
 /// the rule-based extractor rather than call a model in that state.
-fn extraction_slot<T>(slot: &Mutex<Option<T>>) -> Option<std::sync::MutexGuard<'_, Option<T>>> {
+fn extraction_slot<T>(slot: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
     match slot.lock() {
         Ok(guard) => Some(guard),
         Err(_) => {
@@ -2352,7 +2354,7 @@ fn extraction_client_refused<T>(refused: SendRefused) -> Option<T> {
 
 fn extract_native(provider: &LocalLlamaLlm, text: &str, speaker: &str) -> Option<ExtractionResult> {
     let guard = extraction_slot(provider.engine.as_ref()?)?;
-    let engine = guard.as_ref()?;
+    let engine = guard.resident.as_ref()?;
     let template = local_call_template(
         provider,
         &TRANSCRIPT_DATA_CLASSES,
@@ -2486,7 +2488,7 @@ fn log_non_completed_chat_status(route_id: &str, status: LlmTerminalStatus) {
 // ---------------------------------------------------------------------------
 
 impl ExecutorLlm for LocalLlamaLlm {
-    fn native_sender_slot(&self) -> Option<Arc<Mutex<Option<LlmEngine>>>> {
+    fn native_sender_slot(&self) -> Option<Arc<Mutex<LlmSlot>>> {
         self.engine.clone()
     }
 
@@ -2496,7 +2498,10 @@ impl ExecutorLlm for LocalLlamaLlm {
             .as_ref()
             .ok_or_else(|| executor_failure(Code::Internal))?;
         let guard = slot.lock().map_err(|_| executor_failure(Code::Internal))?;
-        guard.as_ref().map(|_| ()).ok_or_else(engine_not_loaded)
+        guard
+            .has_load_target()
+            .then_some(())
+            .ok_or_else(engine_not_loaded)
     }
 
     fn extract(
@@ -2727,7 +2732,7 @@ mod tests {
 
     fn empty_slots() -> LlmBackendSlots {
         LlmBackendSlots {
-            llm_engine: Arc::new(Mutex::new(None)),
+            llm_engine: Arc::default(),
             api_client: Arc::new(Mutex::new(None)),
             openrouter_client: Arc::new(Mutex::new(None)),
             mistralrs_engine: Arc::new(Mutex::new(None)),
@@ -2862,7 +2867,7 @@ mod tests {
         tail.end_time = 0.5;
         ledger.apply_event(tail).unwrap();
         let executor = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -3934,7 +3939,7 @@ mod tests {
     #[cfg(not(feature = "llm-llama"))]
     #[test]
     fn native_extraction_failure_logs_only_the_diagnostic() {
-        let provider = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(LlmEngine))));
+        let provider = LocalLlamaLlm::new(Arc::new(Mutex::new(LlmEngine.into())));
         let capture = ThreadLogCapture::start();
         let result = extract_native(&provider, "heron transcript", "osprey");
         let logs = render(&capture.finish());
@@ -4800,7 +4805,7 @@ mod tests {
         };
 
         let executor_one = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_one)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -4859,7 +4864,7 @@ mod tests {
         let (base_two, captured_two) = rt.block_on(spawn_capturing_mock(vec![job_two_response]));
 
         let executor_two = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_two)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -4921,7 +4926,7 @@ mod tests {
             reply("bilby-repair-willow"),
         ]));
         let executor = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(probe_api_client(&base)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -5352,12 +5357,8 @@ mod tests {
         else {
             unreachable!()
         };
-        fn call<T>(
-            engine: std::sync::LockResult<std::sync::MutexGuard<'_, Option<T>>>,
-            context: &str,
-        ) -> Result<ChatOutcome, RuntimeDiagnostic> {
-            let engine = engine.map_err(|_| executor_failure(Code::Internal))?;
-            engine.as_ref().ok_or_else(engine_not_loaded)?;
+        fn call(available: bool, context: &str) -> Result<ChatOutcome, RuntimeDiagnostic> {
+            available.then_some(()).ok_or_else(engine_not_loaded)?;
             if context == "interrupt" {
                 panic!("private willow prompt");
             }
@@ -5371,12 +5372,14 @@ mod tests {
                 let slot = backends
                     .native_sender_slot()
                     .expect("the local route's slot");
-                call(slot.lock(), &graph_context)
+                slot.lock()
+                    .map_err(|_| executor_failure(Code::Internal))
+                    .and_then(|guard| call(guard.resident.is_some(), &graph_context))
             }
             LlmProvider::MistralRs { .. } => {
                 let slot = backends.mistralrs_slot().expect("the mistral route's slot");
                 call(
-                    Ok(MistralRsEngine::lock_for_inference(&slot)),
+                    MistralRsEngine::lock_for_inference(&slot).is_some(),
                     &graph_context,
                 )
             }
@@ -5393,7 +5396,7 @@ mod tests {
             LlmEngine::test_with_stream_pieces(vec!["served".into()], std::time::Duration::ZERO, 1);
         #[cfg(not(feature = "llm-llama"))]
         let engine = LlmEngine;
-        *shared.slots.llm_engine.lock().unwrap() = Some(engine);
+        shared.slots.llm_engine.lock().unwrap().resident = Some(engine);
         let executor = LlmExecutor::with_runner(shared, Arc::new(local_slot_runner));
         let chat = |context: &str| {
             executor.chat_with_history(
@@ -5502,9 +5505,9 @@ mod tests {
         // Without the native engines the slots can hold their stand-ins, whose
         // calls would log a failure line of their own.
         #[cfg(not(feature = "llm-llama"))]
-        let llm_engine = Some(LlmEngine);
+        let llm_engine = LlmSlot::from(LlmEngine);
         #[cfg(feature = "llm-llama")]
-        let llm_engine = None;
+        let llm_engine = LlmSlot::default();
         let shared = shared_with(LlmBackendSlots {
             llm_engine: Arc::new(Mutex::new(llm_engine)),
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
@@ -5570,7 +5573,7 @@ mod tests {
     #[test]
     fn executor_chat_with_no_backends_returns_err_not_panic() {
         let exec = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -5590,7 +5593,7 @@ mod tests {
         let _guard = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         EXTRACTION_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
         let exec = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -5858,7 +5861,7 @@ mod tests {
         *slot.lock().unwrap() = Some(openrouter_client(&base, Some(strict_routing())));
         *replacement.lock().unwrap() = Some(openrouter_client(&base, None));
         let executor = LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(None)),
             slot.clone(),
             Arc::new(Mutex::new(None)),
@@ -5927,7 +5930,7 @@ mod tests {
                 ),
             );
             let executor = LlmExecutor::new(
-                Arc::new(Mutex::new(None)),
+                Arc::default(),
                 Arc::new(Mutex::new(None)),
                 slot.clone(),
                 Arc::new(Mutex::new(None)),
@@ -7298,7 +7301,7 @@ mod tests {
     #[test]
     fn a_loaded_local_engine_never_serves_a_cloud_route() {
         let shared = shared_with(LlmBackendSlots {
-            llm_engine: Arc::new(Mutex::new(Some(LlmEngine))),
+            llm_engine: Arc::new(Mutex::new(LlmEngine.into())),
             ..empty_slots()
         });
         let openrouter = LlmProvider::OpenRouter {

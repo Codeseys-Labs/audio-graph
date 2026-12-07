@@ -51,7 +51,11 @@ impl Device {
         // SAFETY: the selected adapter belongs to our live instance and
         // advertises VK_EXT_memory_budget. The output chain lives across the call.
         unsafe {
-            let props = self.instance.get_physical_device_properties(self.adapter);
+            let mut id = vk::PhysicalDeviceIDProperties::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            self.instance
+                .get_physical_device_properties2(self.adapter, &mut properties);
+            let props = properties.properties;
             let kind = match props.device_type {
                 vk::PhysicalDeviceType::INTEGRATED_GPU => MemoryKind::Unified,
                 vk::PhysicalDeviceType::DISCRETE_GPU => MemoryKind::Discrete,
@@ -70,6 +74,7 @@ impl Device {
                 .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
                 .max_by_key(|(_, h)| h.size)?;
             Some(VramBudget {
+                adapter_id: u128::from_be_bytes(id.device_uuid),
                 kind,
                 total: heap.size,
                 free: budget.heap_budget[i].saturating_sub(budget.heap_usage[i]),

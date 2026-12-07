@@ -28,8 +28,8 @@ impl Priority {
     }
 }
 
-/// Set each backend's explicit worker count from this reservation. Zero means
-/// that pool must stay disabled (several native APIs use zero for auto-sizing).
+/// Scheduler worker slots. Each llama actor reserves one slot. The configured
+/// CPU-thread limit and physical core count size its native inference pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThreadPartition {
     pub whisper: u16,
@@ -67,6 +67,9 @@ pub struct Request {
     pub layers: u32,
     /// Conservative upper bound per layer; non-offloaded layers consume host RAM.
     pub bytes_per_layer: u64,
+    /// When the host keeps the checkpoint even on GPU, its weights are already
+    /// included in host_bytes and spilling a layer needs no additional RAM.
+    pub host_includes_weights: bool,
     /// P0 runs on the reserved capture/VAD core and uses an empty partition.
     pub threads: ThreadPartition,
 }
@@ -90,6 +93,7 @@ struct Usage {
 
 #[derive(Clone, Copy)]
 struct Resident {
+    adapter_id: Option<u128>,
     allocation: Allocation,
     priority: Priority,
     pending: bool,
@@ -108,20 +112,24 @@ impl Resident {
 }
 
 impl Usage {
-    fn add(&mut self, r: Resident) {
+    fn add(&mut self, r: Resident, adapter: Option<u128>) {
         self.ram += r.host_charge();
-        self.vram += r.allocation.vram;
-        if r.pending {
-            self.pending += r.allocation.vram;
+        if adapter.is_none() || adapter == r.adapter_id {
+            self.vram += r.allocation.vram;
+            if r.pending {
+                self.pending += r.allocation.vram;
+            }
         }
         self.threads += r.allocation.threads.total();
         self.vad |= r.priority == Priority::P0PinnedVad;
     }
 
-    fn without_idle(mut self, r: Resident) -> Self {
+    fn without_idle(mut self, r: Resident, same_adapter: bool) -> Self {
         // Parked residents are fully loaded; P0 is never an eviction candidate.
         self.ram -= r.host_charge();
-        self.vram -= r.allocation.vram;
+        if same_adapter {
+            self.vram -= r.allocation.vram;
+        }
         self.threads -= r.allocation.threads.total();
         self
     }
@@ -137,11 +145,11 @@ struct State {
 }
 
 impl State {
-    fn usage(&self) -> Usage {
+    fn usage(&self, adapter: Option<u128>) -> Usage {
         self.residents
             .values()
             .fold(Usage::default(), |mut usage, &resident| {
-                usage.add(resident);
+                usage.add(resident, adapter);
                 usage
             })
     }
@@ -169,7 +177,13 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn plan(&self, r: Request, usage: Usage, gpu: Option<VramBudget>) -> Result<Allocation, Error> {
+    fn plan(
+        &self,
+        r: Request,
+        usage: Usage,
+        gpu: Option<VramBudget>,
+        limit: u64,
+    ) -> Result<Allocation, Error> {
         let vad = r.priority == Priority::P0PinnedVad;
         let workers = usage.threads
             + r.threads.total()
@@ -177,14 +191,21 @@ impl Scheduler {
         if workers > self.workers || (vad && usage.vad) {
             return Err(Error::LocalResourceBusy);
         }
-        let free = gpu.map_or(0, |b| b.available(usage.vram, usage.pending));
+        let free = gpu.map_or(0, |b| {
+            b.available_with_limit(usage.vram, usage.pending, limit)
+        });
         let remaining = self.ram_limit.saturating_sub(usage.ram);
         // On shared memory moving weights between CPU and GPU saves no RAM.
         // If only the additional GPU context would exceed the host limit, a
         // CPU placement can still run the entire model.
         let unified = gpu.is_some_and(|b| b.kind == MemoryKind::Unified);
+        let spill_bytes_per_layer = if r.host_includes_weights {
+            0
+        } else {
+            r.bytes_per_layer
+        };
         let cpu_bytes =
-            u128::from(r.host_bytes) + u128::from(r.layers) * u128::from(r.bytes_per_layer);
+            u128::from(r.host_bytes) + u128::from(r.layers) * u128::from(spill_bytes_per_layer);
         let spill_context = unified
             && r.gpu == GpuPolicy::PreferGpu
             && cpu_bytes + u128::from(r.gpu_overhead) > u128::from(remaining);
@@ -196,7 +217,12 @@ impl Scheduler {
         let layers = if vad || r.gpu == GpuPolicy::CpuOnly || spill_context {
             0
         } else {
-            free.saturating_sub(headroom)
+            let mut available = free.saturating_sub(headroom);
+            if unified && r.host_includes_weights {
+                // Offloaded layers still need a second copy in shared memory.
+                available = available.min(remaining.saturating_sub(r.host_bytes));
+            }
+            available
                 .saturating_sub(r.gpu_overhead)
                 .checked_div(r.bytes_per_layer)
                 .unwrap_or(0)
@@ -211,7 +237,7 @@ impl Scheduler {
             r.gpu_overhead + u64::from(layers) * r.bytes_per_layer
         };
         let ram = u64::from(r.layers - layers)
-            .checked_mul(r.bytes_per_layer)
+            .checked_mul(spill_bytes_per_layer)
             .and_then(|spill| r.host_bytes.checked_add(spill))
             .ok_or(Error::LocalResourceBusy)?;
         if ram > remaining || (unified && vram > remaining - ram) {
@@ -233,6 +259,7 @@ impl Scheduler {
         request: Request,
         mut usage: Usage,
         mut budget: Option<VramBudget>,
+        limit: u64,
         current: Option<Allocation>,
     ) -> Option<usize> {
         let current_layers = current.map(|allocation| allocation.n_gpu_layers);
@@ -245,17 +272,27 @@ impl Scheduler {
             return None;
         }
         let mut oldest = None;
-        for (index, (id, _)) in state.idle.iter().enumerate() {
+        let sampled = budget.map(|b| b.adapter_id);
+        // Reclaim from the selected adapter first. Other adapters can relieve
+        // shared RAM or thread pressure, but cannot improve its GPU budget.
+        let candidates = state.idle.iter().enumerate();
+        let local = |id: &u64| sampled.is_none() || state.residents[id].adapter_id == sampled;
+        for (index, (id, _)) in candidates
+            .clone()
+            .filter(|(_, (id, _))| local(id))
+            .chain(candidates.filter(|(_, (id, _))| !local(id)))
+        {
             let resident = state.residents[id];
             if !request.priority.can_evict_idle(resident.priority) {
                 continue;
             }
             oldest.get_or_insert(index);
-            usage = usage.without_idle(resident);
-            if let Some(b) = &mut budget {
+            let same_adapter = resident.adapter_id == sampled;
+            usage = usage.without_idle(resident, same_adapter);
+            if same_adapter && let Some(b) = &mut budget {
                 b.free = b.free.saturating_add(resident.allocation.vram).min(b.total);
             }
-            if let Ok(projected) = self.plan(request, usage, budget)
+            if let Ok(projected) = self.plan(request, usage, budget, limit)
                 && Some(projected.n_gpu_layers) > current_layers
             {
                 return oldest;
@@ -290,7 +327,7 @@ impl LocalResourceScheduler {
 
     pub fn try_snapshot(&self) -> Option<ResourceLedgerSnapshot> {
         let state = self.0.state.try_lock().ok()?;
-        let usage = state.usage();
+        let usage = state.usage(None);
         Some(ResourceLedgerSnapshot {
             reserved_vram_bytes: usage.vram,
             pending_vram_bytes: usage.pending,
@@ -303,6 +340,21 @@ impl LocalResourceScheduler {
 
     /// Reserve before allocating. Failed loads release their reservation on drop.
     pub fn admit(&self, request: Request) -> Result<ResidentLease, Error> {
+        let settings = crate::LocalComputeSettings {
+            max_vram_fraction: 1.0,
+            ..Default::default()
+        };
+        self.admit_with_limits(request, self.0.probe.as_ref(), &settings)
+    }
+
+    /// Apply the current user's limits and sample the selected adapter on every
+    /// admission without replacing the shared ledger or invalidating older leases.
+    pub fn admit_with_limits(
+        &self,
+        request: Request,
+        probe: &dyn VramProbe,
+        settings: &crate::LocalComputeSettings,
+    ) -> Result<ResidentLease, Error> {
         let vad = request.priority == Priority::P0PinnedVad;
         if (vad && (request.gpu != GpuPolicy::CpuOnly || request.threads.total() != 0))
             || (!vad && request.threads.total() == 0)
@@ -313,16 +365,28 @@ impl LocalResourceScheduler {
         }
         loop {
             let mut state = self.0.state.lock().unwrap();
-            let usage = state.usage();
             let budget = if request.gpu == GpuPolicy::CpuOnly || request.layers == 0 {
                 None
             } else {
-                self.0.probe.sample()
+                probe.sample()
             };
-            let plan = self.0.plan(request, usage, budget);
+            let adapter = budget.map(|b| b.adapter_id);
+            let usage = state.usage(adapter);
+            let limit = budget.map_or(0, |b| {
+                let fraction = settings.max_vram_fraction;
+                if !(0.0..=1.0).contains(&fraction) {
+                    return 0;
+                }
+                ((b.total as f64 * f64::from(fraction)) as u64).min(
+                    settings
+                        .vram_budget_mib
+                        .map_or(u64::MAX, |mib| mib.saturating_mul(crate::MIB)),
+                )
+            });
+            let plan = self.0.plan(request, usage, budget, limit);
             if let Some(index) =
                 self.0
-                    .eviction_candidate(&state, request, usage, budget, plan.ok())
+                    .eviction_candidate(&state, request, usage, budget, limit, plan.ok())
             {
                 let (id, payload) = state.idle.remove(index).unwrap();
                 drop(state);
@@ -335,6 +399,7 @@ impl LocalResourceScheduler {
             state.residents.insert(
                 id,
                 Resident {
+                    adapter_id: adapter.filter(|_| allocation.vram > 0),
                     allocation,
                     priority: request.priority,
                     pending: true,

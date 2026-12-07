@@ -5,6 +5,7 @@ use windows::core::Interface;
 
 pub(super) struct Device {
     adapter: IDXGIAdapter3,
+    id: u64,
     kind: MemoryKind,
     total: u64,
 }
@@ -52,6 +53,8 @@ impl Device {
             };
             Some(Self {
                 adapter: adapter.cast().ok()?,
+                id: (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                    | u64::from(desc.AdapterLuid.LowPart),
                 kind,
                 total,
             })
@@ -67,6 +70,7 @@ impl Device {
         }
         .ok()?;
         Some(VramBudget {
+            adapter_id: self.id.into(),
             kind: self.kind,
             total: self.total,
             free: info.Budget.saturating_sub(info.CurrentUsage),

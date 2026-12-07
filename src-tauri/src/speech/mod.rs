@@ -80,7 +80,7 @@ use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::{RelabelScope, TemporalKnowledgeGraph};
 use crate::llm::projection_job_log::ProjectionJobOutcome;
 use crate::llm::{
-    ApiClient, LlmEngine, LlmExecutor, LlmPriority, MistralRsEngine, ProjectionPatchAttempt,
+    ApiClient, LlmExecutor, LlmPriority, LlmSlot, MistralRsEngine, ProjectionPatchAttempt,
 };
 #[cfg(not(feature = "diarization-clustering"))]
 use crate::models::SORTFORMER_MODEL_FILENAME;
@@ -2566,7 +2566,7 @@ pub(crate) struct TranscriptProcessingContext {
     pub projection_lane_stopping: Arc<std::sync::atomic::AtomicBool>,
     pub pipeline_status: crate::status::StatusAuthority,
     pub app_handle: AppHandle,
-    pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    pub llm_engine: Arc<Mutex<LlmSlot>>,
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
     pub mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>>,
     pub llm_executor: LlmExecutor,
@@ -6488,6 +6488,35 @@ fn deepgram_config_from_settings(
 // Speech processor threads (2-thread model)
 // ---------------------------------------------------------------------------
 
+fn autoload_local_llm(shared: &SpeechShared, config: &SpeechConfig) {
+    #[cfg(not(feature = "llm-llama"))]
+    let _ = (shared, config);
+    #[cfg(feature = "llm-llama")]
+    if matches!(config.llm_provider, LlmProvider::LocalLlama) {
+        let path = config.models_dir.join(crate::models::LLM_MODEL_FILENAME);
+        let Some(app) = shared.app_handle.try_state::<crate::state::AppState>() else {
+            return;
+        };
+        let slot = shared.llm_engine.clone();
+        let spec = crate::llm::engine::LlmLoadSpec {
+            path,
+            settings: app.app_settings.clone(),
+            scheduler: shared.local_resource_scheduler.clone(),
+        };
+        if spec.path.is_file() {
+            let _ = std::thread::Builder::new()
+                .name("llm-autoload".into())
+                .spawn(move || {
+                    if let Err(diagnostic) =
+                        crate::llm::LlmEngine::load_slot(&slot, Some(spec), false)
+                    {
+                        log::warn!("Local LLM autoload unavailable: {diagnostic}");
+                    }
+                });
+        }
+    }
+}
+
 /// Speech processor orchestrator — 2-thread architecture:
 ///
 /// 1. **Accumulator thread** (this function): Receives `ProcessedAudioChunk`s,
@@ -6544,12 +6573,16 @@ pub(crate) fn run_speech_processor(
     // Local diarization lanes read the processed-audio bus on their own
     // consumer, next to whichever provider transcribes (#702). Held for the
     // whole session: dropping it stops the lanes.
-    let _local_diarization = LocalDiarizationSession::start(
-        &shared,
-        &config,
-        LocalDiarizationHost::for_provider(&asr_provider),
-        &is_transcribing,
-    );
+    let local_whisper = matches!(asr_provider, AsrProvider::LocalWhisper);
+    let _provider_lanes = (!local_whisper).then(|| {
+        autoload_local_llm(&shared, &config);
+        LocalDiarizationSession::start(
+            &shared,
+            &config,
+            LocalDiarizationHost::for_provider(&asr_provider),
+            &is_transcribing,
+        )
+    });
 
     // Log LLM provider for diagnostics
     match &config.llm_provider {
@@ -6916,6 +6949,7 @@ pub(crate) fn run_speech_processor(
 
     // ── Spawn ASR + processing worker thread ────────────────────────────
     let is_transcribing_asr = is_transcribing.clone();
+    let (startup, ready) = crossbeam_channel::bounded(1);
     let asr_worker_handle = std::thread::Builder::new()
         .name("asr-worker".to_string())
         .spawn({
@@ -6933,27 +6967,28 @@ pub(crate) fn run_speech_processor(
                     config_for_asr,
                     model_path_str,
                     asr_config,
+                    startup,
                 );
             }
         });
 
-    match asr_worker_handle {
-        Ok(_handle) => {
-            // Store handle if needed for shutdown; currently the thread exits
-            // when asr_seg_tx is dropped (channel disconnect) or the stop flag.
-            log::info!("ASR worker thread spawned successfully");
-            // We intentionally don't join here — the accumulator thread runs
-            // independently. The handle is dropped, but the thread lives on
-            // until the channel disconnects.
-            // Note: the caller in commands.rs can store the asr-worker thread
-            // handle separately if needed.
+    if asr_worker_handle.is_err() || ready.recv().is_err() {
+        if !is_transcribing.load(Ordering::Acquire) {
+            return;
         }
-        Err(_) => {
-            log::error!("Failed to spawn ASR worker thread");
-            // Fall back to diarization-only on the current thread
-            fallback_diarization_only!();
-        }
+        log::warn!("Whisper startup failed; continuing in diarization-only mode");
+        fallback_diarization_only!();
     }
+    if !is_transcribing.load(Ordering::Acquire) {
+        return;
+    }
+    let _whisper_lanes = LocalDiarizationSession::start(
+        &shared,
+        &config,
+        LocalDiarizationHost::LocalLabels,
+        &is_transcribing,
+    );
+    autoload_local_llm(&shared, &config);
 
     // ── Accumulator loop (this thread) ──────────────────────────────────
     // Lightweight: just receives chunks, accumulates, and sends segments.
@@ -7219,15 +7254,51 @@ fn run_asr_worker(
     config: SpeechConfig,
     model_path_str: String,
     mut asr_config: AsrConfig,
+    startup: crossbeam_channel::Sender<()>,
 ) {
     use whisper_rs::{WhisperContext, WhisperContextParameters};
 
     // ── Load Whisper model on this thread ────────────────────────────────
-    let (profile, device) = crate::settings::compute::ggml_profile(
-        &config.local_compute,
-        audio_graph_local_compute::WorkloadKind::SttLive,
-        whisper_devices(),
-    );
+    use audio_graph_ipc_contract::runtime_diagnostic::{
+        RuntimeErrorCode, RuntimeSafeRecoveryAction,
+    };
+    use audio_graph_local_compute::WorkloadKind;
+    let bytes = std::fs::metadata(&model_path_str).map_or(0, |m| m.len());
+    let request = crate::settings::compute::model_request(WorkloadKind::SttLive, bytes, false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let mut backoff = Duration::from_millis(25);
+    let (profile, device, mut lease) = loop {
+        if !is_transcribing.load(Ordering::Acquire) {
+            return;
+        }
+        match crate::settings::compute::ggml_admit(
+            &shared.local_resource_scheduler,
+            &config.local_compute,
+            WorkloadKind::SttLive,
+            whisper_devices(),
+            request,
+        ) {
+            Err(RuntimeErrorCode::LocalResourceBusy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(
+                    backoff.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                backoff = (backoff * 2).min(Duration::from_millis(150));
+            }
+            Ok(admitted) => break admitted,
+            Err(code) => {
+                let diagnostic = RuntimeErrorDiagnostic::new(
+                    code,
+                    true,
+                    RuntimeSafeRecoveryAction::RetryAfterDelay,
+                    RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
+                        .with_transport(RuntimeTransport::Native),
+                )
+                .into();
+                set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
+                return;
+            }
+        }
+    };
     let mut params = WhisperContextParameters::default();
     params
         .use_gpu(device.is_some())
@@ -7259,6 +7330,10 @@ fn run_asr_worker(
             return;
         }
     };
+    lease.mark_loaded();
+    if startup.send(()).is_err() {
+        return;
+    }
 
     let mut asr_worker = AsrWorker::new(asr_config);
 
@@ -7275,6 +7350,7 @@ fn run_asr_worker(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut asr_count: u64 = 0;
@@ -7447,32 +7523,24 @@ fn run_asr_worker(
     );
 }
 
-/// Stub when local Whisper is not compiled in (cloud-only build). Drains the
-/// segment channel so the accumulator doesn't block on the bounded queue, and
-/// logs that Local Whisper is unavailable. (A cloud-only build should select a
-/// cloud/streaming ASR provider; this only guards the Local-Whisper selection.)
+/// Report the unsupported selection and close the startup channel so the
+/// owning speech processor enters its diarization-only fallback.
 #[cfg(not(feature = "asr-whisper"))]
 fn run_asr_worker(
-    asr_seg_rx: Receiver<AccumulatedSegment>,
-    is_transcribing: Arc<std::sync::atomic::AtomicBool>,
-    _shared: SpeechShared,
+    _asr_seg_rx: Receiver<AccumulatedSegment>,
+    _is_transcribing: Arc<std::sync::atomic::AtomicBool>,
+    shared: SpeechShared,
     _config: SpeechConfig,
     _model_path_str: String,
     _asr_config: AsrConfig,
+    _startup: crossbeam_channel::Sender<()>,
 ) {
-    log::error!(
-        "Local Whisper ASR is not included in this build (cloud-only). Select a \
-         cloud/streaming ASR provider (e.g. Deepgram), or rebuild with the \
-         `local-ml` / `asr-whisper` feature."
-    );
-    // Drain + discard so the accumulator's sends don't back up the bounded channel.
-    while is_transcribing.load(Ordering::Relaxed) {
-        match asr_seg_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(_) => {}
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-        }
-    }
+    let diagnostic = RuntimeErrorDiagnostic::invalid_configuration(
+        RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
+            .with_transport(RuntimeTransport::Native),
+    )
+    .into();
+    set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
 }
 
 /// Fallback speech processor — diarization only (no ASR).
@@ -7527,6 +7595,7 @@ pub(crate) fn run_speech_processor_diarization_only(
         LocalDiarizationHost::LocalLabels,
         &is_transcribing,
     );
+    autoload_local_llm(&shared, &config);
     let local_labels = LocalLaneLabels::for_shared(&shared);
 
     // Same dummy-channel pattern as in `run_speech_processor` — see M2
@@ -7537,6 +7606,7 @@ pub(crate) fn run_speech_processor_diarization_only(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut count: u64 = 0;
@@ -7974,6 +8044,7 @@ fn run_cloud_asr_worker(
         per_utterance_diarization_config(diarization_config),
         dummy_diar_tx,
         &config.local_compute,
+        &shared.local_resource_scheduler,
     );
 
     let mut asr_count: u64 = 0;
@@ -22275,7 +22346,7 @@ mod tests_status {
             rt.block_on(spawn_capturing_projection_mock(vec![job_one_response]));
 
         let executor_one = crate::llm::executor::LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_one)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
@@ -22368,7 +22439,7 @@ mod tests_status {
             rt.block_on(spawn_capturing_projection_mock(vec![job_two_response]));
 
         let executor_two = crate::llm::executor::LlmExecutor::new(
-            Arc::new(Mutex::new(None)),
+            Arc::default(),
             Arc::new(Mutex::new(Some(make_client(&base_two)))),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),

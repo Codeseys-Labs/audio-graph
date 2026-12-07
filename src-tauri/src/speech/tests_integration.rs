@@ -38,7 +38,7 @@ use crate::events::{AsrSpanRevisionPayload, AsrSpanStability, StageStatus};
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
 use crate::graph::temporal::TemporalKnowledgeGraph;
-use crate::llm::{ApiClient, LlmEngine, LlmExecutor, MistralRsEngine, OpenRouterClient};
+use crate::llm::{ApiClient, LlmExecutor, LlmSlot, MistralRsEngine, OpenRouterClient};
 use crate::persistence::TranscriptEventWriter;
 use crate::projection_scheduler::ProjectionSchedulers;
 use crate::projections::TranscriptLedger;
@@ -291,7 +291,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
-    let llm_engine: Arc<Mutex<Option<LlmEngine>>> = Arc::new(Mutex::new(None));
+    let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
     let api_client: Arc<Mutex<Option<ApiClient>>> = Arc::new(Mutex::new(None));
     let mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>> = Arc::new(Mutex::new(None));
     let openrouter_client: Arc<Mutex<Option<OpenRouterClient>>> = Arc::new(Mutex::new(None));
@@ -342,6 +342,7 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
             graph_snapshot,
             graph_extractor,
             llm_engine,
+            local_resource_scheduler: crate::settings::compute::scheduler(),
             api_client,
             mistralrs_engine,
             llm_executor,
@@ -493,7 +494,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
-    let llm_engine: Arc<Mutex<Option<LlmEngine>>> = Arc::new(Mutex::new(None));
+    let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
     let api_client: Arc<Mutex<Option<ApiClient>>> = Arc::new(Mutex::new(None));
     let mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>> = Arc::new(Mutex::new(None));
     let openrouter_client: Arc<Mutex<Option<OpenRouterClient>>> = Arc::new(Mutex::new(None));
@@ -541,6 +542,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
         graph_snapshot,
         graph_extractor,
         llm_engine,
+        local_resource_scheduler: crate::settings::compute::scheduler(),
         api_client,
         mistralrs_engine,
         llm_executor,
@@ -715,7 +717,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
-    let llm_engine: Arc<Mutex<Option<LlmEngine>>> = Arc::new(Mutex::new(None));
+    let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
     let api_client: Arc<Mutex<Option<ApiClient>>> = Arc::new(Mutex::new(None));
     let mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>> = Arc::new(Mutex::new(None));
     let openrouter_client: Arc<Mutex<Option<OpenRouterClient>>> = Arc::new(Mutex::new(None));
@@ -760,6 +762,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
         graph_snapshot,
         graph_extractor,
         llm_engine,
+        local_resource_scheduler: crate::settings::compute::scheduler(),
         api_client,
         mistralrs_engine,
         llm_executor,
@@ -1033,7 +1036,7 @@ fn assemblyai_unformatted_final_waits_for_formatted_final_side_effects() {
     let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
     let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
     let graph_extractor = Arc::new(RuleBasedExtractor::new());
-    let llm_engine: Arc<Mutex<Option<LlmEngine>>> = Arc::new(Mutex::new(None));
+    let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
     let api_client: Arc<Mutex<Option<ApiClient>>> = Arc::new(Mutex::new(None));
     let mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>> = Arc::new(Mutex::new(None));
     let openrouter_client: Arc<Mutex<Option<OpenRouterClient>>> = Arc::new(Mutex::new(None));
@@ -1601,7 +1604,7 @@ impl DeepgramReceiverHarness {
         let graph_snapshot = Arc::new(RwLock::new(GraphSnapshot::default()));
         let knowledge_graph = Arc::new(Mutex::new(TemporalKnowledgeGraph::new()));
         let graph_extractor = Arc::new(RuleBasedExtractor::new());
-        let llm_engine: Arc<Mutex<Option<LlmEngine>>> = Arc::new(Mutex::new(None));
+        let llm_engine: Arc<Mutex<LlmSlot>> = Arc::default();
         let api_client: Arc<Mutex<Option<ApiClient>>> = Arc::new(Mutex::new(None));
         let mistralrs_engine: Arc<Mutex<Option<MistralRsEngine>>> = Arc::new(Mutex::new(None));
         let openrouter_client: Arc<Mutex<Option<OpenRouterClient>>> = Arc::new(Mutex::new(None));
@@ -1660,6 +1663,7 @@ impl DeepgramReceiverHarness {
             graph_snapshot,
             graph_extractor,
             llm_engine,
+            local_resource_scheduler: crate::settings::compute::scheduler(),
             api_client,
             mistralrs_engine,
             llm_executor,

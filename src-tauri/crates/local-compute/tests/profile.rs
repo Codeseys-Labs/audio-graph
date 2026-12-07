@@ -134,20 +134,20 @@ fn allocation_bounds_layers_and_selects_the_native_thread_partition() {
         ram: 0,
         vram: 32 << 20,
         threads: ThreadPartition {
-            llama: 3,
+            llama: 1,
             whisper: 6,
             ort: 2,
             scoped_rayon: 0,
         },
     };
     let resolve = |a: &Allocation, s: &LocalComputeSettings, w| {
-        resolve_execution_profile(s, &caps, "linux", 16, w, Some(a))
+        resolve_execution_profile(s, &caps, "linux", 8, w, Some(a))
     };
     assert_eq!(
         resolve(&allocation, &settings, Llm).n_gpu_layers,
         GpuLayerBudget::Partial(7)
     );
-    for (w, expected) in [(Llm, 3), (SttLive, 4), (DiarizationLive, 2)] {
+    for (w, expected) in [(Llm, 4), (SttLive, 4), (DiarizationLive, 2)] {
         assert_eq!(resolve(&allocation, &settings, w).cpu_threads, expected);
     }
     let limited = LocalComputeSettings {

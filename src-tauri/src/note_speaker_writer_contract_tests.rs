@@ -1319,7 +1319,7 @@ fn loopback_api_executor(base: String, model: String) -> (LlmExecutor, LlmProvid
     })
     .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
     let executor = LlmExecutor::new(
-        Arc::new(Mutex::new(None)),
+        Arc::default(),
         Arc::new(Mutex::new(Some(client))),
         Arc::new(Mutex::new(None)),
         Arc::new(Mutex::new(None)),
@@ -1372,7 +1372,7 @@ fn run_route(
             })
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
             let executor = LlmExecutor::new(
-                Arc::new(Mutex::new(None)),
+                Arc::default(),
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(Some(client))),
                 Arc::new(Mutex::new(None)),
