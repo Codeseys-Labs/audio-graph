@@ -5,6 +5,7 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeTransport,
 };
 use std::{
+    ffi::CStr,
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
@@ -88,8 +89,12 @@ fn initialize() -> Result<SharedOnnxRuntime, OnnxRuntimeError> {
         searched: vec![library.clone()],
         reason,
     };
-    // ort's loader returns ordinary errors for missing symbols/old versions;
-    // it also asserts on a null C API pointer. Do not unwind into consumers.
+    // rc.12 attempts to build an ORT status from the very API it is loading
+    // on the loader's error paths, which can recursively enter the global
+    // library Once. Preflight the image and hold it mapped through init_from
+    // so missing/unloadable/ABI-incompatible inputs never reach that path.
+    let _validated_library = validate_library(&library).map_err(failure)?;
+    // Also guard against an unexpected panic in environment initialization.
     let environment = std::panic::catch_unwind(|| {
         let builder = ort::init_from(&library).map_err(|_| "library load or ABI check failed")?;
         if !builder.with_telemetry(false).commit() {
@@ -106,9 +111,39 @@ fn initialize() -> Result<SharedOnnxRuntime, OnnxRuntimeError> {
     })
 }
 
+fn validate_library(path: &Path) -> Result<libloading::Library, &'static str> {
+    // SAFETY: The path has been explicitly provisioned by the developer or
+    // resolved from the native loader environment; it is a trusted library.
+    // The handle keeps symbols and their API table valid during the checks.
+    unsafe {
+        let library = libloading::Library::new(path).map_err(|_| "library load failed")?;
+        let get_base: libloading::Symbol<
+            unsafe extern "system" fn() -> *const ort::sys::OrtApiBase,
+        > = library
+            .get(b"OrtGetApiBase")
+            .map_err(|_| "library does not export OrtGetApiBase")?;
+        let base = get_base().as_ref().ok_or("null ORT API base")?;
+        let version = (base.GetVersionString)();
+        if version.is_null() {
+            return Err("missing ORT version");
+        }
+        let version = CStr::from_ptr(version).to_string_lossy();
+        let minor = version
+            .split('.')
+            .nth(1)
+            .and_then(|n| n.parse::<u32>().ok());
+        if minor.is_none_or(|n| n < ort::MINOR_VERSION)
+            || (base.GetApi)(ort::MINOR_VERSION).is_null()
+        {
+            return Err("ONNX Runtime does not support C API 24");
+        }
+        Ok(library)
+    }
+}
+
 fn resolve() -> Result<(PathBuf, bool), OnnxRuntimeError> {
     let override_path = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
-    if let Some(loaded) = loaded_path() {
+    if let Some(loaded) = loaded_path()? {
         let resolved = loaded.canonicalize().map_err(|_| OnnxRuntimeError {
             searched: vec![loaded.clone()],
             reason: "loaded library has no resolvable absolute path",
@@ -176,7 +211,7 @@ fn resolve() -> Result<(PathBuf, bool), OnnxRuntimeError> {
 // already have mapped ONNX Runtime before any Rust code runs. Resolve that
 // actual image, rather than dlopen'ing a second copy from a guessed directory.
 #[cfg(windows)]
-fn loaded_path() -> Option<PathBuf> {
+fn loaded_path() -> Result<Option<PathBuf>, OnnxRuntimeError> {
     use std::os::windows::ffi::OsStringExt;
     use windows::{
         Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
@@ -184,34 +219,46 @@ fn loaded_path() -> Option<PathBuf> {
     };
     // SAFETY: GetModuleHandleW borrows an existing process module; the native
     // import keeps it mapped. GetModuleFileNameW writes into a bounded buffer.
-    let module = unsafe { GetModuleHandleW(w!("onnxruntime.dll")) }.ok()?;
+    let Ok(module) = (unsafe { GetModuleHandleW(w!("onnxruntime.dll")) }) else {
+        return Ok(None);
+    };
     let mut buffer = vec![0u16; 32768];
     let len = unsafe { GetModuleFileNameW(Some(module), &mut buffer) } as usize;
-    (len > 0 && len < buffer.len())
-        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+    if len == 0 || len >= buffer.len() {
+        return Err(OnnxRuntimeError {
+            searched: vec!["onnxruntime.dll".into()],
+            reason: "unable to identify the already-loaded ONNX Runtime path",
+        });
+    }
+    Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..len],
+    ))))
 }
 
 #[cfg(unix)]
-fn loaded_path() -> Option<PathBuf> {
-    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+fn loaded_path() -> Result<Option<PathBuf>, OnnxRuntimeError> {
+    use std::os::unix::ffi::OsStrExt;
     // SAFETY: dlsym only looks up an existing symbol, dladdr identifies its
     // mapped object's filename, and the path is copied before returning.
     unsafe {
         let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"OrtGetApiBase".as_ptr());
         if symbol.is_null() {
-            return None;
+            return Ok(None);
         }
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(symbol, &mut info) == 0 || info.dli_fname.is_null() {
-            return None;
+            return Err(OnnxRuntimeError {
+                searched: vec!["OrtGetApiBase".into()],
+                reason: "unable to identify the already-loaded ONNX Runtime path",
+            });
         }
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+        Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(
             CStr::from_ptr(info.dli_fname).to_bytes(),
-        )))
+        ))))
     }
 }
 
 #[cfg(not(any(windows, unix)))]
-fn loaded_path() -> Option<PathBuf> {
-    None
+fn loaded_path() -> Result<Option<PathBuf>, OnnxRuntimeError> {
+    Ok(None)
 }

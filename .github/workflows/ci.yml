@@ -1074,14 +1074,22 @@ jobs:
           echo "SHERPA_ONNX_LIB_DIR=$dir" >> "$GITHUB_ENV"
           echo "AG_TEST_ORT_LIBRARY=$dir/$lib" >> "$GITHUB_ENV"
 
-      - name: Test shared ONNX Runtime initialization
-        if: matrix.profile == 'shared-onnx'
+      - name: Test shared ONNX Runtime initialization (Unix)
+        if: matrix.profile == 'shared-onnx' && matrix.os != 'windows'
         working-directory: audio-graph/src-tauri
         shell: bash
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
         run: |
           ORT_DYLIB_PATH="$AG_TEST_ORT_LIBRARY" cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
+
+      - name: Test shared ONNX Runtime initialization (Windows)
+        if: matrix.profile == 'shared-onnx' && matrix.os == 'windows'
+        working-directory: audio-graph/src-tauri
+        shell: pwsh
+        env:
+          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
+        run: |
+          $env:ORT_DYLIB_PATH = $env:AG_TEST_ORT_LIBRARY
+          cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
 
       - name: Cargo check (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
