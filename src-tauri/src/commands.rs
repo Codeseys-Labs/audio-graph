@@ -12845,17 +12845,22 @@ fn live_graph_view_for_state(
     if state.current_session_id() != session_id {
         return None;
     }
-    let speakers = state
-        .speaker_timeline
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    // One lock at a time: the graph is copied and its lock released before the
+    // speaker lock is taken, so this read sets no order between the two.
     let graph = state
         .materialized_projection_state
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .graph
         .clone();
-    if graph.session_id != session_id || speakers.session_id != session_id {
+    if graph.session_id != session_id {
+        return None;
+    }
+    let speakers = state
+        .speaker_timeline
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if speakers.session_id != session_id {
         return None;
     }
     Some(crate::graph_speakers::resolve_graph_view(

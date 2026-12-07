@@ -40,6 +40,101 @@ export interface ActiveGraphView {
   materialized: MaterializedGraph | null;
 }
 
+/** Least time between two reads that speaker revisions asked for. A reply
+ * carries the whole graph, and the revision window changes several times a
+ * second while someone speaks. A new patch is read at once. */
+export const GRAPH_VIEW_READ_INTERVAL_MS = 500;
+
+/** Whether two reads of one session's graph show the same thing. Between two
+ * reads with one `last_sequence` no patch was applied, so only what the
+ * resolution decides can differ: a node's name, which nodes the fold keeps,
+ * and where an edge ends. */
+function sameGraphView(a: MaterializedGraph, b: MaterializedGraph): boolean {
+  const rest = (graph: MaterializedGraph) =>
+    JSON.stringify({ ...graph, nodes: null, edges: null });
+  return (
+    a.last_sequence === b.last_sequence &&
+    a.nodes.length === b.nodes.length &&
+    a.edges.length === b.edges.length &&
+    a.nodes.every((node, i) => {
+      const other = b.nodes[i];
+      return (
+        node.id === other.id &&
+        node.name === other.name &&
+        node.valid_until_ms === other.valid_until_ms
+      );
+    }) &&
+    a.edges.every((edge, i) => {
+      const other = b.edges[i];
+      return (
+        edge.id === other.id &&
+        edge.source === other.source &&
+        edge.target === other.target &&
+        edge.valid_until_ms === other.valid_until_ms
+      );
+    }) &&
+    rest(a) === rest(b)
+  );
+}
+
+/** Reads the resolved graph of one session, one read at a time. A request
+ * made while a read runs, or sooner than the interval after the last read
+ * began, becomes one later read, so the last request is never lost and a
+ * burst of them costs one read. */
+function createGraphViewReader(publish: (view: MaterializedGraph) => void) {
+  let sessionId: string | null = null;
+  let running = false;
+  let wanted = false;
+  let startedAt = Number.NEGATIVE_INFINITY;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clearTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const start = () => {
+    const id = sessionId;
+    if (id === null || !wanted || running) return;
+    wanted = false;
+    running = true;
+    startedAt = Date.now();
+    const done = (view: MaterializedGraph | null | undefined) => {
+      running = false;
+      // A reply for a session this reader has left is dropped.
+      if (sessionId === id && view?.session_id === id) publish(view);
+      if (wanted) schedule(false);
+    };
+    invoke<MaterializedGraph | null>("read_live_graph_view", {
+      sessionId: id,
+    }).then(done, () => done(undefined));
+  };
+  const schedule = (now: boolean) => {
+    if (running) return;
+    const wait = now ? 0 : startedAt + GRAPH_VIEW_READ_INTERVAL_MS - Date.now();
+    if (wait <= 0) {
+      clearTimer();
+      start();
+    } else if (timer === null) {
+      timer = setTimeout(() => {
+        timer = null;
+        start();
+      }, wait);
+    }
+  };
+  return {
+    request(id: string, now: boolean) {
+      const changed = id !== sessionId;
+      sessionId = id;
+      wanted = true;
+      schedule(now || changed);
+    },
+    stop() {
+      sessionId = null;
+      wanted = false;
+      clearTimer();
+    },
+  };
+}
+
 export function useActiveGraphSnapshot(): ActiveGraphView {
   // Both graph lanes come through the session view, so a Review subtree reads
   // its own session's graph and holds no subscription to the Live store.
@@ -59,32 +154,40 @@ export function useActiveGraphSnapshot(): ActiveGraphView {
     needsResolution ? s.diarizationSpanRevisions : null,
   );
   const [resolved, setResolved] = useState<MaterializedGraph | null>(null);
-  useEffect(() => {
-    if (!needsResolution || !stored || revisions === null) return;
-    // Revisions (including manual edits) invalidate this read independently
-    // of graph patches. Obsolete replies cannot overwrite a newer view.
-    let cancelled = false;
-    void invoke<MaterializedGraph | null>("read_live_graph_view", {
-      sessionId: stored.session_id,
-    }).then(
-      (view) => {
-        if (!cancelled && view?.session_id === stored.session_id) {
-          setResolved(view);
-        }
-      },
-      () => {},
+  const readerRef = useRef<ReturnType<typeof createGraphViewReader> | null>(
+    null,
+  );
+  if (readerRef.current === null) {
+    // A reply that shows what is already shown keeps the held object, so the
+    // canvas is not handed a new graph for nothing.
+    readerRef.current = createGraphViewReader((view) =>
+      setResolved((held) =>
+        held !== null && sameGraphView(held, view) ? held : view,
+      ),
     );
-    return () => {
-      cancelled = true;
-    };
-  }, [needsResolution, stored, revisions]);
+  }
+  const reader = readerRef.current;
+  const readStored = useRef<MaterializedGraph | null>(null);
+  useEffect(() => {
+    if (!needsResolution || !stored || revisions === null) {
+      reader.stop();
+      readStored.current = null;
+      return;
+    }
+    // Revisions (including manual edits) invalidate this read independently
+    // of graph patches. A new patch is read at once; a revision waits out the
+    // interval.
+    const patch = readStored.current !== stored;
+    readStored.current = stored;
+    reader.request(stored.session_id, patch);
+  }, [needsResolution, stored, revisions, reader]);
+  useEffect(() => () => reader.stop(), [reader]);
   const materializedProjectionGraph = useMemo(() => {
     if (!needsResolution || !stored) return stored;
-    // The materialized lane remains authoritative during the first read.
-    // Never flash stored speaker names or fall through to the legacy graph.
-    return resolved?.session_id === stored.session_id
-      ? resolved
-      : { ...stored, nodes: [], edges: [] };
+    // Until this session's first reply, the stored graph is shown, as it was
+    // before names were resolved at read: a read that waits or fails never
+    // empties the pane. The legacy graph is never used here.
+    return resolved?.session_id === stored.session_id ? resolved : stored;
   }, [needsResolution, resolved, stored]);
   // `materializedGraphToSnapshot` is a pure function with no memory of its
   // own: it allocates a brand-new `GraphNode` object for every node on

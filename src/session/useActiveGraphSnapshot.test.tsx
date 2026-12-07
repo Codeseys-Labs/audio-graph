@@ -8,11 +8,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAudioGraphStore } from "../store";
 import type { GraphSnapshot, MaterializedGraph } from "../types";
 import { diarizationSpan } from "./reviewTestUtils";
-import { useActiveGraphSnapshot } from "./useActiveGraphSnapshot";
+import {
+  GRAPH_VIEW_READ_INTERVAL_MS,
+  useActiveGraphSnapshot,
+} from "./useActiveGraphSnapshot";
 
 const EMPTY_SNAPSHOT: GraphSnapshot = {
   nodes: [],
@@ -327,7 +330,41 @@ describe("useActiveGraphSnapshot — no remaining inline duplicates of the fallb
   });
 });
 
+/** A read that a speaker revision asked for waits out the interval first. */
+const AFTER_INTERVAL = { timeout: 4000 };
+
+const TIED = {
+  id: "tied",
+  name: "Stored name",
+  entity_type: "person",
+  confidence: 1,
+  valid_from_ms: 0,
+  updated_by_sequence: 1,
+  updated_at_ms: 0,
+  basis: null,
+  provenance: null,
+  speaker_origin: {
+    provider: "deepgram",
+    timeline_id: "fixture",
+    speaker_id: "1",
+  },
+};
+
+function graphViewReads(): number {
+  return vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === "read_live_graph_view")
+    .length;
+}
+
 describe("speaker-resolved live graph", () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.mocked(invoke).mockReset();
+  });
   it("refreshes the display on revisions without replacing the patch reducer", async () => {
     const node = {
       id: "tied",
@@ -370,13 +407,148 @@ describe("speaker-resolved live graph", () => {
         diarizationSpanRevisions: [diarizationSpan("fixture", "1", "Name A")],
       }),
     );
-    await waitFor(() =>
-      expect(result.current.snapshot.nodes[0]?.name).toBe("Name A"),
+    await waitFor(
+      () => expect(result.current.snapshot.nodes[0]?.name).toBe("Name A"),
+      AFTER_INTERVAL,
     );
     expect(useAudioGraphStore.getState().materializedProjectionGraph).toBe(
       stored,
     );
     expect(stored.nodes[0]?.name).toBe("Stored name");
+  });
+  it("reads once for a burst of revisions, after the interval", async () => {
+    vi.useFakeTimers();
+    const stored = materializedGraph({ nodes: [TIED] });
+    const mock = vi.mocked(invoke);
+    mock.mockImplementation(async () => ({
+      ...stored,
+      nodes: [{ ...TIED, name: "Speaker 1" }],
+    }));
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    renderHook(() => useActiveGraphSnapshot());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(graphViewReads()).toBe(1);
+    for (const label of ["Name A", "Name B", "Name C"]) {
+      act(() =>
+        useAudioGraphStore.setState({
+          diarizationSpanRevisions: [diarizationSpan("fixture", "1", label)],
+        }),
+      );
+    }
+    expect(graphViewReads()).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(GRAPH_VIEW_READ_INTERVAL_MS);
+    });
+    expect(graphViewReads()).toBe(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(GRAPH_VIEW_READ_INTERVAL_MS * 4);
+    });
+    expect(graphViewReads()).toBe(2);
+  });
+  it("keeps the shown graph object when a reply shows the same thing", async () => {
+    vi.useFakeTimers();
+    const stored = materializedGraph({ nodes: [TIED] });
+    const mock = vi.mocked(invoke);
+    let shown = "Speaker 1";
+    mock.mockImplementation(async () => ({
+      ...stored,
+      nodes: [{ ...TIED, name: shown }],
+    }));
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const first = result.current.materialized;
+    expect(first?.nodes[0]?.name).toBe("Speaker 1");
+    act(() =>
+      useAudioGraphStore.setState({
+        diarizationSpanRevisions: [diarizationSpan("fixture", "1", "one")],
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(GRAPH_VIEW_READ_INTERVAL_MS);
+    });
+    expect(graphViewReads()).toBe(2);
+    expect(result.current.materialized).toBe(first);
+    shown = "Name A";
+    act(() =>
+      useAudioGraphStore.setState({
+        diarizationSpanRevisions: [diarizationSpan("fixture", "1", "two")],
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(GRAPH_VIEW_READ_INTERVAL_MS);
+    });
+    expect(result.current.materialized?.nodes[0]?.name).toBe("Name A");
+  });
+  it("reads a new patch at once", async () => {
+    vi.useFakeTimers();
+    let stored = materializedGraph({ nodes: [TIED] });
+    const mock = vi.mocked(invoke);
+    mock.mockImplementation(async () => stored);
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(graphViewReads()).toBe(1);
+    stored = materializedGraph({
+      last_sequence: 2,
+      nodes: [TIED, { ...TIED, id: "topic", speaker_origin: undefined }],
+    });
+    act(() =>
+      useAudioGraphStore.setState({ materializedProjectionGraph: stored }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(graphViewReads()).toBe(2);
+    expect(result.current.materialized?.last_sequence).toBe(2);
+  });
+  it("shows the stored graph while a read is pending and when it fails", async () => {
+    const stored = materializedGraph({ nodes: [TIED] });
+    let fail: (reason: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          fail = reject;
+        }),
+    );
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    expect(result.current.snapshot.nodes.map((n) => n.name)).toEqual([
+      "Stored name",
+    ]);
+    await act(async () => {
+      fail(new Error("refused"));
+      await Promise.resolve();
+    });
+    expect(result.current.snapshot.nodes.map((n) => n.name)).toEqual([
+      "Stored name",
+    ]);
   });
   it("keeps surviving view keys across a link and unlink with no patch", async () => {
     const first = {
@@ -451,11 +623,13 @@ describe("speaker-resolved live graph", () => {
         diarizationSpanRevisions: [diarizationSpan("fixture", "1", "Name B")],
       }),
     );
-    await waitFor(() =>
-      expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
-        "b",
-        "topic",
-      ]),
+    await waitFor(
+      () =>
+        expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
+          "b",
+          "topic",
+        ]),
+      AFTER_INTERVAL,
     );
     expect(result.current.snapshot.links.map((e) => e.id)).toEqual(["first"]);
     mock.mockResolvedValueOnce(stored);
@@ -466,12 +640,14 @@ describe("speaker-resolved live graph", () => {
         ],
       }),
     );
-    await waitFor(() =>
-      expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
-        "a",
-        "b",
-        "topic",
-      ]),
+    await waitFor(
+      () =>
+        expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
+          "a",
+          "b",
+          "topic",
+        ]),
+      AFTER_INTERVAL,
     );
     expect(result.current.snapshot.links.map((e) => e.id)).toEqual([
       "first",
