@@ -9338,7 +9338,9 @@ async fn start_gemini_impl(
     // this to `GeminiConfig::audio(..)` once the converse start path lands.
     let mut config = GeminiConfig::text(gemini_settings.auth.clone(), gemini_settings.model);
     config.content_egress_policy = realtime_content_egress_policy(&settings);
-    let client = match config.open() {
+    // Awaited, not blocked on: this command already runs on the shared
+    // runtime, where the session worker is spawned too (#516, #717).
+    let client = match config.open(&crate::shared_runtime::handle()).await {
         Ok(client) => client,
         Err(err) => {
             unregister_runtime_processed_audio_consumer(
@@ -9752,8 +9754,10 @@ async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppRe
         GEMINI_NOTES_AUDIO_CONSUMER_ID,
     );
 
-    // 2. Disconnect the client (sends Disconnected event, closes channels)
-    {
+    // 2. Disconnect the client (sends Disconnected event, closes channels),
+    //    then wait, bounded, for its session worker to end. The wait is
+    //    awaited outside the lock: nothing here blocks the runtime (#516).
+    let client = {
         let mut client_guard = state
             .gemini_client
             .lock()
@@ -9761,7 +9765,10 @@ async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppRe
         if let Some(ref client) = *client_guard {
             client.disconnect();
         }
-        *client_guard = None;
+        client_guard.take()
+    };
+    if let Some(mut client) = client {
+        let _ = client.close().await;
     }
 
     // 3. Join the worker threads (bounded) so they fully exit before we return
@@ -10099,7 +10106,9 @@ async fn start_converse_impl(
         gemini_settings.voice,
     );
     config.content_egress_policy = realtime_content_egress_policy(&settings);
-    let client = match config.open() {
+    // Awaited, not blocked on: this command already runs on the shared
+    // runtime, where the session worker is spawned too (#516, #717).
+    let client = match config.open(&crate::shared_runtime::handle()).await {
         Ok(client) => client,
         Err(err) => {
             unregister_runtime_processed_audio_consumer(
@@ -10367,7 +10376,7 @@ async fn stop_converse_runtime(state: &AppState, join_context: &'static str) -> 
     );
 
     // Disconnect the client (unblocks the event receiver via Disconnected/close).
-    {
+    let client = {
         let mut client_guard = state
             .gemini_client
             .lock()
@@ -10375,10 +10384,15 @@ async fn stop_converse_runtime(state: &AppState, join_context: &'static str) -> 
         if let Some(ref client) = *client_guard {
             client.disconnect();
         }
-        *client_guard = None;
-    }
+        client_guard.take()
+    };
     // Stop playback so no assistant audio lingers.
     let _ = state.audio_player.stop();
+    // Wait, bounded, for the session worker to end. Awaited outside the
+    // lock: nothing here blocks the runtime (#516).
+    if let Some(mut client) = client {
+        let _ = client.close().await;
+    }
 
     // Join the worker threads off-thread (bounded), mirroring stop_gemini.
     // AUD-CV1 (#48): take the converse-OWNED audio slot, never the notes
@@ -10709,7 +10723,9 @@ async fn start_openai_realtime_impl(
     // policy from the user's privacy mode (defense in depth) before connecting.
     let config = OpenAiRealtimeConfig::audio(api_key, agent_settings.model, agent_settings.voice)
         .with_content_egress_policy(realtime_content_egress_policy(&settings));
-    let client = match config.open() {
+    // Awaited, not blocked on: this command already runs on the shared
+    // runtime, where the session worker is spawned too (#516, #717).
+    let client = match config.open(&crate::shared_runtime::handle()).await {
         Ok(client) => client,
         Err(err) => {
             unregister_runtime_processed_audio_consumer(
@@ -10970,7 +10986,7 @@ async fn stop_openai_realtime_runtime(
         OPENAI_REALTIME_AUDIO_CONSUMER_ID,
     );
 
-    {
+    let client = {
         let mut client_guard = state
             .openai_realtime_client
             .lock()
@@ -10978,9 +10994,14 @@ async fn stop_openai_realtime_runtime(
         if let Some(ref client) = *client_guard {
             client.disconnect();
         }
-        *client_guard = None;
-    }
+        client_guard.take()
+    };
     let _ = state.audio_player.stop();
+    // Wait, bounded, for the session worker to end. Awaited outside the
+    // lock: nothing here blocks the runtime (#516).
+    if let Some(mut client) = client {
+        let _ = client.close().await;
+    }
 
     let audio_h = state
         .openai_realtime_audio_thread

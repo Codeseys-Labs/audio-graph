@@ -1,6 +1,7 @@
 //! Native speech-to-speech sessions (ADR-0006), independent of composed STT/LLM/TTS.
 
 use crate::core::*;
+use async_trait::async_trait;
 
 /// A native realtime session admits both setup prompts and microphone audio.
 /// It cannot reuse a proof minted for a different route or modality.
@@ -208,23 +209,28 @@ pub enum RealtimeEvent {
     Diagnostic(RuntimeDiagnostic),
 }
 
-/// Synchronous start boundary for native audio workers. Implementations own
+/// Start boundary for native audio workers. Opening never blocks the calling
+/// thread, so it is safe to await on a runtime worker. Implementations own
 /// their transport scheduling; cancellation must interrupt the open and session.
+#[async_trait]
 pub trait RealtimeAgentProvider: Send + Sync {
     type Session: RealtimeAgentSession;
     fn capabilities(&self) -> ProviderCapabilities;
-    fn open_session(
+    async fn open_session(
         &self,
         request: RealtimeSessionRequest,
         cancel: CancellationToken,
     ) -> Result<Self::Session, RuntimeDiagnostic>;
 }
 
+#[async_trait]
 pub trait RealtimeAgentSession: Send {
     /// Canonical mono f32 PCM at 16 kHz. Nonblocking, including during reconnect.
     fn push_audio(&self, samples: &[f32]) -> Result<(), RuntimeDiagnostic>;
     fn end_turn(&self) -> Result<(), RuntimeDiagnostic>;
     /// Single consumer; adapters may also expose their legacy IPC event stream.
     fn try_event(&self) -> Option<RealtimeEvent>;
-    fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic>;
+    /// Stop the session and wait, within a bounded deadline, for its worker
+    /// to end. Never blocks the calling thread.
+    async fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic>;
 }
