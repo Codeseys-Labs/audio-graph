@@ -391,6 +391,7 @@ impl SessionWorkerGroup {
         members.handles.len()
     }
 
+    #[cfg(test)]
     pub(crate) async fn drain(&self, timeout: Duration) -> bool {
         self.close();
         let deadline = tokio::time::Instant::now() + timeout;
