@@ -866,6 +866,18 @@ fn provider_content_egress_policy_from_settings(
     )
 }
 
+fn realtime_content_egress_policy(
+    settings: &crate::settings::AppSettings,
+) -> audio_graph_provider_contract::ProviderContentEgressPolicy {
+    use audio_graph_provider_contract::ProviderContentEgressPolicy;
+    let mode = settings.privacy_mode;
+    if mode.allows_session_cloud_content_transfer() {
+        ProviderContentEgressPolicy::allow(mode.as_str())
+    } else {
+        ProviderContentEgressPolicy::block(mode.as_str())
+    }
+}
+
 fn read_settings_for_session_content(
     state: &AppState,
     action: &str,
@@ -9292,17 +9304,17 @@ async fn start_gemini_impl(
     // historical default); converse-mode native audio-out (ADR-0018) flips
     // this to `GeminiConfig::audio(..)` once the converse start path lands.
     let mut config = GeminiConfig::text(gemini_settings.auth.clone(), gemini_settings.model);
-    config.content_egress_policy = provider_content_egress_policy_from_settings(&settings, true);
-    let mut client = GeminiLiveClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            GEMINI_NOTES_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: `connect()` already returns the closed typed
-        // `RuntimeDiagnostic` AppError — forward it unchanged.
-        return Err(err);
-    }
+    config.content_egress_policy = realtime_content_egress_policy(&settings);
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                GEMINI_NOTES_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
 
     let event_rx = client.event_rx();
 
@@ -10053,16 +10065,17 @@ async fn start_converse_impl(
         gemini_settings.model,
         gemini_settings.voice,
     );
-    config.content_egress_policy = provider_content_egress_policy_from_settings(&settings, true);
-    let mut client = GeminiLiveClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: forward the closed typed RuntimeDiagnostic AppError.
-        return Err(err);
-    }
+    config.content_egress_policy = realtime_content_egress_policy(&settings);
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
     let event_rx = client.event_rx();
 
     // Open the 24 kHz mono playback stream for assistant audio (step 4).
@@ -10662,18 +10675,17 @@ async fn start_openai_realtime_impl(
     // S2S voice config with the configured voice; thread the runtime egress
     // policy from the user's privacy mode (defense in depth) before connecting.
     let config = OpenAiRealtimeConfig::audio(api_key, agent_settings.model, agent_settings.voice)
-        .with_content_egress_policy(provider_content_egress_policy_from_settings(
-            &settings, true,
-        ));
-    let mut client = OpenAiRealtimeClient::new(config);
-    if let Err(err) = client.connect() {
-        unregister_runtime_processed_audio_consumer(
-            &state.processed_audio_consumers,
-            OPENAI_REALTIME_AUDIO_CONSUMER_ID,
-        );
-        // Issue #145: forward the closed typed RuntimeDiagnostic AppError.
-        return Err(err);
-    }
+        .with_content_egress_policy(realtime_content_egress_policy(&settings));
+    let client = match config.open() {
+        Ok(client) => client,
+        Err(err) => {
+            unregister_runtime_processed_audio_consumer(
+                &state.processed_audio_consumers,
+                OPENAI_REALTIME_AUDIO_CONSUMER_ID,
+            );
+            return Err(err);
+        }
+    };
     let event_rx = client.event_rx();
 
     // Open the 24 kHz mono playback stream for assistant audio.
