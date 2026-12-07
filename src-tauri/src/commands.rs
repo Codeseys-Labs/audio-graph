@@ -4065,6 +4065,8 @@ pub async fn start_transcribe(
             let audio_routing = settings.diarization.audio_routing;
             let local_compute = settings.local_compute.clone();
             let whisper_model = settings.whisper_model.clone();
+            let vad_min_silence_ms = settings.vad_min_silence_ms;
+            let vad_max_utterance_secs = settings.vad_max_utterance_secs;
             let llm_provider = settings.llm_provider.clone();
             let llm_allow_cloud_fallbacks = settings
                 .privacy_mode
@@ -4098,6 +4100,8 @@ pub async fn start_transcribe(
                     let config = speech::SpeechConfig {
                         local_compute,
                         models_dir,
+                        vad_min_silence_ms,
+                        vad_max_utterance_secs,
                         llm_provider,
                         llm_allow_cloud_fallbacks,
                         provider_content_egress_policy,

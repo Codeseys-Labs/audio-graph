@@ -354,6 +354,8 @@ fn speech_processor_missing_whisper_falls_back_to_diarization_only() {
         SpeechConfig {
             local_compute: Default::default(),
             models_dir,
+            vad_min_silence_ms: 300,
+            vad_max_utterance_secs: 15,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
@@ -556,6 +558,8 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
     let config = SpeechConfig {
         local_compute: Default::default(),
         models_dir: models_dir.clone(),
+        vad_min_silence_ms: 300,
+        vad_max_utterance_secs: 15,
         llm_provider: LlmProvider::default(),
         llm_allow_cloud_fallbacks: true,
         provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
@@ -776,6 +780,8 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
     let config = SpeechConfig {
         local_compute: Default::default(),
         models_dir: models_dir.clone(),
+        vad_min_silence_ms: 300,
+        vad_max_utterance_secs: 15,
         llm_provider: LlmProvider::default(),
         llm_allow_cloud_fallbacks: true,
         provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
@@ -1677,6 +1683,8 @@ impl DeepgramReceiverHarness {
         let config = SpeechConfig {
             local_compute: Default::default(),
             models_dir: models_dir.clone(),
+            vad_min_silence_ms: 300,
+            vad_max_utterance_secs: 15,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),

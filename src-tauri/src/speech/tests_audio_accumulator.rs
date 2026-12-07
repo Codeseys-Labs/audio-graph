@@ -110,10 +110,7 @@ fn feed_reaching_target_emits_segment_with_full_audio_and_timing() {
     assert_eq!(seg.num_frames, TARGET_FRAMES);
     assert_eq!(seg.audio.len(), TARGET_FRAMES);
     assert_eq!(seg.start_time, Duration::from_millis(0));
-    // With only one chunk, start == end (the end timestamp is the *chunk's*
-    // timestamp, not the "end of the chunk's audio" timestamp — the
-    // accumulator doesn't know the chunk duration).
-    assert_eq!(seg.end_time, Duration::from_millis(0));
+    assert_eq!(seg.end_time, Duration::from_millis(2_000));
 }
 
 #[test]
@@ -147,8 +144,7 @@ fn emit_retains_overlap_for_next_segment() {
 fn second_segment_start_time_backdates_by_overlap_duration() {
     let mut acc = AudioAccumulator::new();
 
-    // seg1 ends at 2_000 ms. OVERLAP_FRAMES is 8_000 samples at 16 kHz = 500 ms.
-    // So seg2.start_time must be 2_000 - 500 = 1_500 ms.
+    // seg1 covers 2,000–4,000 ms. Its retained overlap begins at 3,500 ms.
     let _ = acc
         .feed(&chunk("src", TARGET_FRAMES, 0.5, Some(2_000)))
         .expect("seg1 emitted");
@@ -158,8 +154,8 @@ fn second_segment_start_time_backdates_by_overlap_duration() {
         .feed(&chunk("src", remaining, 0.9, Some(4_000)))
         .expect("seg2 emitted");
 
-    assert_eq!(seg2.start_time, Duration::from_millis(1_500));
-    assert_eq!(seg2.end_time, Duration::from_millis(4_000));
+    assert_eq!(seg2.start_time, Duration::from_millis(3_500));
+    assert_eq!(seg2.end_time, Duration::from_millis(5_500));
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +242,7 @@ fn flush_after_partial_feed_returns_segment_with_remaining_audio() {
     assert_eq!(seg.num_frames, 4_096);
     assert_eq!(seg.source_id, "src");
     assert_eq!(seg.start_time, Duration::from_millis(100));
-    assert_eq!(seg.end_time, Duration::from_millis(100));
+    assert_eq!(seg.end_time, Duration::from_millis(356));
 }
 
 #[test]
@@ -388,7 +384,7 @@ fn emission_triggers_only_on_the_chunk_that_crosses_the_threshold() {
     // Emitted segment contains every frame fed so far: needed*chunk_size + chunk_size.
     assert_eq!(seg.num_frames, (needed + 1) * chunk_size);
     assert!(seg.num_frames >= TARGET_FRAMES);
-    assert_eq!(seg.end_time, Duration::from_millis(9_999));
+    assert_eq!(seg.end_time, Duration::from_millis(10_031));
 }
 
 #[test]
@@ -418,7 +414,7 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
         .expect("pending pre-reset window must flush before new clock generation");
     assert_eq!(flushed.num_frames, 2_048);
     assert_eq!(flushed.start_time, Duration::from_millis(1_000));
-    assert_eq!(flushed.end_time, Duration::from_millis(1_064));
+    assert_eq!(flushed.end_time, Duration::from_millis(1_128));
     assert!(flushed.end_time >= flushed.start_time);
     assert!(flushed.audio.iter().all(|s| (*s - 0.25).abs() < 1e-6));
     assert_eq!(
@@ -436,7 +432,7 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
         .expect("post-reset chunk remains buffered in new clock window");
     assert_eq!(next.num_frames, 512);
     assert_eq!(next.start_time, Duration::from_millis(5));
-    assert_eq!(next.end_time, Duration::from_millis(5));
+    assert_eq!(next.end_time, Duration::from_millis(37));
     assert!(next.audio.iter().all(|s| (*s - 0.75).abs() < 1e-6));
     // Local diarization spans are looked up by this stretch, so a span of
     // the old clock at the same seconds cannot label this segment (#702).
@@ -543,12 +539,12 @@ fn clock_reset_after_emit_discards_retained_overlap_and_can_emit_both_windows() 
     assert_eq!(emitted.len(), 2);
     assert_eq!(emitted[0].num_frames, 1_000);
     assert_eq!(emitted[0].start_time, Duration::from_millis(10));
-    assert_eq!(emitted[0].end_time, Duration::from_millis(10));
+    assert_eq!(emitted[0].end_time, Duration::from_micros(72_500));
     assert!(emitted[0].audio.iter().all(|s| (*s - 0.8).abs() < 1e-6));
 
     assert_eq!(emitted[1].num_frames, TARGET_FRAMES);
     assert_eq!(emitted[1].start_time, Duration::from_millis(3));
-    assert_eq!(emitted[1].end_time, Duration::from_millis(3));
+    assert_eq!(emitted[1].end_time, Duration::from_millis(2_003));
     assert!(emitted[1].audio.iter().all(|s| (*s - 0.9).abs() < 1e-6));
 }
 
@@ -678,7 +674,7 @@ fn a_capture_gap_inside_a_window_is_recorded_and_carried_into_the_overlap() {
             missing: 16_000
         }]
     );
-    assert_eq!(next.start_time, Duration::from_millis(2_984 - 500 - 1_000));
+    assert_eq!(next.start_time, Duration::from_millis(3_016 - 500 - 1_000));
 }
 
 /// A gap that ends a window (the clock moved on with nothing buffered) is
@@ -699,4 +695,146 @@ fn a_gap_before_a_windows_first_audio_is_not_a_gap_inside_it() {
     let window = acc.flush().expect("the new generation's audio");
     assert_eq!(window.start_time, Duration::from_millis(10_000));
     assert!(window.capture_gaps.is_empty());
+}
+
+struct EnergyDetector;
+
+impl audio_graph_local_compute::vad::SpeechDetector for EnergyDetector {
+    fn probability(&mut self, frame: &[f32; 512]) -> Result<f32, String> {
+        Ok(if audio_graph_local_compute::vad::has_energy(frame) {
+            1.0
+        } else {
+            0.0
+        })
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn vad_pause_emits_exact_end_and_retains_one_second_preroll() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..40 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    for i in 40..50 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    for i in 50..59 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    let segment = acc
+        .feed(&chunk("mic", 512, 0.0, Some(59 * 32)))
+        .expect("pause ended");
+    assert_eq!(segment.start_time, Duration::from_millis(280));
+    assert_eq!(segment.end_time, Duration::from_millis(1920));
+    assert_eq!(segment.num_frames, 16_000 + 20 * 512);
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn vad_cuts_long_utterance_at_frame_boundary_before_maximum() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..30 {
+        assert!(
+            acc.feed(&chunk("mic", 512, i as f32 / 32.0 + 0.1, Some(i * 32)))
+                .is_none()
+        );
+    }
+    let segment = acc
+        .feed(&chunk("mic", 512, 0.9, Some(30 * 32)))
+        .expect("max reached");
+    assert_eq!(segment.num_frames, 31 * 512);
+    assert_eq!(segment.end_time, Duration::from_millis(992));
+    assert!(acc.feed(&chunk("mic", 512, 0.2, Some(31 * 32))).is_none());
+    let next = acc.flush().unwrap();
+    assert_eq!(next.start_time, Duration::from_millis(492));
+    assert_eq!(next.end_time, Duration::from_millis(1024));
+    assert_eq!(next.num_frames, OVERLAP_FRAMES + 512);
+    assert_eq!(
+        &next.audio[..OVERLAP_FRAMES],
+        &segment.audio[segment.num_frames - OVERLAP_FRAMES..]
+    );
+    assert_eq!(&next.audio[OVERLAP_FRAMES..], &[0.2; 512]);
+}
+
+struct ScriptedProbability;
+
+impl audio_graph_local_compute::vad::SpeechDetector for ScriptedProbability {
+    fn probability(&mut self, frame: &[f32; 512]) -> Result<f32, String> {
+        Ok(frame[0])
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[test]
+fn quiet_continuation_after_onset_is_not_discarded() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    let mut expected = vec![0.5; 512];
+    assert!(acc.feed(&chunk("mic", 512, 0.5, Some(0))).is_none());
+    for i in 1..=125 {
+        let probability = if i % 2 == 0 { 0.35 } else { 0.49 };
+        expected.extend([probability; 512]);
+        assert!(
+            acc.feed(&chunk("mic", 512, probability, Some(i * 32)))
+                .is_none()
+        );
+    }
+    let segment = acc
+        .flush()
+        .expect("four seconds of quiet speech must reach ASR");
+    assert_eq!(segment.audio, expected);
+    assert_eq!(segment.start_time, Duration::ZERO);
+    assert_eq!(segment.end_time, Duration::from_millis(126 * 32));
+}
+
+#[test]
+fn quiet_probabilities_alone_do_not_trigger_speech() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..125 {
+        assert!(acc.feed(&chunk("mic", 512, 0.49, Some(i * 32))).is_none());
+    }
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn missing_vad_keeps_fixed_windows() {
+    let dir = crate::storage_roots::test_root::process_root().join("missing-silero-vad");
+    let mut acc = AudioAccumulator::with_endpoint(vad_endpoint::VadEndpoint::load(&dir, 300, 15));
+    for i in 0..62 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    assert_eq!(
+        acc.feed(&chunk("mic", 512, 0.0, Some(62 * 32)))
+            .expect("fixed window")
+            .num_frames,
+        63 * 512
+    );
+}
+
+#[test]
+fn local_asr_drain_accepts_a_late_flush_after_idle_and_reads_until_disconnect() {
+    let (tx, rx) = crossbeam_channel::bounded(2);
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..250 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    let tail = acc.flush().expect("eight seconds pending at stop");
+    let mut sender = Some((tx, tail));
+    let segment = next_local_asr_segment(&rx, || {
+        // The producer hasn't closed at Stop yet: its final segment arrives
+        // after the receiver's first timeout.
+        let (tx, tail) = sender.take().expect("only one idle timeout before final");
+        tx.send(tail).unwrap();
+    })
+    .expect("pending final must be drained");
+    assert_eq!(segment.num_frames, 250 * 512);
+    assert_eq!(segment.end_time, Duration::from_secs(8));
+    assert!(next_local_asr_segment(&rx, || panic!("sender is closed")).is_none());
 }

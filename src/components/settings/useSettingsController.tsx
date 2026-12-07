@@ -3405,6 +3405,8 @@ export function useSettingsController() {
         selfDisplayName.trim() === "" ? null : selfDisplayName.trim(),
       asr_provider: asrProvider,
       whisper_model: whisperModel,
+      vad_min_silence_ms: settings?.vad_min_silence_ms,
+      vad_max_utterance_secs: settings?.vad_max_utterance_secs,
       llm_provider: llmProvider,
       openrouter_routing_policy: nextOpenRouterRoutingPolicy,
       llm_api_config: llmConfig,

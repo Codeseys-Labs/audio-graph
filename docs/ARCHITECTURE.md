@@ -705,6 +705,20 @@ remaining provenance fields are an accepted target, not fully implemented
 behavior; current processing must not be described as preserving all capture
 loss or source-clock truth.
 
+Local Whisper uses per-source Silero VAD endpointing when the optional model
+is manually downloaded via the model manager and `vad-silero` is compiled
+(included in `local-ml`). The model is not downloaded automatically. An energy
+gate avoids inference on silent frames and a bounded ring retains up to 1 s
+of preroll. Segments end after `vad_min_silence_ms` (default 300) or at the
+last 32 ms frame before `vad_max_utterance_secs` (default 15, bounded to
+1–60 s). Only cap cuts retain 0.5 s overlap. Without the model, Whisper keeps
+its approximately 2 s fixed windows with 0.5 s overlap. Live clustering
+(`diarization-clustering` builds only) skips windows without speech, using
+the energy gate alone when Silero is unavailable.
+Neither path sends VAD audio off-device. See the
+[Silero/tract compatibility probe](research/silero-tract-vad-2026-12-07.md)
+for the model pin, numerical parity, latency and resource measurements.
+
 > **Implementation note:** for the `Simple` and `Sortformer` backends,
 > diarization does **not** run on a dedicated thread in the live path.
 > `DiarizationWorker::run()` exists but the pipeline calls `process_input(...)`
