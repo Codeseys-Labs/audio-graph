@@ -689,11 +689,72 @@ pub enum OpenRouterRoutingSortPartition {
     None,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum OpenRouterPerformancePreference {
     P50(f64),
     Percentiles(OpenRouterPerformancePercentiles),
+}
+
+// Deserialize directly via a Visitor rather than `#[serde(untagged)]` buffering
+// so typed float fields inside `OpenRouterPerformancePercentiles` decode through
+// `deserialize_f64` (preserving YAML `.nan`/`.inf` for downstream validation).
+impl<'de> Deserialize<'de> for OpenRouterPerformancePreference {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PreferenceVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PreferenceVisitor {
+            type Value = OpenRouterPerformancePreference;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a numeric p50 threshold or a percentile map")
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OpenRouterPerformancePreference::P50(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OpenRouterPerformancePreference::P50(v as f64))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OpenRouterPerformancePreference::P50(v as f64))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                // `serde-saphyr`'s `deserialize_any` emits canonical YAML 1.2
+                // non-finite float spellings as strings. Map those exact tokens
+                // to non-finite `f64` values (including quoted spellings, which
+                // are likewise rejected downstream by `openrouter_routing_policy_is_finite`)
+                // so scalar and map forms produce identical non-finite diagnostics.
+                match v {
+                    ".nan" => Ok(OpenRouterPerformancePreference::P50(f64::NAN)),
+                    ".inf" => Ok(OpenRouterPerformancePreference::P50(f64::INFINITY)),
+                    "-.inf" => Ok(OpenRouterPerformancePreference::P50(f64::NEG_INFINITY)),
+                    _ => Err(E::invalid_type(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                OpenRouterPerformancePercentiles::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )
+                .map(OpenRouterPerformancePreference::Percentiles)
+            }
+        }
+
+        deserializer.deserialize_any(PreferenceVisitor)
+    }
 }
 
 impl OpenRouterPerformancePreference {
