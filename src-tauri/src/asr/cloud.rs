@@ -150,41 +150,15 @@ struct WhisperSegment {
 }
 
 /// Encode 16kHz mono f32 audio samples into a WAV byte buffer (PCM s16le).
-fn encode_wav(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let num_samples = samples.len();
-    let bytes_per_sample: u16 = 2;
-    let data_size = (num_samples * bytes_per_sample as usize) as u32;
-    let file_size = 36 + data_size;
-
-    let mut buf = Vec::with_capacity(44 + data_size as usize);
-
-    // RIFF header
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-
-    // fmt chunk
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes()); // chunk size
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    let byte_rate = sample_rate * channels as u32 * bytes_per_sample as u32;
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    let block_align = channels * bytes_per_sample;
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes()); // bits per sample
-
-    // data chunk
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_size.to_le_bytes());
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let i16_val = (clamped * 32767.0) as i16;
-        buf.extend_from_slice(&i16_val.to_le_bytes());
-    }
-
-    buf
+fn encode_wav(
+    samples: &[f32],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, crate::audio::wav_io::WavError> {
+    let pcm = samples
+        .iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16);
+    crate::audio::wav_io::encode_samples(pcm, sample_rate, channels)
 }
 
 /// Transcribe a speech segment using an OpenAI-compatible STT API.
@@ -213,7 +187,9 @@ pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
     let call_start = std::time::Instant::now();
     log::info!("Cloud ASR: starting transcription request");
 
-    let wav_bytes = encode_wav(&segment.audio, 16000, 1);
+    let wav_bytes = encode_wav(&segment.audio, 16000, 1).map_err(|_| {
+        super::asr_diagnostic(RuntimeErrorCode::RequestRejected, RuntimeTransport::Http)
+    })?;
 
     let url = format!(
         "{}/audio/transcriptions",
@@ -599,7 +575,7 @@ mod tests {
         let samples = [0.0_f32, 0.5, -0.5];
         let sample_rate = 16_000u32;
         let channels = 1u16;
-        let wav = encode_wav(&samples, sample_rate, channels);
+        let wav = encode_wav(&samples, sample_rate, channels).unwrap();
 
         // 44-byte header + 2 bytes per sample.
         assert_eq!(wav.len(), 44 + samples.len() * 2);
@@ -636,7 +612,7 @@ mod tests {
     fn encode_wav_clamps_and_scales_samples() {
         // Out-of-range samples must clamp to ±1.0 before scaling by 32767.
         let samples = [1.0_f32, -1.0, 2.0, -2.0, 0.0];
-        let wav = encode_wav(&samples, 16_000, 1);
+        let wav = encode_wav(&samples, 16_000, 1).unwrap();
 
         let pcm: Vec<i16> = wav[44..].chunks_exact(2).map(le_i16).collect();
         assert_eq!(pcm.len(), samples.len());
@@ -649,7 +625,7 @@ mod tests {
 
     #[test]
     fn encode_wav_empty_samples_is_just_the_header() {
-        let wav = encode_wav(&[], 16_000, 1);
+        let wav = encode_wav(&[], 16_000, 1).unwrap();
         assert_eq!(wav.len(), 44);
         assert_eq!(le_u32(&wav[40..44]), 0, "empty data chunk");
         assert_eq!(le_u32(&wav[4..8]), 36, "file_size = 36 + 0");
@@ -658,7 +634,7 @@ mod tests {
     #[test]
     fn encode_wav_stereo_byte_rate_and_block_align() {
         // Exercise the channels arithmetic with a 2-channel, 44.1kHz buffer.
-        let wav = encode_wav(&[0.0, 0.0], 44_100, 2);
+        let wav = encode_wav(&[0.0, 0.0], 44_100, 2).unwrap();
         assert_eq!(le_u32(&wav[24..28]), 44_100);
         assert_eq!(le_u16(&wav[22..24]), 2);
         // byte_rate = 44100 * 2 * 2

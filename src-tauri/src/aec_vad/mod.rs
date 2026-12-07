@@ -336,34 +336,14 @@ fn rate(pred: &[bool], truth: &[bool], hit: impl Fn(bool, bool) -> bool) -> f32 
 
 /// Render an f32 mono signal (in [-1.0, 1.0]) into a 16 kHz pcm_s16le WAV byte
 /// buffer with a canonical 44-byte header. No external WAV crate is used.
-pub fn encode_wav_pcm_s16le(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
-    let block_align = channels * (bits_per_sample / 8);
-    let data_len = (samples.len() * 2) as u32;
-    let riff_len = 36 + data_len;
-
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_len.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&bits_per_sample.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let v = (clamped * i16::MAX as f32).round() as i16;
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+pub fn encode_wav_pcm_s16le(
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<Vec<u8>, crate::audio::wav_io::WavError> {
+    let pcm = samples
+        .iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+    crate::audio::wav_io::encode_samples(pcm, sample_rate, 1)
 }
 
 /// Deterministic, seedable pseudo-random number generator (xorshift64*) so

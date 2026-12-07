@@ -4,7 +4,7 @@ use std::fmt;
 
 use audio_graph_ipc_contract::runtime_diagnostic::{
     RuntimeDiagnostic, RuntimeDiagnosticContext, RuntimeErrorCode as Code, RuntimeErrorDiagnostic,
-    RuntimeOperation, RuntimeSafeRecoveryAction as Action, RuntimeStatusClass, RuntimeTransport,
+    RuntimeOperation, RuntimeSafeRecoveryAction as Action, RuntimeTransport,
 };
 use reqwest::StatusCode;
 
@@ -585,10 +585,12 @@ pub(super) const fn diagnostic(code: Code, context: RuntimeDiagnosticContext) ->
     ))
 }
 
+#[cfg(feature = "provider-aws")]
 pub(super) const fn with_status(
     context: RuntimeDiagnosticContext,
     status: u16,
 ) -> RuntimeDiagnosticContext {
+    use audio_graph_ipc_contract::runtime_diagnostic::RuntimeStatusClass;
     match status {
         300..=399 => context.with_status_class(RuntimeStatusClass::Redirect),
         400..=499 => context.with_status_class(RuntimeStatusClass::ClientError),

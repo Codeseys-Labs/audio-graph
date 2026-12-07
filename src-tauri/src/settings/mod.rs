@@ -2018,19 +2018,25 @@ fn config_codec() -> &'static SerdeConfigCodec {
 
 impl ConfigCodec for SerdeConfigCodec {
     fn parse_config_yaml(&self, contents: &str) -> Result<AppSettings, String> {
-        serde_yaml::from_str::<AppSettings>(contents)
-            .map_err(|e| format!("Failed to parse config.yaml: {}", e))
+        let input = contents.as_bytes();
+        let invalid = |()| "Failed to parse config.yaml".to_string();
+        let settings = crate::config_yaml::parse(input).map_err(invalid)?;
+        crate::config_yaml::validate_collections(input, || {
+            serde_json::to_value(redacted_settings(&settings))
+        })
+        .map_err(invalid)?;
+        Ok(settings)
     }
 
     fn parse_legacy_json(&self, contents: &str) -> Result<AppSettings, String> {
         serde_json::from_str::<AppSettings>(contents)
-            .map_err(|e| format!("Failed to parse legacy settings.json: {}", e))
+            .map_err(|_| "Failed to parse legacy settings.json".to_string())
     }
 
     fn serialize_config_yaml(&self, settings: &AppSettings) -> Result<String, String> {
         let settings_for_disk = redacted_settings(settings);
-        serde_yaml::to_string(&settings_for_disk)
-            .map_err(|e| format!("Failed to serialize settings: {}", e))
+        serde_saphyr::to_string(&settings_for_disk)
+            .map_err(|_| "Failed to serialize settings".to_string())
     }
 }
 
@@ -2636,27 +2642,6 @@ mod tests {
             debug.contains("<present>"),
             "debug output should show redacted presence: {debug}"
         );
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    struct SaphyrCandidateConfigCodec;
-
-    impl ConfigCodec for SaphyrCandidateConfigCodec {
-        fn parse_config_yaml(&self, contents: &str) -> Result<AppSettings, String> {
-            serde_saphyr::from_str::<AppSettings>(contents)
-                .map_err(|e| format!("Failed to parse config.yaml with serde-saphyr: {}", e))
-        }
-
-        fn parse_legacy_json(&self, contents: &str) -> Result<AppSettings, String> {
-            serde_json::from_str::<AppSettings>(contents)
-                .map_err(|e| format!("Failed to parse legacy settings.json: {}", e))
-        }
-
-        fn serialize_config_yaml(&self, settings: &AppSettings) -> Result<String, String> {
-            let settings_for_disk = redacted_settings(settings);
-            serde_saphyr::to_string(&settings_for_disk)
-                .map_err(|e| format!("Failed to serialize settings with serde-saphyr: {}", e))
-        }
     }
 
     fn redacted_json_value(settings: &AppSettings) -> serde_json::Value {
@@ -4026,11 +4011,6 @@ mod tests {
                 "known-schema writeback should normalize comments, anchors, merge keys, aliases, and unknown fields: {rewritten}"
             );
         }
-
-        let candidate = SaphyrCandidateConfigCodec
-            .parse_config_yaml(fixture)
-            .expect("serde-saphyr candidate parses the accepted edge fixture");
-        assert_semantically_equal_settings(&parsed, &candidate);
     }
 
     #[test]
@@ -4038,7 +4018,7 @@ mod tests {
         let fixture = include_str!("../../fixtures/settings/tagged-config.yaml");
         let parsed = config_codec()
             .parse_config_yaml(fixture)
-            .expect("serde_yaml accepts explicit tags on compatible scalar values");
+            .expect("compatible tagged scalar");
 
         assert_eq!(parsed.demo_mode, Some(false));
         let rewritten = config_codec()
@@ -4048,11 +4028,6 @@ mod tests {
             !rewritten.contains("!audio-graph/tagged"),
             "known-schema writeback should not preserve explicit tags: {rewritten}"
         );
-
-        let candidate = SaphyrCandidateConfigCodec
-            .parse_config_yaml(fixture)
-            .expect("serde-saphyr candidate matches tagged scalar acceptance");
-        assert_semantically_equal_settings(&parsed, &candidate);
     }
 
     #[test]
@@ -4090,10 +4065,7 @@ mod tests {
             .expect_err("unknown enum provider type must fail");
 
         assert!(err.contains("Failed to parse config.yaml"));
-        assert!(
-            err.contains("future_provider"),
-            "error should keep the unknown non-secret provider id visible: {err}"
-        );
+        assert!(!err.contains("future_provider"));
     }
 
     #[test]
@@ -4108,88 +4080,39 @@ mod tests {
                 include_str!("../../fixtures/settings/multi-document-config.yaml"),
             ),
         ] {
-            let current = config_codec().parse_config_yaml(fixture);
-            assert!(
-                current.is_err(),
-                "serde_yaml oracle should reject {name} fixture"
-            );
-
-            let candidate = SaphyrCandidateConfigCodec.parse_config_yaml(fixture);
-            assert!(
-                candidate.is_err(),
-                "serde-saphyr candidate should match serde_yaml rejection for {name}; any future delta must be documented before parser migration"
-            );
+            assert!(config_codec().parse_config_yaml(fixture).is_err(), "{name}");
         }
     }
 
     #[test]
-    fn config_codec_documents_saphyr_yaml11_boolean_delta() {
-        let fixture = include_str!("../../fixtures/settings/yaml11-boolean-config.yaml");
-        let current = config_codec().parse_config_yaml(fixture);
-        assert!(
-            current.is_err(),
-            "serde_yaml oracle currently rejects YAML 1.1 boolean spellings"
-        );
-
-        let candidate = SaphyrCandidateConfigCodec
-            .parse_config_yaml(fixture)
-            .expect("serde-saphyr accepts YAML 1.1 boolean spellings");
-        assert_eq!(candidate.file_logging, Some(true));
-        assert!(!candidate.speak_aloud);
-        assert!(candidate.streaming_prefill);
-    }
-
-    #[test]
-    fn config_codec_candidate_matches_serde_yaml_fixture_semantics() {
-        let current = include_str!("../../fixtures/settings/current-config.yaml");
-        let unknown_fields = include_str!("../../fixtures/settings/unknown-fields-config.yaml");
-        let edge_compatible = include_str!("../../fixtures/settings/edge-compatible-config.yaml");
-        let tagged = include_str!("../../fixtures/settings/tagged-config.yaml");
-
-        for fixture in [current, unknown_fields, edge_compatible, tagged, "{}"] {
-            let serde_yaml_settings = config_codec()
-                .parse_config_yaml(fixture)
-                .expect("serde_yaml fixture parse");
-            let candidate_settings = SaphyrCandidateConfigCodec
-                .parse_config_yaml(fixture)
-                .expect("serde-saphyr fixture parse");
-
-            assert_semantically_equal_settings(&serde_yaml_settings, &candidate_settings);
-        }
-
-        let legacy = include_str!("../../fixtures/settings/legacy-settings.json");
-        let serde_yaml_legacy = config_codec()
-            .parse_legacy_json(legacy)
-            .expect("serde_json legacy parse");
-        let candidate_legacy = SaphyrCandidateConfigCodec
-            .parse_legacy_json(legacy)
-            .expect("candidate legacy parse");
-        assert_semantically_equal_settings(&serde_yaml_legacy, &candidate_legacy);
-    }
-
-    #[test]
-    fn config_codec_candidate_rejects_same_breaking_fixtures() {
-        for fixture in [
-            include_str!("../../fixtures/settings/corrupt-config.yaml"),
-            include_str!("../../fixtures/settings/unknown-provider-config.yaml"),
-            include_str!("../../fixtures/settings/duplicate-key-config.yaml"),
-            include_str!("../../fixtures/settings/multi-document-config.yaml"),
+    fn config_codec_preserves_empty_null_and_boolean_semantics() {
+        for text in [
+            "",
+            "  \n",
+            "# comment\n",
+            "--- # comment\n",
+            "audio_settings:",
         ] {
-            assert!(
-                config_codec().parse_config_yaml(fixture).is_err(),
-                "current codec must reject breaking fixture"
+            let parsed = config_codec().parse_config_yaml(text).unwrap();
+            assert_semantically_equal_settings(
+                &parsed,
+                &config_codec().parse_config_yaml("{}").unwrap(),
             );
-            assert!(
-                SaphyrCandidateConfigCodec
-                    .parse_config_yaml(fixture)
-                    .is_err(),
-                "candidate codec must reject breaking fixture"
-            );
+        }
+        for text in [
+            "null",
+            "~ # comment",
+            "--- !!null ''",
+            "audio_settings: null",
+            "fallback: &unset ~\nlocal_compute: *unset",
+            include_str!("../../fixtures/settings/yaml11-boolean-config.yaml"),
+        ] {
+            assert!(config_codec().parse_config_yaml(text).is_err());
         }
     }
 
     #[test]
-    fn config_codec_candidate_writeback_is_redacted_and_current_readable() {
+    fn config_codec_writeback_is_redacted_and_readable() {
         let settings = AppSettings {
             asr_provider: AsrProvider::Api {
                 endpoint: "https://api.groq.com/openai/v1".into(),
@@ -4229,23 +4152,10 @@ mod tests {
         let current_yaml = config_codec()
             .serialize_config_yaml(&settings)
             .expect("current codec serializes");
-        let candidate_yaml = SaphyrCandidateConfigCodec
-            .serialize_config_yaml(&settings)
-            .expect("candidate codec serializes");
-
         assert_yaml_has_no_inline_secrets(&current_yaml, &secrets);
-        assert_yaml_has_no_inline_secrets(&candidate_yaml, &secrets);
-
-        let current_from_candidate = config_codec()
-            .parse_config_yaml(&candidate_yaml)
-            .expect("current codec parses candidate writeback");
-        let candidate_from_current = SaphyrCandidateConfigCodec
-            .parse_config_yaml(&current_yaml)
-            .expect("candidate codec parses current writeback");
-
-        assert!(!has_inline_credentials(&current_from_candidate));
-        assert!(!has_inline_credentials(&candidate_from_current));
-        assert_semantically_equal_settings(&current_from_candidate, &candidate_from_current);
+        let reread = config_codec().parse_config_yaml(&current_yaml).unwrap();
+        assert!(!has_inline_credentials(&reread));
+        assert_semantically_equal_settings(&reread, &settings);
     }
 
     #[test]

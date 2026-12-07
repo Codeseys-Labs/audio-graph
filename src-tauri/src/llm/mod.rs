@@ -19,6 +19,7 @@
 
 pub(crate) mod admission;
 pub mod api_client;
+#[cfg(feature = "provider-aws")]
 pub mod bedrock;
 pub mod engine;
 pub mod executor;

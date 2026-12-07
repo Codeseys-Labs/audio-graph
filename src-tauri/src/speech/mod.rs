@@ -1055,6 +1055,7 @@ impl AsrReconnectStatus {
         });
     }
 
+    #[cfg(feature = "provider-aws")]
     fn handle_aws_status(
         &mut self,
         status: &crate::status::StatusAuthority,
@@ -6518,6 +6519,21 @@ pub(crate) fn run_speech_processor(
         return;
     }
 
+    #[cfg(not(feature = "provider-aws"))]
+    if matches!(asr_provider, AsrProvider::AwsTranscribe { .. }) {
+        set_asr_status(
+            &shared.pipeline_status,
+            StageStatus::Error {
+                diagnostic: crate::asr::asr_diagnostic(
+                    RuntimeErrorCode::Unsupported,
+                    RuntimeTransport::Sdk,
+                ),
+            },
+        );
+        return;
+    }
+
+    #[cfg(feature = "provider-aws")]
     if let AsrProvider::AwsTranscribe {
         ref region,
         ref language_code,
@@ -10302,6 +10318,7 @@ fn run_openai_realtime_event_receiver(
 // AWS Transcribe streaming speech processor
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "provider-aws")]
 pub(crate) fn run_aws_transcribe_speech_processor(
     channels: SpeechChannels,
     shared: SpeechShared,
@@ -16732,6 +16749,7 @@ mod tests_status {
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn streaming_receivers_preserve_status_and_terminal_errors_during_reconnect() {
         use crate::asr::assemblyai::AssemblyAIEvent;
+        #[cfg(feature = "provider-aws")]
         use crate::asr::aws_transcribe::AwsTranscribeStatus;
         use crate::asr::openai_realtime::OpenAiRealtimeEvent;
         use crate::asr::soniox::SonioxEvent;
@@ -16879,46 +16897,50 @@ mod tests_status {
             &diagnostic,
         );
 
-        let status = &app.status;
-        let asr = || status.snapshot().stages().asr.clone();
-        set_asr_status(
-            status,
-            StageStatus::Running {
-                processed_count: 17,
-            },
-        );
-        let mut reconnect_status = AsrReconnectStatus::default();
-        let attempt = AwsTranscribeStatus::Reconnecting {
-            attempt: 3,
-            backoff_secs: 10,
-            reason: AsrReconnectReason::SessionRollover,
-        };
-        reconnect_status.handle_aws_status(status, attempt.clone(), 17);
-        assert!(matches!(
-            asr(),
-            StageStatus::Reconnecting {
+        #[cfg(feature = "provider-aws")]
+        {
+            let status = &app.status;
+            let asr = || status.snapshot().stages().asr.clone();
+            set_asr_status(
+                status,
+                StageStatus::Running {
+                    processed_count: 17,
+                },
+            );
+            let mut reconnect_status = AsrReconnectStatus::default();
+            let attempt = AwsTranscribeStatus::Reconnecting {
+                attempt: 3,
+                backoff_secs: 10,
                 reason: AsrReconnectReason::SessionRollover,
-                retry_delay: RuntimeRetryDelayBucket::Medium
-            }
-        ));
-        reconnect_status.handle_aws_status(status, AwsTranscribeStatus::Reconnected, 19);
-        assert!(matches!(
-            asr(),
-            StageStatus::Running {
-                processed_count: 19
-            }
-        ));
-        reconnect_status.handle_aws_status(status, attempt.clone(), 19);
-        set_asr_status(
-            status,
-            StageStatus::Error {
-                diagnostic: diagnostic.clone(),
-            },
-        );
-        reconnect_status.handle_aws_status(status, attempt, 19);
-        reconnect_status.handle_aws_status(status, AwsTranscribeStatus::Reconnected, 19);
-        assert!(matches!(asr(), StageStatus::Error { diagnostic: actual } if actual == diagnostic));
-
+            };
+            reconnect_status.handle_aws_status(status, attempt.clone(), 17);
+            assert!(matches!(
+                asr(),
+                StageStatus::Reconnecting {
+                    reason: AsrReconnectReason::SessionRollover,
+                    retry_delay: RuntimeRetryDelayBucket::Medium
+                }
+            ));
+            reconnect_status.handle_aws_status(status, AwsTranscribeStatus::Reconnected, 19);
+            assert!(matches!(
+                asr(),
+                StageStatus::Running {
+                    processed_count: 19
+                }
+            ));
+            reconnect_status.handle_aws_status(status, attempt.clone(), 19);
+            set_asr_status(
+                status,
+                StageStatus::Error {
+                    diagnostic: diagnostic.clone(),
+                },
+            );
+            reconnect_status.handle_aws_status(status, attempt, 19);
+            reconnect_status.handle_aws_status(status, AwsTranscribeStatus::Reconnected, 19);
+            assert!(
+                matches!(asr(), StageStatus::Error { diagnostic: actual } if actual == diagnostic)
+            );
+        }
         drain_app_writers(&app);
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
@@ -16946,6 +16968,7 @@ mod tests_status {
     }
 
     #[test]
+    #[cfg(feature = "provider-aws")]
     fn aws_error_payload_uses_only_the_closed_diagnostic_display() {
         let source = "provider native prose response body /private/session/path request-id-canary audio_len=7919";
         let diagnostic = internal_transcription_diagnostic(RuntimeTransport::Sdk).into();

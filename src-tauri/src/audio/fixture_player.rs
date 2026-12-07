@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn read_fixture_wav_decodes_a_valid_mono_file() {
-        let bytes = wav_io::encode(&[0, 100, -100, 200], 16_000, 1);
+        let bytes = wav_io::encode(&[0, 100, -100, 200], 16_000, 1).unwrap();
         let path = write_temp_wav("valid-mono", &bytes);
         let decoded = read_fixture_wav(&path).expect("valid mono WAV must decode");
         assert_eq!(decoded.sample_rate, 16_000);
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn read_fixture_wav_rejects_stereo_fixtures() {
-        let bytes = wav_io::encode(&[0, 0, 1, 1], 16_000, 2);
+        let bytes = wav_io::encode(&[0, 0, 1, 1], 16_000, 2).unwrap();
         let path = write_temp_wav("stereo", &bytes);
         let error = read_fixture_wav(&path).expect_err("stereo fixture must be rejected");
         assert!(matches!(error, PlayerError::NotMono { channels: 2, .. }));

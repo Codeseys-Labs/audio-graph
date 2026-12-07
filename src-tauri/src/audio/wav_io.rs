@@ -1,12 +1,4 @@
-//! Minimal WAV PCM16 reader/writer for CI audio fixtures.
-//!
-//! No `hound` (or other WAV crate) dependency is added for this: the repo's
-//! Cargo.toml intentionally holds the dependency line for CI-only fixture
-//! tooling, and every WAV this repo checks in already uses the same simple
-//! layout — RIFF/WAVE preamble, one 16-byte `fmt ` chunk, one `data` chunk,
-//! no extensible-fmt, no extra chunks (`source_separation_fixtures.rs` and
-//! `aec_vad_fixtures.rs` hand-parse this exact layout for validation; this
-//! module is the write side plus a shared, error-typed read side).
+//! PCM16 RIFF/WAVE I/O for provider audio and test fixtures.
 //!
 //! ## Header layout (44 bytes total)
 //!
@@ -26,8 +18,6 @@
 //! | 36     | 4    | `"data"`                                  |
 //! | 40     | 4    | data chunk size (LE u32)                  |
 //! | 44     | ...  | interleaved signed 16-bit LE PCM samples  |
-
-use std::io::{self, Write};
 
 /// Length of the canonical header this module reads/writes (see module docs).
 pub const CANONICAL_HEADER_LEN: usize = 44;
@@ -66,6 +56,12 @@ impl WavPcm16 {
 /// audio.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WavError {
+    #[error("zero or unrepresentable WAV sample rate or channel count")]
+    InvalidFormat,
+    #[error("WAV exceeds RIFF size limits")]
+    TooLarge,
+    #[error("inconsistent WAV header")]
+    InvalidHeader,
     #[error("WAV data too short for a header: {0} byte(s), need >= {CANONICAL_HEADER_LEN}")]
     TooShort(usize),
     #[error("missing 'RIFF' tag at offset 0")]
@@ -91,39 +87,61 @@ pub enum WavError {
 /// Encode interleaved signed 16-bit PCM as a canonical 44-byte-header WAV
 /// file. Pure and deterministic: identical `(samples, sample_rate,
 /// channels)` always produces identical bytes.
-pub fn encode(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
-    const BITS_PER_SAMPLE: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * u32::from(BITS_PER_SAMPLE / 8);
-    let block_align = channels * (BITS_PER_SAMPLE / 8);
-    let data_len = (samples.len() * 2) as u32;
-    let riff_len = 36 + data_len;
-
-    let mut out = io::Cursor::new(Vec::with_capacity(CANONICAL_HEADER_LEN + samples.len() * 2));
-    write_all_infallible(&mut out, b"RIFF");
-    write_all_infallible(&mut out, &riff_len.to_le_bytes());
-    write_all_infallible(&mut out, b"WAVE");
-    write_all_infallible(&mut out, b"fmt ");
-    write_all_infallible(&mut out, &16u32.to_le_bytes());
-    write_all_infallible(&mut out, &1u16.to_le_bytes()); // PCM
-    write_all_infallible(&mut out, &channels.to_le_bytes());
-    write_all_infallible(&mut out, &sample_rate.to_le_bytes());
-    write_all_infallible(&mut out, &byte_rate.to_le_bytes());
-    write_all_infallible(&mut out, &block_align.to_le_bytes());
-    write_all_infallible(&mut out, &BITS_PER_SAMPLE.to_le_bytes());
-    write_all_infallible(&mut out, b"data");
-    write_all_infallible(&mut out, &data_len.to_le_bytes());
-    for &sample in samples {
-        write_all_infallible(&mut out, &sample.to_le_bytes());
-    }
-    out.into_inner()
+pub fn encode(samples: &[i16], sample_rate: u32, channels: u16) -> Result<Vec<u8>, WavError> {
+    encode_samples(samples.iter().copied(), sample_rate, channels)
 }
 
-/// `Cursor<Vec<u8>>` writes never fail (no OS handle, no capacity limit
-/// worth handling); centralising the `expect` keeps `encode` free of `?`
-/// noise while still routing every write through `std::io::Write`.
-fn write_all_infallible(out: &mut io::Cursor<Vec<u8>>, buf: &[u8]) {
-    out.write_all(buf)
-        .expect("writes into an in-memory Vec<u8> cursor cannot fail");
+/// Write interleaved samples without allocating a second PCM buffer. Callers
+/// converting floating-point audio retain their existing quantization rules.
+pub(crate) fn encode_samples(
+    samples: impl ExactSizeIterator<Item = i16>,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, WavError> {
+    let (block_align, byte_rate) = format_rates(sample_rate, channels)?;
+    let data_len = u32::try_from(samples.len())
+        .ok()
+        .and_then(|n| n.checked_mul(2))
+        .ok_or(WavError::TooLarge)?;
+    if !data_len.is_multiple_of(u32::from(block_align)) {
+        return Err(WavError::UnalignedDataChunk(data_len, channels));
+    }
+    let riff_len = data_len.checked_add(36).ok_or(WavError::TooLarge)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(
+        CANONICAL_HEADER_LEN
+            .checked_add(data_len as usize)
+            .ok_or(WavError::TooLarge)?,
+    )
+    .map_err(|_| WavError::TooLarge)?;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn format_rates(sample_rate: u32, channels: u16) -> Result<(u16, u32), WavError> {
+    let align = channels
+        .checked_mul(2)
+        .filter(|n| *n > 0)
+        .ok_or(WavError::InvalidFormat)?;
+    let rate = sample_rate
+        .checked_mul(u32::from(align))
+        .filter(|n| *n > 0)
+        .ok_or(WavError::InvalidFormat)?;
+    Ok((align, rate))
 }
 
 /// Decode a canonical WAV byte buffer into interleaved 16-bit PCM. Chunks
@@ -140,11 +158,18 @@ pub fn decode(bytes: &[u8]) -> Result<WavPcm16, WavError> {
         return Err(WavError::MissingWave);
     }
 
+    if u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize != bytes.len() - 8 {
+        return Err(WavError::InvalidHeader);
+    }
+
     let mut offset = 12usize;
     let mut fmt: Option<(u16, u16, u32, u16)> = None; // (format_tag, channels, sample_rate, bits_per_sample)
     let mut data: Option<(usize, usize)> = None; // (start, len)
 
-    while offset + 8 <= bytes.len() {
+    while offset < bytes.len() {
+        if bytes.len() - offset < 8 {
+            return Err(WavError::TruncatedChunk(offset));
+        }
         let chunk_id = &bytes[offset..offset + 4];
         let chunk_size = u32::from_le_bytes(
             bytes[offset + 4..offset + 8]
@@ -183,14 +208,31 @@ pub fn decode(bytes: &[u8]) -> Result<WavPcm16, WavError> {
                     .try_into()
                     .expect("2-byte slice"),
             );
+            if fmt.is_some() {
+                return Err(WavError::InvalidHeader);
+            }
+            if format_tag == 1 && bits_per_sample == 16 {
+                let (align, rate) = format_rates(sample_rate, channels)?;
+                if bytes[chunk_start + 8..chunk_start + 12] != rate.to_le_bytes()
+                    || bytes[chunk_start + 12..chunk_start + 14] != align.to_le_bytes()
+                {
+                    return Err(WavError::InvalidHeader);
+                }
+            }
             fmt = Some((format_tag, channels, sample_rate, bits_per_sample));
         } else if chunk_id == b"data" {
+            if data.is_some() {
+                return Err(WavError::InvalidHeader);
+            }
             data = Some((chunk_start, chunk_size));
         }
 
         // WAV chunks are word-aligned: an odd-sized chunk is followed by one
         // pad byte that is not part of the chunk.
-        offset = chunk_end + (chunk_size % 2);
+        offset = chunk_end
+            .checked_add(chunk_size % 2)
+            .filter(|n| *n <= bytes.len())
+            .ok_or(WavError::TruncatedChunk(offset))?;
     }
 
     let (format_tag, channels, sample_rate, bits_per_sample) =
@@ -226,7 +268,7 @@ mod tests {
     #[test]
     fn encode_decode_round_trips_mono() {
         let samples: Vec<i16> = vec![0, 100, -100, i16::MAX, i16::MIN, 42];
-        let bytes = encode(&samples, 16_000, 1);
+        let bytes = encode(&samples, 16_000, 1).unwrap();
         assert_eq!(bytes.len(), CANONICAL_HEADER_LEN + samples.len() * 2);
         let decoded = decode(&bytes).expect("decode must succeed");
         assert_eq!(decoded.sample_rate, 16_000);
@@ -238,7 +280,7 @@ mod tests {
     #[test]
     fn encode_decode_round_trips_stereo_interleaved() {
         let samples: Vec<i16> = vec![1, -1, 2, -2, 3, -3];
-        let bytes = encode(&samples, 48_000, 2);
+        let bytes = encode(&samples, 48_000, 2).unwrap();
         let decoded = decode(&bytes).expect("decode must succeed");
         assert_eq!(decoded.channels, 2);
         assert_eq!(decoded.frame_count(), 3);
@@ -248,8 +290,8 @@ mod tests {
     #[test]
     fn encode_is_byte_identical_across_calls() {
         let samples: Vec<i16> = (0..1000).map(|i| (i % 200) as i16).collect();
-        let first = encode(&samples, 16_000, 1);
-        let second = encode(&samples, 16_000, 1);
+        let first = encode(&samples, 16_000, 1).unwrap();
+        let second = encode(&samples, 16_000, 1).unwrap();
         assert_eq!(
             first, second,
             "encoding the same input twice must be byte-identical"
@@ -258,7 +300,7 @@ mod tests {
 
     #[test]
     fn empty_samples_encode_to_header_only() {
-        let bytes = encode(&[], 16_000, 1);
+        let bytes = encode(&[], 16_000, 1).unwrap();
         assert_eq!(bytes.len(), CANONICAL_HEADER_LEN);
         let decoded = decode(&bytes).expect("decode must succeed");
         assert!(decoded.samples.is_empty());
@@ -268,9 +310,24 @@ mod tests {
     #[test]
     fn duration_ms_matches_frame_count_and_rate() {
         let samples = vec![0i16; 16_000 * 2]; // 2 seconds @ 16 kHz mono
-        let bytes = encode(&samples, 16_000, 1);
+        let bytes = encode(&samples, 16_000, 1).unwrap();
         let decoded = decode(&bytes).expect("decode must succeed");
         assert_eq!(decoded.duration_ms(), 2_000);
+    }
+
+    #[test]
+    fn rejects_invalid_rates_frames_and_riff_overflow() {
+        assert_eq!(encode(&[], 0, 1), Err(WavError::InvalidFormat));
+        assert_eq!(encode(&[], u32::MAX, 2), Err(WavError::InvalidFormat));
+        assert_eq!(encode(&[], 16000, 0), Err(WavError::InvalidFormat));
+        assert_eq!(
+            encode(&[1], 16000, 2),
+            Err(WavError::UnalignedDataChunk(2, 2))
+        );
+        assert_eq!(
+            encode_samples((0..u32::MAX).map(|_| 0), 16000, 1),
+            Err(WavError::TooLarge)
+        );
     }
 
     #[test]
@@ -280,21 +337,21 @@ mod tests {
 
     #[test]
     fn decode_rejects_bad_riff_tag() {
-        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1);
+        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1).unwrap();
         bytes[0] = b'X';
         assert_eq!(decode(&bytes), Err(WavError::MissingRiff));
     }
 
     #[test]
     fn decode_rejects_bad_wave_tag() {
-        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1);
+        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1).unwrap();
         bytes[8] = b'X';
         assert_eq!(decode(&bytes), Err(WavError::MissingWave));
     }
 
     #[test]
     fn decode_rejects_non_pcm_format_tag() {
-        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1);
+        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1).unwrap();
         // Offset 20..22 is the format tag; 3 = IEEE float, not PCM.
         bytes[20] = 3;
         bytes[21] = 0;
@@ -303,7 +360,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_non_16_bit_depth() {
-        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1);
+        let mut bytes = encode(&[0i16, 1, 2], 16_000, 1).unwrap();
         // Offset 34..36 is bits-per-sample; claim 8-bit.
         bytes[34] = 8;
         bytes[35] = 0;
@@ -312,7 +369,7 @@ mod tests {
 
     #[test]
     fn decode_rejects_truncated_data_chunk() {
-        let mut bytes = encode(&[0i16, 1, 2, 3], 16_000, 1);
+        let mut bytes = encode(&[0i16, 1, 2, 3], 16_000, 1).unwrap();
         // Claim the data chunk is far larger than the buffer actually is.
         let data_len_offset = CANONICAL_HEADER_LEN - 4;
         bytes[data_len_offset..data_len_offset + 4].copy_from_slice(&9_999u32.to_le_bytes());
@@ -322,10 +379,10 @@ mod tests {
     #[test]
     fn decode_rejects_unaligned_data_chunk_for_channel_count() {
         // 3 bytes of PCM16 stereo data cannot be a whole number of 4-byte frames.
-        let mut bytes = encode(&[0i16, 1], 16_000, 2);
+        let mut bytes = encode(&[0i16, 1], 16_000, 2).unwrap();
         let data_len_offset = CANONICAL_HEADER_LEN - 4;
         bytes[data_len_offset..data_len_offset + 4].copy_from_slice(&3u32.to_le_bytes());
-        bytes.truncate(CANONICAL_HEADER_LEN + 3);
+        bytes[4..8].copy_from_slice(&40u32.to_le_bytes());
         assert_eq!(decode(&bytes), Err(WavError::UnalignedDataChunk(3, 2)));
     }
 }
