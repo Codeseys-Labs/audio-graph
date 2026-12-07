@@ -489,6 +489,23 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
     ).toBe(true);
   });
 
+  it("keeps the native semantic embedding route local and deferred", () => {
+    const provider = GENERATED_PROVIDER_REGISTRY.find(
+      (item) => item.id === "embedding.local_onnx",
+    );
+    expect(provider).toMatchObject({
+      stage: "embeddings",
+      transport: "local",
+      required_features: ["embed-onnx"],
+      ui_selectable: false,
+      privacy: {
+        data_boundary: "local_only",
+        data_leaves_device: false,
+        data_classes_sent: [],
+      },
+    });
+  });
+
   it("captures provider-specific wire audio formats", () => {
     const providersById = new Map(
       GENERATED_PROVIDER_REGISTRY.map((provider) => [provider.id, provider]),

@@ -5,14 +5,22 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmbeddingRouteKind {
+    LocalOnnx,
     OllamaLoopback,
     VllmLoopback,
     OpenAiCompatible,
 }
 
 impl EmbeddingRouteKind {
+    pub const fn transport(self) -> RuntimeTransport {
+        match self {
+            Self::LocalOnnx => RuntimeTransport::Native,
+            _ => RuntimeTransport::Http,
+        }
+    }
     pub const fn egress(self) -> EgressBoundary {
         match self {
+            Self::LocalOnnx => EgressBoundary::LocalInProcess,
             Self::OllamaLoopback | Self::VllmLoopback => EgressBoundary::LoopbackEndpoint,
             Self::OpenAiCompatible => EgressBoundary::Cloud,
         }
@@ -27,6 +35,11 @@ pub struct EmbeddingRoute {
 }
 
 pub const EMBEDDING_ROUTES: &[EmbeddingRoute] = &[
+    EmbeddingRoute {
+        id: RouteId("route.embedding.local_onnx"),
+        provider_id: ProviderId("embedding.local_onnx"),
+        kind: EmbeddingRouteKind::LocalOnnx,
+    },
     EmbeddingRoute {
         id: RouteId("route.embedding.ollama_loopback"),
         provider_id: ProviderId("embedding.ollama_loopback"),
@@ -67,9 +80,14 @@ pub struct ResolvedEmbeddingRoute {
 /// BYOK cloud.
 fn admits(route: &EmbeddingRoute, scope: EmbeddingScope, privacy: PrivacyMode) -> bool {
     let egress = route.kind.egress();
-    !(scope == EmbeddingScope::UserWorld && egress != EgressBoundary::LocalInProcess)
+    if egress == EgressBoundary::LocalInProcess {
+        // Disabling cloud transfers does not disable in-process inference.
+        // OrgSync is a separate promotion stage, not an embedding route.
+        return privacy != PrivacyMode::OrgSync;
+    }
+    scope != EmbeddingScope::UserWorld
         && matches!(privacy, PrivacyMode::ByokCloud | PrivacyMode::LocalOnly)
-        && !(egress == EgressBoundary::Cloud && privacy != PrivacyMode::ByokCloud)
+        && (egress != EgressBoundary::Cloud || privacy == PrivacyMode::ByokCloud)
 }
 
 pub fn resolve_route(
@@ -85,7 +103,7 @@ pub fn resolve_route(
     if !endpoint_opt_in || !admits(route, scope, privacy) {
         return Err(diagnostic(
             RuntimeErrorCode::PolicyBlocked,
-            RuntimeTransport::Http,
+            route.kind.transport(),
         ));
     }
     Ok(ResolvedEmbeddingRoute { route })
@@ -113,7 +131,7 @@ impl ResolvedEmbeddingRoute {
         if !admits(self.route, scope, privacy) {
             return Err(diagnostic(
                 RuntimeErrorCode::PolicyBlocked,
-                RuntimeTransport::Http,
+                self.route.kind.transport(),
             ));
         }
         authorize_dispatch(DispatchAdmission {
@@ -124,7 +142,7 @@ impl ResolvedEmbeddingRoute {
             privacy_mode: privacy,
             egress_policy: policy,
             operation: RuntimeOperation::EmbeddingGeneration,
-            transport: RuntimeTransport::Http,
+            transport: self.route.kind.transport(),
             data_classes,
         })
     }
@@ -149,23 +167,35 @@ mod tests {
     #[test]
     fn named_routes_are_deferred_and_user_world_rejects_every_network_route() {
         let mut names = HashSet::new();
+        let user_world: Vec<_> = EMBEDDING_ROUTES
+            .iter()
+            .filter(|route| admits(route, EmbeddingScope::UserWorld, PrivacyMode::LocalOnly))
+            .map(|route| route.id.0)
+            .collect();
+        assert_eq!(user_world, ["route.embedding.local_onnx"]);
         for route in EMBEDDING_ROUTES {
+            let local = route.kind.egress() == EgressBoundary::LocalInProcess;
             assert!(names.insert(route.id));
             let descriptor = descriptor_by_id(route.provider_id.0);
             assert_eq!(descriptor.stage, ProviderStage::Embeddings);
             assert_eq!(
                 descriptor.privacy.data_boundary,
-                ProviderDataBoundary::UserConfiguredEndpoint
+                if local {
+                    ProviderDataBoundary::LocalOnly
+                } else {
+                    ProviderDataBoundary::UserConfiguredEndpoint
+                }
             );
             assert!(!descriptor.ui_selectable);
-            assert!(
+            assert_eq!(
                 resolve_route(
                     route.id.0,
                     EmbeddingScope::UserWorld,
                     PrivacyMode::ByokCloud,
                     true
                 )
-                .is_err()
+                .is_ok(),
+                local
             );
             assert!(
                 resolve_route(
@@ -176,14 +206,15 @@ mod tests {
                 )
                 .is_err()
             );
-            assert!(
+            assert_eq!(
                 resolve_route(
                     route.id.0,
                     EmbeddingScope::Session,
                     PrivacyMode::CloudDisabledReadinessOnly,
                     true
                 )
-                .is_err()
+                .is_ok(),
+                local
             );
             assert!(
                 resolve_route(
@@ -202,7 +233,7 @@ mod tests {
                     true
                 )
                 .is_ok(),
-                route.kind.egress() == EgressBoundary::LoopbackEndpoint
+                route.kind.egress() != EgressBoundary::Cloud
             );
         }
         assert!(
@@ -252,31 +283,46 @@ mod tests {
                 "{}",
                 route.id.0
             );
-            // A mode that sends no content, and one this stage does not serve.
+            // Readiness-only prevents network content, not native computation.
+            // OrgSync is a different stage and remains denied.
             for mode in ["cloud_disabled_readiness_only", "org_sync"] {
-                assert!(
+                assert_eq!(
                     resolved
                         .authorize(
                             EmbeddingScope::Session,
                             ProviderContentEgressPolicy::allow(mode),
                             classes(),
                         )
-                        .is_err(),
+                        .is_ok(),
+                    mode == "cloud_disabled_readiness_only"
+                        && route.kind.egress() == EgressBoundary::LocalInProcess,
                     "{} under {mode}",
                     route.id.0
                 );
             }
             // User World content is refused on every network route, whatever
             // scope the route was resolved for.
-            assert!(
+            assert_eq!(
                 resolved
                     .authorize(
                         EmbeddingScope::UserWorld,
                         ProviderContentEgressPolicy::allow("byok_cloud"),
                         classes(),
                     )
-                    .is_err()
+                    .is_ok(),
+                route.kind.egress() == EgressBoundary::LocalInProcess
             );
+            if route.kind.egress() == EgressBoundary::LocalInProcess {
+                let auth = resolved
+                    .authorize(
+                        EmbeddingScope::UserWorld,
+                        ProviderContentEgressPolicy::allow("local_only"),
+                        classes(),
+                    )
+                    .unwrap();
+                assert_eq!(auth.transport(), RuntimeTransport::Native);
+                assert_eq!(auth.egress(), EgressBoundary::LocalInProcess);
+            }
             assert!(
                 resolved
                     .authorize(

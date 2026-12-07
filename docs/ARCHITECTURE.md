@@ -406,6 +406,26 @@ call, or a DevTools/IPC invocation from opening a deferred content route.
 | LLM | local llama.cpp, generic API, Cerebras, SambaNova, OpenRouter, AWS Bedrock, mistral.rs | Any catalog entry absent from `MVP_SELECTABLE_PROVIDERS` |
 | TTS | None; optional Deepgram Aura | Other TTS adapters |
 | Realtime agent | None | Gemini Live/converse and OpenAI Realtime |
+| Semantic embeddings | None | Local ONNX, Ollama/vLLM loopback, and OpenAI-compatible cloud |
+
+### Semantic text embeddings
+
+The semantic `EmbeddingProvider` contract is distinct from biometric speaker
+voiceprints. The optional `embed-onnx` feature opens the pinned
+Apache-2.0 all-MiniLM-L6-v2 model through `local-compute::embed` and the
+process-wide ONNX Runtime (ADR-0058). The model files are explicitly downloaded
+and SHA-256 verified through the managed model downloader; the local engine
+verifies the exact loaded bytes again. A dedicated CPU worker holds a
+scheduler resident lease and batches up to eight inputs per native run.
+It returns 384-dimensional, L2-normalized cosine vectors, truncating to 256
+tokens. No input or vector leaves the process.
+
+`route.embedding.local_onnx` is the only named route eligible for User World
+content, because its boundary is `LocalInProcess`. The three HTTP routes
+remain explicit session-only routes; no cross-route fallback is permitted.
+All four descriptors are non-selectable; there is no product caller, IPC
+dispatch, or persistent index yet. A future index binds the verified weights
+digest, route, dimensions and metric per ADR-0029.
 
 The provider reference below is therefore an **adapter inventory**, not a list
 of routes the MVP permits. Promotion requires the provider content-egress

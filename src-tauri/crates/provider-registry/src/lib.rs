@@ -2298,6 +2298,35 @@ const fn embedding_descriptor(
 }
 
 pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
+    ProviderDescriptor {
+        transport: ProviderTransport::Local,
+        required_features: &["embed-onnx"],
+        model_catalog: ModelCatalogPolicy::LocalFiles,
+        local_models: &[
+            LocalModelRequirement {
+                model_id: "all-minilm-l6-v2.onnx",
+                kind: LocalModelKind::File,
+                required_files: &["all-minilm-l6-v2.onnx"],
+            },
+            LocalModelRequirement {
+                model_id: "all-minilm-l6-v2-tokenizer.json",
+                kind: LocalModelKind::File,
+                required_files: &["all-minilm-l6-v2-tokenizer.json"],
+            },
+        ],
+        default_model: Some("sentence-transformers/all-MiniLM-L6-v2"),
+        lifecycle: LOCAL_IN_PROCESS_LIFECYCLE,
+        privacy: ProviderPrivacyDescriptor {
+            data_classes_returned: &[
+                ProviderDataClass::Embeddings,
+                ProviderDataClass::UsageMetadata,
+            ],
+            health_check_data_classes: NO_DATA_CLASSES,
+            ..LOCAL_PRIVACY
+        },
+        ui_selectable: false,
+        ..embedding_descriptor("embedding.local_onnx", "Local ONNX embeddings", &[])
+    },
     embedding_descriptor("embedding.ollama_loopback", "Ollama embeddings", &[]),
     embedding_descriptor("embedding.vllm_loopback", "vLLM embeddings", &[]),
     embedding_descriptor(
@@ -3555,6 +3584,19 @@ mod registry_tests {
                 descriptor.id
             );
         }
+    }
+
+    #[test]
+    fn semantic_onnx_embedding_descriptor_is_local_and_deferred() {
+        let descriptor = descriptor_by_id("embedding.local_onnx");
+        assert_eq!(descriptor.stage, ProviderStage::Embeddings);
+        assert_eq!(descriptor.transport, ProviderTransport::Local);
+        assert_eq!(descriptor.required_features, &["embed-onnx"]);
+        assert_eq!(descriptor.model_catalog, ModelCatalogPolicy::LocalFiles);
+        assert_eq!(descriptor.local_models.len(), 2);
+        assert!(!descriptor.ui_selectable);
+        assert!(!descriptor.privacy.data_leaves_device);
+        assert_eq!(descriptor.privacy.data_classes_sent, NO_DATA_CLASSES);
     }
 
     #[test]
