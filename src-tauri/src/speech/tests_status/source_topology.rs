@@ -1300,6 +1300,188 @@ fn outside_source_only_soniox_revisions_keep_the_providers_speakers() {
     });
 }
 
+// ── SourceOnly: a lane counts only what the writer accepted ─────────────
+
+/// Runs `run` with the session's transcript writer out of its slot, so every
+/// final committed meanwhile is refused (`WriterAbsent`), then puts it back.
+fn without_transcript_writer(app: &AppState, run: impl FnOnce()) {
+    let writer = app.transcript_event_writer.lock().unwrap().take();
+    assert!(writer.is_some(), "the session has a transcript writer");
+    run();
+    *app.transcript_event_writer.lock().unwrap() = writer;
+}
+
+/// What `mic`'s lane counts once a half-second probe span is added to it:
+/// the probe's segment and half second, on top of whatever the lane counted
+/// before.
+fn lane_totals_with_probe(attribution: &SourceAttribution, source_id: &str) -> (u32, f64) {
+    let mut probe = TranscriptSegment {
+        id: "probe".into(),
+        source_id: source_id.into(),
+        speaker_id: None,
+        speaker_label: None,
+        text: "probe".into(),
+        start_time: 60.0,
+        end_time: 60.5,
+        confidence: 0.9,
+    };
+    let speaker = attribution.attribute(&mut probe).unwrap();
+    let lane = attribution.record(&speaker, &probe, "probe", 1).unwrap();
+    (lane.segment_count, lane.total_speaking_time)
+}
+
+/// CodeRabbit speech/mod.rs:3004. On the shared transcript tail a lane counts
+/// a final when the writer accepts it, not when it is attributed. A
+/// one-second final is accepted; a three-second replacement of the same span
+/// is refused; a later one-second final is accepted. The lane holds two
+/// seconds over two segments: nothing of the refused three.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn a_final_the_writer_refuses_counts_for_nothing_on_its_lane_on_the_shared_tail() {
+    with_session("source-only-refused-tail", |app, _| {
+        let attribution = SourceAttribution::with_sources([("mic", Physical)]);
+        let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+        shared.source_attribution = attribution.clone();
+        let ctx = shared_to_transcript_context(shared, LlmProvider::default(), false, "deepgram");
+        let extractions = Arc::new(AtomicU64::new(0));
+        let updates = Arc::new(AtomicU64::new(0));
+        let emit = |span: &str, revision_number: u64, (start_time, end_time): (f64, f64)| {
+            let segment = TranscriptSegment {
+                id: format!("{span}@rev{revision_number}"),
+                source_id: "mic".into(),
+                speaker_id: None,
+                speaker_label: None,
+                text: format!("{span} revision {revision_number}"),
+                start_time,
+                end_time,
+                confidence: 0.9,
+            };
+            let meta = AsrRevisionMeta {
+                span_id: Some(span.to_string()),
+                revision_number: Some(revision_number),
+                supersedes: (revision_number > 1)
+                    .then(|| format!("{span}@rev{}", revision_number - 1)),
+                ..final_only_revision_meta("deepgram", "mic", start_time, end_time)
+            };
+            emit_transcript_and_extract_with_meta(
+                segment,
+                None,
+                &ctx,
+                revision_number,
+                0,
+                &extractions,
+                &updates,
+                meta,
+            )
+        };
+
+        assert!(emit("deepgram:mic:1", 1, (0.0, 1.0)), "the first final");
+        without_transcript_writer(app, || {
+            assert!(
+                !emit("deepgram:mic:1", 2, (0.0, 3.0)),
+                "the replacement is refused"
+            );
+        });
+        assert!(emit("deepgram:mic:2", 1, (4.0, 5.0)), "the later final");
+
+        // Only the two accepted finals were saved.
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.span_id.as_str(), event.revision_number))
+                .collect::<Vec<_>>(),
+            [("deepgram:mic:1", 1), ("deepgram:mic:2", 1)]
+        );
+        // 1 s + 1 s, and the probe: not 3 s + 1 s.
+        assert_eq!(lane_totals_with_probe(&attribution, "mic"), (3, 2.5));
+        drop(ctx);
+    });
+}
+
+/// CodeRabbit speech/mod.rs:3004, on the grouped receipt path
+/// (`ProviderReceipts::submit`, Soniox). With no writer every final of the
+/// session is refused, and the lane counts none of them: the probe is its
+/// first segment.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn a_final_the_writer_refuses_counts_for_nothing_on_its_lane_on_the_grouped_path() {
+    with_session("source-only-refused-grouped", |app, dir| {
+        let attribution = SourceAttribution::with_sources([("mic", Physical)]);
+        without_transcript_writer(app, || {
+            receive_soniox_revisions(app, dir, attribution.clone());
+        });
+
+        assert!(
+            load_transcript_events(&app.current_session_id())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(app.speaker_timeline.lock().unwrap().latest_spans.is_empty());
+        assert_eq!(lane_totals_with_probe(&attribution, "mic"), (1, 0.5));
+    });
+}
+
+/// CodeRabbit speech/mod.rs:3004, on the diarization-only path, whose
+/// placeholder transcript is committed apart from the shared tail. Refused,
+/// it counts for nothing on its lane either.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn a_placeholder_the_writer_refuses_counts_for_nothing_on_its_lane() {
+    with_session("source-only-refused-placeholder", |app, dir| {
+        let attribution = SourceAttribution::with_sources([("reed", Physical)]);
+        let run = |attribution: &SourceAttribution| {
+            let (tx, processed_rx) = crossbeam_channel::unbounded();
+            tx.send(ProcessedAudioChunk {
+                data: vec![0.25; super::super::TARGET_FRAMES],
+                num_frames: super::super::TARGET_FRAMES,
+                ..processed_audio_chunk("reed", 0.25)
+            })
+            .unwrap();
+            drop(tx);
+            let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+            shared.source_attribution = attribution.clone();
+            super::super::run_speech_processor_diarization_only(
+                SpeechChannels {
+                    processed_rx,
+                    is_transcribing: Arc::new(AtomicBool::new(true)),
+                },
+                shared,
+                SpeechConfig {
+                    diarization_mode: DiarizationMode::SourceOnly,
+                    ..moonshine_speech_config(dir.to_path_buf())
+                },
+            );
+        };
+
+        without_transcript_writer(app, || run(&attribution));
+        assert_eq!(
+            app.transcript_ledger.lock().unwrap().accepted_event_count,
+            0
+        );
+        assert_eq!(lane_totals_with_probe(&attribution, "reed"), (1, 0.5));
+
+        // The control: the same placeholder, accepted, is on its lane.
+        let accepted = SourceAttribution::with_sources([("reed", Physical)]);
+        run(&accepted);
+        assert_eq!(
+            app.transcript_ledger.lock().unwrap().accepted_event_count,
+            1
+        );
+        let (segments, _) = lane_totals_with_probe(&accepted, "reed");
+        assert_eq!(segments, 2);
+    });
+}
+
 /// CodeRabbit speech/mod.rs:9271 and :9657. An answer that names no channel
 /// of the session's map is dropped. Its times are not the session's either:
 /// had they moved the receiver's clock, the offset of the next connection

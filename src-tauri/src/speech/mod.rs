@@ -70,6 +70,7 @@ use crate::asr::moonshine::{
     MoonshineWorkerError,
 };
 use crate::audio::pipeline::ProcessedAudioChunk;
+use crate::diarization::source_topology::SourceTopologySpeaker;
 use crate::diarization::{
     DiarizationConfig, DiarizationInput, DiarizationWorker, DiarizedTranscript,
 };
@@ -2955,15 +2956,16 @@ fn diarize_utterance(
 /// attribution rests on, unless the path already put a channel label there
 /// (a multichannel provider's label names the provenance too). A no-op in
 /// every other mode.
+///
+/// Returns the lane the segment was attributed to, for
+/// [`record_accepted_source_final`] once the writer has accepted the final.
+/// Nothing is counted here: the writer can still refuse it.
 fn apply_source_attribution(
     attribution: &SourceAttribution,
     segment: &mut TranscriptSegment,
-    speaker_info: &mut Option<SpeakerInfo>,
     asr_meta: &mut AsrRevisionMeta,
-) {
-    let Some(speaker) = attribution.attribute(segment) else {
-        return;
-    };
+) -> Option<SourceTopologySpeaker> {
+    let speaker = attribution.attribute(segment)?;
     asr_meta.speaker_id = None;
     asr_meta.speaker_label = None;
     asr_meta.initial_speaker = None;
@@ -2971,14 +2973,30 @@ fn apply_source_attribution(
     if asr_meta.channel.is_none() {
         asr_meta.channel = Some(speaker.channel_label());
     }
-    // Counted by ASR span: a final that supersedes a promoted interim of the
-    // same span replaces what that one counted.
-    *speaker_info = attribution.record(
-        &speaker,
-        segment,
-        asr_meta.span_id.as_deref().unwrap_or(&segment.id),
-        asr_meta.revision_number.unwrap_or(1),
-    );
+    Some(speaker)
+}
+
+/// The speaker-list entry of a final the writer has accepted.
+///
+/// In `DiarizationMode::SourceOnly` (#703) `speaker` is the lane the final
+/// was attributed to before its commit, and the final is counted towards that
+/// lane here, by ASR span: a final that supersedes a promoted interim of the
+/// same span replaces what that one counted. A final the writer refuses never
+/// gets here, so it changes no lane's totals. In every other mode `speaker`
+/// is `None` and the entry is whatever the ASR path computed.
+fn record_accepted_source_final(
+    attribution: &SourceAttribution,
+    speaker: Option<&SourceTopologySpeaker>,
+    segment: &TranscriptSegment,
+    payload: &events::AsrSpanRevisionPayload,
+    speaker_info: Option<&SpeakerInfo>,
+) -> Option<SpeakerInfo> {
+    match speaker {
+        Some(speaker) => {
+            attribution.record(speaker, segment, &payload.span_id, payload.revision_number)
+        }
+        None => speaker_info.cloned(),
+    }
 }
 
 /// [`apply_source_attribution`] for a final revision on the grouped receipt
@@ -2987,21 +3005,21 @@ fn apply_source_attribution(
 /// `DiarizationMode::SourceOnly` (#703) the payload and its transcript
 /// segment both leave with the capture source's lane in place of whatever
 /// speaker the provider attached, and the payload's `channel` carries the
-/// provenance unless a channel label is already there. Returns the lane's
-/// totals for the speaker list. `None`, and nothing touched, in every other
-/// mode.
+/// provenance unless a channel label is already there. Returns the lane, for
+/// [`record_accepted_source_final`] once the writer has accepted the final.
+/// `None`, and nothing touched, in every other mode.
 fn apply_source_attribution_to_grouped_final(
     attribution: &SourceAttribution,
     payload: &mut events::AsrSpanRevisionPayload,
     segment: &mut TranscriptSegment,
-) -> Option<SpeakerInfo> {
+) -> Option<SourceTopologySpeaker> {
     let speaker = attribution.attribute(segment)?;
     payload.speaker_id = segment.speaker_id.clone();
     payload.speaker_label = segment.speaker_label.clone();
     if payload.channel.is_none() {
         payload.channel = Some(speaker.channel_label());
     }
-    attribution.record(&speaker, segment, &payload.span_id, payload.revision_number)
+    Some(speaker)
 }
 
 /// [`apply_source_attribution`] for a partial revision, before it is
@@ -3013,8 +3031,8 @@ fn apply_source_attribution_to_grouped_final(
 ///
 /// Nothing is recorded: a partial is not a finalized stretch of speech, so it
 /// counts towards no lane's speaking total and emits no speaker span. That is
-/// the final's alone ([`SourceAttribution::record`]). A no-op for a final,
-/// which the shared tail attributes, and in every other mode.
+/// the accepted final's alone ([`record_accepted_source_final`]). A no-op for
+/// a final, which the shared tail attributes, and in every other mode.
 fn apply_source_attribution_to_partial(
     attribution: &SourceAttribution,
     payload: &mut events::AsrSpanRevisionPayload,
@@ -5042,13 +5060,9 @@ fn emit_transcript_and_extract_with_meta(
     graph_update_count: &Arc<AtomicU64>,
     asr_meta: AsrRevisionMeta,
 ) -> bool {
-    let (mut segment, mut speaker_info, mut asr_meta) = (segment, speaker_info, asr_meta);
-    apply_source_attribution(
-        &ctx.source_attribution,
-        &mut segment,
-        &mut speaker_info,
-        &mut asr_meta,
-    );
+    let (mut segment, mut asr_meta) = (segment, asr_meta);
+    let topology_speaker =
+        apply_source_attribution(&ctx.source_attribution, &mut segment, &mut asr_meta);
     let span_id = asr_meta.span_id.unwrap_or_else(|| segment.id.clone());
     let provider_item_id = asr_meta.provider_item_id;
     let speaker_id = asr_meta
@@ -5099,10 +5113,18 @@ fn emit_transcript_and_extract_with_meta(
         if let Some(initial) = &asr_meta.initial_speaker {
             initial.publish(ctx);
         }
+        // #703: the writer has accepted this final, so its lane counts it.
+        let speaker_info = record_accepted_source_final(
+            &ctx.source_attribution,
+            topology_speaker.as_ref(),
+            &segment,
+            &payload,
+            speaker_info.as_ref(),
+        );
         publish_accepted_final(
             ctx,
             segment.clone(),
-            speaker_info.clone(),
+            speaker_info,
             payload,
             asr_count,
             diarization_count,
@@ -5568,8 +5590,9 @@ impl ProviderReceipts {
         // #703: a grouped revision is committed and published as it stands,
         // without the shared tail. In `SourceOnly` it is attributed here, ahead
         // of the commit, so what is saved and what is published both carry the
-        // capture source's lane and nothing of the provider's speaker.
-        let mut speaker_info = None;
+        // capture source's lane and nothing of the provider's speaker. The
+        // lane counts the final only once the writer has accepted it.
+        let mut topology_speaker = None;
         let segment = if payload.is_final {
             let Some(mut segment) = final_transcript_segment_from_asr_payload(&payload) else {
                 return;
@@ -5578,7 +5601,7 @@ impl ProviderReceipts {
             payload.transcript_segment_id = Some(segment.id.clone());
             payload.stability = events::AsrSpanStability::Final;
             payload.end_of_turn = true;
-            speaker_info = apply_source_attribution_to_grouped_final(
+            topology_speaker = apply_source_attribution_to_grouped_final(
                 &ctx.source_attribution,
                 &mut payload,
                 &mut segment,
@@ -5595,10 +5618,17 @@ impl ProviderReceipts {
             &payload,
             move |ctx, payload, recovered| {
                 if let Some(segment) = segment.clone() {
+                    let speaker_info = record_accepted_source_final(
+                        &ctx.source_attribution,
+                        topology_speaker.as_ref(),
+                        &segment,
+                        &payload,
+                        None,
+                    );
                     publish_accepted_final(
                         ctx,
                         segment,
-                        speaker_info.clone(),
+                        speaker_info,
                         payload,
                         count,
                         0,
@@ -7612,17 +7642,13 @@ pub(crate) fn run_speech_processor_diarization_only(
             let final_provider_item_id = final_meta.provider_item_id;
 
             // #703: in `SourceOnly` the placeholder is attributed to its
-            // capture source, as a transcript would be, and counted by its
-            // ASR span. The placeholder's one revision is revision 1.
-            let mut speaker_info = diarized.speaker_info;
+            // capture source, as a transcript would be. Its lane counts it,
+            // by its ASR span, once the writer has accepted it (below).
+            let speaker_info = diarized.speaker_info;
             let topology_speaker = shared.source_attribution.attribute(&mut final_segment);
-            if let Some(speaker) = &topology_speaker {
-                speaker_info =
-                    shared
-                        .source_attribution
-                        .record(speaker, &final_segment, &final_span_id, 1);
-            }
-            let topology_channel = topology_speaker.map(|speaker| speaker.channel_label());
+            let topology_channel = topology_speaker
+                .as_ref()
+                .map(|speaker| speaker.channel_label());
             let asr_payload = events::AsrSpanRevisionPayload {
                 span_id: final_span_id.clone(),
                 provider: "local_diarization".to_string(),
@@ -7677,6 +7703,15 @@ pub(crate) fn run_speech_processor_diarization_only(
                     ) {
                         return false;
                     }
+                    // #703: the writer has accepted the placeholder, so its
+                    // lane counts it. Its one revision is revision 1.
+                    let speaker_info = record_accepted_source_final(
+                        &shared.source_attribution,
+                        topology_speaker.as_ref(),
+                        &final_segment,
+                        &revision,
+                        speaker_info.as_ref(),
+                    );
                     emit_turn_event(
                         &shared.app_handle,
                         TurnEventInput {
