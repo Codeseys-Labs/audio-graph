@@ -1025,6 +1025,11 @@ fn run_single_session_guard(
     stop: &AtomicBool,
 ) {
     let mut guard = SingleSessionGuard::new();
+    // Either ends the guard: the session dropped its handle, or transcription
+    // was turned off. Both are looked at wherever the guard could otherwise
+    // keep going: with input ready, and with a chunk its output has no room
+    // for.
+    let stopped = || stop.load(Ordering::Acquire) || !is_transcribing.load(Ordering::Relaxed);
     // A full output is waited on in steps, so a stop is noticed even when the
     // provider has stopped reading and its receiver is still held.
     let mut emit = |mut chunk: ProcessedAudioChunk| {
@@ -1032,7 +1037,7 @@ fn run_single_session_guard(
             match out_tx.send_timeout(chunk, GUARD_POLL) {
                 Ok(()) => return true,
                 Err(crossbeam_channel::SendTimeoutError::Timeout(refused)) => {
-                    if stop.load(Ordering::Acquire) {
+                    if stopped() {
                         return false;
                     }
                     chunk = refused;
@@ -1041,19 +1046,15 @@ fn run_single_session_guard(
             }
         }
     };
-    // Nothing is taken off the queue once the session has asked for a stop.
-    while !stop.load(Ordering::Acquire) {
+    // Nothing is taken off the queue once the guard has been stopped.
+    while !stopped() {
         match input_rx.recv_timeout(GUARD_POLL) {
             Ok(chunk) => {
                 if !guard.route(chunk, &mut emit) {
                     return;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {
-                if !is_transcribing.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 // As in the mixer: a closed input with transcription
                 // still on flushes what the mix has buffered.
@@ -1063,7 +1064,7 @@ fn run_single_session_guard(
                 break;
             }
         }
-        while !stop.load(Ordering::Acquire)
+        while !stopped()
             && let Ok(chunk) = input_rx.try_recv()
         {
             if !guard.route(chunk, &mut emit) {
@@ -2352,8 +2353,10 @@ mod tests {
             FRAME
         );
 
-        // Cancelled first, then closed with a partial frame still buffered.
-        is_transcribing.store(false, Ordering::Relaxed);
+        // A partial frame, sent while the worker is certain to be reading:
+        // transcription is on, so only a closed input ends it. A send after
+        // the cancellation could find the worker gone on its receive timeout
+        // and the input's receiver with it.
         tx.send(chunk_of(
             "mic",
             100,
@@ -2361,6 +2364,17 @@ mod tests {
             Some(Duration::from_millis(4_032)),
         ))
         .unwrap();
+        // Off the queue means buffered: the worker reads its flags again only
+        // after it has ingested what it took, and with the idle flush off the
+        // 100 samples stay in the mixer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tx.is_empty() {
+            assert!(Instant::now() < deadline, "the mixer never read the tail");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Cancelled, then closed, with the partial frame buffered.
+        is_transcribing.store(false, Ordering::Relaxed);
         drop(tx);
         assert!(
             mixed_rx.iter().all(|mixed| mixed.num_frames != 100),
@@ -2448,6 +2462,54 @@ mod tests {
             rx.len(),
             sent - OUTPUT_CAPACITY - 1,
             "nothing was taken off the queue after the stop"
+        );
+        assert_eq!(guarded_rx.len(), OUTPUT_CAPACITY);
+    }
+
+    /// CodeRabbit mixer.rs:1035. The same full output, and input still
+    /// queued, but the session keeps its handle: transcription is turned off
+    /// instead. The guard watched that flag only when a receive timed out, so
+    /// with input ready and a chunk it could not send it never looked.
+    #[test]
+    fn a_guard_blocked_on_a_full_output_stops_when_transcription_does() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let is_transcribing = Arc::new(AtomicBool::new(true));
+        let (guarded_rx, mut handle) =
+            spawn_single_session_guard(rx.clone(), is_transcribing.clone());
+        let sent = OUTPUT_CAPACITY + 8;
+        for index in 0..sent as u64 {
+            tx.send(chunk("mic", 0.5, index * 32)).unwrap();
+        }
+        // The output fills and the guard holds the chunk that did not fit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx.len() > sent - OUTPUT_CAPACITY - 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the guard never filled its output"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(guarded_rx.len(), OUTPUT_CAPACITY);
+
+        is_transcribing.store(false, Ordering::Relaxed);
+
+        // The thread ends by itself: the handle is not dropped, and its stop
+        // flag is never set.
+        let thread = handle.thread.take().expect("the guard thread started");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the guard kept retrying its send with transcription off"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        thread.join().unwrap();
+        assert!(!handle.stop.load(Ordering::Acquire));
+        assert_eq!(
+            rx.len(),
+            sent - OUTPUT_CAPACITY - 1,
+            "nothing was taken off the queue once transcription was off"
         );
         assert_eq!(guarded_rx.len(), OUTPUT_CAPACITY);
     }

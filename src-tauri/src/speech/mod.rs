@@ -1874,7 +1874,7 @@ pub(crate) struct AccumulatedSegment {
     /// Capture time `audio` has no samples for: where in `audio` the source
     /// skipped ahead on its clock (a capture gap, or chunks this reader's
     /// queue dropped), and how far. Empty for contiguous audio. See
-    /// [`Self::capture_span`].
+    /// [`Self::capture_intervals`].
     pub capture_gaps: Vec<CaptureGap>,
 }
 
@@ -1888,40 +1888,81 @@ pub(crate) struct CaptureGap {
 }
 
 impl AccumulatedSegment {
-    /// Where `[start, end]` lies on the source's capture clock.
+    /// The stretches of the source's capture clock that `[start, end]` of
+    /// this segment's audio was captured in, oldest first.
     ///
     /// `start` and `end` are transcript times of this segment: `start_time`
     /// plus the offset an ASR reported into the segment's PCM. The PCM is the
     /// audio that survived, joined end to end, so past a gap such an offset
     /// is short of the capture clock by the gap's length. Local diarization
     /// spans are on the capture clock, gaps included, and are looked up with
-    /// what this returns. A time on a gap's edge stays on the side of the
-    /// speech it bounds: a start goes after the gap, an end before it.
-    pub(crate) fn capture_span(&self, start: f64, end: f64) -> (f64, f64) {
-        if self.capture_gaps.is_empty() {
-            return (start, end);
-        }
+    /// what this returns.
+    ///
+    /// A range with no gap inside it is one stretch. A range across a gap is
+    /// one on each side and none for the gap: its capture time is audio the
+    /// ASR never had, so whoever spoke then is not who the transcript heard.
+    /// A time on a gap's edge stays on the side of the speech it bounds: a
+    /// start goes after the gap, an end before it. Empty when the range is.
+    pub(crate) fn capture_intervals(&self, start: f64, end: f64) -> Vec<(f64, f64)> {
         let rate = f64::from(crate::diarization::bus::DIARIZATION_BUS_SAMPLE_RATE);
         let segment_start = self.start_time.as_secs_f64();
-        let skipped_before = |time: f64, inclusive: bool| -> f64 {
-            // To the nearest sample: a time worked out from a sample count
-            // must land on that sample, not a rounding error to one side.
-            let offset = ((time - segment_start) * rate).round();
-            let missing: u64 = self
-                .capture_gaps
-                .iter()
-                .filter(|gap| {
-                    let at = gap.at as f64;
-                    at < offset || (inclusive && at <= offset)
-                })
-                .map(|gap| gap.missing)
-                .sum();
-            missing as f64 / rate
-        };
-        (
-            start + skipped_before(start, true),
-            end + skipped_before(end, false),
-        )
+        // To the nearest sample: a time worked out from a sample count must
+        // land on that sample, not a rounding error to one side.
+        let offset = |time: f64| ((time - segment_start) * rate).round();
+        let (start_offset, end_offset) = (offset(start), offset(end));
+
+        let mut intervals = Vec::with_capacity(self.capture_gaps.len() + 1);
+        // Capture time skipped before the stretch being built.
+        let mut skipped = 0.0;
+        let mut stretch_start = start;
+        for gap in &self.capture_gaps {
+            let at = gap.at as f64;
+            if at >= end_offset {
+                break;
+            }
+            let missing = gap.missing as f64 / rate;
+            if at > start_offset {
+                // The gap is inside the range: the stretch ends where the
+                // gap begins, and the next one begins where it ends.
+                let gap_time = segment_start + at / rate;
+                intervals.push((stretch_start + skipped, gap_time + skipped));
+                stretch_start = gap_time;
+            }
+            skipped += missing;
+        }
+        if end > stretch_start {
+            intervals.push((stretch_start + skipped, end + skipped));
+        }
+        intervals
+    }
+
+    /// The stretches of the capture clock all of this segment's audio was
+    /// captured in: [`Self::capture_intervals`] of the whole PCM.
+    pub(crate) fn capture_coverage(&self) -> Vec<(f64, f64)> {
+        let rate = f64::from(crate::diarization::bus::DIARIZATION_BUS_SAMPLE_RATE);
+        let start = self.start_time.as_secs_f64();
+        self.capture_intervals(start, start + self.num_frames as f64 / rate)
+    }
+
+    /// The stretches of the capture clock a transcript of this segment was
+    /// heard in, for a transcript timed as `timing` says.
+    ///
+    /// Offsets into the PCM are put on the capture clock, once. A transcript
+    /// of the whole segment has the segment's own bounds for times, and
+    /// those are capture times already: mapped like offsets they would have
+    /// every gap added a second time. Its audio is the segment's audio, so
+    /// the answer is the segment's coverage.
+    pub(crate) fn transcript_capture_intervals(
+        &self,
+        transcript: &TranscriptSegment,
+        timing: crate::asr::TranscriptTiming,
+    ) -> Vec<(f64, f64)> {
+        match timing {
+            crate::asr::TranscriptTiming::PcmOffsets => {
+                self.capture_intervals(transcript.start_time, transcript.end_time)
+            }
+            crate::asr::TranscriptTiming::WholeSegment => self.capture_coverage(),
+        }
     }
 }
 
@@ -5318,15 +5359,6 @@ impl ProviderReceipts {
     }
 }
 
-fn assemblyai_source_id_from_span_id(span_id: &str) -> String {
-    span_id
-        .strip_prefix("assemblyai:")
-        .and_then(|rest| rest.rsplit_once(":turn-").map(|(source, _)| source))
-        .filter(|source| !source.trim().is_empty())
-        .unwrap_or("assemblyai-stream")
-        .to_string()
-}
-
 /// Provider corrections and a recovered inline final share the same speaker
 /// revision counter. A correction admitted while confirmation was pending wins.
 struct InitialTurnSpeaker {
@@ -5436,7 +5468,11 @@ fn emit_assemblyai_speaker_revision_with_dispatch<E: DiarizationEventSink + ?Siz
     speaker_revision_numbers_by_span: &mut HashMap<String, u64>,
     received_at_ms: u64,
 ) -> DiarizationRevisionOutcome {
-    let source_id = assemblyai_source_id_from_span_id(&revision.span_id);
+    // The source the parser resolved for the turn, not one read back out of
+    // the span id: a reconnected session's span is
+    // `assemblyai:<source>:session-N:turn-M`, and the turn is still on
+    // `<source>`'s timeline.
+    let source_id = revision.source_id.clone();
     let start_time = revision
         .words
         .iter()
@@ -6907,15 +6943,19 @@ fn run_asr_worker(
                     // `speaker_info` is suppressed then to keep the UI's speaker
                     // stats from being clobbered. With no lane, or one that has
                     // not covered this time yet, the Simple label stands.
-                    let speaker_info_to_emit =
-                        match local_labels.label_transcript(&segment, &final_segment) {
-                            Some((id, label)) => {
-                                final_segment.speaker_id = Some(id);
-                                final_segment.speaker_label = Some(label);
-                                None
-                            }
-                            None => diarized.speaker_info,
-                        };
+                    // Whisper times its transcripts by offsets into the PCM.
+                    let speaker_info_to_emit = match local_labels.label_transcript(
+                        &segment,
+                        &final_segment,
+                        crate::asr::TranscriptTiming::PcmOffsets,
+                    ) {
+                        Some((id, label)) => {
+                            final_segment.speaker_id = Some(id);
+                            final_segment.speaker_label = Some(label);
+                            None
+                        }
+                        None => diarized.speaker_info,
+                    };
 
                     let final_meta = final_only_revision_meta(
                         "local_whisper",
@@ -7471,7 +7511,7 @@ fn run_cloud_asr_worker(
     config: SpeechConfig,
     mut transcribe: impl FnMut(
         &crate::asr::SpeechSegment,
-    ) -> Result<Vec<TranscriptSegment>, RuntimeDiagnostic>,
+    ) -> Result<crate::asr::cloud::CloudTranscription, RuntimeDiagnostic>,
 ) {
     let (diarization_config, diarization_degradation) =
         make_diarization_config(&config.models_dir, config.diarization_mode);
@@ -7529,7 +7569,10 @@ fn run_cloud_asr_worker(
             asr_start.elapsed(),
         );
         match transcribe_result {
-            Ok(transcripts) => {
+            Ok(crate::asr::cloud::CloudTranscription {
+                transcripts,
+                timing,
+            }) => {
                 // FA-5: move the shared per-segment audio into the last
                 // transcript's diarization input (common case: one transcript ⇒
                 // zero clones); the worker only borrows it.
@@ -7561,8 +7604,10 @@ fn run_cloud_asr_worker(
                     diarization_count += 1;
 
                     let mut final_segment = diarized.segment;
+                    // A response with no timing gives its transcript the
+                    // segment's own bounds; `timing` says which it was.
                     let speaker_info_to_emit =
-                        match local_labels.label_transcript(&segment, &final_segment) {
+                        match local_labels.label_transcript(&segment, &final_segment, timing) {
                             Some((id, label)) => {
                                 final_segment.speaker_id = Some(id);
                                 final_segment.speaker_label = Some(label);
@@ -11334,6 +11379,7 @@ mod tests_status {
     #[derive(Clone, Default)]
     struct RecordingDiarizationEventSink {
         revisions: Arc<AtomicUsize>,
+        last_revision: Arc<Mutex<Option<events::DiarizationSpanRevisionPayload>>>,
         graph_deltas: Arc<AtomicUsize>,
         graph_updates: Arc<AtomicUsize>,
     }
@@ -11341,6 +11387,14 @@ mod tests_status {
     impl RecordingDiarizationEventSink {
         fn revision_count(&self) -> usize {
             self.revisions.load(Ordering::SeqCst)
+        }
+
+        /// The revision emitted last.
+        fn last_revision(&self) -> Option<events::DiarizationSpanRevisionPayload> {
+            self.last_revision
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
         }
 
         fn graph_delta_count(&self) -> usize {
@@ -11353,11 +11407,9 @@ mod tests_status {
     }
 
     impl DiarizationEventSink for RecordingDiarizationEventSink {
-        fn emit_diarization_span_revision(
-            &self,
-            _payload: &events::DiarizationSpanRevisionPayload,
-        ) {
+        fn emit_diarization_span_revision(&self, payload: &events::DiarizationSpanRevisionPayload) {
             self.revisions.fetch_add(1, Ordering::SeqCst);
+            *self.last_revision.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
         }
 
         fn emit_graph_delta(&self, _delta: &GraphDelta) {
@@ -14267,6 +14319,7 @@ mod tests_status {
     ) -> crate::asr::assemblyai::AssemblyAiV3SpeakerRevision {
         crate::asr::assemblyai::AssemblyAiV3SpeakerRevision {
             turn_order: 7,
+            source_id: "source-retcon".to_string(),
             span_id: "assemblyai:source-retcon:turn-7".to_string(),
             provider_item_id: "turn-7".to_string(),
             speaker_id: Some(speaker_id.to_string()),
@@ -14454,6 +14507,103 @@ mod tests_status {
             "unrelated and ambiguous keys both stay put"
         );
         assert_eq!(snapshot.links.len(), 2);
+
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CodeRabbit assemblyai.rs:588. The stream switched to the mix and the
+    /// socket reconnected, so the turn's span is
+    /// `assemblyai:mixed:session-1:turn-0`. Its speaker correction is still a
+    /// correction on the `mixed` timeline: reading the source back out of the
+    /// span id gave `mixed:session-1`, a timeline no turn is on.
+    #[test]
+    fn an_assemblyai_speaker_correction_after_a_reconnect_stays_on_the_turns_source() {
+        use crate::asr::assemblyai::{AssemblyAiV3Parser, StreamSourceTimeline};
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("assemblyai-reconnect-speaker-correction");
+        let _guard = DataDirGuard::set(&dir);
+
+        let app = AppState::new();
+        let event_sink = RecordingDiarizationEventSink::default();
+        let session_id = &*app.current_session_id();
+        let diarization_dispatch = DiarizationDispatchContext {
+            event_sink: &event_sink,
+            speaker_timeline: &app.speaker_timeline,
+            knowledge_graph: &app.knowledge_graph,
+            graph_snapshot: &app.graph_snapshot,
+            transcript_ledger: &app.transcript_ledger,
+            session_id,
+        };
+
+        let mut sources = StreamSourceTimeline::default();
+        sources.record(&Arc::from("mic"), 0);
+        sources.record(&Arc::from("mixed"), 6_000);
+        let mut parser = AssemblyAiV3Parser::new("assemblyai-stream");
+        parser.set_source_timeline(&sources);
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        parser.parse_message(begin, 1).unwrap();
+        // The socket reconnects: a second provider session.
+        parser.parse_message(begin, 2).unwrap();
+
+        let turn = parser
+            .parse_message(
+                r#"{"type":"Turn","turn_order":0,"end_of_turn":true,"turn_is_formatted":true,"speaker_label":"A","transcript":"hello again","words":[{"text":"hello","start":0,"end":400}]}"#,
+                3,
+            )
+            .unwrap()
+            .revisions
+            .remove(0)
+            .payload;
+        assert_eq!(turn.source_id, "mixed");
+        assert_eq!(turn.span_id, "assemblyai:mixed:session-1:turn-0");
+        app.transcript_ledger
+            .lock()
+            .unwrap()
+            .apply_event(turn.clone().into())
+            .unwrap();
+
+        let correction = parser
+            .parse_message(
+                r#"{"type":"SpeakerRevision","revisions":[{"turn_order":0,"speaker_label":"B","words":[{"text":"hello","start":0,"end":400,"speaker":"B"}]}]}"#,
+                4,
+            )
+            .unwrap()
+            .speaker_revisions
+            .remove(0);
+        assert_eq!(correction.source_id, "mixed");
+        assert_eq!(correction.span_id, turn.span_id);
+
+        let outcome = emit_assemblyai_speaker_revision_with_dispatch(
+            &correction,
+            &diarization_dispatch,
+            &mut HashMap::new(),
+            5,
+        );
+        assert!(outcome.accepted);
+
+        let dispatched = event_sink
+            .last_revision()
+            .expect("the correction was dispatched");
+        assert_eq!(dispatched.source_id.as_deref(), Some("mixed"));
+        assert_eq!(dispatched.timeline_id, "mixed");
+        // The span and item ids keep the provider session they belong to.
+        assert_eq!(
+            dispatched.span_id,
+            "assemblyai:mixed:session-1:turn-0:speaker"
+        );
+        assert_eq!(dispatched.basis_asr_span_ids, vec![turn.span_id.clone()]);
+        assert_eq!(
+            dispatched.basis_transcript_segment_ids,
+            vec!["session-1:turn-0@final".to_string()]
+        );
+        assert_eq!(
+            turn.transcript_segment_id,
+            Some("session-1:turn-0@final".into())
+        );
 
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -16139,16 +16289,19 @@ mod tests_status {
                     &app.status.snapshot().stages().asr,
                     StageStatus::Error { diagnostic: actual } if *actual == diagnostic
                 ));
-                Ok(vec![TranscriptSegment {
-                    id: "batch final".into(),
-                    source_id: "fixture".into(),
-                    speaker_id: None,
-                    speaker_label: None,
-                    text: "batch recovery".into(),
-                    start_time: 1.0,
-                    end_time: 1.5,
-                    confidence: 1.0,
-                }])
+                Ok(crate::asr::cloud::CloudTranscription {
+                    transcripts: vec![TranscriptSegment {
+                        id: "batch final".into(),
+                        source_id: "fixture".into(),
+                        speaker_id: None,
+                        speaker_label: None,
+                        text: "batch recovery".into(),
+                        start_time: 1.0,
+                        end_time: 1.5,
+                        confidence: 1.0,
+                    }],
+                    timing: crate::asr::TranscriptTiming::PcmOffsets,
+                })
             },
         );
         assert_eq!(calls, 2);

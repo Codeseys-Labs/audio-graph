@@ -923,6 +923,18 @@ pub fn overlap_speaker_for_segment(
     transcript_end: f64,
     spans: &[SessionSpeakerSpan],
 ) -> Option<u32> {
+    overlap_speaker_for_intervals(&[(transcript_start, transcript_end)], spans)
+}
+
+/// [`overlap_speaker_for_segment`] for a transcript whose audio is not one
+/// stretch of time: `intervals` are the disjoint `[start, end]` stretches it
+/// was captured in, and a speaker's overlap is summed over those alone. Time
+/// between two of them is time the transcript has no audio of, and a speaker
+/// who spoke only then does not count. **Pure.**
+pub fn overlap_speaker_for_intervals(
+    intervals: &[(f64, f64)],
+    spans: &[SessionSpeakerSpan],
+) -> Option<u32> {
     // Aggregate total overlap per speaker, remembering first-seen order so ties
     // resolve to the earliest-seen speaker (insertion order, deterministically).
     let mut totals: Vec<(u32, f64)> = Vec::new();
@@ -930,7 +942,10 @@ pub fn overlap_speaker_for_segment(
         if span.global_speaker == crate::diarization::stabilize::UNKNOWN_SPEAKER {
             continue;
         }
-        let ov = interval_overlap(transcript_start, transcript_end, span.start, span.end);
+        let ov: f64 = intervals
+            .iter()
+            .map(|&(start, end)| interval_overlap(start, end, span.start, span.end))
+            .sum();
         if ov <= 0.0 {
             continue;
         }

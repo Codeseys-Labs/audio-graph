@@ -207,6 +207,10 @@ pub struct AssemblyAiV3ParsedRevision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssemblyAiV3SpeakerRevision {
     pub turn_order: u64,
+    /// The source the turn was emitted under: the one its span is named for.
+    /// Carried as it was resolved, because it cannot be read back out of
+    /// `span_id`: a reconnected session's item id has a `:` of its own.
+    pub source_id: String,
     pub span_id: String,
     pub provider_item_id: String,
     pub speaker_id: Option<String>,
@@ -551,12 +555,11 @@ impl AssemblyAiV3Parser {
                 let provider_item_id =
                     assemblyai_v3_provider_item_id(self.session_epoch(), revision.turn_order);
                 let speaker_id = revision.speaker_label.clone();
+                let source_id = self.turn_source_id(revision.turn_order);
                 AssemblyAiV3SpeakerRevision {
                     turn_order: revision.turn_order,
-                    span_id: assemblyai_v3_span_id(
-                        self.turn_source_id(revision.turn_order),
-                        &provider_item_id,
-                    ),
+                    source_id: source_id.to_string(),
+                    span_id: assemblyai_v3_span_id(source_id, &provider_item_id),
                     provider_item_id,
                     speaker_id: speaker_id.clone(),
                     speaker_label: speaker_id
@@ -660,6 +663,77 @@ enum AudioCmd {
     Stop,
 }
 
+/// The shortest binary audio frame this client sends: 20 ms at 16 kHz.
+const MIN_AUDIO_FRAME_SAMPLES: usize = 320;
+/// The longest binary audio frame this client sends: 1000 ms at 16 kHz.
+const MAX_AUDIO_FRAME_SAMPLES: usize = 16_000;
+/// Bytes of one PCM s16le mono sample.
+const PCM16_SAMPLE_BYTES: usize = 2;
+
+/// Cuts the PCM a session is handed into binary frames of an allowed length.
+///
+/// AssemblyAI closes a session (error `3007`) on a binary frame that holds
+/// too little or too much audio. The chunks handed in are not all of one
+/// length: the mixer ends a chunk at a source discontinuity, so 7 ms of audio
+/// can arrive as a chunk of its own. Sent as it is, that chunk ends the
+/// session.
+///
+/// The framer changes where the frames are cut and nothing else. Every sample
+/// leaves once, in the order it was handed in, so a sample's offset in the
+/// stream — the clock a `Turn`'s word offsets and the sender's
+/// `StreamSourceTimeline` are on — is the number of samples handed in before
+/// it, as it was without the framer. A chunk's own timestamp and boundaries
+/// are not sent to the provider and are not touched.
+#[derive(Debug, Default)]
+struct AudioFramer {
+    /// PCM s16le bytes handed in and not sent yet. Less than one minimum
+    /// frame between calls.
+    pending: Vec<u8>,
+}
+
+impl AudioFramer {
+    /// Take `audio` and return the frames now ready to send, oldest first.
+    ///
+    /// Audio is held until [`MIN_AUDIO_FRAME_SAMPLES`] of it are pending and
+    /// leaves in frames of at most [`MAX_AUDIO_FRAME_SAMPLES`]. What is left
+    /// over, short of a minimum frame, waits for the next call: at most
+    /// 319 samples, just under 20 ms.
+    fn push(&mut self, audio: &[f32]) -> Vec<Vec<u8>> {
+        let bytes = f32_to_i16_le_bytes(audio);
+        if self.pending.is_empty() {
+            self.pending = bytes;
+        } else {
+            self.pending.extend_from_slice(&bytes);
+        }
+        let mut frames = Vec::new();
+        while self.pending.len() >= MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES {
+            let len = self
+                .pending
+                .len()
+                .min(MAX_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES);
+            let rest = self.pending.split_off(len);
+            frames.push(std::mem::replace(&mut self.pending, rest));
+        }
+        frames
+    }
+
+    /// The last frame of a stream that is ending: the audio still pending,
+    /// followed by silence up to [`MIN_AUDIO_FRAME_SAMPLES`]. `None` when
+    /// nothing is pending, so a stream that ended on a frame boundary, or
+    /// was never sent audio, gets no frame of silence.
+    ///
+    /// The silence comes after the last sample handed in, so no offset of
+    /// that audio moves.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut frame = std::mem::take(&mut self.pending);
+        frame.resize(MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, 0);
+        Some(frame)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Type aliases for the split WebSocket halves
 // ---------------------------------------------------------------------------
@@ -698,6 +772,9 @@ pub struct AssemblyAIClient {
     rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands -> async writer task.
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
+    /// Cuts the audio handed to `send_audio` into frames of an allowed
+    /// length, holding back what is too short to send yet.
+    framer: std::sync::Mutex<AudioFramer>,
     /// Approximate backlog of unsent audio chunks. Bounded by the active cap
     /// (`AUDIO_BUFFER_MAX_CHUNKS` steady-state, widened to
     /// `RECONNECT_AUDIO_BUFFER_MAX_CHUNKS` while reconnecting) — see the Deepgram
@@ -723,6 +800,7 @@ impl AssemblyAIClient {
             stop_signal: Arc::new(AsrSessionStop::default()),
             rt: None,
             audio_tx: None,
+            framer: std::sync::Mutex::default(),
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
             session_handle: None,
@@ -759,6 +837,8 @@ impl AssemblyAIClient {
         stop_signal.reset();
         self.pending_chunks
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        // Audio held back from an earlier session is not this session's.
+        *self.framer() = AudioFramer::default();
         // Disarm the reconnect-scoped backlog latch for the fresh session.
         self.reconnect_backlog_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -805,8 +885,21 @@ impl AssemblyAIClient {
     /// Send PCM audio data to AssemblyAI for transcription.
     ///
     /// The audio should be **f32 mono 16 kHz** (matching the pipeline output).
-    /// The method converts to 16-bit LE PCM and queues a binary frame for async
-    /// sending. Returns immediately (non-blocking).
+    /// The method converts to 16-bit LE PCM and queues it for async sending
+    /// in binary frames. Returns immediately (non-blocking).
+    ///
+    /// # Frame length
+    ///
+    /// A binary frame holds between [`MIN_AUDIO_FRAME_SAMPLES`] and
+    /// [`MAX_AUDIO_FRAME_SAMPLES`] of audio, whatever the length of `audio`
+    /// (see [`AudioFramer`]). A call with less than a minimum frame queues
+    /// nothing: the audio is held and leaves at the head of the frame the
+    /// next call completes. A call with more than a maximum frame queues
+    /// several. What is still held when the client disconnects is sent then,
+    /// padded with trailing silence to a minimum frame.
+    ///
+    /// Every sample is sent once and in order, so the stream's audio clock is
+    /// the count of samples passed to this method, as the caller counts it.
     ///
     /// # Behaviour during auto-reconnect
     ///
@@ -856,15 +949,46 @@ impl AssemblyAIClient {
             return Err(websocket_diagnostic(Code::Timeout).to_string());
         }
 
-        let pcm_bytes = f32_to_i16_le_bytes(audio);
+        let frames = self.framer().push(audio);
+        for frame in frames {
+            self.queue_frame(tx, frame)?;
+        }
+        Ok(())
+    }
 
+    fn framer(&self) -> std::sync::MutexGuard<'_, AudioFramer> {
+        self.framer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue one binary frame for the writer task, counted in the backlog.
+    fn queue_frame(
+        &self,
+        tx: &tokio_mpsc::UnboundedSender<AudioCmd>,
+        frame: Vec<u8>,
+    ) -> Result<(), String> {
         self.pending_chunks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tx.send(AudioCmd::Chunk(pcm_bytes)).map_err(|_| {
+        tx.send(AudioCmd::Chunk(frame)).map_err(|_| {
             self.pending_chunks
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             "Audio channel closed".to_string()
         })
+    }
+
+    /// Queue the audio still held back, as one last frame, then the stop.
+    ///
+    /// The last frame is the held audio padded with silence to a minimum
+    /// frame ([`AudioFramer::finish`]); there is none when nothing is held.
+    fn queue_stop(&self) {
+        let Some(tx) = &self.audio_tx else {
+            return;
+        };
+        if let Some(tail) = self.framer().finish() {
+            let _ = self.queue_frame(tx, tail);
+        }
+        let _ = tx.send(AudioCmd::Stop);
     }
 
     // ------------------------------------------------------------------
@@ -904,10 +1028,9 @@ impl AssemblyAIClient {
         // Signal not connected first (stops send_audio calls).
         self.connected.store(false, Ordering::SeqCst);
 
-        // Tell the writer task to send the v3 Terminate message + close.
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.send(AudioCmd::Stop);
-        }
+        // Tell the writer task to send what is left of the audio, then the v3
+        // Terminate message + close.
+        self.queue_stop();
     }
 }
 
@@ -918,9 +1041,7 @@ impl Drop for AssemblyAIClient {
         self.connected.store(false, Ordering::SeqCst);
 
         // Signal writer to stop.
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.send(AudioCmd::Stop);
-        }
+        self.queue_stop();
         self.audio_tx = None;
 
         // Shut down the tokio runtime (this joins background tasks).
@@ -2200,14 +2321,20 @@ mod tests {
     /// revision of the mic turn 0 of the session before.
     #[test]
     fn a_reconnected_session_does_not_reuse_the_turns_of_the_one_before() {
-        fn speaker_span(parser: &mut AssemblyAiV3Parser, order: u64) -> String {
+        fn speaker_revision(
+            parser: &mut AssemblyAiV3Parser,
+            order: u64,
+        ) -> AssemblyAiV3SpeakerRevision {
             let frame = json!({
                 "type": "SpeakerRevision",
                 "revisions": [{"turn_order": order, "speaker_label": "B", "words": []}],
             })
             .to_string();
             let mut parsed = parser.parse_message(&frame, 3).unwrap();
-            parsed.speaker_revisions.remove(0).span_id
+            parsed.speaker_revisions.remove(0)
+        }
+        fn speaker_span(parser: &mut AssemblyAiV3Parser, order: u64) -> String {
+            speaker_revision(parser, order).span_id
         }
 
         let begin = r#"{"type":"Begin","id":"session"}"#;
@@ -2247,7 +2374,12 @@ mod tests {
             Some(format!("{}@rev1", after.span_id).as_str())
         );
         assert_ne!(finished.transcript_segment_id, before.transcript_segment_id);
-        assert_eq!(speaker_span(&mut parser, 0), after.span_id);
+        // Its speaker correction names that span, and carries the turn's
+        // source as it is: the span id's `session-1:` is not part of it.
+        let correction = speaker_revision(&mut parser, 0);
+        assert_eq!(correction.span_id, after.span_id);
+        assert_eq!(correction.source_id, "mixed");
+        assert_eq!(correction.provider_item_id, "session-1:turn-0");
 
         // A second reconnect is told apart from the first.
         parser.parse_message(begin, 4).unwrap();
@@ -2541,6 +2673,106 @@ mod tests {
         });
         let result = client.send_audio(&[0.5, -0.3]);
         assert!(result.is_err());
+    }
+
+    /// Every binary frame a client queued, up to its stop.
+    fn queued_audio_frames(audio_rx: &mut tokio_mpsc::UnboundedReceiver<AudioCmd>) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Ok(AudioCmd::Chunk(frame)) = audio_rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// CodeRabbit mixer.rs:629. The mixer ends a chunk at a source
+    /// discontinuity, so 112 samples (7 ms) can arrive as a chunk of their
+    /// own. One binary frame per chunk sent AssemblyAI a 7 ms frame, which
+    /// closes the session with error 3007.
+    #[test]
+    fn every_binary_audio_frame_holds_between_20_and_1000_ms() {
+        const MIN_BYTES: usize = 640;
+        const MAX_BYTES: usize = 32_000;
+        assert_eq!(MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, MIN_BYTES);
+        assert_eq!(MAX_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, MAX_BYTES);
+
+        let mut client = AssemblyAIClient::new(test_config());
+        let (audio_tx, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        client.audio_tx = Some(audio_tx);
+
+        // 7 ms cut off at a discontinuity, a normal 32 ms chunk, more than a
+        // second in one piece, and a short tail before the stop.
+        let chunks: [Vec<f32>; 4] = [
+            vec![0.25; 112],
+            vec![0.5; 512],
+            vec![-0.25; 16_100],
+            vec![-0.5; 100],
+        ];
+        client.send_audio(&chunks[0]).unwrap();
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "7 ms is held, not sent as a frame of its own"
+        );
+        assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 0);
+        for chunk in &chunks[1..] {
+            client.send_audio(chunk).unwrap();
+        }
+        let sent_before_stop = queued_audio_frames(&mut audio_rx);
+        assert_eq!(
+            sent_before_stop
+                .iter()
+                .map(|frame| frame.len() / PCM16_SAMPLE_BYTES)
+                .collect::<Vec<_>>(),
+            vec![112 + 512, 16_000],
+            "the 7 ms leave at the head of the next frame; 200 samples are held"
+        );
+        assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 2);
+
+        client.disconnect();
+        let mut frames = sent_before_stop;
+        frames.extend(queued_audio_frames(&mut audio_rx));
+        assert_eq!(frames.len(), 3, "the tail leaves with the stop");
+        for frame in &frames {
+            assert!(
+                (MIN_BYTES..=MAX_BYTES).contains(&frame.len()),
+                "a frame of {} bytes",
+                frame.len()
+            );
+            assert_eq!(frame.len() % PCM16_SAMPLE_BYTES, 0, "whole samples only");
+        }
+
+        // Every sample is sent once, in order, at the offset it was handed
+        // in at; the only audio added is silence after the last of them.
+        let handed_in: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| f32_to_i16_le_bytes(chunk))
+            .collect();
+        let sent = frames.concat();
+        assert_eq!(&sent[..handed_in.len()], handed_in.as_slice());
+        let padding = &sent[handed_in.len()..];
+        assert_eq!(
+            padding.len(),
+            (MIN_AUDIO_FRAME_SAMPLES - 200) * PCM16_SAMPLE_BYTES,
+            "the 200-sample tail is padded to one minimum frame"
+        );
+        assert!(padding.iter().all(|byte| *byte == 0), "with silence");
+    }
+
+    #[test]
+    fn a_stop_with_no_audio_held_back_sends_no_padding_frame() {
+        let mut client = AssemblyAIClient::new(test_config());
+        let (audio_tx, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        client.audio_tx = Some(audio_tx);
+
+        // Never sent audio, then a stream that ended on a frame boundary.
+        client.queue_stop();
+        assert!(matches!(audio_rx.try_recv(), Ok(AudioCmd::Stop)));
+        client.send_audio(&[0.5; 512]).unwrap();
+        client.queue_stop();
+        assert_eq!(queued_audio_frames(&mut audio_rx).len(), 1);
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "the stop, and nothing after it"
+        );
     }
 
     #[test]

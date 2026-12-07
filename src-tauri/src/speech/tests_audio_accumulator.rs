@@ -604,7 +604,12 @@ fn contiguous_audio_has_no_capture_gaps() {
     assert_eq!(segments.len(), 2);
     for segment in &segments {
         assert!(segment.capture_gaps.is_empty());
-        assert_eq!(segment.capture_span(1.2, 1.4), (1.2, 1.4));
+        assert_eq!(segment.capture_intervals(1.2, 1.4), vec![(1.2, 1.4)]);
+        let start = segment.start_time.as_secs_f64();
+        assert_eq!(
+            segment.capture_coverage(),
+            vec![(start, start + segment.num_frames as f64 / 16_000.0)]
+        );
     }
 }
 
@@ -632,18 +637,35 @@ fn a_capture_gap_inside_a_window_is_recorded_and_carried_into_the_overlap() {
             missing: 16_000
         }]
     );
+    let close = |got: Vec<(f64, f64)>, want: &[(f64, f64)]| {
+        assert_eq!(got.len(), want.len(), "{got:?} is not {want:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "{got:?} is not {want:?}"
+            );
+        }
+    };
     // Before the gap a PCM offset is the capture time; after it, a second on.
-    let (start, end) = first.capture_span(1.0, 1.5);
-    assert!((start - 1.0).abs() < 1e-9 && (end - 1.5).abs() < 1e-9);
-    let (start, end) = first.capture_span(1.99, 2.01);
-    assert!((start - 2.99).abs() < 1e-9 && (end - 3.01).abs() < 1e-9);
-    // A span across the gap covers the gap on the capture clock.
-    let (start, end) = first.capture_span(1.9, 2.0);
-    assert!((start - 1.9).abs() < 1e-9 && (end - 3.0).abs() < 1e-9);
-    // On the gap's edge, a start is after it and an end before it.
+    close(first.capture_intervals(1.0, 1.5), &[(1.0, 1.5)]);
+    close(first.capture_intervals(1.99, 2.01), &[(2.99, 3.01)]);
+    // A range across the gap is the audio on either side of it. The second
+    // the gap skips is not part of it.
     let edge = (62 * 512) as f64 / 16_000.0;
-    let (start, end) = first.capture_span(edge, edge);
-    assert!((start - (edge + 1.0)).abs() < 1e-9 && (end - edge).abs() < 1e-9);
+    close(
+        first.capture_intervals(1.9, 2.0),
+        &[(1.9, edge), (edge + 1.0, 3.0)],
+    );
+    // On the gap's edge, a start is after it and an end before it.
+    close(first.capture_intervals(1.9, edge), &[(1.9, edge)]);
+    close(first.capture_intervals(edge, 2.0), &[(edge + 1.0, 3.0)]);
+    // No audio, no capture time.
+    close(first.capture_intervals(edge, edge), &[]);
+    // All of the window's audio: 62 chunks, the gap, then the last one.
+    close(
+        first.capture_coverage(),
+        &[(0.0, edge), (edge + 1.0, edge + 1.0 + 0.032)],
+    );
 
     // The gap is 512 samples before the end, inside the retained overlap:
     // the next window has it too, and starts the gap's length earlier.

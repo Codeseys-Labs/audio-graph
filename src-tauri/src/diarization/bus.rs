@@ -699,6 +699,19 @@ impl LocalDiarizationSpans {
         start: f64,
         end: f64,
     ) -> Option<u32> {
+        self.overlap_speaker_in(source_id, stretch, &[(start, end)])
+    }
+
+    /// [`Self::overlap_speaker`] for a transcript whose audio was captured in
+    /// several disjoint stretches of time: the speaker who overlaps
+    /// `intervals` the most, summed over them. The capture time between two
+    /// of them — audio the transcript's reader never had — counts for nobody.
+    pub fn overlap_speaker_in(
+        &self,
+        source_id: &str,
+        stretch: ClockStretch,
+        intervals: &[(f64, f64)],
+    ) -> Option<u32> {
         let spans: Vec<SessionSpeakerSpan> = {
             let lanes = self
                 .lanes
@@ -712,7 +725,7 @@ impl LocalDiarizationSpans {
                 .map(|(_, span)| *span)
                 .collect()
         };
-        super::overlap_speaker_for_segment(start, end, &spans)
+        super::overlap_speaker_for_intervals(intervals, &spans)
     }
 
     /// Spans currently kept for `source_id`.

@@ -530,9 +530,15 @@ The batch path is the clearest example of **sequential-then-parallel**:
   from, and the lane's speaker replaces the Simple label. An ASR reports times
   into the window's PCM, which has no samples for capture time the source
   skipped (a capture gap, or chunks the ASR queue dropped). The window records
-  where such gaps fall, and the worker puts the transcript's times on the
-  capture clock before the lookup (`AccumulatedSegment::capture_span`,
-  `LocalLaneLabels::label_transcript`). With no lane, or one
+  where such gaps fall, and the worker looks up the stretches of the capture
+  clock the transcript's audio was captured in
+  (`AccumulatedSegment::capture_intervals`,
+  `LocalLaneLabels::label_transcript`): one stretch on each side of a gap and
+  none for the gap, so a speaker the lane heard only in audio the ASR never
+  had does not label the transcript. A cloud response with no segment timing
+  gives its transcript the window's own bounds, which are capture times
+  already; it is matched against the window's whole audio and its times are
+  not mapped again (`TranscriptTiming::WholeSegment`). With no lane, or one
   that has not covered that time yet, the Simple label stands. The
   diarization-only fallback (`run_speech_processor_diarization_only`, entered
   when a local streaming runtime is unavailable) labels its segments the same
@@ -645,7 +651,14 @@ sequenceDiagram
   start over), takes the source the stream carries when it arrives. A
   reconnect also numbers the provider's turns from 0 again: turns of the new
   provider session are new turns with ids of their own
-  (`session-<n>:turn-<k>`), never revisions of the earlier session's. Local
+  (`session-<n>:turn-<k>`), never revisions of the earlier session's. A
+  speaker correction carries the source its turn was attributed to and is
+  dispatched on that source's timeline. The AssemblyAI client sends audio in
+  binary frames of 20 ms to 1000 ms whatever the length of the chunks it is
+  given (a mixed chunk that ends at a discontinuity can be a few
+  milliseconds): a short chunk leaves at the head of the next frame, and what
+  is still held at disconnect is padded with trailing silence to 20 ms. Every
+  sample is sent once and in order, so stream offsets are unchanged. Local
   Whisper and cloud-batch ASR handle N sources independently and are
   unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**

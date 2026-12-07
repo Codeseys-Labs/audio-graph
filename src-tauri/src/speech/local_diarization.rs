@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
+use crate::asr::TranscriptTiming;
 use crate::audio::pipeline::ProcessedAudioChunk;
 use crate::diarization::bus::{
     ClockInterval, ClockStretch, DiarizationBusStats, DiarizationLane, LocalDiarizationSpans,
@@ -248,9 +249,21 @@ impl LocalLaneLabels {
         start: f64,
         end: f64,
     ) -> Option<(String, String)> {
+        self.label_covering(source_id, stretch, &[(start, end)])
+    }
+
+    /// [`Self::label`] for a transcript whose audio was captured in several
+    /// disjoint stretches of time: the lane speaker who overlaps `intervals`
+    /// the most, summed over them and over nothing between them.
+    fn label_covering(
+        &self,
+        source_id: &str,
+        stretch: Option<ClockStretch>,
+        intervals: &[(f64, f64)],
+    ) -> Option<(String, String)> {
         let speaker = self
             .spans
-            .overlap_speaker(source_id, stretch?, start, end)?;
+            .overlap_speaker_in(source_id, stretch?, intervals)?;
         let (id, mut label) = crate::identity::local_cluster_key(source_id, speaker);
         let timeline = self
             .timeline
@@ -262,20 +275,25 @@ impl LocalLaneLabels {
         Some((id, label))
     }
 
-    /// [`Self::label`] for a transcript an ASR placed inside `segment`, the
-    /// accumulated audio it was given.
+    /// [`Self::label`] for a transcript of `segment`, the accumulated audio
+    /// an ASR was given, with times as `timing` says.
     ///
-    /// The ASR counts time through the segment's PCM, which has no samples
-    /// for capture time the source skipped. The lane's spans are on the
-    /// capture clock, so the transcript's times are put on it first
-    /// ([`AccumulatedSegment::capture_span`]).
+    /// The segment's PCM has no samples for capture time the source skipped
+    /// or this reader's queue dropped. The lane's spans are on the capture
+    /// clock and cover that time too: the lane had the audio the ASR did
+    /// not. So the transcript is matched against the stretches of the
+    /// capture clock its audio was captured in
+    /// ([`AccumulatedSegment::transcript_capture_intervals`]) and not the one
+    /// span from its first to its last: a speaker heard only in audio the ASR
+    /// never transcribed did not say the transcript's words.
     pub(crate) fn label_transcript(
         &self,
         segment: &AccumulatedSegment,
         transcript: &TranscriptSegment,
+        timing: TranscriptTiming,
     ) -> Option<(String, String)> {
-        let (start, end) = segment.capture_span(transcript.start_time, transcript.end_time);
-        self.label(&transcript.source_id, segment.clock_stretch, start, end)
+        let intervals = segment.transcript_capture_intervals(transcript, timing);
+        self.label_covering(&transcript.source_id, segment.clock_stretch, &intervals)
     }
 }
 
@@ -1505,7 +1523,9 @@ mod tests {
             }]
         );
 
-        let (start, end) = segment.capture_span(1.2, 1.4);
+        let intervals = segment.capture_intervals(1.2, 1.4);
+        assert_eq!(intervals.len(), 1, "no gap inside the transcript");
+        let (start, end) = intervals[0];
         assert!((start - 1.712).abs() < 1e-9, "start is {start}");
         assert!((end - 1.912).abs() < 1e-9, "end is {end}");
 
@@ -1520,7 +1540,9 @@ mod tests {
             confidence: 1.0,
         };
         assert_eq!(
-            labels.label_transcript(&segment, &transcript).unwrap(),
+            labels
+                .label_transcript(&segment, &transcript, TranscriptTiming::PcmOffsets)
+                .unwrap(),
             crate::identity::local_cluster_key("mic", 7),
             "the speaker of 1.712-1.912 s of capture time"
         );
@@ -1538,8 +1560,160 @@ mod tests {
             end_time: 0.4,
             ..transcript
         };
-        assert_eq!(segment.capture_span(0.1, 0.4), (0.1, 0.4));
-        assert_eq!(labels.label_transcript(&segment, &early), None);
+        assert_eq!(segment.capture_intervals(0.1, 0.4), vec![(0.1, 0.4)]);
+        assert_eq!(
+            labels.label_transcript(&segment, &early, TranscriptTiming::PcmOffsets),
+            None
+        );
+    }
+
+    /// Lane labels over an empty span store, and a way to record a span.
+    fn lane_labels() -> LocalLaneLabels {
+        LocalLaneLabels {
+            spans: LocalDiarizationSpans::default(),
+            timeline: Arc::new(Mutex::new(SpeakerTimeline::new("session"))),
+        }
+    }
+
+    fn record_span(labels: &LocalLaneLabels, start: f64, end: f64, global_speaker: u32) {
+        labels.spans.record(
+            "mic",
+            ClockInterval::default(),
+            SessionSpeakerSpan {
+                start,
+                end,
+                global_speaker,
+            },
+        );
+    }
+
+    fn transcript_at(start_time: f64, end_time: f64) -> TranscriptSegment {
+        TranscriptSegment {
+            id: "transcript".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "words".into(),
+            start_time,
+            end_time,
+            confidence: 0.9,
+        }
+    }
+
+    /// CodeRabbit speech/mod.rs:7565. A cloud response with text and no
+    /// `segments` gives its transcript the segment's own bounds, here 0 s and
+    /// 6.984 s. Those are capture times already. The window has a 5 s gap
+    /// 1.984 s in; mapped like an offset into the PCM, the end went on
+    /// another 5 s, to 11.984 s, and the transcript was matched against
+    /// whoever spoke for the five seconds after the window.
+    #[test]
+    fn a_transcript_of_the_whole_segment_is_not_shifted_by_the_segments_gaps() {
+        let mut accumulator = super::super::AudioAccumulator::new();
+        let mut segments = Vec::new();
+        for index in 0..62 {
+            segments.extend(accumulator.feed(&chunk("mic", index, 0.1)));
+        }
+        let mut late = chunk("mic", 0, 0.1);
+        late.timestamp = Some(Duration::from_millis(6_984));
+        segments.extend(accumulator.feed(&late));
+        assert_eq!(segments.len(), 1, "one full window");
+        let segment = segments.remove(0);
+        assert_eq!(segment.start_time, Duration::ZERO);
+        assert_eq!(segment.end_time, Duration::from_millis(6_984));
+        assert_eq!(
+            segment.capture_gaps,
+            vec![super::super::CaptureGap {
+                at: 62 * CHUNK,
+                missing: 80_000
+            }]
+        );
+
+        // What `asr::cloud` makes of a response without `segments`.
+        let transcript = transcript_at(
+            segment.start_time.as_secs_f64(),
+            segment.end_time.as_secs_f64(),
+        );
+        let intervals =
+            segment.transcript_capture_intervals(&transcript, TranscriptTiming::WholeSegment);
+        assert_eq!(intervals.len(), 2, "the audio before the gap and after it");
+        for (got, want) in intervals.iter().zip([(0.0, 1.984), (6.984, 7.016)]) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "{got:?} is not {want:?}"
+            );
+        }
+        // The bounds read as PCM offsets: the end lands 5 s past the window.
+        let shifted = segment.capture_intervals(transcript.start_time, transcript.end_time);
+        let shifted_end = shifted.last().unwrap().1;
+        assert!((shifted_end - 11.984).abs() < 1e-9, "end is {shifted_end}");
+
+        let labels = lane_labels();
+        // Speaker 3 is in the window's audio; 7 spoke through the gap and 9
+        // after the window, both for longer.
+        record_span(&labels, 0.0, 1.984, 3);
+        record_span(&labels, 2.0, 6.9, 7);
+        record_span(&labels, 7.1, 11.9, 9);
+        assert_eq!(
+            labels
+                .label_transcript(&segment, &transcript, TranscriptTiming::WholeSegment)
+                .unwrap(),
+            crate::identity::local_cluster_key("mic", 3)
+        );
+    }
+
+    /// CodeRabbit speech/mod.rs:1923. The lane heard A for 0-0.512 s, B for
+    /// 0.512-2.048 s and A again for 2.048-3.584 s. The ASR queue dropped
+    /// 0.512-2.048 s, so the ASR's window is A's audio alone, joined end to
+    /// end, and a transcript 0.4-0.8 s into it is A's words. On the capture
+    /// clock those words run from 0.4 s to 2.336 s; one span that long is
+    /// mostly B, who is only in the audio the ASR never had.
+    #[test]
+    fn a_speaker_heard_only_in_audio_the_asr_dropped_does_not_label_the_transcript() {
+        let (a, b) = (3, 7);
+        let labels = lane_labels();
+        record_span(&labels, 0.0, 0.512, a);
+        record_span(&labels, 0.512, 2.048, b);
+        record_span(&labels, 2.048, 3.584, a);
+
+        let mut accumulator = super::super::AudioAccumulator::new();
+        let mut segments = Vec::new();
+        for index in (0..16).chain(64..111) {
+            segments.extend(accumulator.feed(&chunk("mic", index, 0.1)));
+        }
+        assert_eq!(segments.len(), 1, "one full window");
+        let segment = segments.remove(0);
+        assert_eq!(segment.start_time, Duration::ZERO);
+        assert_eq!(
+            segment.capture_gaps,
+            vec![super::super::CaptureGap {
+                at: 16 * CHUNK,
+                missing: 48 * CHUNK as u64
+            }]
+        );
+
+        let transcript = transcript_at(0.4, 0.8);
+        let intervals =
+            segment.transcript_capture_intervals(&transcript, TranscriptTiming::PcmOffsets);
+        assert_eq!(intervals.len(), 2, "the dropped audio is in neither");
+        for (got, want) in intervals.iter().zip([(0.4, 0.512), (2.048, 2.336)]) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9,
+                "{got:?} is not {want:?}"
+            );
+        }
+        assert_eq!(
+            labels
+                .label_transcript(&segment, &transcript, TranscriptTiming::PcmOffsets)
+                .unwrap(),
+            crate::identity::local_cluster_key("mic", a)
+        );
+        assert_eq!(
+            labels
+                .label("mic", segment.clock_stretch, 0.4, 2.336)
+                .unwrap(),
+            crate::identity::local_cluster_key("mic", b),
+            "the one span from first word to last is mostly the dropped audio"
+        );
     }
 
     #[test]

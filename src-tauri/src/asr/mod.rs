@@ -1212,6 +1212,23 @@ pub struct SpeechSegment {
     pub num_frames: usize,
 }
 
+/// How the times of a transcript relate to the [`SpeechSegment`] it is of.
+///
+/// The segment's PCM is the audio that survived, joined end to end: it has no
+/// samples for capture time the source skipped. Whoever places a transcript
+/// on the capture clock needs to know which of the two its times are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptTiming {
+    /// The segment's start plus offsets the ASR reported into the PCM. Past
+    /// a gap in the segment's audio such a time is short of the capture
+    /// clock by the gap's length.
+    PcmOffsets,
+    /// The ASR reported no offsets. The transcript is of the whole segment
+    /// and carries the segment's own bounds, which are capture times
+    /// already.
+    WholeSegment,
+}
+
 /// Configuration for the ASR worker.
 pub struct AsrConfig {
     /// Path to the Whisper GGML model file under the managed models directory.
