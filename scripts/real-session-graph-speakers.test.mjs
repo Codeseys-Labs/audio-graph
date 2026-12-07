@@ -340,6 +340,24 @@ test("no tied node after the rename, or an app build without speaker_origin, is 
         [["result", "not_testable"], ["host", "not_testable"], ["guest", "not_testable"], ["kit_speaker", null]]);
 });
 
+test("a successful read of an absent graph is a row with no tied node; a failed read is no row", (t) => {
+    const sample = (materializedGraph) => ({ phase: "live", kind: "sample", t: 200, stage: "live", sinceStartS: 190, materializedGraph });
+    // The graph was there with the named node, then a read found none, then it was back.
+    const gone = summarize(t, savedGraphRun({ extra: [sample(null)] })).checks.c.savedGraph.host;
+    assert.deepEqual([gone.result, gone.failures, gone.samplesAfterRename, gone.samplesWithTiedNode], ["fail", ["tied_node_lost"], 4, 3]);
+    assert.deepEqual(gone.rows.map((r) => r.tiedNodes), [1, 1, 0, 1, 1]);
+    // A read that failed says nothing about the graph.
+    const failed = summarize(t, savedGraphRun({ extra: [sample({ error: "session_artifact_busy" })] })).checks.c.savedGraph.host;
+    assert.deepEqual([failed.result, failed.samplesAfterRename], ["pass", 3]);
+    // No graph at all after the relaunch is a lost node, not a missing sample.
+    const relaunch = { phase: "relaunch", kind: "relaunchRow", t: 5, materializedGraph: null };
+    const lost = summarize(t, savedGraphRun({ noReload: true, extra: [relaunch] })).checks.c.savedGraph.host;
+    assert.deepEqual([lost.result, lost.failures, lost.reloadSample], ["fail", ["tied_node_lost"], true]);
+    // Before any tied node was seen, an absent graph fails nothing.
+    const early = summarize(t, savedGraphRun({ before: none(), after: [none(), none()], reload: none(), extra: [sample(null)] }));
+    assert.deepEqual([early.checks.c.savedGraph.host.result, early.checks.c.savedGraph.host.failures], ["not_testable", []]);
+});
+
 test("a missing relaunch sample is not a pass", (t) => {
     const { checks } = summarize(t, savedGraphRun({ noReload: true }));
     assert.deepEqual([checks.c.savedGraph.host.result, checks.c.savedGraph.host.reloadSample], ["not_testable", false]);
@@ -546,9 +564,12 @@ test("the retry lines at Stop have their own counts and are no longer unknown", 
         line("projection_stop.retry_started lane=audio cause=synthetic_new_cause"),
         line("projection_stop.not_retried lane=graph reason=synthetic_new_reason"),
         line("projection_stop.retry_outcome lane=graph outcome=synthetic_new_outcome"),
-        // Malformed: the marker in another form.
+        // Malformed: the marker in another form, or with nothing after it.
         line("projection_stop.retry_outcome lane=graph outcome=failed"),
         line(`projection_stop.retry_started lane=notes cause=draft_unusable ${canary}`),
+        line("projection_stop.retry_started"),
+        line("projection_stop.retry_outcome"),
+        line("projection_stop.not_retried"),
         // The existing codes are unchanged.
         line("projection_stop.superseded"),
     ]);
@@ -568,8 +589,11 @@ test("the retry lines at Stop have their own counts and are no longer unknown", 
         { lane: "graph", reason: "unlisted_value", count: 1 },
         { lane: "notes", reason: "retry_already_used", count: 2 },
     ]);
-    assert.equal(retry.malformed, 2);
+    assert.equal(retry.malformed, 5);
     assert.equal(report.projectionStop.unknown, 0);
+    // Another code that only begins like a retry marker is an unknown Stop code, not a retry line.
+    const other = scan(t, [line("projection_stop.retry_started_twice lane=notes")]).projectionStop;
+    assert.deepEqual([other.retry.malformed, other.unknown], [0, 1]);
     assert.equal(report.projectionStop.codes["projection_stop.superseded"], 1);
     assert.doesNotMatch(JSON.stringify(report), /synthetic/);
     assert.deepEqual(summarize(t, [], { "log-live.json": report }).stopRetry.live, retry);

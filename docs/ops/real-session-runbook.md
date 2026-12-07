@@ -465,6 +465,8 @@ Each read also records the graph's `lastSequence`, `tied` (every row with a spea
 - `pass` when nothing failed, a tied node was seen, and the relaunch row has one.
 - `not_testable` otherwise: no tied node after the rename, or no relaunch row (`reloadSample: false`). A target that was not renamed is null.
 
+A successful read of an absent graph is a row with no tied node, during capture and after the relaunch, so a tied node seen before it reads as lost. A failed read, or one where the speaker groups could not be read, is no row.
+
 `checks.c.savedGraph.result` passes when every target passes, fails when one fails, and is otherwise `not_testable`. It is part of check c. Reported with it, never graded: `samplesAfterRename`, `samplesWithTiedNode` and `firstSampleWithTiedNode` (seconds since Start; null without rows); `followedWithoutPatch`, true when the name changed between two rows and the tied node's `updated_by_sequence` did not, false when every such change came with a write, null when no change from the anonymous label to the name was sampled; `followedPair`, the two rows of that change with whether the graph's `lastSequence` moved between them; `oldLabelNodesMax`, `oldLabelEdgesMax` and `untiedPersonNamedMax` over the rows after the rename; and `rows`, every row with `afterRename`. The two reads around the rename itself are rows too (`stage` `before_rename` and `after_rename`): a few seconds apart, they leave a patch little time to come in between, so `followedWithoutPatch` usually rests on them. They are reported and never graded; the verdict reads the samples and the relaunch. `checks.c.materializedGraphNamed`, whether any saved node had the name at the last sample, is reported and no longer graded.
 
 A saved graph read that could not use the session's speaker history shows tied nodes under their fallback labels and folds nothing; the app then logs `graph_speaker_labels_unavailable` at WARN. `graphSpeakerLabelsUnavailable` in `summary.json` counts those lines per launch (null without a counted log, or from a scan by an earlier kit). Read a `tied_node_not_named` or a `fold_did_not_hold` together with it: a count above zero says the read lacked the history; zero says the history was read and the name still did not show.
@@ -3437,7 +3439,7 @@ let unknownProjectionCodes = 0;
 // The one retry a lane may take at Stop, from projection_scheduler/stop_coverage.rs.
 // Each line is read whole; a value outside its closed set is counted under
 // `unlisted_value`, never copied, and a line with a marker but another form is malformed.
-const RETRY_MARKS = ["projection_stop.retry_started ", "projection_stop.retry_outcome ", "projection_stop.not_retried "];
+const RETRY_MARK = /^projection_stop\.(retry_started|retry_outcome|not_retried)(?![a-z0-9_])/;
 const RETRY_LANES = ["notes", "graph"];
 const RETRY_OUTCOMES = ["covered", "deadline_exceeded", "superseded"];
 const RETRY_REASONS = ["cause_never_retried", "attempts_used_up", "too_little_time_left", "basis_no_longer_current",
@@ -3769,7 +3771,7 @@ for (const raw of content.split(/\r?\n/)) {
   }
   const projectionCode = PROJECTION_CODES.includes(msg) ? msg : null;
   if (projectionCode) bump(projectionCodes, projectionCode);
-  else if (RETRY_MARKS.some((mark) => msg.startsWith(mark))) countRetry(msg);
+  else if (RETRY_MARK.test(msg)) countRetry(msg);
   // A renamed or new code shows up here instead of vanishing.
   else if (/^projection_(stop|capture|observation|dispatch)\./.test(msg)) unknownProjectionCodes += 1;
   if (msg.startsWith(ORIGINS_MARK)) {
@@ -4182,6 +4184,12 @@ function savedGraphTarget(word: string) {
       return r && counts && Number.isFinite(r.t) ? [{ stage, t: r.t, sinceStartS: r.sinceStartS ?? null, ...graphRow(r), ...counts }] : [];
     });
   const isAround = (r: Rec) => r.stage === "before_rename" || r.stage === "after_rename";
+  // A successful read of an absent graph (null) has no node of any speaker: a
+  // row of zeros, so a tied node seen before it reads as lost. A failed read,
+  // or one that gave no groups, is no row.
+  const countsIn = (graph: Rec | null | undefined): Rec | null => graph === null
+    ? { ...Object.fromEntries(speakerFields.map((k) => [k, 0])), tiedUpdatedBySequence: null }
+    : speakerCounts(graph?.speakers?.[word]);
   const rows: Rec[] = [
     ...before.flatMap((r) => {
       const counts = speakerCounts(r.speaker);
@@ -4190,12 +4198,12 @@ function savedGraphTarget(word: string) {
     }),
     ...around,
     ...samples.flatMap((r) => {
-      const counts = speakerCounts(r.materializedGraph?.speakers?.[word]);
+      const counts = countsIn(r.materializedGraph);
       return counts && Number.isFinite(r.t) ? [{ stage: r.stage, t: r.t, sinceStartS: r.sinceStartS ?? null,
         ...graphRow(r.materializedGraph), ...counts }] : [];
     }),
   ].sort((x, y) => x.t - y.t);
-  const reload = speakerCounts(relaunchGraph?.speakers?.[word]);
+  const reload = countsIn(relaunchGraph);
   if (reload) rows.push({ stage: "relaunch", t: null, sinceStartS: null, ...graphRow(relaunchGraph), ...reload });
   const after = rows.filter((r) => !isAround(r) && (r.stage === "relaunch" || r.t > renameAt));
   const failures = new Set<string>();
