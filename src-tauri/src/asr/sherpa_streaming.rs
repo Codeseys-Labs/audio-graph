@@ -70,6 +70,9 @@ impl SherpaStreamingWorker {
             }
         }
 
+        audio_graph_local_compute::LocalComputeRuntime::onnx()
+            .map_err(|error| format!("{}: {error}", error.diagnostic()))?;
+
         // Build the recognizer config (sherpa-onnx 1.13 API). All model-path
         // fields are `Option<String>`; config structs derive `Default`, so the
         // idiomatic pattern is "default then assign". `enable_endpoint` is a

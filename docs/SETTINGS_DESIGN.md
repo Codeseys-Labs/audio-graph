@@ -558,8 +558,8 @@ export interface ModelStatus {
     // The unbounded sherpa-onnx `Clustering` backend (ADR-0017) downloads its own
     // models (pyannote-segmentation-3.0 + NeMo TitaNet, registered in
     // `models/mod.rs`) but does NOT yet surface a dedicated `ModelStatus` field —
-    // it is feature-gated (`diarization-clustering`) and mutually exclusive with
-    // `Sortformer`. A backend-selector + per-backend readiness is the pending P2
+    // it is feature-gated (`diarization-clustering`) and can coexist at build
+    // time with `Sortformer` (ADR-0058). A backend-selector + per-backend readiness is the pending P2
     // UI work in ADR-0017.
 }
 

@@ -2,6 +2,8 @@
 
 mod budget;
 mod hardware;
+#[cfg(feature = "onnx-runtime")]
+mod onnx;
 mod probe;
 mod profile;
 mod scheduler;
@@ -13,6 +15,8 @@ pub use hardware::{
     HardwareInventory, HardwareProbe, PlatformHardwareProbe, ProbeCacheKey,
     select_execution_profile_with_inventory,
 };
+#[cfg(feature = "onnx-runtime")]
+pub use onnx::{LocalComputeRuntime, OnnxRuntimeError, SharedOnnxRuntime};
 pub use probe::PlatformVramProbe;
 pub use profile::{
     BackendCapability, ComputeBackend, ComputePrecision, ExecutionProfile, GpuLayerBudget,

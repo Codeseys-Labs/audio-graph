@@ -156,6 +156,8 @@ mod imp {
                 }
             }
             check_segmentation_window(segmentation_model)?;
+            audio_graph_local_compute::LocalComputeRuntime::onnx()
+                .map_err(|error| format!("{}: {error}", error.diagnostic()))?;
             let embedding = SpeakerEmbeddingExtractorConfig {
                 model: Some(embedding_model.display().to_string()),
                 ..Default::default()

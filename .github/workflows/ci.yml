@@ -196,6 +196,9 @@ jobs:
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"linux",   runner:$linux},
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"macos",   runner:$macos},
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"windows", runner:$windows},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"linux", runner:$linux},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"macos", runner:$macos},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"windows", runner:$windows},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"linux",   runner:$linux},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"macos",   runner:$macos},
               {profile:"llm-llama",              features:"cloud,llm-llama",              test_filter:"local_llama_stream", os:"windows", runner:$windows}
@@ -358,6 +361,7 @@ jobs:
             [asr-moonshine]='^src-tauri/src/asr/moonshine\.rs$'
             [sherpa-streaming]='^src-tauri/src/asr/sherpa_streaming\.rs$'
             [diarization-clustering]='^src-tauri/src/diarization/'
+            [shared-onnx]='^src-tauri/(src/diarization/|src/asr/sherpa_streaming\.rs|crates/(local-compute|decision-engine)/)'
             [llm-llama]='^src-tauri/src/llm/(engine|streaming)\.rs$'
           )
 
@@ -1038,6 +1042,55 @@ jobs:
             "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
 
+      - name: Provision checksum-pinned sherpa / ONNX Runtime shared libraries
+        if: matrix.profile == 'shared-onnx' || matrix.profile == 'diarization-clustering' || matrix.profile == 'sherpa-streaming'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.os }}-${{ runner.arch }}" in
+            linux-X64) suffix=linux-x64-shared-lib; sha=3e7ce80379c938668f11157b1f54a0272b40972f618f445dcae71d122764d1fa; lib=libonnxruntime.so ;;
+            macos-ARM64) suffix=osx-arm64-shared-lib; sha=995d38d323eef0bfbfe7432dcceffda91bbd95525a15fa64fed517ed368378b9; lib=libonnxruntime.dylib ;;
+            macos-X64) suffix=osx-x64-shared-lib; sha=24d37d744b9f4b6b6bff618ede6cede527d7c0073fcddeb554b5d13242a4544b; lib=libonnxruntime.dylib ;;
+            windows-X64) suffix=win-x64-shared-MT-Release-lib; sha=f923e5eacb6bca83914d89cb31afa579e11eeaff9af39f8ead82ad19f44b2c9f; lib=onnxruntime.dll ;;
+            *) echo "Unsupported sherpa shared-library runner"; exit 1 ;;
+          esac
+          name="sherpa-onnx-v1.13.4-$suffix"
+          dest="$(mktemp -d)"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.4/$name.tar.bz2" \
+            --output "$dest/$name.tar.bz2"
+          if [[ "${{ matrix.os }}" == macos ]]; then
+            echo "$sha  $dest/$name.tar.bz2" | shasum -a 256 --check
+          else
+            echo "$sha  $dest/$name.tar.bz2" | sha256sum --check
+          fi
+          tar -xjf "$dest/$name.tar.bz2" -C "$dest"
+          dir="$dest/$name/lib"
+          test -f "$dir/$lib"
+          if [[ "${{ matrix.os }}" == windows ]]; then
+            dir="$(cygpath -w "$dir")"
+            echo "$dir" >> "$GITHUB_PATH"
+          fi
+          echo "SHERPA_ONNX_LIB_DIR=$dir" >> "$GITHUB_ENV"
+          echo "AG_TEST_ORT_LIBRARY=$dir/$lib" >> "$GITHUB_ENV"
+
+      - name: Test shared ONNX Runtime initialization (Unix)
+        if: matrix.profile == 'shared-onnx' && matrix.os != 'windows'
+        working-directory: audio-graph/src-tauri
+        shell: bash
+        run: |
+          ORT_DYLIB_PATH="$AG_TEST_ORT_LIBRARY" cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
+
+      - name: Test shared ONNX Runtime initialization (Windows)
+        if: matrix.profile == 'shared-onnx' && matrix.os == 'windows'
+        working-directory: audio-graph/src-tauri
+        shell: pwsh
+        env:
+          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
+        run: |
+          $env:ORT_DYLIB_PATH = $env:AG_TEST_ORT_LIBRARY
+          cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
+
       - name: Cargo check (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
         working-directory: audio-graph/src-tauri
@@ -1048,6 +1101,19 @@ jobs:
         if: matrix.os != 'linux'
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --no-default-features --features "${{ matrix.features }}"
+
+      - name: Stage verified native DLLs beside Windows test executables
+        if: matrix.os == 'windows' && (matrix.profile == 'shared-onnx' || matrix.profile == 'diarization-clustering' || matrix.profile == 'sherpa-streaming')
+        working-directory: audio-graph/src-tauri
+        shell: pwsh
+        run: |
+          # sherpa-onnx-sys copies DLLs to target/debug and examples, not
+          # target/debug/deps. Windows searches System32 before PATH, where
+          # an incompatible onnxruntime.dll may shadow the pinned release.
+          $deps = Join-Path (Get-Location) 'target/debug/deps'
+          New-Item -ItemType Directory -Force $deps | Out-Null
+          Get-ChildItem -LiteralPath $env:SHERPA_ONNX_LIB_DIR -Filter '*.dll' |
+            Copy-Item -Destination $deps -Force
 
       - name: Cargo test (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
