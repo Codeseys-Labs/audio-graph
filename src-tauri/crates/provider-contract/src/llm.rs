@@ -24,7 +24,7 @@ use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    AuthorizedDispatch, CancellationToken, DataMovementReceipt, EgressBoundary,
+    AuthorizedDispatch, CancellationToken, DataClass, DataMovementReceipt, EgressBoundary,
     ModelIdentitySource, ModelPlacement, ProviderId, RouteId, RuntimeDiagnostic,
     RuntimeDiagnosticContext, RuntimeErrorCode, RuntimeErrorDiagnostic, RuntimeOperation,
     RuntimeSafeRecoveryAction, UsageReport,
@@ -178,10 +178,27 @@ impl LlmRequest {
         self
     }
 
-    /// Recheck every admitted data class against the sealed policy. Adapters
-    /// call this as the last step before content can leave the process.
+    /// The data classes this request's content carries, whatever the proof
+    /// was minted for: every prompt is [`DataClass::Prompts`], and a grounded
+    /// chat with non-empty context also carries [`DataClass::GraphContext`].
+    pub fn carried_data_classes(&self) -> Vec<DataClass> {
+        let mut classes = vec![DataClass::Prompts];
+        if matches!(&self.prompt, LlmPrompt::GroundedChat { context, .. } if !context.is_empty()) {
+            classes.push(DataClass::GraphContext);
+        }
+        classes
+    }
+
+    /// Recheck every admitted data class, and every class the prompt itself
+    /// carries, against the sealed policy. A carried class the proof was not
+    /// minted for fails closed, so a receipt built from the proof always
+    /// names every class that moved. Adapters call this as the last step
+    /// before content can leave the process.
     pub fn check_egress(&self) -> Result<(), RuntimeDiagnostic> {
         for &data_class in self.auth.data_classes() {
+            self.auth.check(data_class)?;
+        }
+        for data_class in self.carried_data_classes() {
             self.auth.check(data_class)?;
         }
         Ok(())
@@ -874,6 +891,58 @@ mod tests {
             ))
             .is_err()
         );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn authorized_for(data_classes: Vec<DataClass>) -> AuthorizedDispatch {
+        let mut admission = admission(ProviderContentEgressPolicy::allow("byok_cloud"));
+        admission.data_classes = data_classes;
+        authorize_dispatch(admission).expect("an allowed cloud admission mints")
+    }
+
+    #[test]
+    fn egress_checks_the_classes_the_prompt_carries_not_only_the_minted_ones() {
+        let provider = FakeProvider::new(ROUTE);
+        let grounded = |auth| {
+            LlmRequest::new(
+                auth,
+                LlmPrompt::GroundedChat {
+                    context: "graph".to_string(),
+                    history: Vec::new(),
+                },
+            )
+        };
+
+        // Grounded context the proof was not minted for never leaves.
+        let error = ready(dispatch_completion(
+            &provider,
+            grounded(authorized_for(vec![DataClass::Prompts])),
+            CancellationToken::new(),
+        ))
+        .expect_err("graph context was not admitted");
+        assert!(matches!(
+            &error.diagnostic,
+            RuntimeDiagnostic::Runtime(e) if e.code == RuntimeErrorCode::PolicyBlocked
+        ));
+        assert!(error.receipt.data_classes.is_empty());
+
+        // A prompt always carries `Prompts`, even when only another class was minted.
+        let messages = LlmRequest::new(
+            authorized_for(vec![DataClass::GraphContext]),
+            LlmPrompt::Messages(Vec::new()),
+        );
+        assert!(messages.check_egress().is_err());
+
+        // An empty context carries no graph context.
+        let empty = LlmRequest::new(
+            authorized_for(vec![DataClass::Prompts]),
+            LlmPrompt::GroundedChat {
+                context: String::new(),
+                history: Vec::new(),
+            },
+        );
+        assert_eq!(empty.carried_data_classes(), vec![DataClass::Prompts]);
+        assert!(empty.check_egress().is_ok());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 

@@ -687,17 +687,28 @@ pub(crate) async fn drain_engine_stream_events(
 /// All early exits (HTTP non-2xx, network error, malformed JSON, cancel
 /// token tripped) emit exactly one terminal frame, so the consumer side
 /// always sees one terminator regardless of the failure mode.
+/// The client builder for an SSE request to `url`, from `base`. An IP-literal
+/// loopback endpoint gets the loopback invariant (#698): no proxy and no
+/// redirect. Any other endpoint follows same-origin redirects only.
+pub(crate) fn sse_client_builder(
+    url: &str,
+    base: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    let builder = base.connect_timeout(std::time::Duration::from_secs(10));
+    if crate::settings::endpoint_is_ip_loopback(url) {
+        crate::llm::http_diag::loopback_async_builder(builder)
+    } else {
+        builder.redirect(same_origin_redirects())
+    }
+}
+
 pub(crate) async fn run_sse_stream(
     request: StreamRequest,
     tx: mpsc::Sender<TokenDelta>,
     cancel: CancellationToken,
     metadata: StreamContextMetadata,
 ) {
-    let client = match reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(same_origin_redirects())
-        .build()
-    {
+    let client = match sse_client_builder(&request.url, reqwest::Client::builder()).build() {
         Ok(c) => c,
         Err(_) => {
             send_terminal(
@@ -3254,5 +3265,88 @@ mod tests {
         assert_eq!(receipt.usage.total_tokens, Some(3113));
         assert_eq!(receipt.usage.cache_read_tokens, None);
         assert_eq!(receipt.terminal_diagnostic, None);
+    }
+
+    /// #698: a consumer that drops its receiver while deltas are still being
+    /// forwarded abandons the stream before its terminal. The call already
+    /// sent its prompt, so it still records exactly one receipt: sent, with
+    /// the closed `cancelled` diagnostic.
+    ///
+    /// A current-thread runtime runs the producer task on this thread, so the
+    /// capture sees this call's receipts and no other test's.
+    #[tokio::test]
+    async fn a_receiver_dropped_mid_stream_still_records_one_cancelled_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n\
+                    data: [DONE]\n\n";
+        let (base, _started) = spawn_slow_sse_mock(body).await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            "graph context".to_string(),
+            StreamParams::default(),
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(TokenDelta::Delta { .. })),
+            "the first delta arrives"
+        );
+        assert_eq!(capture.count(), 0, "no terminal yet, no receipt yet");
+        drop(rx);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while capture.count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough for a second receipt, were one ever recorded.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "exactly one receipt: {receipts:?}");
+        let receipt = &receipts[0];
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert_eq!(
+            receipt.data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ],
+            "the prompt was sent"
+        );
+        assert_eq!(
+            receipt
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/cancelled")
+        );
+    }
+
+    /// #698: a stream that runs to its terminal records exactly one receipt,
+    /// the terminal's: the abandoned-stream guard adds none.
+    #[tokio::test]
+    async fn a_finished_stream_records_exactly_one_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let base = spawn_sse_mock(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"heron\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            String::new(),
+            StreamParams::default(),
+        ));
+        while let Some(frame) = rx.recv().await {
+            if !matches!(frame, TokenDelta::Delta { .. }) {
+                break;
+            }
+        }
+        // The producer drops its stream after the terminal.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].terminal_diagnostic, None);
     }
 }

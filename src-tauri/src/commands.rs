@@ -17695,7 +17695,7 @@ mod tests {
             ..crate::settings::AppSettings::default()
         };
         settings.llm_provider = crate::settings::LlmProvider::Api {
-            endpoint: "http://localhost:11434/v1".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
             api_key: String::new(),
             model: "llama3.2".to_string(),
         };
@@ -17707,6 +17707,22 @@ mod tests {
         assert!(
             policy.check_prompt("llm.api").is_ok(),
             "local-only mode should allow loopback OpenAI-compatible LLM endpoints"
+        );
+
+        // #698: a hostname is resolved by the system, so `localhost` is not
+        // treated as loopback and local-only mode refuses it.
+        settings.llm_provider = crate::settings::LlmProvider::Api {
+            endpoint: "http://localhost:11434/v1".to_string(),
+            api_key: String::new(),
+            model: "llama3.2".to_string(),
+        };
+        let hostname_policy = provider_content_egress_policy_from_settings(
+            &settings,
+            settings.llm_provider.requires_cloud_content_transfer(),
+        );
+        assert!(
+            hostname_policy.check_prompt("llm.api").is_err(),
+            "local-only mode refuses a hostname LLM endpoint"
         );
 
         settings.llm_provider = crate::settings::LlmProvider::Api {

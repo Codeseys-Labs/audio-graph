@@ -514,7 +514,7 @@ impl AttemptedRouteIdentity {
         let requires_cloud_transfer = match route.provider_id {
             "llm.local_llama" | "llm.mistralrs" => false,
             "llm.api" => endpoint
-                .map(|endpoint| !crate::settings::endpoint_is_loopback(endpoint))
+                .map(|endpoint| !crate::settings::endpoint_is_ip_loopback(endpoint))
                 .unwrap_or(true),
             // llm.cerebras, llm.sambanova, llm.openrouter, llm.aws_bedrock: pinned
             // cloud rows with no loopback deployment, so no endpoint check needed.

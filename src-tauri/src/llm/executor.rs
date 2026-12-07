@@ -20,7 +20,7 @@ use crate::llm::engine::{ChatMessage, ChatOutcome, engine_not_loaded};
 use crate::llm::provider::{
     AdmittedClient, BedrockLlm, HttpTarget, LocalLlamaLlm, OpenAiCompatLlm, OpenRouterLlm,
     RetiredMistralRsLlm, RoutedLlm, TRANSCRIPT_DATA_CLASSES, block_on, metered, record_receipt,
-    unminted_receipt, wire_evidence,
+    unminted_receipt, usage_from_wire, wire_evidence,
 };
 use crate::llm::{ApiClient, LlmEngine, MistralRsEngine, OpenRouterClient};
 use crate::projection_llm::{
@@ -935,7 +935,15 @@ fn chat_on_route(
     messages: &[ChatMessage],
     graph_context: &str,
 ) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    provider.prepare_chat(route)?;
+    // A refusal before any proof is minted (no client, a replaced client, a
+    // route with no blocking path) is on record as a receipt that moved
+    // nothing, as a refused mint is below.
+    provider.prepare_chat(route).inspect_err(|diagnostic| {
+        record_receipt(&unminted_receipt(
+            &provider.capabilities(),
+            diagnostic.clone(),
+        ));
+    })?;
     let request = provider
         .chat_request(messages, graph_context, LlmSamplingParams::default())
         .inspect_err(|diagnostic| {
@@ -1101,6 +1109,10 @@ struct ProjectionCacheContext {
     /// Which projection kind this job is, so the constrained paths can request
     /// the kind-scoped strict output schema.
     kind: ProjectionKind,
+    /// The data classes the prompt carries, minted into every call's proof
+    /// and recorded on its receipt: a Notes prompt that renders the document
+    /// outline carries `Notes` as well as the transcript.
+    data_classes: Vec<audio_graph_provider_contract::DataClass>,
 }
 
 impl ProjectionCacheContext {
@@ -1220,6 +1232,10 @@ fn run_projection_patch_dispatch(
         cache_breakpoint_message_index:
             crate::projection_llm::PROJECTION_STABLE_PREFIX_MESSAGE_COUNT.saturating_sub(1),
         kind: job.kind.clone(),
+        // The same condition under which the prompt renders the outline.
+        data_classes: crate::llm::provider::projection_data_classes(
+            job.kind == ProjectionKind::Notes && snapshot.notes.is_some(),
+        ),
     };
 
     run_projection_patch_on_route(
@@ -1682,9 +1698,10 @@ fn job_client_approved<T: crate::llm::provider::JobClient>(
 /// own gate reports; its refusal is recorded as a receipt that moved nothing.
 fn transcript_call_template(
     provider: &dyn RoutedLlm,
+    data_classes: &[audio_graph_provider_contract::DataClass],
     template: impl FnOnce(&audio_graph_provider_contract::AuthorizedDispatch) -> LlmReceiptTemplate,
 ) -> Result<LlmReceiptTemplate, HttpFailure> {
-    match provider.mint(&TRANSCRIPT_DATA_CLASSES) {
+    match provider.mint(data_classes) {
         Ok(auth) => Ok(template(&auth)),
         Err(diagnostic) => {
             record_receipt(&unminted_receipt(&provider.capabilities(), diagnostic));
@@ -1694,21 +1711,58 @@ fn transcript_call_template(
 }
 
 /// Run one wire call and record its receipt.
+///
+/// Exactly one receipt for the call however it ends: a call that unwinds
+/// after its client handed a request to the transport is recorded as sent,
+/// with a closed `internal` diagnostic and unknown usage, by
+/// [`ReceiptOnUnwind`].
 fn metered_wire<T>(
     template: &LlmReceiptTemplate,
     requests_sent: &dyn Fn() -> u64,
     call: impl FnOnce() -> Result<T, HttpFailure>,
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> Result<T, HttpFailure> {
+    let mut guard = ReceiptOnUnwind {
+        template,
+        requests_sent,
+        sent_before: requests_sent(),
+        recorded: false,
+    };
     let (result, receipt) = metered(template, requests_sent, call, evidence);
+    guard.recorded = true;
     record_receipt(&receipt);
     result
 }
 
+/// Records a sent receipt for a wire call that unwound before its own
+/// receipt was recorded, if its client sent a request during it.
+struct ReceiptOnUnwind<'a> {
+    template: &'a LlmReceiptTemplate,
+    requests_sent: &'a dyn Fn() -> u64,
+    sent_before: u64,
+    recorded: bool,
+}
+
+impl Drop for ReceiptOnUnwind<'_> {
+    fn drop(&mut self) {
+        if !self.recorded && (self.requests_sent)() > self.sent_before {
+            record_receipt(&self.template.sent(
+                None,
+                UsageReport::default(),
+                Some(executor_failure(Code::Internal)),
+            ));
+        }
+    }
+}
+
 /// The receipt template for an in-process engine call. Minting cannot fail
 /// for an in-process route: nothing leaves the process.
-fn local_call_template(provider: &dyn RoutedLlm, model: &str) -> Option<LlmReceiptTemplate> {
-    provider.mint(&TRANSCRIPT_DATA_CLASSES).ok().map(|auth| {
+fn local_call_template(
+    provider: &dyn RoutedLlm,
+    data_classes: &[audio_graph_provider_contract::DataClass],
+    model: &str,
+) -> Option<LlmReceiptTemplate> {
+    provider.mint(data_classes).ok().map(|auth| {
         LlmReceiptTemplate::from_dispatch(
             &auth,
             "in_process",
@@ -1751,7 +1805,9 @@ fn projection_api(
             )
         })?;
     let live = api_route_for_client(route, client).map_err(route_refused)?;
-    let template = transcript_call_template(provider, |auth| provider.template(auth))?;
+    let template = transcript_call_template(provider, &cache.data_classes, |auth| {
+        provider.template(auth)
+    })?;
     // Stamped from the job's client endpoint once a transport attempt passed
     // admission, and whatever the attempt's outcome, so a failure still names
     // the route actually dialled rather than the (possibly stale)
@@ -1875,7 +1931,9 @@ fn projection_openrouter(
             )
         })?;
     let live = openrouter_route_for_client(route, client).map_err(route_refused)?;
-    let template = transcript_call_template(provider, |auth| provider.template(auth))?;
+    let template = transcript_call_template(provider, &cache.data_classes, |auth| {
+        provider.template(auth)
+    })?;
     // OpenRouter has no loopback deployment, so unlike the API route above no
     // endpoint string is needed to know this is remote. Stamped as there:
     // once a transport attempt passed admission, on return or unwind.
@@ -2017,6 +2075,7 @@ fn projection_native(
     provider: &LocalLlamaLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
+    data_classes: &[audio_graph_provider_contract::DataClass],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
@@ -2038,7 +2097,11 @@ fn projection_native(
     let engine = guard.as_ref().ok_or_else(|| {
         ProjectionGenerationError::before_call(Cause::ClientUnavailable, "Native LLM is not loaded")
     })?;
-    let template = local_call_template(provider, crate::llm::provider::LOCAL_LLAMA_MODEL);
+    let template = local_call_template(
+        provider,
+        data_classes,
+        crate::llm::provider::LOCAL_LLAMA_MODEL,
+    );
     // The engine is invoked: the call is sent, whatever it returns.
     dispatch.mark_sent();
     let outcome = engine.chat(messages, "").map_err(|e| {
@@ -2069,6 +2132,7 @@ fn projection_mistralrs(
     provider: &RetiredMistralRsLlm,
     route: &AuthorizedRoute,
     messages: &[ChatMessage],
+    data_classes: &[audio_graph_provider_contract::DataClass],
     attempted_route: &mut Option<AttemptedRouteIdentity>,
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
@@ -2089,7 +2153,11 @@ fn projection_mistralrs(
     let slot = provider.engine.as_ref().ok_or_else(not_loaded)?;
     let guard = MistralRsEngine::lock_for_inference(slot);
     let engine = guard.as_ref().ok_or_else(not_loaded)?;
-    let template = local_call_template(provider, crate::llm::provider::MISTRALRS_MODEL);
+    let template = local_call_template(
+        provider,
+        data_classes,
+        crate::llm::provider::MISTRALRS_MODEL,
+    );
     // The engine is invoked: the call is sent, whatever it returns. The
     // JSON-mode fallback below is the same call.
     dispatch.mark_sent();
@@ -2185,7 +2253,11 @@ fn extraction_client<T: crate::llm::provider::JobClient>(target: &HttpTarget<T>)
 fn extract_native(provider: &LocalLlamaLlm, text: &str, speaker: &str) -> Option<ExtractionResult> {
     let guard = extraction_slot(provider.engine.as_ref()?)?;
     let engine = guard.as_ref()?;
-    let template = local_call_template(provider, crate::llm::provider::LOCAL_LLAMA_MODEL);
+    let template = local_call_template(
+        provider,
+        &TRANSCRIPT_DATA_CLASSES,
+        crate::llm::provider::LOCAL_LLAMA_MODEL,
+    );
     match engine.extract_entities(text, speaker) {
         Ok(result) => {
             record_local_call(template.as_ref(), None, None);
@@ -2197,6 +2269,14 @@ fn extract_native(provider: &LocalLlamaLlm, text: &str, speaker: &str) -> Option
             None
         }
     }
+}
+
+/// What an extraction's receipt keeps from the attempt that answered it: the
+/// served model and the usage the provider reported, cache reads included.
+fn extraction_evidence(
+    (_, wire): &(ExtractionResult, WireOutcome),
+) -> (Option<String>, UsageReport) {
+    (wire.served_model.clone(), usage_from_wire(wire.usage))
 }
 
 /// The extraction-failure tail both HTTP routes share.
@@ -2218,7 +2298,9 @@ fn extract_api(
         log::warn!("LLM extraction route refused: {error}");
         return None;
     }
-    let template = match transcript_call_template(provider, |auth| provider.template(auth)) {
+    let template = match transcript_call_template(provider, &TRANSCRIPT_DATA_CLASSES, |auth| {
+        provider.template(auth)
+    }) {
         Ok(template) => template,
         Err(failure) => return extraction_failed("API", failure),
     };
@@ -2226,9 +2308,9 @@ fn extract_api(
         &template,
         &|| client.requests_sent(),
         || client.extract_entities_diagnostic(text, speaker, context),
-        |_| (None, UsageReport::default()),
+        extraction_evidence,
     ) {
-        Ok(result) => Some(result),
+        Ok((result, _)) => Some(result),
         Err(failure) => extraction_failed("API", failure),
     }
 }
@@ -2245,7 +2327,9 @@ fn extract_openrouter(
         log::warn!("LLM extraction route refused: {error}");
         return None;
     }
-    let template = match transcript_call_template(provider, |auth| provider.template(auth)) {
+    let template = match transcript_call_template(provider, &TRANSCRIPT_DATA_CLASSES, |auth| {
+        provider.template(auth)
+    }) {
         Ok(template) => template,
         Err(failure) => return extraction_failed("OpenRouter", failure),
     };
@@ -2253,9 +2337,9 @@ fn extract_openrouter(
         &template,
         &|| client.requests_sent(),
         || client.extract_entities_diagnostic(text, speaker, context),
-        |_| (None, UsageReport::default()),
+        extraction_evidence,
     ) {
-        Ok(result) => Some(result),
+        Ok((result, _)) => Some(result),
         Err(failure) => extraction_failed("OpenRouter", failure),
     }
 }
@@ -2329,11 +2413,18 @@ impl ExecutorLlm for LocalLlamaLlm {
         &self,
         route: &AuthorizedRoute,
         messages: &[ChatMessage],
-        _cache: &ProjectionCacheContext,
+        cache: &ProjectionCacheContext,
         attempted_route: &mut Option<AttemptedRouteIdentity>,
         dispatch: &CallDispatch,
     ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
-        projection_native(self, route, messages, attempted_route, dispatch)
+        projection_native(
+            self,
+            route,
+            messages,
+            &cache.data_classes,
+            attempted_route,
+            dispatch,
+        )
     }
 }
 
@@ -2442,11 +2533,18 @@ impl ExecutorLlm for RetiredMistralRsLlm {
         &self,
         route: &AuthorizedRoute,
         messages: &[ChatMessage],
-        _cache: &ProjectionCacheContext,
+        cache: &ProjectionCacheContext,
         attempted_route: &mut Option<AttemptedRouteIdentity>,
         dispatch: &CallDispatch,
     ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
-        projection_mistralrs(self, route, messages, attempted_route, dispatch)
+        projection_mistralrs(
+            self,
+            route,
+            messages,
+            &cache.data_classes,
+            attempted_route,
+            dispatch,
+        )
     }
 }
 
@@ -2762,6 +2860,38 @@ mod tests {
         let route =
             authorize_route_dispatch(&LlmProvider::LocalLlama).expect("local_llama is selectable");
         assert_eq!(route.id(), "route.local_llama");
+
+        // #698: a reply whose optional telemetry cannot be read (a cache
+        // count of `1e400`) still reports its typed `total_tokens` to the
+        // caller. The receipt keeps only what the best-effort read found.
+        // Raw text: a `serde_json::Value` cannot hold `1e400`.
+        let body = r#"{"choices":[{"message":{"content":"hi again"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_tokens_details":1e400}}"#
+            .to_string();
+        let (base, _) = rt.block_on(spawn_counting_mock(vec![body]));
+        let handles = handles_with_only_api_client(&base);
+        let provider = LlmProvider::Api {
+            endpoint: base,
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        let (outcome, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let outcome = run_chat(&handles, &provider, &[], "graph context");
+            (outcome, capture.finish())
+        })
+        .join()
+        .expect("worker thread panic");
+        let outcome = outcome.expect("a completed chat reply");
+        assert_eq!(outcome.text, "hi again");
+        assert_eq!(
+            outcome.tokens_used, 15,
+            "the typed total survives a telemetry read that failed"
+        );
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].usage.total_tokens, None,
+            "the receipt never invents what the best-effort read lost"
+        );
     }
 
     // ----- repair: same route, one route only -------------------------------
@@ -4445,6 +4575,7 @@ mod tests {
             session_id: job.session_id.clone(),
             cache_breakpoint_message_index: 0,
             kind: job.kind.clone(),
+            data_classes: crate::llm::provider::projection_data_classes(false),
         };
 
         std::thread::spawn(move || {
@@ -5978,6 +6109,8 @@ mod tests {
             api_client: Arc::new(Mutex::new(Some(probe_api_client(&base)))),
             ..empty_slots()
         });
+        let (receipts_tx, receipts_rx) = std::sync::mpsc::channel();
+        let receipts_tx = Mutex::new(receipts_tx);
         // The dial unwinds inside the client, after its first request passed
         // admission and was answered, before the dial returns.
         let executor = LlmExecutor::with_runner(
@@ -6000,19 +6133,26 @@ mod tests {
                 };
                 let _response_tx = response_tx;
                 crate::llm::http_diag::after_send::set(|| panic!("the dial unwinds"));
-                let _ = run_projection_patch(
-                    &backends,
-                    &provider,
-                    &job,
-                    &ledger,
-                    snapshots.view(),
-                    sequence,
-                    created_at_ms,
-                    &attempted_route,
-                    &usage,
-                    &mut SpeakerRepairBudget::default(),
-                );
-                unreachable!("the dial unwound");
+                let capture = crate::llm::provider::ReceiptCapture::start();
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = run_projection_patch(
+                        &backends,
+                        &provider,
+                        &job,
+                        &ledger,
+                        snapshots.view(),
+                        sequence,
+                        created_at_ms,
+                        &attempted_route,
+                        &usage,
+                        &mut SpeakerRepairBudget::default(),
+                    );
+                }));
+                let _ = receipts_tx.lock().expect("receipts").send(capture.finish());
+                match unwound {
+                    Err(payload) => std::panic::resume_unwind(payload),
+                    Ok(()) => unreachable!("the dial unwound"),
+                }
             }),
         );
         let provider = LlmProvider::Api {
@@ -6074,6 +6214,21 @@ mod tests {
               usage_reports=0 input_tokens=unknown output_tokens=unknown \
               total_tokens=unknown cached_input_tokens=unknown"
             ]
+        );
+        // #698: the call that unwound after its send still left one receipt,
+        // sent, with the closed internal diagnostic.
+        let receipts = receipts_rx
+            .recv_timeout(JOB_WAIT)
+            .expect("the runner's receipts");
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert!(!receipts[0].data_classes.is_empty(), "{receipts:?}");
+        assert_eq!(
+            receipts[0]
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/internal")
         );
     }
 
@@ -6532,26 +6687,39 @@ mod tests {
         endpoint: &str,
         before: impl FnOnce() + Send + 'static,
     ) -> ProjectionPatchAttempt {
+        run_api_notes_job_with_receipts(handles, endpoint, None, before).0
+    }
+
+    /// [`run_api_notes_job`], with the job's notes snapshot, returning the
+    /// receipts this one job recorded on its own thread.
+    fn run_api_notes_job_with_receipts(
+        handles: BackendHandles,
+        endpoint: &str,
+        notes: Option<crate::projections::MaterializedNotes>,
+        before: impl FnOnce() + Send + 'static,
+    ) -> (ProjectionPatchAttempt, Vec<DataMovementReceipt>) {
         let provider = LlmProvider::Api {
             endpoint: endpoint.to_string(),
             api_key: "sk-route-removal-probe".to_string(),
             model: "probe-model".to_string(),
         };
         std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
             before();
             let (job, ledger) = projection_test_job(ProjectionKind::Notes);
-            run_projection_patch(
+            let attempt = run_projection_patch(
                 &handles,
                 &provider,
                 &job,
                 &ledger,
-                None.into(),
+                notes.as_ref().into(),
                 1,
                 100,
                 &Mutex::new(None),
                 &Mutex::default(),
                 &mut SpeakerRepairBudget::default(),
-            )
+            );
+            (attempt, capture.finish())
         })
         .join()
         .expect("worker thread panic")
@@ -6752,26 +6920,205 @@ mod tests {
     fn a_projection_under_a_blocked_policy_records_a_receipt_that_moved_nothing() {
         let rt = tokio::runtime::Runtime::new().expect("rt");
         let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("notes")]));
-        // A model name only this test uses, so its receipt can be told apart.
         let blocked = probe_api_client_with_model(&base, "blocked-receipt-probe")
             .with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::block(
                 "explicit_policy_required",
             ));
-        let attempt = run_api_notes_job(
+        // Only this job's own receipts: captured on its thread.
+        let (attempt, receipts) = run_api_notes_job_with_receipts(
             Arc::new(OpenAiCompatLlm::admitted(present(blocked))),
             &base,
+            None,
             || {},
         );
 
         assert!(attempt.outcome.is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 0);
-        let receipts = crate::llm::provider::recorded_receipts(|r| {
-            r.route_id == "route.openai_compatible"
-                && r.data_classes.is_empty()
-                && r.terminal_diagnostic.as_ref().map(ToString::to_string)
-                    == Some("runtime/policy_blocked".to_string())
-        });
-        assert!(!receipts.is_empty(), "the refusal is on record");
+        assert_eq!(receipts.len(), 1, "one refusal on record: {receipts:?}");
+        let receipt = &receipts[0];
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert!(receipt.data_classes.is_empty(), "nothing moved");
+        assert_eq!(
+            receipt
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/policy_blocked")
+        );
+    }
+
+    /// #698: a Notes projection whose prompt renders the live notes outline
+    /// carries `Notes`, minted into its proof and recorded on every receipt.
+    #[test]
+    fn a_notes_projection_with_its_outline_records_the_notes_class() {
+        use audio_graph_provider_contract::DataClass;
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let unusable = serde_json::json!({
+            "operations": [{ "type": "numbat-draft", "id": "quokka-operation" }]
+        })
+        .to_string();
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![
+            reply_with_usage(&unusable, 61, 0),
+            reply_with_usage(&unusable, 61, 0),
+        ]));
+        let (attempt, receipts) = run_api_notes_job_with_receipts(
+            handles_with_api_model(&base, "probe-model"),
+            &base,
+            Some(crate::projections::MaterializedNotes::new("session-1")),
+            || {},
+        );
+        assert!(attempt.outcome.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(receipts.len(), 2, "one receipt per wire call");
+        for receipt in &receipts {
+            assert_eq!(
+                receipt.data_classes,
+                vec![
+                    DataClass::Prompts,
+                    DataClass::TranscriptText,
+                    DataClass::Notes
+                ]
+            );
+        }
+
+        // Without the snapshot the outline is not rendered, and no `Notes`.
+        assert_eq!(
+            crate::llm::provider::projection_data_classes(false),
+            TRANSCRIPT_DATA_CLASSES.to_vec()
+        );
+    }
+
+    /// #698: a chat its provider refuses before any proof is minted (here,
+    /// the job has no client) is on record as a receipt that moved nothing.
+    #[test]
+    fn a_chat_refused_before_its_mint_records_a_receipt_that_moved_nothing() {
+        let handles: BackendHandles = Arc::new(OpenAiCompatLlm::admitted(AdmittedClient::Absent));
+        let provider = LlmProvider::Api {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            api_key: String::new(),
+            model: "probe-model".to_string(),
+        };
+        let (result, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let result = run_chat(&handles, &provider, &[], "graph context");
+            (result, capture.finish())
+        })
+        .join()
+        .expect("worker thread panic");
+
+        assert_eq!(
+            result.expect_err("no client"),
+            executor_failure(Code::InvalidConfiguration)
+        );
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert!(receipts[0].data_classes.is_empty(), "nothing moved");
+        assert_eq!(
+            receipts[0].terminal_diagnostic,
+            Some(executor_failure(Code::InvalidConfiguration))
+        );
+    }
+
+    /// #698: an extraction's receipt keeps the served model and the usage
+    /// the provider reported, cache reads included.
+    #[test]
+    fn an_extraction_receipt_keeps_its_served_model_and_usage() {
+        let _guard = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EXTRACTION_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let extraction = serde_json::json!({ "entities": [], "relations": [] }).to_string();
+        let reply = serde_json::json!({
+            "model": "served-extraction-model",
+            "choices": [{ "message": { "content": extraction }, "finish_reason": "stop" }],
+            "usage": {
+                "prompt_tokens": 70,
+                "completion_tokens": 5,
+                "total_tokens": 75,
+                "prompt_tokens_details": { "cached_tokens": 33 }
+            }
+        })
+        .to_string();
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![reply]));
+        let handles = handles_with_only_api_client(&base);
+        let provider = LlmProvider::Api {
+            endpoint: base,
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        let (result, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let result = run_extraction(&handles, &provider, "Alice met Bob", "Alice", "");
+            (result, capture.finish())
+        })
+        .join()
+        .expect("worker thread panic");
+
+        assert!(result.is_some(), "the extraction parsed");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        let receipt = &receipts[0];
+        assert_eq!(
+            receipt.model_identity_source,
+            audio_graph_provider_contract::ModelIdentitySource::Served
+        );
+        assert!(receipt.served_model.is_some());
+        assert_eq!(receipt.usage.input_tokens, Some(70));
+        assert_eq!(receipt.usage.total_tokens, Some(75));
+        assert_eq!(receipt.usage.cache_read_tokens, Some(33));
+        assert_eq!(
+            receipt.data_classes,
+            TRANSCRIPT_DATA_CLASSES.to_vec(),
+            "an extraction carries the transcript"
+        );
+    }
+
+    /// The vLLM structured-output request a server refuses was sent, so it
+    /// keeps its own receipt; the JSON-mode resend that answers gets another.
+    #[test]
+    fn a_vllm_extraction_fallback_records_one_receipt_per_attempt() {
+        let _guard = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EXTRACTION_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let extraction = serde_json::json!({ "entities": [], "relations": [] }).to_string();
+        let reply = serde_json::json!({
+            "model": "served-fallback-model",
+            "choices": [{ "message": { "content": extraction }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 4, "total_tokens": 44 }
+        })
+        .to_string();
+        let (base, bodies) = rt.block_on(spawn_capturing_mock_with(
+            vec![(400, "{}".to_string()), (200, reply)],
+            |_| {},
+        ));
+        // A `vllm` path makes the client try structured outputs first.
+        let endpoint = format!("{base}/vllm/v1");
+        let handles = handles_with_only_api_client(&endpoint);
+        let provider = LlmProvider::Api {
+            endpoint,
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        let (result, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let result = run_extraction(&handles, &provider, "Alice met Bob", "Alice", "");
+            (result, capture.finish())
+        })
+        .join()
+        .expect("worker thread panic");
+
+        assert!(result.is_some(), "the JSON-mode resend parsed");
+        assert_eq!(bodies.lock().expect("bodies").len(), 2, "two wire attempts");
+        assert_eq!(receipts.len(), 2, "one receipt per attempt: {receipts:?}");
+        let refused = &receipts[0];
+        assert_eq!(refused.data_classes, TRANSCRIPT_DATA_CLASSES.to_vec());
+        assert!(refused.terminal_diagnostic.is_some());
+        let answered = &receipts[1];
+        assert_eq!(answered.terminal_diagnostic, None);
+        assert_eq!(
+            answered.served_model.as_deref(),
+            Some("served-fallback-model")
+        );
+        assert_eq!(answered.usage.total_tokens, Some(44));
     }
 
     /// A job holds one provider, admitted from its own route. Handed one of

@@ -1790,10 +1790,12 @@ impl OpenRouterClient {
                     let status = response.status();
                     if !status.is_success() {
                         if is_retryable_chat_status(status) && attempt < CHAT_MAX_ATTEMPTS {
+                            let failure = HttpFailure::status(status, INFERENCE, credential_sent);
                             log::warn!(
-                                "OpenRouter chat transient HTTP failure (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying: {}",
-                                HttpFailure::status(status, INFERENCE, credential_sent)
+                                "OpenRouter chat transient HTTP failure (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying: {failure}"
                             );
+                            // This attempt was sent: it gets its own receipt.
+                            crate::llm::http_diag::wire_attempts::retried(failure.diagnostic, None);
                             // Honor a server-provided Retry-After (clamped so the
                             // total budget stays bounded); otherwise fall back to
                             // the jittered default (CodeRabbit on PR #83).
@@ -1836,6 +1838,10 @@ impl OpenRouterClient {
                                 log::warn!(
                                     "OpenRouter chat completion response decode failed (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying"
                                 );
+                                crate::llm::http_diag::wire_attempts::retried(
+                                    e.into_failure(INFERENCE).diagnostic,
+                                    None,
+                                );
                                 let backoff = chat_retry_jittered_backoff(
                                     chat_retry_backoff_base_ms(attempt),
                                 );
@@ -1853,6 +1859,12 @@ impl OpenRouterClient {
                     if is_retryable_chat_transport_error(&e) && attempt < CHAT_MAX_ATTEMPTS {
                         log::warn!(
                             "OpenRouter chat completion transient transport error (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying"
+                        );
+                        // Positive-evidence bias (ADR-0034): a request that
+                        // reached the transport may have been received.
+                        crate::llm::http_diag::wire_attempts::retried(
+                            HttpFailure::request(&e, INFERENCE).diagnostic,
+                            None,
                         );
                         let backoff =
                             chat_retry_jittered_backoff(chat_retry_backoff_base_ms(attempt));
@@ -1957,15 +1969,18 @@ impl OpenRouterClient {
         context: &str,
     ) -> Result<ExtractionResult, String> {
         self.extract_entities_diagnostic(text, speaker, context)
+            .map(|(result, _)| result)
             .map_err(String::from)
     }
 
+    /// The extraction and the wire outcome of the attempt that answered it,
+    /// so the call's receipt keeps the served model and the usage reported.
     pub(super) fn extract_entities_diagnostic(
         &self,
         text: &str,
         speaker: &str,
         context: &str,
-    ) -> Result<ExtractionResult, HttpFailure> {
+    ) -> Result<(ExtractionResult, WireOutcome), HttpFailure> {
         let system_prompt = crate::ontology::extraction_system_prompt();
 
         // Prepend recent conversation as read-only context so the model can
@@ -1988,9 +2003,10 @@ impl OpenRouterClient {
             ("user".to_string(), user_prompt),
         ];
 
-        let (raw, _, _) =
+        let (raw, _, wire) =
             self.chat_completion_send(messages, &RequestOutputForm::JsonObject, None)?;
         serde_json::from_str::<ExtractionResult>(&raw)
+            .map(|result| (result, wire))
             .map_err(|_| HttpFailure::new(Code::InvalidResponse, INFERENCE))
     }
 

@@ -235,16 +235,32 @@ pub enum LlmProvider {
 }
 ```
 
-**Streaming chat:** all four LLM providers stream token deltas (no longer
-deferred). `Api`/`OpenRouter` stream OpenAI-compatible SSE; `LocalLlama` and
-`MistralRs` use their engines' token loops bridged into `TokenDelta`
-(`drain_engine_stream_events` / `mistralrs_stream_producer` in
-`llm/streaming.rs`); and `AwsBedrock` drives the native `ConverseStream` event
-stream via `BedrockConverseStreamAdapter` (`llm/bedrock.rs`). Since #698 every
-route is reached through one `provider_contract::llm::LlmProvider` adapter
-(`llm/provider.rs`), resolved from the settings once, for blocking and
-streaming calls alike. `provider_supports_streaming`
-(`commands.rs`) returns `true` for all of them.
+**Streaming chat:** the live LLM providers stream token deltas.
+`Api`/`OpenRouter` stream OpenAI-compatible SSE; `LocalLlama` bridges the
+in-process llama.cpp token loop into `TokenDelta`
+(`drain_engine_stream_events` in `llm/streaming.rs`); and `AwsBedrock` drives
+the native `ConverseStream` event stream via `BedrockConverseStreamAdapter`
+(`llm/bedrock.rs`). Since #698 every route is reached through one
+`provider_contract::llm::LlmProvider` adapter (`llm/provider.rs`), resolved
+from the settings once, for blocking and streaming calls alike.
+
+`MistralRs` is a retired compatibility route (#695), separate from
+`LocalLlama`: the variant still deserializes from saved settings so old
+configurations load, but no build can load its engine.
+`mistralrs_stream_producer` ends a stream with a terminal not-loaded error
+rather than running inference, and its blocking calls fail with the same
+closed diagnostic. `provider_supports_streaming` (`commands.rs`) still answers
+`true` for it, so a caller gets that terminal error through the stream rather
+than a separate capability refusal.
+
+The in-process routes (`LocalLlama` and the retired `MistralRs`) render only
+grounded chat into their own chat template, so they report
+`accepts_caller_messages: false` and refuse a caller-rendered `Messages` prompt
+as `unsupported`. An `Api` endpoint counts as `LoopbackEndpoint` only when its
+host is an IP-literal loopback address (`127.0.0.1`, `[::1]`). Its clients then
+connect with no proxy and follow no redirect. A hostname, `localhost`
+included, is resolved by the system, so it stays behind the cloud content
+policy and is refused as `policy_blocked` in local-only mode.
 
 ### 3. Full Pipeline (Speech + Extraction combined)
 

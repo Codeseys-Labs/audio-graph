@@ -430,6 +430,22 @@ pub fn endpoint_is_loopback(endpoint: &str) -> bool {
     })
 }
 
+/// Whether `endpoint`'s host is an IP-literal loopback address (`127.0.0.0/8`
+/// or `::1`). No name is resolved: a hostname such as `localhost` is not
+/// loopback here, because reaching it takes a resolver (and possibly a proxy)
+/// the app does not control. The LLM provider contract mints a
+/// `LoopbackEndpoint` proof only for an endpoint this accepts.
+pub fn endpoint_is_ip_loopback(endpoint: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
 impl AsrProvider {
     pub fn runtime_provider_id(&self) -> &'static str {
         match self {
@@ -633,7 +649,10 @@ impl LlmProvider {
     pub fn requires_cloud_content_transfer(&self) -> bool {
         match self {
             LlmProvider::LocalLlama | LlmProvider::MistralRs { .. } => false,
-            LlmProvider::Api { endpoint, .. } => !endpoint_is_loopback(endpoint),
+            // IP-literal loopback only (#698): a hostname endpoint such as
+            // `localhost` is resolved by the system and stays behind the cloud
+            // content policy.
+            LlmProvider::Api { endpoint, .. } => !endpoint_is_ip_loopback(endpoint),
             LlmProvider::OpenRouter { .. } | LlmProvider::AwsBedrock { .. } => true,
         }
     }
@@ -2619,6 +2638,17 @@ mod tests {
         );
         assert!(
             !LlmProvider::Api {
+                endpoint: "http://127.0.0.1:11434/v1".into(),
+                api_key: String::new(),
+                model: "llama3.2".into(),
+            }
+            .requires_cloud_content_transfer()
+        );
+        // #698: only an IP-literal loopback host is local for the LLM. A
+        // hostname, `localhost` included, is resolved by the system and stays
+        // behind the cloud content policy.
+        assert!(
+            LlmProvider::Api {
                 endpoint: "http://localhost:11434/v1".into(),
                 api_key: String::new(),
                 model: "llama3.2".into(),

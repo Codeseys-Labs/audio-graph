@@ -69,9 +69,20 @@ use crate::settings::{AwsCredentialSource, LlmProvider as LlmSettings};
 
 /// The data classes a knowledge-graph chat turn carries.
 pub(crate) const CHAT_DATA_CLASSES: [DataClass; 2] = [DataClass::Prompts, DataClass::GraphContext];
-/// The data classes a projection draft or an extraction call carries.
+/// The data classes an extraction call, or a projection with no notes
+/// snapshot, carries.
 pub(crate) const TRANSCRIPT_DATA_CLASSES: [DataClass; 2] =
     [DataClass::Prompts, DataClass::TranscriptText];
+
+/// The data classes a projection call carries: the transcript, and `Notes`
+/// when its prompt renders the live notes outline.
+pub(crate) fn projection_data_classes(carries_notes: bool) -> Vec<DataClass> {
+    let mut classes = TRANSCRIPT_DATA_CLASSES.to_vec();
+    if carries_notes {
+        classes.push(DataClass::Notes);
+    }
+    classes
+}
 
 /// The model id a local llama.cpp call records: the loaded file IS the
 /// requested model, and the in-process engine has no wire to echo it.
@@ -346,8 +357,14 @@ fn in_process_policy() -> ContractPolicy {
 }
 
 /// Egress boundary of an OpenAI-compatible endpoint.
+///
+/// `LoopbackEndpoint` is minted only for an IP-literal loopback host: nothing
+/// is resolved, and the loopback clients send with no proxy and follow no
+/// redirect ([`crate::llm::http_diag::loopback_async_builder`]). A hostname,
+/// `localhost` included, is `Cloud`: it stays behind the cloud content policy
+/// and fails closed as `policy_blocked` where that policy blocks.
 fn http_egress(endpoint: &str) -> EgressBoundary {
-    if crate::settings::endpoint_is_loopback(endpoint) {
+    if crate::settings::endpoint_is_ip_loopback(endpoint) {
         EgressBoundary::LoopbackEndpoint
     } else {
         EgressBoundary::Cloud
@@ -511,6 +528,13 @@ pub(crate) fn record_receipt(receipt: &DataMovementReceipt) {
 /// the client handed at least one request to the transport during it, which
 /// is the client's own report; a call refused or failed before that moved
 /// nothing.
+///
+/// A call can hold more than one wire attempt: an OpenRouter transient retry,
+/// or a vLLM structured-output request resent in JSON mode. Each earlier
+/// attempt the client reports through
+/// [`crate::llm::http_diag::wire_attempts`] is recorded here as its own sent
+/// receipt, with its closed diagnostic; the returned receipt is the final
+/// attempt's, for the caller to record.
 pub(super) fn metered<T>(
     template: &LlmReceiptTemplate,
     requests_sent: &dyn Fn() -> u64,
@@ -518,7 +542,10 @@ pub(super) fn metered<T>(
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let before = requests_sent();
-    let result = call();
+    let (result, retried) = crate::llm::http_diag::wire_attempts::observe(call);
+    for (diagnostic, usage) in retried {
+        record_receipt(&template.sent(None, usage_from_wire(usage), Some(diagnostic)));
+    }
     let sent = requests_sent() > before;
     let receipt = match &result {
         Ok(value) => {
@@ -542,10 +569,18 @@ pub(crate) fn wire_evidence(
     (wire.served_model.clone(), usage_from_wire(wire.usage))
 }
 
+/// `total` is the client's typed `usage.total_tokens` (0 when the reply
+/// omitted it). The wire usage is a separate best-effort read that can fail
+/// on an unrelated malformed member; when it lost the total, the completion
+/// still reports the typed one. The receipt keeps the best-effort read as is.
 fn completion_from_wire(
-    (text, _total, wire): (String, u32, WireOutcome),
+    (text, total, wire): (String, u32, WireOutcome),
     receipt: DataMovementReceipt,
 ) -> LlmCompletion {
+    let mut usage = usage_from_wire(wire.usage);
+    if usage.total_tokens.is_none() && total > 0 {
+        usage.total_tokens = Some(u64::from(total));
+    }
     LlmCompletion {
         text,
         terminal_status: terminal_status(wire.terminal_status),
@@ -554,7 +589,7 @@ fn completion_from_wire(
         finish_reason: None,
         constrained_decoding: grade(wire.constrained_decoding),
         served_upstream_provider: wire.served_upstream_provider,
-        usage: usage_from_wire(wire.usage),
+        usage,
         receipt,
     }
 }
@@ -697,8 +732,11 @@ pub(crate) enum BlockingAbandoned {
 /// Inside a tokio runtime the work moves to the blocking pool and the caller
 /// stops waiting when `cancel` fires: the in-flight request is abandoned and
 /// its result discarded. Outside one (the executor's own worker thread) the
-/// work runs inline, where nothing could interrupt it anyway, and the token is
-/// read before it starts.
+/// work runs inline, where nothing could interrupt it anyway.
+///
+/// The token is read again on the blocking thread, as the first thing the
+/// closure does: a cancel that lands while the work waits for a pool thread
+/// stops it before it builds a client, sends a request or runs inference.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     cancel: &CancellationToken,
     work: impl FnOnce() -> T + Send + 'static,
@@ -706,16 +744,28 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
     if cancel.is_cancelled() {
         return Err(BlockingAbandoned::Cancelled);
     }
+    let checked = cancel.clone();
+    let guarded = move || {
+        if checked.is_cancelled() {
+            None
+        } else {
+            Some(work())
+        }
+    };
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            let task = handle.spawn_blocking(work);
+            let task = handle.spawn_blocking(guarded);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(BlockingAbandoned::Cancelled),
-                joined = task => joined.map_err(|_| BlockingAbandoned::Panicked),
+                joined = task => match joined {
+                    Ok(Some(value)) => Ok(value),
+                    Ok(None) => Err(BlockingAbandoned::Cancelled),
+                    Err(_) => Err(BlockingAbandoned::Panicked),
+                },
             }
         }
-        Err(_) => Ok(work()),
+        Err(_) => guarded().ok_or(BlockingAbandoned::Cancelled),
     }
 }
 
@@ -799,16 +849,25 @@ fn finish_blocking(
 /// already emits; this maps them to contract items and finishes the terminal
 /// with the call's receipt. The producer runs only while the stream is
 /// polled, so dropping the stream drops the in-flight request with it.
+///
+/// A stream its consumer drops before the terminal still ends with exactly
+/// one receipt: [`Drop`] records it as cancelled, sent once the producer has
+/// run (positive-evidence bias, ADR-0034), not sent when it never did.
 struct ProducerStream {
     producer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     frames: mpsc::Receiver<TokenDelta>,
     template: LlmReceiptTemplate,
+    /// The closed diagnostic a cancelled end records on its receipt.
+    cancelled: RuntimeDiagnostic,
     forwarded: String,
+    /// Whether the producer has been polled, so a request may have left.
+    polled: bool,
     finished: bool,
 }
 
 fn producer_stream(
     template: LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
     producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> LlmEventStream {
     let (tx, frames) = mpsc::channel(64);
@@ -816,9 +875,27 @@ fn producer_stream(
         producer: Some(producer(tx)),
         frames,
         template,
+        cancelled: cancelled_diagnostic(auth),
         forwarded: String::new(),
+        polled: false,
         finished: false,
     })
+}
+
+impl Drop for ProducerStream {
+    fn drop(&mut self) {
+        if self.finished {
+            // The terminal carried this call's receipt to the consumer.
+            return;
+        }
+        let receipt = if self.polled {
+            self.template
+                .sent(None, UsageReport::default(), Some(self.cancelled.clone()))
+        } else {
+            self.template.not_sent(self.cancelled.clone())
+        };
+        record_receipt(&receipt);
+    }
 }
 
 impl ProducerStream {
@@ -833,7 +910,9 @@ impl ProducerStream {
         let usage = usage.as_ref().map(usage_from_stream);
         let terminal_diagnostic = match &end {
             LlmStreamEnd::Failed(diagnostic) => Some(diagnostic.clone()),
-            LlmStreamEnd::Done { .. } | LlmStreamEnd::Cancelled => None,
+            // The same closed code a cancelled blocking call records.
+            LlmStreamEnd::Cancelled => Some(self.cancelled.clone()),
+            LlmStreamEnd::Done { .. } => None,
         };
         // A content-policy refusal is only ever raised by a producer's gate
         // before it builds a request, so a stream that ends on one with no
@@ -904,10 +983,11 @@ impl Stream for ProducerStream {
         if this.finished {
             return Poll::Ready(None);
         }
-        if let Some(producer) = this.producer.as_mut()
-            && producer.as_mut().poll(cx).is_ready()
-        {
-            this.producer = None;
+        if let Some(producer) = this.producer.as_mut() {
+            this.polled = true;
+            if producer.as_mut().poll(cx).is_ready() {
+                this.producer = None;
+            }
         }
         match this.frames.poll_recv(cx) {
             Poll::Ready(Some(frame)) => Poll::Ready(Some(this.item(frame))),
@@ -971,10 +1051,21 @@ impl LocalLlamaLlm {
     }
 }
 
+/// The grounded chat turn an in-process engine renders into its own chat
+/// template, or `None` for caller-rendered messages: the engine adds its own
+/// system preamble and would drop a caller's `System` message, so it reports
+/// `accepts_caller_messages: false` and refuses them as `unsupported`.
+fn grounded_turn(prompt: LlmPrompt) -> Option<(Vec<ChatMessage>, String)> {
+    match prompt {
+        LlmPrompt::GroundedChat { context, history } => Some((chat_messages(&history), context)),
+        LlmPrompt::Messages(_) => None,
+    }
+}
+
 #[async_trait]
 impl LlmProvider for LocalLlamaLlm {
     fn capabilities(&self) -> LlmCapabilities {
-        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, true)
+        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, false)
     }
 
     async fn complete(
@@ -986,13 +1077,18 @@ impl LlmProvider for LocalLlamaLlm {
         if cancel.is_cancelled() {
             return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
         }
+        let Some((history, context)) = grounded_turn(request.prompt) else {
+            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
+        };
         let engine = self.loaded().map_err(|d| refusal(&template, d))?;
-        let prompt = request.prompt;
-        let outcome = run_blocking(&cancel, move || match prompt {
-            LlmPrompt::GroundedChat { context, history } => {
-                engine.chat(&chat_messages(&history), &context)
-            }
-            LlmPrompt::Messages(messages) => engine.chat(&chat_messages(&messages), ""),
+        // The request's sampling, as `stream` honours it.
+        let params = stream_params(request.sampling, local_default_params());
+        let params = LlmChatParams {
+            max_tokens: params.max_tokens,
+            temperature: params.temperature,
+        };
+        let outcome = run_blocking(&cancel, move || {
+            engine.chat_with_params(&history, &context, params)
         })
         .await;
         match outcome {
@@ -1047,12 +1143,11 @@ impl LlmProvider for LocalLlamaLlm {
         cancel: CancellationToken,
     ) -> Result<LlmEventStream, LlmCallError> {
         let template = Self::template(&request.auth);
-        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
         let params = stream_params(request.sampling, local_default_params());
-        let (history, context) = match request.prompt {
-            LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
-            LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
+        let Some((history, context)) = grounded_turn(request.prompt) else {
+            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
+        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
         let (event_tx, event_rx) = mpsc::channel(64);
         engine
             .stream_chat(
@@ -1066,7 +1161,7 @@ impl LlmProvider for LocalLlamaLlm {
                 event_tx,
             )
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, |tx| {
+        Ok(producer_stream(template, &request.auth, |tx| {
             Box::pin(async move {
                 crate::llm::streaming::drain_engine_stream_events(
                     event_rx,
@@ -1130,7 +1225,7 @@ impl RetiredMistralRsLlm {
 #[async_trait]
 impl LlmProvider for RetiredMistralRsLlm {
     fn capabilities(&self) -> LlmCapabilities {
-        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, true)
+        capabilities_for(self.route(), EgressBoundary::LocalInProcess, true, false)
     }
 
     async fn complete(
@@ -1145,14 +1240,12 @@ impl LlmProvider for RetiredMistralRsLlm {
         let Some(slot) = self.engine.clone() else {
             return Err(refusal(&template, engine_failure(Code::Internal)));
         };
-        let prompt = request.prompt;
+        let Some((history, context)) = grounded_turn(request.prompt) else {
+            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
+        };
         let outcome = run_blocking(&cancel, move || {
             let guard = MistralRsEngine::lock_for_inference(&slot);
             let engine = guard.as_ref().ok_or_else(engine_not_loaded)?;
-            let (history, context) = match prompt {
-                LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
-                LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
-            };
             engine.chat_with_history_usage(&history, &context)
         })
         .await;
@@ -1189,11 +1282,10 @@ impl LlmProvider for RetiredMistralRsLlm {
             return Err(refusal(&template, engine_failure(Code::Internal)));
         };
         let params = stream_params(request.sampling, local_default_params());
-        let (history, context) = match request.prompt {
-            LlmPrompt::GroundedChat { context, history } => (chat_messages(&history), context),
-            LlmPrompt::Messages(messages) => (chat_messages(&messages), String::new()),
+        let Some((history, context)) = grounded_turn(request.prompt) else {
+            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
-        Ok(producer_stream(template, |tx| {
+        Ok(producer_stream(template, &request.auth, |tx| {
             Box::pin(crate::llm::streaming::mistralrs_stream_producer(
                 slot,
                 history,
@@ -1362,7 +1454,7 @@ impl LlmProvider for OpenAiCompatLlm {
             .sse_request(&request)
             .expect("the OpenAI-compatible adapter speaks SSE")
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, |tx| {
+        Ok(producer_stream(template, &request.auth, |tx| {
             Box::pin(crate::llm::streaming::run_sse_stream(
                 stream_request,
                 tx,
@@ -1569,7 +1661,7 @@ impl LlmProvider for OpenRouterLlm {
             .sse_request(&request)
             .expect("the OpenRouter adapter speaks SSE")
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, |tx| {
+        Ok(producer_stream(template, &request.auth, |tx| {
             Box::pin(crate::llm::streaming::run_sse_stream(
                 stream_request,
                 tx,
@@ -1705,7 +1797,7 @@ impl LlmProvider for BedrockLlm {
         // Defense in depth: the adapter checks the same policy again before
         // it builds an SDK client.
         .with_content_egress_policy(self.policy);
-        Ok(producer_stream(template, |tx| {
+        Ok(producer_stream(template, &request.auth, |tx| {
             Box::pin(adapter.run(tx, cancel, StreamContextMetadata::default()))
         }))
     }
@@ -1826,6 +1918,48 @@ fn probe_record(receipt: &DataMovementReceipt) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(receipt.clone());
+    CAPTURED_RECEIPTS.with(|captured| {
+        if let Some(captured) = captured.borrow_mut().as_mut() {
+            captured.push(receipt.clone());
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The receipts recorded on this thread while a [`ReceiptCapture`] is open.
+    static CAPTURED_RECEIPTS: std::cell::RefCell<Option<Vec<DataMovementReceipt>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only: captures the receipts this thread records from `start` until
+/// `finish`, so a test asserts on its own call's receipts and no other
+/// test's. A current-thread runtime records its tasks' receipts here too.
+#[cfg(test)]
+pub(crate) struct ReceiptCapture(());
+
+#[cfg(test)]
+impl ReceiptCapture {
+    pub(crate) fn start() -> Self {
+        CAPTURED_RECEIPTS.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
+        Self(())
+    }
+
+    /// How many receipts this thread has recorded since `start`.
+    pub(crate) fn count(&self) -> usize {
+        CAPTURED_RECEIPTS.with(|captured| captured.borrow().as_ref().map_or(0, Vec::len))
+    }
+
+    pub(crate) fn finish(self) -> Vec<DataMovementReceipt> {
+        CAPTURED_RECEIPTS.with(|captured| captured.borrow_mut().take().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReceiptCapture {
+    fn drop(&mut self) {
+        CAPTURED_RECEIPTS.with(|captured| *captured.borrow_mut() = None);
+    }
 }
 
 /// The receipts recorded so far that `keep` selects. Tests share the process,
@@ -2336,5 +2470,483 @@ mod tests {
         assert!(refused.receipt.data_classes.is_empty());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(connections.load(Ordering::SeqCst), 0);
+    }
+
+    // ----- #698 review: loopback is an IP literal -----------------------------
+
+    /// A loopback listener that answers each request with what `answer`
+    /// returns for (connection index, request head).
+    async fn scripted_server(
+        answer: impl Fn(usize, &str) -> String + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let answer = Arc::new(answer);
+        let index = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = answer.clone();
+                let n = index.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let mut seen = String::new();
+                    let mut expected: Option<usize> = None;
+                    loop {
+                        let read = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => read,
+                        };
+                        seen.push_str(&String::from_utf8_lossy(&buf[..read]));
+                        if let Some(end) = seen.find("\r\n\r\n") {
+                            let length = *expected.get_or_insert_with(|| {
+                                seen[..end]
+                                    .to_ascii_lowercase()
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0)
+                            });
+                            if seen.len() - (end + 4) >= length {
+                                break;
+                            }
+                        }
+                    }
+                    let response = answer(n, &seen);
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A loopback server that redirects every request with a 307 to its own
+    /// `/moved`, and counts the requests that arrive there.
+    async fn redirecting_server() -> (String, Arc<AtomicUsize>) {
+        let moved = Arc::new(AtomicUsize::new(0));
+        let counted = moved.clone();
+        let base = scripted_server(move |_, head| {
+            let target = head.split_whitespace().nth(1).unwrap_or_default();
+            if target.starts_with("/moved") {
+                counted.fetch_add(1, Ordering::SeqCst);
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+        })
+        .await;
+        (base, moved)
+    }
+
+    /// Only an IP-literal loopback host is minted as `LoopbackEndpoint`. A
+    /// hostname, `localhost` included, is resolved by the system, so it stays
+    /// behind the cloud content policy and fails closed where that blocks.
+    #[test]
+    fn localhost_is_not_minted_as_a_loopback_endpoint() {
+        for endpoint in ["http://127.0.0.1:11434/v1", "http://[::1]:11434/v1"] {
+            let adapter = api_request_adapter(endpoint, AppPolicy::allow());
+            assert_eq!(
+                adapter.capabilities().egress,
+                EgressBoundary::LoopbackEndpoint,
+                "{endpoint}"
+            );
+            let auth = adapter
+                .mint(&CHAT_DATA_CLASSES)
+                .expect("a loopback literal mints");
+            assert_eq!(auth.egress(), EgressBoundary::LoopbackEndpoint);
+            assert!(
+                !LlmSettings::Api {
+                    endpoint: endpoint.to_string(),
+                    api_key: String::new(),
+                    model: "m".to_string(),
+                }
+                .requires_cloud_content_transfer()
+            );
+        }
+        for endpoint in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:8000/v1",
+            "http://localhost.:11434/v1",
+            "http://app.localhost:11434/v1",
+        ] {
+            assert!(
+                LlmSettings::Api {
+                    endpoint: endpoint.to_string(),
+                    api_key: String::new(),
+                    model: "m".to_string(),
+                }
+                .requires_cloud_content_transfer(),
+                "{endpoint} needs the cloud content policy"
+            );
+            let allowed = api_request_adapter(endpoint, AppPolicy::allow());
+            assert_eq!(
+                allowed.capabilities().egress,
+                EgressBoundary::Cloud,
+                "{endpoint}"
+            );
+            let auth = allowed.mint(&CHAT_DATA_CLASSES).expect("BYOK cloud mints");
+            assert_eq!(auth.egress(), EgressBoundary::Cloud, "{endpoint}");
+
+            let blocked = api_request_adapter(endpoint, AppPolicy::block("local_only"));
+            let refused = blocked
+                .mint(&CHAT_DATA_CLASSES)
+                .expect_err("local-only refuses a hostname endpoint");
+            assert_eq!(code_of(&refused), Some(Code::PolicyBlocked), "{endpoint}");
+        }
+    }
+
+    /// The loopback clients, async (SSE included) and blocking, connect
+    /// directly whatever proxy the builder was given, and hand a redirect
+    /// back instead of following it. The control shows the proxy is real.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_clients_bypass_proxies_and_follow_no_redirect() {
+        let (proxy, proxied) = silent_listener(Duration::from_millis(200)).await;
+        let proxy = proxy.trim_end_matches("/v1").to_string();
+        let (base, moved) = redirecting_server().await;
+        let target = format!("{base}/v1/chat/completions");
+        let proxied_builder = || {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(&proxy).expect("proxy url"))
+                .timeout(Duration::from_secs(2))
+        };
+
+        // Control: the same builder, unhardened, goes through the proxy.
+        let control = proxied_builder().build().expect("control client");
+        let _ = control.get(&target).send().await;
+        assert_eq!(proxied.load(Ordering::SeqCst), 1, "the control is proxied");
+
+        let hardened = [
+            crate::llm::http_diag::loopback_async_builder(proxied_builder())
+                .build()
+                .expect("loopback client"),
+            crate::llm::streaming::sse_client_builder(&target, proxied_builder())
+                .build()
+                .expect("sse client"),
+        ];
+        for client in hardened {
+            let response = client.get(&target).send().await.expect("a direct reply");
+            assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        }
+
+        let blocking_proxy = proxy.clone();
+        let blocking_target = target.clone();
+        let status = std::thread::spawn(move || {
+            let client = crate::llm::http_diag::loopback_blocking_builder(
+                reqwest::blocking::Client::builder()
+                    .proxy(reqwest::Proxy::all(&blocking_proxy).expect("proxy url"))
+                    .timeout(Duration::from_secs(2)),
+            )
+            .build()
+            .expect("blocking loopback client");
+            client
+                .get(&blocking_target)
+                .send()
+                .expect("a direct reply")
+                .status()
+        })
+        .join()
+        .expect("blocking thread");
+        assert_eq!(status, reqwest::StatusCode::TEMPORARY_REDIRECT);
+
+        assert_eq!(
+            proxied.load(Ordering::SeqCst),
+            1,
+            "only the control was proxied"
+        );
+        assert_eq!(moved.load(Ordering::SeqCst), 0, "no redirect was followed");
+    }
+
+    /// The admitted OpenAI-compatible client on a loopback literal does not
+    /// follow even a same-origin redirect.
+    #[test]
+    fn a_loopback_chat_does_not_follow_a_redirect() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, moved) = rt.block_on(redirecting_server());
+        let endpoint = format!("{base}/v1");
+        let adapter = OpenAiCompatLlm::admitted(present(
+            ApiClient::new(api_config(&endpoint, "contract-probe"))
+                .with_content_egress_policy(AppPolicy::allow()),
+        ));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let refused = block_on(dispatch_completion(
+            &adapter,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect_err("a redirect is a failure here");
+        assert_ne!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert_eq!(
+            moved.load(Ordering::SeqCst),
+            0,
+            "the redirect was not followed"
+        );
+    }
+
+    // ----- #698 review: stream terminals and abandonment ----------------------
+
+    fn local_auth() -> AuthorizedDispatch {
+        LocalLlamaLlm { engine: None }
+            .mint(&CHAT_DATA_CLASSES)
+            .expect("in-process mints")
+    }
+
+    #[test]
+    fn a_cancelled_stream_records_the_closed_cancelled_diagnostic() {
+        let auth = local_auth();
+        let stream = producer_stream(LocalLlamaLlm::template(&auth), &auth, |tx| {
+            Box::pin(async move {
+                let _ = tx
+                    .send(TokenDelta::Cancelled {
+                        full_text: String::new(),
+                    })
+                    .await;
+            })
+        });
+        let (end, receipt) = block_on(terminal_of(stream));
+        assert!(matches!(end, LlmStreamEnd::Cancelled), "{end:?}");
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            Some(cancelled_diagnostic(&auth))
+        );
+        assert_eq!(receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
+
+    /// A stream its consumer drops before the terminal still leaves exactly
+    /// one cancelled receipt: not sent if its producer never ran, sent once
+    /// it has.
+    #[test]
+    fn a_stream_dropped_before_its_terminal_records_one_cancelled_receipt() {
+        let auth = local_auth();
+        let expected = cancelled_diagnostic(&auth);
+
+        let capture = ReceiptCapture::start();
+        drop(producer_stream(
+            LocalLlamaLlm::template(&auth),
+            &auth,
+            |_tx| Box::pin(std::future::pending::<()>()),
+        ));
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert!(
+            receipts[0].data_classes.is_empty(),
+            "never polled, nothing left"
+        );
+        assert_eq!(receipts[0].terminal_diagnostic, Some(expected.clone()));
+
+        let capture = ReceiptCapture::start();
+        let mut stream = producer_stream(LocalLlamaLlm::template(&auth), &auth, |tx| {
+            Box::pin(async move {
+                let _ = tx
+                    .send(TokenDelta::Delta {
+                        content: "he".to_string(),
+                        finish_reason: None,
+                    })
+                    .await;
+                std::future::pending::<()>().await;
+            })
+        });
+        let first = block_on(stream.next());
+        assert!(
+            matches!(first, Some(LlmStreamItem::Delta { .. })),
+            "{first:?}"
+        );
+        drop(stream);
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert_eq!(receipts[0].terminal_diagnostic, Some(expected));
+
+        // A stream that reached its terminal records nothing more on drop.
+        let capture = ReceiptCapture::start();
+        let stream = producer_stream(LocalLlamaLlm::template(&auth), &auth, |tx| {
+            Box::pin(async move {
+                let _ = tx
+                    .send(TokenDelta::Cancelled {
+                        full_text: String::new(),
+                    })
+                    .await;
+            })
+        });
+        let _ = block_on(terminal_of(stream));
+        assert!(capture.finish().is_empty());
+    }
+
+    // ----- #698 review: in-process engines -----------------------------------
+
+    /// The in-process engines render grounded chat into their own template;
+    /// they do not advertise caller-rendered messages and refuse them.
+    #[test]
+    fn in_process_engines_refuse_caller_rendered_messages() {
+        let local = LocalLlamaLlm { engine: None };
+        let retired = RetiredMistralRsLlm { engine: None };
+        assert!(!local.capabilities().accepts_caller_messages);
+        assert!(!retired.capabilities().accepts_caller_messages);
+
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let providers: [&dyn RoutedLlm; 2] = [&local, &retired];
+        for provider in providers {
+            let messages = || LlmRequest {
+                auth: provider.mint(&CHAT_DATA_CLASSES).expect("mint"),
+                prompt: LlmPrompt::Messages(vec![llm_message(&history()[0])]),
+                sampling: LlmSamplingParams::default(),
+                output_form: LlmOutputForm::Unconstrained,
+                cache_hint: None,
+            };
+            let refused = block_on(dispatch_completion(
+                provider,
+                messages(),
+                CancellationToken::new(),
+            ))
+            .expect_err("messages are refused");
+            assert_eq!(code_of(&refused.diagnostic), Some(Code::Unsupported));
+            let refused = rt
+                .block_on(dispatch_stream(
+                    provider,
+                    messages(),
+                    CancellationToken::new(),
+                ))
+                .err()
+                .expect("messages are refused");
+            assert_eq!(code_of(&refused.diagnostic), Some(Code::Unsupported));
+        }
+    }
+
+    /// `complete` honours the request's sampling, as `stream` does.
+    #[cfg(feature = "llm-llama")]
+    #[test]
+    fn the_local_engine_honours_the_request_sampling() {
+        let (engine, seen) = LlmEngine::test_recording_chat_params("heron reply");
+        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(engine))));
+        let sampling = LlmSamplingParams {
+            max_tokens: Some(77),
+            temperature: Some(0.25),
+        };
+        let request = local
+            .chat_request(&history(), "graph", sampling)
+            .expect("mint");
+        let completion = block_on(dispatch_completion(
+            &local,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect("completed");
+        assert_eq!(completion.text, "heron reply");
+
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let request = local
+            .chat_request(&history(), "graph", sampling)
+            .expect("mint");
+        let _ = rt.block_on(async {
+            let stream = dispatch_stream(&local, request, CancellationToken::new())
+                .await
+                .expect("stream");
+            terminal_of(stream).await
+        });
+
+        let expected = LlmChatParams {
+            max_tokens: 77,
+            temperature: 0.25,
+        };
+        assert_eq!(*seen.lock().expect("seen"), vec![expected, expected]);
+    }
+
+    // ----- #698 review: one receipt per wire attempt --------------------------
+
+    /// A transient failure OpenRouter retries leaves its own receipt; the
+    /// completion carries the final attempt's.
+    #[test]
+    fn each_openrouter_retry_records_its_own_receipt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let reply = serde_json::json!({
+            "model": "openrouter/served",
+            "choices": [{ "message": { "content": "after the retry" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+        })
+        .to_string();
+        let base = rt.block_on(scripted_server(move |n, _| {
+            if n == 0 {
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+            }
+        }));
+        let adapter = OpenRouterLlm::admitted(present(
+            OpenRouterClient::new(openrouter_config(&format!("{base}/api/v1")))
+                .with_content_egress_policy(AppPolicy::allow()),
+        ));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let capture = ReceiptCapture::start();
+        let completion = block_on(dispatch_completion(
+            &adapter,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect("completed after one retry");
+        let retried = capture.finish();
+
+        assert_eq!(completion.text, "after the retry");
+        assert_eq!(completion.receipt.terminal_diagnostic, None);
+        assert_eq!(completion.receipt.usage.total_tokens, Some(7));
+        assert_eq!(
+            retried.len(),
+            1,
+            "one receipt for the retried attempt: {retried:?}"
+        );
+        assert_eq!(retried[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert!(retried[0].terminal_diagnostic.is_some());
+    }
+
+    // ----- #698 review: the cancel token inside run_blocking ------------------
+
+    /// Work queued for a blocking thread checks the token again when it
+    /// starts: a cancel that lands while it waits stops it from running.
+    #[test]
+    fn blocking_work_cancelled_while_queued_never_runs() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let occupant = rt.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().expect("the only blocking thread is busy");
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let call = {
+            let ran = ran.clone();
+            let cancel = cancel.clone();
+            rt.spawn(async move {
+                run_blocking(&cancel, move || ran.store(true, Ordering::SeqCst)).await
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+        let outcome = rt.block_on(call).expect("the call ends");
+        assert!(matches!(outcome, Err(BlockingAbandoned::Cancelled)));
+
+        release_tx.send(()).expect("release");
+        rt.block_on(occupant).expect("occupant");
+        // The pool runs queued work in order: once this sentinel has run,
+        // the abandoned closure has had its turn.
+        rt.block_on(rt.spawn_blocking(|| ())).expect("sentinel");
+        assert!(!ran.load(Ordering::SeqCst), "the cancelled work never ran");
     }
 }

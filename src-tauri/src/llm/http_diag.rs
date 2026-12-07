@@ -64,6 +64,25 @@ pub(super) fn job_client_builder() -> reqwest::blocking::ClientBuilder {
         .retry(reqwest::retry::never())
 }
 
+/// The `LoopbackEndpoint` transport invariant (#698) for an async client: no
+/// proxy (explicit or from the system), and no redirect followed. A loopback
+/// proof is minted only for an IP-literal loopback host, so with these the
+/// request can reach nothing but that address.
+pub(crate) fn loopback_async_builder(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+/// [`loopback_async_builder`] for a blocking client.
+pub(crate) fn loopback_blocking_builder(
+    builder: reqwest::blocking::ClientBuilder,
+) -> reqwest::blocking::ClientBuilder {
+    builder
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// Why [`send_admitted`] returned no response.
 #[derive(Debug)]
 pub(super) enum SendError {
@@ -133,6 +152,20 @@ pub(super) fn send_admitted(
     request: impl Fn(&str) -> reqwest::blocking::RequestBuilder,
     sent_one: impl Fn(),
 ) -> Result<reqwest::blocking::Response, SendError> {
+    send_admitted_with(url, budget, true, leave, request, sent_one)
+}
+
+/// [`send_admitted`], with same-origin redirect following switched off when
+/// `follow_redirects` is `false`: a loopback endpoint follows none, so a 307
+/// or 308 from it is returned to the caller like any other response.
+pub(super) fn send_admitted_with(
+    url: &str,
+    budget: std::time::Duration,
+    follow_redirects: bool,
+    leave: impl Fn() -> Result<(), crate::llm::admission::SendRefused>,
+    request: impl Fn(&str) -> reqwest::blocking::RequestBuilder,
+    sent_one: impl Fn(),
+) -> Result<reqwest::blocking::Response, SendError> {
     let deadline = std::time::Instant::now() + budget;
     let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
     let mut current = url::Url::parse(url).map_err(|_| SendError::InvalidUrl)?;
@@ -173,7 +206,7 @@ pub(super) fn send_admitted(
                 Err(error) => return Err(SendError::Transport(error)),
             }
         };
-        if !matches!(response.status().as_u16(), 307 | 308) {
+        if !follow_redirects || !matches!(response.status().as_u16(), 307 | 308) {
             return Ok(response);
         }
         let next = response
@@ -193,6 +226,58 @@ pub(super) fn send_admitted(
         }
     }
     Err(SendError::TooManyRedirects)
+}
+
+/// The wire attempts inside one blocking client call that ended in a failure
+/// the call then retried or downgraded past (an OpenRouter transient retry, a
+/// vLLM structured-output resend in JSON mode). Each was sent, so each gets
+/// its own receipt (#698): [`crate::llm::provider::metered`] observes the call
+/// and records them before the final attempt's receipt.
+///
+/// Thread-local: a blocking client's retry loop runs on the thread that
+/// called it, and only a call under [`observe`] records anything.
+pub(crate) mod wire_attempts {
+    use std::cell::RefCell;
+
+    use audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic;
+
+    use crate::llm::route::ReportedTokenUsage;
+
+    /// One earlier attempt: its closed diagnostic and any usage it reported.
+    pub(crate) type RetriedAttempt = (RuntimeDiagnostic, Option<ReportedTokenUsage>);
+
+    thread_local! {
+        static RETRIED: RefCell<Option<Vec<RetriedAttempt>>> = const { RefCell::new(None) };
+    }
+
+    /// Stops observing however the call ends, an unwind included.
+    struct Observing(Option<Vec<RetriedAttempt>>);
+
+    impl Drop for Observing {
+        fn drop(&mut self) {
+            RETRIED.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+
+    /// Run `call`, collecting the attempts it reports through [`retried`].
+    pub(crate) fn observe<T>(call: impl FnOnce() -> T) -> (T, Vec<RetriedAttempt>) {
+        let outer = RETRIED.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        let guard = Observing(outer);
+        let value = call();
+        let attempts = RETRIED.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        drop(guard);
+        (value, attempts.unwrap_or_default())
+    }
+
+    /// Report an attempt that was sent and ended in `diagnostic`, after which
+    /// the call went on to another attempt.
+    pub(crate) fn retried(diagnostic: RuntimeDiagnostic, usage: Option<ReportedTokenUsage>) {
+        RETRIED.with(|slot| {
+            if let Some(attempts) = slot.borrow_mut().as_mut() {
+                attempts.push((diagnostic, usage));
+            }
+        });
+    }
 }
 
 /// A hook a test runs on the sending thread before each admission check, to
