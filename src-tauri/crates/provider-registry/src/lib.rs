@@ -83,6 +83,7 @@ pub enum ProviderStage {
     Diarization,
     Llm,
     Decision,
+    Embeddings,
     Tts,
     RealtimeAgent,
 }
@@ -286,6 +287,7 @@ pub enum ProviderDataClass {
     PromptText,
     Notes,
     GraphContext,
+    Embeddings,
     GeneratedText,
     GeneratedAudio,
     SpeakerLabels,
@@ -2202,7 +2204,77 @@ const fn decision_descriptor(
     }
 }
 
+const fn embedding_descriptor(
+    id: &'static str,
+    name: &'static str,
+    credentials: &'static [&'static str],
+) -> ProviderDescriptor {
+    ProviderDescriptor {
+        id,
+        display_name: name,
+        stage: ProviderStage::Embeddings,
+        settings_variant: id,
+        status: ProviderStatus::Implemented,
+        ui_selectable: provider_id_is_mvp_selectable(id),
+        transport: ProviderTransport::Http,
+        credential_keys: credentials,
+        required_features: &[],
+        model_catalog: ModelCatalogPolicy::UserSupplied,
+        local_models: &[],
+        fixed_model_catalog: None,
+        default_model: None,
+        health_check_command: None,
+        model_catalog_command: None,
+        source_policy: None,
+        source_policy_label: None,
+        event_semantics: None,
+        stt_fidelity: None,
+        settings_groups: if credentials.is_empty() {
+            BASIC_MODEL_GROUPS
+        } else {
+            BASIC_MODEL_HEALTH_GROUPS
+        },
+        audio_input: None,
+        lifecycle: if credentials.is_empty() {
+            ProviderLifecycleDescriptor {
+                auth: ProviderAuthLifecycle::None,
+                ..OPENAI_COMPAT_HTTP_LIFECYCLE
+            }
+        } else {
+            OPENAI_COMPAT_HTTP_LIFECYCLE
+        },
+        privacy: ProviderPrivacyDescriptor {
+            data_boundary: ProviderDataBoundary::UserConfiguredEndpoint,
+            data_classes_sent: &[
+                ProviderDataClass::TranscriptText,
+                ProviderDataClass::PromptText,
+                ProviderDataClass::Notes,
+                ProviderDataClass::GraphContext,
+            ],
+            data_classes_returned: &[
+                ProviderDataClass::Embeddings,
+                ProviderDataClass::UsageMetadata,
+            ],
+            // The internal probe is not exposed through a product IPC command.
+            health_check_data_classes: NO_DATA_CLASSES,
+            ..CLOUD_POLICY_UNKNOWN
+        },
+        enterprise: None,
+        roadmap: None,
+        supports_streaming: false,
+        supports_partial_revisions: false,
+        supports_diarization: false,
+    }
+}
+
 pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
+    embedding_descriptor("embedding.ollama_loopback", "Ollama embeddings", &[]),
+    embedding_descriptor("embedding.vllm_loopback", "vLLM embeddings", &[]),
+    embedding_descriptor(
+        "embedding.openai_compatible",
+        "OpenAI-compatible embeddings",
+        OPENAI_COMPAT_CREDENTIAL_KEYS,
+    ),
     decision_descriptor(
         "decision.laya",
         "Native Laya",
@@ -3420,6 +3492,7 @@ mod registry_tests {
                 | ProviderDataClass::PromptText
                 | ProviderDataClass::Notes
                 | ProviderDataClass::GraphContext
+                | ProviderDataClass::Embeddings
                 | ProviderDataClass::GeneratedText
                 | ProviderDataClass::GeneratedAudio
         )

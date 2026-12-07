@@ -46,6 +46,7 @@ pub mod crash_handler;
 pub mod credentials;
 pub mod decision;
 pub mod diarization;
+pub mod embeddings;
 pub mod error;
 pub mod events;
 pub mod fs_util;
