@@ -112,7 +112,7 @@ const list = (name) => {
 const sets = [
     ["generation", generation, "error_code", list("GENERATION_CAUSES"), 16],
     ["generation", generation, "phase", list("CALL_PHASES"), 3],
-    ["generation", generation, "provider_code", list("PROVIDER_CODES"), 18],
+    ["generation", generation, "provider_code", list("PROVIDER_CODES"), 20],
     ["generation", generation, "status_class", list("STATUS_CLASSES"), 4],
     ["apply", apply, "error_code", list("APPLY_CODES"), 15],
     ["apply", apply, "apply_cause", list("APPLY_CAUSES"), 20],

@@ -3586,7 +3586,7 @@ const GENERATION_CAUSES = ["route_refused", "client_unavailable", "client_refuse
 const CALL_PHASES = ["draft", "repair", "none"];
 const PROVIDER_CODES = ["rate_limited", "network_unreachable", "timeout", "provider_unavailable", "protocol_error",
   "invalid_response", "request_rejected", "credential_rejected", "credential_expired", "permission_denied",
-  "invalid_configuration", "capacity_exhausted", "policy_blocked", "unsupported", "cancelled", "internal",
+  "invalid_configuration", "capacity_exhausted", "local_vram_exhausted", "local_resource_busy", "policy_blocked", "unsupported", "cancelled", "internal",
   "credential_store", "none"];
 const STATUS_CLASSES = ["redirect", "client_error", "server_error", "none"];
 const APPLY_CODES = ["patch_apply_failed", "rotation_in_progress", "session_mismatch", "patch_basis_mismatch",

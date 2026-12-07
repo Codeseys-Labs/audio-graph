@@ -18,6 +18,8 @@ export const RUNTIME_DIAGNOSTIC_CONTRACT = {
     "permission_denied",
     "invalid_configuration",
     "capacity_exhausted",
+    "local_vram_exhausted",
+    "local_resource_busy",
     "policy_blocked",
     "unsupported",
     "cancelled",
