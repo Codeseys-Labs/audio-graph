@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::state::TranscriptSegment;
 
-use super::{ProviderContentEgressPolicy, SpeechSegment};
+use super::{ProviderContentEgressPolicy, SpeechSegment, TranscriptTiming};
 
 const EXPLICIT_POLICY_REQUIRED: &str = "explicit_policy_required";
 
@@ -141,9 +141,9 @@ struct WhisperResponse {
 #[derive(Debug, serde::Deserialize)]
 struct WhisperSegment {
     #[serde(default)]
-    start: f64,
+    start: Option<f64>,
     #[serde(default)]
-    end: f64,
+    end: Option<f64>,
     text: String,
     #[serde(default)]
     no_speech_prob: Option<f64>,
@@ -201,7 +201,7 @@ fn encode_wav(samples: &[f32], sample_rate: u32, channels: u16) -> Vec<u8> {
 pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
     config: &C,
     segment: &SpeechSegment,
-) -> Result<Vec<TranscriptSegment>, RuntimeDiagnostic> {
+) -> Result<CloudTranscription, RuntimeDiagnostic> {
     let ctx = RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
         .with_transport(RuntimeTransport::Http);
     config
@@ -312,6 +312,16 @@ pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
     ))
 }
 
+/// The transcripts of one response, and how their times were found.
+#[derive(Debug, Clone)]
+pub struct CloudTranscription {
+    pub transcripts: Vec<TranscriptSegment>,
+    /// [`TranscriptTiming::PcmOffsets`] when the response timed its segments;
+    /// [`TranscriptTiming::WholeSegment`] when it did not, and its one
+    /// transcript was given the bounds of the audio it was sent.
+    pub timing: TranscriptTiming,
+}
+
 /// Map a parsed [`WhisperResponse`] into downstream [`TranscriptSegment`]s.
 ///
 /// This is the pure (no-I/O) tail of [`transcribe_segment`]: it runs *after*
@@ -325,36 +335,84 @@ pub fn transcribe_segment<C: CloudAsrRequestConfig + ?Sized>(
 ///   offsets are added to `segment_start_secs`.
 /// - When there are no `segments`, the top-level `text` becomes a single
 ///   segment spanning `segment_start_secs..segment_end_secs` with confidence
-///   `0.9`; an empty top-level `text` yields no segments.
+///   `0.9`; an empty top-level `text` yields no segments. Those bounds are
+///   the segment's own, not offsets into its audio, and the result says so
+///   ([`TranscriptTiming::WholeSegment`]).
 fn map_whisper_response(
     whisper_resp: WhisperResponse,
     source_id: &str,
     segment_start_secs: f64,
     segment_end_secs: f64,
-) -> Vec<TranscriptSegment> {
+) -> CloudTranscription {
     if let Some(segments) = whisper_resp.segments {
-        segments
+        let non_empty: Vec<WhisperSegment> = segments
             .into_iter()
             .filter(|s| !s.text.trim().is_empty())
-            .map(|s| {
-                let confidence = s.no_speech_prob.map(|p| (1.0 - p) as f32).unwrap_or(0.9);
-                TranscriptSegment {
-                    id: Uuid::new_v4().to_string(),
-                    source_id: source_id.to_string(),
-                    speaker_id: None,
-                    speaker_label: None,
-                    text: s.text.trim().to_string(),
-                    start_time: segment_start_secs + s.start,
-                    end_time: segment_start_secs + s.end,
-                    confidence,
-                }
-            })
-            .collect()
-    } else {
-        let text = whisper_resp.text.trim().to_string();
-        if text.is_empty() {
-            return vec![];
+            .collect();
+        if non_empty.is_empty() {
+            return CloudTranscription {
+                transcripts: vec![],
+                timing: TranscriptTiming::PcmOffsets,
+            };
         }
+        if non_empty
+            .iter()
+            .all(|s| s.start.is_some() && s.end.is_some())
+        {
+            let transcripts = non_empty
+                .into_iter()
+                .map(|s| {
+                    let confidence = s.no_speech_prob.map(|p| (1.0 - p) as f32).unwrap_or(0.9);
+                    TranscriptSegment {
+                        id: Uuid::new_v4().to_string(),
+                        source_id: source_id.to_string(),
+                        speaker_id: None,
+                        speaker_label: None,
+                        text: s.text.trim().to_string(),
+                        start_time: segment_start_secs + s.start.unwrap_or(0.0),
+                        end_time: segment_start_secs + s.end.unwrap_or(0.0),
+                        confidence,
+                    }
+                })
+                .collect();
+            return CloudTranscription {
+                transcripts,
+                timing: TranscriptTiming::PcmOffsets,
+            };
+        }
+        // Segments present but missing timestamps: fall back to whole-segment
+        // bounds so downstream speaker lookup does not treat 0..0 as PCM offsets.
+        let fallback_text = {
+            let top = whisper_resp.text.trim();
+            if !top.is_empty() {
+                top.to_string()
+            } else {
+                non_empty
+                    .iter()
+                    .map(|s| s.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        };
+        return CloudTranscription {
+            transcripts: vec![TranscriptSegment {
+                id: Uuid::new_v4().to_string(),
+                source_id: source_id.to_string(),
+                speaker_id: None,
+                speaker_label: None,
+                text: fallback_text,
+                start_time: segment_start_secs,
+                end_time: segment_end_secs,
+                confidence: 0.9,
+            }],
+            timing: TranscriptTiming::WholeSegment,
+        };
+    }
+
+    let text = whisper_resp.text.trim().to_string();
+    let transcripts = if text.is_empty() {
+        vec![]
+    } else {
         vec![TranscriptSegment {
             id: Uuid::new_v4().to_string(),
             source_id: source_id.to_string(),
@@ -365,6 +423,10 @@ fn map_whisper_response(
             end_time: segment_end_secs,
             confidence: 0.9,
         }]
+    };
+    CloudTranscription {
+        transcripts,
+        timing: TranscriptTiming::WholeSegment,
     }
 }
 
@@ -374,11 +436,23 @@ mod tests_mapping {
 
     fn seg(start: f64, end: f64, text: &str, no_speech_prob: Option<f64>) -> WhisperSegment {
         WhisperSegment {
-            start,
-            end,
+            start: Some(start),
+            end: Some(end),
             text: text.to_string(),
             no_speech_prob,
         }
+    }
+
+    #[test]
+    fn segments_missing_timestamps_fall_back_to_whole_segment() {
+        let resp: WhisperResponse =
+            serde_json::from_str(r#"{"text":"hello","segments":[{"text":"hello"}]}"#).unwrap();
+        let mapped = map_whisper_response(resp, "mic", 10.0, 14.5);
+        assert_eq!(mapped.timing, TranscriptTiming::WholeSegment);
+        assert_eq!(mapped.transcripts.len(), 1);
+        assert_eq!(mapped.transcripts[0].text, "hello");
+        assert!((mapped.transcripts[0].start_time - 10.0).abs() < 1e-9);
+        assert!((mapped.transcripts[0].end_time - 14.5).abs() < 1e-9);
     }
 
     #[test]
@@ -393,7 +467,7 @@ mod tests_mapping {
             ]),
         };
 
-        let out = map_whisper_response(resp, "src-1", 0.0, 10.0);
+        let out = map_whisper_response(resp, "src-1", 0.0, 10.0).transcripts;
 
         assert_eq!(out.len(), 2, "only the two non-empty segments survive");
         // text is trimmed
@@ -415,7 +489,7 @@ mod tests_mapping {
             ]),
         };
 
-        let out = map_whisper_response(resp, "src", 0.0, 3.0);
+        let out = map_whisper_response(resp, "src", 0.0, 3.0).transcripts;
 
         assert_eq!(out.len(), 3);
         assert!((out[0].confidence - 0.75).abs() < 1e-6);
@@ -435,7 +509,9 @@ mod tests_mapping {
 
         // segment_start_secs offsets both start and end; segment_end_secs is
         // unused when per-segment timing is present.
-        let out = map_whisper_response(resp, "src", 100.0, 999.0);
+        let mapped = map_whisper_response(resp, "src", 100.0, 999.0);
+        assert_eq!(mapped.timing, TranscriptTiming::PcmOffsets);
+        let out = mapped.transcripts;
 
         assert_eq!(out.len(), 1);
         assert!((out[0].start_time - 100.5).abs() < 1e-9);
@@ -449,7 +525,11 @@ mod tests_mapping {
             segments: None,
         };
 
-        let out = map_whisper_response(resp, "src-2", 5.0, 8.0);
+        let mapped = map_whisper_response(resp, "src-2", 5.0, 8.0);
+        // The bounds are the segment's own, not offsets into its PCM: a
+        // reader that adds the segment's capture gaps to them adds them twice.
+        assert_eq!(mapped.timing, TranscriptTiming::WholeSegment);
+        let out = mapped.transcripts;
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "full utterance"); // trimmed
@@ -467,7 +547,7 @@ mod tests_mapping {
             segments: None,
         };
 
-        let out = map_whisper_response(resp, "src", 0.0, 1.0);
+        let out = map_whisper_response(resp, "src", 0.0, 1.0).transcripts;
 
         assert!(out.is_empty());
     }
@@ -860,7 +940,7 @@ mod tests {
         assert!((segs[0].no_speech_prob.unwrap() - 0.1).abs() < 1e-9);
         // Missing no_speech_prob defaults to None (→ 0.9 confidence in mapping).
         assert!(segs[1].no_speech_prob.is_none());
-        assert!((segs[1].start - 1.0).abs() < 1e-9);
+        assert!((segs[1].start.unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]

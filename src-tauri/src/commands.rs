@@ -3985,6 +3985,26 @@ pub async fn start_transcribe(
         // starts; a failure before the thread runs undoes both (`rollback`).
         // A Stop accepted since the capture check above already published
         // the capture as stopping: the transcription is not begun.
+        //
+        // Local diarization lanes read the capture audio from a queue of
+        // their own, which the dispatcher fills only while transcription
+        // runs and that queue is open (#702). It is opened here, before the
+        // publish, so the publish opens the ASR queue and this one on the
+        // same chunk. Opened later, by the lanes' own thread, it missed the
+        // audio dispatched before that thread ran: the first transcript had
+        // no lane audio under it. A session with no local lane gets `None`
+        // and the queue stays closed. Dropped unused (this start fails, or
+        // is undone) it closes the queue again.
+        let diarization_admission = if sp_handle.is_none() {
+            speech::admit_local_diarization(
+                state.inner(),
+                &settings.asr_provider,
+                settings.diarization.mode,
+                &models_dir,
+            )
+        } else {
+            None
+        };
         #[cfg(test)]
         transcription_publish_hook::run();
         let begun = state.status.publish_if(|status| {
@@ -4088,6 +4108,12 @@ pub async fn start_transcribe(
                 .spawn(move || {
                     if admitted.recv().is_err() {
                         return;
+                    }
+                    // The speech session owns the diarization queue from
+                    // here: its consumer closes it, or it does at once when
+                    // it starts no consumer.
+                    if let Some(admission) = diarization_admission {
+                        admission.hand_over();
                     }
                     let channels = speech::SpeechChannels {
                         processed_rx: speech_rx,
@@ -18250,6 +18276,25 @@ mod tests {
         assert!(wait < marker("speech::run_speech_processor("));
         assert!(marker("*sp_handle = Some(handle);") < sweep_pos);
         assert!(sweep_pos < marker("admit_speech.send(())"));
+    }
+
+    /// #702 (CodeRabbit state.rs:1087): the diarization queue is opened
+    /// before the transcription is published, so the publish opens it and
+    /// the ASR queue on the same chunk, and the speech thread takes it over
+    /// only once it is admitted.
+    #[test]
+    fn start_transcribe_opens_the_diarization_queue_before_publishing_transcription() {
+        let body = start_transcribe_body_whitespace_stripped();
+        let marker =
+            |s| find_unique_occurrence(&body, &strip_whitespace(s), "diarization admission");
+        let open = marker("speech::admit_local_diarization(");
+        let publish = marker("status.begin_transcription(capture.id);");
+        let wait = marker("if admitted.recv().is_err() { return; }");
+        let hand_over = marker("admission.hand_over();");
+        assert!(open < publish);
+        assert!(publish < wait);
+        assert!(wait < hand_over);
+        assert!(hand_over < marker("speech::run_speech_processor("));
     }
 
     #[test]

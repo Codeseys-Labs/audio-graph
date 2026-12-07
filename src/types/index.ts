@@ -803,11 +803,13 @@ export interface PipelineLatencyEvent {
   timestamp_ms: number;
 }
 
+/** Mirrors the Rust `ProcessedAudioConsumerStage` (snake_case on the wire). */
 export type ProcessedAudioConsumerStage =
   | "speech"
   | "notes"
   | "native_converse"
   | "realtime_agent"
+  | "diarization"
   | "other";
 
 export type ProcessedAudioDropPolicy = "drop_oldest" | "drop_newest";

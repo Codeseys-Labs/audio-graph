@@ -15,6 +15,12 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 
 mod context;
 pub(crate) use context::{ExtractionDeps, SpeechChannels, SpeechConfig, SpeechShared};
+mod local_diarization;
+use local_diarization::{
+    LocalDiarizationHost, LocalDiarizationSession, LocalLaneLabels,
+    per_utterance_diarization_config,
+};
+pub(crate) use local_diarization::{LocalDiarizationShared, admit_local_diarization};
 
 /// Bounded thread pool for fire-and-forget entity extraction tasks.
 ///
@@ -1880,6 +1886,106 @@ pub(crate) struct AccumulatedSegment {
     pub end_time: Duration,
     /// Number of audio frames (equal to `audio.len()`).
     pub num_frames: usize,
+    /// The stretch of the source's capture clock the segment was captured in:
+    /// its clock generation (`ProcessedAudioMetadata::clock_generation`) and
+    /// the restart within it. `start_time`/`end_time` are comparable only
+    /// within one stretch, and local diarization spans are looked up by it. A
+    /// segment never spans two generations; `None` when its audio spans a
+    /// restart within one, and so has no time on any one stretch.
+    pub clock_stretch: Option<crate::diarization::bus::ClockStretch>,
+    /// Capture time `audio` has no samples for: where in `audio` the source
+    /// skipped ahead on its clock (a capture gap, or chunks this reader's
+    /// queue dropped), and how far. Empty for contiguous audio. See
+    /// [`Self::capture_intervals`].
+    pub capture_gaps: Vec<CaptureGap>,
+}
+
+/// A forward gap inside an [`AccumulatedSegment`]'s audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureGap {
+    /// Samples of the segment's audio that come before the gap.
+    pub at: usize,
+    /// Samples of capture time, at 16 kHz, that the audio skips there.
+    pub missing: u64,
+}
+
+impl AccumulatedSegment {
+    /// The stretches of the source's capture clock that `[start, end]` of
+    /// this segment's audio was captured in, oldest first.
+    ///
+    /// `start` and `end` are transcript times of this segment: `start_time`
+    /// plus the offset an ASR reported into the segment's PCM. The PCM is the
+    /// audio that survived, joined end to end, so past a gap such an offset
+    /// is short of the capture clock by the gap's length. Local diarization
+    /// spans are on the capture clock, gaps included, and are looked up with
+    /// what this returns.
+    ///
+    /// A range with no gap inside it is one stretch. A range across a gap is
+    /// one on each side and none for the gap: its capture time is audio the
+    /// ASR never had, so whoever spoke then is not who the transcript heard.
+    /// A time on a gap's edge stays on the side of the speech it bounds: a
+    /// start goes after the gap, an end before it. Empty when the range is.
+    pub(crate) fn capture_intervals(&self, start: f64, end: f64) -> Vec<(f64, f64)> {
+        let rate = f64::from(crate::diarization::bus::DIARIZATION_BUS_SAMPLE_RATE);
+        let segment_start = self.start_time.as_secs_f64();
+        // To the nearest sample: a time worked out from a sample count must
+        // land on that sample, not a rounding error to one side.
+        let offset = |time: f64| ((time - segment_start) * rate).round();
+        let (start_offset, end_offset) = (offset(start), offset(end));
+
+        let mut intervals = Vec::with_capacity(self.capture_gaps.len() + 1);
+        // Capture time skipped before the stretch being built.
+        let mut skipped = 0.0;
+        let mut stretch_start = start;
+        for gap in &self.capture_gaps {
+            let at = gap.at as f64;
+            if at >= end_offset {
+                break;
+            }
+            let missing = gap.missing as f64 / rate;
+            if at > start_offset {
+                // The gap is inside the range: the stretch ends where the
+                // gap begins, and the next one begins where it ends.
+                let gap_time = segment_start + at / rate;
+                intervals.push((stretch_start + skipped, gap_time + skipped));
+                stretch_start = gap_time;
+            }
+            skipped += missing;
+        }
+        if end > stretch_start {
+            intervals.push((stretch_start + skipped, end + skipped));
+        }
+        intervals
+    }
+
+    /// The stretches of the capture clock all of this segment's audio was
+    /// captured in: [`Self::capture_intervals`] of the whole PCM.
+    pub(crate) fn capture_coverage(&self) -> Vec<(f64, f64)> {
+        let rate = f64::from(crate::diarization::bus::DIARIZATION_BUS_SAMPLE_RATE);
+        let start = self.start_time.as_secs_f64();
+        self.capture_intervals(start, start + self.num_frames as f64 / rate)
+    }
+
+    /// The stretches of the capture clock a transcript of this segment was
+    /// heard in, for a transcript timed as `timing` says.
+    ///
+    /// Offsets into the PCM are put on the capture clock, once. A transcript
+    /// of the whole segment has the segment's own bounds for times, and
+    /// those are capture times already: mapped like offsets they would have
+    /// every gap added a second time. Its audio is the segment's audio, so
+    /// the answer is the segment's coverage.
+    pub(crate) fn transcript_capture_intervals(
+        &self,
+        transcript: &TranscriptSegment,
+        timing: crate::asr::TranscriptTiming,
+    ) -> Vec<(f64, f64)> {
+        match timing {
+            crate::asr::TranscriptTiming::PcmOffsets => {
+                self.capture_intervals(transcript.start_time, transcript.end_time)
+            }
+            crate::asr::TranscriptTiming::WholeSegment => self.capture_coverage(),
+        }
+    }
 }
 
 /// Target number of frames per accumulated segment (~2 seconds at 16kHz).
@@ -1983,8 +2089,8 @@ impl DiarizationDegradationReason {
 /// 1. **Clustering** (sherpa-onnx, unbounded) when the `diarization-clustering`
 ///    feature is compiled in *and* both the pyannote segmentation + embedding
 ///    ONNX models exist on disk (ADR-0017 / B16). The live engine is
-///    `diarization::worker::LiveDiarizationWorker`, spawned + fed separately —
-///    see [`maybe_spawn_clustering_diarization`].
+///    `diarization::worker::LiveDiarizationWorker`, spawned + fed by the bus
+///    consumer in `local_diarization`.
 /// 2. **Sortformer** (parakeet-rs, ≤4 speakers) when the `diarization` feature
 ///    is compiled in and the Sortformer ONNX asset is `Ready` per
 ///    [`crate::models::sortformer_readiness`] — NOT a bare `Path::exists()`
@@ -1995,7 +2101,9 @@ impl DiarizationDegradationReason {
 /// Clustering and Sortformer are mutually exclusive at build time (ORT link
 /// conflict, enforced in `lib.rs`), so at most one neural branch is reachable.
 ///
-/// Returns the config to hand to `DiarizationWorker::new`, plus
+/// Returns the selected config (a neural backend is run by the bus consumer in
+/// `local_diarization`; the per-utterance `DiarizationWorker` gets
+/// [`per_utterance_diarization_config`] of it), plus
 /// `Some(DiarizationDegradationReason)` when the backend that's actually
 /// about to run falls short of what `mode` asked for — e.g. the neural
 /// engine isn't compiled in, or its model asset is missing/invalid, so the
@@ -2133,374 +2241,13 @@ fn make_diarization_config(
 }
 
 // ---------------------------------------------------------------------------
-// Live clustering diarization wiring (ADR-0017 / B16-pipe)
+// Local neural diarization (ADR-0017 / B16, #702)
 // ---------------------------------------------------------------------------
 //
-// The clustering backend's live engine is `LiveDiarizationWorker`: an offline
-// re-diarizer run on a rolling window on a dedicated thread, fed a 16 kHz mono
-// audio tap via an SPSC ring (the producer side, `DiarizationFeed`). Unlike the
-// per-utterance Simple/Sortformer `DiarizationWorker`, it owns its own thread +
-// emission, so the accumulator/ASR loops just push their already-16 kHz-mono
-// audio into the feed. The worker emits window-local `StableSegment`s; the
-// consumer thread lifts them to absolute session time, maps them onto transcript
-// times by overlap, and emits `SPEAKER_DETECTED` (mirroring speech/mod.rs:597).
-//
-// `buffer_start_abs` (session seconds at the rolling buffer's leading edge) is
-// tracked from the cumulative count of samples ever fed minus the live worker's
-// bounded window, so window-local times convert to session times exactly as the
-// research "rolling window" note prescribes (`abs = buffer_start_abs + local`).
-
-/// Sample rate of the audio fed to the live clustering diarizer (16 kHz mono).
-#[cfg(feature = "diarization-clustering")]
-const CLUSTERING_FEED_SR: u32 = 16_000;
-/// How many recent session speaker-spans to retain for transcript overlap
-/// labeling (bounds memory over a long session; a transcript segment only ever
-/// overlaps very recent spans).
-#[cfg(feature = "diarization-clustering")]
-const CLUSTERING_SPAN_HISTORY: usize = 512;
-
-/// Handle bundling a spawned live clustering diarizer: the audio feed (push
-/// 16 kHz mono into it), the cooperative stop flag, the shared session-time span
-/// registry (for transcript overlap-labeling), and the worker/consumer join
-/// handles. Held by the speech processor for the session's duration.
-#[cfg(feature = "diarization-clustering")]
-pub(crate) struct ClusteringDiarizationHandle {
-    source_id: String,
-    timeline: Arc<Mutex<SpeakerTimeline>>,
-    feed: crate::diarization::worker::DiarizationFeed,
-    /// Session-time speaker spans, kept fresh by the consumer thread; read here
-    /// to label transcript segments by time overlap.
-    spans: Arc<RwLock<VecDeque<crate::diarization::SessionSpeakerSpan>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    _worker: std::thread::JoinHandle<()>,
-    _consumer: std::thread::JoinHandle<()>,
-}
-
-#[cfg(feature = "diarization-clustering")]
-impl ClusteringDiarizationHandle {
-    /// Push a chunk of 16 kHz mono f32 audio (the same data the ASR path sees)
-    /// into the diarization ring. Never blocks (the worker drops + counts on a
-    /// full ring). The worker stamps each emitted span's absolute window-start
-    /// sample itself (B16-offset), so no fed-sample bookkeeping is needed here.
-    pub(crate) fn push(&mut self, samples: &[f32]) {
-        self.feed.push(samples);
-    }
-
-    /// Look up the best-overlapping global speaker for a transcript segment
-    /// (absolute session seconds) and return its `(speaker_id, speaker_label)`,
-    /// or `None` when no diarization span overlaps yet (the offline diarizer lags
-    /// live audio by up to a window). Pure overlap-mapping via
-    /// [`crate::diarization::overlap_speaker_for_segment`].
-    pub(crate) fn label_segment(&self, start_time: f64, end_time: f64) -> Option<(String, String)> {
-        let spans = self.spans.read().ok()?;
-        let slice: Vec<_> = spans.iter().copied().collect();
-        drop(spans);
-        let gid = crate::diarization::overlap_speaker_for_segment(start_time, end_time, &slice)?;
-        let (id, mut label) = crate::identity::local_cluster_key(&self.source_id, gid);
-        let timeline = self.timeline.lock().ok()?;
-        if let Some(label_now) =
-            crate::identity::forward_local_label(&timeline, &self.source_id, &id)
-        {
-            label = label_now.to_owned()
-        }
-        Some((id, label))
-    }
-
-    /// Signal the worker + consumer to drain once more and exit.
-    pub(crate) fn stop(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(feature = "diarization-clustering")]
-struct SourceClustering {
-    shared: SpeechShared,
-    backend: crate::diarization::DiarizationBackend,
-    session_id: String,
-    workers: HashMap<String, Option<ClusteringDiarizationHandle>>,
-}
-#[cfg(feature = "diarization-clustering")]
-impl SourceClustering {
-    fn new(shared: &SpeechShared, config: &DiarizationConfig) -> Self {
-        Self {
-            shared: shared.clone(),
-            session_id: shared.projection_runtime.current_session_id(),
-            backend: config.backend.clone(),
-            workers: HashMap::new(),
-        }
-    }
-    fn push(&mut self, source: &str, audio: &[f32]) {
-        if !matches!(
-            self.backend,
-            crate::diarization::DiarizationBackend::Clustering { .. }
-        ) {
-            return;
-        }
-        if !self.workers.contains_key(source) {
-            let handle = maybe_spawn_clustering_diarization(
-                &self.backend,
-                &self.shared,
-                &self.session_id,
-                source,
-            );
-            self.workers.insert(source.to_owned(), handle);
-        }
-        if let Some(Some(handle)) = self.workers.get_mut(source) {
-            handle.push(audio);
-        }
-    }
-    fn get(&self, source: &str) -> Option<&ClusteringDiarizationHandle> {
-        self.workers.get(source)?.as_ref()
-    }
-    fn stop(self) {
-        for worker in self.workers.into_values().flatten() {
-            worker.stop();
-            let _ = worker._worker.join();
-            let _ = worker._consumer.join();
-        }
-    }
-}
-/// If the configured backend is `Clustering`, build + spawn the live
-/// [`LiveDiarizationWorker`] and its `SPEAKER_DETECTED`-emitting consumer thread,
-/// returning a handle the caller feeds 16 kHz mono audio into. Returns `None`
-/// for any other backend (the per-utterance `DiarizationWorker` handles those)
-/// or if the worker fails to construct (logged; the Simple path still runs).
-#[cfg(feature = "diarization-clustering")]
-pub(crate) fn maybe_spawn_clustering_diarization(
-    backend: &crate::diarization::DiarizationBackend,
-    shared: &SpeechShared,
-    session_id: &str,
-    source_id: &str,
-) -> Option<ClusteringDiarizationHandle> {
-    use crate::diarization::DiarizationBackend;
-    use crate::diarization::worker::{
-        DEFAULT_HOP_SECS, DEFAULT_MIN_START_SECS, DEFAULT_WINDOW_SECS, LiveDiarizationWorker,
-        StableSegment,
-    };
-
-    let (segmentation_model, embedding_model, threshold) = match backend {
-        DiarizationBackend::Clustering {
-            segmentation_model,
-            embedding_model,
-            threshold,
-        } => (segmentation_model, embedding_model, *threshold),
-        _ => return None,
-    };
-
-    let (worker, feed) = match LiveDiarizationWorker::new(
-        segmentation_model,
-        embedding_model,
-        threshold,
-        DEFAULT_WINDOW_SECS,
-        DEFAULT_HOP_SECS,
-        DEFAULT_MIN_START_SECS,
-    ) {
-        Ok(pair) => pair,
-        Err(_) => {
-            log::warn!("Clustering diarization worker unavailable");
-            return None;
-        }
-    };
-
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let spans = Arc::new(RwLock::new(VecDeque::<
-        crate::diarization::SessionSpeakerSpan,
-    >::new()));
-    let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<StableSegment>();
-    let worker_handle = worker.spawn(seg_tx, stop.clone());
-
-    // Consumer thread: lift each StableSegment to absolute session time (using the
-    // worker-stamped window_start_sample — exact, no fed-sample reconstruction),
-    // record it in the shared span registry for transcript overlap-labeling, and
-    // emit SPEAKER_DETECTED with running per-speaker stats (mirrors speech/mod.rs:597).
-    let consumer_handle = match std::thread::Builder::new()
-        .name("diarization-clustering-emit".to_string())
-        .spawn({
-            let spans = spans.clone();
-            let source_id = source_id.to_owned();
-            let session_id = session_id.to_owned();
-            let app_handle = shared.app_handle.clone();
-            let speaker_timeline = shared.speaker_timeline.clone();
-            let knowledge_graph = shared.knowledge_graph.clone();
-            let graph_snapshot = shared.graph_snapshot.clone();
-            let transcript_ledger = shared.transcript_ledger.clone();
-            move || {
-                run_clustering_emit_loop(
-                    seg_rx,
-                    app_handle,
-                    speaker_timeline,
-                    knowledge_graph,
-                    graph_snapshot,
-                    transcript_ledger,
-                    spans,
-                    session_id,
-                    source_id,
-                );
-            }
-        }) {
-        Ok(handle) => handle,
-        Err(_) => {
-            // Spawn failed (e.g. OS thread-limit exhaustion). Don't abort the
-            // whole session — disable speaker labels gracefully. Signal the
-            // already-spawned live worker to stop so it doesn't run headless,
-            // then return None (the Simple per-utterance path still runs).
-            log::warn!("Clustering diarization consumer unavailable");
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            // `seg_rx` was moved into the failed spawn closure and is now dropped,
-            // disconnecting the worker's segment channel as a second stop signal.
-            let _ = worker_handle.join();
-            return None;
-        }
-    };
-
-    log::info!(
-        "Clustering diarization: live worker + emit consumer spawned (window={DEFAULT_WINDOW_SECS}s, \
-         hop={DEFAULT_HOP_SECS}s, threshold={threshold})."
-    );
-
-    Some(ClusteringDiarizationHandle {
-        source_id: source_id.to_owned(),
-        timeline: shared.speaker_timeline.clone(),
-        feed,
-        spans,
-        stop,
-        _worker: worker_handle,
-        _consumer: consumer_handle,
-    })
-}
-
-/// Consume stabilized window-local diarization spans: lift to absolute session
-/// time, record for transcript overlap-labeling, and emit `SPEAKER_DETECTED`.
-///
-/// `StableSegment.start`/`end` are **window-local** seconds, but each segment now
-/// carries `window_start_sample` — the worker's own absolute ingested-sample index
-/// of the window's first sample, stamped at diarize time (B16-offset). So
-/// `buffer_start_abs = window_start_sample / sr` is **exact** (precise even under
-/// backpressure), and (research "rolling window") `abs = buffer_start_abs + local`
-/// via [`crate::diarization::window_local_to_session_span`]. Spans are pushed into
-/// the shared registry (bounded to `CLUSTERING_SPAN_HISTORY`) so the ASR loop can
-/// map transcript times onto them by overlap.
-#[cfg(feature = "diarization-clustering")]
-#[allow(clippy::too_many_arguments)]
-fn run_clustering_emit_loop(
-    seg_rx: crossbeam_channel::Receiver<crate::diarization::worker::StableSegment>,
-    app_handle: AppHandle,
-    speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
-    knowledge_graph: Arc<Mutex<TemporalKnowledgeGraph>>,
-    graph_snapshot: Arc<RwLock<GraphSnapshot>>,
-    transcript_ledger: Arc<Mutex<TranscriptLedger>>,
-    spans: Arc<RwLock<VecDeque<crate::diarization::SessionSpeakerSpan>>>,
-    session_id: String,
-    source_id: String,
-) {
-    let timeline_id = if source_id.is_empty() {
-        "session"
-    } else {
-        &source_id
-    };
-    let mut stats = crate::diarization::ClusteringSpeakerStats::new();
-    let event_sink = TauriDiarizationEventSink {
-        app_handle: &app_handle,
-    };
-    let diarization_dispatch = DiarizationDispatchContext {
-        event_sink: &event_sink,
-        speaker_timeline: &speaker_timeline,
-        knowledge_graph: &knowledge_graph,
-        graph_snapshot: &graph_snapshot,
-        transcript_ledger: &transcript_ledger,
-        session_id: &session_id,
-    };
-    log::info!("Clustering diarization emit loop: entering");
-    while let Ok(seg) = seg_rx.recv() {
-        // Exact absolute session time of the window's leading edge, stamped by the
-        // worker at diarize time (no producer-side reconstruction → no backpressure
-        // skew). The worker guarantees window_start_sample aligns with seg.start=0.
-        let buffer_start_abs = seg.window_start_sample as f64 / CLUSTERING_FEED_SR as f64;
-
-        let session_span = crate::diarization::window_local_to_session_span(
-            seg.start,
-            seg.end,
-            buffer_start_abs,
-            seg.global_speaker,
-        );
-        let (speaker_id, speaker_label) = if seg.global_speaker
-            == crate::diarization::stabilize::UNKNOWN_SPEAKER
-        {
-            (None, None)
-        } else {
-            let (id, label) = crate::identity::local_cluster_key(&source_id, seg.global_speaker);
-            (Some(id), Some(label))
-        };
-
-        let admission = emit_and_dispatch_diarization_span_revision(
-            &diarization_dispatch,
-            events::DiarizationSpanRevisionPayload {
-                identity: None,
-                span_id: diarization_span_revision_id(
-                    "local_clustering",
-                    timeline_id,
-                    session_span.start,
-                    session_span.end,
-                    speaker_id.as_deref(),
-                ),
-                provider: "local_clustering".to_string(),
-                timeline_id: timeline_id.to_owned(),
-                source_id: (!source_id.is_empty()).then(|| source_id.clone()),
-                speaker_id: speaker_id.clone(),
-                speaker_label: speaker_label.clone(),
-                channel: None,
-                start_time: session_span.start,
-                end_time: session_span.end,
-                confidence: None,
-                is_final: false,
-                stability: events::DiarizationSpanStability::Provisional,
-                revision_number: 1,
-                supersedes: None,
-                basis_asr_span_ids: Vec::new(),
-                basis_transcript_segment_ids: Vec::new(),
-                raw_event_ref: Some(format!("window_start_sample:{}", seg.window_start_sample)),
-                capture_latency_ms: None,
-                asr_latency_ms: None,
-                received_at_ms: current_unix_millis(),
-            },
-        );
-        if !admission.accepted {
-            continue;
-        }
-        if let Ok(mut q) = spans.write() {
-            q.push_back(session_span);
-            while q.len() > CLUSTERING_SPAN_HISTORY {
-                q.pop_front();
-            }
-        }
-
-        let duration = (seg.end - seg.start).max(0.0) as f64;
-        if let Some(mut info) = stats.record(seg.global_speaker, duration)
-            && let (Some(id), Some(label)) = (speaker_id, speaker_label)
-        {
-            info.id = id;
-            info.label = speaker_timeline
-                .lock()
-                .ok()
-                .and_then(|t| {
-                    crate::identity::forward_local_label(&t, &source_id, &info.id)
-                        .map(str::to_owned)
-                })
-                .unwrap_or(label);
-            let _ = app_handle.emit(events::SPEAKER_DETECTED, &info);
-            log::debug!(
-                "Clustering diarization: SPEAKER_DETECTED {} (segments={}, total={:.1}s)",
-                seg.global_speaker,
-                info.segment_count,
-                info.total_speaking_time,
-            );
-        }
-    }
-    log::info!(
-        "Clustering diarization emit loop: channel closed, exiting ({} speaker(s) seen)",
-        stats.len()
-    );
-}
+// The neural engines (rolling-window clustering, Sortformer) are not fed from
+// the ASR workers. They run as per-source lanes of the processed-audio bus's
+// diarization consumer — see `local_diarization`. The ASR workers below only
+// read the spans those lanes publish, to label transcripts by time overlap.
 
 // ---------------------------------------------------------------------------
 // Helper: extraction + graph update + event emission (I1: deduplicated)
@@ -5715,15 +5462,6 @@ impl ProviderReceipts {
     }
 }
 
-fn assemblyai_source_id_from_span_id(span_id: &str) -> String {
-    span_id
-        .strip_prefix("assemblyai:")
-        .and_then(|rest| rest.rsplit_once(":turn-").map(|(source, _)| source))
-        .filter(|source| !source.trim().is_empty())
-        .unwrap_or("assemblyai-stream")
-        .to_string()
-}
-
 /// Provider corrections and a recovered inline final share the same speaker
 /// revision counter. A correction admitted while confirmation was pending wins.
 struct InitialTurnSpeaker {
@@ -5833,7 +5571,11 @@ fn emit_assemblyai_speaker_revision_with_dispatch<E: DiarizationEventSink + ?Siz
     speaker_revision_numbers_by_span: &mut HashMap<String, u64>,
     received_at_ms: u64,
 ) -> DiarizationRevisionOutcome {
-    let source_id = assemblyai_source_id_from_span_id(&revision.span_id);
+    // The source the parser resolved for the turn, not one read back out of
+    // the span id: a reconnected session's span is
+    // `assemblyai:<source>:session-N:turn-M`, and the turn is still on
+    // `<source>`'s timeline.
+    let source_id = revision.source_id.clone();
     let start_time = revision
         .words
         .iter()
@@ -6217,6 +5959,17 @@ struct AudioAccumulator {
     segment_end: Duration,
     clock_generation: Option<u64>,
     has_unemitted_audio: bool,
+    /// Follows the source's capture clock through the chunks fed, with a
+    /// diarization lane's own rules, so a gap or a restart is found exactly
+    /// where the source's lane finds it.
+    clock: crate::diarization::bus::DiarizationFeedClock,
+    /// The stretch of the newest buffered audio, as its chunks name it.
+    stretch: Option<crate::diarization::bus::ClockStretch>,
+    /// Where in `audio` that stretch begins. Everything buffered is of one
+    /// stretch when this is 0.
+    stretch_start: usize,
+    /// Forward gaps inside `audio`, oldest first.
+    gaps: Vec<CaptureGap>,
 }
 
 impl AudioAccumulator {
@@ -6228,27 +5981,24 @@ impl AudioAccumulator {
             segment_end: Duration::ZERO,
             clock_generation: None,
             has_unemitted_audio: false,
+            clock: Default::default(),
+            stretch: None,
+            stretch_start: 0,
+            gaps: Vec::new(),
         }
+    }
+
+    /// The stretch of the clock the buffered audio came from, when it is all
+    /// of one.
+    fn buffered_stretch(&self) -> Option<crate::diarization::bus::ClockStretch> {
+        self.stretch.filter(|_| self.stretch_start == 0)
     }
 
     fn chunk_crosses_clock_boundary(&self, chunk: &ProcessedAudioChunk) -> bool {
         let generation_changed = self
             .clock_generation
             .is_some_and(|prev| prev != chunk.metadata.clock_generation);
-        let boundary_reset = chunk
-            .metadata
-            .boundaries
-            .iter()
-            .flat_map(|b| &b.discontinuities)
-            .any(|d| {
-                matches!(
-                    d,
-                    crate::audio::pipeline::AudioDiscontinuity::ClockReset { .. }
-                        | crate::audio::pipeline::AudioDiscontinuity::RateChange { .. }
-                        | crate::audio::pipeline::AudioDiscontinuity::StreamGenerationChange { .. }
-                        | crate::audio::pipeline::AudioDiscontinuity::TimestampOriginChange { .. }
-                )
-            });
+        let boundary_reset = chunk.metadata.has_clock_change();
         let timestamp_regressed = !self.audio.is_empty()
             && chunk.timestamp.is_some_and(|observed| {
                 let reference = if self.has_unemitted_audio {
@@ -6266,6 +6016,8 @@ impl AudioAccumulator {
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.stretch_start = 0;
+        self.gaps.clear();
     }
 
     fn take_without_overlap(&mut self) -> AccumulatedSegment {
@@ -6273,15 +6025,19 @@ impl AudioAccumulator {
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
+        let clock_stretch = self.buffered_stretch();
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.stretch_start = 0;
         AccumulatedSegment {
             source_id: self.source_id.clone(),
             audio: full_audio,
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
+            clock_stretch,
+            capture_gaps: std::mem::take(&mut self.gaps),
         }
     }
 
@@ -6317,6 +6073,40 @@ impl AudioAccumulator {
             } else if self.segment_start.is_none() {
                 self.segment_end = Duration::ZERO;
             }
+            // The chunk says which stretch of its source's clock it is on:
+            // its producer named it, so this reader and the source's lane
+            // agree whatever either one's queue dropped.
+            let stretch = crate::diarization::bus::ClockStretch::of(chunk);
+            let advance = self.clock.advance(
+                chunk.timestamp,
+                stretch,
+                chunk.metadata.has_clock_change(),
+                chunk.data.len(),
+            );
+            match advance.step {
+                // The audio already buffered and this chunk are apart on the
+                // capture clock by more than the samples between them.
+                crate::diarization::bus::FeedStep::Gap { missing_samples }
+                    if !self.audio.is_empty() =>
+                {
+                    self.gaps.push(CaptureGap {
+                        at: self.audio.len(),
+                        missing: missing_samples,
+                    });
+                }
+                // A lane fed these chunks restarts its clock here, even
+                // within one named stretch (the first timestamp after audio
+                // this reader began on without one). Times on either side
+                // are not comparable.
+                crate::diarization::bus::FeedStep::ClockReset => {
+                    self.stretch_start = self.audio.len();
+                }
+                _ => {}
+            }
+            if self.stretch != Some(stretch) {
+                self.stretch = Some(stretch);
+                self.stretch_start = self.audio.len();
+            }
             self.audio.extend_from_slice(&chunk.data);
             self.has_unemitted_audio = true;
         }
@@ -6338,15 +6128,35 @@ impl AudioAccumulator {
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
+        let clock_stretch = self.buffered_stretch();
 
         // Retain the last OVERLAP_FRAMES samples for the next segment
         let overlap_start = num_frames.saturating_sub(OVERLAP_FRAMES);
         self.audio.extend_from_slice(&full_audio[overlap_start..]);
         self.has_unemitted_audio = false;
+        // A restart that falls inside the retained overlap is in the next
+        // segment too.
+        self.stretch_start = self.stretch_start.saturating_sub(overlap_start);
+
+        // A gap inside the retained overlap is in the next segment too, and
+        // the capture time it skips lies between that segment's start and
+        // its end.
+        let capture_gaps = std::mem::take(&mut self.gaps);
+        self.gaps.extend(
+            capture_gaps
+                .iter()
+                .filter(|gap| gap.at > overlap_start)
+                .map(|gap| CaptureGap {
+                    at: gap.at - overlap_start,
+                    missing: gap.missing,
+                }),
+        );
+        let retained_gap_samples: u64 = self.gaps.iter().map(|gap| gap.missing).sum();
 
         // Compute overlap duration so the next segment's start time is set correctly
-        let overlap_duration =
-            Duration::from_secs_f64((num_frames - overlap_start) as f64 / 16_000.0);
+        let overlap_duration = Duration::from_secs_f64(
+            ((num_frames - overlap_start) as u64 + retained_gap_samples) as f64 / 16_000.0,
+        );
         // The next segment starts at (end_time - overlap_duration)
         self.segment_start = Some(seg_end.saturating_sub(overlap_duration));
         self.segment_end = seg_end;
@@ -6357,6 +6167,8 @@ impl AudioAccumulator {
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
+            clock_stretch,
+            capture_gaps,
         }
     }
 
@@ -6514,6 +6326,16 @@ pub(crate) fn run_speech_processor(
     // speech-processor invocations are no-ops.
     crate::persistence::register_app_handle(shared.app_handle.clone());
 
+    // Local diarization lanes read the processed-audio bus on their own
+    // consumer, next to whichever provider transcribes (#702). Held for the
+    // whole session: dropping it stops the lanes.
+    let _local_diarization = LocalDiarizationSession::start(
+        &shared,
+        &config,
+        LocalDiarizationHost::for_provider(&asr_provider),
+        &is_transcribing,
+    );
+
     // Log LLM provider for diagnostics
     match &config.llm_provider {
         LlmProvider::LocalLlama => {
@@ -6605,6 +6427,13 @@ pub(crate) fn run_speech_processor(
             enable_diarization,
             content_egress_policy: config.provider_content_egress_policy,
         };
+        // One session carries one audio stream: a second selected source is
+        // mixed in rather than interleaved raw. A single source passes
+        // through untouched. The guard reads the speech queue the next
+        // session reads too, so it is stopped and joined (the handle's drop)
+        // before this session returns.
+        let (processed_rx, _session_guard) =
+            crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
         run_assemblyai_speech_processor(
             SpeechChannels {
                 processed_rx,
@@ -6703,6 +6532,10 @@ pub(crate) fn run_speech_processor(
             credential_source: credential_source.clone(),
             enable_diarization,
         };
+        // One stream per session, and a guard joined before the session
+        // returns: see the AssemblyAI branch above.
+        let (processed_rx, _session_guard) =
+            crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
         run_aws_transcribe_speech_processor(
             SpeechChannels {
                 processed_rx,
@@ -7145,16 +6978,16 @@ fn run_asr_worker(
         make_diarization_config(&config.models_dir, config.diarization_mode);
     apply_diarization_degradation(&shared.pipeline_status, diarization_degradation);
 
-    // ADR-0017 / B16: when the unbounded clustering backend is selected, spawn
-    // its live rolling-window worker fed by the same 16 kHz mono segment audio
-    // (the per-utterance DiarizationWorker falls back to Simple for this
-    // backend — it doesn't own the clustering engine). The feed is pushed below.
-    #[cfg(feature = "diarization-clustering")]
-    let mut clustering = SourceClustering::new(&shared, &diarization_config);
-
+    // The neural engines run as bus lanes (`local_diarization`), not here: this
+    // per-utterance worker gives each transcript its Simple fallback label, and
+    // a lane's label replaces it once the lane has covered the transcript.
+    let local_labels = LocalLaneLabels::for_shared(&shared);
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker =
-        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
+    let mut diarization_worker = DiarizationWorker::with_compute(
+        per_utterance_diarization_config(diarization_config),
+        dummy_diar_tx,
+        &config.local_compute,
+    );
 
     let mut asr_count: u64 = 0;
     let mut diarization_count: u64 = 0;
@@ -7195,15 +7028,6 @@ fn run_asr_worker(
             break;
         }
 
-        // Feed the live clustering diarizer (if active) the same 16 kHz mono
-        // audio. Non-blocking (drops + counts on a full ring). The accumulator
-        // retains an OVERLAP_FRAMES tail across segments, so we'd double-feed
-        // that overlap; the rolling-window diarizer is overlap-tolerant (it
-        // re-diarizes a trailing window and emits only the fresh hop), so this
-        // is acceptable for B16's first wiring. Exact de-dup is a follow-up.
-        #[cfg(feature = "diarization-clustering")]
-        clustering.push(&segment.source_id, &segment.audio);
-
         // 1. Run ASR transcription
         let speech_segment = AccumulatedSegment::to_asr_segment(&segment);
         let asr_start = Instant::now();
@@ -7220,7 +7044,7 @@ fn run_asr_worker(
             Ok(transcripts) => {
                 // FA-5: the same ~2 s (~64 KB) `segment.audio` feeds every
                 // transcript's diarization input, but the worker only *borrows*
-                // it (RMS/ZCR/MAD; the clustering ring was fed above). Move it
+                // it (RMS/ZCR/MAD). Move it
                 // into the last input (the common single-transcript case ⇒ zero
                 // clones) and clone only for earlier transcripts.
                 let last_idx = transcripts.len().saturating_sub(1);
@@ -7251,36 +7075,28 @@ fn run_asr_worker(
                     );
                     diarization_count += 1;
 
-                    // `mut` is only exercised under the clustering feature.
-                    #[cfg_attr(not(feature = "diarization-clustering"), allow(unused_mut))]
                     let mut final_segment = diarized.segment;
 
-                    // ADR-0017 / B16: when the clustering backend is live, map
-                    // this transcript onto the stabilized diarization spans by
-                    // time overlap and override the Simple-fallback label. When
-                    // it relabels, the consumer thread already owns clustering's
-                    // SPEAKER_DETECTED, so suppress the Simple `speaker_info` to
-                    // avoid clobbering the UI's speaker stats.
-                    #[cfg(feature = "diarization-clustering")]
-                    let speaker_info_to_emit = match clustering.get(&final_segment.source_id) {
-                        Some(handle) => {
-                            match handle
-                                .label_segment(final_segment.start_time, final_segment.end_time)
-                            {
-                                Some((id, label)) => {
-                                    final_segment.speaker_id = Some(id);
-                                    final_segment.speaker_label = Some(label);
-                                    None
-                                }
-                                // Diarizer hasn't covered this time yet — keep the
-                                // Simple fallback label + its speaker_info.
-                                None => diarized.speaker_info,
-                            }
+                    // ADR-0017 / B16: when this source has a local lane, map the
+                    // transcript onto the lane's spans by time overlap and
+                    // override the Simple-fallback label. The lane already owns
+                    // SPEAKER_DETECTED for its speakers, so the Simple
+                    // `speaker_info` is suppressed then to keep the UI's speaker
+                    // stats from being clobbered. With no lane, or one that has
+                    // not covered this time yet, the Simple label stands.
+                    // Whisper times its transcripts by offsets into the PCM.
+                    let speaker_info_to_emit = match local_labels.label_transcript(
+                        &segment,
+                        &final_segment,
+                        crate::asr::TranscriptTiming::PcmOffsets,
+                    ) {
+                        Some((id, label)) => {
+                            final_segment.speaker_id = Some(id);
+                            final_segment.speaker_label = Some(label);
+                            None
                         }
                         None => diarized.speaker_info,
                     };
-                    #[cfg(not(feature = "diarization-clustering"))]
-                    let speaker_info_to_emit = diarized.speaker_info;
 
                     let final_meta = final_only_revision_meta(
                         "local_whisper",
@@ -7334,10 +7150,6 @@ fn run_asr_worker(
     }
 
     flush_pending_now(&ctx, &extraction_count, &graph_update_count);
-
-    // Stop the live clustering diarizer (drains once more, emits, exits).
-    #[cfg(feature = "diarization-clustering")]
-    clustering.stop();
 
     log::info!(
         "ASR worker: exiting. ASR segments={}, diarized={}",
@@ -7416,17 +7228,27 @@ pub(crate) fn run_speech_processor_diarization_only(
         make_diarization_config(&config.models_dir, config.diarization_mode);
     apply_diarization_degradation(&shared.pipeline_status, diarization_degradation);
 
-    // ADR-0017 / B16: spawn the live clustering worker when that backend is
-    // selected, fed the same 16 kHz mono segment audio used for the placeholder
-    // transcript below.
-    #[cfg(feature = "diarization-clustering")]
-    let mut clustering = SourceClustering::new(&shared, &diarization_config);
+    // This fallback is also entered from providers that run no local lanes of
+    // their own (a streaming runtime that failed to start). Its placeholder
+    // transcripts carry no provider speakers, so start the lanes here if the
+    // session has none yet; a no-op when `run_speech_processor` started them.
+    let _local_diarization = LocalDiarizationSession::start(
+        &shared,
+        &config,
+        LocalDiarizationHost::LocalLabels,
+        &is_transcribing,
+    );
+    let local_labels = LocalLaneLabels::for_shared(&shared);
 
     // Same dummy-channel pattern as in `run_speech_processor` — see M2
-    // comment there for rationale.
+    // comment there for rationale. Simple backend only: the neural engines run
+    // as bus lanes (`local_diarization`).
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker =
-        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
+    let mut diarization_worker = DiarizationWorker::with_compute(
+        per_utterance_diarization_config(diarization_config),
+        dummy_diar_tx,
+        &config.local_compute,
+    );
 
     let mut count: u64 = 0;
     let extraction_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -7482,10 +7304,6 @@ pub(crate) fn run_speech_processor_diarization_only(
         }
 
         for segment in feed_source_accumulator(&mut accumulators, &chunk) {
-            // Feed the live clustering diarizer (if active) the 16 kHz mono audio.
-            #[cfg(feature = "diarization-clustering")]
-            clustering.push(&segment.source_id, &segment.audio);
-
             count += 1;
 
             // Create a placeholder transcript segment (no ASR)
@@ -7501,9 +7319,8 @@ pub(crate) fn run_speech_processor_diarization_only(
             };
 
             // FA-5: move the audio in (no clone). The Simple backend only computes
-            // RMS/ZCR/MAD from it (never retains it) and the clustering path was
-            // already fed `&segment.audio` above; `segment.audio` is unused after
-            // this, so the per-segment ~64 KB clone was pure waste.
+            // RMS/ZCR/MAD from it (never retains it); `segment.audio` is unused
+            // after this, so the per-segment ~64 KB clone was pure waste.
             let input = DiarizationInput {
                 transcript: placeholder_transcript,
                 speech_audio: segment.audio,
@@ -7520,31 +7337,25 @@ pub(crate) fn run_speech_processor_diarization_only(
                 diarization_start.elapsed(),
             );
 
-            // `mut` is only exercised under the clustering feature (the relabel
-            // branch); other builds rebind it unchanged.
-            #[cfg_attr(not(feature = "diarization-clustering"), allow(unused_mut))]
             let mut final_segment = diarized.segment;
 
-            // ADR-0017 / B16: override the Simple-fallback label with the clustering
-            // backend's overlap-mapped speaker when the live diarizer has covered
-            // this time. The clustering consumer thread owns the SPEAKER_DETECTED
-            // emission for relabeled segments, so suppress the Simple one then.
-            #[cfg(feature = "diarization-clustering")]
-            let emit_simple_speaker = match clustering.get(&final_segment.source_id) {
-                Some(handle) => {
-                    match handle.label_segment(final_segment.start_time, final_segment.end_time) {
-                        Some((id, label)) => {
-                            final_segment.speaker_id = Some(id);
-                            final_segment.speaker_label = Some(label);
-                            false
-                        }
-                        None => true,
-                    }
+            // ADR-0017 / B16: override the Simple-fallback label with the local
+            // lane's overlap-mapped speaker when the lane has covered this time.
+            // The lane owns the SPEAKER_DETECTED emission for relabeled segments,
+            // so suppress the Simple one then.
+            let emit_simple_speaker = match local_labels.label(
+                &final_segment.source_id,
+                segment.clock_stretch,
+                final_segment.start_time,
+                final_segment.end_time,
+            ) {
+                Some((id, label)) => {
+                    final_segment.speaker_id = Some(id);
+                    final_segment.speaker_label = Some(label);
+                    false
                 }
                 None => true,
             };
-            #[cfg(not(feature = "diarization-clustering"))]
-            let emit_simple_speaker = true;
 
             let final_meta = final_only_revision_meta(
                 "local_diarization",
@@ -7737,10 +7548,6 @@ pub(crate) fn run_speech_processor_diarization_only(
         }
     }
 
-    // Stop the live clustering diarizer (drains once more, emits, exits).
-    #[cfg(feature = "diarization-clustering")]
-    clustering.stop();
-
     log::info!(
         "Speech processor (diarization-only): exiting. Segments processed={}",
         count,
@@ -7846,14 +7653,20 @@ fn run_cloud_asr_worker(
     config: SpeechConfig,
     mut transcribe: impl FnMut(
         &crate::asr::SpeechSegment,
-    ) -> Result<Vec<TranscriptSegment>, RuntimeDiagnostic>,
+    ) -> Result<crate::asr::cloud::CloudTranscription, RuntimeDiagnostic>,
 ) {
     let (diarization_config, diarization_degradation) =
         make_diarization_config(&config.models_dir, config.diarization_mode);
     apply_diarization_degradation(&shared.pipeline_status, diarization_degradation);
+    // As in the local ASR worker: Simple fallback labels here, replaced by the
+    // source's local lane (`local_diarization`) once it has covered the time.
+    let local_labels = LocalLaneLabels::for_shared(&shared);
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker =
-        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
+    let mut diarization_worker = DiarizationWorker::with_compute(
+        per_utterance_diarization_config(diarization_config),
+        dummy_diar_tx,
+        &config.local_compute,
+    );
 
     let mut asr_count: u64 = 0;
     let mut diarization_count: u64 = 0;
@@ -7899,7 +7712,10 @@ fn run_cloud_asr_worker(
             asr_start.elapsed(),
         );
         match transcribe_result {
-            Ok(transcripts) => {
+            Ok(crate::asr::cloud::CloudTranscription {
+                transcripts,
+                timing,
+            }) => {
                 // FA-5: move the shared per-segment audio into the last
                 // transcript's diarization input (common case: one transcript ⇒
                 // zero clones); the worker only borrows it.
@@ -7930,7 +7746,18 @@ fn run_cloud_asr_worker(
                     );
                     diarization_count += 1;
 
-                    let final_segment = diarized.segment;
+                    let mut final_segment = diarized.segment;
+                    // A response with no timing gives its transcript the
+                    // segment's own bounds; `timing` says which it was.
+                    let speaker_info_to_emit =
+                        match local_labels.label_transcript(&segment, &final_segment, timing) {
+                            Some((id, label)) => {
+                                final_segment.speaker_id = Some(id);
+                                final_segment.speaker_label = Some(label);
+                                None
+                            }
+                            None => diarized.speaker_info,
+                        };
                     let final_meta = final_only_revision_meta(
                         "cloud_api",
                         &final_segment.source_id,
@@ -7946,7 +7773,7 @@ fn run_cloud_asr_worker(
                     );
                     emit_transcript_and_extract_with_meta(
                         final_segment,
-                        diarized.speaker_info,
+                        speaker_info_to_emit,
                         &ctx,
                         asr_count,
                         diarization_count,
@@ -9555,7 +9382,12 @@ pub(crate) fn run_assemblyai_speech_processor(
     }
 
     let event_rx = client.event_rx();
-    let source_id_hint = Arc::new(RwLock::new(None::<String>));
+    // Which capture source each stretch of the audio sent was. The receiver
+    // attributes a turn by where its audio sits in the stream, not by what
+    // the sender happens to be sending when the turn arrives.
+    let source_timeline = Arc::new(RwLock::new(
+        crate::asr::assemblyai::StreamSourceTimeline::default(),
+    ));
 
     // Spawn the AssemblyAI event receiver thread (processes transcript results).
     let is_transcribing_rx = is_transcribing.clone();
@@ -9565,7 +9397,7 @@ pub(crate) fn run_assemblyai_speech_processor(
         .spawn({
             let shared_for_receiver = shared.clone();
             let config_for_receiver = config.clone();
-            let source_id_hint_for_receiver = source_id_hint.clone();
+            let source_timeline_for_receiver = source_timeline.clone();
 
             move || {
                 run_assemblyai_event_receiver(
@@ -9573,7 +9405,7 @@ pub(crate) fn run_assemblyai_speech_processor(
                     is_transcribing_rx,
                     shared_for_receiver,
                     config_for_receiver,
-                    source_id_hint_for_receiver,
+                    source_timeline_for_receiver,
                 );
             }
         });
@@ -9586,6 +9418,9 @@ pub(crate) fn run_assemblyai_speech_processor(
     // Audio sender loop: reads chunks and forwards to AssemblyAI.
     log::info!("AssemblyAI streaming: entering audio sender loop");
     let mut chunks_sent: u64 = 0;
+    // Samples handed to the stream so far: the stream's own audio clock.
+    let mut samples_sent: u64 = 0;
+    let mut sending_source: Option<Arc<str>> = None;
 
     loop {
         let chunk = match processed_rx.recv_timeout(Duration::from_millis(500)) {
@@ -9610,8 +9445,14 @@ pub(crate) fn run_assemblyai_speech_processor(
             break;
         }
 
-        if let Ok(mut hint) = source_id_hint.write() {
-            *hint = Some(chunk.source_id.to_string());
+        // The source changes when the single-session guard switches from one
+        // capture source to the mix. Record where in the stream it does, so
+        // turns of the audio already sent keep the source they were spoken to.
+        if sending_source.as_ref() != Some(&chunk.source_id) {
+            if let Ok(mut timeline) = source_timeline.write() {
+                timeline.record(&chunk.source_id, assemblyai_stream_offset_ms(samples_sent));
+            }
+            sending_source = Some(Arc::clone(&chunk.source_id));
         }
 
         // NOTE: intentionally no longer checks `client.is_connected()` — the
@@ -9626,6 +9467,7 @@ pub(crate) fn run_assemblyai_speech_processor(
             break;
         }
 
+        samples_sent += chunk.data.len() as u64;
         chunks_sent += 1;
         if chunks_sent.is_multiple_of(100) {
             log::debug!("AssemblyAI streaming: sent {} audio chunks", chunks_sent);
@@ -9641,6 +9483,13 @@ pub(crate) fn run_assemblyai_speech_processor(
     );
 }
 
+/// Where `samples_sent` samples into an AssemblyAI stream is on the stream's
+/// audio clock: the milliseconds a `Turn`'s word offsets count in.
+fn assemblyai_stream_offset_ms(samples_sent: u64) -> u64 {
+    samples_sent.saturating_mul(1_000)
+        / u64::from(crate::audio::pipeline::PROCESSED_AUDIO_SAMPLE_RATE_HZ)
+}
+
 /// AssemblyAI event receiver thread — processes transcript events from the
 /// AssemblyAI WebSocket and feeds them into the diarization + storage + events
 /// + extraction pipeline (same downstream path as Deepgram).
@@ -9649,7 +9498,7 @@ fn run_assemblyai_event_receiver(
     is_transcribing: Arc<std::sync::atomic::AtomicBool>,
     shared: SpeechShared,
     config: SpeechConfig,
-    source_id_hint: Arc<RwLock<Option<String>>>,
+    source_timeline: Arc<RwLock<crate::asr::assemblyai::StreamSourceTimeline>>,
 ) {
     use crate::asr::assemblyai::AssemblyAIEvent;
     let mut reconnect_status = AsrReconnectStatus::default();
@@ -9701,11 +9550,20 @@ fn run_assemblyai_event_receiver(
                 frame,
                 received_at_ms,
             } => {
-                let source_id = source_hint_or_fallback(&source_id_hint, "assemblyai-stream");
+                let sources = source_timeline
+                    .read()
+                    .map(|timeline| timeline.clone())
+                    .unwrap_or_default();
                 let parser = v3_parser.get_or_insert_with(|| {
-                    crate::asr::assemblyai::AssemblyAiV3Parser::new(source_id.clone())
+                    crate::asr::assemblyai::AssemblyAiV3Parser::new("assemblyai-stream")
                 });
-                parser.set_source_id_if_no_turns(source_id);
+                // A session's audio starts as one capture source and
+                // becomes the mix when a second one appears. A turn is
+                // attributed by where its audio sits in the stream: one
+                // spoken before the switch is that source's even when it is
+                // parsed after it, and turns already reported keep the source
+                // they were reported under.
+                parser.set_source_timeline(&sources);
 
                 let parsed = match parser.parse_message(frame.as_str(), received_at_ms) {
                     Ok(parsed) => parsed,
@@ -10639,6 +10497,12 @@ pub(crate) fn run_sherpa_onnx_speech_processor(
         processed_rx,
         is_transcribing,
     } = channels;
+    // The recognizer holds one stream: a second selected source is mixed in
+    // rather than interleaved raw. A single source passes through untouched.
+    // The guard reads the speech queue the next session reads too, so it is
+    // stopped and joined (the handle's drop) before this session returns.
+    let (processed_rx, _session_guard) =
+        crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
 
     let (_, diarization_degradation) =
         make_diarization_config(&config.models_dir, config.diarization_mode);
@@ -11659,6 +11523,7 @@ mod tests_status {
     #[derive(Clone, Default)]
     struct RecordingDiarizationEventSink {
         revisions: Arc<AtomicUsize>,
+        last_revision: Arc<Mutex<Option<events::DiarizationSpanRevisionPayload>>>,
         graph_deltas: Arc<AtomicUsize>,
         graph_updates: Arc<AtomicUsize>,
     }
@@ -11666,6 +11531,14 @@ mod tests_status {
     impl RecordingDiarizationEventSink {
         fn revision_count(&self) -> usize {
             self.revisions.load(Ordering::SeqCst)
+        }
+
+        /// The revision emitted last.
+        fn last_revision(&self) -> Option<events::DiarizationSpanRevisionPayload> {
+            self.last_revision
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
         }
 
         fn graph_delta_count(&self) -> usize {
@@ -11678,11 +11551,9 @@ mod tests_status {
     }
 
     impl DiarizationEventSink for RecordingDiarizationEventSink {
-        fn emit_diarization_span_revision(
-            &self,
-            _payload: &events::DiarizationSpanRevisionPayload,
-        ) {
+        fn emit_diarization_span_revision(&self, payload: &events::DiarizationSpanRevisionPayload) {
             self.revisions.fetch_add(1, Ordering::SeqCst);
+            *self.last_revision.lock().unwrap_or_else(|p| p.into_inner()) = Some(payload.clone());
         }
 
         fn emit_graph_delta(&self, _delta: &GraphDelta) {
@@ -14597,6 +14468,7 @@ mod tests_status {
     ) -> crate::asr::assemblyai::AssemblyAiV3SpeakerRevision {
         crate::asr::assemblyai::AssemblyAiV3SpeakerRevision {
             turn_order: 7,
+            source_id: "source-retcon".to_string(),
             span_id: "assemblyai:source-retcon:turn-7".to_string(),
             provider_item_id: "turn-7".to_string(),
             speaker_id: Some(speaker_id.to_string()),
@@ -14784,6 +14656,103 @@ mod tests_status {
             "unrelated and ambiguous keys both stay put"
         );
         assert_eq!(snapshot.links.len(), 2);
+
+        drain_app_writers(&app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CodeRabbit assemblyai.rs:588. The stream switched to the mix and the
+    /// socket reconnected, so the turn's span is
+    /// `assemblyai:mixed:session-1:turn-0`. Its speaker correction is still a
+    /// correction on the `mixed` timeline: reading the source back out of the
+    /// span id gave `mixed:session-1`, a timeline no turn is on.
+    #[test]
+    fn an_assemblyai_speaker_correction_after_a_reconnect_stays_on_the_turns_source() {
+        use crate::asr::assemblyai::{AssemblyAiV3Parser, StreamSourceTimeline};
+
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = unique_tempdir("assemblyai-reconnect-speaker-correction");
+        let _guard = DataDirGuard::set(&dir);
+
+        let app = AppState::new();
+        let event_sink = RecordingDiarizationEventSink::default();
+        let session_id = &*app.current_session_id();
+        let diarization_dispatch = DiarizationDispatchContext {
+            event_sink: &event_sink,
+            speaker_timeline: &app.speaker_timeline,
+            knowledge_graph: &app.knowledge_graph,
+            graph_snapshot: &app.graph_snapshot,
+            transcript_ledger: &app.transcript_ledger,
+            session_id,
+        };
+
+        let mut sources = StreamSourceTimeline::default();
+        sources.record(&Arc::from("mic"), 0);
+        sources.record(&Arc::from("mixed"), 6_000);
+        let mut parser = AssemblyAiV3Parser::new("assemblyai-stream");
+        parser.set_source_timeline(&sources);
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        parser.parse_message(begin, 1).unwrap();
+        // The socket reconnects: a second provider session.
+        parser.parse_message(begin, 2).unwrap();
+
+        let turn = parser
+            .parse_message(
+                r#"{"type":"Turn","turn_order":0,"end_of_turn":true,"turn_is_formatted":true,"speaker_label":"A","transcript":"hello again","words":[{"text":"hello","start":0,"end":400}]}"#,
+                3,
+            )
+            .unwrap()
+            .revisions
+            .remove(0)
+            .payload;
+        assert_eq!(turn.source_id, "mixed");
+        assert_eq!(turn.span_id, "assemblyai:mixed:session-1:turn-0");
+        app.transcript_ledger
+            .lock()
+            .unwrap()
+            .apply_event(turn.clone().into())
+            .unwrap();
+
+        let correction = parser
+            .parse_message(
+                r#"{"type":"SpeakerRevision","revisions":[{"turn_order":0,"speaker_label":"B","words":[{"text":"hello","start":0,"end":400,"speaker":"B"}]}]}"#,
+                4,
+            )
+            .unwrap()
+            .speaker_revisions
+            .remove(0);
+        assert_eq!(correction.source_id, "mixed");
+        assert_eq!(correction.span_id, turn.span_id);
+
+        let outcome = emit_assemblyai_speaker_revision_with_dispatch(
+            &correction,
+            &diarization_dispatch,
+            &mut HashMap::new(),
+            5,
+        );
+        assert!(outcome.accepted);
+
+        let dispatched = event_sink
+            .last_revision()
+            .expect("the correction was dispatched");
+        assert_eq!(dispatched.source_id.as_deref(), Some("mixed"));
+        assert_eq!(dispatched.timeline_id, "mixed");
+        // The span and item ids keep the provider session they belong to.
+        assert_eq!(
+            dispatched.span_id,
+            "assemblyai:mixed:session-1:turn-0:speaker"
+        );
+        assert_eq!(dispatched.basis_asr_span_ids, vec![turn.span_id.clone()]);
+        assert_eq!(
+            dispatched.basis_transcript_segment_ids,
+            vec!["session-1:turn-0@final".to_string()]
+        );
+        assert_eq!(
+            turn.transcript_segment_id,
+            Some("session-1:turn-0@final".into())
+        );
 
         drain_app_writers(&app);
         let _ = std::fs::remove_dir_all(&dir);
@@ -15563,7 +15532,7 @@ mod tests_status {
                     running(),
                     shared,
                     config,
-                    hint(),
+                    Arc::default(),
                 ),
                 "soniox" => super::run_soniox_event_receiver(
                     events(
@@ -16495,6 +16464,8 @@ mod tests_status {
                 start_time: Duration::from_secs(start),
                 end_time: Duration::from_secs(start + 1),
                 num_frames: 512,
+                clock_stretch: None,
+                capture_gaps: Vec::new(),
             })
             .unwrap();
         }
@@ -16514,16 +16485,19 @@ mod tests_status {
                     &app.status.snapshot().stages().asr,
                     StageStatus::Error { diagnostic: actual } if *actual == diagnostic
                 ));
-                Ok(vec![TranscriptSegment {
-                    id: "batch final".into(),
-                    source_id: "fixture".into(),
-                    speaker_id: None,
-                    speaker_label: None,
-                    text: "batch recovery".into(),
-                    start_time: 1.0,
-                    end_time: 1.5,
-                    confidence: 1.0,
-                }])
+                Ok(crate::asr::cloud::CloudTranscription {
+                    transcripts: vec![TranscriptSegment {
+                        id: "batch final".into(),
+                        source_id: "fixture".into(),
+                        speaker_id: None,
+                        speaker_label: None,
+                        text: "batch recovery".into(),
+                        start_time: 1.0,
+                        end_time: 1.5,
+                        confidence: 1.0,
+                    }],
+                    timing: crate::asr::TranscriptTiming::PcmOffsets,
+                })
             },
         );
         assert_eq!(calls, 2);
@@ -16832,7 +16806,13 @@ mod tests_status {
         check(
             |events| {
                 run_receiver(&app, &dir, events, |rx, shared, config| {
-                    super::run_assemblyai_event_receiver(rx, active(), shared, config, source());
+                    super::run_assemblyai_event_receiver(
+                        rx,
+                        active(),
+                        shared,
+                        config,
+                        Arc::default(),
+                    );
                 })
             },
             AssemblyAIEvent::Reconnecting {

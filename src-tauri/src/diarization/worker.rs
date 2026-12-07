@@ -38,6 +38,9 @@
 //! filter, rolling-buffer trim) is compiled and unit-tested in every build — it
 //! needs no models, audio, or ONNX Runtime.
 
+use std::collections::VecDeque;
+
+use super::bus::{ClockInterval, ClockSpan, StreamClockMap};
 use super::clustering::ClusterSegment;
 
 /// One within-window local cluster reduced to what the worker needs to build its
@@ -176,15 +179,172 @@ pub fn rolling_trim_count(buf_len: usize, window_samples: u64) -> usize {
     buf_len.saturating_sub(cap)
 }
 
-/// Absolute session-time sample index of a diarization window's first sample,
-/// given `total_fed` (cumulative samples presented to the feed, including dropped
-/// ones) and this window's length (B16-offset). The window's last sample aligns
-/// with the latest fed position, so it begins `window_len` samples before it
-/// (saturating at 0 early in a session). Measuring from the fed clock — not the
-/// popped count — keeps the stamp aligned with the transcript timeline even when
-/// the ring drops audio (CodeRabbit worker.rs:260). **Pure.**
-pub fn window_start_sample(total_fed: u64, window_len: usize) -> u64 {
-    total_fed.saturating_sub(window_len as u64)
+/// Index, among the samples the worker has consumed, of a diarization window's
+/// first sample: the window is the trailing `window_len` of the `consumed`
+/// samples (saturating at 0 early in a session). **Pure.**
+///
+/// This is a position in the consumed PCM, not a capture time. The capture
+/// time of any sample of the window comes from [`ConsumedClock`], which knows
+/// where each consumed sample sits on the source's clock.
+pub fn window_start_sample(consumed: u64, window_len: usize) -> u64 {
+    consumed.saturating_sub(window_len as u64)
+}
+
+/// A move of the feed's clock, tied to the PCM it precedes (#702).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedMark {
+    /// Samples the ring had accepted when the clock moved: the move applies
+    /// from the ring sample with this index on.
+    pub index: u64,
+    /// Capture-clock position of that sample (samples at 16 kHz).
+    pub position: u64,
+    pub interval: ClockInterval,
+}
+
+/// The feed's side of the lane clock: where the next sample presented to the
+/// feed sits on the source's capture clock, and which clock moves the worker
+/// has not been told about yet. **Pure** (no ring, no ONNX).
+///
+/// The feed and the worker run on different threads with a ring of PCM
+/// between them, so the worker cannot learn the capture position of a window
+/// by reading a clock the feed keeps moving: by the time it reads, the clock
+/// may describe audio that is not in the window. Instead every clock move is
+/// sent to the worker as a [`FeedMark`] naming the ring sample it starts at,
+/// before that sample is pushed, and the worker applies it when it consumes
+/// that sample ([`ConsumedClock`]).
+#[derive(Debug, Clone)]
+pub struct FeedCursor {
+    /// Samples the ring has accepted so far.
+    accepted: u64,
+    /// Capture-clock position of the next sample presented.
+    position: u64,
+    interval: ClockInterval,
+    /// The next accepted sample does not directly follow the previous one.
+    mark_due: bool,
+}
+
+impl Default for FeedCursor {
+    /// A feed nobody positioned counts from zero.
+    fn default() -> Self {
+        Self {
+            accepted: 0,
+            position: 0,
+            interval: ClockInterval::default(),
+            mark_due: true,
+        }
+    }
+}
+
+impl FeedCursor {
+    /// The next sample presented sits at `position`, in `interval`.
+    pub fn set_clock(&mut self, position: u64, interval: ClockInterval) {
+        self.position = position;
+        self.interval = interval;
+        self.mark_due = true;
+    }
+
+    /// Plan a push of `presented` samples into a ring that had `vacant` free
+    /// slots when it was last looked at: how many samples to offer it, and
+    /// the mark to send first, if one is due.
+    ///
+    /// Both answers come from the one `vacant` reading. The worker frees
+    /// space while the feed runs, so a second look at the ring could find
+    /// room the first did not: a push sized by it would be accepted with no
+    /// mark sent for it, and the worker would place those samples on the
+    /// clock from before the move. Offering no more than `vacant` means the
+    /// ring takes exactly what the mark was sent for, and a ring seen full is
+    /// offered nothing, whatever it has room for a moment later.
+    pub fn plan_push(&mut self, presented: usize, vacant: usize) -> (usize, Option<FeedMark>) {
+        let offered = presented.min(vacant);
+        (offered, self.mark_before_push(offered > 0))
+    }
+
+    /// The mark to send before the next push, if one is due. `ring_has_room`
+    /// says whether the push will be accepted at all; a mark is held back
+    /// until it is, so a ring that stays full does not queue a mark per push.
+    pub fn mark_before_push(&mut self, ring_has_room: bool) -> Option<FeedMark> {
+        if !(self.mark_due && ring_has_room) {
+            return None;
+        }
+        self.mark_due = false;
+        Some(FeedMark {
+            index: self.accepted,
+            position: self.position,
+            interval: self.interval,
+        })
+    }
+
+    /// `presented` samples were pushed and the ring took the first `accepted`.
+    /// The clock moves over all of them: samples the ring refused are still
+    /// elapsed audio, so the next accepted sample needs a mark of its own.
+    pub fn pushed(&mut self, presented: usize, accepted: usize) {
+        self.accepted += accepted as u64;
+        self.position = self.position.saturating_add(presented as u64);
+        if accepted < presented {
+            self.mark_due = true;
+        }
+    }
+}
+
+/// The worker's side of the lane clock: the capture position of every sample
+/// it has consumed from the ring and can still put in a window. **Pure.**
+#[derive(Debug, Clone)]
+pub struct ConsumedClock {
+    map: StreamClockMap,
+    /// Marks for samples not consumed yet, in index order.
+    pending: VecDeque<FeedMark>,
+}
+
+impl ConsumedClock {
+    /// A clock for a worker whose windows reach no further back than
+    /// `retain_samples` behind the newest consumed sample.
+    pub fn new(retain_samples: u64) -> Self {
+        Self {
+            map: StreamClockMap::new(retain_samples),
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// A mark arrived from the feed. Read the marks after popping samples and
+    /// before [`Self::consume`]: a mark is sent before its sample is pushed,
+    /// so every mark for a popped sample has arrived by then.
+    pub fn mark(&mut self, mark: FeedMark) {
+        self.pending.push_back(mark);
+    }
+
+    /// `samples` more samples were popped from the ring.
+    pub fn consume(&mut self, samples: usize) {
+        let mut remaining = samples as u64;
+        loop {
+            while let Some(mark) = self.pending.front().copied()
+                && mark.index <= self.map.engine_samples()
+            {
+                let late = self.map.engine_samples() - mark.index;
+                self.map
+                    .set_clock(mark.position.saturating_add(late), mark.interval);
+                self.pending.pop_front();
+            }
+            if remaining == 0 {
+                break;
+            }
+            let step = self.pending.front().map_or(remaining, |mark| {
+                (mark.index - self.map.engine_samples()).min(remaining)
+            });
+            self.map.advance(step);
+            remaining -= step;
+        }
+    }
+
+    /// Samples consumed so far.
+    pub fn consumed(&self) -> u64 {
+        self.map.engine_samples()
+    }
+
+    /// Place `[start, end)` — indices among the consumed samples — on the
+    /// source's capture clock, one piece per stretch of contiguous audio.
+    pub fn span_to_clock(&self, start: u64, end: u64) -> Vec<ClockSpan> {
+        self.map.span_to_clock(start, end)
+    }
 }
 
 /// Default rolling-window length (s) of context handed to `diarize` each run.
@@ -206,8 +366,8 @@ pub const RING_CAPACITY_SAMPLES: usize = 16_000 * 4;
 #[cfg(feature = "diarization-clustering")]
 mod imp {
     use super::{
-        RING_CAPACITY_SAMPLES, cluster_sample_ranges, gather_cluster_samples, rolling_trim_count,
-        trailing_hop_segments, window_start_sample,
+        ConsumedClock, FeedCursor, FeedMark, RING_CAPACITY_SAMPLES, cluster_sample_ranges,
+        gather_cluster_samples, rolling_trim_count, trailing_hop_segments, window_start_sample,
     };
     use std::path::Path;
     use std::sync::Arc;
@@ -217,27 +377,29 @@ mod imp {
     use ringbuf::{HeapCons, HeapProd, HeapRb};
     use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
+    use super::super::bus::ClockInterval;
     use super::super::clustering::{CLUSTERING_SAMPLE_RATE, ClusterSegment, ClusteringDiarizer};
     use super::super::stabilize::{LocalCluster, SpeakerRegistry, WindowSchedule};
 
-    /// A relabeled, stabilized diarization span emitted by the live worker: a
-    /// window-local `[start,end]` (seconds) carrying the *global* speaker id from
-    /// the cross-window registry. `UNKNOWN_SPEAKER` (`u32::MAX`) means the cluster
+    /// A relabeled, stabilized diarization span emitted by the live worker, on
+    /// the source's capture clock, carrying the *global* speaker id from the
+    /// cross-window registry. `UNKNOWN_SPEAKER` (`u32::MAX`) means the cluster
     /// embedding was degenerate/too-short to identify (see `stabilize`).
     ///
-    /// `window_start_sample` is the absolute session-time sample index of this
-    /// window's first sample, stamped at diarize time (B16-offset). It is measured
-    /// from the **fed** clock (every sample presented to the feed, including ones
-    /// the ring dropped under backpressure), so it stays aligned with the
-    /// transcript/ASR timeline even when audio is dropped — counting only the
-    /// samples the worker popped would compress those gaps out and shift later
-    /// spans earlier (CodeRabbit worker.rs:260). The consumer recovers session
-    /// time as `(window_start_sample / sample_rate) + start`.
+    /// `[start_sample, end_sample)` are capture-clock samples at 16 kHz in
+    /// `interval`. They are derived from the PCM the window contains (#702):
+    /// each consumed sample's capture position is known from the feed's marks,
+    /// so a clock move after the window was drained does not shift it, and a
+    /// span of a window that straddles a move is cut there, one segment per
+    /// side.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct StableSegment {
-        pub start: f32,
-        pub end: f32,
+        pub start_sample: u64,
+        pub end_sample: u64,
+        pub interval: ClockInterval,
         pub global_speaker: u32,
+        /// Index of the window's first sample among the samples the worker
+        /// consumed. Names the window; not a capture time.
         pub window_start_sample: u64,
     }
 
@@ -246,26 +408,50 @@ mod imp {
     pub struct DiarizationFeed {
         prod: HeapProd<f32>,
         dropped: Arc<AtomicU64>,
-        /// Cumulative samples *presented to the feed* (accepted + dropped),
-        /// shared with the worker. This is the session-time clock: dropped
-        /// samples still represent elapsed audio (the transcript/ASR timeline
-        /// advances through them), so window timestamps must be measured in fed
-        /// samples — counting only popped samples shifts later spans earlier by
-        /// the dropped duration (CodeRabbit, worker.rs:260).
-        total_fed: Arc<AtomicU64>,
+        /// Capture position of the next sample presented, and the clock moves
+        /// the worker has not been told about.
+        cursor: FeedCursor,
+        marks: crossbeam_channel::Sender<FeedMark>,
     }
 
     impl DiarizationFeed {
+        /// Move the lane clock so the next pushed sample sits at `position`
+        /// (capture-clock samples) in `interval`. Used when the audio skips
+        /// ahead (a capture gap, or chunks dropped before they reached this
+        /// feed) or its source clock restarts, so later spans stay on the
+        /// transcript timeline (#702).
+        ///
+        /// The move reaches the worker with the PCM it precedes, so windows
+        /// drained before it keep their own positions.
+        pub fn set_clock(&mut self, position: u64, interval: ClockInterval) {
+            self.cursor.set_clock(position, interval);
+        }
+
         /// Push 16 kHz mono f32 samples into the worker's ring. Returns the count
         /// actually accepted (`< samples.len()` when the ring is full); the
         /// shortfall is added to the dropped-sample counter and never blocks the
         /// audio thread.
         pub fn push(&mut self, samples: &[f32]) -> usize {
-            // Advance the session-time clock by EVERY sample presented, even ones
-            // the ring can't accept — they still occupy real audio time.
-            self.total_fed
-                .fetch_add(samples.len() as u64, Ordering::Relaxed);
-            let wrote = self.prod.push_slice(samples);
+            // One reading of the ring's free space decides both whether a
+            // mark is sent and how much PCM is offered (`plan_push`). The
+            // worker only ever frees space, so the ring takes all of it.
+            let (offered, mark) = self.cursor.plan_push(samples.len(), self.prod.vacant_len());
+            // The mark goes out before the sample it names, so the worker has
+            // it by the time it pops that sample. Marks are bounded by the
+            // ring: each precedes at least one accepted sample.
+            if let Some(mark) = mark {
+                // A closed channel means the worker is gone, and with it
+                // anyone who would stamp a window.
+                let _ = self.marks.send(mark);
+            }
+            let wrote = if offered == 0 {
+                0
+            } else {
+                self.prod.push_slice(&samples[..offered])
+            };
+            // The clock moves over EVERY sample presented, even ones the ring
+            // can't accept — they still occupy real audio time.
+            self.cursor.pushed(samples.len(), wrote);
             if wrote < samples.len() {
                 self.dropped
                     .fetch_add((samples.len() - wrote) as u64, Ordering::Relaxed);
@@ -293,11 +479,13 @@ mod imp {
         rolling: Vec<f32>,
         sample_rate: u32,
         hop_secs: f32,
-        /// Shared session-time clock: cumulative samples presented to the feed
-        /// (accepted + dropped). The window-start stamp is derived from this so
-        /// dropped audio doesn't compress the timeline and shift later spans
-        /// earlier than transcript time (CodeRabbit worker.rs:260).
-        total_fed: Arc<AtomicU64>,
+        /// Clock moves the feed made, each naming the ring sample it starts at.
+        marks: crossbeam_channel::Receiver<FeedMark>,
+        /// Capture position of every consumed sample a window can still hold.
+        /// Window stamps come from here — from the PCM in the window — so
+        /// audio the ring dropped, a capture gap or a clock restart moves
+        /// exactly the samples after it.
+        clock: ConsumedClock,
     }
 
     impl LiveDiarizationWorker {
@@ -341,10 +529,17 @@ mod imp {
             let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
             let (prod, cons) = rb.split();
             let dropped = Arc::new(AtomicU64::new(0));
-            let total_fed = Arc::new(AtomicU64::new(0));
+            let (marks_tx, marks_rx) = crossbeam_channel::unbounded();
 
             let sr = sample_rate as u32;
             let schedule = WindowSchedule::new(sr, window_secs, hop_secs, min_start_secs);
+            // A window is the trailing `window_samples` of what was consumed;
+            // the ring's worth of slack covers what is popped between runs.
+            let clock = ConsumedClock::new(
+                schedule
+                    .window_samples()
+                    .saturating_add(RING_CAPACITY_SAMPLES as u64),
+            );
 
             let worker = Self {
                 diarizer,
@@ -356,12 +551,14 @@ mod imp {
                 rolling: Vec::with_capacity(schedule_window_capacity(sr, window_secs)),
                 sample_rate: sr,
                 hop_secs,
-                total_fed: total_fed.clone(),
+                marks: marks_rx,
+                clock,
             };
             let feed = DiarizationFeed {
                 prod,
                 dropped,
-                total_fed,
+                cursor: FeedCursor::default(),
+                marks: marks_tx,
             };
             Ok((worker, feed))
         }
@@ -391,6 +588,12 @@ mod imp {
                                 break;
                             }
                             got_any = true;
+                            // Marks for these samples were sent before the
+                            // samples were pushed, so they are all here.
+                            while let Ok(mark) = self.marks.try_recv() {
+                                self.clock.mark(mark);
+                            }
+                            self.clock.consume(n);
                             self.rolling.extend_from_slice(&scratch[..n]);
                             self.schedule.ingest(n as u64);
                         }
@@ -459,14 +662,12 @@ mod imp {
             let window: &[f32] = &self.rolling[start..];
             let window_len = window.len();
             let window_secs = window_len as f32 / self.sample_rate as f32;
-            // Absolute session-time sample index of this window's first sample.
-            // Measured from the FED clock (samples presented to the feed, incl.
-            // dropped) — not the popped count — so dropped audio doesn't compress
-            // the timeline and shift later spans earlier than transcript time
-            // (CodeRabbit worker.rs:260). The window's last sample aligns with the
-            // latest fed position; subtract the window length for its start.
-            let fed = self.total_fed.load(Ordering::Relaxed);
-            let window_start = window_start_sample(fed, window_len);
+            // The window is the newest `window_len` consumed samples. Its
+            // capture times come from those samples' own positions
+            // (`self.clock`), never from where the feed's clock is now: the
+            // feed may already have moved on to audio that is not in here.
+            let window_start = window_start_sample(self.clock.consumed(), window_len);
+            let sample_rate = f64::from(self.sample_rate);
 
             let segments: Vec<ClusterSegment> = match self.diarizer.diarize(window) {
                 Ok(s) => s,
@@ -501,7 +702,7 @@ mod imp {
             // Emit ONLY the freshly-covered trailing hop, relabeled to globals.
             let emit_segs = trailing_hop_segments(&segments, window_secs, self.hop_secs);
             let mut out_segs = Vec::with_capacity(emit_segs.len());
-            for seg in emit_segs {
+            'emit: for seg in emit_segs {
                 // A local id with no embedding produced no `locals` entry only if
                 // its ranges were empty; otherwise it always has a global. Fall
                 // back to UNKNOWN for the (rare) empty-range case.
@@ -509,16 +710,29 @@ mod imp {
                     .get(&seg.speaker)
                     .copied()
                     .unwrap_or(super::super::stabilize::UNKNOWN_SPEAKER);
-                let stable = StableSegment {
-                    start: seg.start,
-                    end: seg.end,
-                    global_speaker: global,
-                    window_start_sample: window_start,
+                // Window-local seconds to consumed-sample indices, then to
+                // the capture clock: one piece per stretch of contiguous
+                // audio, so a span across a gap or a clock restart is cut
+                // there and each side keeps its own position and interval.
+                let local = |seconds: f32| {
+                    ((f64::from(seconds.max(0.0)) * sample_rate).round() as u64)
+                        .min(window_len as u64)
                 };
-                out_segs.push(stable);
-                if out.send(stable).is_err() {
-                    // Consumer gone — stop bothering for this window.
-                    break;
+                let from = window_start + local(seg.start);
+                let to = window_start + local(seg.end);
+                for piece in self.clock.span_to_clock(from, to) {
+                    let stable = StableSegment {
+                        start_sample: piece.start,
+                        end_sample: piece.end,
+                        interval: piece.interval,
+                        global_speaker: global,
+                        window_start_sample: window_start,
+                    };
+                    out_segs.push(stable);
+                    if out.send(stable).is_err() {
+                        // Consumer gone — stop bothering for this window.
+                        break 'emit;
+                    }
                 }
             }
             Ok(out_segs)
@@ -549,6 +763,62 @@ mod imp {
     /// Pre-size the rolling buffer to one window plus a hop of slack.
     fn schedule_window_capacity(sample_rate: u32, window_secs: f32) -> usize {
         ((window_secs + 1.0) * sample_rate as f32) as usize
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The feed against a real ring (no models): a full ring takes
+        /// nothing and gets no mark, and the PCM that fits after the worker
+        /// frees space is preceded by the mark for its own position.
+        #[test]
+        fn a_full_ring_gets_neither_pcm_nor_a_mark() {
+            let (prod, mut cons) = HeapRb::<f32>::new(1_024).split();
+            let (marks_tx, marks_rx) = crossbeam_channel::unbounded();
+            let mut feed = DiarizationFeed {
+                prod,
+                dropped: Arc::new(AtomicU64::new(0)),
+                cursor: FeedCursor::default(),
+                marks: marks_tx,
+            };
+            let live = ClockInterval::default();
+            feed.set_clock(0, live);
+            assert_eq!(feed.push(&[0.1; 1_024]), 1_024);
+            assert_eq!(
+                marks_rx.try_iter().collect::<Vec<_>>(),
+                vec![FeedMark {
+                    index: 0,
+                    position: 0,
+                    interval: live,
+                }]
+            );
+
+            // The ring is full: the chunk is dropped whole, with no mark.
+            assert_eq!(feed.push(&[0.2; 512]), 0);
+            assert_eq!(feed.dropped_samples(), 512);
+            assert!(marks_rx.try_recv().is_err());
+
+            // The worker frees 200 samples. The next chunk's first 200 fit,
+            // and their mark says where they sit: after the dropped chunk.
+            let mut popped = [0.0f32; 200];
+            assert_eq!(cons.pop_slice(&mut popped), 200);
+            assert_eq!(feed.push(&[0.3; 512]), 200);
+            assert_eq!(feed.dropped_samples(), 512 + 312);
+            assert_eq!(
+                marks_rx.try_iter().collect::<Vec<_>>(),
+                vec![FeedMark {
+                    index: 1_024,
+                    position: 1_024 + 512,
+                    interval: live,
+                }]
+            );
+            let mut rest = vec![0.0f32; 2_048];
+            let n = cons.pop_slice(&mut rest);
+            assert_eq!(n, 1_024);
+            assert!(rest[..824].iter().all(|sample| *sample == 0.1));
+            assert!(rest[824..n].iter().all(|sample| *sample == 0.3));
+        }
     }
 }
 
@@ -704,18 +974,269 @@ mod tests {
         assert_eq!(rolling_trim_count((10 * sr) as usize, 10 * sr), 0);
     }
 
+    // -- FeedCursor / ConsumedClock (#702) ---------------------------------
+
+    const SR: u64 = 16_000;
+
+    fn interval(generation: u64, epoch: u64) -> ClockInterval {
+        ClockInterval {
+            generation,
+            restart: 0,
+            epoch,
+        }
+    }
+
+    /// A feed and a worker with an unbounded "ring" between them: what the
+    /// feed pushed is consumed only when the test says so, as on two threads.
+    struct Lane {
+        cursor: FeedCursor,
+        clock: ConsumedClock,
+        marks: VecDeque<FeedMark>,
+        ring: u64,
+    }
+
+    impl Lane {
+        fn new(window: u64) -> Self {
+            Self {
+                cursor: FeedCursor::default(),
+                clock: ConsumedClock::new(window),
+                marks: VecDeque::new(),
+                ring: 0,
+            }
+        }
+
+        /// The feed pushes `presented` samples into a ring with `vacant`
+        /// free slots; the ring takes what it was offered.
+        fn push(&mut self, presented: usize, vacant: usize) {
+            let (accepted, mark) = self.cursor.plan_push(presented, vacant);
+            if let Some(mark) = mark {
+                self.marks.push_back(mark);
+            }
+            self.cursor.pushed(presented, accepted);
+            self.ring += accepted as u64;
+        }
+
+        /// The worker pops everything in the ring, then reads its marks.
+        fn drain(&mut self) {
+            let popped = std::mem::take(&mut self.ring);
+            while let Some(mark) = self.marks.pop_front() {
+                self.clock.mark(mark);
+            }
+            self.clock.consume(popped as usize);
+        }
+
+        /// The trailing `len` consumed samples, on the capture clock.
+        fn window(&self, len: u64) -> Vec<ClockSpan> {
+            let start = window_start_sample(self.clock.consumed(), len as usize);
+            self.clock.span_to_clock(start, self.clock.consumed())
+        }
+    }
+
+    fn piece(start: u64, end: u64, interval: ClockInterval) -> ClockSpan {
+        ClockSpan {
+            start,
+            end,
+            interval,
+        }
+    }
+
+    /// CodeRabbit worker.rs:510. The worker drains a window that ends at
+    /// sample 160,000; the feed then moves its clock to 192,000 before any
+    /// post-gap PCM is in the ring. The window must keep its own positions.
+    #[test]
+    fn a_window_is_stamped_from_the_pcm_it_contains_not_from_the_feed_clock() {
+        let live = interval(0, 0);
+        let mut lane = Lane::new(10 * SR);
+        lane.cursor.set_clock(0, live);
+        lane.push(10 * SR as usize, 10 * SR as usize);
+        lane.drain();
+
+        // The gap is known to the feed, but its PCM has not been pushed.
+        lane.cursor.set_clock(12 * SR, live);
+        assert_eq!(
+            lane.window(10 * SR),
+            vec![piece(0, 10 * SR, live)],
+            "the drained window is not stamped two seconds late"
+        );
+
+        // Even with the post-gap PCM pushed but not yet consumed.
+        lane.push(SR as usize, SR as usize);
+        assert_eq!(lane.window(10 * SR), vec![piece(0, 10 * SR, live)]);
+
+        // Once consumed, a window that straddles the move is cut at it.
+        lane.drain();
+        assert_eq!(
+            lane.window(10 * SR),
+            vec![piece(SR, 10 * SR, live), piece(12 * SR, 13 * SR, live)]
+        );
+    }
+
+    #[test]
+    fn a_clock_restart_inside_a_window_gives_each_side_its_own_interval() {
+        let before = interval(0, 0);
+        let after = interval(1, 1);
+        let mut lane = Lane::new(10 * SR);
+        lane.cursor.set_clock(100 * SR, before);
+        lane.push(4 * SR as usize, 4 * SR as usize);
+        // The source's clock restarts at 2 s; both stretches are consumed in
+        // one drain.
+        lane.cursor.set_clock(2 * SR, after);
+        lane.push(3 * SR as usize, 3 * SR as usize);
+        lane.drain();
+
+        assert_eq!(
+            lane.window(10 * SR),
+            vec![
+                piece(100 * SR, 104 * SR, before),
+                piece(2 * SR, 5 * SR, after)
+            ]
+        );
+        // A span of the diarizer that lies wholly after the restart.
+        assert_eq!(
+            lane.clock.span_to_clock(5 * SR, 6 * SR),
+            vec![piece(3 * SR, 4 * SR, after)]
+        );
+    }
+
+    #[test]
+    fn samples_the_ring_refused_move_the_clock_of_what_follows() {
+        let live = interval(0, 0);
+        let mut lane = Lane::new(10 * SR);
+        lane.cursor.set_clock(0, live);
+        // The ring takes 100 of 512 samples, then nothing at all for a while.
+        lane.push(512, 100);
+        lane.push(512, 0);
+        lane.push(512, 0);
+        assert_eq!(
+            lane.marks.len(),
+            1,
+            "a full ring does not queue a mark per push"
+        );
+        lane.push(512, 512);
+        lane.drain();
+
+        assert_eq!(lane.clock.consumed(), 612);
+        assert_eq!(
+            lane.window(612),
+            vec![piece(0, 100, live), piece(3 * 512, 4 * 512, live)],
+            "the accepted samples sit where they were captured"
+        );
+    }
+
+    /// CodeRabbit worker.rs:422. The ring is full when the feed looks at it,
+    /// so no mark is sent; the worker then frees space before the PCM is
+    /// written. Nothing may be written on that later room: those samples
+    /// would have no mark and sit on the clock from before the move.
+    #[test]
+    fn a_push_is_sized_by_the_same_vacancy_reading_that_sent_its_mark() {
+        let live = interval(0, 0);
+        let mut cursor = FeedCursor::default();
+        cursor.set_clock(1_000, live);
+        assert_eq!(
+            cursor.plan_push(512, 512),
+            (
+                512,
+                Some(FeedMark {
+                    index: 0,
+                    position: 1_000,
+                    interval: live,
+                })
+            )
+        );
+        cursor.pushed(512, 512);
+
+        // A gap moves the clock, and the ring is full at the reading.
+        cursor.set_clock(9_000, live);
+        assert_eq!(
+            cursor.plan_push(512, 0),
+            (0, None),
+            "a ring seen full is offered nothing and gets no mark"
+        );
+        cursor.pushed(512, 0);
+
+        // The next push finds room for part of a chunk: the mark goes out
+        // first and names the position of the first sample actually written.
+        assert_eq!(
+            cursor.plan_push(512, 200),
+            (
+                200,
+                Some(FeedMark {
+                    index: 512,
+                    position: 9_512,
+                    interval: live,
+                })
+            ),
+            "no more is offered than the reading had room for"
+        );
+        cursor.pushed(512, 200);
+
+        // The samples that did not fit are elapsed audio: what follows needs
+        // a mark of its own, even though the clock was not moved again.
+        assert_eq!(
+            cursor.plan_push(512, 512),
+            (
+                512,
+                Some(FeedMark {
+                    index: 712,
+                    position: 10_024,
+                    interval: live,
+                })
+            )
+        );
+        cursor.pushed(512, 512);
+        assert_eq!(cursor.plan_push(512, 512), (512, None), "contiguous audio");
+        assert_eq!(cursor.plan_push(0, 512), (0, None), "nothing to push");
+    }
+
+    #[test]
+    fn a_mark_waits_for_the_sample_it_names() {
+        let live = interval(0, 0);
+        let mut clock = ConsumedClock::new(10 * SR);
+        clock.mark(FeedMark {
+            index: 0,
+            position: 1_000,
+            interval: live,
+        });
+        // The feed is ahead of the worker: this move starts at sample 300,
+        // which the worker has not popped yet.
+        clock.mark(FeedMark {
+            index: 300,
+            position: 9_000,
+            interval: live,
+        });
+        clock.consume(200);
+        assert_eq!(clock.span_to_clock(0, 200), vec![piece(1_000, 1_200, live)]);
+
+        clock.consume(200);
+        assert_eq!(
+            clock.span_to_clock(0, 400),
+            vec![piece(1_000, 1_300, live), piece(9_000, 9_100, live)]
+        );
+    }
+
+    #[test]
+    fn an_unpositioned_feed_counts_from_zero() {
+        let mut lane = Lane::new(SR);
+        lane.push(512, 512);
+        lane.drain();
+        assert_eq!(
+            lane.window(512),
+            vec![piece(0, 512, ClockInterval::default())]
+        );
+    }
+
     // -- window_start_sample (B16-offset) ----------------------------------
 
     #[test]
     fn window_start_sample_is_total_minus_window() {
         let sr = 16_000u64;
-        // Steady state: 30 s ingested, last 10 s window → window begins at 20 s.
+        // Steady state: 30 s consumed, last 10 s window → window begins at 20 s.
         assert_eq!(
             window_start_sample(30 * sr, (10 * sr) as usize),
             20 * sr,
             "window start = total - window_len"
         );
-        // Early session: only 7 s ingested but a 7 s take → window begins at 0.
+        // Early session: only 7 s consumed but a 7 s take → window begins at 0.
         assert_eq!(
             window_start_sample(7 * sr, (7 * sr) as usize),
             0,

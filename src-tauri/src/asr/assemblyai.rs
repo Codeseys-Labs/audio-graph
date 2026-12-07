@@ -207,6 +207,10 @@ pub struct AssemblyAiV3ParsedRevision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssemblyAiV3SpeakerRevision {
     pub turn_order: u64,
+    /// The source the turn was emitted under: the one its span is named for.
+    /// Carried as it was resolved, because it cannot be read back out of
+    /// `span_id`: a reconnected session's item id has a `:` of its own.
+    pub source_id: String,
     pub span_id: String,
     pub provider_item_id: String,
     pub speaker_id: Option<String>,
@@ -229,11 +233,69 @@ pub struct AssemblyAiV3ProviderError {
 
 pub use super::AsrParseError as AssemblyAiV3ParseError;
 
+/// The capture source of each stretch of the audio one stream was sent, on
+/// the stream's own audio clock: milliseconds of audio sent before it. That
+/// is the clock a `Turn`'s word offsets are on.
+///
+/// The audio one stream carries can change source mid-session: a single
+/// capture source is sent as itself until a second one appears, and the mix
+/// of both from then on. The sender records each change here as it sends;
+/// the receiver reads it to tell which source a turn's audio was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSourceTimeline {
+    /// `(first millisecond of the stretch, its source)`, oldest first.
+    starts: Vec<(u64, Arc<str>)>,
+}
+
+impl StreamSourceTimeline {
+    /// The audio sent from `start_ms` on is `source_id`'s. A no-op when the
+    /// stream already carries that source.
+    pub fn record(&mut self, source_id: &Arc<str>, start_ms: u64) {
+        if self.latest() != Some(source_id) {
+            self.starts.push((start_ms, Arc::clone(source_id)));
+        }
+    }
+
+    /// The source of the audio being sent now.
+    pub fn latest(&self) -> Option<&Arc<str>> {
+        self.starts.last().map(|(_, source_id)| source_id)
+    }
+
+    /// The source of the audio at `offset_ms` of the stream.
+    fn source_at(&self, offset_ms: u64) -> Option<&Arc<str>> {
+        self.starts
+            .iter()
+            .rev()
+            .find(|(start_ms, _)| *start_ms <= offset_ms)
+            .or(self.starts.first())
+            .map(|(_, source_id)| source_id)
+    }
+}
+
 #[derive(Debug)]
 pub struct AssemblyAiV3Parser {
-    source_id: String,
+    /// The source a turn is attributed to when the stream's sources are not
+    /// known: the one given at construction.
+    source_id: Arc<str>,
+    /// The source of each stretch of the stream's audio, as last told.
+    sources: StreamSourceTimeline,
+    /// Provider sessions begun on this stream. A reconnect begins a new one,
+    /// whose word offsets count from its own first audio and no longer line
+    /// up with `sources`, and whose turns are numbered from 0 again.
+    sessions_begun: u64,
     response_sequence: u64,
-    revision_numbers_by_turn: HashMap<u64, u64>,
+    /// The turns of the provider session in progress, by `turn_order`.
+    turns: HashMap<u64, AssemblyAiV3Turn>,
+}
+
+/// What the parser keeps of a turn it has emitted.
+#[derive(Debug)]
+struct AssemblyAiV3Turn {
+    revision_number: u64,
+    /// The source the turn was first emitted under. It names the turn's span
+    /// for the turn's whole life, so later revisions and speaker revisions of
+    /// the turn stay on that span whatever the stream carries by then.
+    source_id: Arc<str>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -287,16 +349,48 @@ struct AssemblyAiV3SpeakerRevisionResponse {
 impl AssemblyAiV3Parser {
     pub fn new(source_id: impl Into<String>) -> Self {
         Self {
-            source_id: source_id.into(),
+            source_id: Arc::from(source_id.into()),
+            sources: StreamSourceTimeline::default(),
+            sessions_begun: 0,
             response_sequence: 0,
-            revision_numbers_by_turn: HashMap::new(),
+            turns: HashMap::new(),
         }
     }
 
-    pub fn set_source_id_if_no_turns(&mut self, source_id: impl Into<String>) {
-        if self.revision_numbers_by_turn.is_empty() {
-            self.source_id = source_id.into();
+    /// Tell the parser which source each stretch of the stream's audio was.
+    ///
+    /// A turn first seen from now on is attributed to the source of the audio
+    /// it starts in, by its first word's offset in the stream. The sender has
+    /// usually moved on by the time a turn is parsed: a turn spoken into one
+    /// source can arrive after the stream switched to the mix, and it is
+    /// still that source's. Turns already emitted keep the source — and so
+    /// the span id — they were emitted under, including a turn still in
+    /// progress.
+    ///
+    /// A turn with no word offsets, or one of a provider session begun by a
+    /// reconnect (its offsets restart), cannot be placed: it takes the source
+    /// the stream carries now.
+    pub fn set_source_timeline(&mut self, sources: &StreamSourceTimeline) {
+        if self.sources != *sources {
+            self.sources = sources.clone();
         }
+    }
+
+    /// Which provider session of this stream is in progress: 0 for the first,
+    /// one more for each reconnect. A `turn_order` names a turn only within
+    /// one of them, so every id made from it carries this too.
+    fn session_epoch(&self) -> u64 {
+        self.sessions_begun.saturating_sub(1)
+    }
+
+    /// The source a turn first seen now, starting at `start_ms` of the
+    /// stream's audio, is attributed to.
+    fn source_for_new_turn(&self, start_ms: Option<u64>) -> Arc<str> {
+        let placed = match start_ms {
+            Some(start_ms) if self.sessions_begun <= 1 => self.sources.source_at(start_ms),
+            _ => self.sources.latest(),
+        };
+        Arc::clone(placed.unwrap_or(&self.source_id))
     }
 
     pub fn parse_message(
@@ -312,13 +406,22 @@ impl AssemblyAiV3Parser {
         self.response_sequence += 1;
 
         match response.message_type.as_str() {
-            "Begin" => Ok(AssemblyAiV3ParsedMessage {
-                session_id: response.id,
-                revisions: Vec::new(),
-                speaker_revisions: Vec::new(),
-                terminated: false,
-                error: None,
-            }),
+            "Begin" => {
+                self.sessions_begun += 1;
+                if self.sessions_begun > 1 {
+                    // A reconnect. The new session numbers its turns from 0
+                    // again: its turn 0 is not a revision of the turn 0
+                    // before it, and does not take that turn's source.
+                    self.turns.clear();
+                }
+                Ok(AssemblyAiV3ParsedMessage {
+                    session_id: response.id,
+                    revisions: Vec::new(),
+                    speaker_revisions: Vec::new(),
+                    terminated: false,
+                    error: None,
+                })
+            }
             "SpeechStarted" => Ok(AssemblyAiV3ParsedMessage {
                 session_id: None,
                 revisions: Vec::new(),
@@ -376,15 +479,21 @@ impl AssemblyAiV3Parser {
         }
 
         let turn_order = response.turn_order.unwrap_or(self.response_sequence - 1);
-        let provider_item_id = assemblyai_v3_provider_item_id(turn_order);
-        let span_id = assemblyai_v3_span_id(&self.source_id, turn_order);
-        let revision_number = self
-            .revision_numbers_by_turn
+        let provider_item_id = assemblyai_v3_provider_item_id(self.session_epoch(), turn_order);
+        let new_turn_source = (!self.turns.contains_key(&turn_order))
+            .then(|| self.source_for_new_turn(min_start_ms(&response.words)));
+        let turn = self
+            .turns
             .entry(turn_order)
-            .and_modify(|revision| *revision += 1)
-            .or_insert(1);
-        let supersedes =
-            (*revision_number > 1).then(|| revision_ref(&span_id, *revision_number - 1));
+            .or_insert_with(|| AssemblyAiV3Turn {
+                revision_number: 0,
+                source_id: new_turn_source.unwrap_or_else(|| Arc::clone(&self.source_id)),
+            });
+        turn.revision_number += 1;
+        let revision_number = turn.revision_number;
+        let source_id = Arc::clone(&turn.source_id);
+        let span_id = assemblyai_v3_span_id(&source_id, &provider_item_id);
+        let supersedes = (revision_number > 1).then(|| revision_ref(&span_id, revision_number - 1));
         let is_final = response.end_of_turn.unwrap_or(false);
         let speaker_id = response.speaker_label.clone();
 
@@ -392,7 +501,7 @@ impl AssemblyAiV3Parser {
             payload: crate::events::AsrSpanRevisionPayload {
                 span_id,
                 provider: ASSEMBLYAI_PROVIDER.to_string(),
-                source_id: self.source_id.clone(),
+                source_id: source_id.to_string(),
                 provider_item_id: Some(provider_item_id.clone()),
                 transcript_segment_id: is_final.then(|| format!("{provider_item_id}@final")),
                 speaker_id: speaker_id.clone(),
@@ -412,7 +521,7 @@ impl AssemblyAiV3Parser {
                 } else {
                     crate::events::AsrSpanStability::Partial
                 },
-                revision_number: *revision_number,
+                revision_number,
                 supersedes,
                 turn_id: Some(provider_item_id),
                 end_of_turn: is_final,
@@ -426,6 +535,16 @@ impl AssemblyAiV3Parser {
         })
     }
 
+    /// The source `turn_order`'s span is named for: the one the turn of the
+    /// session in progress was emitted under, or the current one for a turn
+    /// not emitted yet.
+    fn turn_source_id(&self, turn_order: u64) -> &str {
+        self.turns.get(&turn_order).map_or_else(
+            || self.sources.latest().unwrap_or(&self.source_id),
+            |turn| &turn.source_id,
+        )
+    }
+
     fn parse_speaker_revisions(
         &self,
         revisions: Vec<AssemblyAiV3SpeakerRevisionResponse>,
@@ -433,11 +552,14 @@ impl AssemblyAiV3Parser {
         revisions
             .into_iter()
             .map(|revision| {
-                let provider_item_id = assemblyai_v3_provider_item_id(revision.turn_order);
+                let provider_item_id =
+                    assemblyai_v3_provider_item_id(self.session_epoch(), revision.turn_order);
                 let speaker_id = revision.speaker_label.clone();
+                let source_id = self.turn_source_id(revision.turn_order);
                 AssemblyAiV3SpeakerRevision {
                     turn_order: revision.turn_order,
-                    span_id: assemblyai_v3_span_id(&self.source_id, revision.turn_order),
+                    source_id: source_id.to_string(),
+                    span_id: assemblyai_v3_span_id(source_id, &provider_item_id),
                     provider_item_id,
                     speaker_id: speaker_id.clone(),
                     speaker_label: speaker_id
@@ -459,12 +581,19 @@ impl AssemblyAiV3Parser {
     }
 }
 
-fn assemblyai_v3_provider_item_id(turn_order: u64) -> String {
-    format!("turn-{turn_order}")
+/// The provider's name for a turn of provider session `session_epoch` of a
+/// stream. The first session keeps the plain id; a session begun by a
+/// reconnect adds its number, so its turn 0 is not the first session's.
+fn assemblyai_v3_provider_item_id(session_epoch: u64, turn_order: u64) -> String {
+    if session_epoch == 0 {
+        format!("turn-{turn_order}")
+    } else {
+        format!("session-{session_epoch}:turn-{turn_order}")
+    }
 }
 
-fn assemblyai_v3_span_id(source_id: &str, turn_order: u64) -> String {
-    format!("{ASSEMBLYAI_PROVIDER}:{source_id}:turn-{turn_order}")
+fn assemblyai_v3_span_id(source_id: &str, provider_item_id: &str) -> String {
+    format!("{ASSEMBLYAI_PROVIDER}:{source_id}:{provider_item_id}")
 }
 
 fn revision_ref(span_id: &str, revision_number: u64) -> String {
@@ -534,6 +663,79 @@ enum AudioCmd {
     Stop,
 }
 
+/// The shortest binary audio frame this client sends: 20 ms at 16 kHz.
+const MIN_AUDIO_FRAME_SAMPLES: usize = 320;
+/// The longest binary audio frame this client sends: 1000 ms at 16 kHz.
+const MAX_AUDIO_FRAME_SAMPLES: usize = 16_000;
+/// Bytes of one PCM s16le mono sample.
+const PCM16_SAMPLE_BYTES: usize = 2;
+
+/// Cuts the PCM a session is handed into binary frames of an allowed length.
+///
+/// AssemblyAI closes a session (error `3007`) on a binary frame that holds
+/// too little or too much audio. The chunks handed in are not all of one
+/// length: the mixer ends a chunk at a source discontinuity, so 7 ms of audio
+/// can arrive as a chunk of its own. Sent as it is, that chunk ends the
+/// session.
+///
+/// The framer changes where the frames are cut and nothing else. Every sample
+/// leaves the framer once, in the order it was handed in, so a sample's offset
+/// in the stream — the clock a `Turn`'s word offsets and the sender's
+/// `StreamSourceTimeline` are on — is the number of samples handed in before
+/// it, as it was without the framer (unless a frame's socket write fails: a
+/// failed write removes that frame from the queue and does not resend it). A
+/// chunk's own timestamp and boundaries are not sent to the provider and are
+/// not touched.
+#[derive(Debug, Default)]
+struct AudioFramer {
+    /// PCM s16le bytes handed in and not sent yet. Less than one minimum
+    /// frame between calls.
+    pending: Vec<u8>,
+}
+
+impl AudioFramer {
+    /// Take `audio` and return the frames now ready to send, oldest first.
+    ///
+    /// Audio is held until [`MIN_AUDIO_FRAME_SAMPLES`] of it are pending and
+    /// leaves in frames of at most [`MAX_AUDIO_FRAME_SAMPLES`]. What is left
+    /// over, short of a minimum frame, waits for the next call: at most
+    /// 319 samples, just under 20 ms.
+    fn push(&mut self, audio: &[f32]) -> Vec<Vec<u8>> {
+        let bytes = f32_to_i16_le_bytes(audio);
+        if self.pending.is_empty() {
+            self.pending = bytes;
+        } else {
+            self.pending.extend_from_slice(&bytes);
+        }
+        let mut frames = Vec::new();
+        while self.pending.len() >= MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES {
+            let len = self
+                .pending
+                .len()
+                .min(MAX_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES);
+            let rest = self.pending.split_off(len);
+            frames.push(std::mem::replace(&mut self.pending, rest));
+        }
+        frames
+    }
+
+    /// The last frame of a stream that is ending: the audio still pending,
+    /// followed by silence up to [`MIN_AUDIO_FRAME_SAMPLES`]. `None` when
+    /// nothing is pending, so a stream that ended on a frame boundary, or
+    /// was never sent audio, gets no frame of silence.
+    ///
+    /// The silence comes after the last sample handed in, so no offset of
+    /// that audio moves.
+    fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut frame = std::mem::take(&mut self.pending);
+        frame.resize(MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, 0);
+        Some(frame)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Type aliases for the split WebSocket halves
 // ---------------------------------------------------------------------------
@@ -572,6 +774,9 @@ pub struct AssemblyAIClient {
     rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands -> async writer task.
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
+    /// Cuts the audio handed to `send_audio` into frames of an allowed
+    /// length, holding back what is too short to send yet.
+    framer: std::sync::Mutex<AudioFramer>,
     /// Approximate backlog of unsent audio chunks. Bounded by the active cap
     /// (`AUDIO_BUFFER_MAX_CHUNKS` steady-state, widened to
     /// `RECONNECT_AUDIO_BUFFER_MAX_CHUNKS` while reconnecting) — see the Deepgram
@@ -597,6 +802,7 @@ impl AssemblyAIClient {
             stop_signal: Arc::new(AsrSessionStop::default()),
             rt: None,
             audio_tx: None,
+            framer: std::sync::Mutex::default(),
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
             session_handle: None,
@@ -633,6 +839,8 @@ impl AssemblyAIClient {
         stop_signal.reset();
         self.pending_chunks
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        // Audio held back from an earlier session is not this session's.
+        *self.framer() = AudioFramer::default();
         // Disarm the reconnect-scoped backlog latch for the fresh session.
         self.reconnect_backlog_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -679,8 +887,23 @@ impl AssemblyAIClient {
     /// Send PCM audio data to AssemblyAI for transcription.
     ///
     /// The audio should be **f32 mono 16 kHz** (matching the pipeline output).
-    /// The method converts to 16-bit LE PCM and queues a binary frame for async
-    /// sending. Returns immediately (non-blocking).
+    /// The method converts to 16-bit LE PCM and queues it for async sending
+    /// in binary frames. Returns immediately (non-blocking).
+    ///
+    /// # Frame length
+    ///
+    /// A binary frame holds between [`MIN_AUDIO_FRAME_SAMPLES`] and
+    /// [`MAX_AUDIO_FRAME_SAMPLES`] of audio, whatever the length of `audio`
+    /// (see [`AudioFramer`]). A call with less than a minimum frame queues
+    /// nothing: the audio is held and leaves at the head of the frame the
+    /// next call completes. A call with more than a maximum frame queues
+    /// several. What is still held when the client disconnects is sent then,
+    /// padded with trailing silence to a minimum frame.
+    ///
+    /// Every sample is framed once and in order, so the stream's audio clock is
+    /// the count of samples passed to this method, as the caller counts it,
+    /// unless a frame's socket write fails (failed writes drop that frame
+    /// without resending).
     ///
     /// # Behaviour during auto-reconnect
     ///
@@ -730,15 +953,46 @@ impl AssemblyAIClient {
             return Err(websocket_diagnostic(Code::Timeout).to_string());
         }
 
-        let pcm_bytes = f32_to_i16_le_bytes(audio);
+        let frames = self.framer().push(audio);
+        for frame in frames {
+            self.queue_frame(tx, frame)?;
+        }
+        Ok(())
+    }
 
+    fn framer(&self) -> std::sync::MutexGuard<'_, AudioFramer> {
+        self.framer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue one binary frame for the writer task, counted in the backlog.
+    fn queue_frame(
+        &self,
+        tx: &tokio_mpsc::UnboundedSender<AudioCmd>,
+        frame: Vec<u8>,
+    ) -> Result<(), String> {
         self.pending_chunks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        tx.send(AudioCmd::Chunk(pcm_bytes)).map_err(|_| {
+        tx.send(AudioCmd::Chunk(frame)).map_err(|_| {
             self.pending_chunks
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             "Audio channel closed".to_string()
         })
+    }
+
+    /// Queue the audio still held back, as one last frame, then the stop.
+    ///
+    /// The last frame is the held audio padded with silence to a minimum
+    /// frame ([`AudioFramer::finish`]); there is none when nothing is held.
+    fn queue_stop(&self) {
+        let Some(tx) = &self.audio_tx else {
+            return;
+        };
+        if let Some(tail) = self.framer().finish() {
+            let _ = self.queue_frame(tx, tail);
+        }
+        let _ = tx.send(AudioCmd::Stop);
     }
 
     // ------------------------------------------------------------------
@@ -778,10 +1032,9 @@ impl AssemblyAIClient {
         // Signal not connected first (stops send_audio calls).
         self.connected.store(false, Ordering::SeqCst);
 
-        // Tell the writer task to send the v3 Terminate message + close.
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.send(AudioCmd::Stop);
-        }
+        // Tell the writer task to send what is left of the audio, then the v3
+        // Terminate message + close.
+        self.queue_stop();
     }
 }
 
@@ -792,9 +1045,7 @@ impl Drop for AssemblyAIClient {
         self.connected.store(false, Ordering::SeqCst);
 
         // Signal writer to stop.
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.send(AudioCmd::Stop);
-        }
+        self.queue_stop();
         self.audio_tx = None;
 
         // Shut down the tokio runtime (this joins background tasks).
@@ -1920,6 +2171,250 @@ mod tests {
         .await;
     }
 
+    fn turn_at(order: u64, text: &str, end_of_turn: bool, start_ms: Option<u64>) -> String {
+        let word = match start_ms {
+            Some(start) => {
+                json!({"text": text, "start": start, "end": start + 500, "confidence": 0.9})
+            }
+            None => json!({"text": text, "confidence": 0.9}),
+        };
+        json!({
+            "type": "Turn",
+            "turn_order": order,
+            "transcript": text,
+            "end_of_turn": end_of_turn,
+            "words": [word],
+        })
+        .to_string()
+    }
+
+    fn turn_revision(
+        parser: &mut AssemblyAiV3Parser,
+        frame: String,
+    ) -> crate::events::AsrSpanRevisionPayload {
+        let mut parsed = parser.parse_message(&frame, 1).unwrap();
+        assert_eq!(parsed.revisions.len(), 1);
+        parsed.revisions.remove(0).payload
+    }
+
+    /// `mic` from the start of the stream, the mix from `switch_ms` on.
+    fn mic_then_mixed(switch_ms: Option<u64>) -> StreamSourceTimeline {
+        let mut sources = StreamSourceTimeline::default();
+        sources.record(&Arc::from("mic"), 0);
+        if let Some(switch_ms) = switch_ms {
+            sources.record(&Arc::from("mixed"), switch_ms);
+        }
+        sources
+    }
+
+    /// The single-session guard sends one capture source as itself until a
+    /// second one appears, then the mix of both (#702).
+    #[test]
+    fn turns_after_a_switch_to_mixed_audio_are_attributed_to_the_mix() {
+        fn speaker_revision(order: u64) -> String {
+            json!({
+                "type": "SpeakerRevision",
+                "revisions": [{"turn_order": order, "speaker_label": "B", "words": []}],
+            })
+            .to_string()
+        }
+
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        // Before any turn the source is whatever the stream carries now.
+        parser.set_source_timeline(&mic_then_mixed(None));
+        let finished = turn_revision(&mut parser, turn_at(0, "hello", true, Some(0)));
+        let open = turn_revision(&mut parser, turn_at(1, "how are", false, Some(4_000)));
+        assert_eq!(finished.source_id, "mic");
+        assert_eq!(open.source_id, "mic");
+
+        // A second source appears 6 s in: the guard now sends the mix.
+        parser.set_source_timeline(&mic_then_mixed(Some(6_000)));
+
+        // The turn in progress keeps its source and its span. This revision
+        // carries no word offsets: a turn first seen now without them would
+        // be the mix's, so the source is the one stored, not one worked out
+        // again.
+        let continued = turn_revision(&mut parser, turn_at(1, "how are you", true, None));
+        assert_eq!(continued.source_id, "mic");
+        assert_eq!(continued.span_id, open.span_id);
+        assert_eq!(continued.revision_number, 2);
+        assert_eq!(
+            continued.supersedes.as_deref(),
+            Some(format!("{}@rev1", open.span_id).as_str())
+        );
+
+        // A turn of the audio sent after the switch is the mix's.
+        let mixed = turn_revision(&mut parser, turn_at(2, "fine thanks", true, Some(6_200)));
+        assert_eq!(mixed.source_id, "mixed");
+        assert_eq!(mixed.revision_number, 1);
+        assert_ne!(mixed.span_id, assemblyai_v3_span_id("mic", "turn-2"));
+        assert_eq!(mixed.span_id, assemblyai_v3_span_id("mixed", "turn-2"));
+
+        // Speaker revisions land on each turn's own span.
+        let spans = |parser: &mut AssemblyAiV3Parser, order| {
+            parser
+                .parse_message(&speaker_revision(order), 2)
+                .unwrap()
+                .speaker_revisions
+                .remove(0)
+                .span_id
+        };
+        assert_eq!(spans(&mut parser, 0), finished.span_id);
+        assert_eq!(spans(&mut parser, 1), open.span_id);
+        assert_eq!(spans(&mut parser, 2), mixed.span_id);
+    }
+
+    /// CodeRabbit speech/mod.rs:9221. A mic-only turn is already on its way
+    /// when the sender switches to the mix; the receiver parses it after the
+    /// switch is recorded, before any mixed audio has even been sent.
+    #[test]
+    fn a_turn_of_audio_sent_before_the_switch_is_not_attributed_to_the_mix() {
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(None));
+        parser
+            .parse_message(r#"{"type":"Begin","id":"session"}"#, 1)
+            .unwrap();
+        // 30 s of mic audio were sent; the next chunk sent is the mix.
+        parser.set_source_timeline(&mic_then_mixed(Some(30_000)));
+
+        // A turn spoken at 28 s, first reported now.
+        let late = turn_revision(
+            &mut parser,
+            turn_at(0, "one more thing", false, Some(28_000)),
+        );
+        assert_eq!(late.source_id, "mic", "its audio was the mic's alone");
+        assert_eq!(late.span_id, assemblyai_v3_span_id("mic", "turn-0"));
+
+        // Its later revisions stay on that source, whatever the stream sends.
+        // This one has no word offsets, which would place a new turn in the
+        // mix: the turn's stored source is what counts.
+        let revised = turn_revision(&mut parser, turn_at(0, "one more thing to add", true, None));
+        assert_eq!(revised.source_id, "mic");
+        assert_eq!(revised.span_id, late.span_id);
+        assert_eq!(revised.revision_number, 2);
+
+        // The first turn of mixed audio is the mix's.
+        let mixed = turn_revision(&mut parser, turn_at(1, "hello both", true, Some(30_000)));
+        assert_eq!(mixed.source_id, "mixed");
+
+        // A turn that says nothing of where it starts cannot be placed: it
+        // takes what the stream carries now.
+        let unplaced = turn_revision(&mut parser, turn_at(2, "no offsets", true, None));
+        assert_eq!(unplaced.source_id, "mixed");
+    }
+
+    #[test]
+    fn turns_of_a_reconnected_session_are_not_placed_by_the_old_offsets() {
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(Some(30_000)));
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        parser.parse_message(begin, 1).unwrap();
+        // The socket reconnects: the new session's offsets start over, so
+        // 2 s is not 2 s of the stream the timeline describes.
+        parser.parse_message(begin, 2).unwrap();
+        let turn = turn_revision(
+            &mut parser,
+            turn_at(0, "after reconnect", true, Some(2_000)),
+        );
+        assert_eq!(turn.source_id, "mixed");
+    }
+
+    /// CodeRabbit assemblyai.rs:466. The stream switches from the mic to the
+    /// mix and the socket then reconnects. The new provider session numbers
+    /// its turns from 0 again; its turn 0 is a new turn of mixed audio, not a
+    /// revision of the mic turn 0 of the session before.
+    #[test]
+    fn a_reconnected_session_does_not_reuse_the_turns_of_the_one_before() {
+        fn speaker_revision(
+            parser: &mut AssemblyAiV3Parser,
+            order: u64,
+        ) -> AssemblyAiV3SpeakerRevision {
+            let frame = json!({
+                "type": "SpeakerRevision",
+                "revisions": [{"turn_order": order, "speaker_label": "B", "words": []}],
+            })
+            .to_string();
+            let mut parsed = parser.parse_message(&frame, 3).unwrap();
+            parsed.speaker_revisions.remove(0)
+        }
+        fn speaker_span(parser: &mut AssemblyAiV3Parser, order: u64) -> String {
+            speaker_revision(parser, order).span_id
+        }
+
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(None));
+        parser.parse_message(begin, 1).unwrap();
+        let before = turn_revision(&mut parser, turn_at(0, "hello", true, Some(0)));
+        assert_eq!(before.source_id, "mic");
+        assert_eq!(before.span_id, assemblyai_v3_span_id("mic", "turn-0"));
+        assert_eq!(speaker_span(&mut parser, 0), before.span_id);
+
+        // A second source appears, then the socket reconnects.
+        parser.set_source_timeline(&mic_then_mixed(Some(6_000)));
+        parser.parse_message(begin, 2).unwrap();
+
+        let after = turn_revision(&mut parser, turn_at(0, "hello again", false, Some(0)));
+        assert_eq!(after.source_id, "mixed", "not the source of the old turn 0");
+        assert_eq!(after.revision_number, 1, "a new turn, not a revision");
+        assert_eq!(after.supersedes, None);
+        assert_eq!(
+            after.span_id,
+            assemblyai_v3_span_id("mixed", "session-1:turn-0")
+        );
+        assert_ne!(after.span_id, before.span_id);
+        // Nor does it share the old turn's name with a mic span of its own.
+        assert_ne!(after.span_id, assemblyai_v3_span_id("mixed", "turn-0"));
+        assert_ne!(after.provider_item_id, before.provider_item_id);
+        assert_ne!(after.turn_id, before.turn_id);
+
+        // The new turn is revised on its own span, and its final transcript
+        // row is not the old turn's.
+        let finished = turn_revision(&mut parser, turn_at(0, "hello again all", true, None));
+        assert_eq!(finished.span_id, after.span_id);
+        assert_eq!(finished.revision_number, 2);
+        assert_eq!(
+            finished.supersedes.as_deref(),
+            Some(format!("{}@rev1", after.span_id).as_str())
+        );
+        assert_ne!(finished.transcript_segment_id, before.transcript_segment_id);
+        // Its speaker correction names that span, and carries the turn's
+        // source as it is: the span id's `session-1:` is not part of it.
+        let correction = speaker_revision(&mut parser, 0);
+        assert_eq!(correction.span_id, after.span_id);
+        assert_eq!(correction.source_id, "mixed");
+        assert_eq!(correction.provider_item_id, "session-1:turn-0");
+
+        // A second reconnect is told apart from the first.
+        parser.parse_message(begin, 4).unwrap();
+        let again = turn_revision(&mut parser, turn_at(0, "and again", true, None));
+        assert_eq!(
+            again.span_id,
+            assemblyai_v3_span_id("mixed", "session-2:turn-0")
+        );
+        assert_eq!(again.revision_number, 1);
+    }
+
+    #[test]
+    fn a_stream_source_timeline_records_changes_only() {
+        let mic: Arc<str> = Arc::from("mic");
+        let mixed: Arc<str> = Arc::from("mixed");
+        let mut sources = StreamSourceTimeline::default();
+        assert_eq!(sources.latest(), None);
+        assert_eq!(sources.source_at(5), None);
+
+        sources.record(&mic, 0);
+        sources.record(&mic, 640);
+        sources.record(&mixed, 30_000);
+        sources.record(&mixed, 30_032);
+        assert_eq!(sources.starts.len(), 2);
+        assert_eq!(sources.latest(), Some(&mixed));
+        assert_eq!(sources.source_at(0), Some(&mic));
+        assert_eq!(sources.source_at(29_999), Some(&mic));
+        assert_eq!(sources.source_at(30_000), Some(&mixed));
+        assert_eq!(sources.source_at(90_000), Some(&mixed));
+    }
+
     #[test]
     fn smoke_parser_ignores_heartbeat_before_termination() {
         let mut parser = AssemblyAiV3Parser::new("mixed");
@@ -2182,6 +2677,106 @@ mod tests {
         });
         let result = client.send_audio(&[0.5, -0.3]);
         assert!(result.is_err());
+    }
+
+    /// Every binary frame a client queued, up to its stop.
+    fn queued_audio_frames(audio_rx: &mut tokio_mpsc::UnboundedReceiver<AudioCmd>) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while let Ok(AudioCmd::Chunk(frame)) = audio_rx.try_recv() {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// CodeRabbit mixer.rs:629. The mixer ends a chunk at a source
+    /// discontinuity, so 112 samples (7 ms) can arrive as a chunk of their
+    /// own. One binary frame per chunk sent AssemblyAI a 7 ms frame, which
+    /// closes the session with error 3007.
+    #[test]
+    fn every_binary_audio_frame_holds_between_20_and_1000_ms() {
+        const MIN_BYTES: usize = 640;
+        const MAX_BYTES: usize = 32_000;
+        assert_eq!(MIN_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, MIN_BYTES);
+        assert_eq!(MAX_AUDIO_FRAME_SAMPLES * PCM16_SAMPLE_BYTES, MAX_BYTES);
+
+        let mut client = AssemblyAIClient::new(test_config());
+        let (audio_tx, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        client.audio_tx = Some(audio_tx);
+
+        // 7 ms cut off at a discontinuity, a normal 32 ms chunk, more than a
+        // second in one piece, and a short tail before the stop.
+        let chunks: [Vec<f32>; 4] = [
+            vec![0.25; 112],
+            vec![0.5; 512],
+            vec![-0.25; 16_100],
+            vec![-0.5; 100],
+        ];
+        client.send_audio(&chunks[0]).unwrap();
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "7 ms is held, not sent as a frame of its own"
+        );
+        assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 0);
+        for chunk in &chunks[1..] {
+            client.send_audio(chunk).unwrap();
+        }
+        let sent_before_stop = queued_audio_frames(&mut audio_rx);
+        assert_eq!(
+            sent_before_stop
+                .iter()
+                .map(|frame| frame.len() / PCM16_SAMPLE_BYTES)
+                .collect::<Vec<_>>(),
+            vec![112 + 512, 16_000],
+            "the 7 ms leave at the head of the next frame; 200 samples are held"
+        );
+        assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 2);
+
+        client.disconnect();
+        let mut frames = sent_before_stop;
+        frames.extend(queued_audio_frames(&mut audio_rx));
+        assert_eq!(frames.len(), 3, "the tail leaves with the stop");
+        for frame in &frames {
+            assert!(
+                (MIN_BYTES..=MAX_BYTES).contains(&frame.len()),
+                "a frame of {} bytes",
+                frame.len()
+            );
+            assert_eq!(frame.len() % PCM16_SAMPLE_BYTES, 0, "whole samples only");
+        }
+
+        // Every sample is sent once, in order, at the offset it was handed
+        // in at; the only audio added is silence after the last of them.
+        let handed_in: Vec<u8> = chunks
+            .iter()
+            .flat_map(|chunk| f32_to_i16_le_bytes(chunk))
+            .collect();
+        let sent = frames.concat();
+        assert_eq!(&sent[..handed_in.len()], handed_in.as_slice());
+        let padding = &sent[handed_in.len()..];
+        assert_eq!(
+            padding.len(),
+            (MIN_AUDIO_FRAME_SAMPLES - 200) * PCM16_SAMPLE_BYTES,
+            "the 200-sample tail is padded to one minimum frame"
+        );
+        assert!(padding.iter().all(|byte| *byte == 0), "with silence");
+    }
+
+    #[test]
+    fn a_stop_with_no_audio_held_back_sends_no_padding_frame() {
+        let mut client = AssemblyAIClient::new(test_config());
+        let (audio_tx, mut audio_rx) = tokio_mpsc::unbounded_channel();
+        client.audio_tx = Some(audio_tx);
+
+        // Never sent audio, then a stream that ended on a frame boundary.
+        client.queue_stop();
+        assert!(matches!(audio_rx.try_recv(), Ok(AudioCmd::Stop)));
+        client.send_audio(&[0.5; 512]).unwrap();
+        client.queue_stop();
+        assert_eq!(queued_audio_frames(&mut audio_rx).len(), 1);
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "the stop, and nothing after it"
+        );
     }
 
     #[test]
