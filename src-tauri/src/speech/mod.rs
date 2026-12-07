@@ -8613,10 +8613,18 @@ fn remap_deepgram_speaker(
 }
 
 #[derive(Default)]
+struct DeepgramChannelSpeakerCap {
+    speaker_map: HashMap<u32, u32>,
+    last_speaker: u32,
+    label_numbers: HashMap<u32, u64>,
+}
+
+#[derive(Default)]
 struct DeepgramSpeakerLabels {
     max_speakers: u32,
     speaker_map: HashMap<u32, u32>,
     last_speaker: u32,
+    channel_caps: HashMap<String, DeepgramChannelSpeakerCap>,
     connection_offset: u64,
     next_label_number: u64,
 }
@@ -8669,14 +8677,29 @@ impl DeepgramSpeakerLabels {
         ))
     }
 
-    fn label(&mut self, raw: u32) -> String {
-        let local = remap_deepgram_speaker(
-            raw,
-            self.max_speakers,
-            &mut self.speaker_map,
-            &mut self.last_speaker,
-        );
-        let number = self.connection_offset + u64::from(local);
+    fn label(&mut self, raw: u32, channel: Option<&str>) -> String {
+        let number = if let Some(channel) = channel.filter(|_| self.max_speakers > 0) {
+            // Cap independently per capture channel, but allocate distinct
+            // session-wide labels for each channel's allowed speakers.
+            let cap = self.channel_caps.entry(channel.to_string()).or_default();
+            let local = remap_deepgram_speaker(
+                raw,
+                self.max_speakers,
+                &mut cap.speaker_map,
+                &mut cap.last_speaker,
+            );
+            *cap.label_numbers
+                .entry(local)
+                .or_insert(self.next_label_number)
+        } else {
+            let local = remap_deepgram_speaker(
+                raw,
+                self.max_speakers,
+                &mut self.speaker_map,
+                &mut self.last_speaker,
+            );
+            self.connection_offset + u64::from(local)
+        };
         self.next_label_number = self.next_label_number.max(number + 1);
         format!("Speaker {number}")
     }
@@ -8687,6 +8710,7 @@ impl DeepgramSpeakerLabels {
         self.connection_offset = self.next_label_number;
         self.speaker_map.clear();
         self.last_speaker = 0;
+        self.channel_caps.clear();
     }
 }
 
@@ -8903,7 +8927,7 @@ fn promote_pending_interim(
         let speaker_from_deepgram = words
             .first()
             .and_then(|w| w.speaker)
-            .map(|raw| speaker_labels.label(raw));
+            .map(|raw| speaker_labels.label(raw, channel.as_deref()));
 
         *asr_count += 1;
         let final_segment = TranscriptSegment {
@@ -8996,7 +9020,8 @@ fn promote_pending_interim(
             final_span_revision(revision_numbers_by_span, &run_span_id)
         };
 
-        let speaker_from_deepgram = speaker.map(|raw| speaker_labels.label(raw));
+        let speaker_from_deepgram =
+            speaker.map(|raw| speaker_labels.label(raw, channel.as_deref()));
 
         *asr_count += 1;
         let final_run_segment = TranscriptSegment {
@@ -9574,7 +9599,7 @@ fn run_deepgram_event_receiver_routed(
                     let speaker_from_deepgram = words
                         .first()
                         .and_then(|w| w.speaker)
-                        .map(|raw| speaker_labels.label(raw));
+                        .map(|raw| speaker_labels.label(raw, channel.as_deref()));
 
                     let final_segment = TranscriptSegment {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -9719,7 +9744,8 @@ fn run_deepgram_event_receiver_routed(
 
                         // The speaker-cap remap applies per split run (in word
                         // order), exactly as for separate finals.
-                        let speaker_from_deepgram = speaker.map(|raw| speaker_labels.label(raw));
+                        let speaker_from_deepgram =
+                            speaker.map(|raw| speaker_labels.label(raw, channel.as_deref()));
 
                         let final_run_segment = TranscriptSegment {
                             id: uuid::Uuid::new_v4().to_string(),

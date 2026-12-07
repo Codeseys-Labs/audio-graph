@@ -623,6 +623,26 @@ fn receive_events(
     attribution: SourceAttribution,
     provider_diarization: bool,
 ) {
+    receive_events_with_cap(
+        app,
+        dir,
+        routing,
+        events,
+        attribution,
+        provider_diarization,
+        0,
+    );
+}
+
+fn receive_events_with_cap(
+    app: &AppState,
+    dir: &Path,
+    routing: DeepgramSourceRouting,
+    events: impl IntoIterator<Item = DeepgramEvent>,
+    attribution: SourceAttribution,
+    provider_diarization: bool,
+    max_speakers: u32,
+) {
     let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
     shared.source_attribution = attribution;
     let config = moonshine_speech_config(dir.to_path_buf());
@@ -631,7 +651,14 @@ fn receive_events(
         tx.send(event).unwrap();
     }
     drop(tx);
-    run_deepgram_event_receiver_routed(rx, shared, config, routing, 0, provider_diarization);
+    run_deepgram_event_receiver_routed(
+        rx,
+        shared,
+        config,
+        routing,
+        max_speakers,
+        provider_diarization,
+    );
 }
 
 /// A one-word Deepgram result on the provider's clock.
@@ -847,6 +874,65 @@ fn source_only_over_multichannel_attributes_each_channel_to_its_source() {
 }
 
 // ── Review regressions ──────────────────────────────────────────────────
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn deepgram_review_speaker_cap_is_per_channel() {
+    for multichannel in [false, true] {
+        with_session("deepgram-channel-speaker-cap", |app, dir| {
+            let routing = if multichannel {
+                DeepgramSourceRouting::Multichannel(two_channel_map())
+            } else {
+                DeepgramSourceRouting::Mono(Arc::new(RwLock::new(Some("mic".into()))))
+            };
+            let events = [(0, 7), (1, 7), (0, 8), (1, 8)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (channel, speaker))| {
+                    let event = result("hello", i as f64, 0.5, true, false, Some(speaker));
+                    if multichannel {
+                        on_channel(channel, 2, event)
+                    } else {
+                        event
+                    }
+                });
+            receive_events_with_cap(
+                app,
+                dir,
+                routing,
+                events,
+                SourceAttribution::default(),
+                true,
+                1,
+            );
+            let events = load_transcript_events(&app.current_session_id()).unwrap();
+            let finals: Vec<_> = events.iter().filter(|event| event.is_final).collect();
+            assert_eq!(finals.len(), 4);
+            for event in &finals {
+                assert!(event.speaker_label.is_some());
+                assert!(event.speaker_id.is_some());
+            }
+            assert_eq!(finals[0].speaker_label, finals[2].speaker_label);
+            assert_eq!(finals[0].speaker_id, finals[2].speaker_id);
+            assert_eq!(finals[1].speaker_label, finals[3].speaker_label);
+            assert_eq!(finals[1].speaker_id, finals[3].speaker_id);
+            if multichannel {
+                assert_ne!(finals[0].speaker_label, finals[1].speaker_label);
+                assert_ne!(finals[0].speaker_id, finals[1].speaker_id);
+            } else {
+                assert!(
+                    finals
+                        .iter()
+                        .all(|event| event.speaker_label.as_deref() == Some("Speaker 0")
+                            && event.speaker_id.as_deref() == Some("Speaker 0"))
+                );
+            }
+        });
+    }
+}
 
 /// CodeRabbit speech/mod.rs:9354. A Deepgram interim whose words carry a
 /// provider speaker is published two ways: grouped with the receipts, and at
