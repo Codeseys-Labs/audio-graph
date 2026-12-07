@@ -82,7 +82,7 @@ Dated decisions still ahead: ADR-0056's freeze check fails from 2027-02-01 unles
 - **Two new stop reasons before playback.** `providers_not_ready`: the route still reads as not configured after the app's startup probe settled. `provider_probe_timeout`: the probe did not settle within 30 s, which says nothing about keys.
 - **Check c by renamed speaker.** For each verified rename the kit reports the speaker's node, its name and its edges at every sample, and the nodes still under the old label. It reads the saved graph right before and right after each rename, so a run can say whether the name came from the read or from a model write.
 - **Check e allows a fall of the saved node count** that the fold of linked speakers accounts for.
-- **Offline tests.** 378 kit tests in 12 files and 26 fixture tests, none needing an audio device, run by CI on every pull request.
+- **Offline tests.** 378 kit tests in 12 files and 26 fixture tests, none needing an audio device. CI no longer runs them on every pull request, as it did at the end of Goal 5. It runs them on a Windows runner every night, and when a change touches the runbook, the kit's scripts and fixtures, the Rust source, the front-end files the driver reads, or the package files. A draft pull request skips them.
 - **Nothing is kept for long.** Run and kit folders live under the temporary directory until the run's report has merged, then they are removed.
 
 ## Review record
