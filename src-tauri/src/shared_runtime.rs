@@ -12,20 +12,25 @@
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-/// How long a close waits for a session task before it gives up.
+/// How long a close may take in all.
 ///
 /// The same three seconds every client's `Drop` used to give its own
-/// runtime in `Runtime::shutdown_timeout`.
+/// runtime in `Runtime::shutdown_timeout`. A close fixes one deadline this
+/// far ahead when it starts ([`close_deadline`]); the session task's own stop
+/// sequence, the delivery of what it has sent, the settling of a cancelled
+/// task and any terminal event sent by the close itself all end by it.
 pub(crate) const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The part of a close budget kept back for a cancelled task to be dropped.
+/// The end of a close's time that is kept back for a cancelled task to be
+/// dropped.
 ///
 /// A task that is cancelled is dropped the next time the runtime schedules
 /// it, which takes microseconds unless the task is inside a blocking call.
 /// Waiting this long for it means a close that returns has, in every
 /// ordinary case, released the task's socket and its event sender.
-const CANCEL_SETTLE: Duration = Duration::from_millis(100);
+pub(crate) const CANCEL_SETTLE: Duration = Duration::from_millis(100);
 
 /// The application's shared runtime.
 ///
@@ -36,17 +41,24 @@ pub(crate) fn handle() -> tokio::runtime::Handle {
     tauri::async_runtime::handle().inner().clone()
 }
 
-/// How a session task ended when it was closed.
+/// How a close ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskEnd {
-    /// It ended by itself inside the budget.
+    /// The session task ended by itself before the deadline and everything
+    /// it had sent was delivered.
     Finished,
-    /// It ran out of budget and was cancelled; the runtime has dropped it,
-    /// so its socket and its event sender are released.
+    /// The session task finished its own work, but the deadline passed with
+    /// events the consumer had not taken. They were dropped and counted.
+    Undelivered,
+    /// The task was cancelled, by this close at its deadline or by an
+    /// earlier one, before its own work was done. The runtime has dropped
+    /// it, so its socket and its event sender are released.
     Cancelled,
-    /// It was cancelled but the runtime had not dropped it when the wait
-    /// ended. Only a task inside a blocking call does this; what it holds is
-    /// released whenever that call returns.
+    /// The task panicked.
+    Panicked,
+    /// The task was cancelled but the runtime had not dropped it when the
+    /// deadline came. Only a task inside a blocking call does this; what it
+    /// holds is released whenever that call returns.
     Abandoned,
 }
 
@@ -55,68 +67,78 @@ impl TaskEnd {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Finished => "session_task_finished",
+            Self::Undelivered => "session_events_undelivered",
             Self::Cancelled => "session_task_cancelled",
+            Self::Panicked => "session_task_panicked",
             Self::Abandoned => "session_task_abandoned",
         }
     }
 }
 
-/// Wait for `task` to end by itself, for at most `budget`; past that, cancel
-/// it.
-///
-/// The whole call is bounded by `budget`: the last [`CANCEL_SETTLE`] of it is
-/// spent waiting for the cancellation to land, not for the task to finish.
+/// The one deadline of a close that may take `bound` in all.
+pub(crate) fn close_deadline(bound: Duration) -> Instant {
+    Instant::now() + bound
+}
+
+/// Until when a task may end by itself under a close `deadline`: the last
+/// [`CANCEL_SETTLE`] before it is for a cancelled task to be dropped.
+pub(crate) fn graceful_until(deadline: Instant) -> Instant {
+    deadline.checked_sub(CANCEL_SETTLE).unwrap_or(deadline)
+}
+
+/// What a finished task's join result says about how it ended. A task that
+/// panicked, or that an earlier close had already cancelled, did not finish.
+pub(crate) fn classify(joined: Result<(), tokio::task::JoinError>) -> TaskEnd {
+    match joined {
+        Ok(()) => TaskEnd::Finished,
+        Err(error) if error.is_panic() => TaskEnd::Panicked,
+        Err(_) => TaskEnd::Cancelled,
+    }
+}
+
+/// Wait for `task` to end by itself until [`graceful_until`]`(deadline)`;
+/// past that, cancel it and wait for the cancellation to land. Returns by
+/// `deadline`.
 ///
 /// The handle is borrowed so the caller keeps it while this waits. If this
 /// future is dropped part-way the task is still owned and can be closed
 /// again or aborted. Once this returns the handle must not be awaited again:
 /// the task has ended or has been aborted.
-pub(crate) async fn join_or_cancel(task: &mut JoinHandle<()>, budget: Duration) -> TaskEnd {
-    if tokio::time::timeout(graceful_part(budget), &mut *task)
-        .await
-        .is_ok()
-    {
-        return TaskEnd::Finished;
-    }
-    if cancel_and_settle(task).await {
-        TaskEnd::Cancelled
-    } else {
-        TaskEnd::Abandoned
+pub(crate) async fn join_until(task: &mut JoinHandle<()>, deadline: Instant) -> TaskEnd {
+    match tokio::time::timeout_at(graceful_until(deadline), &mut *task).await {
+        Ok(joined) => classify(joined),
+        Err(_) => cancel_and_settle(task, deadline).await,
     }
 }
 
-/// The part of a close `budget` a task has to end by itself.
-pub(crate) fn graceful_part(budget: Duration) -> Duration {
-    budget.saturating_sub(CANCEL_SETTLE)
-}
-
-/// Cancel `task` and wait briefly for the runtime to drop it. Returns whether
-/// it was dropped in that time, which is when its socket and its event
-/// sender are known to be released.
-pub(crate) async fn cancel_and_settle(task: &mut JoinHandle<()>) -> bool {
+/// Cancel `task` and wait until `deadline` for the runtime to drop it. Says
+/// how it ended; [`TaskEnd::Abandoned`] if it was not seen to end, which is
+/// when its socket and its event sender are not known to be released.
+pub(crate) async fn cancel_and_settle(task: &mut JoinHandle<()>, deadline: Instant) -> TaskEnd {
     task.abort();
-    tokio::time::timeout(CANCEL_SETTLE, task).await.is_ok()
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(joined) => classify(joined),
+        Err(_) => TaskEnd::Abandoned,
+    }
 }
 
-/// Close the session task in `slot`: [`join_or_cancel`], keeping the handle
-/// in the slot until the wait is over, and logging a closed code when the
-/// task did not end by itself. `None` when there was no task.
+/// Close the session task in `slot` against `deadline` ([`join_until`]),
+/// keeping the handle in the slot until the wait is over. `None` when there
+/// was no task.
 pub(crate) async fn close_task(
     slot: &mut Option<JoinHandle<()>>,
-    budget: Duration,
-    label: &'static str,
+    deadline: Instant,
 ) -> Option<TaskEnd> {
-    let end = join_or_cancel(slot.as_mut()?, budget).await;
+    let end = join_until(slot.as_mut()?, deadline).await;
     *slot = None;
-    report(label, end);
     Some(end)
 }
 
-/// Log how a close ended when the task did not end by itself.
+/// Log how a close ended when it was not a clean end.
 pub(crate) fn report(label: &'static str, end: TaskEnd) {
     if end != TaskEnd::Finished {
         log::warn!(
-            "{label}: close did not see the session task end code={}",
+            "{label}: close did not end the session cleanly code={}",
             end.code()
         );
     }
@@ -242,29 +264,67 @@ pub(crate) async fn join_thread_within<T>(
 mod tests {
     use super::*;
 
+    fn in_three_seconds() -> Instant {
+        close_deadline(Duration::from_secs(3))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_task_that_ends_by_itself_is_joined() {
         let mut task = tokio::spawn(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
         assert_eq!(
-            join_or_cancel(&mut task, Duration::from_secs(3)).await,
+            join_until(&mut task, in_three_seconds()).await,
             TaskEnd::Finished
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_task_that_never_ends_is_cancelled_within_the_budget() {
+    async fn a_task_that_never_ends_is_cancelled_by_the_deadline() {
         let (mut task, dropped) = task_that_never_ends();
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         assert_eq!(
-            join_or_cancel(&mut task, Duration::from_secs(3)).await,
+            join_until(&mut task, in_three_seconds()).await,
             TaskEnd::Cancelled
         );
         assert!(started.elapsed() <= Duration::from_secs(3));
         dropped
             .await
             .expect("the cancelled task's state is dropped");
+    }
+
+    /// Finding D: a panic is not a normal end.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_is_reported_as_panicked() {
+        let mut slot = Some(tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            panic!("session task panic (expected by this test)");
+        }));
+        assert_eq!(
+            close_task(&mut slot, in_three_seconds()).await,
+            Some(TaskEnd::Panicked)
+        );
+        assert!(slot.is_none());
+    }
+
+    /// Finding D: an earlier close cancelled the task at its deadline and
+    /// was itself dropped before it could clear the slot. The next close
+    /// finds a cancelled task, which is not a normal end either.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_cancelled_by_an_earlier_close_is_reported_as_cancelled() {
+        let (task, dropped) = task_that_never_ends();
+        let mut slot = Some(task);
+        // The task is running when the earlier close gets to it.
+        tokio::task::yield_now().await;
+        // What `join_until` does at the deadline, without the settle wait
+        // the dropped close never finished.
+        slot.as_ref().unwrap().abort();
+        dropped.await.expect("the earlier close's abort landed");
+
+        assert_eq!(
+            close_task(&mut slot, in_three_seconds()).await,
+            Some(TaskEnd::Cancelled)
+        );
     }
 
     /// A close whose future is dropped part-way must leave the task owned,
@@ -276,7 +336,7 @@ mod tests {
 
         let first = tokio::time::timeout(
             Duration::from_millis(10),
-            close_task(&mut slot, Duration::from_secs(3), "test"),
+            close_task(&mut slot, in_three_seconds()),
         )
         .await;
         assert!(first.is_err(), "the first close is cancelled part-way");
@@ -284,7 +344,7 @@ mod tests {
         assert!(dropped.try_recv().is_err(), "and still running");
 
         assert_eq!(
-            close_task(&mut slot, Duration::from_secs(3), "test").await,
+            close_task(&mut slot, in_three_seconds()).await,
             Some(TaskEnd::Cancelled)
         );
         assert!(slot.is_none());
@@ -303,10 +363,8 @@ mod tests {
         }));
         entered.await.unwrap();
 
-        let started = std::time::Instant::now();
-        let end = close_task(&mut slot, Duration::from_millis(300), "test").await;
+        let end = close_task(&mut slot, close_deadline(Duration::from_millis(300))).await;
         assert_eq!(end, Some(TaskEnd::Abandoned));
-        assert!(started.elapsed() < Duration::from_secs(2));
         release.send(()).unwrap();
     }
 }

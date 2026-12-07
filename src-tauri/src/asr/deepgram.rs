@@ -369,6 +369,12 @@ const KEEPALIVE_PAYLOAD: &str = r#"{"type":"KeepAlive"}"#;
 const DEEPGRAM_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(900);
 const DEEPGRAM_STOP_BUDGET: Duration =
     DEEPGRAM_CLOSE_DRAIN_TIMEOUT.saturating_add(Duration::from_millis(500));
+/// All the time one `close` may take: the stop budget for the session task
+/// to drain and hand over its events, then the settle of a cancelled task.
+/// 1.5 s.
+const DEEPGRAM_CLOSE_BOUND: Duration =
+    DEEPGRAM_STOP_BUDGET.saturating_add(crate::shared_runtime::CANCEL_SETTLE);
+const LABEL: &str = "DeepgramStreamingClient";
 
 #[cfg(feature = "wdio-e2e")]
 pub(crate) mod reconnect_test_hook {
@@ -454,6 +460,9 @@ pub struct DeepgramStreamingClient {
     /// session task -- before the drain this exists to run has actually
     /// completed.
     session_done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The session's outbox as this client sees it: what is still waiting
+    /// for the consumer, and what was dropped.
+    delivery: Option<crate::session_events::OutboxState<DeepgramEvent>>,
 }
 
 impl DeepgramStreamingClient {
@@ -473,6 +482,7 @@ impl DeepgramStreamingClient {
             _reader_handle: None,
             _writer_handle: None,
             session_done_rx: None,
+            delivery: None,
         }
     }
 
@@ -488,7 +498,21 @@ impl DeepgramStreamingClient {
     /// WebSocket drops mid-session.
     pub async fn connect(&mut self, runtime: &tokio::runtime::Handle) -> Result<(), AppError> {
         required_api_key(&self.config.api_key, BuiltInCredentialSetId::Deepgram)?;
+        let config = self.config.clone();
+        self.connect_over(runtime, open_ws(&config)).await
+    }
 
+    /// [`Self::connect`] over a socket that `open` yields.
+    ///
+    /// `open` is the last thing this awaits. Once the socket is open the
+    /// session is installed and, for Nova, the client reports connected, in
+    /// one step, so a caller that drops this future cannot be left with a
+    /// client that says it is connected and has no session.
+    async fn connect_over(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+        open: impl Future<Output = Result<(AsrWsWriter, AsrWsReader), RuntimeDiagnostic>>,
+    ) -> Result<(), AppError> {
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
         let connected = Arc::clone(&self.connected);
@@ -508,15 +532,15 @@ impl DeepgramStreamingClient {
 
         // Initial connect — awaited here so the caller sees auth / network
         // errors immediately instead of through the reconnect loop.
-        let (writer, reader) = open_ws(&config).await?;
+        let (writer, reader) = open.await?;
+        // Nothing below awaits.
 
         log::info!("Deepgram: WebSocket connected");
-        if !uses_flux_endpoint(&config.model) {
+        // Nova is ready as soon as the socket is open. Flux says so itself,
+        // and its `Connected` comes from the session task when it does.
+        let announce = (!uses_flux_endpoint(&config.model)).then_some(DeepgramEvent::Connected);
+        if announce.is_some() {
             connected.store(true, Ordering::SeqCst);
-            crate::session_events::send(&event_tx, DeepgramEvent::Connected, || {
-                stop_signal.reason().is_some()
-            })
-            .await;
         }
 
         // Build the audio command channel the caller will push into.
@@ -524,7 +548,7 @@ impl DeepgramStreamingClient {
 
         // Spawn the session task, which owns both halves of the socket
         // and handles reconnects internally.
-        let (session_handle, session_done_rx) = spawn_session_task(
+        let (session_handle, session_done_rx, delivery) = spawn_session_task(
             runtime,
             DeepgramSessionCtx {
                 writer,
@@ -541,12 +565,14 @@ impl DeepgramStreamingClient {
                 #[cfg(test)]
                 run_io_entries: None,
             },
+            announce,
         );
 
         self.audio_tx = Some(audio_tx);
         self._reader_handle = Some(session_handle);
         self._writer_handle = None;
         self.session_done_rx = Some(session_done_rx);
+        self.delivery = Some(delivery);
 
         Ok(())
     }
@@ -681,73 +707,91 @@ impl DeepgramStreamingClient {
     ///
     /// # Bounds
     ///
-    /// Every wait in here has its own deadline: `DEEPGRAM_STOP_BUDGET` for
-    /// the drain, then the short settle of a cancelled task, then
-    /// [`crate::session_events::STOP_DELIVERY_GRACE`] for a trailing
-    /// `Disconnected` when the session task did not report one. The return
-    /// value says whether the task was seen to end. The client owns the
-    /// task until this returns, so a `close` that is itself cancelled
-    /// part-way can be called again.
+    /// Takes at most `DEEPGRAM_CLOSE_BOUND` (1.5 s) in all, against one
+    /// deadline fixed when it starts. For `DEEPGRAM_STOP_BUDGET` (1.4 s) of
+    /// it the session task may drain and hand over what it has sent; a task
+    /// that has not ended by then is cancelled and what it still held is
+    /// dropped. A `Disconnected` that nobody delivered is then sent from
+    /// here, in what is left before the same deadline. The caller's bounded
+    /// join of its receiver thread starts after this returns.
+    ///
+    /// The return value says how it went: `Finished` only if the task ended
+    /// by itself and everything, `Disconnected` included, is with the
+    /// consumer. The client owns the task until this returns, so a `close`
+    /// that is itself cancelled part-way can be called again.
     pub async fn close(&mut self) -> crate::shared_runtime::TaskEnd {
         use crate::shared_runtime::TaskEnd;
-        log::info!("DeepgramStreamingClient: disconnecting");
+        log::info!("{LABEL}: disconnecting");
+        let deadline = crate::shared_runtime::close_deadline(DEEPGRAM_CLOSE_BOUND);
 
         self.request_stop();
 
-        // Wait until the session task (and its close-drain) actually
-        // finishes, or the bounded deadline elapses. The receiver stays in
-        // its slot while this waits.
-        let mut drained = false;
+        // Wait until the session task (and its close-drain, and the handing
+        // over of what it sent) actually finishes, or its part of the
+        // deadline is used up. The receiver stays in its slot while this
+        // waits.
         if let Some(done_rx) = self.session_done_rx.as_mut() {
-            match tokio::time::timeout(DEEPGRAM_STOP_BUDGET, done_rx).await {
-                Ok(_) => {
-                    drained = true;
-                    log::debug!("DeepgramStreamingClient: session task finished draining");
+            let waited =
+                tokio::time::timeout_at(crate::shared_runtime::graceful_until(deadline), done_rx)
+                    .await;
+            self.session_done_rx = None;
+            match waited {
+                Ok(Ok(())) => {
+                    log::debug!("{LABEL}: session task finished draining");
+                }
+                // The sender went away without signalling: the task did not
+                // reach its end. It panicked or was cancelled, and the join
+                // below says which. This is not a finished drain.
+                Ok(Err(_)) => {
+                    log::warn!("{LABEL}: the session task ended without finishing its drain");
                 }
                 Err(_) => {
                     log::warn!(
-                        "DeepgramStreamingClient: timed out waiting for the session task to \
-                         finish draining; cancelling it"
+                        "{LABEL}: timed out waiting for the session task to finish draining; \
+                         cancelling it"
                     );
                 }
             }
-            self.session_done_rx = None;
         }
 
-        // The session task has signalled that it is done, or it has run out
-        // of time. Either way it is cancelled if it is still there, so the
-        // socket and the task's event sender are released before this
-        // returns.
-        let mut end = TaskEnd::Finished;
+        // The session task has signalled that it is done, or has ended some
+        // other way, or has run out of time. Its join result says which. If
+        // it is still there it is cancelled, so the socket and the task's
+        // event sender are released before this returns.
+        // With no task left (an earlier `close` ended it) the answer is
+        // still about the same session: what it dropped stays dropped.
+        let mut closed = None;
         if let Some(session) = self._reader_handle.as_mut() {
-            end = match crate::shared_runtime::cancel_and_settle(session).await {
-                true if drained => TaskEnd::Finished,
-                true => TaskEnd::Cancelled,
-                false => TaskEnd::Abandoned,
-            };
+            closed = Some(crate::shared_runtime::join_until(session, deadline).await);
             self._reader_handle = None;
-            crate::shared_runtime::report("DeepgramStreamingClient", end);
+        }
+        let end = closed.unwrap_or(TaskEnd::Finished);
+        let end = self
+            .delivery
+            .as_ref()
+            .map_or(end, |delivery| delivery.outcome(end));
+        if closed.is_some() {
+            crate::shared_runtime::report(LABEL, end);
         }
 
-        // Guarded by `disconnected_emitted`: in the common case the session
-        // task already emitted `Disconnected` (after the drain) while we
-        // were waiting above, so this is a no-op. It only actually fires
-        // here if the session task never ran or the wait above timed out,
-        // and then it waits for room no longer than the grace.
-        if !self.disconnected_emitted.swap(true, Ordering::SeqCst)
-            && !crate::session_events::send_within(
-                &self.event_tx,
-                DeepgramEvent::Disconnected,
-                crate::session_events::STOP_DELIVERY_GRACE,
-            )
-            .await
+        // In the common case the session task delivered `Disconnected`
+        // (after the drain) while we were waiting above, and this is a
+        // no-op. The task is gone now, so the mark says whether the consumer
+        // has it: a `Disconnected` the task sent but that was dropped with
+        // it has taken the mark back. If the consumer does not have it, it
+        // is sent here, and the mark is set only once it is in the queue.
+        if super::deliver_terminal_once(
+            &self.event_tx,
+            DeepgramEvent::Disconnected,
+            &self.disconnected_emitted,
+            deadline,
+        )
+        .await
         {
-            log::warn!(
-                "DeepgramStreamingClient: close could not deliver the terminal event \
-                 code=event_delivery_abandoned"
-            );
+            end
+        } else {
+            super::terminal_undelivered(end, LABEL)
         }
-        end
     }
 
     /// Ask the session task to stop, without waiting for it.
@@ -1296,29 +1340,64 @@ fn emit_disconnected_once(
 /// ([`crate::session_events::run_session`]), so a consumer that has stopped
 /// reading cannot hold a runtime worker. The receiver fires after the last
 /// event has been handed over.
+///
+/// `announce` goes into the session's outbox first, so it precedes the
+/// session's first event; if the consumer has no room it waits there.
 fn spawn_session_task(
     runtime: &tokio::runtime::Handle,
     mut ctx: DeepgramSessionCtx,
-) -> (
+    announce: Option<DeepgramEvent>,
+) -> SpawnedSession {
+    let out = ctx.event_tx.clone();
+    let stop = Arc::clone(&ctx.stop_signal);
+    let disconnected_emitted = Arc::clone(&ctx.disconnected_emitted);
+    spawn_reporting(runtime, out, stop, disconnected_emitted, move |events| {
+        if let Some(announce) = announce {
+            let _ = events.send(announce);
+        }
+        ctx.event_tx = events;
+        session_task(ctx)
+    })
+}
+
+/// What `connect` keeps of a spawned session: its task, the signal that it
+/// ran to its end, and the client's view of its outbox.
+type SpawnedSession = (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Receiver<()>,
-) {
+    crate::session_events::OutboxState<DeepgramEvent>,
+);
+
+/// Spawn `session` reporting through an outbox to `out`.
+///
+/// The done signal fires only when the session has ended and everything it
+/// sent is with the consumer. A task that panics or is cancelled drops the
+/// sender without signalling. A `Disconnected` that is dropped undelivered
+/// takes the one-shot mark back, so `close` sends it.
+fn spawn_reporting<F>(
+    runtime: &tokio::runtime::Handle,
+    out: crossbeam_channel::Sender<DeepgramEvent>,
+    stop: Arc<AsrSessionStop>,
+    disconnected_emitted: Arc<AtomicBool>,
+    session: impl FnOnce(crossbeam_channel::Sender<DeepgramEvent>) -> F,
+) -> SpawnedSession
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let (session_done_tx, session_done_rx) = tokio::sync::oneshot::channel::<()>();
     let (events, outbox) = crate::session_events::outbox();
-    let out = std::mem::replace(&mut ctx.event_tx, events);
-    let stop = Arc::clone(&ctx.stop_signal);
+    let delivery = outbox.state(&events);
+    let outbox = outbox.on_dropped(move |event| {
+        if matches!(event, DeepgramEvent::Disconnected) {
+            disconnected_emitted.store(false, Ordering::SeqCst);
+        }
+    });
+    let body = session(events);
     let handle = runtime.spawn(async move {
-        crate::session_events::run_session(
-            session_task(ctx),
-            outbox,
-            out,
-            move || stop.stopping(),
-            "DeepgramStreamingClient",
-        )
-        .await;
+        crate::session_events::run_session(body, outbox, out, move || stop.stopping(), LABEL).await;
         let _ = session_done_tx.send(());
     });
-    (handle, session_done_rx)
+    (handle, session_done_rx, delivery)
 }
 
 async fn session_task(ctx: DeepgramSessionCtx) {
@@ -5994,7 +6073,7 @@ mod tests {
         let disconnected_emitted = Arc::new(AtomicBool::new(false));
         let pending_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let (handle, done_rx) = spawn_session_task(
+        let (handle, done_rx, _delivery) = spawn_session_task(
             &tokio::runtime::Handle::current(),
             DeepgramSessionCtx {
                 writer,
@@ -6009,6 +6088,7 @@ mod tests {
                 reconnect_opener: None,
                 run_io_entries: None,
             },
+            None,
         );
 
         // Mirrors `close()`'s own ordering: mark user-initiated, then
@@ -6783,12 +6863,14 @@ mod tests {
 
     /// The reviewer's interleaving, on a runtime with one worker: the
     /// consumer has stopped reading, the queue is full, and the provider
-    /// sends a result. The task must not be inside a blocking send: the stop
-    /// has to reach it, its stop sequence has to go out on the wire, and
-    /// `close` has to return within its budget with the task gone.
+    /// sends a result before the stop, so when the stop comes the session
+    /// holds an event it cannot hand over. The task must not be inside a
+    /// blocking send: the stop has to reach it, its stop sequence has to go
+    /// out on the wire, and `close` has to come back at its deadline with
+    /// the task gone, saying that events were left behind.
     #[test]
     fn a_stalled_consumer_does_not_keep_close_from_ending_the_session() {
-        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), false, || async {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(30), false, || async {
             let (url, server) = ws_fixture::spawn_scripted_server(vec![
                 ws_fixture::ServerStep::send_text(
                     r#"{"type":"Results","is_final":true,"speech_final":true,"start":1.0,"duration":0.2,"channel":{"alternatives":[{"transcript":"no room for this","confidence":0.9,"words":[]}]}}"#,
@@ -6801,11 +6883,9 @@ mod tests {
             let (writer, reader) = ws_fixture::connect_client(&url).await.split();
             let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
 
-            let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+            let mut client = client_with_a_full_queue();
             client.connected.store(true, Ordering::SeqCst);
-            // The consumer has stalled: its queue is full and nobody reads.
-            while client.event_tx.try_send(DeepgramEvent::Connected).is_ok() {}
-            let (handle, done_rx) = spawn_session_task(
+            let (handle, done_rx, delivery) = spawn_session_task(
                 &tokio::runtime::Handle::current(),
                 DeepgramSessionCtx {
                     writer,
@@ -6820,66 +6900,407 @@ mod tests {
                     reconnect_opener: None,
                     run_io_entries: None,
                 },
+                None,
             );
             client.audio_tx = Some(audio_tx);
             client._reader_handle = Some(handle);
             client.session_done_rx = Some(done_rx);
+            client.delivery = Some(delivery.clone());
 
-            // Long enough for the task to read the result and find no room.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The session has read the provider's result and has nowhere to
+            // put it: the event is staged and undelivered before the stop.
+            delivery.until_waiting().await;
 
-            let started = std::time::Instant::now();
             let end = client.close().await;
-            assert_eq!(end, crate::shared_runtime::TaskEnd::Finished);
-            assert!(
-                started.elapsed() < DEEPGRAM_STOP_BUDGET,
-                "close took {:?}",
-                started.elapsed()
+            assert_eq!(
+                end,
+                crate::shared_runtime::TaskEnd::Undelivered,
+                "the stop sequence ran and the consumer never took the events"
             );
             assert!(client._reader_handle.is_none(), "the session task is gone");
+            assert!(
+                delivery.dropped() >= 1,
+                "the result sent before the stop was held, then dropped at the deadline"
+            );
 
             // The stop sequence went out: the scripted server saw the
             // terminal frame and the close.
-            tokio::time::timeout(Duration::from_secs(1), server)
-                .await
-                .expect("the server saw the stop sequence")
-                .expect("the scripted server did not panic");
+            server.await.expect("the scripted server did not panic");
             // What the consumer already had is untouched.
-            assert!(
-                client
-                    .event_rx
-                    .try_iter()
-                    .all(|event| matches!(event, DeepgramEvent::Connected))
-            );
+            assert!(client.event_rx.try_iter().all(|event| is_filler(&event)));
         });
     }
 
-    /// The terminal event `close` sends when the session task could not is
-    /// inside the budget: with the queue full it gives up after the grace
-    /// instead of waiting in a blocking send.
-    #[test]
-    fn close_does_not_wait_without_bound_to_report_the_terminal_event() {
-        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), true, || async {
-            let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
-            while client.event_tx.try_send(DeepgramEvent::Connected).is_ok() {}
-            let (task, dropped) = crate::shared_runtime::task_that_never_ends();
-            let (_never_done, done_rx) = tokio::sync::oneshot::channel();
-            client._reader_handle = Some(task);
-            client.session_done_rx = Some(done_rx);
+    // ---- #717 round 3: what a stop keeps, and what `close` says about it ----
 
-            let started = tokio::time::Instant::now();
-            let end = client.close().await;
-            assert_eq!(end, crate::shared_runtime::TaskEnd::Cancelled);
-            assert!(
-                started.elapsed()
-                    <= DEEPGRAM_STOP_BUDGET
-                        + crate::session_events::STOP_DELIVERY_GRACE
-                        + Duration::from_millis(200),
-                "close took {:?}",
-                started.elapsed()
-            );
-            dropped.await.expect("the session task was cancelled");
+    fn filler() -> DeepgramEvent {
+        DeepgramEvent::Reconnected { audio_frames: 0 }
+    }
+
+    fn is_filler(event: &DeepgramEvent) -> bool {
+        matches!(event, DeepgramEvent::Reconnected { .. })
+    }
+
+    /// A client whose consumer has stopped reading: its queue is full.
+    fn client_with_a_full_queue() -> DeepgramStreamingClient {
+        let client = DeepgramStreamingClient::new(test_config("nova-3"));
+        while client.event_tx.try_send(filler()).is_ok() {}
+        client
+    }
+
+    fn last_words() -> DeepgramEvent {
+        DeepgramEvent::Transcript {
+            text: "the last words".into(),
+            confidence: 0.9,
+            is_final: true,
+            speech_final: true,
+            start: 1.0,
+            duration: 0.2,
+            words: Vec::new(),
+            channel_scope: None,
+        }
+    }
+
+    /// What the consumer got, without what filled its queue to begin with.
+    fn after_the_filler(seen: Vec<DeepgramEvent>) -> Vec<DeepgramEvent> {
+        seen.into_iter().filter(|event| !is_filler(event)).collect()
+    }
+
+    fn is_last_words_then_disconnected(seen: &[DeepgramEvent]) -> bool {
+        matches!(
+            seen,
+            [DeepgramEvent::Transcript { text, .. }, DeepgramEvent::Disconnected]
+                if text == "the last words"
+        )
+    }
+
+    /// Install a session that does what the real one does on an ordinary
+    /// stop: it waits for the stop, then reports the final result the
+    /// provider flushed and `Disconnected`, and ends.
+    fn install_a_session_that_reports_its_last_words_on_stop(client: &mut DeepgramStreamingClient) {
+        let stop = Arc::clone(&client.stop_signal);
+        let emitted = Arc::clone(&client.disconnected_emitted);
+        let (task, done_rx, delivery) = spawn_reporting(
+            &tokio::runtime::Handle::current(),
+            client.event_tx.clone(),
+            Arc::clone(&client.stop_signal),
+            Arc::clone(&client.disconnected_emitted),
+            move |events| async move {
+                stop.stopped().await;
+                let _ = events.send(last_words());
+                emit_disconnected_once(&events, &emitted);
+            },
+        );
+        client._reader_handle = Some(task);
+        client.session_done_rx = Some(done_rx);
+        client.delivery = Some(delivery);
+    }
+
+    /// The reviewer's sequence for an ordinary stop: the queue is full when
+    /// the stop comes, the session reports a final result and
+    /// `Disconnected` and ends, and the consumer reads again half a second
+    /// later. Both events are still there for it, in order, and `close`
+    /// reports a clean end.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_stop_keeps_the_final_transcript_for_a_consumer_that_resumes() {
+        let mut client = client_with_a_full_queue();
+        install_a_session_that_reports_its_last_words_on_stop(&mut client);
+
+        let consumer = tokio::spawn({
+            let events = client.event_rx.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut seen = Vec::new();
+                // Until the terminal event, or well past any close.
+                for _ in 0..5_000 {
+                    seen.extend(events.try_iter());
+                    if matches!(seen.last(), Some(DeepgramEvent::Disconnected)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                seen
+            }
         });
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Finished,
+            "everything the session sent reached the consumer"
+        );
+        let seen = after_the_filler(consumer.await.unwrap());
+        assert!(
+            is_last_words_then_disconnected(&seen),
+            "the final transcript, then Disconnected; got {} events",
+            seen.len()
+        );
+    }
+
+    /// The consumer does not read again before the deadline. `close` takes
+    /// its one bound, says that events were left behind, and does not count
+    /// the dropped `Disconnected` as delivered: the next `close` sends it.
+    #[tokio::test(start_paused = true)]
+    async fn events_left_at_the_close_deadline_are_reported_and_disconnected_is_still_sent() {
+        let mut client = client_with_a_full_queue();
+        install_a_session_that_reports_its_last_words_on_stop(&mut client);
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Undelivered
+        );
+        assert!(
+            started.elapsed() <= DEEPGRAM_CLOSE_BOUND,
+            "close took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(client.delivery.as_ref().unwrap().dropped(), 2);
+        assert!(
+            !client.disconnected_emitted.load(Ordering::SeqCst),
+            "a Disconnected that was dropped is not marked as delivered"
+        );
+
+        // The consumer reads again. Nothing more had reached it.
+        assert!(after_the_filler(client.event_rx.try_iter().collect()).is_empty());
+
+        // The session is the same one, so its transcript is still lost, and
+        // the terminal event now reaches the consumer: once.
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Undelivered
+        );
+        let seen: Vec<_> = client.event_rx.try_iter().collect();
+        assert!(
+            matches!(seen.as_slice(), [DeepgramEvent::Disconnected]),
+            "exactly one Disconnected; got {} events",
+            seen.len()
+        );
+        client.close().await;
+        assert!(client.event_rx.try_recv().is_err());
+    }
+
+    /// The consumer makes room after the task was cancelled at its part of
+    /// the deadline and before the deadline itself. The `Disconnected` that
+    /// was dropped with the task is sent by the same `close`.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnected_dropped_with_the_task_is_sent_by_close_inside_the_deadline() {
+        let mut client = client_with_a_full_queue();
+        install_a_session_that_reports_its_last_words_on_stop(&mut client);
+
+        let consumer = tokio::spawn({
+            let events = client.event_rx.clone();
+            async move {
+                tokio::time::sleep(DEEPGRAM_STOP_BUDGET + Duration::from_millis(50)).await;
+                let mut seen = Vec::new();
+                for _ in 0..5_000 {
+                    seen.extend(events.try_iter());
+                    if matches!(seen.last(), Some(DeepgramEvent::Disconnected)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                seen
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Undelivered,
+            "the transcript was dropped with the task"
+        );
+        assert!(started.elapsed() <= DEEPGRAM_CLOSE_BOUND);
+        let seen = after_the_filler(consumer.await.unwrap());
+        assert!(
+            matches!(seen.as_slice(), [DeepgramEvent::Disconnected]),
+            "exactly one Disconnected; got {} events",
+            seen.len()
+        );
+    }
+
+    /// With the queue full and a task that never ends, `close` takes its one
+    /// bound and no longer: the task is cancelled, and the terminal event
+    /// that found no room is not waited for past the same deadline.
+    #[tokio::test(start_paused = true)]
+    async fn close_keeps_to_one_deadline_when_nothing_can_be_delivered() {
+        let mut client = client_with_a_full_queue();
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        let (_never_done, done_rx) = tokio::sync::oneshot::channel();
+        client._reader_handle = Some(task);
+        client.session_done_rx = Some(done_rx);
+
+        let started = tokio::time::Instant::now();
+        let end = client.close().await;
+        assert_eq!(end, crate::shared_runtime::TaskEnd::Cancelled);
+        assert!(
+            started.elapsed() <= DEEPGRAM_CLOSE_BOUND,
+            "close took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !client.disconnected_emitted.load(Ordering::SeqCst),
+            "`Disconnected` is still owed"
+        );
+        dropped.await.expect("the session task was cancelled");
+    }
+
+    /// The first `close` is dropped while it waits for room to report
+    /// `Disconnected`. The event is not in the queue, so it is not marked as
+    /// delivered, and the next `close` reports it: exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cancelled_while_it_reports_disconnected_reports_it_on_the_next_close() {
+        let mut client = client_with_a_full_queue();
+
+        let first = tokio::time::timeout(Duration::from_millis(10), client.close()).await;
+        assert!(
+            first.is_err(),
+            "the first close is dropped while it waits for room"
+        );
+
+        // The consumer reads again.
+        assert!(after_the_filler(client.event_rx.try_iter().collect()).is_empty());
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Finished
+        );
+        let seen: Vec<_> = client.event_rx.try_iter().collect();
+        assert!(
+            matches!(seen.as_slice(), [DeepgramEvent::Disconnected]),
+            "exactly one Disconnected after the second close; got {} events",
+            seen.len()
+        );
+
+        // And a third reports nothing more.
+        client.close().await;
+        assert!(client.event_rx.try_recv().is_err());
+    }
+
+    /// A session task that panicked did not finish its drain: its completion
+    /// sender is dropped, not signalled. `close` says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_task_that_panicked_is_not_reported_as_finished() {
+        let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+        let (task, done_rx, delivery) = spawn_reporting(
+            &tokio::runtime::Handle::current(),
+            client.event_tx.clone(),
+            Arc::clone(&client.stop_signal),
+            Arc::clone(&client.disconnected_emitted),
+            |_events| async { panic!("the session task fails") },
+        );
+        client._reader_handle = Some(task);
+        client.session_done_rx = Some(done_rx);
+        client.delivery = Some(delivery);
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Panicked
+        );
+        // The consumer is still told that the session is over.
+        let seen: Vec<_> = client.event_rx.try_iter().collect();
+        assert!(matches!(seen.as_slice(), [DeepgramEvent::Disconnected]));
+    }
+
+    /// An earlier `close` cancelled the session task and was dropped before
+    /// it had seen the task end. The task did not finish, and the next
+    /// `close` does not say that it did.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_task_cancelled_by_an_earlier_close_is_not_reported_as_finished() {
+        let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        // The task is running when the earlier close gets to it.
+        tokio::task::yield_now().await;
+        task.abort();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        drop(done_tx);
+        client._reader_handle = Some(task);
+        client.session_done_rx = Some(done_rx);
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Cancelled
+        );
+        assert!(client._reader_handle.is_none());
+        dropped.await.expect("the task is gone");
+    }
+
+    /// A peer that accepts the socket and says nothing, with the client's
+    /// halves of the open socket.
+    async fn open_socket_to_a_silent_peer()
+    -> ((AsrWsWriter, AsrWsReader), tokio::task::JoinHandle<()>) {
+        let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+            while let Some(Ok(_)) = socket.next().await {}
+        })
+        .await;
+        (ws_fixture::connect_client(&url).await.split(), server)
+    }
+
+    /// The consumer's queue is full when the socket opens, and the caller
+    /// gives up on `connect` after a while, as a cancelled command does.
+    /// `connect` must not be waiting for the consumer at that point: a
+    /// client that says it is connected has its session installed, and
+    /// `Connected` is still the first thing the session reports.
+    #[tokio::test]
+    async fn a_connect_does_not_wait_for_the_consumer_before_it_installs_the_session() {
+        let (halves, _server) = open_socket_to_a_silent_peer().await;
+        tokio::time::pause();
+        let mut client = client_with_a_full_queue();
+        let runtime = tokio::runtime::Handle::current();
+
+        let connect = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.connect_over(&runtime, async { Ok(halves) }),
+        )
+        .await;
+
+        assert_eq!(
+            client.is_connected(),
+            client._reader_handle.is_some(),
+            "a client that says it is connected has a session"
+        );
+        assert!(
+            connect
+                .expect("connect does not wait for the consumer")
+                .is_ok()
+        );
+        assert!(client.is_connected());
+
+        // The consumer reads again: after what it already had, `Connected`.
+        let first = loop {
+            match client.event_rx.try_recv() {
+                Ok(event) if is_filler(&event) => {}
+                Ok(event) => break event,
+                Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        };
+        assert!(matches!(first, DeepgramEvent::Connected));
+    }
+
+    /// Flux is ready when the provider says so, not when the socket opens:
+    /// `connect` installs the session and reports nothing by itself.
+    #[tokio::test]
+    async fn a_flux_connect_is_not_ready_until_the_provider_says_so() {
+        let (halves, _server) = open_socket_to_a_silent_peer().await;
+        tokio::time::pause();
+        let mut client = DeepgramStreamingClient::new(test_config("flux-general-en"));
+        let runtime = tokio::runtime::Handle::current();
+
+        client
+            .connect_over(&runtime, async { Ok(halves) })
+            .await
+            .expect("the session is installed");
+
+        assert!(client._reader_handle.is_some());
+        assert!(
+            !client.is_connected(),
+            "the provider has not said that it is ready"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            client
+                .event_rx
+                .try_iter()
+                .all(|event| !matches!(event, DeepgramEvent::Connected))
+        );
     }
 
     /// A `close` whose future is dropped part-way (an outer timeout, a

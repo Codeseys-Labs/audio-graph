@@ -834,6 +834,9 @@ pub struct GeminiLiveClient {
     /// it. Dropping the client cancels the session through `cancel` and
     /// leaves the task to end by itself.
     _session_handle: Option<tokio::task::JoinHandle<()>>,
+    /// The session's outbox as this client sees it: whether events the
+    /// session sent are still on their way to the consumer.
+    delivery: Option<crate::session_events::OutboxState<GeminiEvent>>,
     /// Latest session-resumption handle received from the server.
     ///
     /// Updated from `sessionResumptionUpdate` frames whenever the server
@@ -860,6 +863,7 @@ impl GeminiLiveClient {
             user_disconnected: Arc::new(AtomicBool::new(false)),
             audio_tx: None,
             _session_handle: None,
+            delivery: None,
             resumption_handle: Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -930,10 +934,13 @@ impl GeminiLiveClient {
 
         // Spawn the session task, which owns both halves of the socket
         // and handles reconnects (including full setup-handshake replay).
+        // The task reports through an outbox, so a consumer that has
+        // stopped reading cannot hold a runtime worker (#717). The client
+        // keeps a view of it, so `disconnect` does not report ahead of
+        // events the session has already sent.
+        let (staged, outbox) = crate::session_events::outbox();
+        let delivery = outbox.state(&staged);
         let session_handle = runtime.spawn(async move {
-            // The task reports through an outbox, so a consumer that has
-            // stopped reading cannot hold this runtime worker (#717).
-            let (staged, outbox) = crate::session_events::outbox();
             let events = RealtimeEventSender::for_session(
                 event_tx.clone(),
                 staged,
@@ -979,6 +986,7 @@ impl GeminiLiveClient {
 
         self.audio_tx = Some(audio_tx);
         self._session_handle = Some(session_handle);
+        self.delivery = Some(delivery);
         self.accounting = Some(accounting);
 
         Ok(())
@@ -1121,14 +1129,25 @@ impl GeminiLiveClient {
             self.cancel.cancel();
         }
 
-        let _ = self.event_tx.try_send(GeminiEvent::Disconnected);
+        // Reported from here only when that keeps the order. While events
+        // the session sent earlier are still on their way to the consumer,
+        // this would overtake them; the session's own `Disconnected`, which
+        // goes through the same outbox, follows them instead.
+        if !self
+            .delivery
+            .as_ref()
+            .is_some_and(crate::session_events::OutboxState::has_waiting)
+        {
+            let _ = self.event_tx.try_send(GeminiEvent::Disconnected);
+        }
     }
 
     /// Stop the session and wait for its worker to end.
     ///
-    /// Bounded by [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a worker
-    /// that has not ended by then is cancelled, and the receipt carries the
-    /// cancellation. Never blocks the calling thread, so an async command
+    /// Takes at most [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`] (3 s)
+    /// in all, against one deadline: a worker that has not ended 100 ms
+    /// before it is cancelled, and the receipt carries the cancellation.
+    /// Never blocks the calling thread, so an async command
     /// awaits it directly (#516). The client owns the worker until this
     /// returns, so a `close` that is itself cancelled part-way can be called
     /// again.
@@ -1691,8 +1710,18 @@ async fn open_ws(
                 // (`from_gcp_token_error`): the SDK cannot tell a rejected
                 // credential from any other non-success token response, so it
                 // never claims `credential_rejected`.
-                let service_account = gcp_auth::CustomServiceAccount::from_file(sa_path)
-                    .map_err(|_| GeminiConnectError::auth_configuration())?;
+                // The file is opened and parsed synchronously, so that runs
+                // on the blocking pool, not on the runtime worker this
+                // future is polled on. A failed read and a failed blocking
+                // task map to the same closed error; neither the path nor
+                // the file's contents is logged.
+                let sa_path = sa_path.to_owned();
+                let service_account = tokio::task::spawn_blocking(move || {
+                    gcp_auth::CustomServiceAccount::from_file(sa_path)
+                })
+                .await
+                .map_err(|_| GeminiConnectError::auth_configuration())?
+                .map_err(|_| GeminiConnectError::auth_configuration())?;
                 service_account
                     .token(scopes)
                     .await
@@ -4813,5 +4842,36 @@ mod tests {
         let _ = client.close().await;
         assert!(client._session_handle.is_none());
         dropped.await.expect("the second close ended the worker");
+    }
+
+    /// `disconnect` does not put `Disconnected` ahead of events the session
+    /// sent earlier that the consumer has not taken yet. The session's own
+    /// `Disconnected`, which goes through the same outbox, follows them.
+    #[test]
+    fn a_disconnect_does_not_report_disconnected_ahead_of_events_still_on_their_way() {
+        let mut client = GeminiLiveClient::new(allowed_gemini_config());
+        let (events, outbox) = crate::session_events::outbox();
+        client.delivery = Some(outbox.state(&events));
+        events
+            .send(GeminiEvent::ModelResponse {
+                text: "earlier".into(),
+            })
+            .unwrap();
+
+        client.disconnect();
+        assert!(
+            client.event_rx.try_recv().is_err(),
+            "nothing overtakes the event that is still waiting"
+        );
+
+        // With nothing waiting, the same call reports it at once.
+        let mut client = GeminiLiveClient::new(allowed_gemini_config());
+        let (events, outbox) = crate::session_events::outbox();
+        client.delivery = Some(outbox.state(&events));
+        client.disconnect();
+        assert!(matches!(
+            client.event_rx.try_recv(),
+            Ok(GeminiEvent::Disconnected)
+        ));
     }
 }

@@ -784,6 +784,9 @@ pub struct AssemblyAIClient {
     reconnect_backlog_active: std::sync::atomic::AtomicBool,
     /// Handle to the session task (owns both halves and reconnect logic).
     session_handle: Option<tokio::task::JoinHandle<()>>,
+    /// The session's outbox as this client sees it: what is still waiting
+    /// for the consumer, and what was dropped.
+    delivery: Option<crate::session_events::OutboxState<AssemblyAIEvent>>,
 }
 
 impl AssemblyAIClient {
@@ -801,6 +804,7 @@ impl AssemblyAIClient {
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
             session_handle: None,
+            delivery: None,
         }
     }
 
@@ -842,11 +846,12 @@ impl AssemblyAIClient {
 
         let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
 
-        let session_handle = super::spawn_session(
+        let (session_handle, delivery) = super::spawn_session(
             runtime,
             event_tx,
             Arc::clone(&stop_signal),
             "AssemblyAIClient",
+            |_| {},
             move |event_tx| {
                 session_task(AssemblyAISessionCtx {
                     writer,
@@ -867,6 +872,7 @@ impl AssemblyAIClient {
 
         self.audio_tx = Some(audio_tx);
         self.session_handle = Some(session_handle);
+        self.delivery = Some(delivery);
 
         Ok(())
     }
@@ -1011,21 +1017,28 @@ impl AssemblyAIClient {
     /// Disconnect from the AssemblyAI API and clean up resources.
     ///
     /// Sends `Terminate`, closes the WebSocket, and waits for the session
-    /// task to end. Bounded by
-    /// [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a session task that
-    /// has not ended by then is cancelled, and the return value says so. The
-    /// client owns the task until this returns, so a `close` that is itself
-    /// cancelled part-way can be called again.
+    /// task to end.
+    ///
+    /// Takes at most [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`] (3 s)
+    /// in all, against one deadline fixed when it starts. Until 100 ms
+    /// before it the session task may finish its stop sequence and hand over
+    /// what it has sent; a task that has not ended by then is cancelled and
+    /// what it still held is dropped. The return value says which:
+    /// `Finished` only if the task ended by itself with everything
+    /// delivered. The client owns the task until this returns, so a `close`
+    /// that is itself cancelled part-way can be called again.
     pub async fn close(&mut self) -> crate::shared_runtime::TaskEnd {
         log::info!("AssemblyAIClient: disconnecting");
+        let deadline =
+            crate::shared_runtime::close_deadline(crate::shared_runtime::SESSION_CLOSE_TIMEOUT);
         self.request_stop();
-        crate::shared_runtime::close_task(
+        super::close_session(
             &mut self.session_handle,
-            crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+            self.delivery.as_ref(),
+            deadline,
             "AssemblyAIClient",
         )
         .await
-        .unwrap_or(crate::shared_runtime::TaskEnd::Finished)
     }
 
     /// Ask the session task to stop, without waiting for it. Setting
@@ -3686,13 +3699,21 @@ mod tests {
     // ---- #717: delivery without a blocking call on a runtime worker ----
 
     /// On a runtime with one worker, with the consumer's queue full and
-    /// nobody reading it: the session task must not be inside a blocking
-    /// send when the stop comes. The stop has to reach it, and `close` has
-    /// to return within its budget with the task gone.
+    /// nobody reading it. The provider sends a result before the stop, so
+    /// when the stop comes the session holds an event it cannot hand over.
+    /// The session task must not be inside a blocking send: the stop has to
+    /// reach it and go out on the wire, and `close` has to come back at its
+    /// deadline with the task gone, saying that events were left behind.
     #[test]
     fn a_stalled_consumer_does_not_keep_close_from_ending_the_session() {
-        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), false, || async {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(30), false, || async {
             let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+                socket
+                    .send(Message::Text(
+                        r#"{"type":"Turn","turn_order":1,"transcript":"no room","end_of_turn":true,"words":[{"text":"room","start":0,"end":500,"confidence":0.9}]}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
                 // Answer the client's Terminate as the provider does, so the
                 // session ends by its own stop sequence.
                 let mut closed = false;
@@ -3725,11 +3746,21 @@ mod tests {
                 .try_send(AssemblyAIEvent::Reconnected)
                 .is_ok()
             {}
-            let handle = crate::asr::spawn_session(
+            let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (handle, delivery) = crate::asr::spawn_session(
                 &tokio::runtime::Handle::current(),
                 client.event_tx.clone(),
                 Arc::clone(&client.stop_signal),
                 "AssemblyAIClient",
+                {
+                    let dropped = Arc::clone(&dropped);
+                    move |event: &AssemblyAIEvent| {
+                        dropped
+                            .lock()
+                            .unwrap()
+                            .push(matches!(event, AssemblyAIEvent::ServerMessage { .. }));
+                    }
+                },
                 {
                     let connected = Arc::clone(&client.connected);
                     let stop_signal = Arc::clone(&client.stop_signal);
@@ -3752,22 +3783,25 @@ mod tests {
             );
             client.audio_tx = Some(audio_tx);
             client.session_handle = Some(handle);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            client.delivery = Some(delivery.clone());
+            // The session has read the provider's turn and has nowhere to
+            // put it: the event is staged and undelivered before the stop.
+            delivery.until_waiting().await;
 
-            let started = std::time::Instant::now();
             let end = client.close().await;
-            assert_eq!(end, crate::shared_runtime::TaskEnd::Finished);
-            assert!(
-                started.elapsed() < crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
-                "close took {:?}",
-                started.elapsed()
+            assert_eq!(
+                end,
+                crate::shared_runtime::TaskEnd::Undelivered,
+                "the stop sequence ran and the consumer never took the events"
             );
             assert!(client.session_handle.is_none(), "the session task is gone");
+            assert_eq!(
+                dropped.lock().unwrap().first(),
+                Some(&true),
+                "the turn sent before the stop was held, then dropped at the deadline"
+            );
             assert!(
-                tokio::time::timeout(Duration::from_secs(1), server)
-                    .await
-                    .expect("the server saw the session end")
-                    .expect("the server did not panic"),
+                server.await.expect("the server did not panic"),
                 "the stop went out on the wire as a close"
             );
         });
