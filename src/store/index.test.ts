@@ -7681,6 +7681,20 @@ describe("AudioGraphStore ⇄ safeInvoke analytics chokepoint (3e71)", () => {
     );
   });
 
+  it("refreshes the retained prefix after a failed download and keeps its error", async () => {
+    const partial = { filename: "fixture", has_partial_download: true };
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === "download_model_cmd") throw new Error("transfer interrupted");
+      if (cmd === "list_available_models") return [partial];
+      return undefined;
+    });
+    await useAudioGraphStore.getState().downloadModel("fixture");
+    const state = useAudioGraphStore.getState();
+    expect(state.models).toEqual([partial]);
+    expect(state.isDownloading).toBe(false);
+    expect(state.error).toMatch(/transfer interrupted/);
+  });
+
   it("the non-streaming chat fallback (expected-Err capability probe) relays NO diagnostic", async () => {
     // start_streaming_chat is a CAPABILITY PROBE: the backend documents
     // returning Err when the provider doesn't stream so sendChatMessage falls

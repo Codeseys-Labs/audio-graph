@@ -104,8 +104,40 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    fn path(root: &Path, name: &str) -> PathBuf {
+        root.join(format!(".{name}.transfer"))
+    }
+
+    pub(super) fn has_partial(root: &Path, name: &str) -> bool {
+        let dir = Self::path(root, name);
+        fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && Self::partial_files(&dir).is_ok_and(|files| !files.is_empty())
+    }
+
+    fn partial_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "part")
+                && entry.file_type().map_err(io_error)?.is_file()
+            {
+                files.push(path);
+            }
+        }
+        Ok(files)
+    }
+
+    pub(super) fn discard_partials(&self) -> Result<bool, String> {
+        let files = Self::partial_files(&self.dir)?;
+        for path in &files {
+            fs::remove_file(path).map_err(io_error)?;
+        }
+        Ok(!files.is_empty())
+    }
+
     pub(super) fn claim(root: &Path, name: &str) -> Result<Self, String> {
-        let dir = root.join(format!(".{name}.transfer"));
+        let dir = Self::path(root, name);
         if let Err(error) = fs::create_dir(&dir)
             && (error.kind() != ErrorKind::AlreadyExists
                 || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()))

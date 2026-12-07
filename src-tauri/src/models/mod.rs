@@ -494,6 +494,7 @@ pub struct ModelInfo {
     pub url: String,
     pub size_bytes: Option<u64>,
     pub is_downloaded: bool,
+    pub has_partial_download: bool,
     pub is_valid: bool,
     pub local_path: Option<String>,
     pub description: String,
@@ -884,6 +885,7 @@ pub fn list_models<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<ModelInf
                     .ok()
                     .map(|pins| pins.transfer_size()),
                 is_downloaded: exists,
+                has_partial_download: transfer::Workspace::has_partial(&models_dir, def.filename),
                 is_valid: valid,
                 local_path: if exists {
                     Some(path.to_string_lossy().to_string())
@@ -1044,20 +1046,26 @@ pub fn delete_model<R: tauri::Runtime>(
     }
     fs::create_dir_all(&models_dir)
         .map_err(|e| format!("Could not claim model for deletion: {e}"))?;
-    let _claim = transfer::Workspace::claim(&models_dir, filename)?;
-    let models_dir = crate::storage_roots::model_read_root(&models_dir, filename.as_ref());
-    let model_path = models_dir.join(filename);
-
-    // Verify the file is actually in the models directory
-    if !model_path.starts_with(models_dir.as_ref()) {
-        return Err("Invalid model path".to_string());
+    let claim = transfer::Workspace::claim(&models_dir, filename)?;
+    let mut removed = claim.discard_partials()?;
+    // Remove the fallback first. If it is inaccessible, the selected local
+    // copy stays installed and the command reports the failure.
+    let legacy = crate::storage_roots::legacy_models_root(&models_dir);
+    for root in legacy.iter().chain(std::iter::once(&models_dir)) {
+        let path = root.join(filename);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                remove_path(&path)?;
+                removed = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect model for deletion: {e}")),
+        }
     }
 
-    if !model_path.exists() {
+    if !removed {
         return Err(format!("Model file not found: {}", filename));
     }
-
-    remove_path(&model_path).map_err(|e| format!("Failed to delete model: {}", e))?;
 
     log::info!("Deleted model: {}", filename);
     Ok(format!("Model '{}' deleted successfully", filename))

@@ -8759,16 +8759,12 @@ pub async fn unload_local_model(
     use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode as Code;
     use audio_graph_local_compute::WorkloadKind;
     #[cfg(feature = "llm-llama")]
-    let llm = state.llm_engine.clone();
+    let llm = state.llm_lifecycle.clone();
     let decisions = state.decision_shadow.clone();
     tokio::task::spawn_blocking(move || {
         let result = match slot {
             #[cfg(feature = "llm-llama")]
-            WorkloadKind::Llm => match llm.try_lock() {
-                Ok(mut slot) => slot.unload(),
-                Err(std::sync::TryLockError::WouldBlock) => Err(Code::LocalResourceBusy),
-                Err(std::sync::TryLockError::Poisoned(_)) => Err(Code::Internal),
-            },
+            WorkloadKind::Llm => llm.unload(),
             WorkloadKind::Decision
                 if cfg!(any(feature = "decision-d3", feature = "decision-laya")) =>
             {

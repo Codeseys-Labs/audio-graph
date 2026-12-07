@@ -130,6 +130,22 @@ describe("CredentialsPanel readiness model actions", () => {
     expect(downloadModel).toHaveBeenCalledWith(WHISPER_SMALL);
   });
 
+  it("allows an interrupted first download to be retried or deleted", () => {
+    const handleDeleteClick = vi.fn();
+    mockUseSettings.mockReturnValue(
+      makeValue({
+        visibleProviderReadiness: [readiness()],
+        models: [{ ...whisperModel(), has_partial_download: true }],
+        handleDeleteClick,
+      }),
+    );
+    render(<CredentialsPanel />);
+    const row = within(screen.getByTestId(`readiness-model-${WHISPER_SMALL}`));
+    expect(row.getByRole("button", { name: /download/i })).toBeEnabled();
+    fireEvent.click(row.getByRole("button", { name: /delete/i }));
+    expect(handleDeleteClick).toHaveBeenCalledWith(WHISPER_SMALL);
+  });
+
   it("renders a Delete button that arms the correct filename when the local model is downloaded", () => {
     const handleDeleteClick = vi.fn();
     mockUseSettings.mockReturnValue(

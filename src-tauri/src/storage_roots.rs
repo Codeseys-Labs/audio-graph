@@ -414,7 +414,7 @@ pub(crate) fn models_root<R: tauri::Runtime>(
 
 /// Only the default Windows models store has a roaming predecessor.
 #[cfg(windows)]
-fn legacy_models_root(primary: &std::path::Path) -> Option<PathBuf> {
+pub(crate) fn legacy_models_root(primary: &std::path::Path) -> Option<PathBuf> {
     if !matches!(profile_root(), Ok(None)) {
         return None;
     }
@@ -425,6 +425,11 @@ fn legacy_models_root(primary: &std::path::Path) -> Option<PathBuf> {
     }
     let legacy = base::data()?.join(relative);
     (primary != legacy).then_some(legacy)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn legacy_models_root(_: &std::path::Path) -> Option<PathBuf> {
+    None
 }
 
 /// Select the store independently for each model, including on mixed installs.

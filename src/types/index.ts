@@ -936,6 +936,7 @@ export interface ModelInfo {
   url: string;
   size_bytes: number | null;
   is_downloaded: boolean;
+  has_partial_download?: boolean;
   is_valid: boolean;
   description: string;
   local_path: string | null;

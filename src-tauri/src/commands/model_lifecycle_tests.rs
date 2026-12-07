@@ -114,6 +114,8 @@ fn model_lifecycle_ipc() {
         assert!(state.downloads_in_flight.lock().unwrap().is_empty());
 
         let transfer_dir = format!(".{}.transfer", crate::models::LAYA_MULTILINGUAL);
+        #[cfg(windows)]
+        std::fs::create_dir_all(root.join(crate::models::LAYA_MULTILINGUAL)).unwrap();
         for reserved in [
             transfer_dir.to_uppercase(),
             format!("{}.importing", crate::models::LAYA_MULTILINGUAL),
@@ -128,6 +130,33 @@ fn model_lifecycle_ipc() {
             json!({"modelFilename":crate::models::LAYA_MULTILINGUAL}),
         );
         assert!(!bundle.exists());
+        assert!(!root.join(crate::models::LAYA_MULTILINGUAL).exists());
+
+        // An interrupted download can have a retained prefix and no installation.
+        let filename = crate::models::MOONSHINE_TINY_STREAMING_EN;
+        let workspace = root.join(format!(".{filename}.transfer"));
+        std::fs::create_dir(&workspace).unwrap();
+        let prefix = workspace.join(format!("0-{}.part", "a".repeat(64)));
+        std::fs::write(&prefix, b"retained prefix").unwrap();
+        let listed_prefix = || {
+            let model = crate::models::list_models(app.handle())
+                .unwrap()
+                .into_iter()
+                .find(|m| m.filename == filename)
+                .unwrap();
+            (model.is_downloaded, model.has_partial_download)
+        };
+        assert_eq!(listed_prefix(), (false, true));
+        let held = std::fs::File::create(workspace.join("lock")).unwrap();
+        held.try_lock().unwrap();
+        assert!(crate::models::delete_model(app.handle(), filename).is_err());
+        assert_eq!(std::fs::read(&prefix).unwrap(), b"retained prefix");
+        drop(held);
+        invoke("delete_model_cmd", json!({"modelFilename": filename}));
+        assert!(!prefix.exists());
+        assert!(workspace.join("lock").is_file());
+        assert_eq!(listed_prefix(), (false, false));
+        assert!(crate::models::delete_model(app.handle(), filename).is_err());
 
         if std::env::var("AG_MODEL_CATALOG_SMOKE").as_deref() == Ok("1") {
             for filename in [

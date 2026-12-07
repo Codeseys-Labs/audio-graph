@@ -309,6 +309,8 @@ The llama.cpp actor owns its native model and persistent context. Its scheduler 
 
 Invoke `unload_local_model` with `{"slot":"llm"}` or use the no-argument `unload_llm_model` alias. An explicit unload waits for idle actor teardown, releases that resident's lease, and clears its automatic reload target. The `decision` slot tears down the native decision cache. The result is `unloaded`, `already_unloaded`, `busy` during loading or inference, or `unsupported` for a workload with no application-owned cache in this build. A new explicit load or session can request the model again.
 
+A successful unload also invalidates autoloads queued before it, including when the slot was already empty.
+
 ## 6. Managed model storage and verification
 
 On Windows the default write destination is `%LOCALAPPDATA%/<app identifier>/models`. The backend logs a warning when it detects the previous roaming folder. It resolves each model by name, preferring an existing local entry and otherwise reading the previous store. Both stores can be populated at once. Discovery leaves the original files in place. An explicit profile uses its own `app-data/models` directory. The separate session data override keeps its existing scope.
@@ -322,6 +324,8 @@ The download manifest records the exact byte count and SHA-256 for each managed 
 - The 24 Moonshine components were sized and hashed from the publisher's HTTPS endpoints. Silero was hashed from its pinned GitHub source. A publisher changing bytes behind an existing URL requires a reviewed manifest update. The catalog currently offers no runtime pack. [Publisher URLs and digests](../src-tauri/src/models/pins.json)
 
 Before opening a transfer, the installer checks free bytes on the destination volume for remaining payloads plus archive expansion. A model-scoped OS lock protects resumable partials and publication. Retries request the remaining byte range and validate the response boundaries. The complete SHA-256 covers the retained prefix and every new byte. Only verified files are renamed into place. Replacing a non-empty directory uses a recoverable rename pair. If the process exits between those renames, the next claim restores the previous installation.
+
+After an interrupted download, Settings offers Download to resume and Delete to discard the saved files. Confirming Delete removes the model and its saved transfer data. On a default Windows profile this includes any copy with the same filename in the legacy Roaming store. The filename lock prevents deletion during an active installation.
 
 ---
 
