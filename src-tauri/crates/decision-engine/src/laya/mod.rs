@@ -113,18 +113,8 @@ fn provider_builder(
             feature: provider.feature().unwrap_or("decision-laya"),
         });
     }
-    let library = std::env::var_os("ORT_DYLIB_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "{}onnxruntime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            ))
-        });
-    let _ = internal(ort::init_from(library))?
-        .with_telemetry(false)
-        .commit();
+    audio_graph_local_compute::LocalComputeRuntime::onnx()
+        .map_err(|error| DecisionError::RuntimeUnavailable(error.diagnostic()))?;
     let mut builder = internal(Session::builder())?;
     if let Some(n) = threads {
         builder = internal(builder.with_intra_threads(n))?;

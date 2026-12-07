@@ -14469,9 +14469,22 @@ fn local_runtime_probe_outcome(
                         ),
                         model_id,
                     }),
-                    Err(_) => Some(LocalRuntimeProbeOutcome::LoadFailed {
-                        model_id: Some(model_id),
-                    }),
+                    Err(_) => {
+                        // The outcome carries no reason, because a model error
+                        // names files on this machine. A library that cannot
+                        // be loaded has a reason without a path, and no
+                        // download fixes it: say so in the log.
+                        if let Err(error) = audio_graph_local_compute::LocalComputeRuntime::onnx() {
+                            log::warn!(
+                                "Clustering diarization probe: {error} ({}). Check \
+                                 ORT_DYLIB_PATH or the installed library, then restart.",
+                                error.diagnostic()
+                            );
+                        }
+                        Some(LocalRuntimeProbeOutcome::LoadFailed {
+                            model_id: Some(model_id),
+                        })
+                    }
                 }
             }
             #[cfg(not(feature = "diarization-clustering"))]
