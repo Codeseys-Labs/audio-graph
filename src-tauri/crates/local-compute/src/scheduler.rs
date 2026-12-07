@@ -169,7 +169,13 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn plan(&self, r: Request, usage: Usage, gpu: Option<VramBudget>, limit: u64) -> Result<Allocation, Error> {
+    fn plan(
+        &self,
+        r: Request,
+        usage: Usage,
+        gpu: Option<VramBudget>,
+        limit: u64,
+    ) -> Result<Allocation, Error> {
         let vad = r.priority == Priority::P0PinnedVad;
         let workers = usage.threads
             + r.threads.total()
@@ -177,7 +183,9 @@ impl Scheduler {
         if workers > self.workers || (vad && usage.vad) {
             return Err(Error::LocalResourceBusy);
         }
-        let free = gpu.map_or(0, |b| b.available_with_limit(usage.vram, usage.pending, limit));
+        let free = gpu.map_or(0, |b| {
+            b.available_with_limit(usage.vram, usage.pending, limit)
+        });
         let remaining = self.ram_limit.saturating_sub(usage.ram);
         // On shared memory moving weights between CPU and GPU saves no RAM.
         // If only the additional GPU context would exceed the host limit, a
@@ -304,7 +312,10 @@ impl LocalResourceScheduler {
 
     /// Reserve before allocating. Failed loads release their reservation on drop.
     pub fn admit(&self, request: Request) -> Result<ResidentLease, Error> {
-        let settings = crate::LocalComputeSettings { max_vram_fraction: 1.0, ..Default::default() };
+        let settings = crate::LocalComputeSettings {
+            max_vram_fraction: 1.0,
+            ..Default::default()
+        };
         self.admit_with_limits(request, self.0.probe.as_ref(), &settings)
     }
 
@@ -337,8 +348,11 @@ impl LocalResourceScheduler {
                 if !(0.0..=1.0).contains(&fraction) {
                     return 0;
                 }
-                ((b.total as f64 * f64::from(fraction)) as u64)
-                    .min(settings.vram_budget_mib.map_or(u64::MAX, |mib| mib.saturating_mul(crate::MIB)))
+                ((b.total as f64 * f64::from(fraction)) as u64).min(
+                    settings
+                        .vram_budget_mib
+                        .map_or(u64::MAX, |mib| mib.saturating_mul(crate::MIB)),
+                )
             });
             let plan = self.0.plan(request, usage, budget, limit);
             if let Some(index) =

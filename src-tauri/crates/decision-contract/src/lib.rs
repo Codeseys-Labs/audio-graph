@@ -259,8 +259,12 @@ impl From<DecisionError> for audio_graph_provider_contract::RuntimeDiagnostic {
                 (Code::Unsupported, false, Action::ChooseSupportedProvider)
             }
             DecisionError::Internal => (Code::Internal, false, Action::None),
-            DecisionError::LocalVramExhausted => (Code::LocalVramExhausted, true, Action::RetryAfterDelay),
-            DecisionError::LocalResourceBusy => (Code::LocalResourceBusy, true, Action::RetryAfterDelay),
+            DecisionError::LocalVramExhausted => {
+                (Code::LocalVramExhausted, true, Action::RetryAfterDelay)
+            }
+            DecisionError::LocalResourceBusy => {
+                (Code::LocalResourceBusy, true, Action::RetryAfterDelay)
+            }
             DecisionError::Cancelled => (Code::Cancelled, false, Action::None),
         };
         RuntimeErrorDiagnostic::new(code, retryable, action, context).into()
