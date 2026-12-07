@@ -366,6 +366,8 @@ pub struct AppState {
 
     /// Native LLM engine for entity extraction + chat.
     pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
+    /// Advanced under the engine lock when an explicit reload begins.
+    pub llm_load_generation: Arc<AtomicU64>,
 
     /// OpenAI-compatible API client (alternative to native LLM).
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
@@ -1159,6 +1161,7 @@ impl AppState {
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
             llm_engine,
+            llm_load_generation: Arc::default(),
             api_client,
             openrouter_client,
             mistralrs_engine,

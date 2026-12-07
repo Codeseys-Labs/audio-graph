@@ -39,6 +39,17 @@ const savedCredentialKeys = (): string[] =>
     .map(([, args]) => (args as { key: string }).key);
 
 const makeExistingSettings = (): AppSettings => ({
+  local_compute: {
+    backend: "direct_ml",
+    adapter_index: null,
+    preferred_adapter_id: null,
+    max_cpu_threads: 3,
+    performance_tier: "balanced",
+    max_vram_fraction: 0.75,
+    vram_budget_mib: null,
+    allow_cuda_pack: false,
+    per_workload_override: { llm: "cpu" },
+  },
   asr_provider: { type: "local_whisper" },
   whisper_model: "ggml-small.en.bin",
   llm_provider: { type: "local_llama" },
@@ -672,6 +683,9 @@ describe("ExpressSetup", () => {
       fireEvent.click(screen.getByRole("button", { name: /save setup/i }));
     });
 
+    expect(savedSettingsArg().local_compute).toEqual(
+      makeExistingSettings().local_compute,
+    );
     expect(savedSettingsArg().gemini).toEqual(makeExistingSettings().gemini);
     expect(savedCredentialKeys()).toEqual([
       "deepgram_api_key",

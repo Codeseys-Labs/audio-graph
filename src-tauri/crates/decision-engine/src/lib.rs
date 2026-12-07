@@ -29,27 +29,30 @@ pub enum ExecutionProvider {
     Cuda,
     DirectMl,
     CoreMl,
+    Metal,
 }
 
 impl ExecutionProvider {
     pub fn feature(self) -> Option<&'static str> {
         match self {
             Self::Cpu => None,
-            Self::Cuda => Some("cuda"),
-            Self::DirectMl => Some("vulkan"),
-            Self::CoreMl => Some("metal"),
+            Self::Metal => Some("gpu-metal"),
+            Self::Cuda => Some("gpu-cuda"),
+            Self::DirectMl => Some("gpu-directml"),
+            Self::CoreMl => Some("gpu-coreml"),
         }
     }
 
     pub fn is_compiled(self) -> bool {
         match self {
             Self::Cpu => true,
+            Self::Metal => cfg!(all(feature = "gpu-metal", target_os = "macos")),
             Self::Cuda => cfg!(all(
-                feature = "cuda",
+                feature = "gpu-cuda",
                 any(target_os = "windows", target_os = "linux")
             )),
-            Self::DirectMl => cfg!(all(feature = "vulkan", target_os = "windows")),
-            Self::CoreMl => cfg!(all(feature = "metal", target_os = "macos")),
+            Self::DirectMl => cfg!(all(feature = "gpu-directml", target_os = "windows")),
+            Self::CoreMl => cfg!(all(feature = "gpu-coreml", target_os = "macos")),
         }
     }
 }
@@ -59,6 +62,7 @@ pub struct EngineConfig {
     /// The existing model manager's get_models_dir(app), never a second cache.
     pub models_dir: PathBuf,
     pub execution_provider: ExecutionProvider,
+    pub cpu_threads: Option<usize>,
     pub allow_large_choice_sets: bool,
 }
 
@@ -67,6 +71,7 @@ impl EngineConfig {
         Self {
             models_dir,
             execution_provider: ExecutionProvider::Cpu,
+            cpu_threads: None,
             allow_large_choice_sets: false,
         }
     }

@@ -84,6 +84,7 @@ impl ShadowRuntime {
 
 #[derive(Clone)]
 pub(crate) struct ShadowWork {
+    pub local_compute: crate::settings::LocalComputeSettings,
     pub settings: DecisionRouteSettings,
     pub privacy: PrivacyMode,
     pub models_dir: PathBuf,
@@ -97,6 +98,7 @@ impl ShadowWork {
         }
         Some(Self {
             settings: settings.decision_routes.clone(),
+            local_compute: settings.local_compute.clone(),
             privacy: settings.privacy_mode,
             models_dir: crate::models::resolve_models_dir(app)
                 .inspect_err(|error| log::warn!("Skipping shadow evaluation: {error}"))
@@ -131,6 +133,7 @@ impl ShadowWork {
         let context = DispatchContext {
             session_id,
             settings: &self.settings,
+            local_compute: &self.local_compute,
             privacy: self.privacy,
             models_dir: &self.models_dir,
             schema_version: LIVE_ASSIST_SCHEMA_VERSION,

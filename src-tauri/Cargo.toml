@@ -6,7 +6,7 @@ authors = ["rsac contributors"]
 edition = "2024"
 
 [workspace]
-members = [".", "crates/ipc-contract", "crates/provider-registry", "crates/decision-contract", "crates/decision-engine", "crates/provider-contract", "crates/local-compute"]
+members = [".", "crates/ipc-contract", "crates/provider-registry", "crates/decision-contract", "crates/decision-engine", "crates/provider-contract", "crates/local-compute", "crates/gpu-apple", "crates/gpu-pc"]
 default-members = ["."]
 resolver = "3"
 
@@ -48,22 +48,21 @@ default = ["local-ml"]
 local-ml = ["asr-whisper", "llm-llama"]
 # Marker for the cloud-only build (no local ML). No deps of its own.
 cloud = []
-asr-whisper = ["dep:whisper-rs"]
-llm-llama = ["dep:llama-cpp-2"]
+asr-whisper = ["dep:whisper-rs", "whisper-rs/raw-api", "audio-graph-gpu-pc/whisper"]
+llm-llama = ["dep:llama-cpp-2", "audio-graph-gpu-pc/llama"]
 decision-laya = ["audio-graph-decision-engine/decision-laya"]
 decision-d3 = ["audio-graph-decision-engine/decision-d3"]
 decision-clef = ["audio-graph-decision-engine/decision-clef"]
-metal = ["audio-graph-decision-engine/metal"]
-cuda = [
-    "whisper-rs?/cuda",
-    "llama-cpp-2?/cuda",
-    "audio-graph-decision-engine/cuda",
-] # NVIDIA GPUs (requires CUDA Toolkit); applies only when local ML is enabled
-vulkan = [
-    "whisper-rs?/vulkan",
-    "llama-cpp-2?/vulkan",
-    "audio-graph-decision-engine/vulkan",
-] # Cross-vendor GPUs (requires Vulkan SDK); applies only when local ML is enabled
+gpu-metal = ["audio-graph-decision-engine/gpu-metal"] # ggml Metal is already enabled on macOS
+gpu-cuda = ["audio-graph-gpu-pc?/cuda", "parakeet-rs?/cuda", "audio-graph-decision-engine/gpu-cuda"]
+gpu-vulkan = ["audio-graph-gpu-pc?/vulkan", "audio-graph-decision-engine/gpu-vulkan"]
+gpu-directml = ["parakeet-rs?/directml", "audio-graph-decision-engine/gpu-directml"]
+gpu-coreml = ["parakeet-rs?/coreml", "audio-graph-decision-engine/gpu-coreml"]
+gpu-winml = ["audio-graph-decision-engine/gpu-winml"] # reserved until EP catalog integration
+# Deprecated aliases. Vulkan never enables DirectML. For ORT use gpu-directml/gpu-coreml.
+cuda = ["gpu-cuda"]
+vulkan = ["gpu-vulkan"]
+metal = ["gpu-metal"]
 # Streaming speaker diarization (Sortformer ONNX via parakeet-rs).
 diarization = ["dep:parakeet-rs"]
 # Streaming ASR via sherpa-onnx (Zipformer transducer).
@@ -213,6 +212,9 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = [
 # opted-in explicitly to link the Metal framework and compile the GPU kernels.
 whisper-rs = { version = "0.16.0", optional = true, features = ["metal"] }
 llama-cpp-2 = { version = "0.1.139", optional = true, features = ["metal"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+audio-graph-gpu-pc = { path = "crates/gpu-pc", optional = true }
 
 [dependencies]
 audio-graph-provider-registry = { path = "crates/provider-registry" }

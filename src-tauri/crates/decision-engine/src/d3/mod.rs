@@ -152,8 +152,8 @@ impl Loaded {
 
 /// FP32 wherever it is cheap; BF16 for the two larger sizes on CUDA (halves memory, about half the
 /// long-prompt time). candle's CPU matmul has no BF16 kernel, so CPU is always FP32.
-fn default_precision(checkpoint: &Checkpoint, provider: ExecutionProvider) -> Precision {
-    match (provider, checkpoint.id) {
+pub fn default_precision(checkpoint_id: &str, provider: ExecutionProvider) -> Precision {
+    match (provider, checkpoint_id) {
         (ExecutionProvider::Cuda, "d3-nano" | "d3-mini") => Precision::Bf16,
         _ => Precision::F32,
     }
@@ -163,8 +163,24 @@ pub struct D3Engine {
     checkpoint: &'static Checkpoint,
     directory: PathBuf,
     provider: ExecutionProvider,
+    workers: Option<Arc<rayon::ThreadPool>>,
     precision: Precision,
     model: Arc<Mutex<Option<Loaded>>>,
+}
+
+fn with_model<T: Send>(
+    model: &Mutex<Option<Loaded>>,
+    workers: Option<&rayon::ThreadPool>,
+    infer: impl FnOnce(&mut Option<Loaded>) -> Result<T, DecisionError> + Send,
+) -> Result<T, DecisionError> {
+    // Admit on the blocking caller. A worker helping nested Candle tasks must
+    // never pick up a second request that waits on the first request's lock.
+    let mut guard = model.lock().map_err(|_| DecisionError::Internal)?;
+    let slot = &mut *guard;
+    match workers {
+        Some(pool) => pool.install(move || infer(slot)),
+        None => infer(slot),
+    }
 }
 
 impl D3Engine {
@@ -174,8 +190,13 @@ impl D3Engine {
         checkpoint: &'static Checkpoint,
     ) -> Result<Self, DecisionError> {
         // candle has no DirectML/Vulkan backend: point at the GPU path that exists.
-        if matches!(config.execution_provider, ExecutionProvider::DirectMl) {
-            return Err(DecisionError::EngineUnavailable { feature: "cuda" });
+        if matches!(
+            config.execution_provider,
+            ExecutionProvider::DirectMl | ExecutionProvider::CoreMl
+        ) {
+            return Err(DecisionError::EngineUnavailable {
+                feature: "gpu-cuda or gpu-metal",
+            });
         }
         if !config.execution_provider.is_compiled() {
             return Err(DecisionError::EngineUnavailable {
@@ -185,8 +206,18 @@ impl D3Engine {
         Ok(Self {
             checkpoint,
             directory: config.models_dir.join(checkpoint.id),
+            workers: config
+                .cpu_threads
+                .map(|threads| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads.max(1))
+                        .build()
+                        .map(Arc::new)
+                        .map_err(|_| DecisionError::Internal)
+                })
+                .transpose()?,
             provider: config.execution_provider,
-            precision: default_precision(checkpoint, config.execution_provider),
+            precision: default_precision(checkpoint.id, config.execution_provider),
             model: Arc::new(Mutex::new(None)),
         })
     }
@@ -245,8 +276,8 @@ impl DecisionEngine for D3Engine {
         let model = Arc::clone(&self.model);
         let directory = self.directory.clone();
         let (provider, precision, checkpoint) = (self.provider, self.precision, self.checkpoint);
-        tokio::task::spawn_blocking(move || {
-            let mut slot = model.lock().map_err(|_| DecisionError::Internal)?;
+        let workers = self.workers.clone();
+        let infer = move |slot: &mut Option<Loaded>| {
             if slot.is_none() {
                 let device = qwen35::device_for(provider)?;
                 *slot = Some(Loaded::load(&directory, &device, precision)?);
@@ -274,9 +305,10 @@ impl DecisionEngine for D3Engine {
                 engine_id: checkpoint.id.to_owned(),
                 model: checkpoint.repo.to_owned(),
             })
-        })
-        .await
-        .map_err(|_| DecisionError::Internal)?
+        };
+        tokio::task::spawn_blocking(move || with_model(&model, workers.as_deref(), infer))
+            .await
+            .map_err(|_| DecisionError::Internal)?
     }
 }
 
@@ -284,6 +316,38 @@ impl DecisionEngine for D3Engine {
 mod tests {
     use super::*;
     use audio_graph_decision_contract::{DecisionState, Question};
+
+    #[test]
+    fn concurrent_inference_admits_nested_work_to_two_workers() {
+        use std::sync::{Barrier, mpsc};
+        use std::time::Duration;
+
+        let mut config = EngineConfig::new(PathBuf::from("absent-models"));
+        config.cpu_threads = Some(2);
+        let engine = Arc::new(D3Engine::load(&config, &CHECKPOINTS[0]).unwrap());
+        let start = Arc::new(Barrier::new(8));
+        let (done, results) = mpsc::channel();
+        for _ in 0..8 {
+            let (engine, start, done) = (engine.clone(), start.clone(), done.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                let result = with_model(&engine.model, engine.workers.as_deref(), |_| {
+                    assert_eq!(rayon::current_num_threads(), 2);
+                    let both_workers = Barrier::new(2);
+                    rayon::join(|| both_workers.wait(), || both_workers.wait());
+                    Ok(())
+                });
+                done.send(result).unwrap();
+            });
+        }
+        drop(done);
+        for _ in 0..8 {
+            results
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn invalid_questions_fail_before_loading_model_files() {
@@ -308,6 +372,18 @@ mod tests {
             engine.system_one(&request).await,
             Err(DecisionError::CardinalityLimit { question, limit: 255 }) if question == "too_many"
         ));
+    }
+
+    #[test]
+    fn cuda_default_precision_uses_bf16_for_nano_and_mini() {
+        assert_eq!(
+            default_precision("d3-nano", ExecutionProvider::Cuda),
+            Precision::Bf16
+        );
+        assert_eq!(
+            default_precision("d3-mini", ExecutionProvider::Cuda),
+            Precision::Bf16
+        );
     }
 
     #[test]

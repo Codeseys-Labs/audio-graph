@@ -1289,6 +1289,8 @@ impl Default for AgentAutoAnswerSettings {
 /// cross-cutting cloud-content-egress gate — see [`PrivacyMode`].
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub local_compute: LocalComputeSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_display_name: Option<String>,
     #[serde(default)]
@@ -1405,9 +1407,13 @@ fn default_whisper_model() -> String {
     configured_whisper_model().unwrap_or_else(|| FALLBACK_WHISPER_MODEL.to_string())
 }
 
+pub(crate) mod compute;
+pub use audio_graph_local_compute::LocalComputeSettings;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            local_compute: LocalComputeSettings::default(),
             self_display_name: None,
             asr_provider: AsrProvider::default(),
             whisper_model: default_whisper_model(),
@@ -2232,7 +2238,7 @@ where
 // Load / Save
 // ---------------------------------------------------------------------------
 
-pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
+pub fn load_settings_with_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> LoadedSettings {
     // In the read-only install mode the settings come from the install and
     // from nowhere else: the profile's own file is never read.
     if crate::storage_roots::read_install_mode() {
@@ -2245,7 +2251,6 @@ pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
         };
         return load_install_settings(&root.join("config.yaml"));
     }
-
     let config_path = match get_settings_path(app) {
         Ok(path) => path,
         Err(_) => {
@@ -2276,6 +2281,37 @@ pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
 
 pub fn load_settings(app: &tauri::AppHandle) -> AppSettings {
     load_settings_with_status(app).settings
+}
+
+/// Older clients and early setup screens may omit compute preferences.
+#[derive(serde::Deserialize)]
+pub struct SettingsSaveRequest {
+    local_compute: Option<LocalComputeSettings>,
+    #[serde(flatten)]
+    settings: AppSettings,
+}
+
+impl SettingsSaveRequest {
+    pub(crate) fn save<R: tauri::Runtime>(
+        self,
+        app: &tauri::AppHandle<R>,
+    ) -> Result<AppSettings, String> {
+        refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
+        let _guard = lock_settings_io();
+        let mut settings = self.settings;
+        settings.local_compute = match self.local_compute {
+            Some(compute) => compute,
+            None => {
+                let stored = load_settings_with_status(app);
+                if !stored.status.allows_automatic_writeback() {
+                    return Err("Could not read the stored compute preferences".into());
+                }
+                stored.settings.local_compute
+            }
+        };
+        save_settings_locked(app, &settings)?;
+        Ok(settings)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2522,6 +2558,32 @@ fn save_settings_locked_in<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn omitted_compute_preferences_survive_a_settings_save() {
+        crate::user_data::in_private_test_process(|| {
+            let app = tauri::test::mock_app();
+            let handle = app.handle();
+            let mut payload = serde_json::to_value(AppSettings::default()).unwrap();
+            let compute = LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            };
+            payload["local_compute"] = serde_json::to_value(&compute).unwrap();
+            let request: SettingsSaveRequest = serde_json::from_value(payload.clone()).unwrap();
+            request.save(handle).unwrap();
+
+            payload.as_object_mut().unwrap().remove("local_compute");
+            payload["speak_aloud"] = serde_json::json!(true);
+            let request: SettingsSaveRequest = serde_json::from_value(payload).unwrap();
+            request.save(handle).unwrap();
+            let loaded = load_settings_with_status(handle);
+            assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
+            assert_eq!(loaded.settings.local_compute, compute);
+            assert!(loaded.settings.speak_aloud);
+        });
+    }
 
     fn unique_tempdir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -3730,6 +3792,11 @@ mod tests {
     #[test]
     fn config_yaml_round_trips_redacted_settings() {
         let settings = AppSettings {
+            local_compute: LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            },
             demo_mode: Some(false),
             audio_settings: AudioSettings {
                 sample_rate: 44_100,
@@ -3742,6 +3809,7 @@ mod tests {
             .parse_config_yaml(&yaml)
             .expect("valid config.yaml");
 
+        assert_eq!(parsed.local_compute, settings.local_compute);
         assert_eq!(parsed.demo_mode, Some(false));
         assert_eq!(parsed.audio_settings.sample_rate, 44_100);
         assert_eq!(parsed.audio_settings.channels, 2);
@@ -3960,6 +4028,7 @@ mod tests {
             AppSettings::default().audio_settings.sample_rate
         );
         assert_eq!(parsed.diarization, DiarizationSettings::default());
+        assert_eq!(parsed.local_compute, LocalComputeSettings::default());
         assert!(!parsed.speak_aloud);
         assert!(!parsed.streaming_prefill);
         assert_eq!(parsed.demo_mode, None);

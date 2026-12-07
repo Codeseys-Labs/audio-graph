@@ -3666,6 +3666,8 @@ pub async fn start_transcribe(
     // Product enablement is the first content-route decision. Reading the
     // in-memory settings is passive; reject a persisted deferred route before
     // synchronizing clients or starting any content consumer.
+    // Capture before reading compute settings, even if preflight delays the autoload.
+    let autoload_generation = state.llm_load_generation.load(Ordering::Acquire);
     let settings = read_settings_for_session_content(state.inner(), "asr_session")?;
     enforce_transcribe_provider_start(&settings)?;
 
@@ -4020,6 +4022,7 @@ pub async fn start_transcribe(
             // `make_diarization_config` can consult the user's global
             // diarization policy instead of ignoring it entirely.
             let diarization_mode = settings.diarization.mode;
+            let local_compute = settings.local_compute.clone();
             let whisper_model = settings.whisper_model.clone();
             let llm_provider = settings.llm_provider.clone();
             let llm_allow_cloud_fallbacks = settings
@@ -4042,16 +4045,28 @@ pub async fn start_transcribe(
                 if engine_empty {
                     let models_dir_clone = models_dir.clone();
                     let llm_engine_clone = state.llm_engine.clone();
+                    let generation = state.llm_load_generation.clone();
+                    let compute = local_compute.clone();
                     let model_path = models_dir_clone.join(crate::models::LLM_MODEL_FILENAME);
                     if model_path.exists() {
                         log::info!("Auto-loading local LLM model for LocalLlama provider...");
                         let _ = std::thread::Builder::new()
                             .name("llm-autoload".to_string())
                             .spawn(move || {
-                                match crate::llm::LlmEngine::new(&model_path.to_string_lossy()) {
+                                match crate::llm::LlmEngine::with_compute(
+                                    &model_path.to_string_lossy(),
+                                    &compute,
+                                ) {
                                     Ok(engine) => {
-                                        if let Ok(mut guard) = llm_engine_clone.lock() {
-                                            *guard = Some(engine);
+                                        if let Ok(mut guard) = llm_engine_clone.lock()
+                                            && guard.is_none()
+                                            && install_llm_if_current(
+                                                &mut guard,
+                                                &generation,
+                                                autoload_generation,
+                                                engine,
+                                            )
+                                        {
                                             log::info!("Local LLM model auto-loaded successfully");
                                         }
                                     }
@@ -4079,6 +4094,7 @@ pub async fn start_transcribe(
                         is_transcribing,
                     };
                     let config = speech::SpeechConfig {
+                        local_compute,
                         models_dir,
                         llm_provider,
                         llm_allow_cloud_fallbacks,
@@ -8690,6 +8706,25 @@ pub fn get_model_status(app: tauri::AppHandle) -> AppResult<crate::models::Model
     Ok(crate::models::get_model_status(&app)?)
 }
 
+#[cfg(any(feature = "llm-llama", test))]
+fn begin_explicit_llm_load<T>(slot: &Mutex<Option<T>>, generation: &AtomicU64) -> AppResult<u64> {
+    let _guard = slot.lock().map_err(|e| e.to_string())?;
+    Ok(generation.fetch_add(1, Ordering::AcqRel) + 1)
+}
+
+fn install_llm_if_current<T>(
+    slot: &mut std::sync::MutexGuard<'_, Option<T>>,
+    generation: &AtomicU64,
+    expected: u64,
+    engine: T,
+) -> bool {
+    if generation.load(Ordering::Acquire) != expected {
+        return false;
+    }
+    **slot = Some(engine);
+    true
+}
+
 /// Load the native LLM model into memory (G2).
 ///
 /// Resolves the model path from the app data directory, then loads it on a
@@ -8721,16 +8756,27 @@ pub async fn load_llm_model(
             });
         }
 
+        let generation = begin_explicit_llm_load(&state.llm_engine, &state.llm_load_generation)?;
+        let compute = state
+            .app_settings
+            .read()
+            .map_err(|e| e.to_string())?
+            .local_compute
+            .clone();
         let path = model_path.clone();
         let engine = tokio::task::spawn_blocking(move || {
-            crate::llm::LlmEngine::new(&path.to_string_lossy())
+            crate::llm::LlmEngine::with_compute(&path.to_string_lossy(), &compute)
         })
         .await
         .map_err(|e| format!("Failed to spawn LLM loading task: {}", e))?
         .map_err(|e| format!("Failed to load LLM model: {}", e))?;
 
         let mut guard = state.llm_engine.lock().map_err(|e| e.to_string())?;
-        *guard = Some(engine);
+        if !install_llm_if_current(&mut guard, &state.llm_load_generation, generation, engine) {
+            return Err("LLM model load superseded by a newer request"
+                .to_string()
+                .into());
+        }
 
         Ok("LLM model loaded successfully".to_string())
     }
@@ -8799,12 +8845,12 @@ pub fn load_settings_cmd(
 #[tauri::command]
 pub fn save_settings_cmd<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    settings: crate::settings::AppSettings,
+    settings: crate::settings::SettingsSaveRequest,
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::credentials::LegacyCredentialError>> {
     // The shared writer refuses in the read-only install mode as well.
     crate::settings::refuse_write_in_read_install(crate::storage_roots::read_install_mode())?;
-    crate::settings::save_settings(&app, &settings)?;
+    let settings = settings.save(&app)?;
     apply_saved_settings(
         state.inner(),
         &settings,
@@ -16868,6 +16914,24 @@ mod tests {
     use tauri::Listener;
 
     #[test]
+    fn newer_explicit_llm_load_invalidates_an_older_autoload() {
+        let slot = std::sync::Mutex::new(None);
+        let generation = AtomicU64::new(0);
+        let autoload = generation.load(Ordering::Acquire);
+        let install = |ticket, engine| {
+            install_llm_if_current(&mut slot.lock().unwrap(), &generation, ticket, engine)
+        };
+        assert!(install(autoload, "initial"));
+        assert_eq!(slot.lock().unwrap().take(), Some("initial"));
+        let explicit = begin_explicit_llm_load(&slot, &generation).unwrap();
+        assert!(!install(autoload, "stale"));
+        assert!(slot.lock().unwrap().is_none());
+        assert!(install(explicit, "explicit"));
+        assert!(!install(autoload, "stale"));
+        assert_eq!(*slot.lock().unwrap(), Some("explicit"));
+    }
+
+    #[test]
     fn open_logs_dir_spawn_failure_returns_closed_code() {
         crate::user_data::in_private_test_process(|| {
             let missing = crate::logging::logs_dir().unwrap().join("missing-opener");
@@ -23741,7 +23805,8 @@ mod tests {
         assert!(state.api_client.lock().unwrap().is_some());
         let _capture = crate::test_log_capture::ThreadLogCapture::start();
         crate::credentials::with_partially_locked_keychain(Some("canary-cedar-old"), || {
-            let warning = save_settings_cmd(app.handle().clone(), settings, app.state())
+            let request = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+            let warning = save_settings_cmd(app.handle().clone(), request, app.state())
                 .unwrap()
                 .expect("nonfatal credential warning");
             crate::credentials::assert_closed(
@@ -39386,6 +39451,7 @@ mod tests {
             .decision_shadow
             .set_fixture_engine(Arc::new(DisagreeingEngine));
         let work = ShadowWork {
+            local_compute: Default::default(),
             settings: crate::settings::DecisionRouteSettings {
                 shadow_enabled: true,
                 live_assist_route_id: Some("route.decision.d3_edge".into()),

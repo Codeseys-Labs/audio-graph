@@ -237,7 +237,40 @@ pub struct ModelPin {
     pub precision: String,
 }
 impl DecisionRoute {
-    fn pin(&self, settings: &DecisionRouteSettings) -> ModelPin {
+    fn compute_profile(
+        &self,
+        settings: &crate::settings::LocalComputeSettings,
+    ) -> audio_graph_local_compute::ExecutionProfile {
+        use crate::settings::compute;
+        let backends = match self.engine {
+            EngineKind::NativeLaya if cfg!(feature = "decision-laya") => compute::ORT,
+            EngineKind::NativeD3 if cfg!(feature = "decision-d3") => compute::CANDLE,
+            _ => &[],
+        };
+        let mut profile = compute::profile(
+            settings,
+            audio_graph_local_compute::WorkloadKind::Decision,
+            backends,
+        );
+        use audio_graph_local_compute::ComputePrecision;
+        profile.precision = ComputePrecision::Fp32;
+        #[cfg(feature = "decision-d3")]
+        if self.engine == EngineKind::NativeD3
+            && profile.resolved_backend == audio_graph_local_compute::ComputeBackend::Cuda
+            && audio_graph_decision_engine::d3::default_precision(
+                self.engine_id,
+                audio_graph_decision_engine::ExecutionProvider::Cuda,
+            ) == audio_graph_decision_engine::d3::Precision::Bf16
+        {
+            profile.precision = ComputePrecision::Bf16;
+        }
+        profile
+    }
+    fn pin(
+        &self,
+        settings: &DecisionRouteSettings,
+        compute: &crate::settings::LocalComputeSettings,
+    ) -> ModelPin {
         let requested = if self.engine == EngineKind::LocalHttp {
             settings
                 .local_http_model
@@ -253,7 +286,10 @@ impl DecisionRoute {
             revision: None,
             components: Vec::new(),
             precision: if self.engine.native() {
-                "fp32"
+                match self.compute_profile(compute).precision {
+                    audio_graph_local_compute::ComputePrecision::Bf16 => "bf16",
+                    _ => "fp32",
+                }
             } else {
                 "vendor"
             }
@@ -519,6 +555,7 @@ impl From<StoredDecisionRecord> for DecisionRecord {
 }
 
 struct CachedNativeEngine {
+    profile: audio_graph_local_compute::ExecutionProfile,
     route_id: &'static str,
     models_dir: PathBuf,
     engine: Arc<dyn DecisionEngine>,
@@ -539,28 +576,44 @@ impl EngineCache {
         &self,
         authorized: &AuthorizedDecisionRoute,
         models_dir: &Path,
+        settings: &crate::settings::LocalComputeSettings,
     ) -> Result<Arc<dyn DecisionEngine>, audio_graph_decision_contract::DecisionError> {
         #[cfg(test)]
         if let Some(engine) = self.fixture.lock().unwrap().clone() {
             return Ok(engine);
         }
+        use audio_graph_decision_engine::ExecutionProvider;
+        use audio_graph_local_compute::ComputeBackend;
+        let profile = authorized.route.compute_profile(settings);
         let mut cached = self
             .cached
             .lock()
             .map_err(|_| audio_graph_decision_contract::DecisionError::Internal)?;
-        if let Some(slot) = cached
-            .as_ref()
-            .filter(|slot| slot.route_id == authorized.route.id && slot.models_dir == models_dir)
-        {
+        if let Some(slot) = cached.as_ref().filter(|slot| {
+            slot.route_id == authorized.route.id
+                && slot.models_dir == models_dir
+                && slot.profile == profile
+        }) {
             return Ok(slot.engine.clone());
         }
-        let config = audio_graph_decision_engine::EngineConfig::new(models_dir.to_path_buf());
+        crate::settings::compute::log_placement(&profile);
+        let mut config = audio_graph_decision_engine::EngineConfig::new(models_dir.to_path_buf());
+        config.execution_provider = match profile.resolved_backend {
+            ComputeBackend::Cpu => ExecutionProvider::Cpu,
+            ComputeBackend::Cuda => ExecutionProvider::Cuda,
+            ComputeBackend::Metal => ExecutionProvider::Metal,
+            ComputeBackend::DirectMl => ExecutionProvider::DirectMl,
+            ComputeBackend::CoreMl => ExecutionProvider::CoreMl,
+            _ => return Err(audio_graph_decision_contract::DecisionError::Internal),
+        };
+        config.cpu_threads = Some(usize::from(profile.cpu_threads));
         #[cfg_attr(not(feature = "decision-d3"), allow(unused_mut))]
         let mut registry = audio_graph_decision_engine::EngineRegistry::default();
         #[cfg(feature = "decision-d3")]
         audio_graph_decision_engine::d3::register(&mut registry);
         let engine = registry.create(authorized.route.engine_id, &config)?;
         *cached = Some(CachedNativeEngine {
+            profile,
             route_id: authorized.route.id,
             models_dir: models_dir.to_path_buf(),
             engine: engine.clone(),
@@ -572,6 +625,7 @@ impl EngineCache {
 pub struct DispatchContext<'a> {
     pub session_id: &'a str,
     pub settings: &'a DecisionRouteSettings,
+    pub local_compute: &'a crate::settings::LocalComputeSettings,
     pub privacy: PrivacyMode,
     pub models_dir: &'a Path,
     pub schema_version: u32,
@@ -646,7 +700,7 @@ fn records(
     let call_id = uuid::Uuid::new_v4().to_string();
     // The digest is of the pin as configured, which calibrations are keyed
     // on. The records store it as `stored_pin` gives it.
-    let pin = route.map(|route| route.pin(context.settings));
+    let pin = route.map(|route| route.pin(context.settings, context.local_compute));
     let pin_digest = pin.as_ref().map(digest_pin);
     let pin = route
         .zip(pin)
@@ -813,7 +867,9 @@ pub async fn dispatch(
         }
     };
     let engine = if authorized.route.engine.native() {
-        context.engines.native(&authorized, context.models_dir)
+        context
+            .engines
+            .native(&authorized, context.models_dir, context.local_compute)
     } else {
         authorized
             .route

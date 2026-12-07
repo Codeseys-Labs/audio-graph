@@ -49,11 +49,11 @@ fn clef_flash_matches_the_reference() {
     };
     let (device, dtype, field) = match ep.as_deref() {
         None | Some("cpu") => (Device::Cpu, DType::F32, "fp32"),
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         Some("cuda") => (Device::new_cuda(0).unwrap(), DType::BF16, "official"),
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         Some("cuda-f32") => (Device::new_cuda(0).unwrap(), DType::F32, "fp32"),
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux"))))]
         Some(ep @ ("cuda" | "cuda-f32")) => {
             panic!("AUDIOGRAPH_CLEF_EP={ep} needs a build with --features cuda")
         }

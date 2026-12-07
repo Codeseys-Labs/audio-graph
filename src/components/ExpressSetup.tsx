@@ -658,6 +658,7 @@ function ExpressSetup({
           : (settings?.speak_aloud ?? false);
 
       const nextSettings: AppSettings = {
+        local_compute: settings?.local_compute,
         asr_provider: asrProvider,
         whisper_model: settings?.whisper_model ?? "ggml-small.en.bin",
         llm_provider: llmProvider,

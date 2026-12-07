@@ -60,7 +60,7 @@ pub fn prepare(
 ) -> Result<Prepared> {
     match qkv.device() {
         Device::Cpu => cpu::prepare(qkv, a, b, w, dims),
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         Device::Cuda(_) => cuda::prepare(qkv, a, b, w, dims),
         #[allow(unreachable_patterns)]
         _ => generic::prepare(qkv, a, b, w, dims),
@@ -71,7 +71,7 @@ pub fn prepare(
 pub fn recurrence(p: &Prepared) -> Result<Tensor> {
     match p.qk.device() {
         Device::Cpu => cpu::recurrence(p),
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         Device::Cuda(_) => cuda::recurrence(p),
         // No native kernel yet (Metal: audio-graph-377a): run the scan on the host and copy back.
         #[allow(unreachable_patterns)]
@@ -91,7 +91,7 @@ pub fn recurrence(p: &Prepared) -> Result<Tensor> {
 pub fn gated_norm(core: &Tensor, z: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     match core.device() {
         Device::Cpu => cpu::gated_norm(core, z, weight, eps),
-        #[cfg(feature = "cuda")]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         Device::Cuda(_) => cuda::gated_norm(core, z, weight, eps),
         #[allow(unreachable_patterns)]
         _ => generic::gated_norm(core, z, weight, eps),
@@ -339,7 +339,7 @@ mod cpu {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
 mod cuda {
     use super::{Dims, PrepWeights, Prepared};
     use candle_core::cuda::cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
@@ -848,7 +848,7 @@ mod tests {
     }
 
     /// The CUDA kernels against the CPU kernels on the same inputs (dk 128 as in every d3 size).
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
     #[test]
     fn cuda_kernels_match_cpu() -> Result<()> {
         let dims = Dims {

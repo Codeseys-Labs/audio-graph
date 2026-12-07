@@ -232,13 +232,21 @@ impl LlmEngine {
     /// Blocks until the thread has loaded the model + created the persistent
     /// context, so load failures surface synchronously (as before).
     pub fn new(model_path: &str) -> Result<Self, String> {
+        Self::with_compute(model_path, &Default::default())
+    }
+
+    pub fn with_compute(
+        model_path: &str,
+        settings: &crate::settings::LocalComputeSettings,
+    ) -> Result<Self, String> {
+        let settings = settings.clone();
         let (tx, rx) = channel::<EngineReq>();
         let (ready_tx, ready_rx) = sync_channel::<Result<(), RuntimeDiagnostic>>(1);
         let path = model_path.to_string();
 
         std::thread::Builder::new()
             .name("llm-engine".to_string())
-            .spawn(move || engine_loop(&path, rx, ready_tx))
+            .spawn(move || engine_loop(&path, &settings, rx, ready_tx))
             .map_err(|_| engine_failure(Code::Internal).to_string())?;
 
         // Wait for the actor to report model-load + context-creation status.
@@ -455,6 +463,7 @@ fn global_backend() -> Result<&'static LlamaBackend, RuntimeDiagnostic> {
 #[cfg(feature = "llm-llama")]
 fn engine_loop(
     model_path: &str,
+    settings: &crate::settings::LocalComputeSettings,
     rx: Receiver<EngineReq>,
     ready: SyncSender<Result<(), RuntimeDiagnostic>>,
 ) {
@@ -474,8 +483,25 @@ fn engine_loop(
         return;
     }
 
+    use audio_graph_local_compute::{GpuLayerBudget, WorkloadKind};
+    use llama_cpp_2::LlamaBackendDeviceType::{Gpu, IntegratedGpu};
+    let devices = llama_cpp_2::list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|d| matches!(d.device_type, Gpu | IntegratedGpu))
+        .map(|d| (d.index, d.backend));
+    let (profile, device) =
+        crate::settings::compute::ggml_profile(settings, WorkloadKind::Llm, devices);
+    let layers = match profile.n_gpu_layers {
+        GpuLayerBudget::All => i32::MAX as u32,
+        GpuLayerBudget::Partial(n) => n,
+        GpuLayerBudget::None => 0,
+    };
     let model = match load_redacted(|| {
-        LlamaModel::load_from_file(backend, model_path, &LlamaModelParams::default()).ok()
+        let params = LlamaModelParams::default()
+            .with_n_gpu_layers(layers)
+            .with_devices(device.as_slice())
+            .ok()?;
+        LlamaModel::load_from_file(backend, model_path, &params).ok()
     }) {
         Ok(m) => m,
         Err(diagnostic) => {
@@ -484,7 +510,10 @@ fn engine_loop(
         }
     };
 
-    let ctx_params = LlamaContextParams::default().with_n_ctx(Some(NonZeroU32::new(2048).unwrap()));
+    let ctx_params = LlamaContextParams::default()
+        .with_n_threads(i32::from(profile.cpu_threads))
+        .with_n_threads_batch(i32::from(profile.cpu_threads))
+        .with_n_ctx(Some(NonZeroU32::new(2048).unwrap()));
     let mut ctx = match model.new_context(backend, ctx_params) {
         Ok(c) => c,
         Err(_) => {
@@ -1056,7 +1085,13 @@ pub struct LlmEngine;
 
 #[cfg(not(feature = "llm-llama"))]
 impl LlmEngine {
-    pub fn new(_model_path: &str) -> Result<Self, String> {
+    pub fn new(model_path: &str) -> Result<Self, String> {
+        Self::with_compute(model_path, &Default::default())
+    }
+    pub fn with_compute(
+        _model_path: &str,
+        _settings: &crate::settings::LocalComputeSettings,
+    ) -> Result<Self, String> {
         Err(engine_failure(Code::Unsupported).to_string())
     }
     pub fn is_loaded(&self) -> bool {

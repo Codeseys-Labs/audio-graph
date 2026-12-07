@@ -7058,6 +7058,35 @@ pub(crate) fn run_moonshine_speech_processor_with_worker<A: MoonshineStreamingAd
 // ASR + Processing worker (runs on dedicated thread)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "asr-whisper")]
+fn whisper_devices() -> Vec<(usize, String)> {
+    use whisper_rs::whisper_rs_sys as sys;
+    // SAFETY: ggml owns the process-lifetime backend registry and its C strings.
+    // Use the same GPU-only ordinal as whisper_backend_init_gpu in whisper.cpp.
+    unsafe {
+        (0..sys::ggml_backend_dev_count())
+            .map(|i| sys::ggml_backend_dev_get(i))
+            .filter(|&d| {
+                matches!(
+                    sys::ggml_backend_dev_type(d),
+                    sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU
+                        | sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+                )
+            })
+            .enumerate()
+            .map(|(i, d)| {
+                let name = sys::ggml_backend_reg_name(sys::ggml_backend_dev_backend_reg(d));
+                (
+                    i,
+                    std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
 /// ASR worker thread: receives accumulated segments, runs Whisper transcription,
 /// diarization, stores results, emits events, and fires off extraction as
 /// fire-and-forget tasks to avoid blocking the processing loop.
@@ -7068,29 +7097,37 @@ fn run_asr_worker(
     shared: SpeechShared,
     config: SpeechConfig,
     model_path_str: String,
-    asr_config: AsrConfig,
+    mut asr_config: AsrConfig,
 ) {
     use whisper_rs::{WhisperContext, WhisperContextParameters};
 
     // ── Load Whisper model on this thread ────────────────────────────────
-    let ctx =
-        match WhisperContext::new_with_params(&model_path_str, WhisperContextParameters::default())
-        {
-            Ok(ctx) => {
-                log::info!("ASR worker: Whisper model loaded");
-                ctx
-            }
-            Err(_) => {
-                let diagnostic = RuntimeErrorDiagnostic::invalid_configuration(
-                    RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
-                        .with_transport(RuntimeTransport::Native),
-                )
-                .into();
-                log::error!("ASR worker: Whisper model load failed diagnostic={diagnostic}");
-                set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
-                return;
-            }
-        };
+    let (profile, device) = crate::settings::compute::ggml_profile(
+        &config.local_compute,
+        audio_graph_local_compute::WorkloadKind::SttLive,
+        whisper_devices(),
+    );
+    let mut params = WhisperContextParameters::default();
+    params
+        .use_gpu(device.is_some())
+        .gpu_device(device.unwrap_or(0) as i32);
+    asr_config.n_threads = i32::from(profile.cpu_threads);
+    let ctx = match WhisperContext::new_with_params(&model_path_str, params) {
+        Ok(ctx) => {
+            log::info!("ASR worker: Whisper model loaded");
+            ctx
+        }
+        Err(_) => {
+            let diagnostic = RuntimeErrorDiagnostic::invalid_configuration(
+                RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
+                    .with_transport(RuntimeTransport::Native),
+            )
+            .into();
+            log::error!("ASR worker: Whisper model load failed diagnostic={diagnostic}");
+            set_asr_status(&shared.pipeline_status, StageStatus::Error { diagnostic });
+            return;
+        }
+    };
 
     let mut whisper_state = match ctx.create_state() {
         Ok(s) => s,
@@ -7116,7 +7153,8 @@ fn run_asr_worker(
     let mut clustering = SourceClustering::new(&shared, &diarization_config);
 
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(diarization_config, dummy_diar_tx);
+    let mut diarization_worker =
+        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
 
     let mut asr_count: u64 = 0;
     let mut diarization_count: u64 = 0;
@@ -7387,7 +7425,8 @@ pub(crate) fn run_speech_processor_diarization_only(
     // Same dummy-channel pattern as in `run_speech_processor` — see M2
     // comment there for rationale.
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(diarization_config, dummy_diar_tx);
+    let mut diarization_worker =
+        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
 
     let mut count: u64 = 0;
     let extraction_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -7813,7 +7852,8 @@ fn run_cloud_asr_worker(
         make_diarization_config(&config.models_dir, config.diarization_mode);
     apply_diarization_degradation(&shared.pipeline_status, diarization_degradation);
     let (dummy_diar_tx, _dummy_diar_rx) = crossbeam_channel::unbounded::<DiarizedTranscript>();
-    let mut diarization_worker = DiarizationWorker::new(diarization_config, dummy_diar_tx);
+    let mut diarization_worker =
+        DiarizationWorker::with_compute(diarization_config, dummy_diar_tx, &config.local_compute);
 
     let mut asr_count: u64 = 0;
     let mut diarization_count: u64 = 0;
@@ -13034,6 +13074,7 @@ mod tests_status {
         app.decision_shadow
             .set_fixture_engine(Arc::new(DisagreeingEngine));
         let work = ShadowWork {
+            local_compute: Default::default(),
             settings: crate::settings::DecisionRouteSettings {
                 shadow_enabled: true,
                 live_assist_route_id: Some("route.decision.d3_edge".into()),
@@ -13121,6 +13162,7 @@ mod tests_status {
 
     fn moonshine_speech_config(models_dir: PathBuf) -> SpeechConfig {
         SpeechConfig {
+            local_compute: Default::default(),
             models_dir,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
@@ -18157,6 +18199,7 @@ mod tests_status {
                 },
                 moonshine_shared_for_app(&app, super::shared_test_app_handle()),
                 SpeechConfig {
+                    local_compute: Default::default(),
                     models_dir: crate::storage_roots::test_root::process_root().join("models"),
                     llm_provider: LlmProvider::default(),
                     llm_allow_cloud_fallbacks: false,
@@ -18268,6 +18311,7 @@ mod tests_status {
             },
             moonshine_shared_for_app(&app, super::shared_test_app_handle()),
             SpeechConfig {
+                local_compute: Default::default(),
                 models_dir: dir.clone(),
                 llm_provider: LlmProvider::default(),
                 llm_allow_cloud_fallbacks: false,

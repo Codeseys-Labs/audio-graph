@@ -18,10 +18,11 @@ use candle_core::Device;
 pub fn device_for(provider: ExecutionProvider) -> Result<Device, DecisionError> {
     match provider {
         ExecutionProvider::Cpu => Ok(Device::Cpu),
-        #[cfg(all(feature = "cuda", any(target_os = "windows", target_os = "linux")))]
+        #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
         ExecutionProvider::Cuda => {
-            let device = Device::new_cuda(0)
-                .map_err(|_| DecisionError::EngineUnavailable { feature: "cuda" })?;
+            let device = Device::new_cuda(0).map_err(|_| DecisionError::EngineUnavailable {
+                feature: "gpu-cuda",
+            })?;
             // One stream and no cross-stream sharing: candle's per-tensor event tracking is pure overhead.
             // SAFETY: every tensor of the engines lives on this device's single stream.
             unsafe {
@@ -32,11 +33,15 @@ pub fn device_for(provider: ExecutionProvider) -> Result<Device, DecisionError> 
             };
             Ok(device)
         }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        ExecutionProvider::CoreMl => {
-            Device::new_metal(0).map_err(|_| DecisionError::EngineUnavailable { feature: "metal" })
+        #[cfg(all(feature = "gpu-metal", target_os = "macos"))]
+        ExecutionProvider::Metal => {
+            Device::new_metal(0).map_err(|_| DecisionError::EngineUnavailable {
+                feature: "gpu-metal",
+            })
         }
         #[allow(unreachable_patterns)]
-        _ => Err(DecisionError::EngineUnavailable { feature: "cuda" }),
+        _ => Err(DecisionError::EngineUnavailable {
+            feature: provider.feature().unwrap_or("candle"),
+        }),
     }
 }
