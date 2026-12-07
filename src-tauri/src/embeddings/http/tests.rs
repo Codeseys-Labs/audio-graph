@@ -301,7 +301,7 @@ async fn invalid_bearer_records_no_transfer() {
 }
 
 #[tokio::test]
-async fn refused_connection_records_attempted_source_classes() {
+async fn connection_to_a_non_listening_port_records_attempted_source_classes() {
     // Keep the port bound without listening, so another test cannot claim it.
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -317,11 +317,14 @@ async fn refused_connection_records_attempted_source_classes() {
         )
         .await
         .err()
-        .expect("closed port must fail");
+        .expect("connection to a non-listening port must fail");
     assert_eq!(err.receipt.data_classes, vec![DataClass::TranscriptText]);
-    assert_eq!(
-        err.receipt.terminal_diagnostic,
-        Some(failure(RuntimeErrorCode::NetworkUnreachable))
+    // The connection can be refused or time out, depending on the host.
+    let diagnostic = err.receipt.terminal_diagnostic;
+    assert!(
+        diagnostic == Some(failure(RuntimeErrorCode::NetworkUnreachable))
+            || diagnostic == Some(failure(RuntimeErrorCode::Timeout)),
+        "unexpected transport diagnostic: {diagnostic:?}"
     );
 }
 
