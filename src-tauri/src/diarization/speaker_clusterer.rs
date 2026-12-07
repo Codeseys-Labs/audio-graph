@@ -285,6 +285,16 @@ fn laplacian(order: &[Vec<usize>], p: usize) -> DMatrix<f64> {
     lap
 }
 
+fn spectral_embedding_rows(
+    eigenvectors: &DMatrix<f64>,
+    columns: &[usize],
+    k: usize,
+) -> Vec<Vec<f64>> {
+    (0..eigenvectors.nrows())
+        .map(|i| columns[..k].iter().map(|&j| eigenvectors[(i, j)]).collect())
+        .collect()
+}
+
 fn spectral(x: &[Vec<f64>], min: usize, max: usize) -> Vec<usize> {
     let n = x.len();
     // Match the benchmark's deterministic, uniformly spaced NME subsample.
@@ -343,19 +353,9 @@ fn spectral(x: &[Vec<f64>], min: usize, max: usize) -> Vec<usize> {
             .total_cmp(&eigen.eigenvalues[b])
             .then(a.cmp(&b))
     });
-    let rows: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row: Vec<_> = columns[..k]
-                .iter()
-                .map(|&j| eigen.eigenvectors[(i, j)])
-                .collect();
-            let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if norm > 0.0 {
-                row.iter_mut().for_each(|v| *v /= norm);
-            }
-            row
-        })
-        .collect();
+    // Park et al. (2019) NME-SC passes the lowest-k unnormalized Laplacian
+    // eigenvectors directly to k-means without per-row L2 normalization.
+    let rows = spectral_embedding_rows(&eigen.eigenvectors, &columns, k);
     kmeans(&rows, k)
 }
 
@@ -642,5 +642,15 @@ mod tests {
             );
             assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn spectral_rows_preserve_raw_eigenvector_scale() {
+        // Two points on the same ray with different magnitudes must remain
+        // distinct in raw eigenvector coordinates; per-row L2 normalization
+        // would collapse both to [1.0, 0.0].
+        let eigenvectors = DMatrix::from_row_slice(3, 2, &[1.0, 0.0, 4.0, 0.0, 0.0, 2.0]);
+        let rows = spectral_embedding_rows(&eigenvectors, &[0, 1], 2);
+        assert_eq!(rows, vec![vec![1.0, 0.0], vec![4.0, 0.0], vec![0.0, 2.0]]);
     }
 }

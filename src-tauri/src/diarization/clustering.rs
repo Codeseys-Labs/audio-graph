@@ -168,6 +168,10 @@ mod imp {
                     ..Default::default()
                 },
                 embedding: embedding.clone(),
+                // Keep per-tile speaker activity unsmoothed so Sherpa's default
+                // 0.5 s gap fill cannot bridge over a brief solo turn by another
+                // speaker and erase its exclusive embedding or invent overlap.
+                min_duration_off: 0.0,
                 ..Default::default()
             })
             .ok_or_else(|| "failed to create pyannote segmentation model".to_string())?;
