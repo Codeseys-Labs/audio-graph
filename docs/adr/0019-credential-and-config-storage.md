@@ -253,6 +253,12 @@ Negative:
    - serialized settings must remain free of inline credential values and
      credential-bearing fields; secrets stay in the credential backend.
 
+   Issue #721 moves runtime YAML I/O to `serde-saphyr`. The fixture tests
+   continue to cover the persisted settings schema and redaction. Typed reads
+   retain strict booleans and treat merge keys as ordinary keys. Empty records
+   and explicit null roots retain their distinct load outcomes. Parse errors
+   exposed by settings and legacy credentials contain no source snippets.
+
    `config-rs` is useful if app settings later need layered defaults,
    environment overrides, or richer provenance, but it is not a drop-in
    replacement for user settings writeback because it reads and merges sources

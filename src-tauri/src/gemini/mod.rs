@@ -48,6 +48,7 @@
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+#[cfg(feature = "provider-vertex")]
 use gcp_auth::TokenProvider;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -277,6 +278,11 @@ pub(crate) fn invalid_configuration_error() -> crate::error::AppError {
 pub(crate) fn validate_auth_configuration(
     auth: &crate::settings::GeminiAuthMode,
 ) -> Result<(), crate::error::AppError> {
+    if !cfg!(feature = "provider-vertex")
+        && matches!(auth, crate::settings::GeminiAuthMode::VertexAI { .. })
+    {
+        return Err(vertex_unsupported().into());
+    }
     let blank = match auth {
         crate::settings::GeminiAuthMode::ApiKey { api_key } => api_key.trim().is_empty(),
         crate::settings::GeminiAuthMode::VertexAI {
@@ -290,6 +296,16 @@ pub(crate) fn validate_auth_configuration(
     } else {
         Ok(())
     }
+}
+
+fn vertex_unsupported() -> RuntimeDiagnostic {
+    RuntimeErrorDiagnostic::new(
+        RuntimeErrorCode::Unsupported,
+        false,
+        RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+        realtime_context(),
+    )
+    .into()
 }
 
 /// Map the FSM's coarse [`crate::converse::TurnErrorCategory`] onto the
@@ -1396,6 +1412,7 @@ impl GeminiConnectError {
 
     /// `Auth` failure caused by local credential configuration (unreadable
     /// service-account file, no application default credentials).
+    #[cfg(any(test, feature = "provider-vertex"))]
     fn auth_configuration() -> Self {
         Self {
             category: GeminiErrorCategory::Auth,
@@ -1423,6 +1440,7 @@ impl GeminiConnectError {
     /// `credential_rejected`. A transport-level error is a `Network`
     /// failure; anything else keeps the terminal `Auth` session-end category
     /// with the generic closed `internal` diagnostic.
+    #[cfg(feature = "provider-vertex")]
     fn from_gcp_token_error(err: &gcp_auth::Error) -> Self {
         match err {
             gcp_auth::Error::Http(..) => Self::new(GeminiErrorCategory::Network),
@@ -1488,6 +1506,7 @@ fn gemini_api_key_connect_headers(
 /// The auth/content header pairs the VertexAI branch of [`open_ws`] layers
 /// onto the upgrade request. Same test-seam rationale as
 /// [`gemini_api_key_connect_headers`].
+#[cfg(any(test, feature = "provider-vertex"))]
 fn gemini_vertex_connect_headers(
     bearer_token: &str,
 ) -> Result<
@@ -1549,6 +1568,7 @@ async fn connect_gemini_ws(
 /// or a service-account file), not from the app's store. The read-only install
 /// mode takes credentials through its own reader only, so it refuses the
 /// Vertex route before any credential is looked for.
+#[cfg(any(test, feature = "provider-vertex"))]
 fn vertex_allowed(read_install: bool) -> Result<(), GeminiConnectError> {
     if read_install {
         Err(GeminiConnectError::auth_configuration())
@@ -1588,6 +1608,14 @@ async fn open_ws(
             let headers = gemini_api_key_connect_headers(api_key)?;
             connect_gemini_ws(url_str, headers).await?
         }
+        #[cfg(not(feature = "provider-vertex"))]
+        crate::settings::GeminiAuthMode::VertexAI { .. } => {
+            return Err(GeminiConnectError {
+                category: GeminiErrorCategory::Unknown,
+                diagnostic: vertex_unsupported(),
+            });
+        }
+        #[cfg(feature = "provider-vertex")]
         crate::settings::GeminiAuthMode::VertexAI {
             project_id,
             location,
@@ -3364,18 +3392,34 @@ mod tests {
         );
         let result = config.open();
         assert!(result.is_err());
-        // Issue #145: same closed `invalid_configuration` diagnostic.
-        assert!(matches!(
-            result.err().expect("invalid configuration"),
-            crate::error::AppError::RuntimeDiagnostic(
-                audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
-                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
-                        code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::InvalidConfiguration,
-                        ..
-                    }
+        let err = result.err().expect("expected vertex config error");
+        if cfg!(feature = "provider-vertex") {
+            // Issue #145: same closed `invalid_configuration` diagnostic.
+            assert!(matches!(
+                err,
+                crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::InvalidConfiguration,
+                            ..
+                        }
+                    )
                 )
-            )
-        ));
+            ));
+        } else {
+            assert!(matches!(
+                err,
+                crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::Unsupported,
+                            recovery_action: audio_graph_ipc_contract::runtime_diagnostic::RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+                            ..
+                        }
+                    )
+                )
+            ));
+        }
     }
 
     /// The shared local guard the IPC commands also call: blank (including
@@ -3403,15 +3447,37 @@ mod tests {
             location: location.into(),
             service_account_path: None,
         };
+        let unsupported_vertex = |auth: Mode| {
+            matches!(
+                validate_auth_configuration(&auth),
+                Err(crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code:
+                                audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::Unsupported,
+                            recovery_action:
+                                audio_graph_ipc_contract::runtime_diagnostic::RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+                            ..
+                        }
+                    )
+                ))
+            )
+        };
         assert!(invalid(Mode::ApiKey {
             api_key: "   ".into()
         }));
-        assert!(invalid(vertex("  ", "us-central1")));
-        assert!(invalid(vertex("project", "\t")));
         assert!(!invalid(Mode::ApiKey {
             api_key: "key".into()
         }));
-        assert!(validate_auth_configuration(&vertex("project", "us-central1")).is_ok());
+        if cfg!(feature = "provider-vertex") {
+            assert!(invalid(vertex("  ", "us-central1")));
+            assert!(invalid(vertex("project", "\t")));
+            assert!(validate_auth_configuration(&vertex("project", "us-central1")).is_ok());
+        } else {
+            assert!(unsupported_vertex(vertex("  ", "us-central1")));
+            assert!(unsupported_vertex(vertex("project", "\t")));
+            assert!(unsupported_vertex(vertex("project", "us-central1")));
+        }
     }
 
     /// The Vertex route is refused in the read-only install mode with the
@@ -4272,6 +4338,7 @@ mod tests {
     /// because the SDK does not structurally distinguish a rejected
     /// credential from any other non-success token response.
     #[test]
+    #[cfg(feature = "provider-vertex")]
     fn vertex_token_failures_never_claim_credential_rejection() {
         use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode as Code;
         for err in [

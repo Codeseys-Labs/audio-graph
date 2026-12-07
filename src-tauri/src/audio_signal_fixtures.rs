@@ -456,7 +456,7 @@ fn compose_turn_taking_speech(fixture: &SpeechFixture) -> Vec<u8> {
             }
         }
     }
-    wav_io::encode(&samples, SAMPLE_RATE_HZ, 1)
+    wav_io::encode(&samples, SAMPLE_RATE_HZ, 1).expect("valid fixture PCM")
 }
 
 #[test]
@@ -567,7 +567,7 @@ fn synthesize_and_encode(fixture: &Fixture) -> Vec<u8> {
             SAMPLE_RATE_HZ,
         ),
     };
-    wav_io::encode(&samples, SAMPLE_RATE_HZ, 1)
+    wav_io::encode(&samples, SAMPLE_RATE_HZ, 1).expect("valid fixture PCM")
 }
 
 fn signal_rms_i16(samples: &[i16]) -> f64 {

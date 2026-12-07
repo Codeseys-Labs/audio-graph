@@ -117,15 +117,6 @@ struct CandidateQualityThresholds {
     generated_speaker_lane_selectable_without_baseline: bool,
 }
 
-#[derive(Debug)]
-struct WavInfo {
-    audio_format: u16,
-    channels: u16,
-    sample_rate: u32,
-    bit_depth: u16,
-    data_bytes: u32,
-}
-
 #[test]
 fn source_separation_manifest_has_required_fixture_shapes() {
     let manifest = load_manifest();
@@ -309,7 +300,6 @@ fn source_separation_wavs_match_manifest_format() {
     for (relative_path, expected_duration_ms) in audio_paths {
         let path = fixture_root().join(relative_path);
         let info = parse_wav_info(&path);
-        assert_eq!(info.audio_format, 1, "{} must be PCM", path.display());
         assert_eq!(
             info.sample_rate,
             manifest.format.sample_rate,
@@ -323,13 +313,13 @@ fn source_separation_wavs_match_manifest_format() {
             path.display()
         );
         assert_eq!(
-            info.bit_depth,
+            16,
             manifest.format.bit_depth,
             "{} bit depth",
             path.display()
         );
         assert_eq!(
-            wav_duration_ms(&info),
+            info.duration_ms(),
             expected_duration_ms,
             "{} duration",
             path.display()
@@ -426,75 +416,9 @@ fn has_cross_speaker_overlap(fixture: &Fixture) -> bool {
     })
 }
 
-fn parse_wav_info(path: &Path) -> WavInfo {
-    let data =
+fn parse_wav_info(path: &Path) -> crate::audio::wav_io::WavPcm16 {
+    let bytes =
         fs::read(path).unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-    assert!(data.len() >= 44, "{} is too small for WAV", path.display());
-    assert_eq!(&data[0..4], b"RIFF", "{} RIFF header", path.display());
-    assert_eq!(&data[8..12], b"WAVE", "{} WAVE header", path.display());
-
-    let mut offset = 12usize;
-    let mut audio_format = None;
-    let mut channels = None;
-    let mut sample_rate = None;
-    let mut bit_depth = None;
-    let mut data_bytes = None;
-
-    while offset + 8 <= data.len() {
-        let chunk_id = &data[offset..offset + 4];
-        let chunk_size = u32::from_le_bytes(
-            data[offset + 4..offset + 8]
-                .try_into()
-                .expect("chunk size slice"),
-        ) as usize;
-        let chunk_start = offset + 8;
-        let chunk_end = chunk_start + chunk_size;
-        assert!(
-            chunk_end <= data.len(),
-            "{} has truncated WAV chunk",
-            path.display()
-        );
-
-        if chunk_id == b"fmt " {
-            assert!(chunk_size >= 16, "{} has short fmt chunk", path.display());
-            audio_format = Some(u16::from_le_bytes(
-                data[chunk_start..chunk_start + 2]
-                    .try_into()
-                    .expect("audio format slice"),
-            ));
-            channels = Some(u16::from_le_bytes(
-                data[chunk_start + 2..chunk_start + 4]
-                    .try_into()
-                    .expect("channel slice"),
-            ));
-            sample_rate = Some(u32::from_le_bytes(
-                data[chunk_start + 4..chunk_start + 8]
-                    .try_into()
-                    .expect("sample rate slice"),
-            ));
-            bit_depth = Some(u16::from_le_bytes(
-                data[chunk_start + 14..chunk_start + 16]
-                    .try_into()
-                    .expect("bit depth slice"),
-            ));
-        } else if chunk_id == b"data" {
-            data_bytes = Some(chunk_size as u32);
-        }
-
-        offset = chunk_end + (chunk_size % 2);
-    }
-
-    WavInfo {
-        audio_format: audio_format.expect("WAV fmt chunk missing"),
-        channels: channels.expect("WAV channels missing"),
-        sample_rate: sample_rate.expect("WAV sample rate missing"),
-        bit_depth: bit_depth.expect("WAV bit depth missing"),
-        data_bytes: data_bytes.expect("WAV data chunk missing"),
-    }
-}
-
-fn wav_duration_ms(info: &WavInfo) -> u64 {
-    let bytes_per_frame = u64::from(info.channels) * u64::from(info.bit_depth / 8);
-    let frame_count = u64::from(info.data_bytes) / bytes_per_frame;
-    (frame_count * 1000) / u64::from(info.sample_rate)
+    crate::audio::wav_io::decode(&bytes)
+        .unwrap_or_else(|error| panic!("invalid WAV {}: {error}", path.display()))
 }
