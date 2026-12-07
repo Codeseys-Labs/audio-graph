@@ -107,8 +107,11 @@ pub struct LlmSamplingParams {
     pub temperature: Option<f32>,
 }
 
-/// The output form requested. Graded, never a dispatch gate (ADR-0038
-/// sub-decision 5): the caller's validator stays the admission authority.
+/// The output form requested. On a blocking call it is graded, never a
+/// dispatch gate (ADR-0038 sub-decision 5): the caller's validator stays the
+/// admission authority. No streaming wire skin carries a constraint, so
+/// [`dispatch_stream`] refuses any form but `Unconstrained` as `unsupported`
+/// rather than send it unconstrained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmOutputForm {
     Unconstrained,
@@ -420,7 +423,11 @@ fn admit(
     };
     let prompt_supported =
         capabilities.accepts_caller_messages || !matches!(request.prompt, LlmPrompt::Messages(_));
-    if !supported || !prompt_supported {
+    // No streaming wire skin carries an output constraint, so a constrained
+    // stream would quietly come back unconstrained. It is refused before the
+    // provider can send anything.
+    let form_supported = !streaming || matches!(request.output_form, LlmOutputForm::Unconstrained);
+    if !supported || !prompt_supported || !form_supported {
         return Err(refuse(llm_diagnostic(
             RuntimeErrorCode::Unsupported,
             RuntimeSafeRecoveryAction::ChooseSupportedProvider,
@@ -445,6 +452,8 @@ pub async fn dispatch_completion(
 }
 
 /// Open one token stream on the one provider the request was authorized for.
+/// A request with an output form other than `Unconstrained` is refused as
+/// `unsupported` here, before the provider is called.
 pub async fn dispatch_stream(
     provider: &dyn LlmProvider,
     request: LlmRequest,
@@ -892,6 +901,56 @@ mod tests {
             .is_err()
         );
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A stream cannot carry an output constraint, so a constrained streaming
+    /// request is refused as unsupported before the provider is called. The
+    /// same request on the blocking path still reaches the provider.
+    #[test]
+    fn a_constrained_output_form_is_refused_on_a_stream_before_any_send() {
+        let provider = FakeProvider::new(ROUTE);
+        let constrained = [
+            LlmOutputForm::JsonObject,
+            LlmOutputForm::StrictJsonSchema {
+                name: "patch".to_string(),
+                schema_json: "{\"type\":\"object\"}".to_string(),
+            },
+            LlmOutputForm::VllmStructuredOutputs {
+                schema_json: "{\"type\":\"object\"}".to_string(),
+            },
+        ];
+        for form in constrained {
+            let error = ready(dispatch_stream(
+                &provider,
+                request().with_output_form(form.clone()),
+                CancellationToken::new(),
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("{form:?} is refused on a stream"));
+            assert_eq!(error.diagnostic, unsupported_diagnostic(&request().auth));
+            assert!(error.receipt.data_classes.is_empty(), "nothing was sent");
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0, "{form:?}");
+        }
+
+        let completion = ready(dispatch_completion(
+            &provider,
+            request().with_output_form(LlmOutputForm::StrictJsonSchema {
+                name: "patch".to_string(),
+                schema_json: "{\"type\":\"object\"}".to_string(),
+            }),
+            CancellationToken::new(),
+        ));
+        assert!(completion.is_ok(), "blocking keeps its schema path");
+        assert!(
+            ready(dispatch_stream(
+                &provider,
+                request(),
+                CancellationToken::new()
+            ))
+            .is_ok(),
+            "an unconstrained stream still opens"
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 
     fn authorized_for(data_classes: Vec<DataClass>) -> AuthorizedDispatch {

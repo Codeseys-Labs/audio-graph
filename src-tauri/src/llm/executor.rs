@@ -384,6 +384,21 @@ trait ExecutorLlm: RoutedLlm {
         None
     }
 
+    /// Requests the job's HTTP client has handed to the transport so far.
+    /// `0` for a provider that sends from no job client.
+    fn requests_sent(&self) -> u64 {
+        0
+    }
+
+    /// The receipt template of a wire call minted as `auth` on this provider.
+    /// `None` for a provider that sends nothing over a wire.
+    fn wire_template(
+        &self,
+        _auth: &audio_graph_provider_contract::AuthorizedDispatch,
+    ) -> Option<LlmReceiptTemplate> {
+        None
+    }
+
     /// The retired mistral.rs engine slot, for tests that hold its guard.
     #[cfg(test)]
     fn mistralrs_slot(&self) -> Option<Arc<Mutex<Option<MistralRsEngine>>>> {
@@ -536,15 +551,23 @@ impl LlmExecutor {
         admitted: AdmittedClients,
     ) -> Result<ChatOutcome, RuntimeDiagnostic> {
         let backends = self.backends.admit(&provider);
-        match backends.is_approved(&admitted) {
-            Ok(()) => {}
-            Err(SendRefused::Poisoned) => return Err(executor_failure(Code::Internal)),
-            Err(SendRefused::Replaced) => {
-                log::warn!(
-                    "LLM chat refused: its client is not the one its request was admitted with"
-                );
-                return Err(executor_failure(Code::PolicyBlocked));
-            }
+        if let Err(refused) = backends.is_approved(&admitted) {
+            // Refused before the job was queued, so before `chat_on_route`
+            // could record it: on record here as a receipt that moved nothing.
+            let diagnostic = match refused {
+                SendRefused::Poisoned => executor_failure(Code::Internal),
+                SendRefused::Replaced => {
+                    log::warn!(
+                        "LLM chat refused: its client is not the one its request was admitted with"
+                    );
+                    executor_failure(Code::PolicyBlocked)
+                }
+            };
+            record_receipt(&unminted_receipt(
+                &backends.capabilities(),
+                diagnostic.clone(),
+            ));
+            return Err(diagnostic);
         }
         let (response_tx, response_rx) = mpsc::channel();
         self.enqueue(
@@ -952,13 +975,28 @@ fn chat_on_route(
                 diagnostic.clone(),
             ));
         })?;
+    // A client that unwinds after it sent leaves no returned receipt: the
+    // guard records the send, as `metered_wire` does for a projection's.
+    let template = provider.wire_template(&request.auth);
+    let requests_sent = || provider.requests_sent();
+    let mut unwind = template.as_ref().map(|template| ReceiptOnUnwind {
+        template,
+        requests_sent: &requests_sent,
+        sent_before: requests_sent(),
+        recorded: false,
+    });
     // The executor's worker is a plain thread: blocking client calls run
     // inline under `block_on`, as they did before the contract existed.
-    match block_on(dispatch_completion(
+    let outcome = block_on(dispatch_completion(
         provider,
         request,
         CancellationToken::new(),
-    )) {
+    ));
+    // Returned: the outcome carries the call's one receipt.
+    if let Some(unwind) = unwind.as_mut() {
+        unwind.recorded = true;
+    }
+    match outcome {
         Ok(completion) => {
             record_receipt(&completion.receipt);
             log_non_completed_chat_status(&completion.receipt.route_id, completion.terminal_status);
@@ -1797,7 +1835,10 @@ fn projection_api(
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = job_client(&provider.target)
-        .map_err(client_refused)?
+        .map_err(|refused| {
+            record_client_refusal(provider, refused);
+            client_refused(refused)
+        })?
         .ok_or_else(|| {
             ProjectionGenerationError::before_call(
                 Cause::ClientUnavailable,
@@ -1923,7 +1964,10 @@ fn projection_openrouter(
     dispatch: &CallDispatch,
 ) -> Result<ProjectionBackendOutput, ProjectionGenerationError> {
     let client = job_client(&provider.target)
-        .map_err(client_refused)?
+        .map_err(|refused| {
+            record_client_refusal(provider, refused);
+            client_refused(refused)
+        })?
         .ok_or_else(|| {
             ProjectionGenerationError::before_call(
                 Cause::ClientUnavailable,
@@ -2231,14 +2275,36 @@ fn extraction_slot<T>(slot: &Mutex<Option<T>>) -> Option<std::sync::MutexGuard<'
 /// The job's client for extraction. A poisoned slot is refused for the reason
 /// [`extraction_slot`] gives, and a replaced client for the reason
 /// [`AdmittedClient::get`] gives.
-fn extraction_client<T: crate::llm::provider::JobClient>(target: &HttpTarget<T>) -> Option<&T> {
+fn extraction_client<'a, T: crate::llm::provider::JobClient>(
+    provider: &dyn RoutedLlm,
+    target: &'a HttpTarget<T>,
+) -> Option<&'a T> {
     match job_client(target) {
         Ok(client) => client,
-        Err(SendRefused::Poisoned) => {
+        Err(refused) => {
+            record_client_refusal(provider, refused);
+            extraction_client_refused(refused)
+        }
+    }
+}
+
+/// Refused before any proof was minted: the job's admitted client may no
+/// longer send. On record as a receipt that moved nothing, as a chat's
+/// refusal at the same boundary is.
+fn record_client_refusal(provider: &dyn RoutedLlm, refused: SendRefused) {
+    record_receipt(&unminted_receipt(
+        &provider.capabilities(),
+        executor_failure(refused.report()),
+    ));
+}
+
+fn extraction_client_refused<T>(refused: SendRefused) -> Option<T> {
+    match refused {
+        SendRefused::Poisoned => {
             log::warn!("LLM extraction falling back: the backend slot is poisoned");
             None
         }
-        Err(refused @ SendRefused::Replaced) => {
+        refused @ SendRefused::Replaced => {
             // The same closed code a refusal at the send reports, and no
             // detail of either client.
             log::warn!(
@@ -2293,7 +2359,7 @@ fn extract_api(
     speaker: &str,
     context: &str,
 ) -> Option<ExtractionResult> {
-    let client = extraction_client(&provider.target)?;
+    let client = extraction_client(provider, &provider.target)?;
     if let Err(error) = api_route_for_client(route, client) {
         log::warn!("LLM extraction route refused: {error}");
         return None;
@@ -2322,7 +2388,7 @@ fn extract_openrouter(
     speaker: &str,
     context: &str,
 ) -> Option<ExtractionResult> {
-    let client = extraction_client(&provider.target)?;
+    let client = extraction_client(provider, &provider.target)?;
     if let Err(error) = openrouter_route_for_client(route, client) {
         log::warn!("LLM extraction route refused: {error}");
         return None;
@@ -2437,6 +2503,17 @@ impl ExecutorLlm for OpenAiCompatLlm {
         job_client_approved(&self.target, &admitted.api)
     }
 
+    fn requests_sent(&self) -> u64 {
+        job_client_copy(&self.target).map_or(0, ApiClient::requests_sent)
+    }
+
+    fn wire_template(
+        &self,
+        auth: &audio_graph_provider_contract::AuthorizedDispatch,
+    ) -> Option<LlmReceiptTemplate> {
+        Some(self.template(auth))
+    }
+
     fn prepare_chat(&self, route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
         let client = job_client(&self.target)
             .map_err(|refused| executor_failure(refused.report()))?
@@ -2476,6 +2553,17 @@ impl ExecutorLlm for OpenRouterLlm {
 
     fn is_approved(&self, admitted: &AdmittedClients) -> Result<(), SendRefused> {
         job_client_approved(&self.target, &admitted.openrouter)
+    }
+
+    fn requests_sent(&self) -> u64 {
+        job_client_copy(&self.target).map_or(0, OpenRouterClient::requests_sent)
+    }
+
+    fn wire_template(
+        &self,
+        auth: &audio_graph_provider_contract::AuthorizedDispatch,
+    ) -> Option<LlmReceiptTemplate> {
+        Some(self.template(auth))
     }
 
     fn prepare_chat(&self, route: &AuthorizedRoute) -> Result<(), RuntimeDiagnostic> {
@@ -5909,11 +5997,21 @@ mod tests {
                     Arc::new(|_| unreachable!("a refused chat is not queued")),
                 );
                 let capture = ThreadLogCapture::start();
+                let receipts = crate::llm::provider::ReceiptCapture::start();
                 let reply = executor
                     .chat_with_history(Vec::new(), "context".to_string(), provider, admitted)
                     .map(|outcome| outcome.text);
+                let receipts = receipts.finish();
                 let logs = render(&capture.finish());
                 assert_eq!(reply, Err(executor_failure(Code::PolicyBlocked)));
+                // #773 review: the refusal is on record, as one receipt that
+                // moved nothing.
+                assert_eq!(receipts.len(), 1, "{receipts:?}");
+                assert!(receipts[0].data_classes.is_empty(), "nothing moved");
+                assert_eq!(
+                    receipts[0].terminal_diagnostic,
+                    Some(executor_failure(Code::PolicyBlocked))
+                );
                 assert!(
                     logs.contains(
                         "LLM chat refused: its client is not the one its request was admitted with"
@@ -7182,5 +7280,129 @@ mod tests {
             run_chat(&handles, &openrouter, &[], "ctx").expect_err("no client"),
             executor_failure(Code::InvalidConfiguration)
         );
+    }
+
+    /// #773 review: a blocking chat whose client unwinds after its request
+    /// was sent still leaves exactly one receipt: sent, with the closed
+    /// `internal` diagnostic. A chat that returns leaves only its own.
+    #[test]
+    fn a_blocking_chat_that_unwinds_after_its_send_records_one_sent_receipt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![
+            completed_reply("notes"),
+            completed_reply("notes"),
+        ]));
+        let provider = LlmProvider::Api {
+            endpoint: base.clone(),
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+
+        let handles = handles_with_only_api_client(&base);
+        let unwinding = provider.clone();
+        let (unwound, receipts) = std::thread::spawn(move || {
+            crate::llm::http_diag::after_send::set(|| panic!("the chat client unwinds"));
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = run_chat(&handles, &unwinding, &[], "graph context");
+            }));
+            (unwound.is_err(), capture.finish())
+        })
+        .join()
+        .expect("the test thread");
+        assert!(unwound, "the chat unwound");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "its request was sent");
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(
+            receipts[0].data_classes,
+            crate::llm::provider::CHAT_DATA_CLASSES.to_vec()
+        );
+        assert_eq!(
+            receipts[0].terminal_diagnostic,
+            Some(executor_failure(Code::Internal))
+        );
+
+        let handles = handles_with_only_api_client(&base);
+        let (outcome, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let outcome = run_chat(&handles, &provider, &[], "graph context");
+            (outcome, capture.finish())
+        })
+        .join()
+        .expect("the test thread");
+        assert_eq!(outcome.expect("a completed chat").text, "notes");
+        assert_eq!(receipts.len(), 1, "one receipt, not two: {receipts:?}");
+        assert_eq!(receipts[0].terminal_diagnostic, None);
+    }
+
+    /// #773 review: a projection or extraction whose admitted client was
+    /// replaced by a save before the worker ran is refused before any proof
+    /// is minted, and is on record as one receipt that moved nothing. The
+    /// projection still ends as `ClientRefused`; the extraction still falls
+    /// back to the local extractor.
+    #[test]
+    fn a_replaced_client_refusal_is_recorded_for_projection_and_extraction() {
+        let _guard = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EXTRACTION_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let (base, requests) = rt.block_on(spawn_counting_mock(vec![completed_reply("{}")]));
+        let (other, _) = rt.block_on(spawn_counting_mock(vec![completed_reply("{}")]));
+        let provider = LlmProvider::Api {
+            endpoint: base.clone(),
+            api_key: "sk-route-removal-probe".to_string(),
+            model: "probe-model".to_string(),
+        };
+        // The job's copy, then a save that points the slot elsewhere.
+        let replaced = || -> BackendHandles {
+            let slot = Arc::new(Mutex::new(Some(probe_api_client(&base))));
+            let copy = AdmittedClient::copy_of(&slot);
+            *slot.lock().expect("slot") = Some(probe_api_client(&other));
+            Arc::new(OpenAiCompatLlm::admitted(copy))
+        };
+        let refused = |receipts: &[DataMovementReceipt]| {
+            assert_eq!(receipts.len(), 1, "{receipts:?}");
+            assert!(receipts[0].data_classes.is_empty(), "nothing moved");
+            assert_eq!(
+                receipts[0].terminal_diagnostic,
+                Some(executor_failure(SendRefused::Replaced.report()))
+            );
+        };
+
+        let handles = replaced();
+        let extraction_provider = provider.clone();
+        let (result, receipts) = std::thread::spawn(move || {
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let result =
+                run_extraction(&handles, &extraction_provider, "Alice met Bob", "Alice", "");
+            (result, capture.finish())
+        })
+        .join()
+        .expect("the test thread");
+        assert!(result.is_none(), "the local fallback takes over");
+        refused(&receipts);
+
+        let handles = replaced();
+        let (outcome, receipts) = std::thread::spawn(move || {
+            let (job, ledger) = projection_test_job(ProjectionKind::Notes);
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let attempt = run_projection_patch(
+                &handles,
+                &provider,
+                &job,
+                &ledger,
+                None.into(),
+                1,
+                100,
+                &Mutex::new(None),
+                &Mutex::default(),
+                &mut SpeakerRepairBudget::default(),
+            );
+            (attempt.outcome, capture.finish())
+        })
+        .join()
+        .expect("the test thread");
+        assert!(outcome.is_err(), "the projection is refused");
+        refused(&receipts);
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "nothing was sent");
     }
 }

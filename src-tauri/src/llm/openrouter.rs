@@ -1377,6 +1377,9 @@ pub struct OpenRouterClient {
     /// Requests this copy handed to the transport, for the projection job's
     /// call count. Changes nothing about sending.
     requests_sent: Arc<AtomicU64>,
+    /// The caller's token for one call, when it can be cancelled. The retry
+    /// loop reads it before every retry, so an abandoned call sends no more.
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl OpenRouterClient {
@@ -1416,7 +1419,21 @@ impl OpenRouterClient {
             admitted_from: None,
             attempt_admitted: Arc::default(),
             requests_sent: Arc::default(),
+            cancel: None,
         }
+    }
+
+    /// This client, for a call `cancel` can abandon: once it is cancelled,
+    /// the retry loop sends no further attempt.
+    pub(crate) fn with_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
     /// As [`Self::new`], but refuses a client that could never dispatch. A
@@ -1768,6 +1785,11 @@ impl OpenRouterClient {
             // Attempts are 1-based; the request body must be rebuilt each try
             // because `.json()` + `.send()` consume the builder.
             let attempt = attempt_number;
+            // A caller that cancelled during the backoff has stopped waiting
+            // for this call: no retry is admitted or sent for it.
+            if attempt > 1 && self.is_cancelled() {
+                return Err(HttpFailure::new(Code::Cancelled, INFERENCE));
+            }
             // Asked before every attempt, a retry after backoff and a
             // same-origin redirect hop included.
             let outcome = send_admitted(

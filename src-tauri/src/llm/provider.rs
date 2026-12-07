@@ -530,11 +530,14 @@ pub(crate) fn record_receipt(receipt: &DataMovementReceipt) {
 /// nothing.
 ///
 /// A call can hold more than one wire attempt: an OpenRouter transient retry,
-/// or a vLLM structured-output request resent in JSON mode. Each earlier
-/// attempt the client reports through
+/// a vLLM structured-output request resent in JSON mode, a same-origin
+/// redirect hop, or a resend of a request an HTTP/2 server refused. Each
+/// earlier attempt the client reports through
 /// [`crate::llm::http_diag::wire_attempts`] is recorded here as its own sent
 /// receipt, with its closed diagnostic; the returned receipt is the final
-/// attempt's, for the caller to record.
+/// attempt's, for the caller to record, and the final attempt counts as sent
+/// only on its own evidence: an earlier attempt's send does not carry over
+/// to a retry that was refused before it reached the transport.
 pub(super) fn metered<T>(
     template: &LlmReceiptTemplate,
     requests_sent: &dyn Fn() -> u64,
@@ -542,11 +545,14 @@ pub(super) fn metered<T>(
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let before = requests_sent();
-    let (result, retried) = crate::llm::http_diag::wire_attempts::observe(call);
-    for (diagnostic, usage) in retried {
-        record_receipt(&template.sent(None, usage_from_wire(usage), Some(diagnostic)));
+    let (result, observed) = crate::llm::http_diag::wire_attempts::observe(call);
+    let single_attempt = observed.earlier.is_empty();
+    for (diagnostic, usage) in observed.earlier {
+        record_receipt(&template.sent(None, usage_from_wire(usage), diagnostic));
     }
-    let sent = requests_sent() > before;
+    // The client's own counter still backs a single-attempt call, so a send
+    // reported only there is never lost.
+    let sent = observed.final_sent || (single_attempt && requests_sent() > before);
     let receipt = match &result {
         Ok(value) => {
             let (served_model, usage) = evidence(value);
@@ -721,11 +727,22 @@ fn sampling_conflicts(sampling: LlmSamplingParams, max_tokens: u32, temperature:
 // ---------------------------------------------------------------------------
 
 /// Why a blocking call produced no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockingAbandoned {
-    Cancelled,
+    /// The caller's token was cancelled. `started` is whether the work had
+    /// begun on its thread, and so may have sent a request; work cancelled
+    /// while it still waited for a thread never ran and sent nothing.
+    Cancelled { started: bool },
     /// The blocking task panicked; its payload is not kept.
     Panicked,
 }
+
+/// The work has not begun on a blocking thread.
+const WORK_QUEUED: u8 = 0;
+/// The work began, and nothing can stop it from sending.
+const WORK_STARTED: u8 = 1;
+/// The work was abandoned before it began; it never will.
+const WORK_ABANDONED: u8 = 2;
 
 /// Run blocking work for an async caller.
 ///
@@ -737,19 +754,33 @@ pub(crate) enum BlockingAbandoned {
 /// The token is read again on the blocking thread, as the first thing the
 /// closure does: a cancel that lands while the work waits for a pool thread
 /// stops it before it builds a client, sends a request or runs inference.
+/// The worker and the caller settle once, through one atomic state, whether
+/// the work started, so a cancelled call reports `started` truthfully.
 pub(crate) async fn run_blocking<T: Send + 'static>(
     cancel: &CancellationToken,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BlockingAbandoned> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let not_started = BlockingAbandoned::Cancelled { started: false };
     if cancel.is_cancelled() {
-        return Err(BlockingAbandoned::Cancelled);
+        return Err(not_started);
     }
+    let state = Arc::new(AtomicU8::new(WORK_QUEUED));
     let checked = cancel.clone();
+    let worker_state = state.clone();
     let guarded = move || {
-        if checked.is_cancelled() {
-            None
+        let begin = if checked.is_cancelled() {
+            WORK_ABANDONED
         } else {
-            Some(work())
+            WORK_STARTED
+        };
+        // Whichever of the worker and the cancelling caller moves the state
+        // first decides it.
+        match worker_state.compare_exchange(WORK_QUEUED, begin, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) if begin == WORK_STARTED => Some(work()),
+            _ => None,
         }
     };
     match tokio::runtime::Handle::try_current() {
@@ -757,15 +788,25 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
             let task = handle.spawn_blocking(guarded);
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(BlockingAbandoned::Cancelled),
+                _ = cancel.cancelled() => {
+                    let started = state
+                        .compare_exchange(
+                            WORK_QUEUED,
+                            WORK_ABANDONED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_err_and(|now| now == WORK_STARTED);
+                    Err(BlockingAbandoned::Cancelled { started })
+                }
                 joined = task => match joined {
                     Ok(Some(value)) => Ok(value),
-                    Ok(None) => Err(BlockingAbandoned::Cancelled),
+                    Ok(None) => Err(not_started),
                     Err(_) => Err(BlockingAbandoned::Panicked),
                 },
             }
         }
-        Err(_) => guarded().ok_or(BlockingAbandoned::Cancelled),
+        Err(_) => guarded().ok_or(not_started),
     }
 }
 
@@ -812,16 +853,18 @@ fn finish_blocking(
             diagnostic: failure.diagnostic,
             receipt: Box::new(receipt),
         }),
-        // The request may already be on the wire; positive-evidence bias
-        // (ADR-0034) records it as sent.
-        Err(BlockingAbandoned::Cancelled) => {
+        // Started work may already have put the request on the wire;
+        // positive-evidence bias (ADR-0034) records it as sent. Work
+        // cancelled while it waited for a thread never ran: nothing moved.
+        Err(BlockingAbandoned::Cancelled { started }) => {
             let diagnostic = cancelled_diagnostic(auth);
+            let receipt = if started {
+                template.sent(None, UsageReport::default(), Some(diagnostic.clone()))
+            } else {
+                template.not_sent(diagnostic.clone())
+            };
             Err(LlmCallError {
-                receipt: Box::new(template.sent(
-                    None,
-                    UsageReport::default(),
-                    Some(diagnostic.clone()),
-                )),
+                receipt: Box::new(receipt),
                 diagnostic,
             })
         }
@@ -851,8 +894,10 @@ fn finish_blocking(
 /// polled, so dropping the stream drops the in-flight request with it.
 ///
 /// A stream its consumer drops before the terminal still ends with exactly
-/// one receipt: [`Drop`] records it as cancelled, sent once the producer has
-/// run (positive-evidence bias, ADR-0034), not sent when it never did.
+/// one receipt: [`Drop`] records it as cancelled, sent once the work is under
+/// way (positive-evidence bias, ADR-0034), not sent when it never was. Work
+/// is under way once the producer has been polled, or from the start for a
+/// stream whose work an engine accepted before the stream was returned.
 struct ProducerStream {
     producer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     frames: mpsc::Receiver<TokenDelta>,
@@ -860,14 +905,25 @@ struct ProducerStream {
     /// The closed diagnostic a cancelled end records on its receipt.
     cancelled: RuntimeDiagnostic,
     forwarded: String,
-    /// Whether the producer has been polled, so a request may have left.
-    polled: bool,
+    /// Whether the call's work may be under way: the producer has been
+    /// polled, so a request may have left, or an engine already accepted it.
+    moving: bool,
     finished: bool,
 }
 
+/// A stream whose work starts when it is first polled.
 fn producer_stream(
     template: LlmReceiptTemplate,
     auth: &AuthorizedDispatch,
+    producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> LlmEventStream {
+    producer_stream_from(template, auth, false, producer)
+}
+
+fn producer_stream_from(
+    template: LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
+    already_moving: bool,
     producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> LlmEventStream {
     let (tx, frames) = mpsc::channel(64);
@@ -877,7 +933,7 @@ fn producer_stream(
         template,
         cancelled: cancelled_diagnostic(auth),
         forwarded: String::new(),
-        polled: false,
+        moving: already_moving,
         finished: false,
     })
 }
@@ -888,7 +944,7 @@ impl Drop for ProducerStream {
             // The terminal carried this call's receipt to the consumer.
             return;
         }
-        let receipt = if self.polled {
+        let receipt = if self.moving {
             self.template
                 .sent(None, UsageReport::default(), Some(self.cancelled.clone()))
         } else {
@@ -984,7 +1040,7 @@ impl Stream for ProducerStream {
             return Poll::Ready(None);
         }
         if let Some(producer) = this.producer.as_mut() {
-            this.polled = true;
+            this.moving = true;
             if producer.as_mut().poll(cx).is_ready() {
                 this.producer = None;
             }
@@ -1112,7 +1168,10 @@ impl LlmProvider for LocalLlamaLlm {
                 )),
                 diagnostic,
             }),
-            Err(BlockingAbandoned::Cancelled) => {
+            Err(BlockingAbandoned::Cancelled { started: false }) => {
+                Err(refusal(&template, cancelled_diagnostic(&request.auth)))
+            }
+            Err(BlockingAbandoned::Cancelled { started: true }) => {
                 let diagnostic = cancelled_diagnostic(&request.auth);
                 Err(LlmCallError {
                     receipt: Box::new(template.sent(
@@ -1161,7 +1220,9 @@ impl LlmProvider for LocalLlamaLlm {
                 event_tx,
             )
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, &request.auth, |tx| {
+        // The actor accepted the prompt and may generate before the stream
+        // is first polled: the work is already under way.
+        Ok(producer_stream_from(template, &request.auth, true, |tx| {
             Box::pin(async move {
                 crate::llm::streaming::drain_engine_stream_events(
                     event_rx,
@@ -1263,7 +1324,7 @@ impl LlmProvider for RetiredMistralRsLlm {
                 })
             }
             Ok(Err(diagnostic)) => Err(refusal(&template, diagnostic)),
-            Err(BlockingAbandoned::Cancelled) => {
+            Err(BlockingAbandoned::Cancelled { .. }) => {
                 Err(refusal(&template, cancelled_diagnostic(&request.auth)))
             }
             Err(BlockingAbandoned::Panicked) => {
@@ -1635,11 +1696,16 @@ impl LlmProvider for OpenRouterLlm {
             HttpTarget::Admitted(_) => None,
         };
         let call_template = template.clone();
+        // The retry loop reads the token too: `run_blocking` stops waiting
+        // on a cancel, but only the loop can stop a retry being sent.
+        let call_cancel = cancel.clone();
         let outcome = run_blocking(&cancel, move || {
-            let client = client.unwrap_or_else(|| {
-                let (config, policy) = built.expect("a request target carries its config");
-                OpenRouterClient::new(config).with_content_egress_policy(policy)
-            });
+            let client = client
+                .unwrap_or_else(|| {
+                    let (config, policy) = built.expect("a request target carries its config");
+                    OpenRouterClient::new(config).with_content_egress_policy(policy)
+                })
+                .with_cancel(call_cancel);
             metered(
                 &call_template,
                 &|| client.requests_sent(),
@@ -2930,17 +2996,26 @@ mod tests {
 
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = CancellationToken::new();
-        let call = {
+        let outcome = {
             let ran = ran.clone();
-            let cancel = cancel.clone();
-            rt.spawn(async move {
-                run_blocking(&cancel, move || ran.store(true, Ordering::SeqCst)).await
+            rt.block_on(async {
+                let mut call = std::pin::pin!(
+                    run_blocking(&cancel, move || ran.store(true, Ordering::SeqCst))
+                );
+                // One poll runs `run_blocking` up to its wait: the work has
+                // been handed to the pool, where it queues behind the
+                // occupant of the only blocking thread.
+                let first = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "the work is queued, not run");
+                cancel.cancel();
+                call.await
             })
         };
-        std::thread::sleep(Duration::from_millis(50));
-        cancel.cancel();
-        let outcome = rt.block_on(call).expect("the call ends");
-        assert!(matches!(outcome, Err(BlockingAbandoned::Cancelled)));
+        assert_eq!(
+            outcome.err(),
+            Some(BlockingAbandoned::Cancelled { started: false }),
+            "work cancelled in the queue never started"
+        );
 
         release_tx.send(()).expect("release");
         rt.block_on(occupant).expect("occupant");
@@ -2948,5 +3023,250 @@ mod tests {
         // the abandoned closure has had its turn.
         rt.block_on(rt.spawn_blocking(|| ())).expect("sentinel");
         assert!(!ran.load(Ordering::SeqCst), "the cancelled work never ran");
+    }
+
+    // ----- #773 review: send state per attempt and per abandonment -----------
+
+    /// A blocking call cancelled while its work was still queued moved
+    /// nothing; one cancelled after its work started is recorded as sent.
+    #[test]
+    fn a_cancelled_blocking_call_is_sent_only_if_its_work_started() {
+        let adapter = api_request_adapter("http://127.0.0.1:9/v1", AppPolicy::allow());
+        let auth = adapter.mint(&CHAT_DATA_CLASSES).expect("mint");
+        let template = adapter.template(&auth);
+        let queued = finish_blocking(
+            &template,
+            &auth,
+            Err(BlockingAbandoned::Cancelled { started: false }),
+        )
+        .expect_err("cancelled");
+        assert_eq!(queued.diagnostic, cancelled_diagnostic(&auth));
+        assert!(queued.receipt.data_classes.is_empty(), "nothing moved");
+
+        let started = finish_blocking(
+            &template,
+            &auth,
+            Err(BlockingAbandoned::Cancelled { started: true }),
+        )
+        .expect_err("cancelled");
+        assert_eq!(started.diagnostic, cancelled_diagnostic(&auth));
+        assert_eq!(started.receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
+
+    /// A stream whose work an engine accepted before the stream was returned
+    /// is already moving: dropped unpolled, it is recorded as sent. A stream
+    /// whose producer never ran still records nothing moved.
+    #[test]
+    fn an_accepted_stream_dropped_unpolled_records_its_movement() {
+        let auth = local_auth();
+        let expected = cancelled_diagnostic(&auth);
+
+        let capture = ReceiptCapture::start();
+        drop(producer_stream_from(
+            LocalLlamaLlm::template(&auth),
+            &auth,
+            true,
+            |_tx| Box::pin(std::future::pending::<()>()),
+        ));
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert_eq!(receipts[0].terminal_diagnostic, Some(expected.clone()));
+
+        let capture = ReceiptCapture::start();
+        drop(producer_stream(
+            LocalLlamaLlm::template(&auth),
+            &auth,
+            |_tx| Box::pin(std::future::pending::<()>()),
+        ));
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert!(receipts[0].data_classes.is_empty(), "never polled");
+    }
+
+    /// The native engine accepts a streamed prompt before `stream` returns,
+    /// so a stream dropped before its first poll still records the prompt as
+    /// moved.
+    #[cfg(feature = "llm-llama")]
+    #[test]
+    fn a_native_stream_dropped_before_its_first_poll_records_its_movement() {
+        let (engine, _seen) = LlmEngine::test_recording_chat_params("heron reply");
+        let local = LocalLlamaLlm::new(Arc::new(Mutex::new(Some(engine))));
+        let request = local
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let capture = ReceiptCapture::start();
+        let stream = rt
+            .block_on(dispatch_stream(&local, request, CancellationToken::new()))
+            .expect("the actor accepts the prompt");
+        drop(stream);
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
+
+    /// A same-origin 307 the client follows is its own sent attempt: it
+    /// leaves a receipt, and the completion carries the final attempt's,
+    /// with the served model and usage.
+    #[test]
+    fn a_followed_redirect_records_its_own_receipt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let reply = serde_json::json!({
+            "model": "openrouter/served",
+            "choices": [{ "message": { "content": "after the hop" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+        })
+        .to_string();
+        let base = rt.block_on(scripted_server(move |n, _| {
+            if n == 0 {
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved/chat/completions\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+            }
+        }));
+        let adapter = OpenRouterLlm::admitted(present(
+            OpenRouterClient::new(openrouter_config(&format!("{base}/api/v1")))
+                .with_content_egress_policy(AppPolicy::allow()),
+        ));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let capture = ReceiptCapture::start();
+        let completion = block_on(dispatch_completion(
+            &adapter,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect("completed after the hop");
+        let hops = capture.finish();
+
+        assert_eq!(completion.text, "after the hop");
+        assert_eq!(completion.receipt.usage.total_tokens, Some(7));
+        assert!(completion.receipt.served_model.is_some());
+        assert_eq!(
+            hops.len(),
+            1,
+            "one receipt for the redirected send: {hops:?}"
+        );
+        assert_eq!(hops[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert_eq!(hops[0].usage, UsageReport::default());
+    }
+
+    /// A 503 OpenRouter retries was sent; a retry a settings save refuses at
+    /// admission during the backoff was not. Each attempt is classified by
+    /// its own send.
+    #[test]
+    fn a_retry_refused_after_a_sent_attempt_records_no_movement() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        let base = rt.block_on(scripted_server(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+                .to_string()
+        }));
+        let config = openrouter_config(&format!("{base}/api/v1"));
+        let client =
+            OpenRouterClient::new(config.clone()).with_content_egress_policy(AppPolicy::allow());
+        let slot: ClientSlot<OpenRouterClient> = Arc::new(Mutex::new(Some(client.clone())));
+        let adapter =
+            OpenRouterLlm::admitted(AdmittedClient::Present(client.admitted_from(slot.clone())));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        // The second ask for leave comes after the 503's backoff: a save
+        // has replaced the slot's client by then.
+        let asked = std::cell::Cell::new(0);
+        crate::llm::http_diag::before_leave::set(move || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                let mut replaced = config.clone();
+                replaced.model = "openrouter/another-model".to_string();
+                *slot.lock().expect("slot") = Some(
+                    OpenRouterClient::new(replaced).with_content_egress_policy(AppPolicy::allow()),
+                );
+            }
+        });
+        let capture = ReceiptCapture::start();
+        let refused = block_on(dispatch_completion(
+            &adapter,
+            request,
+            CancellationToken::new(),
+        ))
+        .expect_err("the retry is refused");
+        let earlier = capture.finish();
+        crate::llm::http_diag::before_leave::set(|| {});
+
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "only the 503 was sent"
+        );
+        assert_eq!(earlier.len(), 1, "{earlier:?}");
+        assert_eq!(earlier[0].data_classes, CHAT_DATA_CLASSES.to_vec());
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::PolicyBlocked));
+        assert!(
+            refused.receipt.data_classes.is_empty(),
+            "the refused retry moved nothing"
+        );
+    }
+
+    /// A caller that cancels during an OpenRouter backoff stops the retry:
+    /// the abandoned blocking work sends no further attempt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_during_an_openrouter_backoff_sends_no_retry() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = connections.clone();
+        let base = scripted_server(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+                .to_string()
+        })
+        .await;
+        let adapter = Arc::new(openrouter_request_adapter(
+            &format!("{base}/api/v1"),
+            AppPolicy::allow(),
+        ));
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let cancel = CancellationToken::new();
+        let call = {
+            let adapter = adapter.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(
+                async move { dispatch_completion(adapter.as_ref(), request, cancel).await },
+            )
+        };
+        let first = async {
+            while connections.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("the first attempt reaches the server");
+        cancel.cancel();
+        let refused = call.await.expect("the task ends").expect_err("cancelled");
+        assert_eq!(code_of(&refused.diagnostic), Some(Code::Cancelled));
+        // Past the one-second backoff, with time for a retry to land.
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "no retry was sent after the cancel"
+        );
     }
 }

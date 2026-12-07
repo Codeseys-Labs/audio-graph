@@ -197,12 +197,20 @@ pub(super) fn send_admitted_with(
             // returned before anything reaches the transport: not a send.
             if !matches!(&outcome, Err(error) if error.is_builder()) {
                 sent_one();
+                wire_attempts::sent();
             }
             #[cfg(test)]
             after_send::run();
             match outcome {
                 Ok(response) => break response,
-                Err(error) if !resent && is_refused_stream(&error) => resent = true,
+                Err(error) if !resent && is_refused_stream(&error) => {
+                    // The refused request reached the server: its own attempt.
+                    wire_attempts::retried(
+                        HttpFailure::request(&error, INFERENCE).diagnostic,
+                        None,
+                    );
+                    resent = true;
+                }
                 Err(error) => return Err(SendError::Transport(error)),
             }
         };
@@ -220,6 +228,9 @@ pub(super) fn send_admitted_with(
                     && next.username() == userinfo.0
                     && next.password() == userinfo.1.as_deref() =>
             {
+                // The redirected request carried the prompt too: its own
+                // attempt, answered with the redirect this chain follows.
+                wire_attempts::redirected();
                 current = next;
             }
             _ => return Ok(response),
@@ -228,11 +239,17 @@ pub(super) fn send_admitted_with(
     Err(SendError::TooManyRedirects)
 }
 
-/// The wire attempts inside one blocking client call that ended in a failure
-/// the call then retried or downgraded past (an OpenRouter transient retry, a
-/// vLLM structured-output resend in JSON mode). Each was sent, so each gets
-/// its own receipt (#698): [`crate::llm::provider::metered`] observes the call
-/// and records them before the final attempt's receipt.
+/// The wire attempts inside one blocking client call that the call went past
+/// with another send: an OpenRouter transient retry, a vLLM structured-output
+/// resend in JSON mode, a same-origin 307 or 308 [`send_admitted`] followed,
+/// or its resend of a request an HTTP/2 server refused unprocessed. Each was
+/// sent, so each gets its own receipt (#698):
+/// [`crate::llm::provider::metered`] observes the call and records them
+/// before the final attempt's receipt.
+///
+/// Each attempt's movement is its own: [`sent`] marks the attempt under way
+/// as having reached the transport, and reporting it closes it, so the final
+/// attempt is classified by its own send and never by an earlier one's.
 ///
 /// Thread-local: a blocking client's retry loop runs on the thread that
 /// called it, and only a call under [`observe`] records anything.
@@ -243,39 +260,83 @@ pub(crate) mod wire_attempts {
 
     use crate::llm::route::ReportedTokenUsage;
 
-    /// One earlier attempt: its closed diagnostic and any usage it reported.
-    pub(crate) type RetriedAttempt = (RuntimeDiagnostic, Option<ReportedTokenUsage>);
+    /// One earlier attempt: the closed diagnostic it ended in (`None` for a
+    /// redirect the chain followed) and any usage it reported.
+    pub(crate) type RetriedAttempt = (Option<RuntimeDiagnostic>, Option<ReportedTokenUsage>);
+
+    /// What one observed call reported.
+    #[derive(Default)]
+    struct Observation {
+        attempts: Vec<RetriedAttempt>,
+        /// Whether the attempt under way has reached the transport.
+        current_sent: bool,
+    }
+
+    /// One observed call's earlier attempts, and whether its final attempt
+    /// reached the transport.
+    pub(crate) struct Observed {
+        pub(crate) earlier: Vec<RetriedAttempt>,
+        pub(crate) final_sent: bool,
+    }
 
     thread_local! {
-        static RETRIED: RefCell<Option<Vec<RetriedAttempt>>> = const { RefCell::new(None) };
+        static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
     }
 
     /// Stops observing however the call ends, an unwind included.
-    struct Observing(Option<Vec<RetriedAttempt>>);
+    struct Observing(Option<Observation>);
 
     impl Drop for Observing {
         fn drop(&mut self) {
-            RETRIED.with(|slot| *slot.borrow_mut() = self.0.take());
+            OBSERVED.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
 
-    /// Run `call`, collecting the attempts it reports through [`retried`].
-    pub(crate) fn observe<T>(call: impl FnOnce() -> T) -> (T, Vec<RetriedAttempt>) {
-        let outer = RETRIED.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    /// Run `call`, collecting the attempts it reports.
+    pub(crate) fn observe<T>(call: impl FnOnce() -> T) -> (T, Observed) {
+        let outer = OBSERVED.with(|slot| slot.borrow_mut().replace(Observation::default()));
         let guard = Observing(outer);
         let value = call();
-        let attempts = RETRIED.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        let observation = OBSERVED
+            .with(|slot| slot.borrow_mut().replace(Observation::default()))
+            .unwrap_or_default();
         drop(guard);
-        (value, attempts.unwrap_or_default())
+        (
+            value,
+            Observed {
+                earlier: observation.attempts,
+                final_sent: observation.current_sent,
+            },
+        )
+    }
+
+    fn with_observation(update: impl FnOnce(&mut Observation)) {
+        OBSERVED.with(|slot| {
+            if let Some(observation) = slot.borrow_mut().as_mut() {
+                update(observation);
+            }
+        });
+    }
+
+    /// The attempt under way handed a request to the transport.
+    pub(crate) fn sent() {
+        with_observation(|observation| observation.current_sent = true);
     }
 
     /// Report an attempt that was sent and ended in `diagnostic`, after which
     /// the call went on to another attempt.
     pub(crate) fn retried(diagnostic: RuntimeDiagnostic, usage: Option<ReportedTokenUsage>) {
-        RETRIED.with(|slot| {
-            if let Some(attempts) = slot.borrow_mut().as_mut() {
-                attempts.push((diagnostic, usage));
-            }
+        with_observation(|observation| {
+            observation.attempts.push((Some(diagnostic), usage));
+            observation.current_sent = false;
+        });
+    }
+
+    /// Report an attempt that was answered with a redirect the call followed.
+    pub(crate) fn redirected() {
+        with_observation(|observation| {
+            observation.attempts.push((None, None));
+            observation.current_sent = false;
         });
     }
 }
@@ -1052,6 +1113,88 @@ mod tests {
         let error = result.expect_err("the resend is refused");
         assert_eq!(error.into_failure().to_string(), "runtime/policy_blocked");
         assert_eq!((asked, paths.lock().unwrap().len()), (2, 1));
+    }
+
+    /// [`send_h2`] under [`wire_attempts::observe`]: the earlier attempts
+    /// the chain reported (each one's diagnostic, `None` for a followed
+    /// redirect) and whether its final attempt reached the transport.
+    fn observe_h2(
+        url: String,
+        leave: impl Fn(usize) -> Result<(), crate::llm::admission::SendRefused> + Send + 'static,
+    ) -> (Result<u16, SendError>, Vec<Option<String>>, bool) {
+        std::thread::spawn(move || {
+            let client = job_client_builder()
+                .http2_prior_knowledge()
+                .build()
+                .expect("build client");
+            let asked = std::cell::Cell::new(0);
+            let (result, observed) = wire_attempts::observe(|| {
+                send_admitted(
+                    &url,
+                    std::time::Duration::from_secs(10),
+                    || {
+                        let ask = asked.get();
+                        asked.set(ask + 1);
+                        leave(ask)
+                    },
+                    |url| client.post(url).body("{}"),
+                    || {},
+                )
+                .map(|response| response.status().as_u16())
+            });
+            let earlier = observed
+                .earlier
+                .into_iter()
+                .map(|(diagnostic, _)| diagnostic.map(|d| d.to_string()))
+                .collect();
+            (result, earlier, observed.final_sent)
+        })
+        .join()
+        .expect("client thread")
+    }
+
+    /// #773 review: a redirect the chain follows and a refused stream it
+    /// sends again are each their own wire attempt, and the final attempt's
+    /// movement is its own: a resend refused at admission sent nothing.
+    #[test]
+    fn each_followed_redirect_and_refused_stream_is_its_own_wire_attempt() {
+        let rt = tokio::runtime::Runtime::new().expect("rt");
+
+        // A direct answer: one attempt, nothing earlier.
+        let (url, _) = rt.block_on(spawn_scripted_h2(vec![H2Answer::Status(200, None)]));
+        let (result, earlier, final_sent) = observe_h2(url, |_| Ok(()));
+        assert_eq!(result.expect("answered"), 200);
+        assert!(earlier.is_empty(), "{earlier:?}");
+        assert!(final_sent);
+
+        // Redirected, the hop refused, the resend answered: three sends.
+        let (url, _) = rt.block_on(spawn_scripted_h2(vec![
+            H2Answer::Status(307, Some("/moved/chat/completions")),
+            H2Answer::Refuse,
+            H2Answer::Status(200, None),
+        ]));
+        let (result, earlier, final_sent) = observe_h2(url, |_| Ok(()));
+        assert_eq!(result.expect("the resent hop is answered"), 200);
+        assert_eq!(
+            earlier,
+            [None, Some("runtime/provider_unavailable".to_string())]
+        );
+        assert!(final_sent);
+
+        // Refused, then a save stops the resend: the refused stream was
+        // sent, the resend was not.
+        let (url, paths) = rt.block_on(spawn_scripted_h2(vec![
+            H2Answer::Refuse,
+            H2Answer::Status(200, None),
+        ]));
+        let (result, earlier, final_sent) = observe_h2(url, |ask| match ask {
+            0 => Ok(()),
+            _ => Err(crate::llm::admission::SendRefused::Replaced),
+        });
+        assert!(matches!(result, Err(SendError::Refused(_))));
+        assert_eq!(earlier, [Some("runtime/provider_unavailable".to_string())]);
+        assert!(!final_sent, "the refused resend moved nothing");
+        assert_eq!(paths.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -423,7 +423,18 @@ async fn run_stream_request(
                 return;
             }
         };
-    while let Some(item) = futures_util::StreamExt::next(&mut stream).await {
+    loop {
+        // A receiver dropped while the provider is silent abandons the stream
+        // now, not at the next frame: dropping `stream` drops its in-flight
+        // request and records the abandoned call's one receipt.
+        let next = tokio::select! {
+            biased;
+            () = tx.closed() => return,
+            next = futures_util::StreamExt::next(&mut stream) => next,
+        };
+        let Some(item) = next else {
+            return;
+        };
         let frame = match item {
             LlmStreamItem::Delta {
                 content,
@@ -3348,5 +3359,193 @@ mod tests {
         let receipts = capture.finish();
         assert_eq!(receipts.len(), 1, "{receipts:?}");
         assert_eq!(receipts[0].terminal_diagnostic, None);
+    }
+
+    /// An SSE server that sends `first` and then stays silent, holding the
+    /// connection open. The returned receiver fires when the client closes
+    /// the connection.
+    async fn spawn_stalling_sse_mock(
+        first: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let mut total = String::new();
+                while !total.contains("\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let chunk = format!("{:x}\r\n{first}\r\n", first.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(chunk.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                // Silent from here on: only the client closing ends this.
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = closed_tx.send(());
+            }
+        });
+        (format!("http://{}", addr), closed_rx)
+    }
+
+    /// #773 review: a consumer that drops its receiver while the provider is
+    /// silent abandons the stream at once, not at the provider's next frame:
+    /// the request is dropped, and the call records exactly one receipt,
+    /// sent, with the closed `cancelled` diagnostic.
+    #[tokio::test]
+    async fn a_receiver_dropped_while_the_provider_is_silent_records_one_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let (base, closed) = spawn_stalling_sse_mock(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+        )
+        .await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            "graph context".to_string(),
+            StreamParams::default(),
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(TokenDelta::Delta { .. })),
+            "the first delta arrives"
+        );
+        assert_eq!(capture.count(), 0, "no terminal yet, no receipt yet");
+        drop(rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+            .await
+            .expect("the provider connection is closed while the server is silent")
+            .expect("the server saw the close");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while capture.count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough for a second receipt, were one ever recorded.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "exactly one receipt: {receipts:?}");
+        assert_eq!(
+            receipts[0].data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ],
+            "the prompt was sent"
+        );
+        assert_eq!(
+            receipts[0]
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/cancelled")
+        );
+    }
+
+    /// #773 review: an SSE client for a hostname endpoint takes the
+    /// non-loopback redirect policy, [`same_origin_redirects`]: it follows a
+    /// same-origin 307 with the prompt, and stops at a cross-origin one
+    /// without opening a connection there. The server listens on
+    /// `127.0.0.1` and is addressed as `localhost`, a hostname.
+    #[tokio::test]
+    async fn a_hostname_sse_client_follows_only_same_origin_redirects() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let elsewhere_port = elsewhere.local_addr().expect("addr").port();
+        let elsewhere_connections = Arc::new(AtomicUsize::new(0));
+        let counted = elsewhere_connections.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = elsewhere.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let moved = Arc::new(AtomicUsize::new(0));
+        let moved_for_task = moved.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let moved = moved_for_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut total = String::new();
+                    while !total.contains("\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        }
+                    }
+                    let path = total.split_whitespace().nth(1).unwrap_or_default();
+                    let response = if path.starts_with("/moved") {
+                        moved.fetch_add(1, Ordering::SeqCst);
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if path.starts_with("/cross") {
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\n\
+                             Location: http://127.0.0.1:{elsewhere_port}/chat/completions\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved/chat/completions\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://localhost:{port}");
+        let target = format!("{base}/v1/chat/completions");
+        assert!(
+            !crate::settings::endpoint_is_ip_loopback(&target),
+            "a hostname is not an IP-literal loopback"
+        );
+        // No proxy from the environment: the test must reach its own server.
+        let client = sse_client_builder(&target, reqwest::Client::builder().no_proxy())
+            .build()
+            .expect("sse client");
+
+        let same = client
+            .post(&target)
+            .body("prompt")
+            .send()
+            .await
+            .expect("a same-origin redirect is followed");
+        assert_eq!(same.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            moved.load(Ordering::SeqCst),
+            1,
+            "the hop carried the request"
+        );
+
+        let cross = client
+            .post(format!("{base}/cross/chat/completions"))
+            .body("prompt")
+            .send()
+            .await
+            .expect("the redirect is handed back");
+        assert_eq!(cross.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            elsewhere_connections.load(Ordering::SeqCst),
+            0,
+            "no connection was opened to the other origin"
+        );
     }
 }

@@ -666,10 +666,15 @@ fn default_mistralrs_model() -> String {
     crate::models::LLM_MODEL_FILENAME.to_string()
 }
 
+/// The default local Ollama endpoint. An IP literal, not `localhost`: only an
+/// IP-literal loopback host is local for the LLM (#698), so a fresh install
+/// reaches Ollama under the local-only privacy mode.
+pub(crate) const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
+
 impl Default for LlmProvider {
     fn default() -> Self {
         Self::Api {
-            endpoint: "http://localhost:11434/v1".to_string(),
+            endpoint: DEFAULT_OLLAMA_ENDPOINT.to_string(),
             api_key: String::new(),
             model: "llama3.2".to_string(),
         }
@@ -2644,6 +2649,9 @@ mod tests {
             }
             .requires_cloud_content_transfer()
         );
+        // The default Ollama endpoint is that IP literal, so a fresh install
+        // works in the local-only mode.
+        assert!(!LlmProvider::default().requires_cloud_content_transfer());
         // #698: only an IP-literal loopback host is local for the LLM. A
         // hostname, `localhost` included, is resolved by the system and stays
         // behind the cloud content policy.

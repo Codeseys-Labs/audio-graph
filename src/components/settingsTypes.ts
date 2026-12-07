@@ -306,7 +306,7 @@ export const initialSettingsState: SettingsState = {
   sherpaModelDir: defaultModelForProvider("asr.sherpa_onnx"),
   sherpaEndpointDetection: true,
   llmType: "api",
-  llmEndpoint: "http://localhost:11434/v1",
+  llmEndpoint: "http://127.0.0.1:11434/v1",
   llmApiKey: "",
   llmModel: "llama3.2",
   llmMaxTokens: 2048,
