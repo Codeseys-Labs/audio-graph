@@ -4062,6 +4062,7 @@ pub async fn start_transcribe(
             // `make_diarization_config` can consult the user's global
             // diarization policy instead of ignoring it entirely.
             let diarization_mode = settings.diarization.mode;
+            let audio_routing = settings.diarization.audio_routing;
             let local_compute = settings.local_compute.clone();
             let whisper_model = settings.whisper_model.clone();
             let llm_provider = settings.llm_provider.clone();
@@ -4101,6 +4102,7 @@ pub async fn start_transcribe(
                         llm_allow_cloud_fallbacks,
                         provider_content_egress_policy,
                         diarization_mode,
+                        audio_routing,
                     };
                     speech::run_speech_processor(
                         channels,
@@ -14772,11 +14774,12 @@ fn provider_readiness_config_fingerprint(
                 max_speakers,
                 ..
             } => format!(
-                "model={}|diarization={enable_diarization}|endpointing_ms={endpointing_ms}|utterance_end_ms={utterance_end_ms}|vad_events={vad_events}|eot_threshold={eot_threshold}|eager_eot_threshold={eager_eot_threshold}|eot_timeout_ms={eot_timeout_ms}|max_speakers={max_speakers}|global_diarization_mode={:?}|global_speaker_count={:?}|global_max_speakers={:?}",
+                "model={}|diarization={enable_diarization}|endpointing_ms={endpointing_ms}|utterance_end_ms={utterance_end_ms}|vad_events={vad_events}|eot_threshold={eot_threshold}|eager_eot_threshold={eager_eot_threshold}|eot_timeout_ms={eot_timeout_ms}|max_speakers={max_speakers}|global_diarization_mode={:?}|global_speaker_count={:?}|global_max_speakers={:?}|global_audio_routing={:?}",
                 model.trim(),
                 settings.diarization.mode,
                 settings.diarization.speaker_count,
                 settings.diarization.max_speakers,
+                settings.diarization.audio_routing,
             ),
             _ => "inactive".to_string(),
         },
@@ -25140,6 +25143,7 @@ mod tests {
                 mode: DiarizationMode::Provider,
                 speaker_count: DiarizationSpeakerCount::Auto,
                 max_speakers: None,
+                ..Default::default()
             },
             ..Default::default()
         };

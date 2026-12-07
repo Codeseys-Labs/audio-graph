@@ -12,6 +12,9 @@ pub mod consumer;
 pub mod fixture_player;
 pub mod mix_math;
 pub mod mixer;
+// Source-mapped multichannel mux (#703): one channel per capture source, for
+// a streaming STT provider proven to transcribe channels apart.
+pub mod multichannel_mux;
 pub mod pcm;
 pub mod pipeline;
 // Pure signal-assertion helpers (RMS, clipping rate, single-bin tone energy,

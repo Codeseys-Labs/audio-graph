@@ -358,12 +358,17 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
         channels: 1,
         frame_format: "f32",
       });
+      // Mono is every provider's default wire format, and no provider needs
+      // source-native channels to work.
       expect(provider.audio_input?.provider_format.channels).toBe(1);
-      expect(provider.audio_input?.supports_multichannel).toBe(false);
-      expect(provider.audio_input?.attribution.max_channels).toBe(1);
       expect(
         provider.audio_input?.attribution.requires_source_native_channels,
       ).toBe(false);
+      if (provider.id === "asr.deepgram") {
+        continue;
+      }
+      expect(provider.audio_input?.supports_multichannel).toBe(false);
+      expect(provider.audio_input?.attribution.max_channels).toBe(1);
       expect(provider.audio_input?.attribution.channel_label_semantics).toBe(
         "none",
       );
@@ -371,6 +376,31 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
         "mono",
       ]);
       expect(provider.audio_input?.attribution.mode).not.toContain("channel");
+    }
+  });
+
+  it("claims multichannel only for Deepgram's verified opt-in (#703)", () => {
+    const multichannel = GENERATED_PROVIDER_REGISTRY.filter(
+      (provider) => provider.audio_input?.supports_multichannel,
+    );
+    expect(multichannel.map((provider) => provider.id)).toEqual([
+      "asr.deepgram",
+    ]);
+    expect(multichannel[0]?.audio_input?.attribution).toEqual({
+      mode: "speaker_and_channel",
+      max_channels: 20,
+      accepted_layouts: ["mono", "source_native"],
+      channel_label_semantics: "provider_channel_index",
+      requires_source_native_channels: false,
+      capability_source_url:
+        "https://developers.deepgram.com/docs/multichannel",
+      capability_source_date: "2026-12-06",
+    });
+    for (const id of ["asr.assemblyai", "asr.openai_realtime", "asr.soniox"]) {
+      expect(
+        GENERATED_PROVIDER_REGISTRY.find((provider) => provider.id === id)
+          ?.audio_input?.supports_multichannel,
+      ).toBe(false);
     }
   });
 
@@ -382,10 +412,12 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
     expect(
       providersById.get("asr.deepgram")?.audio_input?.attribution,
     ).toMatchObject({
-      mode: "speaker",
-      max_channels: 1,
+      // #703: speaker labels on the mono default, plus the provider's channel
+      // index on the opt-in source-mapped stream. Still never required.
+      mode: "speaker_and_channel",
+      max_channels: 20,
       requires_source_native_channels: false,
-      channel_label_semantics: "none",
+      channel_label_semantics: "provider_channel_index",
     });
     expect(
       providersById.get("asr.gladia")?.audio_input?.attribution,

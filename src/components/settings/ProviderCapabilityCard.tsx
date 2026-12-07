@@ -237,10 +237,13 @@ export default function ProviderCapabilityCard({
         <div>
           <dt>Multichannel</dt>
           <dd>
+            {/* #703: a provider whose default wire format is mono supports
+                multichannel only as an opt-in; a bare "Yes" would read as
+                the default. */}
             {descriptor.audio_input
-              ? providerCapabilityBooleanLabel(
-                  descriptor.audio_input.supports_multichannel,
-                )
+              ? descriptor.audio_input.supports_multichannel
+                ? `Opt-in, up to ${descriptor.audio_input.attribution.max_channels} channels`
+                : providerCapabilityBooleanLabel(false)
               : "Not declared"}
           </dd>
         </div>

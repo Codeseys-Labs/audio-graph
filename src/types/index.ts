@@ -1287,14 +1287,33 @@ export type TtsProviderConfig =
       speed: number;
     };
 
-export type DiarizationMode = "off" | "provider" | "local" | "hybrid";
+/**
+ * `source_only` (#703) attributes every transcript to the capture source it
+ * came from, with no speaker model, provider diarization or heuristic.
+ */
+export type DiarizationMode =
+  | "off"
+  | "provider"
+  | "local"
+  | "hybrid"
+  | "source_only";
 export type DiarizationSpeakerCount = "auto" | "fixed" | "unbounded";
+
+/**
+ * How capture sources reach a single-socket streaming STT provider (#703).
+ * `source_mapped_multichannel` is an opt-in that gives each separately
+ * captured source a channel of its own; it is used only with a provider
+ * verified to keep channels apart (Deepgram) and is otherwise ignored.
+ */
+export type AudioRoutingPolicy = "mixed_mono" | "source_mapped_multichannel";
 
 /** Non-secret user policy for local/provider/hybrid speaker attribution. */
 export interface DiarizationSettings {
   mode: DiarizationMode;
   speaker_count: DiarizationSpeakerCount;
   max_speakers?: number | null;
+  /** Absent means `mixed_mono`; the backend omits the default on save. */
+  audio_routing?: AudioRoutingPolicy;
 }
 
 export type PrivacyMode =

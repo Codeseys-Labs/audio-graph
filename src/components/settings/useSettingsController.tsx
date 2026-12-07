@@ -215,6 +215,7 @@ const DIARIZATION_MODES: DiarizationMode[] = [
   "provider",
   "local",
   "hybrid",
+  "source_only",
 ];
 const DIARIZATION_SPEAKER_COUNTS: DiarizationSpeakerCount[] = [
   "auto",
@@ -1118,6 +1119,7 @@ export function useSettingsController() {
     diarizationMode,
     diarizationSpeakerCount,
     diarizationMaxSpeakers,
+    diarizationAudioRouting,
     privacyMode,
     sherpaModelDir,
     sherpaEndpointDetection,
@@ -2926,6 +2928,11 @@ export function useSettingsController() {
       0,
       Math.round(diarization?.max_speakers ?? 0),
     );
+    // #703: an opt-in. Anything but the one opt-in value is the mixed stream.
+    patch.diarizationAudioRouting =
+      diarization?.audio_routing === "source_mapped_multichannel"
+        ? "source_mapped_multichannel"
+        : "mixed_mono";
     patch.privacyMode = settings.privacy_mode ?? "byok_cloud";
 
     // Diagnostics: log level — default to "info" if missing or malformed so
@@ -3413,6 +3420,10 @@ export function useSettingsController() {
           diarizationSpeakerCount === "fixed"
             ? Math.max(1, Math.round(diarizationMaxSpeakers || 1))
             : null,
+        // #703: written only when opted in, as the backend writes it.
+        ...(diarizationAudioRouting === "source_mapped_multichannel"
+          ? { audio_routing: diarizationAudioRouting }
+          : {}),
       },
       privacy_mode: privacyMode,
       log_level: logLevel,
