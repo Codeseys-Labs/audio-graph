@@ -275,6 +275,14 @@ impl Drop for ResidentClaim {
     }
 }
 
+/// What a load puts in the slot.
+///
+/// Every production caller names the same file (`models::LLM_MODEL_FILENAME`
+/// in the models directory), and `settings` is a handle that is read when the
+/// load runs, under the slot lock, not a snapshot taken when the load was
+/// requested. Competing loads therefore cannot have different targets, and
+/// whichever runs last uses the newest compute settings whatever order they
+/// were requested in: there is no stale request for a later one to supersede.
 #[cfg(feature = "llm-llama")]
 pub(crate) struct LlmLoadSpec {
     pub path: std::path::PathBuf,
