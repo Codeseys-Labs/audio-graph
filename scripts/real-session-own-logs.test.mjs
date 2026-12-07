@@ -380,7 +380,8 @@ test("each holdback and Stop code is counted by its own name", (t) => {
 
 test("a log without them counts zero of each", (t) => {
     const report = scan(t, [line("synthetic heartbeat")]);
-    assert.deepEqual(report.projectionStop, { codes: Object.fromEntries(listed.map((code) => [code, 0])), unknown: 0 });
+    assert.deepEqual(report.projectionStop, { codes: Object.fromEntries(listed.map((code) => [code, 0])), unknown: 0,
+        retry: { started: [], outcomes: [], notRetried: [], malformed: 0 } });
 });
 
 test("a failed job is filed under the lane its line names", (t) => {

@@ -24,15 +24,15 @@
 //! drops the in-flight utterance) AND `AudioPlayer::cancel()` (device
 //! callback drains its ringbuf + emits silence).
 
-use audio_graph_ipc_contract::runtime_diagnostic::RuntimeOperation;
+use audio_graph_provider_contract::{
+    CancellationToken, RuntimeOperation,
+    tts::{TtsEvent, TtsEventStream, TtsSession},
+};
 use futures_util::StreamExt;
-use tokio_util::sync::CancellationToken;
 
 use crate::credentials::CredentialStore;
 use crate::playback::{AudioPlayer, PlaybackConfig, PlaybackError};
 use crate::settings::TtsProvider;
-use crate::tts::deepgram_aura::DeepgramAuraProvider;
-use crate::tts::{TtsConfig, TtsErrorKind, TtsEvent, TtsProvider as TtsProviderTrait, TtsSession};
 
 /// Punctuation marks that mark a clause boundary and trigger a TTS flush.
 /// Aggressive flushing keeps first-audio latency low: the TTS provider can
@@ -71,71 +71,44 @@ impl SpeakAloudPipe {
         if !speak_aloud {
             return Ok(None);
         }
-        match tts_provider {
-            TtsProvider::None => Ok(None),
-            TtsProvider::DeepgramAura {
-                voice,
-                sample_rate,
-                speed,
-            } => {
-                let provider = DeepgramAuraProvider::from_store(
-                    credentials.as_ref().map_err(ToString::to_string)?,
-                )
-                .map(|provider| provider.with_content_egress_policy(content_egress_policy))
-                .map_err(|_| "tts_credential_missing".to_owned())?;
-                let tts_config = TtsConfig {
-                    voice: voice.clone(),
-                    sample_rate: *sample_rate,
-                    // Linear16 is the only Aura streaming encoding the
-                    // playback subsystem currently consumes (raw i16 LE PCM).
-                    encoding: crate::tts::TtsEncoding::Linear16,
-                    speed: *speed,
-                }
-                .with_clamped_speed();
-                let mut session = provider
-                    .open(voice, tts_config)
-                    .await
-                    .map_err(|error| format!("tts_session_open:{error}"))?;
-
-                // Open the audio device at the TTS source rate so we don't
-                // pitch-shift. A barge-in can interrupt this wait.
-                match player.open_default_for(
-                    PlaybackConfig {
-                        source_sample_rate: *sample_rate,
-                        source_channels: 1,
-                    },
-                    RuntimeOperation::SpeechSynthesis,
-                ) {
-                    Ok(()) => {}
-                    // Barge-in ends this utterance. Dropping the Aura session closes it.
-                    Err(PlaybackError::Cancelled) => return Ok(None),
-                    Err(_) => return Err("playback_device_unavailable".to_owned()),
-                }
-
-                // Spawn the audio-pump task: drain TtsEventStream, push
-                // AudioChunk samples into the player.
-                let events = session
-                    .take_events()
-                    .ok_or_else(|| "tts_event_stream_unavailable".to_owned())?;
-                let cancel = CancellationToken::new();
-                let cancel_for_task = cancel.clone();
-                let player_for_task = player.clone();
-                tokio::spawn(async move {
-                    pump_audio(events, player_for_task, cancel_for_task).await;
-                });
-
-                Ok(Some(Self {
-                    session,
-                    player,
-                    pending: String::new(),
-                    audio_pump_cancel: cancel,
-                }))
-            }
+        let Some(crate::tts::ResolvedTtsRoute { provider, request }) =
+            crate::tts::resolve(tts_provider, credentials, content_egress_policy)?
+        else {
+            return Ok(None);
+        };
+        let sample_rate = request.config.sample_rate;
+        let cancel = CancellationToken::new();
+        let mut session = provider
+            .open_session(request, CancellationToken::new())
+            .await
+            .map_err(|error| format!("tts_session_open:{error}"))?;
+        match player.open_default_for(
+            PlaybackConfig {
+                source_sample_rate: sample_rate,
+                source_channels: 1,
+            },
+            RuntimeOperation::SpeechSynthesis,
+        ) {
+            Ok(()) => {}
+            Err(PlaybackError::Cancelled) => return Ok(None),
+            Err(_) => return Err("playback_device_unavailable".to_owned()),
         }
+        let events = session
+            .take_events()
+            .ok_or_else(|| "tts_event_stream_unavailable".to_owned())?;
+        let cancel_for_task = cancel.clone();
+        let player_for_task = player.clone();
+        tokio::spawn(async move {
+            pump_audio(events, player_for_task, cancel_for_task).await;
+        });
+        Ok(Some(Self {
+            session,
+            player,
+            pending: String::new(),
+            audio_pump_cancel: cancel,
+        }))
     }
-
-    /// Test-only constructor that assembles a pipe from its parts, bypassing
-    /// the provider/device wiring in [`maybe_new`]. Production code always
+    /// Test-only constructor bypassing provider/device wiring in [`Self::maybe_new`].
     /// goes through `maybe_new`; this seam lets unit tests inject a fake
     /// [`TtsSession`] + a no-device [`AudioPlayer`] to assert the
     /// clause-buffering and barge-in ordering without any network or audio
@@ -184,10 +157,10 @@ impl SpeakAloudPipe {
     /// frame to force synthesis of the trailing fragment.
     pub fn finish(self) -> Result<(), String> {
         let Self {
-            session,
+            mut session,
             player: _player,
             pending,
-            audio_pump_cancel,
+            audio_pump_cancel: _,
         } = self;
         if !pending.trim().is_empty() {
             session
@@ -195,12 +168,17 @@ impl SpeakAloudPipe {
                 .map_err(|e| format!("tts_speak:{e}"))?;
         }
         session.flush().map_err(|e| format!("tts_flush:{e}"))?;
-        // Don't cancel the audio pump; it will run until the session emits
-        // its final AudioChunk and the stream naturally ends. The pump
-        // task lives until session is dropped, which happens when
-        // SpeakAloudPipe goes out of scope below.
         let _ = session.close();
-        let _ = audio_pump_cancel; // kept alive until session finishes
+        tokio::spawn(async move {
+            match session.finish().await {
+                Ok(receipt) => {
+                    if let Some(diagnostic) = receipt.terminal_diagnostic {
+                        log::warn!("TTS session ended: {diagnostic}");
+                    }
+                }
+                Err(diagnostic) => log::warn!("TTS session finish failed: {diagnostic}"),
+            }
+        });
         Ok(())
     }
 
@@ -226,30 +204,9 @@ impl SpeakAloudPipe {
     }
 }
 
-/// Whether a [`TtsErrorKind`] should tear down playback in the audio pump.
-///
-/// Only genuinely terminal failures stop the pump: `Auth` (credentials are
-/// bad — no point retrying), `Exhausted` (reconnect ladder gave up), and
-/// `Server` (the provider reported an unrecoverable server-side failure for
-/// the request). Everything else — notably `Unknown`, which is what a
-/// non-fatal Aura `Warning` frame maps to, plus transient
-/// `RateLimit`/`Network`/`Protocol`/`BadRequest` blips that the session task
-/// handles via its own reconnect logic — is logged and ignored so a single
-/// transient event can't permanently silence a healthy session.
-fn is_fatal_tts_error(kind: TtsErrorKind) -> bool {
-    matches!(
-        kind,
-        TtsErrorKind::Auth | TtsErrorKind::Exhausted | TtsErrorKind::Server
-    )
-}
-
 /// Pump TtsEvent::AudioChunk samples into the AudioPlayer. Stops on cancel
 /// or when the event stream ends (session closed).
-async fn pump_audio(
-    mut events: crate::tts::TtsEventStream,
-    player: AudioPlayer,
-    cancel: CancellationToken,
-) {
+async fn pump_audio(mut events: TtsEventStream, player: AudioPlayer, cancel: CancellationToken) {
     loop {
         tokio::select! {
             // The pipe already cancelled playback. A newer utterance may own it now.
@@ -264,24 +221,14 @@ async fn pump_audio(
                     Some(TtsEvent::AudioChunk { samples, .. }) => {
                         let _ = player.push_samples(&samples);
                     }
-                    Some(TtsEvent::Status(_)) => {
-                        // Status events surface in the chat UI eventually;
-                        // not relevant to playback.
-                    }
-                    Some(TtsEvent::Error { kind, diagnostic }) => {
-                        if is_fatal_tts_error(kind) {
-                            log::warn!("Fatal TTS error during speak-aloud: {kind:?} {diagnostic}");
+                    Some(TtsEvent::Status(_)) => {}
+                    Some(TtsEvent::Error { fatal, diagnostic }) => {
+                        if fatal {
+                            log::warn!("Fatal TTS error during speak-aloud: {diagnostic}");
                             player.cancel();
                             return;
                         }
-                        // Non-fatal: a transient server Warning (mapped to
-                        // TtsErrorKind::Unknown) or a recoverable
-                        // RateLimit/Network/Protocol blip must NOT tear down
-                        // playback — the session may still be healthy and more
-                        // audio is coming. Log and keep pumping.
-                        log::warn!(
-                            "Non-fatal TTS warning during speak-aloud (continuing): {kind:?} {diagnostic}"
-                        );
+                        log::warn!("Non-fatal TTS warning during speak-aloud (continuing): {diagnostic}");
                     }
                 }
             }
@@ -301,7 +248,8 @@ mod tests {
     use super::*;
     use crate::tts::deepgram_aura::handle_server_text;
     use crate::tts::test_support::{assert_no_canaries, capture_tts_logs, take_tts_logs};
-    use crate::tts::{TtsError, TtsEvent};
+    use crate::tts::{TtsError, TtsErrorKind};
+    use audio_graph_provider_contract::{DataMovementReceipt, RuntimeDiagnostic, tts::TtsStatus};
     use std::sync::{Arc, Mutex};
 
     /// Records the ordered sequence of method calls a fake [`TtsSession`]
@@ -313,12 +261,14 @@ mod tests {
         Flush,
         Clear,
         Close,
+        Finish,
     }
 
     #[derive(Clone, Default)]
     struct FakeSession {
         calls: Arc<Mutex<Vec<Call>>>,
-        error: Option<TtsError>,
+        error: Option<RuntimeDiagnostic>,
+        finished: Arc<tokio::sync::Notify>,
     }
 
     impl FakeSession {
@@ -338,26 +288,31 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TtsSession for FakeSession {
-        fn speak(&self, text: &str) -> Result<(), TtsError> {
+        fn speak(&self, text: &str) -> Result<(), RuntimeDiagnostic> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(Call::Speak(text.to_string()));
             self.error.clone().map_or(Ok(()), Err)
         }
-        fn flush(&self) -> Result<(), TtsError> {
+        fn flush(&self) -> Result<(), RuntimeDiagnostic> {
             self.calls.lock().unwrap().push(Call::Flush);
             self.error.clone().map_or(Ok(()), Err)
         }
-        fn clear(&self) -> Result<(), TtsError> {
+        fn clear(&self) -> Result<(), RuntimeDiagnostic> {
             self.calls.lock().unwrap().push(Call::Clear);
             Ok(())
         }
-        fn close(&self) -> Result<(), TtsError> {
+        fn close(&self) -> Result<(), RuntimeDiagnostic> {
             self.calls.lock().unwrap().push(Call::Close);
             Ok(())
         }
-        fn take_events(&mut self) -> Option<crate::tts::TtsEventStream> {
+        async fn finish(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
+            self.calls.lock().unwrap().push(Call::Finish);
+            self.finished.notify_waiters();
+            Ok(crate::tts::deepgram_aura::aura_receipt())
+        }
+        fn take_events(&mut self) -> Option<TtsEventStream> {
             None
         }
     }
@@ -402,7 +357,7 @@ mod tests {
     #[test]
     fn pipe_speak_and_flush_errors_discard_utterance_and_lengths() {
         let fake = FakeSession {
-            error: Some(TtsError::from_http_status(422, true)),
+            error: Some(TtsError::from_http_status(422, true).into()),
             ..FakeSession::default()
         };
         let secret = "pipe-utterance-secret-canary";
@@ -476,8 +431,8 @@ mod tests {
         assert_eq!(
             logs,
             [
-                "Non-fatal TTS warning during speak-aloud (continuing): Unknown runtime/provider_unavailable",
-                "Fatal TTS error during speak-aloud: Server runtime/provider_unavailable",
+                "Non-fatal TTS warning during speak-aloud (continuing): runtime/provider_unavailable",
+                "Fatal TTS error during speak-aloud: runtime/provider_unavailable",
             ],
         );
         assert_no_canaries(
@@ -557,30 +512,38 @@ mod tests {
 
     // ----- finish flushes tail then flush + close ---------------------------
 
-    #[test]
-    fn finish_speaks_trailing_fragment_then_flushes_and_closes() {
+    #[tokio::test]
+    async fn finish_speaks_trailing_fragment_then_flushes_and_closes() {
         let fake = FakeSession::default();
+        let finished = fake.finished.notified();
         let mut pipe = pipe_with(fake.clone());
         pipe.append_delta("Tail without boundary").unwrap();
         assert!(fake.spoken().is_empty());
         pipe.finish().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished)
+            .await
+            .expect("pipe.finish() must invoke session.finish()");
         assert_eq!(
             fake.calls(),
             vec![
                 Call::Speak("Tail without boundary".to_string()),
                 Call::Flush,
                 Call::Close,
+                Call::Finish,
             ],
-            "finish must speak the tail, then flush, then close"
+            "finish must speak the tail, then flush, then close, then finish"
         );
     }
-
-    #[test]
-    fn finish_with_empty_tail_only_flushes_and_closes() {
+    #[tokio::test]
+    async fn finish_with_empty_tail_only_flushes_and_closes() {
         let fake = FakeSession::default();
+        let finished = fake.finished.notified();
         let pipe = pipe_with(fake.clone());
         pipe.finish().unwrap();
-        assert_eq!(fake.calls(), vec![Call::Flush, Call::Close]);
+        tokio::time::timeout(std::time::Duration::from_secs(1), finished)
+            .await
+            .expect("pipe.finish() must invoke session.finish()");
+        assert_eq!(fake.calls(), vec![Call::Flush, Call::Close, Call::Finish]);
     }
 
     // ----- cancel (barge-in) ordering ---------------------------------------
@@ -651,7 +614,7 @@ mod tests {
                 samples: vec![1, 2],
                 sample_rate: 24_000,
             },
-            TtsEvent::Status(crate::tts::TtsStatus::Connected),
+            TtsEvent::Status(TtsStatus::Connected),
         ]);
         let player = AudioPlayer::new();
         // No cancel fired; the finite stream ends → clean return.
@@ -670,30 +633,8 @@ mod tests {
         pump_audio(Box::pin(stream), player, cancel).await;
     }
 
-    // ----- is_fatal_tts_error classification --------------------------------
-
-    #[test]
-    fn fatal_tts_error_truth_table() {
-        use crate::tts::TtsErrorKind::*;
-        // Fatal: stop the pump.
-        for kind in [Auth, Exhausted, Server] {
-            assert!(is_fatal_tts_error(kind), "{kind:?} must be fatal");
-        }
-        // Non-fatal: keep pumping. `Unknown` is what a server `Warning` frame
-        // maps to; the rest are transient blips the session task handles via
-        // its own reconnect logic.
-        for kind in [Unknown, RateLimit, Network, Protocol, BadRequest] {
-            assert!(!is_fatal_tts_error(kind), "{kind:?} must be non-fatal");
-        }
-    }
-
     #[tokio::test]
     async fn pump_audio_continues_past_non_fatal_warning() {
-        // A non-fatal Warning (mapped to TtsErrorKind::Unknown) followed by an
-        // AudioChunk, then a never-ending stream. If the pump incorrectly tore
-        // down on the Warning it would return early — so we assert that only
-        // an explicit cancel stops it AND that the post-Warning chunk was
-        // pumped first.
         let cancel = CancellationToken::new();
         let stream = futures_util::stream::iter(vec![
             TtsError::runtime(

@@ -178,6 +178,10 @@ const RUNTIME_SENTENCES: Record<"en" | "pt", Record<FailureCode, string>> = {
       "The provider configuration is invalid. Check the model, region, or endpoint in Settings.",
     capacity_exhausted:
       "Your account has reached a quota or concurrency limit, or its balance is depleted. Check your plan and balance, or try again later.",
+    local_vram_exhausted:
+      "There is not enough graphics memory available for this local model.",
+    local_resource_busy:
+      "Local memory or CPU threads are in use. Try again when the current workload finishes.",
     policy_blocked: "The current policy blocks this operation.",
     unsupported: "The provider does not support this operation.",
     cancelled: "The operation was cancelled.",
@@ -197,6 +201,10 @@ const RUNTIME_SENTENCES: Record<"en" | "pt", Record<FailureCode, string>> = {
       "A configuração do provedor é inválida. Verifique o modelo, a região ou o endpoint em Configurações.",
     capacity_exhausted:
       "Sua conta atingiu um limite de cota ou de uso simultâneo, ou o saldo se esgotou. Verifique seu plano e saldo, ou tente novamente mais tarde.",
+    local_vram_exhausted:
+      "Não há memória gráfica disponível suficiente para este modelo local.",
+    local_resource_busy:
+      "A memória local ou as threads da CPU estão em uso. Tente novamente quando a tarefa atual terminar.",
     policy_blocked: "A política atual bloqueia esta operação.",
     unsupported: "O provedor não oferece suporte a esta operação.",
     cancelled: "A operação foi cancelada.",
@@ -280,6 +288,8 @@ export const FAILURE_CASES: ReadonlyArray<{
       ["request_rejected", "review_configuration", "reviewConfiguration"],
       ["invalid_configuration", "review_configuration", "reviewConfiguration"],
       ["capacity_exhausted", "retry_after_delay", "retryLater"],
+      ["local_vram_exhausted", "retry_after_delay", "retryLater"],
+      ["local_resource_busy", "retry_after_delay", "retryLater"],
       ["policy_blocked", "review_policy", "reviewPolicy"],
       ["unsupported", "choose_supported_provider", "chooseSupportedProvider"],
       ["cancelled", "none", "runChecksAgain"],

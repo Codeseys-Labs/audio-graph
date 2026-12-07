@@ -2,5 +2,6 @@
 
 pub mod core;
 pub mod llm;
+pub mod tts;
 
 pub use core::*;
