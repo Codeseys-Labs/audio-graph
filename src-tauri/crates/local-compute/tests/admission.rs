@@ -123,6 +123,29 @@ fn apple_unified_cap_and_shared_host_pool_are_both_enforced() {
             .err(),
         Some(LocalVramExhausted)
     );
+    // Low live free unified memory still preserves the 512 MiB OS margin.
+    probe.free(GIB);
+    assert_eq!(
+        scheduler
+            .admit(Request {
+                bytes_per_layer: 512 * MIB + 1,
+                ..exact
+            })
+            .err(),
+        Some(LocalVramExhausted)
+    );
+    assert_eq!(
+        scheduler
+            .admit(Request {
+                bytes_per_layer: 512 * MIB,
+                ..exact
+            })
+            .unwrap()
+            .allocation()
+            .vram,
+        512 * MIB
+    );
+    probe.free(total);
     let resident = scheduler.admit(exact).unwrap();
     assert_eq!(resident.allocation().vram, cap);
     assert_eq!(
@@ -184,10 +207,12 @@ fn priority_protects_active_equal_and_higher_residents_and_pins_cpu_vad() {
             );
             let parked = resident.park(42u8);
             let result = scheduler.admit(request(incoming));
-            assert_eq!(result.is_ok(), incoming < owner);
+            let may_evict = incoming < owner
+                || (incoming == P5PostSession && matches!(owner, P3SystemOne | P4Elastic));
+            assert_eq!(result.is_ok(), may_evict);
             assert_eq!(
                 parked.resume().map(|(value, _)| value),
-                (incoming >= owner).then_some(42)
+                (!may_evict).then_some(42)
             );
         }
     }

@@ -8,7 +8,8 @@ use std::{
 };
 
 /// Lower discriminants have precedence; only strictly lower-priority idle
-/// residents may be displaced. Active inference is never preempted.
+/// residents may be displaced, except P5 deferred workloads which may also
+/// evict idle P3/P4 leases. Active inference is never preempted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     P0PinnedVad,
@@ -17,6 +18,14 @@ pub enum Priority {
     P3SystemOne,
     P4Elastic,
     P5PostSession,
+}
+
+impl Priority {
+    fn can_evict_idle(self, resident: Self) -> bool {
+        self < resident
+            || (self == Self::P5PostSession
+                && matches!(resident, Self::P3SystemOne | Self::P4Elastic))
+    }
 }
 
 /// Set each backend's explicit worker count from this reservation. Zero means
@@ -214,7 +223,7 @@ impl Scheduler {
         let mut oldest = None;
         for (index, (id, _)) in state.idle.iter().enumerate() {
             let resident = state.residents[id];
-            if resident.priority <= request.priority {
+            if !request.priority.can_evict_idle(resident.priority) {
                 continue;
             }
             oldest.get_or_insert(index);
