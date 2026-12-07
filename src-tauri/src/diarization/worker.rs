@@ -582,7 +582,7 @@ mod imp {
             mut self,
             out: crossbeam_channel::Sender<StableSegment>,
             stop: Arc<AtomicBool>,
-        ) -> std::thread::JoinHandle<()> {
+        ) -> std::io::Result<std::thread::JoinHandle<()>> {
             std::thread::Builder::new()
                 .name("diarization-clustering".into())
                 .spawn(move || {
@@ -654,7 +654,6 @@ mod imp {
                         self.registry.len()
                     );
                 })
-                .expect("diarization-clustering worker thread spawn")
         }
 
         /// Run one window: diarize the trailing `take` samples, embed each local
