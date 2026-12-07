@@ -1137,26 +1137,34 @@ jobs:
           AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
         run: cargo test --locked -p audio-graph --lib --no-default-features --features "${{ matrix.features }}" ${{ matrix.test_filter }} -- --nocapture --test-threads=1
 
-      - name: Verify pinned Silero model and run parity tests
+      - name: Fetch and verify the pinned Silero VAD model
         if: matrix.profile == 'diarization-clustering'
-        working-directory: audio-graph/src-tauri
         shell: bash
-        env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
         run: |
-          model="$RUNNER_TEMP/silero-vad-v6.3-16k.onnx"
-          curl --fail --location --silent --show-error \
+          set -euo pipefail
+          model="$(mktemp -d)/silero-vad-v6.3-16k.onnx"
+          curl --fail --silent --show-error --location --retry 3 \
             'https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad_16k_op15.onnx' \
             --output "$model"
-          expected='59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b'
-          if command -v sha256sum >/dev/null; then
-            actual="$(sha256sum < "$model" | cut -d ' ' -f 1)"
+          sha=59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b
+          if [[ "${{ matrix.os }}" == macos ]]; then
+            echo "$sha  $model" | shasum -a 256 --check
           else
-            actual="$(shasum -a 256 < "$model" | cut -d ' ' -f 1)"
+            echo "$sha  $model" | sha256sum --check
           fi
-          test "$actual" = "$expected"
-          export AG_SILERO_VAD_MODEL="$model"
-          cargo test --locked -p audio-graph-local-compute --features vad-silero -- --ignored
+          if [[ "${{ matrix.os }}" == windows ]]; then
+            model="$(cygpath -w "$model")"
+          fi
+          echo "AG_SILERO_VAD_MODEL=$model" >> "$GITHUB_ENV"
+
+      # Not `shell: bash`: on Windows, Git Bash puts its own `link.exe` ahead
+      # of the MSVC linker and every build script fails to link.
+      - name: Silero parity tests against the pinned model
+        if: matrix.profile == 'diarization-clustering'
+        working-directory: audio-graph/src-tauri
+        env:
+          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
+        run: cargo test --locked -p audio-graph-local-compute --features vad-silero -- --ignored
 
   # ── Stage 2: Windows --debug CRT smoke (seed audio-graph-d47b) ─────
   # Runs nightly (flex), on manifest/ML/build pushes, or via manual dispatch.

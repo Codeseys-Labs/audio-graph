@@ -142,14 +142,17 @@ mod tests {
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
             .collect();
-        let expected = [
+        // The reference runtime's values to eight places. They are compared as
+        // f64 so the recorded digits are the ones tested: several of them are
+        // not exact f32 values.
+        let expected: [f64; 20] = [
             0.08451709, 0.05652577, 0.07536104, 0.10424688, 0.38995951, 0.32440633, 0.70259941,
             0.99470496, 0.98101985, 0.98685759, 0.99770260, 0.99868214, 0.99949884, 0.99973071,
             0.99989831, 0.99989140, 0.99965572, 0.99978471, 0.99966240, 0.99964505,
         ];
         for _ in 0..2 {
             for (frame, reference) in samples.chunks_exact(FRAME_SAMPLES).zip(expected) {
-                let probability = vad.probability(frame.try_into().unwrap()).unwrap();
+                let probability = f64::from(vad.probability(frame.try_into().unwrap()).unwrap());
                 assert!(
                     (probability - reference).abs() < 1e-6,
                     "{probability} != {reference}"
