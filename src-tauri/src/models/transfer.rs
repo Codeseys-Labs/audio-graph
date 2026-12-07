@@ -115,6 +115,37 @@ fn entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
     }
 }
 
+fn plain_dir(metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() && !crate::sessions::is_reparse_point(metadata)
+}
+
+fn create_plain_dir(path: &Path) -> Result<(), String> {
+    if let Err(error) = fs::create_dir(path)
+        && (error.kind() != ErrorKind::AlreadyExists
+            || !entry(path)?.as_ref().is_some_and(plain_dir))
+    {
+        return Err(io_error(error));
+    }
+    Ok(())
+}
+
+// Ordinary lookups open only an existing claim, and only in the gap between
+// renames. Wait for a live publisher; after a crash the OS releases its lock.
+// In either case readers get the canonical path, including for relative links.
+pub(crate) fn recover_model_for_read(root: &Path, name: &str) -> Result<(), String> {
+    let dir = Workspace::path(root, name);
+    if !entry(&dir)?.as_ref().is_some_and(plain_dir) || entry(&dir.join("previous"))?.is_none() {
+        return Ok(());
+    }
+    let lock = Workspace::open_lock(&dir, false)?;
+    lock.lock().map_err(io_error)?;
+    let target = root.join(name);
+    if entry(&target)?.is_none() {
+        Workspace { dir, _lock: lock }.recover_previous(&target)?;
+    }
+    Ok(())
+}
+
 // Keep the lock inode across invocations. OS locks disappear on process exit.
 // Downloads, imports and deletions of the same name share this claim.
 pub(super) struct Workspace {
@@ -129,8 +160,9 @@ impl Workspace {
 
     pub(super) fn has_partial(root: &Path, name: &str) -> bool {
         let dir = Self::path(root, name);
-        fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-            && Self::partial_files(&dir).is_ok_and(|files| !files.is_empty())
+        fs::symlink_metadata(&dir).is_ok_and(|m| plain_dir(&m))
+            && (fs::symlink_metadata(dir.join("ready")).is_ok()
+                || Self::partial_files(&dir).is_ok_and(|files| !files.is_empty()))
     }
 
     fn partial_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -152,36 +184,69 @@ impl Workspace {
         for path in &files {
             fs::remove_file(path).map_err(io_error)?;
         }
-        Ok(!files.is_empty())
+        Ok(self.discard("ready")? || !files.is_empty())
+    }
+
+    fn discard(&self, name: &str) -> Result<bool, String> {
+        let path = self.dir.join(name);
+        if entry(&path)?.is_none() {
+            return Ok(false);
+        }
+        remove_path(&path)?;
+        Ok(true)
+    }
+
+    // A killed process can leave any prefix of the component renames in
+    // ready/. Keep only pinned regular files and their real parent directories.
+    fn verified_stage(
+        &self,
+        files: &BTreeMap<String, Pin>,
+    ) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+        let stage = self.dir.join("ready");
+        let mut verified = std::collections::BTreeSet::new();
+        if let Some(metadata) = entry(&stage)? {
+            if plain_dir(&metadata) && !files.is_empty() {
+                let pins = files
+                    .iter()
+                    .map(|(name, pin)| (Path::new(name), pin))
+                    .collect();
+                retain_verified_files(&stage, Path::new(""), &pins, &mut verified)?;
+            } else {
+                remove_path(&stage)?;
+            }
+        }
+        Ok(verified)
+    }
+
+    fn open_lock(dir: &Path, create: bool) -> Result<fs::File, String> {
+        let path = dir.join("lock");
+        if entry(&path)?.is_some_and(|m| !m.is_file() || crate::sessions::is_reparse_point(&m)) {
+            return Err("Invalid model lock file".into());
+        }
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)
+            .map_err(io_error)
     }
 
     pub(super) fn claim(root: &Path, name: &str) -> Result<Self, String> {
         let dir = Self::path(root, name);
-        if let Err(error) = fs::create_dir(&dir)
-            && (error.kind() != ErrorKind::AlreadyExists
-                || !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()))
-        {
-            return Err(io_error(error));
-        }
-        let path = dir.join("lock");
-        if entry(&path)?.is_some_and(|m| !m.is_file()) {
-            return Err("Invalid model lock file".into());
-        }
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(io_error)?;
+        create_plain_dir(&dir)?;
+        let lock = Self::open_lock(&dir, true)?;
         lock.try_lock()
             .map_err(|e| format!("Could not claim model {name}: {e}"))?;
         let ws = Self { dir, _lock: lock };
-        ws.recover(&root.join(name))?;
+        ws.recover_previous(&root.join(name))?;
+        // Even a tar with every expected file may end in an invalid member.
+        // Only a successful unpack gets renamed to ready.
+        ws.discard("unpacking")?;
         Ok(ws)
     }
 
-    fn recover(&self, target: &Path) -> Result<(), String> {
+    fn recover_previous(&self, target: &Path) -> Result<(), String> {
         let backup = self.dir.join("previous");
         if entry(&backup)?.is_some() {
             if entry(target)?.is_some() {
@@ -189,10 +254,6 @@ impl Workspace {
             } else {
                 fs::rename(backup, target).map_err(io_error)?
             }
-        }
-        let stage = self.dir.join("ready");
-        if entry(&stage)?.is_some() {
-            remove_path(&stage)?
         }
         Ok(())
     }
@@ -209,7 +270,7 @@ impl Workspace {
             if existing {
                 fs::rename(&backup, target).map_err(io_error)?
             }
-            return Err(io_error(e));
+            return Err(format!("Could not publish verified model directory: {e}"));
         }
         if existing && let Err(error) = remove_path(&backup) {
             log::warn!("Model installed; previous entry cleanup will be retried: {error}");
@@ -218,10 +279,41 @@ impl Workspace {
     }
 }
 
+fn retain_verified_files(
+    stage: &Path,
+    relative: &Path,
+    pins: &BTreeMap<&Path, &Pin>,
+    verified: &mut std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    for child in fs::read_dir(stage.join(relative)).map_err(io_error)? {
+        let child = child.map_err(io_error)?;
+        let relative = relative.join(child.file_name());
+        let path = child.path();
+        let metadata = fs::symlink_metadata(&path).map_err(io_error)?;
+        if plain_dir(&metadata)
+            && pins
+                .keys()
+                .any(|name| name.starts_with(&relative) && *name != relative)
+        {
+            retain_verified_files(stage, &relative, pins, verified)?;
+        } else if metadata.is_file()
+            && !crate::sessions::is_reparse_point(&metadata)
+            && pins
+                .get(relative.as_path())
+                .is_some_and(|pin| pin.verifies(&path))
+        {
+            verified.insert(relative);
+        } else {
+            remove_path(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn partial_len(path: &Path) -> Result<u64, String> {
     match entry(path)? {
         None => Ok(0),
-        Some(m) if m.is_file() => Ok(m.len()),
+        Some(m) if m.is_file() && !crate::sessions::is_reparse_point(&m) => Ok(m.len()),
         _ => Err("Invalid model partial file".into()),
     }
 }
@@ -412,7 +504,7 @@ pub(super) async fn install(
 ) -> Result<String, String> {
     pins.check(def)?;
     let target = root.join(def.filename);
-    let (workspace, cached) = {
+    let (workspace, cached, staged) = {
         let (root, pins, name, components, archive) = (
             root.to_owned(),
             pins.clone(),
@@ -426,7 +518,18 @@ pub(super) async fn install(
             let cached = pins
                 .installed(&existing, name, components, archive)?
                 .then_some(existing);
-            Ok((workspace, cached))
+            let staged = if cached.is_some() {
+                workspace.discard("ready")?;
+                Default::default()
+            } else {
+                let staged = workspace.verified_stage(&pins.files)?;
+                if archive.is_some() && staged.len() != pins.files.len() {
+                    // Extraction starts in an empty directory from the pinned archive.
+                    workspace.discard("ready")?;
+                }
+                staged
+            };
+            Ok((workspace, cached, staged))
         })
         .await?
     };
@@ -439,7 +542,10 @@ pub(super) async fn install(
     let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
     let result = async {
         let mut parts = Vec::new();
-        let mut needed = if def.archive_required_files.is_some() {
+        let archive = def.archive_required_files.is_some();
+        let archive_ready = archive && !staged.is_empty() && staged.len() == pins.files.len();
+        let mut archive_part = None;
+        let mut needed = if archive && !archive_ready {
             pins.files.values().map(|p| p.bytes).sum()
         } else {
             0
@@ -454,11 +560,20 @@ pub(super) async fn install(
         };
         for (index, (name, pin)) in items.into_iter().enumerate() {
             let part = workspace.dir.join(format!("{index}-{}.part", pin.sha256));
+            if archive {
+                archive_part = Some(part.clone());
+            }
+            if archive_ready || staged.contains(Path::new(name)) {
+                done += pin.bytes;
+                continue;
+            }
             needed += pin.bytes.saturating_sub(partial_len(&part)?);
             parts.push((name, pin, part));
         }
-        check_space(&workspace.dir, needed)?;
-        let client = build_download_client();
+        if needed > 0 {
+            check_space(&workspace.dir, needed)?;
+        }
+        let client = std::cell::LazyCell::new(build_download_client);
         for (name, pin, path) in &parts {
             let url = if name.is_empty() {
                 def.url.to_string()
@@ -484,7 +599,6 @@ pub(super) async fn install(
             .into_iter()
             .map(|(name, _, part)| (name.to_owned(), part))
             .collect::<Vec<_>>();
-        let archive = def.archive_required_files.is_some();
         // Move the OS claim into the blocking job. Even a cancelled waiter cannot
         // allow another installer to recover the stage while publication is running.
         download_disk_work(move || {
@@ -492,11 +606,16 @@ pub(super) async fn install(
                 fs::rename(&parts[0].1, &target).map_err(io_error)?;
             } else {
                 let stage = workspace.dir.join("ready");
-                fs::create_dir(&stage).map_err(io_error)?;
-                if archive {
-                    check_space(&stage, files.values().map(|p| p.bytes).sum())?;
-                    unpack(&parts[0].1, &stage, &files)?;
+                if let Some(archive) = &archive_part {
+                    if !archive_ready {
+                        let unpacking = workspace.dir.join("unpacking");
+                        fs::create_dir(&unpacking).map_err(io_error)?;
+                        check_space(&unpacking, files.values().map(|p| p.bytes).sum())?;
+                        unpack(archive, &unpacking, &files)?;
+                        fs::rename(unpacking, &stage).map_err(io_error)?;
+                    }
                 } else {
+                    create_plain_dir(&stage)?;
                     for (name, part) in &parts {
                         let dest = stage.join(name);
                         fs::create_dir_all(dest.parent().unwrap()).map_err(io_error)?;
@@ -504,7 +623,10 @@ pub(super) async fn install(
                     }
                 }
                 workspace.publish_dir(&stage, &target)?;
-                if archive && let Err(error) = fs::remove_file(&parts[0].1) {
+                if let Some(archive) = archive_part
+                    && let Err(error) = fs::remove_file(archive)
+                    && error.kind() != ErrorKind::NotFound
+                {
                     log::warn!(
                         "Could not remove verified model archive after installation: {}",
                         error.kind()

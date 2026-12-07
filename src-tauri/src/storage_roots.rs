@@ -433,28 +433,37 @@ pub(crate) fn legacy_models_root(_: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Select the store independently for each model, including on mixed installs.
-/// A present local entry (even a dangling link) owns the name.
-pub(crate) fn model_read_root<'a>(
-    primary: &'a std::path::Path,
-    name: &std::path::Path,
-) -> std::borrow::Cow<'a, std::path::Path> {
-    #[cfg(windows)]
-    if name
-        .components()
-        .all(|c| matches!(c, std::path::Component::Normal(_)))
-        && matches!(std::fs::symlink_metadata(primary.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        && let Some(legacy) = legacy_models_root(primary)
-        && std::fs::symlink_metadata(legacy.join(name)).is_ok()
-    {
-        return std::borrow::Cow::Owned(legacy);
-    }
-    #[cfg(not(windows))]
-    let _ = name;
-    std::borrow::Cow::Borrowed(primary)
-}
-
+/// A local entry (even a dangling link) owns its name through a directory swap.
 pub(crate) fn model_path(primary: &std::path::Path, name: impl AsRef<std::path::Path>) -> PathBuf {
-    model_read_root(primary, name.as_ref()).join(name)
+    use std::path::Component;
+    let name = name.as_ref();
+    let local = primary.join(name);
+    let mut components = name.components();
+    let Some(Component::Normal(model)) = components.next() else {
+        return local;
+    };
+    if !components.all(|c| matches!(c, Component::Normal(_))) {
+        return local;
+    }
+    let local_model = primary.join(model);
+    let missing = || matches!(std::fs::symlink_metadata(&local_model), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !missing() {
+        return local;
+    }
+    if let Some(model) = model.to_str()
+        && let Err(error) = crate::models::recover_model_for_read(primary, model)
+    {
+        log::warn!("Could not recover interrupted model publication: {error}");
+        return local;
+    }
+    #[cfg(windows)]
+    if let Some(legacy) = legacy_models_root(primary)
+        && std::fs::symlink_metadata(legacy.join(name)).is_ok()
+        && missing()
+    {
+        return legacy.join(name);
+    }
+    local
 }
 
 fn identifier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &str {

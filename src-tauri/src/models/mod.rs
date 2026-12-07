@@ -5,6 +5,7 @@
 //! based model setup with a cross-platform Rust implementation.
 
 mod transfer;
+pub(crate) use transfer::recover_model_for_read;
 #[cfg(test)]
 mod transfer_tests;
 
@@ -1024,8 +1025,8 @@ pub fn delete_model<R: tauri::Runtime>(
     }
 
     let models_dir = resolve_models_dir(app)?;
-    if !crate::storage_roots::model_path(&models_dir, filename).exists()
-        && !models_dir.join(format!(".{filename}.transfer")).exists()
+    if !models_dir.join(format!(".{filename}.transfer")).exists()
+        && !crate::storage_roots::model_path(&models_dir, filename).exists()
     {
         return Err(format!("Model file not found: {filename}"));
     }

@@ -313,6 +313,10 @@ async fn malformed_range_never_changes_the_prefix_or_published_target() {
 }
 
 fn archive() -> Vec<u8> {
+    archive_with(&["upstream/weights.onnx"])
+}
+
+fn archive_with(names: &[&str]) -> Vec<u8> {
     let mut tar = tar::Builder::new(bzip2::write::BzEncoder::new(
         Vec::new(),
         bzip2::Compression::fast(),
@@ -321,8 +325,9 @@ fn archive() -> Vec<u8> {
     header.set_size(DATA.len() as u64);
     header.set_mode(0o644);
     header.set_cksum();
-    tar.append_data(&mut header, "upstream/weights.onnx", DATA)
-        .unwrap();
+    for name in names {
+        tar.append_data(&mut header, name, DATA).unwrap();
+    }
     tar.into_inner().unwrap().finish().unwrap()
 }
 
@@ -418,56 +423,80 @@ fn write_bundle(dir: &Path, files: &[(&str, &[u8])]) {
 
 #[test]
 fn restart_discovery_restores_the_local_name_before_considering_roaming() {
-    let store = Store::new();
-    let root = &store.0;
-    #[cfg(windows)]
-    let local = crate::storage_roots::test_root::process_root()
-        .join("local-data")
-        .join(root.file_name().unwrap())
-        .join("models");
-    #[cfg(not(windows))]
-    let local = root.join("models");
-    let name = "fixture";
-    assert_eq!(
-        crate::storage_roots::model_path(&local, name),
-        local.join(name)
-    );
-    assert!(!local.exists(), "a fresh lookup created the store");
-    #[cfg(windows)]
-    let roaming = crate::storage_roots::legacy_models_root(&local).unwrap();
-    #[cfg(windows)]
-    {
-        write_bundle(&roaming.join(name), &[("weights", b"roaming")]);
+    use crate::storage_roots::test_root;
+    const EXIT_BETWEEN_RENAMES: &str = "AUDIOGRAPH_TEST_EXIT_BETWEEN_MODEL_RENAMES";
+    let name = DIAR_SEG_PYANNOTE_DIR;
+    if std::env::var_os(EXIT_BETWEEN_RENAMES).is_some() {
+        let local = PathBuf::from(std::env::var_os(test_root::PROCESS_PARENT_ENV).unwrap());
+        test_root::assert_owned(&local);
+        let _claim = Workspace::claim(&local, name).unwrap();
+        let workspace = local.join(format!(".{name}.transfer"));
+        write_bundle(&workspace.join("ready"), &[("weights", b"new")]);
+        fs::rename(local.join(name), workspace.join("previous")).unwrap();
+        std::process::exit(71); // The OS must release the claim without running Drop.
+    }
+    crate::user_data::in_private_test_process(|| {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier = "com.audiograph.swap-fixture".into();
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        let local = resolve_models_dir(app.handle()).unwrap();
         assert_eq!(
             crate::storage_roots::model_path(&local, name),
-            roaming.join(name)
+            local.join(name)
         );
-        assert!(
-            !local.exists(),
-            "a roaming-only lookup created the local store"
-        );
-    }
-    let target = local.join(name);
-    write_bundle(&target, &[("weights", b"local")]);
-    let claim = Workspace::claim(&local, name).unwrap();
-    let workspace = local.join(".fixture.transfer");
-    write_bundle(&workspace.join("ready"), &[("weights", b"new")]);
-    fs::rename(&target, workspace.join("previous")).unwrap();
-    drop(claim); // Process exit releases the OS lock at this disk state.
-
-    let resolved = crate::storage_roots::model_path(&local, name);
-    assert_eq!(resolved, target);
-    assert_eq!(fs::read(resolved.join("weights")).unwrap(), b"local");
-    assert_eq!(fs::read(workspace.join("ready/weights")).unwrap(), b"new");
-    #[cfg(windows)]
-    {
+        assert!(!local.exists(), "a fresh lookup created the store");
+        #[cfg(windows)]
+        let roaming = crate::storage_roots::legacy_models_root(&local).unwrap();
+        #[cfg(windows)]
+        {
+            write_bundle(&roaming.join(name), &[("weights", b"roaming")]);
+            assert_eq!(
+                crate::storage_roots::model_path(&local, name),
+                roaming.join(name)
+            );
+            assert!(
+                !local.exists(),
+                "a roaming-only lookup created the local store"
+            );
+        }
+        let target = local.join(name);
+        for file in DIAR_SEG_PYANNOTE_REQUIRED_FILES {
+            write_bundle(&target, &[(file, b"local")]);
+        }
+        let workspace = local.join(format!(".{name}.transfer"));
+        let child = test_root::child_command(&local)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(EXIT_BETWEEN_RENAMES, "1")
+            .output()
+            .unwrap();
         assert_eq!(
-            fs::read(roaming.join("fixture/weights")).unwrap(),
-            b"roaming"
+            child.status.code(),
+            Some(71),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
         );
-        fs::remove_dir_all(roaming.parent().unwrap()).unwrap();
-        fs::remove_dir_all(local.parent().unwrap()).unwrap();
-    }
+        assert!(!target.exists());
+
+        let listed = list_models(app.handle())
+            .unwrap()
+            .into_iter()
+            .find(|model| model.filename == name)
+            .unwrap();
+        assert!(listed.is_downloaded && listed.is_valid);
+        assert_eq!(Path::new(listed.local_path.as_deref().unwrap()), target);
+        assert_eq!(
+            fs::read(target.join(DIAR_SEG_PYANNOTE_FILE)).unwrap(),
+            b"local"
+        );
+        assert_eq!(fs::read(workspace.join("ready/weights")).unwrap(), b"new");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                fs::read(roaming.join(name).join("weights")).unwrap(),
+                b"roaming"
+            );
+        }
+    });
 }
 
 #[test]
@@ -591,6 +620,27 @@ async fn restart_publishes_a_complete_archive_stage_without_fetch_or_expansion()
     assert_eq!(fs::read(root.join("fixture/weights.onnx")).unwrap(), DATA);
 }
 
+#[tokio::test]
+async fn restart_does_not_publish_files_from_a_rejected_archive() {
+    let store = Store::new();
+    let archive = archive_with(&["upstream/weights.onnx", "upstream/unexpected"]);
+    let (url, server) = serve(vec![reply(None, "200 OK", &archive)]).await;
+    let mut def = bare(&url);
+    def.archive_required_files = Some(&["weights.onnx"]);
+    let pins = Manifest {
+        payload: Some(pin(&archive)),
+        files: BTreeMap::from([("weights.onnx".into(), pin(DATA))]),
+    };
+    let target = store.0.join("fixture");
+    write_bundle(&target, &[("old", b"old")]);
+    for _ in 0..2 {
+        let error = install(&def, &pins, &store.0, |_| {}).await.unwrap_err();
+        assert!(error.contains("Unexpected model archive member"), "{error}");
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"old");
+    }
+    server.await.unwrap();
+}
+
 #[test]
 fn restart_discard_removes_a_stage_only_download_under_the_filename_claim() {
     let store = Store::new();
@@ -624,12 +674,12 @@ async fn restart_after_windows_denies_publication_preserves_both_installations()
     };
     let target = root.join("fixture");
     write_bundle(&target, &[("a", b"old")]);
-    let held = fs::OpenOptions::new()
+    let mut deny_rename = fs::OpenOptions::new();
+    deny_rename
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-        .share_mode(FILE_SHARE_READ.0)
-        .open(&target)
-        .unwrap();
+        .share_mode(FILE_SHARE_READ.0);
+    let held = deny_rename.open(&target).unwrap();
     assert!(install(&def, &pins, root, |_| {}).await.is_err());
     server.await.unwrap();
     assert_eq!(fs::read(target.join("a")).unwrap(), b"old");
@@ -639,6 +689,19 @@ async fn restart_after_windows_denies_publication_preserves_both_installations()
     );
     drop(held);
     def.url = "offline";
+    // Now let the first rename succeed but deny the second. Publication
+    // must roll the backup back into place and retain the verified stage.
+    let held = deny_rename
+        .open(root.join(".fixture.transfer/ready"))
+        .unwrap();
+    let error = install(&def, &pins, root, |_| {}).await.unwrap_err();
+    assert!(
+        error.contains("Could not publish verified model directory"),
+        "{error}"
+    );
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"old");
+    assert!(!root.join(".fixture.transfer/previous").exists());
+    drop(held);
     install(&def, &pins, root, |_| {}).await.unwrap();
     assert_eq!(fs::read(target.join("a")).unwrap(), DATA);
 }
@@ -661,4 +724,54 @@ fn each_compiled_catalog_entry_has_complete_integrity_metadata() {
             assert!(rev.bytes().all(|c| c.is_ascii_hexdigit()));
         }
     }
+}
+
+#[cfg(any(windows, unix))]
+#[tokio::test]
+async fn restart_does_not_follow_a_workspace_or_stage_directory_link() {
+    fn link(parent: &Path, name: &str, destination: &Path) {
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/j", name])
+                .arg(destination.components().collect::<PathBuf>())
+                .current_dir(parent)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(destination, parent.join(name)).unwrap();
+    }
+    let store = Store::new();
+    let root = store.0.join("models");
+    fs::create_dir(&root).unwrap();
+    let foreign = store.0.join("other-profile");
+    write_bundle(
+        &foreign,
+        &[("previous/a", b"old"), ("lock", b""), ("keep", DATA)],
+    );
+    link(&root, ".fixture.transfer", Path::new("../other-profile"));
+    assert!(!crate::storage_roots::model_path(&root, "fixture").exists());
+    assert!(Workspace::claim(&root, "fixture").is_err());
+    let workspace = root.join(".fixture.transfer");
+    remove_path(&workspace).unwrap();
+
+    let claim = Workspace::claim(&root, "fixture").unwrap();
+    let stage = workspace.join("ready");
+    fs::create_dir(&stage).unwrap();
+    link(&stage, "sub", Path::new("../../../other-profile"));
+    drop(claim);
+    let mut def = bare("offline");
+    def.component_required_files = Some(&["sub/keep"]);
+    let pins = Manifest {
+        files: BTreeMap::from([("sub/keep".into(), pin(DATA))]),
+        ..Default::default()
+    };
+    assert!(install(&def, &pins, &root, |_| {}).await.is_err());
+    assert!(!root.join("fixture").exists());
+    assert_eq!(fs::read(foreign.join("previous/a")).unwrap(), b"old");
+    assert_eq!(fs::read(foreign.join("keep")).unwrap(), DATA);
+    assert_eq!(fs::read_dir(&foreign).unwrap().count(), 3);
 }
