@@ -60,17 +60,17 @@ pub(crate) fn finish_worker<T>(
             let _ = rt.block_on(handle);
             return Err(realtime::cancelled());
         }
-        for _ in 0..64 {
-            if !rx.is_full() {
-                break;
-            }
-            match rx.try_recv() {
-                Ok(event) if is_terminal(&event) => {
-                    let _ = tx.try_send(event);
-                    break;
+        if rx.is_full() {
+            let batch = rx.capacity().unwrap_or(64).div_ceil(2).max(1);
+            for _ in 0..batch {
+                match rx.try_recv() {
+                    Ok(event) if is_terminal(&event) => {
+                        let _ = tx.try_send(event);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                Ok(_) => {}
-                Err(_) => break,
             }
         }
         std::thread::sleep(Duration::from_millis(5));
