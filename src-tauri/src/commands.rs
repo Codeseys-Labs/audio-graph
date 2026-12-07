@@ -1046,6 +1046,11 @@ fn local_asr_provider_availability_error(
     provider: &crate::settings::AsrProvider,
 ) -> Option<AppError> {
     match provider {
+        #[cfg(not(feature = "provider-aws"))]
+        crate::settings::AsrProvider::AwsTranscribe { .. } => Some(AppError::ProviderUnavailable {
+            provider: "AwsTranscribe".into(),
+            required_feature: "provider-aws".into(),
+        }),
         crate::settings::AsrProvider::LocalWhisper => {
             #[cfg(not(feature = "asr-whisper"))]
             {
@@ -1096,6 +1101,11 @@ fn local_llm_provider_availability_error(
     provider: &crate::settings::LlmProvider,
 ) -> Option<AppError> {
     match provider {
+        #[cfg(not(feature = "provider-aws"))]
+        crate::settings::LlmProvider::AwsBedrock { .. } => Some(AppError::ProviderUnavailable {
+            provider: "AwsBedrock".into(),
+            required_feature: "provider-aws".into(),
+        }),
         crate::settings::LlmProvider::LocalLlama => {
             #[cfg(not(feature = "llm-llama"))]
             {
@@ -3477,6 +3487,7 @@ pub fn update_tray_capturing(
 /// Returns `Ok(())` on success (identity resolved) or an error string on any
 /// failure — credentials missing, expired, wrong region, network blocked, etc.
 /// Callers are expected to wrap this in a `tokio::time::timeout`.
+#[cfg(feature = "provider-aws")]
 async fn aws_preflight_probe(
     region: String,
     credential_source: crate::settings::AwsCredentialSource,
@@ -3496,6 +3507,14 @@ async fn aws_preflight_probe(
         .await
         .map_err(|e| format!("{}", e))?;
     Ok(())
+}
+
+#[cfg(not(feature = "provider-aws"))]
+async fn aws_preflight_probe(
+    _region: String,
+    _credential_source: crate::settings::AwsCredentialSource,
+) -> Result<(), String> {
+    Err("AWS support requires provider-aws".into())
 }
 
 /// The committed capture a transcription or realtime start may attach to:
@@ -14623,10 +14642,34 @@ fn provider_config_readiness_note(
     }
 }
 
+fn missing_cloud_sdk(
+    descriptor: &crate::provider_registry::ProviderDescriptor,
+    settings: &crate::settings::AppSettings,
+) -> Option<&'static str> {
+    match descriptor.id {
+        "asr.aws_transcribe" | "llm.aws_bedrock" if !cfg!(feature = "provider-aws") => {
+            Some("provider-aws")
+        }
+        "realtime_agent.gemini_live"
+            if !cfg!(feature = "provider-vertex")
+                && matches!(
+                    settings.gemini.auth,
+                    crate::settings::GeminiAuthMode::VertexAI { .. }
+                ) =>
+        {
+            Some("provider-vertex")
+        }
+        _ => None,
+    }
+}
+
 fn provider_has_automatic_health_probe(
     descriptor: &crate::provider_registry::ProviderDescriptor,
     settings: &crate::settings::AppSettings,
 ) -> bool {
+    if missing_cloud_sdk(descriptor, settings).is_some() {
+        return false;
+    }
     match descriptor.id {
         "realtime_agent.gemini_live" => {
             matches!(
@@ -14994,12 +15037,17 @@ fn base_provider_readiness(
         &missing,
         config_note.as_ref(),
     );
-    let status = if missing.is_empty() {
+    let missing_sdk = missing_cloud_sdk(descriptor, settings);
+    let status = if missing_sdk.is_some() {
+        ProviderReadinessStatus::Error
+    } else if missing.is_empty() {
         ProviderReadinessStatus::Unchecked
     } else {
         ProviderReadinessStatus::MissingCredentials
     };
-    let note = if !missing.is_empty() {
+    let note = if missing_sdk.is_some() {
+        ProviderReadinessNote::Failed
+    } else if !missing.is_empty() {
         ProviderReadinessNote::MissingCredentials { keys: missing }
     } else if let Some(note) = config_note {
         note
@@ -15032,8 +15080,21 @@ fn base_provider_readiness(
         voice_catalog,
         language_catalog,
         openrouter_models: vec![],
-        runtime: None,
-        diagnostic: None,
+        runtime: missing_sdk.map(|feature| ProviderRuntimeReadiness {
+            status: ProviderRuntimeReadinessStatus::FeatureMissing,
+            required_feature: Some(feature.into()),
+            runtime_version: None,
+            model_id: None,
+        }),
+        diagnostic: missing_sdk.map(|_| {
+            RuntimeErrorDiagnostic::new(
+                RuntimeErrorCode::Unsupported,
+                false,
+                RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+                RuntimeDiagnosticContext::new(RuntimeOperation::ProviderReadiness),
+            )
+            .into()
+        }),
         effective_stt_fidelity: effective_stt_fidelity(descriptor, settings),
     }
 }
@@ -16524,17 +16585,32 @@ async fn probe_aws_credentials(
             .into(),
         );
     }
-    let sdk_config = crate::aws_util::build_aws_sdk_config_with_draft_credentials(
-        region,
-        credential_source,
-        secret_access_key,
-        session_token,
-    )
-    .await?;
-    sts_caller_identity_check(&sdk_config).await
+    #[cfg(feature = "provider-aws")]
+    {
+        let sdk_config = crate::aws_util::build_aws_sdk_config_with_draft_credentials(
+            region,
+            credential_source,
+            secret_access_key,
+            session_token,
+        )
+        .await?;
+        sts_caller_identity_check(&sdk_config).await
+    }
+    #[cfg(not(feature = "provider-aws"))]
+    {
+        let _ = (credential_source, secret_access_key, session_token);
+        Err(RuntimeErrorDiagnostic::new(
+            RuntimeErrorCode::Unsupported,
+            false,
+            RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+            aws_check_context(),
+        )
+        .into())
+    }
 }
 
 /// One `GetCallerIdentity` call under `sdk_config`, as a closed cause.
+#[cfg(feature = "provider-aws")]
 async fn sts_caller_identity_check(sdk_config: &aws_config::SdkConfig) -> AppResult<()> {
     aws_sdk_sts::Client::new(sdk_config)
         .get_caller_identity()
@@ -16558,6 +16634,7 @@ fn aws_check_context() -> RuntimeDiagnosticContext {
 /// error code. Neither the SDK's text nor the service message (which names
 /// the caller's ARN and account) is read; a code outside the allowlist is
 /// `internal`. `status` is the HTTP status of the response, when there was one.
+#[cfg(feature = "provider-aws")]
 fn sts_failure_diagnostic<R>(
     error: &aws_sdk_sts::error::SdkError<
         aws_sdk_sts::operation::get_caller_identity::GetCallerIdentityError,
@@ -16607,6 +16684,7 @@ fn sts_failure_diagnostic<R>(
 }
 
 /// STS error codes, by exact match, as the query protocol reports them.
+#[cfg(feature = "provider-aws")]
 fn sts_service_code_diagnostic(code: Option<&str>) -> RuntimeDiagnostic {
     let context = aws_check_context().with_status_class(
         audio_graph_ipc_contract::runtime_diagnostic::RuntimeStatusClass::ClientError,
@@ -24653,6 +24731,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-aws")]
     fn an_sts_failure_is_classified_by_kind_and_code_without_its_text() {
         use aws_sdk_sts::error::{ConnectorError, ErrorMetadata, SdkError};
         use aws_sdk_sts::operation::get_caller_identity::GetCallerIdentityError;
@@ -24740,6 +24819,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-aws")]
     fn a_stopped_sts_redirect_is_a_rejected_request() {
         use aws_sdk_sts::error::{ErrorMetadata, SdkError};
         use aws_sdk_sts::operation::get_caller_identity::GetCallerIdentityError;
@@ -24766,6 +24846,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "provider-aws")]
     async fn the_sts_check_reports_a_stopped_redirect_as_a_rejected_request() {
         // Through the SDK: its HTTP layer does not follow the 307, and the
         // check reads the raw status the error carries.
@@ -26235,6 +26316,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-vertex")]
     fn gemini_vertex_readiness_is_unchecked_without_automatic_probe() {
         let descriptor = crate::provider_registry::provider_registry()
             .iter()
@@ -26267,6 +26349,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-vertex")]
     fn gemini_vertex_readiness_reports_missing_non_secret_config() {
         let descriptor = crate::provider_registry::provider_registry()
             .iter()
@@ -26339,6 +26422,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "provider-aws")]
     fn aws_profile_readiness_requires_profile_name_before_probe() {
         let descriptor = crate::provider_registry::provider_registry()
             .iter()
@@ -26366,6 +26450,40 @@ mod tests {
             &settings,
             &store
         ));
+    }
+
+    #[cfg(not(any(feature = "provider-aws", feature = "provider-vertex")))]
+    #[tokio::test]
+    async fn disabled_cloud_sdks_report_the_missing_feature_without_probing() {
+        let mut settings = crate::settings::AppSettings::default();
+        settings.gemini.auth = crate::settings::GeminiAuthMode::VertexAI {
+            project_id: "project".into(),
+            location: "region".into(),
+            service_account_path: None,
+        };
+        for (id, feature) in [
+            ("asr.aws_transcribe", "provider-aws"),
+            ("llm.aws_bedrock", "provider-aws"),
+            ("realtime_agent.gemini_live", "provider-vertex"),
+        ] {
+            let descriptor = crate::provider_registry::descriptor_by_id(id);
+            let entry = base_provider_readiness(descriptor, &settings, &Default::default(), 0);
+            assert_eq!(entry.status, ProviderReadinessStatus::Error);
+            assert!(!entry.automatic_probe_available);
+            assert_eq!(
+                entry.runtime.unwrap().required_feature.as_deref(),
+                Some(feature)
+            );
+            assert_eq!(entry.diagnostic.unwrap().to_string(), "runtime/unsupported");
+        }
+        let result = test_aws_credentials("us-east-1".into(), Default::default(), None, None).await;
+        assert_eq!(result.unwrap_err().to_string(), "runtime/unsupported");
+        assert_eq!(
+            crate::gemini::validate_auth_configuration(&settings.gemini.auth)
+                .unwrap_err()
+                .to_string(),
+            "runtime/unsupported"
+        );
     }
 
     #[test]
@@ -27530,6 +27648,18 @@ mod tests {
             ),
             (
                 format!(
+                    "{openrouter}openrouter_routing_policy: {{preferred_min_throughput: VALUE}}\n"
+                ),
+                ".nan",
+            ),
+            (
+                format!(
+                    "{openrouter}openrouter_routing_policy: {{preferred_max_latency: VALUE}}\n"
+                ),
+                "-.inf",
+            ),
+            (
+                format!(
                     "{openrouter}openrouter_routing_policy: {{max_price: {{prompt: VALUE}}}}\n"
                 ),
                 ".inf",
@@ -27538,8 +27668,8 @@ mod tests {
         for (template, non_finite) in cases {
             let state = AppState::new();
             let parse = |value: &str| {
-                serde_yaml::from_str::<crate::settings::AppSettings>(
-                    &template.replace("VALUE", value),
+                crate::config_yaml::parse::<crate::settings::AppSettings>(
+                    template.replace("VALUE", value).as_bytes(),
                 )
                 .expect("fixture settings parse")
             };

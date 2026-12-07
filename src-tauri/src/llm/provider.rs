@@ -1922,13 +1922,33 @@ impl RoutedLlm for OpenRouterLlm {
 /// route has no blocking client, so `complete` is refused as `unsupported`
 /// and [`LlmCapabilities::supports_blocking`] says so.
 pub(crate) struct BedrockLlm {
+    #[cfg(feature = "provider-aws")]
     pub(crate) region: String,
     pub(crate) model_id: String,
+    #[cfg(feature = "provider-aws")]
     pub(crate) credential_source: AwsCredentialSource,
     pub(crate) policy: crate::asr::ProviderContentEgressPolicy,
 }
 
 impl BedrockLlm {
+    pub(crate) fn new(
+        region: String,
+        model_id: String,
+        credential_source: AwsCredentialSource,
+        policy: crate::asr::ProviderContentEgressPolicy,
+    ) -> Self {
+        #[cfg(not(feature = "provider-aws"))]
+        let _ = (region, credential_source);
+        Self {
+            #[cfg(feature = "provider-aws")]
+            region,
+            model_id,
+            #[cfg(feature = "provider-aws")]
+            credential_source,
+            policy,
+        }
+    }
+
     fn template(&self, auth: &AuthorizedDispatch) -> LlmReceiptTemplate {
         LlmReceiptTemplate::from_dispatch(
             auth,
@@ -1942,7 +1962,11 @@ impl BedrockLlm {
 #[async_trait]
 impl LlmProvider for BedrockLlm {
     fn capabilities(&self) -> LlmCapabilities {
-        capabilities_for(self.route(), EgressBoundary::Cloud, false, false)
+        LlmCapabilities {
+            supports_streaming: cfg!(feature = "provider-aws"),
+            supports_cancellation: cfg!(feature = "provider-aws"),
+            ..capabilities_for(self.route(), EgressBoundary::Cloud, false, false)
+        }
     }
 
     async fn complete(
@@ -1962,26 +1986,34 @@ impl LlmProvider for BedrockLlm {
         let template = self.template(&request.auth);
         request
             .check_egress()
-            .map_err(|_| refusal(&template, crate::llm::bedrock::policy_blocked()))?;
-        let LlmPrompt::GroundedChat { context, history } = request.prompt else {
-            return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
-        };
-        let params = stream_params(request.sampling, StreamParams::default());
-        let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
-            self.region.clone(),
-            self.model_id.clone(),
-            self.credential_source.clone(),
-            chat_messages(&history),
-            context,
-            params.max_tokens,
-            params.temperature,
-        )
-        // Defense in depth: the adapter checks the same policy again before
-        // it builds an SDK client.
-        .with_content_egress_policy(self.policy);
-        Ok(producer_stream(template, &request.auth, |tx| {
-            Box::pin(adapter.run(tx, cancel, StreamContextMetadata::default()))
-        }))
+            .map_err(|_| refusal(&template, diagnostic(Code::PolicyBlocked, INFERENCE)))?;
+        #[cfg(not(feature = "provider-aws"))]
+        {
+            let _ = cancel;
+            Err(refusal(&template, unsupported_diagnostic(&request.auth)))
+        }
+        #[cfg(feature = "provider-aws")]
+        {
+            let LlmPrompt::GroundedChat { context, history } = request.prompt else {
+                return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
+            };
+            let params = stream_params(request.sampling, StreamParams::default());
+            let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
+                self.region.clone(),
+                self.model_id.clone(),
+                self.credential_source.clone(),
+                chat_messages(&history),
+                context,
+                params.max_tokens,
+                params.temperature,
+            )
+            // Defense in depth: the adapter checks the same policy again before
+            // it builds an SDK client.
+            .with_content_egress_policy(self.policy);
+            Ok(producer_stream(template, &request.auth, |tx| {
+                Box::pin(adapter.run(tx, cancel, StreamContextMetadata::default()))
+            }))
+        }
     }
 }
 
@@ -1998,7 +2030,7 @@ impl RoutedLlm for BedrockLlm {
         self.policy
             .check_prompt("llm.aws_bedrock")
             .and_then(|()| self.policy.check_json("llm.aws_bedrock"))
-            .map_err(|_| crate::llm::bedrock::policy_blocked())?;
+            .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))?;
         mint_for(
             self.route(),
             EgressBoundary::Cloud,
@@ -2006,7 +2038,7 @@ impl RoutedLlm for BedrockLlm {
             self.policy.contract(),
             data_classes,
         )
-        .map_err(|_| crate::llm::bedrock::policy_blocked())
+        .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))
     }
 }
 
@@ -2073,12 +2105,12 @@ pub(crate) fn resolve_stream_provider(request: &StreamChatRequest) -> Arc<dyn Ro
             region,
             model_id,
             credential_source,
-        } => Arc::new(BedrockLlm {
-            region: region.clone(),
-            model_id: model_id.clone(),
-            credential_source: credential_source.clone(),
+        } => Arc::new(BedrockLlm::new(
+            region.clone(),
+            model_id.clone(),
+            credential_source.clone(),
             policy,
-        }),
+        )),
     }
 }
 
@@ -2221,12 +2253,12 @@ mod tests {
     }
 
     fn bedrock_adapter(policy: AppPolicy) -> BedrockLlm {
-        BedrockLlm {
-            region: "us-east-1".to_string(),
-            model_id: "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
-            credential_source: AwsCredentialSource::default(),
+        BedrockLlm::new(
+            "us-east-1".into(),
+            "anthropic.claude-3-5-sonnet-20241022-v2:0".into(),
+            AwsCredentialSource::default(),
             policy,
-        }
+        )
     }
 
     /// A job's copy of `client`, admitted from a slot that still holds it.
@@ -2428,21 +2460,41 @@ mod tests {
 
         // Bedrock streams only. Its adapter refuses before building the SDK
         // client, so no AWS endpoint is resolved or dialled.
-        let request = bedrock_adapter(allow)
-            .chat_request(&history(), "private graph", LlmSamplingParams::default())
-            .expect("the twin mints");
-        let (end, receipt) = rt.block_on(async {
-            let stream =
-                dispatch_stream(&bedrock_adapter(blocked), request, CancellationToken::new())
-                    .await
-                    .expect("the adapter's own gate ends the stream");
-            terminal_of(stream).await
-        });
-        assert!(
-            matches!(&end, LlmStreamEnd::Failed(d) if code_of(d) == Some(Code::PolicyBlocked)),
-            "{end:?}"
-        );
-        assert!(receipt.data_classes.is_empty(), "nothing moved");
+        #[cfg(feature = "provider-aws")]
+        {
+            let request = bedrock_adapter(allow)
+                .chat_request(&history(), "private graph", LlmSamplingParams::default())
+                .expect("the twin mints");
+            let (end, receipt) = rt.block_on(async {
+                let stream =
+                    dispatch_stream(&bedrock_adapter(blocked), request, CancellationToken::new())
+                        .await
+                        .expect("the adapter's own gate ends the stream");
+                terminal_of(stream).await
+            });
+            assert!(
+                matches!(&end, LlmStreamEnd::Failed(d) if code_of(d) == Some(Code::PolicyBlocked)),
+                "{end:?}"
+            );
+            assert!(receipt.data_classes.is_empty(), "nothing moved");
+        }
+        #[cfg(not(feature = "provider-aws"))]
+        {
+            let provider = bedrock_adapter(allow);
+            let request = provider
+                .chat_request(&history(), "private graph", LlmSamplingParams::default())
+                .unwrap();
+            let refused = rt
+                .block_on(dispatch_stream(
+                    &provider,
+                    request,
+                    CancellationToken::new(),
+                ))
+                .err()
+                .expect("no SDK in this build");
+            assert_eq!(code_of(&refused.diagnostic), Some(Code::Unsupported));
+            assert!(refused.receipt.data_classes.is_empty());
+        }
 
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(

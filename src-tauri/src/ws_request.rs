@@ -51,8 +51,8 @@ pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// installed yet.
 ///
 /// tokio-tungstenite's rustls path builds its client config with
-/// `ClientConfig::builder()`, which uses the process default provider. This
-/// dependency graph enables both the `aws-lc-rs` and `ring` rustls features
+/// `ClientConfig::builder()`, which uses the process default provider. Full cloud builds
+/// enable both the `aws-lc-rs` and `ring` rustls features
 /// (`ring` comes from gcp_auth's hyper-rustls), so rustls cannot pick a
 /// default on its own and would panic on the first `wss://` handshake.
 /// aws-lc-rs matches the provider reqwest and the AWS SDK already use.

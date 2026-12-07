@@ -353,72 +353,49 @@ fn read_yaml_bytes(path: &Path) -> Result<Option<Vec<u8>>, LegacyCredentialError
     }
 }
 
-fn parse_yaml<T: serde::de::DeserializeOwned + Default>(
-    bytes: Option<&[u8]>,
-) -> Result<T, LegacyCredentialError> {
+trait LegacyYamlRecord: serde::de::DeserializeOwned + Default {
+    fn check_collections(&self, _input: &[u8]) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+// All CredentialStore values are nullable strings.
+impl LegacyYamlRecord for CredentialStore {}
+impl LegacyYamlRecord for CredentialMigrationState {
+    fn check_collections(&self, input: &[u8]) -> Result<(), ()> {
+        crate::config_yaml::validate_collections(input, || {
+            let mut shape = serde_json::to_value(self)?;
+            if let Some(obj) = shape.as_object_mut() {
+                // `superseded_keys` uses `skip_serializing_if = "BTreeSet::is_empty"`,
+                // so restore its collection shape to reject explicit YAML `null`.
+                obj.entry("superseded_keys")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            }
+            Ok(shape)
+        })
+    }
+}
+
+fn parse_yaml<T: LegacyYamlRecord>(bytes: Option<&[u8]>) -> Result<T, LegacyCredentialError> {
     bytes.map_or_else(
         || Ok(T::default()),
         |bytes| {
-            serde_yaml::from_slice(bytes).map_err(|_| LegacyCredentialError(Code::CorruptRecord))
+            let record: T = crate::config_yaml::parse(bytes)
+                .map_err(|_| LegacyCredentialError(Code::CorruptRecord))?;
+            record
+                .check_collections(bytes)
+                .map_err(|_| LegacyCredentialError(Code::CorruptRecord))?;
+            Ok(record)
         },
     )
 }
 
-fn read_yaml<T: serde::de::DeserializeOwned + Default>(
-    path: &Path,
-) -> Result<T, LegacyCredentialError> {
+fn read_yaml<T: LegacyYamlRecord>(path: &Path) -> Result<T, LegacyCredentialError> {
     parse_yaml(read_yaml_bytes(path)?.as_deref())
 }
 
-/// The top-level entries of a YAML file that `known` does not name, as YAML to
-/// append to a rewrite, so a rewrite keeps what a newer version or a hand edit
-/// added. Known entries are skipped unparsed, so no secret is copied out.
-fn unknown_yaml_entries(
-    bytes: Option<&[u8]>,
-    known: &'static [&'static str],
-) -> Result<String, LegacyCredentialError> {
-    struct Unknown(&'static [&'static str]);
-
-    impl<'de> serde::de::Visitor<'de> for Unknown {
-        type Value = serde_yaml::Mapping;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a mapping")
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(serde_yaml::Mapping::new())
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut unknown = serde_yaml::Mapping::new();
-            while let Some(name) = map.next_key::<serde_yaml::Value>()? {
-                if name.as_str().is_some_and(|name| !self.0.contains(&name)) {
-                    unknown.insert(name, map.next_value()?);
-                } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                }
-            }
-            Ok(unknown)
-        }
-    }
-
-    let Some(bytes) = bytes else {
-        return Ok(String::new());
-    };
-    let unknown = serde::Deserializer::deserialize_map(
-        serde_yaml::Deserializer::from_slice(bytes),
-        Unknown(known),
-    )
-    .map_err(|_| LegacyCredentialError(Code::CorruptRecord))?;
-    if unknown.is_empty() {
-        return Ok(String::new());
-    }
-    serde_yaml::to_string(&unknown).map_err(|_| LegacyCredentialError(Code::Internal))
-}
+mod unknown_yaml;
+use unknown_yaml::unknown_yaml_entries;
 
 fn harden_permissions(path: &Path) -> Result<(), LegacyCredentialError> {
     crate::fs_util::try_set_owner_only(path)
@@ -1022,7 +999,7 @@ impl CredentialMigrationStateBackend {
         unknown: &str,
     ) -> Result<(), LegacyCredentialError> {
         let mut yaml =
-            serde_yaml::to_string(state).map_err(|_| LegacyCredentialError(Code::Internal))?;
+            serde_saphyr::to_string(state).map_err(|_| LegacyCredentialError(Code::Internal))?;
         yaml.push_str(unknown);
         let tmp_path = path.with_extension("yaml.tmp");
 
@@ -1132,8 +1109,8 @@ impl CredentialBackend for YamlCredentialBackend {
             let existing = read_yaml_bytes(&path)?;
             // Never overwrite a file this version cannot read.
             parse_yaml::<CredentialStore>(existing.as_deref())?;
-            let mut yaml =
-                serde_yaml::to_string(store).map_err(|_| LegacyCredentialError(Code::Internal))?;
+            let mut yaml = serde_saphyr::to_string(store)
+                .map_err(|_| LegacyCredentialError(Code::Internal))?;
             yaml.push_str(&unknown_yaml_entries(
                 existing.as_deref(),
                 ALLOWED_CREDENTIAL_KEYS,
@@ -3319,6 +3296,86 @@ mod tests {
     }
 
     #[test]
+    fn legacy_yaml_empty_null_duplicates_and_scalar_strings() {
+        for text in ["", " \n", "--- # empty\n", "# comment\n"] {
+            let store: CredentialStore = parse_yaml(Some(text.as_bytes())).unwrap();
+            assert!(store.openai_api_key.is_none());
+            assert!(
+                unknown_yaml_entries(Some(text.as_bytes()), ALLOWED_CREDENTIAL_KEYS)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        for text in [
+            "null",
+            "~",
+            "--- null # comment",
+            "openai_api_key: first\nopenai_api_key: second",
+        ] {
+            assert!(matches!(
+                parse_yaml::<CredentialStore>(Some(text.as_bytes())),
+                Err(LegacyCredentialError(Code::CorruptRecord))
+            ));
+        }
+        assert!(parse_yaml::<CredentialMigrationState>(Some(b"deleted_keys: null")).is_err());
+        assert!(parse_yaml::<CredentialMigrationState>(Some(b"deleted_keys:")).is_ok());
+        let store: CredentialStore =
+            parse_yaml(Some(b"openai_api_key: null\naws_profile: 0001")).unwrap();
+        assert!(store.openai_api_key.is_none());
+        assert_eq!(store.aws_profile.as_deref(), Some("0001"));
+        for (value, expected) in [
+            ("!!str null", "null"),
+            ("nUlL", "nUlL"),
+            ("!!str ~", "~"),
+            ("!!int null", "null"),
+            ("!!null 'value'", "value"),
+            ("!!str", ""),
+            ("!!binary YWJj", "YWJj"),
+        ] {
+            let input = format!("openai_api_key: {value}\n");
+            let parsed: CredentialStore = parse_yaml(Some(input.as_bytes())).unwrap();
+            assert_eq!(parsed.openai_api_key.as_deref(), Some(expected));
+            let saved = serde_saphyr::to_string(&parsed).unwrap();
+            let reread: CredentialStore = parse_yaml(Some(saved.as_bytes())).unwrap();
+            assert_eq!(reread.openai_api_key.as_deref(), Some(expected));
+        }
+        assert!(parse_yaml::<CredentialStore>(Some(b"openai_api_key: !!null invalid")).is_err());
+    }
+
+    #[test]
+    fn unknown_legacy_yaml_keeps_tags_nonfinite_numbers_and_shared_nodes() {
+        let input = b"openai_api_key: private-known\naws_profile: &profile '0001'\nfuture: !extra [*profile, .inf, '.inf', { ? [x, y] : &s shared, again: *s }]\n";
+        let kept = unknown_yaml_entries(Some(input), ALLOWED_CREDENTIAL_KEYS).unwrap();
+        assert!(!kept.contains("private-known"));
+        let mut actual = Vec::new();
+        let mut tagged = false;
+        for item in serde_saphyr::granit_parser::Parser::new_from_str(&kept) {
+            use serde_saphyr::granit_parser::Event;
+            match item.unwrap().0 {
+                Event::SequenceStart(_, _, Some(tag)) => {
+                    tagged = format!("{}{}", tag.handle, tag.suffix) == "!extra"
+                }
+                Event::Scalar(value, style, ..) if value == ".inf" => actual.push(style),
+                _ => {}
+            }
+        }
+        use serde_saphyr::granit_parser::ScalarStyle;
+        assert!(tagged);
+        assert_eq!(actual, [ScalarStyle::Plain, ScalarStyle::DoubleQuoted]);
+        let second = unknown_yaml_entries(Some(kept.as_bytes()), ALLOWED_CREDENTIAL_KEYS).unwrap();
+        let parsed: CredentialStore = parse_yaml(Some(second.as_bytes())).unwrap();
+        assert!(parsed.openai_api_key.is_none());
+        // Recursive aliases cannot smuggle a whole credential record into an unknown field.
+        assert!(
+            unknown_yaml_entries(
+                Some(b"&all {openai_api_key: private, extra: *all}"),
+                ALLOWED_CREDENTIAL_KEYS
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn malformed_credentials_yaml_parse_error_never_leaks_key_fragments() {
         const SENTINEL: &str = "canary-walnut-record";
         let path = process_root().join(format!("canary-walnut-path-{}", uuid::Uuid::new_v4()));
@@ -3339,16 +3396,6 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), SENTINEL);
         }
-
-        // Prove the leak was real: the raw serde_yaml Display DOES echo the
-        // scalar, so the redaction is load-bearing, not a no-op on this input.
-        let raw = serde_yaml::from_str::<CredentialStore>(&format!("\"{SENTINEL}\"\n"))
-            .expect_err("raw parse fails")
-            .to_string();
-        assert!(
-            raw.contains(SENTINEL),
-            "guard assumption broke: raw serde error no longer echoes the scalar: {raw}"
-        );
 
         let _ = fs::remove_file(&path);
     }
@@ -5188,16 +5235,16 @@ mod tests {
             Some("123456789012")
         );
         state.mark_deleted("openai_api_key").unwrap();
-        let file: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
+        let file: serde_json::Value =
+            serde_saphyr::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
         assert_eq!(file["openai_api_key"].as_str(), Some("canary-hazel-new"));
         assert_eq!(file["future_api_key"].as_str(), Some("canary-hazel-future"));
         assert_eq!(
             file["future_options"]["region"].as_str(),
             Some("canary-hazel-region")
         );
-        let marker: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        let marker: serde_json::Value =
+            serde_saphyr::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(
             marker["future_marker"].as_str(),
             Some("canary-hazel-marker")
@@ -5212,8 +5259,8 @@ mod tests {
             fallback_to_yaml: false,
         };
         keychain.delete("aws_profile").unwrap();
-        let file: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
+        let file: serde_json::Value =
+            serde_saphyr::from_str(&fs::read_to_string(&yaml_path).unwrap()).unwrap();
         assert!(file["aws_profile"].is_null());
         assert_eq!(file["future_api_key"].as_str(), Some("canary-hazel-future"));
         assert_eq!(file["future_count"].as_u64(), Some(3));
@@ -5222,8 +5269,8 @@ mod tests {
             file["future_options"]["region"].as_str(),
             Some("canary-hazel-region")
         );
-        let marker: serde_yaml::Value =
-            serde_yaml::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        let marker: serde_json::Value =
+            serde_saphyr::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
         assert_eq!(
             marker["future_marker"].as_str(),
             Some("canary-hazel-marker")

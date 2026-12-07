@@ -354,12 +354,12 @@ fn streaming_only_provider(provider: &LlmProvider) -> BedrockLlm {
         } => (region.clone(), model_id.clone(), credential_source.clone()),
         _ => Default::default(),
     };
-    BedrockLlm {
+    BedrockLlm::new(
         region,
         model_id,
         credential_source,
-        policy: crate::asr::ProviderContentEgressPolicy::block("explicit_policy_required"),
-    }
+        crate::asr::ProviderContentEgressPolicy::block("explicit_policy_required"),
+    )
 }
 
 /// What one job runs with: its route's provider. See [`SharedBackends::admit`].

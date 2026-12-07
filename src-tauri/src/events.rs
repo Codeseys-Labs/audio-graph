@@ -1317,6 +1317,7 @@ pub struct AwsErrorPayload {
     pub raw_message: String,
 }
 
+#[cfg(feature = "provider-aws")]
 impl AwsErrorPayload {
     pub(crate) fn from_transcribe_diagnostic(
         failure: &crate::asr::aws_transcribe::TranscribeFailure,

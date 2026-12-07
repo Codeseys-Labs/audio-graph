@@ -41,6 +41,7 @@ pub mod card_telemetry;
 pub mod claim_evidence;
 pub mod commands;
 pub mod config;
+mod config_yaml;
 pub mod converse;
 pub mod crash_handler;
 pub mod credentials;

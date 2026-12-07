@@ -29,6 +29,7 @@ use uuid::Uuid;
 use whisper_rs::{FullParams, SamplingStrategy};
 
 pub mod assemblyai;
+#[cfg(feature = "provider-aws")]
 pub mod aws_transcribe;
 pub mod cloud;
 pub mod deepgram;
@@ -128,7 +129,10 @@ fn websocket_diagnostic(code: RuntimeErrorCode) -> RuntimeDiagnostic {
     asr_diagnostic(code, RuntimeTransport::Websocket)
 }
 
-fn asr_diagnostic(code: RuntimeErrorCode, transport: RuntimeTransport) -> RuntimeDiagnostic {
+pub(crate) fn asr_diagnostic(
+    code: RuntimeErrorCode,
+    transport: RuntimeTransport,
+) -> RuntimeDiagnostic {
     use RuntimeErrorCode as Code;
     use RuntimeSafeRecoveryAction as Recovery;
 

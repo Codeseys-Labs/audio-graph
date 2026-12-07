@@ -23,6 +23,7 @@ pub(crate) const ENDPOINT_REFUSED: LegacyCredentialError =
     LegacyCredentialError(Code::AudienceNotAllowed);
 /// What a provider returns instead of taking credentials from the machine
 /// (an AWS default chain or named profile), which this reader does not cover.
+#[cfg(feature = "provider-aws")]
 pub(crate) const MACHINE_SOURCE_REFUSED: LegacyCredentialError =
     LegacyCredentialError(Code::StoreUnsupported);
 
