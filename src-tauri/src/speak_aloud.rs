@@ -98,9 +98,12 @@ impl SpeakAloudPipe {
             .ok_or_else(|| "tts_event_stream_unavailable".to_owned())?;
         let cancel_for_task = cancel.clone();
         let player_for_task = player.clone();
-        tokio::spawn(async move {
-            pump_audio(events, player_for_task, cancel_for_task).await;
-        });
+        crate::worker_group::process_workers().spawn_task_on(
+            &tokio::runtime::Handle::current(),
+            async move {
+                pump_audio(events, player_for_task, cancel_for_task).await;
+            },
+        );
         Ok(Some(Self {
             session,
             player,
@@ -169,16 +172,19 @@ impl SpeakAloudPipe {
         }
         session.flush().map_err(|e| format!("tts_flush:{e}"))?;
         let _ = session.close();
-        tokio::spawn(async move {
-            match session.finish().await {
-                Ok(receipt) => {
-                    if let Some(diagnostic) = receipt.terminal_diagnostic {
-                        log::warn!("TTS session ended: {diagnostic}");
+        crate::worker_group::process_workers().spawn_task_on(
+            &tokio::runtime::Handle::current(),
+            async move {
+                match session.finish().await {
+                    Ok(receipt) => {
+                        if let Some(diagnostic) = receipt.terminal_diagnostic {
+                            log::warn!("TTS session ended: {diagnostic}");
+                        }
                     }
+                    Err(diagnostic) => log::warn!("TTS session finish failed: {diagnostic}"),
                 }
-                Err(diagnostic) => log::warn!("TTS session finish failed: {diagnostic}"),
-            }
-        });
+            },
+        );
         Ok(())
     }
 

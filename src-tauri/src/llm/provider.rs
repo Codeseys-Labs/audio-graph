@@ -816,10 +816,11 @@ impl WorkPermit {
                 .is_ok()
     }
 
-    async fn wait<T>(
+    async fn wait<T: Send + 'static>(
         &self,
         task: tokio::task::JoinHandle<Option<T>>,
     ) -> Result<T, BlockingAbandoned> {
+        let task = crate::worker_group::OwnedTask::new(task);
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => {

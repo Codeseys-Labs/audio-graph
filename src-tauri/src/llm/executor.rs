@@ -5,6 +5,7 @@
 //! extraction jobs from monopolizing the shared LLM/API handles.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+#[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
@@ -150,12 +151,33 @@ pub enum LlmPriority {
 #[derive(Clone)]
 pub struct LlmExecutor {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
+    _lifetime: Arc<ExecutorLifetime>,
     run: JobRunner,
     backends: Arc<SharedBackends>,
 }
 
 /// Runs one job to its reply. Shared, so a replacement worker runs the same one.
 type JobRunner = Arc<dyn Fn(LlmJob) + Send + Sync>;
+
+type ExecutorQueue = (Mutex<QueueState>, Condvar);
+
+struct ExecutorLifetime(std::sync::Weak<ExecutorQueue>);
+
+impl ExecutorLifetime {
+    fn close(queue: &ExecutorQueue) {
+        let mut state = queue.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.worker = Worker::Closed;
+        queue.1.notify_all();
+    }
+}
+
+impl Drop for ExecutorLifetime {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0.upgrade() {
+            Self::close(&queue);
+        }
+    }
+}
 
 struct QueueState {
     interactive: VecDeque<LlmJob>,
@@ -166,6 +188,7 @@ struct QueueState {
 /// Who is taking jobs off the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Worker {
+    Closed,
     /// A thread is taking jobs.
     Running,
     /// No thread is taking jobs: none has started yet, or the last one ended
@@ -197,14 +220,14 @@ enum LlmJob {
         context: String,
         provider: LlmProvider,
         backends: BackendHandles,
-        response_tx: mpsc::Sender<LlmJobResult>,
+        response_tx: async_channel::Sender<LlmJobResult>,
     },
     Chat {
         messages: Vec<ChatMessage>,
         graph_context: String,
         provider: LlmProvider,
         backends: BackendHandles,
-        response_tx: mpsc::Sender<LlmJobResult>,
+        response_tx: async_channel::Sender<LlmJobResult>,
     },
     ProjectionPatch {
         job: ProjectionJob,
@@ -221,7 +244,7 @@ enum LlmJob {
         /// The job's calls and token counts, written as each call ends. The
         /// caller reads it when the worker ends without a reply.
         usage: Arc<Mutex<ProjectionJobUsage>>,
-        response_tx: mpsc::Sender<LlmJobResult>,
+        response_tx: async_channel::Sender<LlmJobResult>,
     },
 }
 
@@ -234,7 +257,7 @@ impl LlmJob {
         }
     }
 
-    fn response_tx(&self) -> &mpsc::Sender<LlmJobResult> {
+    fn response_tx(&self) -> &async_channel::Sender<LlmJobResult> {
         match self {
             Self::Extract { response_tx, .. }
             | Self::Chat { response_tx, .. }
@@ -452,15 +475,17 @@ impl LlmExecutor {
     }
 
     fn with_runner(backends: SharedBackends, run: JobRunner) -> Self {
+        let queue = Arc::new((
+            Mutex::new(QueueState {
+                interactive: VecDeque::new(),
+                background: VecDeque::new(),
+                worker: Worker::Retired,
+            }),
+            Condvar::new(),
+        ));
         let executor = Self {
-            queue: Arc::new((
-                Mutex::new(QueueState {
-                    interactive: VecDeque::new(),
-                    background: VecDeque::new(),
-                    worker: Worker::Retired,
-                }),
-                Condvar::new(),
-            )),
+            _lifetime: Arc::new(ExecutorLifetime(Arc::downgrade(&queue))),
+            queue,
             run,
             backends: Arc::new(backends),
         };
@@ -474,9 +499,16 @@ impl LlmExecutor {
         let queue = self.queue.clone();
         let run = self.run.clone();
         // The spawn error is OS prose; the failure itself is the whole signal.
-        let spawned = std::thread::Builder::new()
-            .name("llm-executor".to_string())
-            .spawn(move || worker_loop(queue, run));
+        let owner = Arc::downgrade(&queue);
+        let spawned = crate::worker_group::process_workers().spawn_service(
+            "llm-executor",
+            move || worker_loop(queue, run),
+            move || {
+                if let Some(queue) = owner.upgrade() {
+                    ExecutorLifetime::close(&queue);
+                }
+            },
+        );
         state.worker = if spawned.is_ok() {
             Worker::Running
         } else {
@@ -498,7 +530,38 @@ impl LlmExecutor {
         provider: LlmProvider,
         priority: LlmPriority,
     ) -> Option<ExtractionResult> {
-        let (response_tx, response_rx) = mpsc::channel();
+        Self::extraction_reply(
+            self.submit_extraction(text, speaker, context, provider, priority)
+                .recv_blocking(),
+        )
+    }
+
+    pub(crate) async fn extract_entities_async(
+        &self,
+        text: String,
+        speaker: String,
+        context: String,
+        provider: LlmProvider,
+        priority: LlmPriority,
+    ) -> Option<ExtractionResult> {
+        let executor = self.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            executor.submit_extraction(text, speaker, context, provider, priority)
+        })
+        .await
+        .expect("extraction backend admission");
+        Self::extraction_reply(reply.recv().await)
+    }
+
+    fn submit_extraction(
+        &self,
+        text: String,
+        speaker: String,
+        context: String,
+        provider: LlmProvider,
+        priority: LlmPriority,
+    ) -> async_channel::Receiver<LlmJobResult> {
+        let (response_tx, response_rx) = async_channel::bounded(1);
         let backends = self.backends.admit(&provider);
         self.enqueue(
             priority,
@@ -512,7 +575,13 @@ impl LlmExecutor {
             },
         );
 
-        match response_rx.recv() {
+        response_rx
+    }
+
+    fn extraction_reply(
+        reply: Result<LlmJobResult, async_channel::RecvError>,
+    ) -> Option<ExtractionResult> {
+        match reply {
             Ok(LlmJobResult::Extraction(result)) => result,
             Ok(LlmJobResult::Chat(_)) => {
                 log::warn!("LLM executor returned chat result for extraction request");
@@ -572,7 +641,7 @@ impl LlmExecutor {
             ));
             return Err(diagnostic);
         }
-        let (response_tx, response_rx) = mpsc::channel();
+        let (response_tx, response_rx) = async_channel::bounded(1);
         self.enqueue(
             LlmPriority::Interactive,
             LlmJob::Chat {
@@ -584,7 +653,7 @@ impl LlmExecutor {
             },
         );
 
-        match response_rx.recv() {
+        match response_rx.recv_blocking() {
             Ok(LlmJobResult::Chat(result)) => result,
             // The worker answered a chat job with another job's result.
             Ok(LlmJobResult::Extraction(_) | LlmJobResult::ProjectionPatch(_)) => {
@@ -619,7 +688,7 @@ impl LlmExecutor {
         sequence: u64,
         created_at_ms: u64,
     ) -> ProjectionPatchAttempt {
-        let (response_tx, response_rx) = mpsc::channel();
+        let (response_tx, response_rx) = async_channel::bounded(1);
         let attempted_route = Arc::new(Mutex::new(None));
         let usage = Arc::new(Mutex::new(ProjectionJobUsage::default()));
         let backends = self.backends.admit(&provider);
@@ -639,7 +708,7 @@ impl LlmExecutor {
             },
         );
 
-        match response_rx.recv() {
+        match response_rx.recv_blocking() {
             Ok(LlmJobResult::ProjectionPatch(attempt)) => attempt,
             // The two mismatch arms never reached a route.
             Ok(LlmJobResult::Extraction(_)) => ProjectionPatchAttempt {
@@ -751,7 +820,9 @@ impl Drop for RetireOnExit<'_> {
     fn drop(&mut self) {
         let queued = {
             let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.worker = Worker::Retired;
+            if state.worker != Worker::Closed {
+                state.worker = Worker::Retired;
+            }
             (
                 std::mem::take(&mut state.interactive),
                 std::mem::take(&mut state.background),
@@ -760,7 +831,7 @@ impl Drop for RetireOnExit<'_> {
         // Outside the lock: a job can hold a whole ledger. Each caller is told
         // why no result is coming, then its job is dropped.
         for job in queued.0.into_iter().chain(queued.1) {
-            let _ = job.response_tx().send(LlmJobResult::WorkerEnded);
+            let _ = job.response_tx().try_send(LlmJobResult::WorkerEnded);
         }
     }
 }
@@ -771,8 +842,14 @@ fn worker_loop(queue: Arc<(Mutex<QueueState>, Condvar)>, run: JobRunner) {
         let job = {
             let (lock, cvar) = &*queue;
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while state.interactive.is_empty() && state.background.is_empty() {
+            while state.worker != Worker::Closed
+                && state.interactive.is_empty()
+                && state.background.is_empty()
+            {
                 state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.worker == Worker::Closed {
+                return;
             }
             pop_next_job(&mut state)
         };
@@ -801,7 +878,7 @@ fn worker_loop(queue: Arc<(Mutex<QueueState>, Condvar)>, run: JobRunner) {
             }
             // A caller submitting its next job after this reply gets a new worker.
             drop(_retire);
-            let _ = reply.send(LlmJobResult::WorkerEnded);
+            let _ = reply.try_send(LlmJobResult::WorkerEnded);
             return;
         }
     }
@@ -825,7 +902,7 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
             response_tx,
         } => {
             let result = run_extraction(&backends, &provider, &text, &speaker, &context);
-            let _ = response_tx.send(LlmJobResult::Extraction(result));
+            let _ = response_tx.try_send(LlmJobResult::Extraction(result));
         }
         LlmJob::Chat {
             messages,
@@ -835,7 +912,7 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
             response_tx,
         } => {
             let result = run_chat(&backends, &provider, &messages, &graph_context);
-            let _ = response_tx.send(LlmJobResult::Chat(result));
+            let _ = response_tx.try_send(LlmJobResult::Chat(result));
         }
         LlmJob::ProjectionPatch {
             job,
@@ -866,7 +943,7 @@ fn run_job(job: LlmJob, speaker_repairs: &Mutex<HashMap<String, SpeakerRepairBud
             if budget.failed_repairs == 0 {
                 budgets.remove(&job.session_id);
             }
-            let _ = response_tx.send(LlmJobResult::ProjectionPatch(result));
+            let _ = response_tx.try_send(LlmJobResult::ProjectionPatch(result));
         }
     }
 }
@@ -3772,8 +3849,8 @@ mod tests {
 
     /// Build a `Chat` job tagged with `graph_context` so we can identify which
     /// job survived the queue, plus the receiver to assert drop semantics.
-    fn chat_job(tag: &str) -> (LlmJob, mpsc::Receiver<LlmJobResult>) {
-        let (tx, rx) = mpsc::channel();
+    fn chat_job(tag: &str) -> (LlmJob, async_channel::Receiver<LlmJobResult>) {
+        let (tx, rx) = async_channel::bounded(1);
         let job = LlmJob::Chat {
             messages: Vec::new(),
             graph_context: tag.to_string(),
@@ -3821,7 +3898,7 @@ mod tests {
         // The dropped front job's response_tx is gone → the caller's recv()
         // returns Err (the key correctness property → rule-based fallback).
         assert!(
-            first_rx.recv().is_err(),
+            first_rx.recv_blocking().is_err(),
             "dropping the oldest background job must drop its response_tx so the \
              caller's recv() returns Err"
         );
@@ -4994,6 +5071,7 @@ mod tests {
     #[test]
     fn an_executor_whose_worker_could_not_start_fails_at_once() {
         let executor = LlmExecutor {
+            _lifetime: Arc::new(ExecutorLifetime(std::sync::Weak::new())),
             queue: Arc::new((
                 Mutex::new(QueueState {
                     worker: Worker::Unavailable,
@@ -5056,27 +5134,28 @@ mod tests {
                 panic!("\"/home/{JOB_PANIC_CANARY}/model.gguf\" could not be read");
             }
             LlmJob::Chat { response_tx, .. } => {
-                let _ = response_tx.send(LlmJobResult::Chat(Ok(ChatOutcome {
+                let _ = response_tx.try_send(LlmJobResult::Chat(Ok(ChatOutcome {
                     text: "served".to_string(),
                     tokens_used: 0,
                 })));
             }
             LlmJob::Extract { response_tx, .. } => {
-                let _ = response_tx.send(LlmJobResult::Extraction(Some(ExtractionResult {
+                let _ = response_tx.try_send(LlmJobResult::Extraction(Some(ExtractionResult {
                     entities: Vec::new(),
                     relations: Vec::new(),
                 })));
             }
             LlmJob::ProjectionPatch { response_tx, .. } => {
-                let _ = response_tx.send(LlmJobResult::ProjectionPatch(ProjectionPatchAttempt {
-                    prompt_staleness: None,
-                    outcome: Err(ProjectionGenerationError::before_call(
-                        Cause::ProviderCallFailed,
-                        "served",
-                    )),
-                    attempted_route: None,
-                    usage: ProjectionJobUsage::default(),
-                }));
+                let _ =
+                    response_tx.try_send(LlmJobResult::ProjectionPatch(ProjectionPatchAttempt {
+                        prompt_staleness: None,
+                        outcome: Err(ProjectionGenerationError::before_call(
+                            Cause::ProviderCallFailed,
+                            "served",
+                        )),
+                        attempted_route: None,
+                        usage: ProjectionJobUsage::default(),
+                    }));
             }
         })
     }
@@ -5405,7 +5484,7 @@ mod tests {
             }
             _ => unreachable!(),
         };
-        response_tx.send(LlmJobResult::Chat(outcome)).unwrap();
+        response_tx.try_send(LlmJobResult::Chat(outcome)).unwrap();
     }
 
     #[test]
@@ -5606,6 +5685,95 @@ mod tests {
             AdmittedClients::default(),
         );
         assert!(result.is_err(), "chat with no backends resolves to an Err");
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn session_extraction_finishes_with_one_blocking_slot() {
+        crate::user_data::in_private_test_process(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            tauri::async_runtime::set(rt.handle().clone());
+            let app = crate::state::AppState::new();
+            let handle = crate::speech::shared_test_app_handle();
+            let session = app.current_session_id();
+            let executor = LlmExecutor::with_runner(
+                empty_shared(),
+                Arc::new(|job| {
+                    crate::shared_runtime::block_on(async {
+                        tokio::task::spawn_blocking(|| ()).await.unwrap();
+                    });
+                    job.response_tx()
+                        .try_send(LlmJobResult::Extraction(None))
+                        .unwrap();
+                }),
+            );
+            let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let workers = app.speech_workers.current();
+            let deps = crate::speech::ExtractionDeps {
+                active_session_id: &app.session_id,
+                transcript_ledger: &app.transcript_ledger,
+                expected_session_id: &session,
+                turn_speaker_timeline: None,
+                llm_engine: &app.llm_engine,
+                api_client: &app.api_client,
+                mistralrs_engine: &app.mistralrs_engine,
+                llm_executor: &executor,
+                llm_provider: &LlmProvider::LocalLlama,
+                llm_allow_cloud_fallbacks: false,
+                graph_extractor: &app.graph_extractor,
+                knowledge_graph: &app.knowledge_graph,
+                graph_snapshot: &app.graph_snapshot,
+                pipeline_status: &app.status,
+                app_handle: &handle,
+            };
+            // No runtime worker can start until block_on below. All four
+            // running reservations and 32 waiting places are deterministic.
+            for index in 0..37 {
+                crate::speech::spawn_extraction_task(
+                    &workers,
+                    "A short utterance".into(),
+                    "A".into(),
+                    String::new(),
+                    format!("segment-{index}"),
+                    0.,
+                    &deps,
+                    &count,
+                    &Arc::default(),
+                );
+            }
+            let done = rt.block_on(workers.drain(std::time::Duration::from_secs(5)));
+            rt.shutdown_background();
+            assert!(
+                done,
+                "the provider and materializer must share the single blocking slot"
+            );
+            assert_eq!(
+                count.load(Ordering::Relaxed),
+                36,
+                "all admitted jobs were published"
+            );
+        });
+    }
+
+    #[test]
+    fn last_executor_owner_releases_the_idle_worker() {
+        let executor = LlmExecutor::new(
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        );
+        let queue = Arc::downgrade(&executor.queue);
+        drop(executor);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while queue.strong_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(queue.strong_count(), 0, "idle worker still owns the queue");
     }
 
     #[test]
@@ -6692,7 +6860,7 @@ mod tests {
             empty_shared(),
             Arc::new(|job| {
                 if let LlmJob::ProjectionPatch { response_tx, .. } = job {
-                    let _ = response_tx.send(LlmJobResult::Chat(Ok(ChatOutcome {
+                    let _ = response_tx.try_send(LlmJobResult::Chat(Ok(ChatOutcome {
                         text: String::new(),
                         tokens_used: 0,
                     })));

@@ -721,9 +721,21 @@ impl CredentialRuntime {
         let (sender, receiver) = mpsc::sync_channel(CREDENTIAL_RUNTIME_CHANNEL_CAPACITY);
         let shared = Arc::downgrade(&self.shared);
         let token_source = Arc::clone(&self.token_source);
-        std::thread::Builder::new()
-            .name(CREDENTIAL_RUNTIME_THREAD_NAME.to_owned())
-            .spawn(move || runtime_worker_loop(receiver, shared, backend, event_sink, token_source))
+        let owner = shared.clone();
+        crate::worker_group::process_workers()
+            .spawn_service(
+                CREDENTIAL_RUNTIME_THREAD_NAME,
+                move || runtime_worker_loop(receiver, shared, backend, event_sink, token_source),
+                move || {
+                    if let Some(owner) = owner.upgrade() {
+                        owner
+                            .sender
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take();
+                    }
+                },
+            )
             .map_err(|_| internal_runtime_error(None))?;
         *configured = Some(sender);
         Ok(())

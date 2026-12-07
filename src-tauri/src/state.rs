@@ -234,7 +234,20 @@ pub type ProjectionJobRegistry =
     Arc<Mutex<Vec<(ProjectionKind, String, std::thread::JoinHandle<()>)>>>;
 
 /// Central application state, shared across Tauri commands and worker threads.
-pub struct AppState {
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct AppStateInner {
+    pub(crate) speech_workers: crate::worker_group::WorkerGeneration,
+    pub(crate) gemini_workers: crate::worker_group::WorkerGeneration,
+    pub(crate) app_workers: Arc<crate::worker_group::SessionWorkerGroup>,
     /// Unique session ID for the currently-active session (UUID v4).
     ///
     /// Wrapped in `Arc<RwLock<...>>` so `new_session_cmd` can rotate the ID
@@ -722,6 +735,7 @@ pub(crate) use projection_apply::{PendingProjectionApply, ProjectionApplyCommand
 /// materializers, event writer, and rotation guard.
 #[derive(Clone)]
 pub struct ProjectionRuntimeHandle {
+    pub(crate) workers: Arc<crate::worker_group::SessionWorkerGroup>,
     pub(crate) session_lifecycle: Arc<tokio::sync::Mutex<()>>,
     session_id: Arc<RwLock<String>>,
     app_settings: Arc<RwLock<crate::settings::AppSettings>>,
@@ -788,6 +802,7 @@ impl ProjectionRuntimeHandle {
     pub(crate) fn in_memory_for_tests(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         Self {
+            workers: Arc::default(),
             session_lifecycle: Arc::default(),
             session_id: Arc::new(RwLock::new(session_id.clone())),
             app_settings: Arc::default(),
@@ -1035,6 +1050,13 @@ impl ProjectionRuntimeHandle {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn set_test_audio_player(&mut self, player: crate::playback::AudioPlayer) {
+        Arc::get_mut(&mut self.0)
+            .expect("fixture has exclusive state")
+            .audio_player = player;
+    }
+
     /// Create a new `AppState` with empty defaults.
     pub fn new() -> Self {
         // Bounded channels prevent OOM if downstream consumers stall.
@@ -1162,7 +1184,8 @@ impl AppState {
             local_resource_scheduler.clone(),
         ));
 
-        Self {
+        let app_workers = Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        Self(Arc::new(AppStateInner {
             session_id: session_id_handle,
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
             transcript_producers: Arc::default(),
@@ -1182,6 +1205,9 @@ impl AppState {
             capture_projection_dispatch: Mutex::new(None),
             projection_lane_stopping: Arc::new(AtomicBool::new(false)),
             graph_snapshot: Arc::new(RwLock::new(GraphSnapshot::default())),
+            speech_workers: Default::default(),
+            gemini_workers: Default::default(),
+            app_workers: app_workers.clone(),
             graph_autosave_thread: Arc::new(Mutex::new(None)),
             status,
             is_capturing,
@@ -1215,30 +1241,30 @@ impl AppState {
             speech_audio_rx,
             diarization_audio_rx,
             diarization_bus_active,
-            dispatcher_thread: Arc::new(Mutex::new(None)),
-            pipeline_thread: Arc::new(Mutex::new(None)),
-            speech_processor_thread: Arc::new(Mutex::new(None)),
-            asr_worker_thread: Arc::new(Mutex::new(None)),
+            dispatcher_thread: app_workers.thread_slot(),
+            pipeline_thread: app_workers.thread_slot(),
+            speech_processor_thread: app_workers.thread_slot(),
+            asr_worker_thread: app_workers.thread_slot(),
             is_gemini_active,
             gemini_client: Arc::new(Mutex::new(None)),
-            gemini_audio_thread: Arc::new(Mutex::new(None)),
-            gemini_event_thread: Arc::new(Mutex::new(None)),
+            gemini_audio_thread: app_workers.thread_slot(),
+            gemini_event_thread: app_workers.thread_slot(),
             is_converse_active,
             converse_capture_gate: Arc::new(AtomicBool::new(false)),
-            converse_thread: Arc::new(Mutex::new(None)),
-            converse_audio_thread: Arc::new(Mutex::new(None)),
+            converse_thread: app_workers.thread_slot(),
+            converse_audio_thread: app_workers.thread_slot(),
             is_openai_realtime_active,
             openai_realtime_client: Arc::new(Mutex::new(None)),
             openai_realtime_capture_gate: Arc::new(AtomicBool::new(false)),
-            openai_realtime_audio_thread: Arc::new(Mutex::new(None)),
-            openai_realtime_event_thread: Arc::new(Mutex::new(None)),
+            openai_realtime_audio_thread: app_workers.thread_slot(),
+            openai_realtime_event_thread: app_workers.thread_slot(),
             app_settings: Arc::new(RwLock::new(crate::settings::AppSettings::default())),
             session_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             retired_session_workers: Arc::new(Mutex::new(Vec::new())),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
             downloads_in_flight: Arc::new(Mutex::new(HashSet::new())),
             autosave_stop: Arc::new(AtomicBool::new(false)),
-        }
+        }))
     }
 
     /// Read the current session ID. On lock poisoning, recovers the inner
@@ -1271,6 +1297,7 @@ impl AppState {
 
     pub fn projection_runtime_handle(&self) -> ProjectionRuntimeHandle {
         ProjectionRuntimeHandle {
+            workers: self.app_workers.clone(),
             session_lifecycle: self.session_lifecycle.clone(),
             session_id: self.session_id.clone(),
             app_settings: self.app_settings.clone(),
@@ -1343,6 +1370,17 @@ impl AppState {
         let _guard = RotationGuard {
             flag: &self.rotation_in_progress,
         };
+        if self.app_workers.is_closed()
+            || !self
+                .speech_workers
+                .current()
+                .seal_idle_pair(&self.gemini_workers.current())
+        {
+            return RotateOutcome::Failed {
+                current_session_id: self.current_session_id(),
+                reason: "session workers still own the active generation".into(),
+            };
+        }
 
         // Prepare every required canonical writer before mutating active
         // ownership. A new session without one of these writers must not be
@@ -1558,7 +1596,7 @@ impl AppState {
 /// Current value (5s) is chosen empirically as a first-cut: long enough for a
 /// healthy BufWriter flush of any realistic transcript buffer, short enough
 /// that a wedged disk (hang, NFS stall) doesn't block `new_session_cmd` from
-/// the UI. On timeout the writer thread keeps running detached — it will
+/// the UI. On timeout the process worker group retains the writer — it will
 /// eventually exit on its own when the disk recovers; if it never does, the
 /// process is in worse shape than a leaked thread handle.
 ///

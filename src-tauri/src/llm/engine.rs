@@ -536,27 +536,38 @@ impl LlmEngine {
         });
         let path = model_path.to_string();
 
-        std::thread::Builder::new()
-            .name("llm-engine".to_string())
-            .spawn(move || {
-                let _done = ActorDone(actor_lifetime.clone());
-                engine_loop(
-                    &path,
-                    &settings,
-                    &scheduler,
-                    rx,
-                    ready_tx,
-                    IdleActor {
-                        tx: eviction_tx,
-                        lifetime: actor_lifetime,
-                        actor: std::thread::current().id(),
-                        armed: false,
-                    },
-                    &residency,
-                );
-                // Native objects have been dropped. Release any remaining reservation.
-                residency.lock().unwrap().take();
-            })
+        let actor = std::sync::Arc::downgrade(&sender);
+        crate::worker_group::process_workers()
+            .spawn_service(
+                "llm-engine",
+                move || {
+                    let _done = ActorDone(actor_lifetime.clone());
+                    engine_loop(
+                        &path,
+                        &settings,
+                        &scheduler,
+                        rx,
+                        ready_tx,
+                        IdleActor {
+                            tx: eviction_tx,
+                            lifetime: actor_lifetime,
+                            actor: std::thread::current().id(),
+                            armed: false,
+                        },
+                        &residency,
+                    );
+                    // Native objects have been dropped. Release any remaining reservation.
+                    residency.lock().unwrap().take();
+                },
+                move || {
+                    if let Some(actor) = actor.upgrade() {
+                        let _ = actor.tx.send(ActorMessage {
+                            req: EngineReq::Shutdown,
+                            _claim: None,
+                        });
+                    }
+                },
+            )
             .map_err(|_| engine_failure(Code::Internal))?;
 
         // Wait for the actor to report model-load + context-creation status.

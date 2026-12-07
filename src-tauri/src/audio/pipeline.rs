@@ -22,6 +22,7 @@ use crate::diarization::bus::ClockStretchTracker;
 /// same channel as raw audio, so its acknowledgement proves every older chunk
 /// has been consumed and per-source partial buffers have been discarded.
 pub enum AudioPipelineInput {
+    Shutdown,
     Chunk(AudioChunk),
     ResetSession {
         completion: Sender<Result<(), String>>,
@@ -32,6 +33,7 @@ pub enum AudioPipelineInput {
 /// through this channel proves every older processed chunk was dispatched
 /// before the caller rotates writers or starts a new capture generation.
 pub enum ProcessedPipelineMessage {
+    Shutdown,
     Chunk(ProcessedAudioChunk),
     ResetSession {
         completion: Sender<Result<(), String>>,
@@ -331,6 +333,11 @@ impl AudioPipeline {
         log::info!("AudioPipeline: starting processing loop");
         while let Ok(input) = self.audio_rx.recv() {
             match input {
+                AudioPipelineInput::Shutdown => {
+                    self.flush();
+                    let _ = self.output_tx.send(ProcessedPipelineMessage::Shutdown);
+                    return;
+                }
                 AudioPipelineInput::Chunk(chunk) => self.process_chunk(chunk),
                 AudioPipelineInput::ResetSession { completion } => {
                     // Partial audio is session-scoped and must never be flushed
@@ -733,7 +740,7 @@ mod tests {
     fn expect_chunk(message: ProcessedPipelineMessage) -> ProcessedAudioChunk {
         match message {
             ProcessedPipelineMessage::Chunk(chunk) => chunk,
-            ProcessedPipelineMessage::ResetSession { .. } => {
+            ProcessedPipelineMessage::ResetSession { .. } | ProcessedPipelineMessage::Shutdown => {
                 panic!("expected processed audio, received reset barrier")
             }
         }
@@ -746,7 +753,8 @@ mod tests {
             .try_iter()
             .filter_map(|message| match message {
                 ProcessedPipelineMessage::Chunk(chunk) => Some(chunk),
-                ProcessedPipelineMessage::ResetSession { .. } => None,
+                ProcessedPipelineMessage::ResetSession { .. }
+                | ProcessedPipelineMessage::Shutdown => None,
             })
             .collect()
     }
@@ -1430,7 +1438,8 @@ mod tests {
             .into_iter()
             .filter_map(|message| match message {
                 ProcessedPipelineMessage::Chunk(chunk) => Some(chunk),
-                ProcessedPipelineMessage::ResetSession { .. } => None,
+                ProcessedPipelineMessage::ResetSession { .. }
+                | ProcessedPipelineMessage::Shutdown => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(chunks.len(), 1);

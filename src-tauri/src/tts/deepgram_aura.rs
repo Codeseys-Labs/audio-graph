@@ -234,7 +234,7 @@ pub struct AuraSession {
     /// the session-task loop.
     user_closed: Arc<AtomicBool>,
     cancel: CancellationToken,
-    task: Option<tokio::task::JoinHandle<Option<RuntimeDiagnostic>>>,
+    task: Option<crate::worker_group::OwnedTask<Option<RuntimeDiagnostic>>>,
     finish_error: Option<RuntimeDiagnostic>,
     receipt: DataMovementReceipt,
     sent_chars: Arc<AtomicU64>,
@@ -417,7 +417,7 @@ impl AuraSession {
             flush_seq,
             user_closed,
             cancel,
-            task: Some(task),
+            task: Some(crate::worker_group::OwnedTask::new(task)),
             finish_error: None,
             receipt: aura_receipt(),
             sent_chars,

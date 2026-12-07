@@ -268,6 +268,7 @@ impl Drop for OpenWaiter {
 
 /// Commands sent from any thread to the dedicated audio thread.
 enum AudioCommand {
+    Shutdown,
     /// Open / re-open the output stream against this device.
     /// `device_name = None` means "use the host default".
     OpenStream {
@@ -389,7 +390,7 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
 /// Handle exposed via `tauri::State`. Cheaply cloneable.
 #[derive(Clone)]
 pub struct AudioPlayer {
-    cmd_tx: Sender<AudioCommand>,
+    cmd_tx: Arc<Sender<AudioCommand>>,
     openings: Arc<Mutex<Vec<Weak<OpenAttempt>>>>,
     /// Producer side of the active ring buffer. Replaced on each
     /// `open_*` so each stream gets its own SPSC pair (mirrors what the
@@ -406,12 +407,30 @@ impl AudioPlayer {
     /// `push_samples` but the bytes are dropped (no producer registered)
     /// until `open_default`/`open_named` succeeds.
     pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_CAPACITY, build_stream, |stream| {
-            stream.play().map_err(Into::into)
-        })
-        .0
+        let (player, cmd_rx) = Self::channel(DEFAULT_CAPACITY);
+        let producer = player.producer.clone();
+        let cancel = player.cancel.clone();
+        // A weak sender allows the last player to close the request channel.
+        let shutdown = Arc::downgrade(&player.cmd_tx);
+        crate::worker_group::process_workers()
+            .spawn_service(
+                "audio-player",
+                move || {
+                    audio_thread_main(cmd_rx, producer, cancel, build_stream, |stream| {
+                        stream.play().map_err(Into::into)
+                    })
+                },
+                move || {
+                    if let Some(tx) = shutdown.upgrade() {
+                        let _ = tx.send(AudioCommand::Shutdown);
+                    }
+                },
+            )
+            .expect("audio thread spawn");
+        player
     }
 
+    #[cfg(test)]
     fn with_capacity<S>(
         capacity: usize,
         build: impl FnMut(
@@ -439,7 +458,7 @@ impl AudioPlayer {
         let (cmd_tx, rx) = unbounded();
         (
             Self {
-                cmd_tx,
+                cmd_tx: Arc::new(cmd_tx),
                 openings: Arc::default(),
                 producer: Arc::default(),
                 cancel: Arc::default(),
@@ -713,6 +732,7 @@ fn audio_thread_main<S>(
                     attempt.finish(Instant::now, || Err(error));
                 }
             }
+            AudioCommand::Shutdown => break,
             AudioCommand::StopStream => drop(active.take()),
             #[cfg(test)]
             AudioCommand::Idle(reply) => {

@@ -2648,20 +2648,18 @@ fn join_writer(
         );
         return result;
     };
-    let (send, receive) = mpsc::channel();
-    std::thread::Builder::new()
-        .name(format!("{name}-join"))
-        .spawn(move || {
-            let _ = send.send(handle.join().map_err(|_| Outcome::Failed));
-        })
-        .map_err(|_| Outcome::Failed)?;
-    let result = receive
-        .recv_timeout(timeout)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => Outcome::Timeout,
-            mpsc::RecvTimeoutError::Disconnected => Outcome::Failed,
-        })
-        .and_then(|joined| joined);
+    let deadline = started + timeout;
+    let result = loop {
+        if handle.is_finished() {
+            break handle.join().map_err(|_| Outcome::Failed);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            crate::worker_group::process_workers().retain_writer(handle);
+            break Err(Outcome::Timeout);
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+    };
     log::info!(
         "{name}.shutdown_join elapsed_ms={} timeout_ms={} joined={}",
         started.elapsed().as_millis(),
@@ -2676,7 +2674,7 @@ pub struct TranscriptWriter {
     tx: mpsc::Sender<TranscriptWriteMsg>,
     /// Writer thread handle. Taken by `shutdown_with_timeout` so the caller
     /// can wait on it with a bounded timeout; left as `None` after that.
-    /// On drop-without-shutdown the handle is simply released (detached).
+    /// Drop signals shutdown and transfers the handle to the process worker group.
     handle: Option<std::thread::JoinHandle<bool>>,
     /// Shutdown flag shared with the writer thread. Set by `shutdown()` /
     /// `shutdown_with_timeout()`; the writer's `recv_timeout` poll checks it
@@ -2692,6 +2690,15 @@ pub struct TranscriptWriter {
 #[cfg(test)]
 thread_local! {
     pub(crate) static START_WRITER_AFTER: std::cell::Cell<Option<mpsc::Receiver<()>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for TranscriptWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.shutdown();
+            crate::worker_group::process_workers().retain_writer(handle);
+        }
+    }
 }
 
 impl TranscriptWriter {
@@ -2818,7 +2825,7 @@ impl TranscriptWriter {
     /// Signal shutdown and wait (up to `timeout`) for the writer thread to exit.
     ///
     /// Returns `true` if the thread joined within the timeout, `false` if the
-    /// wait expired (the thread is left detached — it will eventually exit on
+    /// wait expired (the process worker group retains the thread until it exits on
     /// its own when the underlying I/O unsticks, or be torn down at process
     /// exit). On `false` the caller should assume some un-flushed segments may
     /// still be in the writer's BufWriter and proceed with spawning a new
@@ -3078,6 +3085,15 @@ pub struct TranscriptEventWriter {
     queue_full_active: Arc<AtomicBool>,
 }
 
+impl Drop for TranscriptEventWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.shutdown();
+            crate::worker_group::process_workers().retain_writer(handle);
+        }
+    }
+}
+
 impl TranscriptEventWriter {
     /// Spawn a new transcript event writer thread for the given session.
     pub fn spawn(session_id: &str) -> Option<Self> {
@@ -3242,6 +3258,15 @@ pub struct ProjectionEventWriter {
     queue_capacity: usize,
     dropped_event_count: Arc<AtomicU64>,
     queue_full_active: Arc<AtomicBool>,
+}
+
+impl Drop for ProjectionEventWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.shutdown();
+            crate::worker_group::process_workers().retain_writer(handle);
+        }
+    }
 }
 
 impl ProjectionEventWriter {
@@ -5839,12 +5864,7 @@ mod local_memory_repository_tests {
 
         writer.append(&first).unwrap();
         writer.append(&second).unwrap();
-        writer.shutdown();
-        writer
-            .handle
-            .expect("transcript worker")
-            .join()
-            .expect("worker drained");
+        assert_eq!(writer.shutdown_result(None), Ok(true));
 
         assert_eq!(
             repo.load_transcript_events(session_id)

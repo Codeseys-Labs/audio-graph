@@ -1072,6 +1072,7 @@ impl Drop for AssemblyAIClient {
         // client can be dropped on a runtime thread.
         if let Some(session) = self.session_handle.take() {
             session.abort();
+            crate::worker_group::retiring_providers().retain_task(session);
         }
 
         log::info!("AssemblyAIClient: dropped");

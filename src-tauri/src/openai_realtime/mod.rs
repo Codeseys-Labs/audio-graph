@@ -977,7 +977,8 @@ impl OpenAiRealtimeClient {
                 "OpenAiRealtimeClient (S2S)",
             )
             .await;
-            self._session_handle = None;
+            crate::shared_runtime::release_closed_task(&mut self._session_handle, result);
+            let result = crate::gemini::event_sender::worker_result(result);
             if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
                 accounting.record_terminal(diagnostic);
             }
@@ -1025,6 +1026,9 @@ impl Drop for OpenAiRealtimeClient {
         // here blocks, so the client can be dropped on a runtime thread
         // (#516).
         self.cancel.cancel();
+        if let Some(handle) = self._session_handle.take() {
+            crate::worker_group::retiring_providers().retain_task(handle);
+        }
 
         log::info!("OpenAiRealtimeClient (S2S): dropped");
     }

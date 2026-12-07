@@ -98,14 +98,15 @@ mod source_separation_fixtures;
 #[cfg(test)]
 pub(crate) mod test_log_capture;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use state::AppState;
 use tauri::Manager;
 
 mod shutdown;
+mod worker_group;
 use shutdown::{Outcome, run_step};
 
 const STEP_BUDGET: Duration = Duration::from_secs(1);
@@ -121,46 +122,24 @@ const GRAPH_SAVE_BUDGET: Duration = Duration::from_millis(2500);
 const LATE_SAVE_FALLBACK: Duration = Duration::from_secs(1);
 const DISPLAY_STEP_BUDGET: Duration = Duration::from_millis(500);
 
-/// Cheap `Arc` clones of the shared [`AppState`] fields the graceful-shutdown
-/// teardown needs. Captured before `app_state` is moved into `.manage(...)` and
-/// owned by the `move` `RunEvent` closure so teardown can run without a live
-/// `State<'_, AppState>` handle at Exit.
+/// Exit can finish teardown after Tauri has stopped dispatching commands.
 struct ShutdownHandles {
+    state: AppState,
     exit_deadline: Arc<shutdown::ExitDeadline>,
-    display_transcript_write_misses: Arc<AtomicU64>,
-    session_id: Arc<RwLock<String>>,
-    autosave_stop: Arc<AtomicBool>,
-    graph_autosave_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    knowledge_graph: Arc<Mutex<crate::graph::temporal::TemporalKnowledgeGraph>>,
-    transcript_buffer: Arc<RwLock<std::collections::VecDeque<state::TranscriptSegment>>>,
-    transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
-    transcript_producers: Arc<crate::persistence::TranscriptProducers>,
-    transcript_event_writer: Arc<Mutex<Option<crate::persistence::TranscriptEventWriter>>>,
-    projection_event_writer: Arc<Mutex<Option<crate::persistence::ProjectionEventWriter>>>,
-    capture_manager: Arc<Mutex<crate::audio::AudioCaptureManager>>,
-    app_settings: Arc<RwLock<crate::settings::AppSettings>>,
-    projection_schedulers: Arc<Mutex<crate::projection_scheduler::ProjectionSchedulers>>,
-    status: crate::status::StatusAuthority,
+}
+
+impl std::ops::Deref for ShutdownHandles {
+    type Target = AppState;
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
 }
 
 impl ShutdownHandles {
     fn new(state: &AppState) -> Self {
         Self {
+            state: state.clone(),
             exit_deadline: Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET)),
-            display_transcript_write_misses: state.display_transcript_write_misses.clone(),
-            session_id: state.session_id.clone(),
-            autosave_stop: state.autosave_stop.clone(),
-            graph_autosave_thread: state.graph_autosave_thread.clone(),
-            knowledge_graph: state.knowledge_graph.clone(),
-            transcript_buffer: state.transcript_buffer.clone(),
-            transcript_writer: state.transcript_writer.clone(),
-            transcript_producers: state.transcript_producers.clone(),
-            transcript_event_writer: state.transcript_event_writer.clone(),
-            projection_event_writer: state.projection_event_writer.clone(),
-            capture_manager: state.capture_manager.clone(),
-            app_settings: state.app_settings.clone(),
-            projection_schedulers: state.projection_schedulers.clone(),
-            status: state.status.clone(),
         }
     }
 }
@@ -242,6 +221,7 @@ fn close_capture_movement(
 
 fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     log::info!("shutdown.begin");
+    handles.app_workers.stop_producers();
     // The budget includes acquiring every slot and lock inside the step.
     // Timed-out workers keep ownership of their resources until process exit.
     let step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
@@ -272,6 +252,9 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             *status.realtime_mut() = crate::events::RealtimeModes::default();
         });
         Outcome::Done
+    });
+    step("session_workers", STEP_BUDGET + WAIT_MARGIN, |h| {
+        commands::join_workers_on_exit(&h.state, STEP_BUDGET)
     });
     step("transcript_producers", STEP_BUDGET + WAIT_MARGIN, |h| {
         if h.transcript_producers.wait_for_drain(None, STEP_BUDGET) {
@@ -348,6 +331,19 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Outcome::Done
         } else {
             Outcome::Failed
+        }
+    });
+    step("app_workers", STEP_BUDGET + WAIT_MARGIN, |h| {
+        let deadline = std::time::Instant::now() + STEP_BUDGET;
+        if worker_group::process_workers().drain_on_exit(deadline)
+            & worker_group::retiring_providers().drain_on_exit(deadline)
+            & h.speech_workers.current().drain_on_exit(deadline)
+            & h.gemini_workers.current().drain_on_exit(deadline)
+            & h.app_workers.drain_on_exit(deadline)
+        {
+            Outcome::Done
+        } else {
+            Outcome::Timeout
         }
     });
     analytics.finish();
@@ -644,9 +640,11 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         })
         .setup(move |app| {
             let app_version = app.package_info().version.to_string();
-            tauri::async_runtime::spawn_blocking(move || {
-                commands::hardware_inventory(&app_version)
-            });
+            app.state::<AppState>()
+                .app_workers
+                .spawn_thread("hardware-inventory", move || {
+                    commands::hardware_inventory(&app_version);
+                })?;
             if let Some(profile) = profile {
                 for window in &profile_windows {
                     let builder = tauri::WebviewWindowBuilder::from_config(app, window)?;

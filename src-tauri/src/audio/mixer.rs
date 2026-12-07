@@ -825,23 +825,39 @@ pub fn spawn_mixer(
     input_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
 ) -> Receiver<ProcessedAudioChunk> {
-    spawn_mixer_flushing_after(input_rx, is_transcribing, FLUSH_AFTER)
+    spawn_session_mixer(
+        crate::worker_group::process_workers(),
+        input_rx,
+        is_transcribing,
+    )
 }
 
-/// [`spawn_mixer`] with the pump's wait given: [`FLUSH_AFTER`] outside tests.
+pub(crate) fn spawn_session_mixer(
+    workers: &crate::worker_group::SessionWorkerGroup,
+    input_rx: Receiver<ProcessedAudioChunk>,
+    is_transcribing: Arc<AtomicBool>,
+) -> Receiver<ProcessedAudioChunk> {
+    spawn_mixer_flushing_after(workers, input_rx, is_transcribing, FLUSH_AFTER)
+}
+
 fn spawn_mixer_flushing_after(
+    workers: &crate::worker_group::SessionWorkerGroup,
     input_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
     flush_after: Duration,
 ) -> Receiver<ProcessedAudioChunk> {
     let (out_tx, out_rx) = crossbeam_channel::bounded::<ProcessedAudioChunk>(OUTPUT_CAPACITY);
-    let _ = std::thread::Builder::new()
-        .name("audio-mixer".to_string())
-        .spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let cancel = stop.clone();
+    let spawned = workers.spawn_service(
+        "audio-mixer",
+        move || {
+            let stopped =
+                || stop.load(Ordering::Acquire) || !is_transcribing.load(Ordering::Relaxed);
             let mut pump = MixPump::with_flush_after(flush_after);
-            let mut emit = |chunk: ProcessedAudioChunk| out_tx.send(chunk).is_ok();
+            let mut emit = |chunk| send_until_stopped(&out_tx, chunk, &stopped);
             log::info!("Audio mixer: started");
-            loop {
+            while !stopped() {
                 match input_rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(chunk) => pump.mixer.ingest(chunk),
                     Err(RecvTimeoutError::Timeout) => {
@@ -863,7 +879,9 @@ fn spawn_mixer_flushing_after(
                 }
                 // Drain everything immediately available so all sources are
                 // caught up before we decide whether they're aligned to mix.
-                while let Ok(chunk) = input_rx.try_recv() {
+                while !stopped()
+                    && let Ok(chunk) = input_rx.try_recv()
+                {
                     pump.mixer.ingest(chunk);
                 }
                 if !pump.pump(&mut emit) {
@@ -872,7 +890,12 @@ fn spawn_mixer_flushing_after(
                 }
             }
             log::info!("Audio mixer: stopped");
-        });
+        },
+        move || cancel.store(true, Ordering::Release),
+    );
+    if spawned.is_err() {
+        log::warn!("audio.mixer_start_failed");
+    }
     out_rx
 }
 
@@ -1018,6 +1041,25 @@ pub fn spawn_single_session_guard(
     (out_rx, SingleSessionGuardHandle { stop, thread })
 }
 
+fn send_until_stopped(
+    out_tx: &crossbeam_channel::Sender<ProcessedAudioChunk>,
+    mut chunk: ProcessedAudioChunk,
+    stopped: &impl Fn() -> bool,
+) -> bool {
+    loop {
+        match out_tx.send_timeout(chunk, GUARD_POLL) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(refused)) => {
+                if stopped() {
+                    return false;
+                }
+                chunk = refused;
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 fn run_single_session_guard(
     input_rx: &Receiver<ProcessedAudioChunk>,
     out_tx: &crossbeam_channel::Sender<ProcessedAudioChunk>,
@@ -1032,20 +1074,7 @@ fn run_single_session_guard(
     let stopped = || stop.load(Ordering::Acquire) || !is_transcribing.load(Ordering::Relaxed);
     // A full output is waited on in steps, so a stop is noticed even when the
     // provider has stopped reading and its receiver is still held.
-    let mut emit = |mut chunk: ProcessedAudioChunk| {
-        loop {
-            match out_tx.send_timeout(chunk, GUARD_POLL) {
-                Ok(()) => return true,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(refused)) => {
-                    if stopped() {
-                        return false;
-                    }
-                    chunk = refused;
-                }
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
-            }
-        }
-    };
+    let mut emit = |chunk| send_until_stopped(out_tx, chunk, &stopped);
     // Nothing is taken off the queue once the guard has been stopped.
     while !stopped() {
         match input_rx.recv_timeout(GUARD_POLL) {
@@ -1523,6 +1552,21 @@ mod tests {
             next.timestamp,
             Some(processed_audio_duration(dropped) + FRAME_DURATION)
         );
+    }
+
+    #[test]
+    fn app_exit_releases_mixer_with_input_and_output_still_open() {
+        let group = crate::worker_group::SessionWorkerGroup::default();
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let active = Arc::new(AtomicBool::new(true));
+        let mixed = spawn_session_mixer(&group, rx, active);
+        tx.send(chunk("mic", 0.25, 0)).unwrap();
+        mixed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(group.drain_on_exit(Instant::now() + Duration::from_secs(2)));
+        assert!(matches!(
+            mixed.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -2343,7 +2387,12 @@ mod tests {
     fn a_stopped_transcription_does_not_flush_on_input_close() {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let is_transcribing = Arc::new(AtomicBool::new(true));
-        let mixed_rx = spawn_mixer_flushing_after(rx, is_transcribing.clone(), Duration::MAX);
+        let mixed_rx = spawn_mixer_flushing_after(
+            crate::worker_group::process_workers(),
+            rx,
+            is_transcribing.clone(),
+            Duration::MAX,
+        );
         tx.send(chunk("mic", 0.25, 4_000)).unwrap();
         assert_eq!(
             mixed_rx

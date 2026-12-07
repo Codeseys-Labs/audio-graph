@@ -50,7 +50,10 @@ pub(super) fn launch(
     let publication = state.transcript_publication.clone();
     #[cfg(test)]
     let probe = test_probe::take();
-    tauri::async_runtime::spawn_blocking(move || {
+    // Both lifecycle visits and the history read can block. In particular a
+    // verifier waiting on Stop must not consume the runtime's sole blocking
+    // slot while Stop needs that slot to finish. Its token fences publication.
+    if let Err(error) = state.app_workers.spawn_thread("capture-coverage", move || {
         // Start owns this mutex until ASR has started. Release it before
         // reading any history or acquiring any filesystem coordination guard.
         {
@@ -149,7 +152,12 @@ pub(super) fn launch(
             (decisions, clock)
         };
         dispatch_projection_observation(dispatch, decisions, clock);
-    });
+    }) {
+        log::warn!(
+            "projection_capture.verifier_unavailable kind={:?}",
+            error.kind()
+        );
+    }
 }
 
 #[cfg(test)]

@@ -402,6 +402,7 @@ name = "audio-graph"
 version = "0.1.0-rc.1"
 dependencies = [
  "aes",
+ "async-channel",
  "async-trait",
  "audio-graph-decision-contract",
  "audio-graph-decision-engine",
@@ -448,7 +449,6 @@ dependencies = [
  "percent-encoding",
  "petgraph",
  "prost",
- "rayon",
  "regex",
  "reqwest",
  "ringbuf",

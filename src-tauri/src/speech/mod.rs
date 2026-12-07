@@ -25,40 +25,6 @@ use local_diarization::{
 pub(crate) use local_diarization::{LocalDiarizationShared, admit_local_diarization};
 pub(crate) use source_attribution::SourceAttribution;
 
-/// Bounded thread pool for fire-and-forget entity extraction tasks.
-///
-/// Previously, each transcript segment spawned a new `std::thread` — a 10-hour
-/// session at 2 segments/sec creates 72,000 threads, exhausting OS thread
-/// limits (typically 1024-4096 per process). Using rayon's work-stealing pool
-/// with a fixed worker count (4) eliminates this issue while still giving
-/// extraction tasks their own thread budget separate from the ASR critical path.
-fn extraction_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .thread_name(|i| format!("extraction-{}", i))
-            .build()
-            .expect("Failed to build extraction thread pool")
-    })
-}
-
-/// Small pool for deterministic agent/react event production.
-///
-/// Keep this separate from the extraction pool: background LLM extraction can
-/// block on provider I/O, but proposal/status events should keep flowing so
-/// the UI can react to fresh transcript segments.
-fn agent_pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .thread_name(|i| format!("agent-react-{}", i))
-            .build()
-            .expect("Failed to build agent/react thread pool")
-    })
-}
-
 use crossbeam_channel::Receiver;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -1586,6 +1552,7 @@ fn prune_pending_agent_proposals(pending: &mut HashMap<String, events::AgentProp
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_agent_proposal_task(
+    workers: &crate::worker_group::SessionWorkerGroup,
     segment: TranscriptSegment,
     expected_session_id: String,
     source_span_id: String,
@@ -1600,19 +1567,24 @@ fn spawn_agent_proposal_task(
         return;
     }
 
-    agent_pool().spawn(move || {
-        let _ = run_agent_proposal_task(
-            segment,
-            text,
-            expected_session_id,
-            source_span_id,
-            app_handle,
-            pending_agent_proposals,
-            active_session_id,
-            transcript_ledger,
-            speaker_timeline,
-        );
-    });
+    workers.submit(
+        &crate::shared_runtime::handle(),
+        &crate::worker_group::AGENT,
+        async move {
+            let _ = run_agent_proposal_task(
+                segment,
+                text,
+                expected_session_id,
+                source_span_id,
+                app_handle,
+                pending_agent_proposals,
+                active_session_id,
+                transcript_ledger,
+                speaker_timeline,
+            )
+            .await;
+        },
+    );
 }
 
 /// Execute one queued proposal task only while its submission-time session
@@ -1620,7 +1592,7 @@ fn spawn_agent_proposal_task(
 /// durable live-card persistence, and UI/status emission, making the whole
 /// commit atomic with respect to session rotation.
 #[allow(clippy::too_many_arguments)]
-fn run_agent_proposal_task(
+async fn run_agent_proposal_task(
     segment: TranscriptSegment,
     text: String,
     expected_session_id: String,
@@ -1631,9 +1603,13 @@ fn run_agent_proposal_task(
     transcript_ledger: Arc<Mutex<TranscriptLedger>>,
     speaker_timeline: Arc<Mutex<SpeakerTimeline>>,
 ) -> bool {
-    let shadow = app_handle
-        .try_state::<crate::state::AppState>()
-        .and_then(|state| crate::decision::shadow::ShadowWork::from_state(&state, &app_handle));
+    let app = app_handle.clone();
+    let shadow = tokio::task::spawn_blocking(move || {
+        app.try_state::<crate::state::AppState>()
+            .and_then(|state| crate::decision::shadow::ShadowWork::from_state(&state, &app))
+    })
+    .await
+    .expect("agent configuration worker");
     run_agent_proposal_task_with_shadow(
         segment,
         text,
@@ -1646,10 +1622,11 @@ fn run_agent_proposal_task(
         speaker_timeline,
         shadow,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_agent_proposal_task_with_shadow(
+async fn run_agent_proposal_task_with_shadow(
     mut segment: TranscriptSegment,
     text: String,
     expected_session_id: String,
@@ -1662,23 +1639,28 @@ fn run_agent_proposal_task_with_shadow(
     shadow: Option<crate::decision::shadow::ShadowWork>,
 ) -> bool {
     let shadow_records = if let Some(work) = &shadow {
-        let Some(ledger) = lock_current_session_generation(
-            &active_session_id,
-            &transcript_ledger,
-            &expected_session_id,
-        ) else {
+        let session = active_session_id.clone();
+        let ledger = transcript_ledger.clone();
+        let expected = expected_session_id.clone();
+        let span = source_span_id.clone();
+        let Some(basis) = tokio::task::spawn_blocking(move || {
+            let ledger = lock_current_session_generation(&session, &ledger, &expected)?;
+            Some(
+                ledger
+                    .latest_spans
+                    .iter()
+                    .filter(|event| event.span_id == span)
+                    .map(|event| crate::decision::route::DecisionBasis {
+                        span_id: event.span_id.clone(),
+                        revision: event.revision_number,
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .expect("agent basis worker") else {
             return false;
         };
-        let basis: Vec<_> = ledger
-            .latest_spans
-            .iter()
-            .filter(|event| event.span_id == source_span_id)
-            .map(|event| crate::decision::route::DecisionBasis {
-                span_id: event.span_id.clone(),
-                revision: event.revision_number,
-            })
-            .collect();
-        drop(ledger);
         let kind = agent_proposal_kind(&text);
         let confidence = if segment.confidence.is_finite() {
             segment.confidence.clamp(0.0, 1.0)
@@ -1701,42 +1683,161 @@ fn run_agent_proposal_task_with_shadow(
             };
             agent_signal_grade(&probe)
         });
-        tauri::async_runtime::block_on(work.evaluate(
+        work.evaluate(
             &expected_session_id,
             &text,
             confidence,
             kind.as_ref(),
             signal,
             &basis,
-        ))
+        )
+        .await
     } else {
         Vec::new()
     };
-    let Some(_generation_guard) = lock_current_session_generation(
-        &active_session_id,
-        &transcript_ledger,
-        &expected_session_id,
-    ) else {
-        log::debug!(
-            "Discarding stale agent proposal task session_id={} segment_id={}",
-            expected_session_id,
-            segment.id
+    tokio::task::spawn_blocking(move || {
+        let Some(_generation_guard) = lock_current_session_generation(
+            &active_session_id,
+            &transcript_ledger,
+            &expected_session_id,
+        ) else {
+            log::debug!(
+                "Discarding stale agent proposal task session_id={} segment_id={}",
+                expected_session_id,
+                segment.id
+            );
+            return false;
+        };
+        if let Some(work) = &shadow {
+            work.runtime.record(&expected_session_id, &shadow_records);
+        }
+
+        let start = Instant::now();
+        emit_agent_status(
+            &app_handle,
+            events::AgentStatusState::Running,
+            Some(&segment.id),
+            Some("Reviewing transcript segment"),
         );
-        return false;
-    };
-    if let Some(work) = &shadow {
-        work.runtime.record(&expected_session_id, &shadow_records);
-    }
 
-    let start = Instant::now();
-    emit_agent_status(
-        &app_handle,
-        events::AgentStatusState::Running,
-        Some(&segment.id),
-        Some("Reviewing transcript segment"),
-    );
+        let Some(kind) = agent_proposal_kind(&text) else {
+            emit_stage_latency(
+                &app_handle,
+                "agent",
+                Some(&segment.source_id),
+                Some(&segment.id),
+                start.elapsed(),
+            );
+            emit_agent_status(
+                &app_handle,
+                events::AgentStatusState::Idle,
+                Some(&segment.id),
+                None,
+            );
+            return true;
+        };
+        // The segment keeps its ingestion-time label. After a rename the speaker
+        // timeline holds the name (lazy speaker identification §5.3).
+        {
+            let speakers = speaker_timeline.lock().unwrap_or_else(|p| p.into_inner());
+            if speakers.session_id == expected_session_id {
+                crate::timeline::resolve_segment_speakers(
+                    std::slice::from_mut(&mut segment),
+                    &_generation_guard.latest_spans,
+                    &speakers,
+                );
+            }
+        }
+        let speaker = segment.speaker_label.as_deref().unwrap_or("Unknown");
+        let confidence = if segment.confidence.is_finite() {
+            segment.confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut proposal = events::AgentProposalPayload {
+            id: uuid::Uuid::new_v4().to_string(),
+            source_segment_id: segment.id.clone(),
+            source_id: segment.source_id.clone(),
+            speaker_label: segment.speaker_label.clone(),
+            title: agent_proposal_title(&kind, speaker),
+            body: agent_proposal_body(&kind, &text),
+            kind,
+            confidence,
+            created_at_ms: current_unix_millis(),
+            signal: None,
+            decision_provenance: None,
+        };
+        // audio-graph-83cc T2: stamp the backend signal grade at mint, before
+        // the payload is cloned into the pending map / the card head below, so
+        // both copies carry the same grade this proposal will ever have (the
+        // grade is a deterministic function of fields already set above — it
+        // never changes after mint). This is additive telemetry-adjacent state
+        // only: it changes no existing mint behavior, no card lifecycle, and no
+        // log line (see this unit's own scope note on the 81a5 creation-log
+        // seam).
+        proposal.signal = Some(agent_signal_grade(&proposal));
+        crate::decision::shadow::stamp(&mut proposal, shadow_records);
 
-    let Some(kind) = agent_proposal_kind(&text) else {
+        match pending_agent_proposals.lock() {
+            Ok(mut pending) => {
+                pending.insert(proposal.id.clone(), proposal.clone());
+                prune_pending_agent_proposals(&mut pending);
+            }
+            Err(_) => {
+                log::warn!("Failed to store pending agent proposal");
+                emit_agent_status(
+                    &app_handle,
+                    events::AgentStatusState::Error,
+                    Some(&segment.id),
+                    Some("Could not store agent proposal"),
+                );
+                return true;
+            }
+        }
+
+        let live_card = events::LiveAssistCardRecord {
+            session_id: expected_session_id.clone(),
+            proposal: proposal.clone(),
+            status: events::LiveAssistCardStatus::Pending,
+            source_span_ids: vec![source_span_id],
+            graph_context_ids: Vec::new(),
+            outcome: None,
+            projection_patch_sequence: None,
+            created_at_ms: proposal.created_at_ms,
+            updated_at_ms: proposal.created_at_ms,
+            // audio-graph-83cc T1/T2: this is the one production mint site, so
+            // `origin` is always `Transcript` (never `None` — `None` is
+            // reserved for records that predate this unit) and `signal`
+            // mirrors the grade just stamped on `proposal` above. `answer` is
+            // never originated here — that's T3's job, on the answer stream's
+            // terminal frame.
+            origin: Some(events::CardOrigin::Transcript),
+            answer: None,
+            signal: proposal.signal,
+            decision_provenance: proposal.decision_provenance.clone(),
+        };
+        if FileMemoryRepository::user_data()
+            .upsert_live_assist_card(&expected_session_id, &live_card)
+            .is_err()
+        {
+            log::warn!("Failed to persist live assist card");
+        }
+
+        // audio-graph-81a5: capture what card-creation telemetry needs before
+        // `proposal` is moved into `emit_or_log` below. The telemetry call
+        // itself is deliberately issued AFTER the UI emit, the latency
+        // measurement, and the generation-guard drop (see below) rather than
+        // inline here — fix-round finding: the original placement ran the extra
+        // `load_live_assist_cards` re-read before the UI emit and inside the
+        // `start.elapsed()` window that feeds the existing "agent" stage-latency
+        // metric, so the observability addition silently delayed the card
+        // reaching the UI and inflated a pre-existing measurement.
+        let telemetry_card_id = proposal.id.clone();
+        let telemetry_kind = proposal.kind.clone();
+        let telemetry_confidence = proposal.confidence;
+        let telemetry_signal = proposal.signal;
+
+        events::emit_or_log(&app_handle, events::AGENT_PROPOSAL, proposal);
         emit_stage_latency(
             &app_handle,
             "agent",
@@ -1750,160 +1851,46 @@ fn run_agent_proposal_task_with_shadow(
             Some(&segment.id),
             None,
         );
-        return true;
-    };
-    // The segment keeps its ingestion-time label. After a rename the speaker
-    // timeline holds the name (lazy speaker identification §5.3).
-    {
-        let speakers = speaker_timeline.lock().unwrap_or_else(|p| p.into_inner());
-        if speakers.session_id == expected_session_id {
-            crate::timeline::resolve_segment_speakers(
-                std::slice::from_mut(&mut segment),
-                &_generation_guard.latest_spans,
-                &speakers,
-            );
-        }
-    }
-    let speaker = segment.speaker_label.as_deref().unwrap_or("Unknown");
-    let confidence = if segment.confidence.is_finite() {
-        segment.confidence.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let mut proposal = events::AgentProposalPayload {
-        id: uuid::Uuid::new_v4().to_string(),
-        source_segment_id: segment.id.clone(),
-        source_id: segment.source_id.clone(),
-        speaker_label: segment.speaker_label.clone(),
-        title: agent_proposal_title(&kind, speaker),
-        body: agent_proposal_body(&kind, &text),
-        kind,
-        confidence,
-        created_at_ms: current_unix_millis(),
-        signal: None,
-        decision_provenance: None,
-    };
-    // audio-graph-83cc T2: stamp the backend signal grade at mint, before
-    // the payload is cloned into the pending map / the card head below, so
-    // both copies carry the same grade this proposal will ever have (the
-    // grade is a deterministic function of fields already set above — it
-    // never changes after mint). This is additive telemetry-adjacent state
-    // only: it changes no existing mint behavior, no card lifecycle, and no
-    // log line (see this unit's own scope note on the 81a5 creation-log
-    // seam).
-    proposal.signal = Some(agent_signal_grade(&proposal));
-    crate::decision::shadow::stamp(&mut proposal, shadow_records);
 
-    match pending_agent_proposals.lock() {
-        Ok(mut pending) => {
-            pending.insert(proposal.id.clone(), proposal.clone());
-            prune_pending_agent_proposals(&mut pending);
-        }
-        Err(_) => {
-            log::warn!("Failed to store pending agent proposal");
-            emit_agent_status(
-                &app_handle,
-                events::AgentStatusState::Error,
-                Some(&segment.id),
-                Some("Could not store agent proposal"),
-            );
-            return true;
-        }
-    }
+        // Release the session-generation guard before the best-effort telemetry
+        // read below. The guard's documented job — spanning proposal insertion,
+        // durable persistence, and UI/status emission so the whole commit is
+        // atomic w.r.t. session rotation — is done as of the statements above;
+        // telemetry does not need that atomicity. Re-reading the live-assist
+        // cards file for the running count while still holding this mutex would
+        // extend a critical section also taken by the live ASR ingest path
+        // (`record_asr_span_revision_event`) and projection scheduling, which
+        // this ticket's "observation only" constraint forbids.
+        drop(_generation_guard);
 
-    let live_card = events::LiveAssistCardRecord {
-        session_id: expected_session_id.clone(),
-        proposal: proposal.clone(),
-        status: events::LiveAssistCardStatus::Pending,
-        source_span_ids: vec![source_span_id],
-        graph_context_ids: Vec::new(),
-        outcome: None,
-        projection_patch_sequence: None,
-        created_at_ms: proposal.created_at_ms,
-        updated_at_ms: proposal.created_at_ms,
-        // audio-graph-83cc T1/T2: this is the one production mint site, so
-        // `origin` is always `Transcript` (never `None` — `None` is
-        // reserved for records that predate this unit) and `signal`
-        // mirrors the grade just stamped on `proposal` above. `answer` is
-        // never originated here — that's T3's job, on the answer stream's
-        // terminal frame.
-        origin: Some(events::CardOrigin::Transcript),
-        answer: None,
-        signal: proposal.signal,
-        decision_provenance: proposal.decision_provenance.clone(),
-    };
-    if FileMemoryRepository::user_data()
-        .upsert_live_assist_card(&expected_session_id, &live_card)
-        .is_err()
-    {
-        log::warn!("Failed to persist live assist card");
-    }
+        // audio-graph-81a5: card creation telemetry. Best-effort re-read of the
+        // just-persisted per-session card list for the running count — this is
+        // the ONE card-creation site (`run_agent_proposal_task`); see
+        // `card_telemetry` for the content-non-representable helper contract.
+        // This read is unbounded (no `enforce_artifact_ceiling` check), matching
+        // every other pre-existing reader of this same artifact in the crate
+        // (`clear_agent_proposals`, the session-summary hook) other than
+        // `load_session`; bounding all of them behind the ceiling `load_session`
+        // already uses is tracked as a follow-up, not introduced by this read.
+        let session_running_count = FileMemoryRepository::user_data()
+            .load_live_assist_cards(&expected_session_id)
+            .map(|cards| cards.len() as u64)
+            .unwrap_or(0);
+        crate::card_telemetry::log_card_event(
+            &expected_session_id,
+            &telemetry_card_id,
+            &telemetry_kind,
+            telemetry_confidence,
+            telemetry_signal,
+            crate::card_telemetry::CardLifecycleEvent::Created {
+                session_running_count,
+            },
+        );
 
-    // audio-graph-81a5: capture what card-creation telemetry needs before
-    // `proposal` is moved into `emit_or_log` below. The telemetry call
-    // itself is deliberately issued AFTER the UI emit, the latency
-    // measurement, and the generation-guard drop (see below) rather than
-    // inline here — fix-round finding: the original placement ran the extra
-    // `load_live_assist_cards` re-read before the UI emit and inside the
-    // `start.elapsed()` window that feeds the existing "agent" stage-latency
-    // metric, so the observability addition silently delayed the card
-    // reaching the UI and inflated a pre-existing measurement.
-    let telemetry_card_id = proposal.id.clone();
-    let telemetry_kind = proposal.kind.clone();
-    let telemetry_confidence = proposal.confidence;
-    let telemetry_signal = proposal.signal;
-
-    events::emit_or_log(&app_handle, events::AGENT_PROPOSAL, proposal);
-    emit_stage_latency(
-        &app_handle,
-        "agent",
-        Some(&segment.source_id),
-        Some(&segment.id),
-        start.elapsed(),
-    );
-    emit_agent_status(
-        &app_handle,
-        events::AgentStatusState::Idle,
-        Some(&segment.id),
-        None,
-    );
-
-    // Release the session-generation guard before the best-effort telemetry
-    // read below. The guard's documented job — spanning proposal insertion,
-    // durable persistence, and UI/status emission so the whole commit is
-    // atomic w.r.t. session rotation — is done as of the statements above;
-    // telemetry does not need that atomicity. Re-reading the live-assist
-    // cards file for the running count while still holding this mutex would
-    // extend a critical section also taken by the live ASR ingest path
-    // (`record_asr_span_revision_event`) and projection scheduling, which
-    // this ticket's "observation only" constraint forbids.
-    drop(_generation_guard);
-
-    // audio-graph-81a5: card creation telemetry. Best-effort re-read of the
-    // just-persisted per-session card list for the running count — this is
-    // the ONE card-creation site (`run_agent_proposal_task`); see
-    // `card_telemetry` for the content-non-representable helper contract.
-    // This read is unbounded (no `enforce_artifact_ceiling` check), matching
-    // every other pre-existing reader of this same artifact in the crate
-    // (`clear_agent_proposals`, the session-summary hook) other than
-    // `load_session`; bounding all of them behind the ceiling `load_session`
-    // already uses is tracked as a follow-up, not introduced by this read.
-    let session_running_count = FileMemoryRepository::user_data()
-        .load_live_assist_cards(&expected_session_id)
-        .map(|cards| cards.len() as u64)
-        .unwrap_or(0);
-    crate::card_telemetry::log_card_event(
-        &expected_session_id,
-        &telemetry_card_id,
-        &telemetry_kind,
-        telemetry_confidence,
-        telemetry_signal,
-        crate::card_telemetry::CardLifecycleEvent::Created {
-            session_running_count,
-        },
-    );
-
-    true
+        true
+    })
+    .await
+    .expect("agent publication worker")
 }
 
 // ---------------------------------------------------------------------------
@@ -2280,56 +2267,6 @@ fn make_diarization_config(
 /// Shared by both the full (ASR + diarization) and diarization-only speech
 /// processor loops. LLM-backed extraction runs through the priority executor,
 /// with rule-based extraction as the final fallback.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn process_extraction_and_emit(
-    text: &str,
-    speaker: &str,
-    context: &str,
-    segment_id: &str,
-    timestamp: f64,
-    deps: &ExtractionDeps<'_>,
-    extraction_count: &mut u64,
-    graph_update_count: &mut u64,
-) -> bool {
-    // Reject work that sat in the bounded pool until after a rotation before
-    // spending provider/local extraction resources on it.
-    if !session_generation_is_current(
-        deps.active_session_id,
-        deps.transcript_ledger,
-        deps.expected_session_id,
-    ) {
-        log::debug!(
-            "Discarding stale extraction before generation session_id={} segment_id={}",
-            deps.expected_session_id,
-            segment_id
-        );
-        return false;
-    }
-
-    let extraction_start = Instant::now();
-    let extraction_result = deps
-        .llm_executor
-        .extract_entities(
-            text.to_string(),
-            speaker.to_string(),
-            context.to_string(),
-            (*deps.llm_provider).clone(),
-            LlmPriority::Background,
-        )
-        .unwrap_or_else(|| deps.graph_extractor.extract(speaker, text));
-
-    apply_extraction_result_if_current(
-        extraction_result,
-        speaker,
-        segment_id,
-        timestamp,
-        extraction_start.elapsed(),
-        deps,
-        extraction_count,
-        graph_update_count,
-    )
-}
-
 /// Commit a completed extraction only if its submission-time session still
 /// owns the live aggregate. This is the post-provider generation check; the
 /// ledger guard stays held through graph/snapshot/status/UI mutation so
@@ -2342,8 +2279,8 @@ fn apply_extraction_result_if_current(
     timestamp: f64,
     extraction_elapsed: Duration,
     deps: &ExtractionDeps<'_>,
-    extraction_count: &mut u64,
-    graph_update_count: &mut u64,
+    extraction_count: &AtomicU64,
+    graph_update_count: &AtomicU64,
 ) -> bool {
     let Some(_generation_guard) = lock_current_session_generation(
         deps.active_session_id,
@@ -2358,7 +2295,7 @@ fn apply_extraction_result_if_current(
         return false;
     };
 
-    *extraction_count += 1;
+    let extracted = extraction_count.fetch_add(1, Ordering::Relaxed) + 1;
 
     // Feed extraction into the knowledge graph
     if !extraction_result.entities.is_empty() {
@@ -2384,7 +2321,7 @@ fn apply_extraction_result_if_current(
             graph.process_extraction(&extraction_result, timestamp, label, segment_id);
             drop(timeline);
 
-            *graph_update_count += 1;
+            let graphed = graph_update_count.fetch_add(1, Ordering::Relaxed) + 1;
 
             // Emit delta update (every extraction cycle — lightweight)
             if graph.has_delta() {
@@ -2401,7 +2338,7 @@ fn apply_extraction_result_if_current(
             }
 
             // Emit full snapshot less frequently (every 10th update)
-            if (*graph_update_count).is_multiple_of(10) {
+            if graphed.is_multiple_of(10) {
                 let snapshot = graph.snapshot();
                 if let Ok(mut gs) = deps.graph_snapshot.write() {
                     *gs = snapshot.clone();
@@ -2411,7 +2348,7 @@ fn apply_extraction_result_if_current(
                     "Graph full snapshot emitted: {} nodes, {} edges (update #{})",
                     snapshot.stats.total_nodes,
                     snapshot.stats.total_edges,
-                    graph_update_count,
+                    graphed,
                 );
             } else {
                 // Still update the cached snapshot (for Tauri commands that read it)
@@ -2442,10 +2379,10 @@ fn apply_extraction_result_if_current(
         }
         let stages = status.stages_mut();
         stages.entity_extraction = StageStatus::Running {
-            processed_count: *extraction_count,
+            processed_count: extracted,
         };
         stages.graph = StageStatus::Running {
-            processed_count: *graph_update_count,
+            processed_count: graph_update_count.load(Ordering::Relaxed),
         };
         true
     });
@@ -2518,6 +2455,7 @@ fn retarget_extraction_speaker(extraction: &mut ExtractionResult, from: &str, to
 /// [`emit_transcript_and_extract_with_meta`] instead of being copied six times.
 #[derive(Clone)]
 pub(crate) struct TranscriptProcessingContext {
+    pub workers: Arc<crate::worker_group::SessionWorkerGroup>,
     pub asr_provider: &'static str,
     /// A terminal streaming error survives deferred final receipts. Batch
     /// workers leave this clear so their next successful segment can recover.
@@ -2736,7 +2674,7 @@ fn schedule_note_label_refresh(
             drop(index);
             let app = app.clone();
             let session = speakers.session_id.clone();
-            tauri::async_runtime::spawn(async move {
+            state.app_workers.spawn_timer(async move {
                 tokio::time::sleep_until(deadline).await;
                 let Some(state) = app.try_state::<crate::state::AppState>() else {
                     return;
@@ -2876,6 +2814,7 @@ fn shared_to_transcript_context(
 ) -> TranscriptProcessingContext {
     TranscriptProcessingContext {
         asr_provider,
+        workers: shared.workers,
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id: shared.active_session_id,
         transcript_buffer: shared.transcript_buffer,
@@ -3657,11 +3596,8 @@ enum ProjectionJobCompletion {
 /// chained follow-up job registered before the finishing job's own
 /// self-deregistration runs) is never removed by mistake. A `job_id` that
 /// does not match any registered entry is a no-op: nothing is removed, and
-/// in particular no [`std::thread::JoinHandle`] is ever joined here (this is
-/// always called with the registry's own handles still owned by the vec —
-/// dropping is the only thing that happens to a matched entry, never a join,
-/// since the caller may itself be running ON the thread the removed handle
-/// refers to, where a self-join would deadlock).
+/// a matched handle goes to the app for joining after the thread actually
+/// exits. This guard may itself be running on the thread being removed.
 fn deregister_projection_job(
     registry: &crate::state::ProjectionJobRegistry,
     kind: &ProjectionKind,
@@ -3674,7 +3610,8 @@ fn deregister_projection_job(
         .iter()
         .position(|(entry_kind, entry_job_id, _)| entry_kind == kind && entry_job_id == job_id)
     {
-        guard.remove(pos);
+        let (_, _, handle) = guard.remove(pos);
+        crate::worker_group::process_workers().retain_thread(handle);
     }
 }
 
@@ -3903,27 +3840,34 @@ fn arm_projection_holdback_clock(
             .holdback_wait_limit_ms(),
     );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    spawn_projection_timer(run_projection_holdback_clock(
-        dispatch,
-        token,
-        deadline,
-        current_unix_millis,
-        || {},
-        std::future::ready(()),
-    ));
+    let workers = dispatch.projection_runtime.workers.clone();
+    spawn_projection_timer(
+        &workers,
+        run_projection_holdback_clock(
+            dispatch,
+            token,
+            deadline,
+            current_unix_millis,
+            || {},
+            std::future::ready(()),
+        ),
+    );
     true
 }
 
 /// Projection clocks normally use Tauri's executor, including clocks armed by
 /// native worker threads. Isolated clock tests keep their tasks on a private
 /// paused executor instead and join them before discarding the fixture.
-fn spawn_projection_timer(future: impl std::future::Future<Output = ()> + Send + 'static) {
+fn spawn_projection_timer(
+    workers: &crate::worker_group::SessionWorkerGroup,
+    future: impl std::future::Future<Output = ()> + Send + 'static,
+) {
     #[cfg(test)]
     let future = match holdback_test_runtime::try_spawn(future) {
         Ok(()) => return,
         Err(future) => future,
     };
-    tauri::async_runtime::spawn(future);
+    workers.spawn_timer(future);
 }
 
 #[cfg(test)]
@@ -5206,6 +5150,7 @@ fn publish_accepted_final(
         segment.id.clone()
     };
     spawn_agent_proposal_task(
+        &ctx.workers,
         segment.clone(),
         active_session_id_snapshot(&ctx.active_session_id),
         span_id,
@@ -5846,7 +5791,7 @@ pub(crate) struct PendingBatch {
 }
 
 /// Build `ExtractionDeps` from the context and submit a (possibly coalesced)
-/// extraction batch to the rayon pool.
+/// extraction batch to the extraction lane.
 fn flush_batch(
     ctx: &TranscriptProcessingContext,
     batch: PendingBatch,
@@ -5875,6 +5820,7 @@ fn flush_batch(
         app_handle: &ctx.app_handle,
     };
     spawn_extraction_task(
+        &ctx.workers,
         batch.text,
         batch.speaker,
         batch.context,
@@ -6010,11 +5956,12 @@ pub(crate) fn flush_pending_now(
     }
 }
 
-/// Submit a fire-and-forget entity-extraction task to the shared bounded rayon
-/// pool (4 workers). Used by the speech path and by the Gemini event receiver
+/// Submit a fire-and-forget entity-extraction task to the bounded extraction lane
+/// (four concurrent jobs). Used by the speech path and by the Gemini event receiver
 /// so neither blocks its own critical path on LLM extraction I/O.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_extraction_task(
+    workers: &crate::worker_group::SessionWorkerGroup,
     text: String,
     speaker: String,
     context: String,
@@ -6042,47 +5989,67 @@ pub(crate) fn spawn_extraction_task(
     let extraction_count = extraction_count.clone();
     let graph_update_count = graph_update_count.clone();
 
-    let run_extraction = move || {
-        let mut local_extraction = extraction_count.load(Ordering::Relaxed);
-        let mut local_graph = graph_update_count.load(Ordering::Relaxed);
-        let owned_deps = ExtractionDeps {
-            active_session_id: &active_session_id,
-            transcript_ledger: &transcript_ledger,
-            turn_speaker_timeline: turn_speaker_timeline.as_ref(),
-            expected_session_id: &expected_session_id,
-            llm_engine: &llm_engine,
-            api_client: &api_client,
-            mistralrs_engine: &mistralrs_engine,
-            llm_executor: &llm_executor,
-            llm_provider: &llm_provider,
-            llm_allow_cloud_fallbacks,
-            graph_extractor: &graph_extractor,
-            knowledge_graph: &knowledge_graph,
-            graph_snapshot: &graph_snapshot,
-            pipeline_status: &pipeline_status,
-            app_handle: &app_handle,
-        };
-        let committed = process_extraction_and_emit(
-            &text,
-            &speaker,
-            &context,
-            &segment_id,
-            timestamp,
-            &owned_deps,
-            &mut local_extraction,
-            &mut local_graph,
-        );
-        if committed {
-            extraction_count.store(local_extraction, Ordering::Relaxed);
-            graph_update_count.store(local_graph, Ordering::Relaxed);
-        }
-    };
-
-    // Submit to the bounded rayon thread pool (4 workers). Unlike
-    // `std::thread::spawn`, `rayon::ThreadPool::spawn` cannot fail — work is
-    // queued on an existing worker. This prevents OS thread exhaustion during
-    // long sessions (previously 72K+ threads in 10hrs at 2 segments/sec).
-    extraction_pool().spawn(run_extraction);
+    workers.submit(
+        &crate::shared_runtime::handle(),
+        &crate::worker_group::EXTRACTION,
+        async move {
+            let session = active_session_id.clone();
+            let ledger = transcript_ledger.clone();
+            let expected = expected_session_id.clone();
+            if !tokio::task::spawn_blocking(move || {
+                session_generation_is_current(&session, &ledger, &expected)
+            })
+            .await
+            .expect("extraction admission worker")
+            {
+                return;
+            }
+            let started = Instant::now();
+            let result = llm_executor
+                .extract_entities_async(
+                    text.clone(),
+                    speaker.clone(),
+                    context,
+                    llm_provider.clone(),
+                    LlmPriority::Background,
+                )
+                .await;
+            // Only the synchronous materializer occupies a blocking slot. The
+            // provider reply above can require that same slot for DNS or local I/O.
+            tokio::task::spawn_blocking(move || {
+                let owned_deps = ExtractionDeps {
+                    active_session_id: &active_session_id,
+                    transcript_ledger: &transcript_ledger,
+                    turn_speaker_timeline: turn_speaker_timeline.as_ref(),
+                    expected_session_id: &expected_session_id,
+                    llm_engine: &llm_engine,
+                    api_client: &api_client,
+                    mistralrs_engine: &mistralrs_engine,
+                    llm_executor: &llm_executor,
+                    llm_provider: &llm_provider,
+                    llm_allow_cloud_fallbacks,
+                    graph_extractor: &graph_extractor,
+                    knowledge_graph: &knowledge_graph,
+                    graph_snapshot: &graph_snapshot,
+                    pipeline_status: &pipeline_status,
+                    app_handle: &app_handle,
+                };
+                let result = result.unwrap_or_else(|| graph_extractor.extract(&speaker, &text));
+                apply_extraction_result_if_current(
+                    result,
+                    &speaker,
+                    &segment_id,
+                    timestamp,
+                    started.elapsed(),
+                    &owned_deps,
+                    &extraction_count,
+                    &graph_update_count,
+                );
+            })
+            .await
+            .expect("extraction publication worker");
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -6563,15 +6530,23 @@ fn autoload_local_llm(shared: &SpeechShared, config: &SpeechConfig) {
             scheduler: shared.local_resource_scheduler.clone(),
         };
         if spec.path.is_file() {
-            let _ = std::thread::Builder::new()
-                .name("llm-autoload".into())
-                .spawn(move || {
-                    if let Err(diagnostic) =
-                        crate::llm::LlmEngine::load_slot(&slot, Some(spec), false)
+            app.app_workers.submit(
+                &crate::shared_runtime::handle(),
+                &crate::worker_group::AUTOLOAD,
+                async move {
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        if let Err(diagnostic) =
+                            crate::llm::LlmEngine::load_slot(&slot, Some(spec), false)
+                        {
+                            log::warn!("Local LLM autoload unavailable: {diagnostic}");
+                        }
+                    })
+                    .await
                     {
-                        log::warn!("Local LLM autoload unavailable: {diagnostic}");
+                        log::warn!("llm.autoload_worker_failed panic={}", error.is_panic());
                     }
-                });
+                },
+            );
         }
     }
 }
@@ -6762,7 +6737,8 @@ pub(crate) fn run_speech_processor(
                 // Mix all selected sources into one stream so Deepgram's single
                 // WebSocket gets coherent audio instead of interleaved sources.
                 // Transparent for a single source (pass-through).
-                processed_rx: crate::audio::mixer::spawn_mixer(
+                processed_rx: crate::audio::mixer::spawn_session_mixer(
+                    &shared.workers,
                     processed_rx,
                     is_transcribing.clone(),
                 ),
@@ -6835,7 +6811,8 @@ pub(crate) fn run_speech_processor(
         };
         run_soniox_speech_processor(
             SpeechChannels {
-                processed_rx: crate::audio::mixer::spawn_mixer(
+                processed_rx: crate::audio::mixer::spawn_session_mixer(
+                    &shared.workers,
                     processed_rx,
                     is_transcribing.clone(),
                 ),
@@ -6870,7 +6847,8 @@ pub(crate) fn run_speech_processor(
                 // Mix all selected sources into one stream so the single
                 // WebSocket gets coherent audio (transparent for one source),
                 // mirroring the Deepgram path.
-                processed_rx: crate::audio::mixer::spawn_mixer(
+                processed_rx: crate::audio::mixer::spawn_session_mixer(
+                    &shared.workers,
                     processed_rx,
                     is_transcribing.clone(),
                 ),
@@ -7009,27 +6987,25 @@ pub(crate) fn run_speech_processor(
     // ── Spawn ASR + processing worker thread ────────────────────────────
     let is_transcribing_asr = is_transcribing.clone();
     let (startup, ready) = crossbeam_channel::bounded(1);
-    let asr_worker_handle = std::thread::Builder::new()
-        .name("asr-worker".to_string())
-        .spawn({
-            let shared_for_asr = shared.clone();
-            let config_for_asr = config.clone();
-            let model_path_str = model_path_str.clone();
-            let asr_config =
-                AsrConfig::with_models_dir_and_model(&config_for_asr.models_dir, &whisper_model);
+    let asr_worker_handle = shared.workers.spawn_child("asr-worker", {
+        let shared_for_asr = shared.clone();
+        let config_for_asr = config.clone();
+        let model_path_str = model_path_str.clone();
+        let asr_config =
+            AsrConfig::with_models_dir_and_model(&config_for_asr.models_dir, &whisper_model);
 
-            move || {
-                run_asr_worker(
-                    asr_seg_rx,
-                    is_transcribing_asr,
-                    shared_for_asr,
-                    config_for_asr,
-                    model_path_str,
-                    asr_config,
-                    startup,
-                );
-            }
-        });
+        move || {
+            run_asr_worker(
+                asr_seg_rx,
+                is_transcribing_asr,
+                shared_for_asr,
+                config_for_asr,
+                model_path_str,
+                asr_config,
+                startup,
+            );
+        }
+    });
 
     let Ok(asr_worker_handle) = asr_worker_handle else {
         if !is_transcribing.load(Ordering::Acquire) {
@@ -7041,7 +7017,7 @@ pub(crate) fn run_speech_processor(
     if ready.recv().is_err() {
         drop(asr_seg_tx);
         join_worker_with_bounded_wait(
-            asr_worker_handle,
+            asr_worker_handle.into_handle(),
             Duration::from_secs(2),
             "local ASR worker",
             &shared.retired_session_workers,
@@ -7055,7 +7031,7 @@ pub(crate) fn run_speech_processor(
     if !is_transcribing.load(Ordering::Acquire) {
         drop(asr_seg_tx);
         join_worker_with_bounded_wait(
-            asr_worker_handle,
+            asr_worker_handle.into_handle(),
             Duration::from_secs(2),
             "local ASR worker",
             &shared.retired_session_workers,
@@ -7125,7 +7101,7 @@ pub(crate) fn run_speech_processor(
     // Start/New Session reject live retired workers, fencing their transcript
     // writes even when the bounded Stop join times out.
     join_worker_with_bounded_wait(
-        asr_worker_handle,
+        asr_worker_handle.into_handle(),
         Duration::from_secs(2),
         "local ASR worker",
         &shared.retired_session_workers,
@@ -7943,6 +7919,7 @@ pub(crate) fn run_speech_processor_diarization_only(
                         let _ = shared.app_handle.emit(events::SPEAKER_DETECTED, info);
                     }
                     spawn_agent_proposal_task(
+                        &shared.workers,
                         final_segment.clone(),
                         active_session_id_snapshot(&shared.active_session_id),
                         final_segment.id.clone(),
@@ -7978,6 +7955,7 @@ pub(crate) fn run_speech_processor_diarization_only(
                     );
                     let expected_session_id = active_session_id_snapshot(&shared.active_session_id);
                     spawn_extraction_task(
+                        &shared.workers,
                         turn.text,
                         turn.speaker_label.unwrap_or_else(|| "Unknown".to_string()),
                         String::new(),
@@ -8044,9 +8022,9 @@ pub(crate) fn run_cloud_asr_speech_processor(
 
     let is_transcribing_asr = is_transcribing.clone();
     let pipeline_status_for_status_update = shared.pipeline_status.clone();
-    let _asr_worker_handle = std::thread::Builder::new()
-        .name("cloud-asr-worker".to_string())
-        .spawn({
+    if shared
+        .workers
+        .spawn_thread("cloud-asr-worker", {
             let shared_for_worker = shared.clone();
             let config_for_worker = config.clone();
 
@@ -8067,7 +8045,19 @@ pub(crate) fn run_cloud_asr_speech_processor(
                     },
                 );
             }
-        });
+        })
+        .is_err()
+    {
+        if is_transcribing.load(Ordering::Acquire) {
+            set_asr_status(
+                &pipeline_status_for_status_update,
+                StageStatus::Error {
+                    diagnostic: internal_transcription_diagnostic(RuntimeTransport::Http),
+                },
+            );
+        }
+        return;
+    }
 
     set_asr_status(
         &pipeline_status_for_status_update,
@@ -8523,23 +8513,21 @@ fn run_deepgram_session(
     // finals reach the speaker ledger but silently miss the display
     // transcript.
     let pipeline_status_for_status_update = shared.pipeline_status.clone();
-    let receiver_handle = match std::thread::Builder::new()
-        .name("deepgram-event-rx".to_string())
-        .spawn({
-            let shared_for_receiver = shared.clone();
-            let config_for_receiver = config.clone();
+    let receiver_handle = match shared.workers.spawn_child("deepgram-event-rx", {
+        let shared_for_receiver = shared.clone();
+        let config_for_receiver = config.clone();
 
-            move || {
-                run_deepgram_event_receiver_routed(
-                    event_rx,
-                    shared_for_receiver,
-                    config_for_receiver,
-                    routing,
-                    max_speakers,
-                    provider_native_diarization_active,
-                );
-            }
-        }) {
+        move || {
+            run_deepgram_event_receiver_routed(
+                event_rx,
+                shared_for_receiver,
+                config_for_receiver,
+                routing,
+                max_speakers,
+                provider_native_diarization_active,
+            );
+        }
+    }) {
         Ok(handle) => Some(handle),
         Err(_) => {
             log::error!("Deepgram streaming: failed to spawn event receiver thread");
@@ -8653,7 +8641,7 @@ fn run_deepgram_session(
     // exactly the pathological case this bound exists for.
     if let Some(handle) = receiver_handle {
         join_worker_with_bounded_wait(
-            handle,
+            handle.into_handle(),
             DEEPGRAM_RECEIVER_DRAIN_TIMEOUT,
             "Deepgram event receiver",
             &shared.retired_session_workers,
@@ -10161,9 +10149,9 @@ pub(crate) fn run_assemblyai_speech_processor(
     // Spawn the AssemblyAI event receiver thread (processes transcript results).
     let is_transcribing_rx = is_transcribing.clone();
     let pipeline_status_for_status_update = shared.pipeline_status.clone();
-    let _receiver_handle = std::thread::Builder::new()
-        .name("assemblyai-event-rx".to_string())
-        .spawn({
+    if shared
+        .workers
+        .spawn_thread("assemblyai-event-rx", {
             let shared_for_receiver = shared.clone();
             let config_for_receiver = config.clone();
             let source_timeline_for_receiver = source_timeline.clone();
@@ -10177,7 +10165,19 @@ pub(crate) fn run_assemblyai_speech_processor(
                     source_timeline_for_receiver,
                 );
             }
-        });
+        })
+        .is_err()
+    {
+        if is_transcribing.load(Ordering::Acquire) {
+            set_asr_status(
+                &pipeline_status_for_status_update,
+                StageStatus::Error {
+                    diagnostic: internal_transcription_diagnostic(RuntimeTransport::Websocket),
+                },
+            );
+        }
+        return;
+    }
 
     set_asr_status(
         &pipeline_status_for_status_update,
@@ -10473,9 +10473,9 @@ pub(crate) fn run_soniox_speech_processor(
     let event_rx = client.event_rx();
     let is_transcribing_rx = is_transcribing.clone();
     let pipeline_status_for_status_update = shared.pipeline_status.clone();
-    let _receiver_handle = std::thread::Builder::new()
-        .name("soniox-event-rx".to_string())
-        .spawn({
+    if shared
+        .workers
+        .spawn_thread("soniox-event-rx", {
             let shared_for_receiver = shared.clone();
             let config_for_receiver = config.clone();
 
@@ -10488,7 +10488,19 @@ pub(crate) fn run_soniox_speech_processor(
                     max_speakers,
                 );
             }
-        });
+        })
+        .is_err()
+    {
+        if is_transcribing.load(Ordering::Acquire) {
+            set_asr_status(
+                &pipeline_status_for_status_update,
+                StageStatus::Error {
+                    diagnostic: internal_transcription_diagnostic(RuntimeTransport::Websocket),
+                },
+            );
+        }
+        return;
+    }
 
     set_asr_status(
         &pipeline_status_for_status_update,
@@ -10738,9 +10750,9 @@ pub(crate) fn run_openai_realtime_speech_processor(
     // Spawn the OpenAI Realtime event receiver thread.
     let is_transcribing_rx = is_transcribing.clone();
     let pipeline_status_for_status_update = shared.pipeline_status.clone();
-    let _receiver_handle = std::thread::Builder::new()
-        .name("openai-realtime-event-rx".to_string())
-        .spawn({
+    if shared
+        .workers
+        .spawn_thread("openai-realtime-event-rx", {
             let shared_for_receiver = shared.clone();
             let config_for_receiver = config.clone();
             let source_id_hint_for_receiver = source_id_hint.clone();
@@ -10754,7 +10766,19 @@ pub(crate) fn run_openai_realtime_speech_processor(
                     source_id_hint_for_receiver,
                 );
             }
-        });
+        })
+        .is_err()
+    {
+        if is_transcribing.load(Ordering::Acquire) {
+            set_asr_status(
+                &pipeline_status_for_status_update,
+                StageStatus::Error {
+                    diagnostic: internal_transcription_diagnostic(RuntimeTransport::Websocket),
+                },
+            );
+        }
+        return;
+    }
 
     set_asr_status(
         &pipeline_status_for_status_update,
@@ -12857,8 +12881,8 @@ mod tests_status {
             .graph_extractor
             .extract("Speaker", "Alice Smith works at Example Labs.");
         assert!(!result.entities.is_empty());
-        let (mut extracted, mut graphed) = (0, 0);
-        let mut complete = |segment| {
+        let (extracted, graphed) = (AtomicU64::new(0), AtomicU64::new(0));
+        let complete = |segment| {
             assert!(apply_extraction_result_if_current(
                 result.clone(),
                 "Speaker",
@@ -12866,8 +12890,8 @@ mod tests_status {
                 1.0,
                 Duration::ZERO,
                 &deps,
-                &mut extracted,
-                &mut graphed,
+                &extracted,
+                &graphed,
             ));
         };
 
@@ -12897,7 +12921,7 @@ mod tests_status {
             });
         }
         complete("late");
-        assert_eq!((extracted, graphed), (2, 2));
+        assert_eq!((extracted.into_inner(), graphed.into_inner()), (2, 2));
         let status = app.status.snapshot();
         assert!(matches!(
             status.stages().entity_extraction,
@@ -12973,8 +12997,8 @@ mod tests_status {
                 pipeline_status: &shared.pipeline_status,
                 app_handle: &shared.app_handle,
             };
-            let mut extraction_count = 0;
-            let mut graph_update_count = 0;
+            let extraction_count = AtomicU64::new(0);
+            let graph_update_count = AtomicU64::new(0);
             let committed = apply_extraction_result_if_current(
                 extraction_result,
                 "Speaker 1",
@@ -12982,10 +13006,14 @@ mod tests_status {
                 1.0,
                 Duration::from_millis(25),
                 &deps,
-                &mut extraction_count,
-                &mut graph_update_count,
+                &extraction_count,
+                &graph_update_count,
             );
-            (committed, extraction_count, graph_update_count)
+            (
+                committed,
+                extraction_count.into_inner(),
+                graph_update_count.into_inner(),
+            )
         });
 
         ready.wait();
@@ -13088,7 +13116,7 @@ mod tests_status {
         let worker = std::thread::spawn(move || {
             worker_ready.wait();
             worker_release.wait();
-            run_agent_proposal_task(
+            crate::shared_runtime::block_on(run_agent_proposal_task(
                 segment.clone(),
                 segment.text.trim().to_string(),
                 worker_expected_session_id,
@@ -13098,7 +13126,7 @@ mod tests_status {
                 active_session_id,
                 transcript_ledger,
                 speaker_timeline,
-            )
+            ))
         });
 
         ready.wait();
@@ -13555,7 +13583,7 @@ mod tests_status {
             confidence: 0.9,
         };
 
-        let handled = run_agent_proposal_task(
+        let handled = crate::shared_runtime::block_on(run_agent_proposal_task(
             segment.clone(),
             segment.text.clone(),
             expected_session_id.clone(),
@@ -13565,7 +13593,7 @@ mod tests_status {
             app.session_id.clone(),
             app.transcript_ledger.clone(),
             app.speaker_timeline.clone(),
-        );
+        ));
         assert!(
             handled,
             "a well-formed question must be handled, not discarded as stale"
@@ -13639,7 +13667,7 @@ mod tests_status {
         let span_id = event.span_id.clone();
         dispatch(event, &span);
 
-        assert!(run_agent_proposal_task(
+        assert!(crate::shared_runtime::block_on(run_agent_proposal_task(
             question.clone(),
             question.text.clone(),
             session_id.clone(),
@@ -13649,7 +13677,7 @@ mod tests_status {
             app.session_id.clone(),
             app.transcript_ledger.clone(),
             app.speaker_timeline.clone(),
-        ));
+        )));
         let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.kind, events::AgentProposalKind::Question);
         assert_eq!(payload.title, "Question from Ada");
@@ -13838,17 +13866,19 @@ mod tests_status {
             end_time: 2.0,
             confidence: 0.9,
         };
-        assert!(super::run_agent_proposal_task_with_shadow(
-            segment.clone(),
-            segment.text.clone(),
-            session_id.clone(),
-            "shadow-span".into(),
-            app_handle.clone(),
-            app.pending_agent_proposals.clone(),
-            app.session_id.clone(),
-            app.transcript_ledger.clone(),
-            app.speaker_timeline.clone(),
-            Some(work),
+        assert!(crate::shared_runtime::block_on(
+            super::run_agent_proposal_task_with_shadow(
+                segment.clone(),
+                segment.text.clone(),
+                session_id.clone(),
+                "shadow-span".into(),
+                app_handle.clone(),
+                app.pending_agent_proposals.clone(),
+                app.session_id.clone(),
+                app.transcript_ledger.clone(),
+                app.speaker_timeline.clone(),
+                Some(work),
+            )
         ));
         let payload = committed_question(&app).expect("the question proposal");
         assert_eq!(payload.kind, events::AgentProposalKind::Question);
@@ -14383,12 +14413,12 @@ mod tests_status {
                 // lifecycle but has not yet raised its projection fence: hold
                 // the actual pipeline reset receipt, not a simulated Stop.
                 let reset_receipt = if capture_first {
-                    assert!(poll_once(stop.as_mut()).await.is_none());
-                    let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } =
-                        state
-                            .pipeline_rx
-                            .recv_timeout(Duration::from_secs(30))
-                            .unwrap()
+                    let pipeline = state.pipeline_rx.clone();
+                    let reset = tokio::select! {
+                        () = stop.as_mut() => panic!("Stop finished before its reset receipt"),
+                        received = tokio::task::spawn_blocking(move || pipeline.recv_timeout(Duration::from_secs(30))) => received.unwrap().unwrap(),
+                    };
+                    let crate::audio::pipeline::AudioPipelineInput::ResetSession { completion } = reset
                     else {
                         panic!("expected reset")
                     };
