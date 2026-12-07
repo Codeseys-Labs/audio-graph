@@ -1,6 +1,7 @@
 //! Both Ollama and vLLM expose the OpenAI-compatible /v1 embeddings skin.
 //! Cloud and loopback share parsing, not endpoint admission.
 use super::route::{EmbeddingRouteKind, ResolvedEmbeddingRoute};
+use crate::settings::names_a_cloud_model;
 use async_trait::async_trait;
 use audio_graph_ipc_contract::model_id;
 use audio_graph_provider_contract::embeddings::*;
@@ -49,17 +50,6 @@ pub struct EmbeddingHttpProvider {
 
 fn failure(code: RuntimeErrorCode) -> RuntimeDiagnostic {
     diagnostic(code, RuntimeTransport::Http)
-}
-
-/// Ollama serves some models from its own cloud through the local server. Their
-/// tag is `cloud` or ends in `-cloud` (`gpt-oss:120b-cloud`). A loopback route
-/// must not become a relay for one.
-fn names_a_cloud_model(model_id: &str) -> bool {
-    let model_id = model_id.to_ascii_lowercase();
-    model_id.contains(":cloud")
-        || model_id
-            .rsplit_once(':')
-            .is_some_and(|(_, tag)| tag.ends_with("-cloud"))
 }
 
 fn endpoints(
