@@ -158,6 +158,8 @@ const REALTIME_SEVERITY_BY_CODE: Record<
   permission_denied: "error",
   invalid_configuration: "error",
   provider_unavailable: "error",
+  local_vram_exhausted: "warning",
+  local_resource_busy: "warning",
   capacity_exhausted: "error",
   protocol_error: "error",
   invalid_response: "error",

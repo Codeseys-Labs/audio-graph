@@ -588,20 +588,22 @@ jobs:
             echo "decision-engine zero-egress OK: ${label}"
           done
 
-      - name: Verify provider-contract zero-egress dependency graph (ADR-0049)
+      - name: Verify provider-contract and local-compute zero-egress dependency graphs (ADR-0049)
         working-directory: audio-graph/src-tauri
         shell: bash
         run: |
           set -euo pipefail
-          forbidden_re='^(reqwest|hyper|tokio-tungstenite|tungstenite|ureq|curl|rustls|native-tls|openssl|hf-hub|aws|gcp_auth|tauri)(-|$)'
-          tree=$(cargo tree --locked -p audio-graph-provider-contract --all-features --target all --edges normal,build,dev --format '{p}' --prefix none)
-          hits=$(printf '%s\n' "$tree" | awk -v re="$forbidden_re" '$1 ~ re { print $1 " " $2 }' | sort -u)
-          if [ -n "$hits" ]; then
-            echo "::error::ADR-0049 provider-contract zero-egress violation:"
-            printf '%s\n' "$hits"
-            exit 1
-          fi
-          cargo test --locked -p audio-graph-provider-contract
+          forbidden_re='^(reqwest|hyper|tokio-tungstenite|tungstenite|ureq|curl|rustls|native-tls|openssl|hf-hub|aws|gcp_auth|tauri|socket2|quinn|h2|http|audio-graph-providers-net)(-|$)'
+          for crate in audio-graph-provider-contract audio-graph-local-compute; do
+            tree=$(cargo tree --locked -p "$crate" --all-features --target all --edges normal,build,dev --format '{p}' --prefix none)
+            hits=$(printf '%s\n' "$tree" | awk -v re="$forbidden_re" '$1 ~ re { print $1 " " $2 }' | sort -u)
+            if [ -n "$hits" ]; then
+              echo "::error::ADR-0049 zero-egress violation in $crate:"
+              printf '%s\n' "$hits"
+              exit 1
+            fi
+          done
+          cargo test --locked -p audio-graph-provider-contract -p audio-graph-local-compute
 
       - name: Clippy
         working-directory: audio-graph/src-tauri

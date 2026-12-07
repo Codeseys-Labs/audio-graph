@@ -264,6 +264,7 @@ pub(super) const fn diagnostic(code: Code, context: RuntimeDiagnosticContext) ->
         Code::RateLimited | Code::CapacityExhausted | Code::ProviderUnavailable => {
             (true, Action::RetryAfterDelay)
         }
+        Code::LocalVramExhausted | Code::LocalResourceBusy => (true, Action::RetryAfterDelay),
         Code::CredentialRejected => (false, Action::ReenterCredential),
         Code::CredentialExpired => (false, Action::RefreshCredential),
         Code::ProtocolError
