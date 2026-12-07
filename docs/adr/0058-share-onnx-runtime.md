@@ -47,6 +47,9 @@ with telemetry disabled, once per process, caching success or a typed
 failure. A conflicting explicit path is refused rather than loading a
 second image. The diagnostic's private evidence retains searched paths;
 the public IPC diagnostic does not expose paths or native error prose.
+Sherpa constructors also pass through the guard before their first model
+call; any build with sherpa requires the native C API 27, even if Laya and
+Sortformer are not compiled.
 The loader validates the native image and C API before calling
 `ort::init_from`: rc.12's error construction itself calls the ORT API,
 which can deadlock on a failed dynamic-library initialization.

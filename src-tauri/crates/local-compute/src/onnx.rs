@@ -132,10 +132,13 @@ fn validate_library(path: &Path) -> Result<libloading::Library, &'static str> {
             .split('.')
             .nth(1)
             .and_then(|n| n.parse::<u32>().ok());
-        if minor.is_none_or(|n| n < ort::MINOR_VERSION)
-            || (base.GetApi)(ort::MINOR_VERSION).is_null()
-        {
-            return Err("ONNX Runtime does not support C API 24");
+        let (required_api, incompatible) = if cfg!(feature = "sherpa-onnx-runtime") {
+            (27, "ONNX Runtime does not support sherpa's C API 27")
+        } else {
+            (ort::MINOR_VERSION, "ONNX Runtime does not support C API 24")
+        };
+        if minor.is_none_or(|n| n < required_api) || (base.GetApi)(required_api).is_null() {
+            return Err(incompatible);
         }
         Ok(library)
     }

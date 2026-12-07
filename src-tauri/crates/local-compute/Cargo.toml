@@ -6,6 +6,8 @@ edition = "2024"
 [features]
 default = []
 onnx-runtime = ["dep:ort"]
+# sherpa-onnx 1.13.4 is compiled against ORT 1.27, not just ort's API 24.
+sherpa-onnx-runtime = ["onnx-runtime"]
 
 [dependencies]
 audio-graph-ipc-contract = { path = "../ipc-contract" }

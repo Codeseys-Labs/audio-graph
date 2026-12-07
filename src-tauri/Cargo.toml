@@ -73,7 +73,7 @@ metal = ["gpu-metal"]
 diarization = ["dep:parakeet-rs", "audio-graph-local-compute/onnx-runtime"]
 # Streaming ASR via sherpa-onnx (Zipformer transducer).
 # Optional native shared libraries (see ADR-0058).
-sherpa-streaming = ["dep:sherpa-onnx"]
+sherpa-streaming = ["dep:sherpa-onnx", "audio-graph-local-compute/sherpa-onnx-runtime"]
 # Moonshine Voice native C API streaming ASR. Off by default until the native
 # library packaging and cross-platform smokes are proven.
 asr-moonshine = []
@@ -87,7 +87,7 @@ live-audio-smoke = []
 # speaker embedding extraction, with Rust-native clustering. Uses sherpa's
 # shared ONNX Runtime, and composes with `diarization` and
 # `sherpa-streaming`. ADR-0017 as amended by ADR-0058.
-diarization-clustering = ["dep:sherpa-onnx", "dep:prost"]
+diarization-clustering = ["dep:sherpa-onnx", "dep:prost", "audio-graph-local-compute/sherpa-onnx-runtime"]
 
 # Portable desktop shell E2E (seed audio-graph-f9e0, Wave 3): registers the
 # `@wdio/tauri-service` embedded-provider plugins (`tauri-plugin-wdio` +
