@@ -134,14 +134,25 @@ fn create_plain_dir(path: &Path) -> Result<(), String> {
 // In either case readers get the canonical path, including for relative links.
 pub(crate) fn recover_model_for_read(root: &Path, name: &str) -> Result<(), String> {
     let dir = Workspace::path(root, name);
-    if !entry(&dir)?.as_ref().is_some_and(plain_dir) || entry(&dir.join("previous"))?.is_none() {
+    let previous = dir.join("previous");
+    if !entry(&dir)?.as_ref().is_some_and(plain_dir) || entry(&previous)?.is_none() {
         return Ok(());
     }
     let lock = Workspace::open_lock(&dir, false)?;
-    lock.lock().map_err(io_error)?;
     let target = root.join(name);
-    if entry(&target)?.is_none() {
-        Workspace { dir, _lock: lock }.recover_previous(&target)?;
+    // A later download can acquire the claim as soon as publication finishes
+    // and hold it across HTTP. Wait only while the canonical path is missing.
+    while entry(&target)?.is_none() && entry(&previous)?.is_some() {
+        match lock.try_lock() {
+            Ok(()) => {
+                if entry(&target)?.is_none() {
+                    Workspace { dir, _lock: lock }.recover_previous(&target)?;
+                }
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(io_error(error)),
+        }
     }
     Ok(())
 }

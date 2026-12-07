@@ -525,8 +525,9 @@ fn restart_discovery_does_not_roll_back_an_active_publisher() {
         "lookup moved the active publisher's backup"
     );
     fs::rename(stage, &target).unwrap();
-    drop(claim);
+    // A writer still owns the claim during cleanup or a subsequent transfer.
     let observed = early.unwrap_or_else(|| receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    drop(claim);
     reader.join().unwrap();
     assert_eq!(observed.unwrap(), b"new");
 }
