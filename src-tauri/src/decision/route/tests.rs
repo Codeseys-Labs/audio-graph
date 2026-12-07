@@ -307,14 +307,21 @@ fn local_http_routes_cannot_construct_non_loopback_or_cloud_relays() {
             "http://127.0.0.1:11434/v1/systemone",
             "http://[::1]:8000/v1/systemone",
         ] {
-            let mut settings = DecisionRouteSettings {
-                local_http_url: Some(url.into()),
-                local_http_model: Some("jev".into()),
-                ..Default::default()
-            };
-            assert!(route.endpoint(&settings).is_ok());
-            settings.local_http_model = Some("jev:cloud".into());
-            assert!(route.endpoint(&settings).is_err());
+            for (model, allowed) in [
+                ("jev", true),
+                ("cloud-embed:latest", true),
+                ("jev:cloud", false),
+                ("jev:cloud-preview", false),
+                ("gpt-oss:120b-cloud", false),
+                ("Model:120B-Cloud", false),
+            ] {
+                let settings = DecisionRouteSettings {
+                    local_http_url: Some(url.into()),
+                    local_http_model: Some(model.into()),
+                    ..Default::default()
+                };
+                assert_eq!(route.endpoint(&settings).is_ok(), allowed, "{id}: {model}");
+            }
         }
     }
 }
