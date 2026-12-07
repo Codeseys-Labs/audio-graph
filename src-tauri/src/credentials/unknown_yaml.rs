@@ -141,11 +141,37 @@ pub(super) fn unknown_yaml_entries(
             && !known.contains(&name.as_ref())
         {
             doc.copy_node(i, &mut out, &mut emitted, &mut ancestors)?;
-            out.push_str(": ");
+            // Separate alias keys (`*a1`) from the mapping colon so YAML parsers
+            // do not consume `:` as part of the alias name.
+            out.push_str(" : ");
             doc.copy_node(value, &mut out, &mut emitted, &mut ancestors)?;
             out.push('\n');
         }
         i = doc.nodes[value].end;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::{CredentialMigrationState, parse_yaml};
+
+    #[test]
+    fn alias_keys_keep_space_before_mapping_colon_and_reparse() {
+        let yaml = b"future: &k key\n? *k\n: value\n";
+        let preserved = unknown_yaml_entries(Some(yaml), &[]).expect("preserve unknown yaml");
+        // The rewritten YAML must parse cleanly without swallowing `:` into the alias name.
+        Document::parse(&preserved).expect("preserved alias-key YAML must remain valid");
+        let parsed: serde_json::Value =
+            crate::config_yaml::parse(preserved.as_bytes()).expect("reparse preserved YAML");
+        assert_eq!(parsed["future"], "key");
+        assert_eq!(parsed["key"], "value");
+    }
+
+    #[test]
+    fn explicit_null_rejected_for_skip_serializing_migration_collections() {
+        assert!(parse_yaml::<CredentialMigrationState>(Some(b"superseded_keys: null\n")).is_err());
+        assert!(parse_yaml::<CredentialMigrationState>(Some(b"version: 1\n")).is_ok());
+    }
 }

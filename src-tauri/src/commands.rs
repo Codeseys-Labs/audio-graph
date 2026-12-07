@@ -27732,6 +27732,18 @@ mod tests {
             ),
             (
                 format!(
+                    "{openrouter}openrouter_routing_policy: {{preferred_min_throughput: VALUE}}\n"
+                ),
+                ".nan",
+            ),
+            (
+                format!(
+                    "{openrouter}openrouter_routing_policy: {{preferred_max_latency: VALUE}}\n"
+                ),
+                "-.inf",
+            ),
+            (
+                format!(
                     "{openrouter}openrouter_routing_policy: {{max_price: {{prompt: VALUE}}}}\n"
                 ),
                 ".inf",

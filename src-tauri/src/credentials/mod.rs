@@ -363,7 +363,16 @@ trait LegacyYamlRecord: serde::de::DeserializeOwned + Default {
 impl LegacyYamlRecord for CredentialStore {}
 impl LegacyYamlRecord for CredentialMigrationState {
     fn check_collections(&self, input: &[u8]) -> Result<(), ()> {
-        crate::config_yaml::validate_collections(input, || serde_json::to_value(self))
+        crate::config_yaml::validate_collections(input, || {
+            let mut shape = serde_json::to_value(self)?;
+            if let Some(obj) = shape.as_object_mut() {
+                // `superseded_keys` uses `skip_serializing_if = "BTreeSet::is_empty"`,
+                // so restore its collection shape to reject explicit YAML `null`.
+                obj.entry("superseded_keys")
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            }
+            Ok(shape)
+        })
     }
 }
 

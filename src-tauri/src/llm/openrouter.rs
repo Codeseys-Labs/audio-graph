@@ -725,6 +725,23 @@ impl<'de> Deserialize<'de> for OpenRouterPerformancePreference {
                 Ok(OpenRouterPerformancePreference::P50(v as f64))
             }
 
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                // `serde-saphyr`'s `deserialize_any` emits canonical YAML 1.2
+                // non-finite float spellings as strings. Map those exact tokens
+                // to non-finite `f64` values (including quoted spellings, which
+                // are likewise rejected downstream by `openrouter_routing_policy_is_finite`)
+                // so scalar and map forms produce identical non-finite diagnostics.
+                match v {
+                    ".nan" => Ok(OpenRouterPerformancePreference::P50(f64::NAN)),
+                    ".inf" => Ok(OpenRouterPerformancePreference::P50(f64::INFINITY)),
+                    "-.inf" => Ok(OpenRouterPerformancePreference::P50(f64::NEG_INFINITY)),
+                    _ => Err(E::invalid_type(serde::de::Unexpected::Str(v), &self)),
+                }
+            }
+
             fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,

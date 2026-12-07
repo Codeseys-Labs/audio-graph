@@ -278,6 +278,11 @@ pub(crate) fn invalid_configuration_error() -> crate::error::AppError {
 pub(crate) fn validate_auth_configuration(
     auth: &crate::settings::GeminiAuthMode,
 ) -> Result<(), crate::error::AppError> {
+    if !cfg!(feature = "provider-vertex")
+        && matches!(auth, crate::settings::GeminiAuthMode::VertexAI { .. })
+    {
+        return Err(vertex_unsupported().into());
+    }
     let blank = match auth {
         crate::settings::GeminiAuthMode::ApiKey { api_key } => api_key.trim().is_empty(),
         crate::settings::GeminiAuthMode::VertexAI {
@@ -288,10 +293,6 @@ pub(crate) fn validate_auth_configuration(
     };
     if blank {
         Err(invalid_configuration_error())
-    } else if !cfg!(feature = "provider-vertex")
-        && matches!(auth, crate::settings::GeminiAuthMode::VertexAI { .. })
-    {
-        Err(vertex_unsupported().into())
     } else {
         Ok(())
     }
@@ -3430,18 +3431,37 @@ mod tests {
             location: location.into(),
             service_account_path: None,
         };
+        let unsupported_vertex = |auth: Mode| {
+            matches!(
+                validate_auth_configuration(&auth),
+                Err(crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code:
+                                audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::Unsupported,
+                            recovery_action:
+                                audio_graph_ipc_contract::runtime_diagnostic::RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+                            ..
+                        }
+                    )
+                ))
+            )
+        };
         assert!(invalid(Mode::ApiKey {
             api_key: "   ".into()
         }));
-        assert!(invalid(vertex("  ", "us-central1")));
-        assert!(invalid(vertex("project", "\t")));
         assert!(!invalid(Mode::ApiKey {
             api_key: "key".into()
         }));
-        assert_eq!(
-            validate_auth_configuration(&vertex("project", "us-central1")).is_ok(),
-            cfg!(feature = "provider-vertex")
-        );
+        if cfg!(feature = "provider-vertex") {
+            assert!(invalid(vertex("  ", "us-central1")));
+            assert!(invalid(vertex("project", "\t")));
+            assert!(validate_auth_configuration(&vertex("project", "us-central1")).is_ok());
+        } else {
+            assert!(unsupported_vertex(vertex("  ", "us-central1")));
+            assert!(unsupported_vertex(vertex("project", "\t")));
+            assert!(unsupported_vertex(vertex("project", "us-central1")));
+        }
     }
 
     /// The Vertex route is refused in the read-only install mode with the

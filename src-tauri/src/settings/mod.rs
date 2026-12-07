@@ -2022,7 +2022,20 @@ impl ConfigCodec for SerdeConfigCodec {
         let invalid = |()| "Failed to parse config.yaml".to_string();
         let settings = crate::config_yaml::parse(input).map_err(invalid)?;
         crate::config_yaml::validate_collections(input, || {
-            serde_json::to_value(redacted_settings(&settings))
+            let mut shape = serde_json::to_value(redacted_settings(&settings))?;
+            if let Some(policy) = shape
+                .get_mut("openrouter_routing_policy")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                // Empty routing-policy vectors use `skip_serializing_if = "Vec::is_empty"`,
+                // so restore their collection shapes to reject explicit YAML `null`.
+                for field in ["order", "only", "ignore", "quantizations"] {
+                    policy
+                        .entry(field)
+                        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                }
+            }
+            Ok(shape)
         })
         .map_err(invalid)?;
         Ok(settings)
@@ -5545,5 +5558,24 @@ mod tests {
             save_settings_locked_in(app.handle(), &settings, false).unwrap();
             assert!(path.is_file());
         });
+    }
+
+    #[test]
+    fn explicit_null_rejected_for_skip_serializing_openrouter_policy_vectors() {
+        assert!(
+            config_codec()
+                .parse_config_yaml("openrouter_routing_policy:\n  order: null\n")
+                .is_err()
+        );
+        assert!(
+            config_codec()
+                .parse_config_yaml("openrouter_routing_policy:\n  quantizations: null\n")
+                .is_err()
+        );
+        assert!(
+            config_codec()
+                .parse_config_yaml("openrouter_routing_policy:\n  allow_fallbacks: false\n")
+                .is_ok()
+        );
     }
 }
