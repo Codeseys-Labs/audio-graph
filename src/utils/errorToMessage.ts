@@ -149,6 +149,24 @@ function formatAppError(err: AppErrorPayload): string {
       // a newer command of this window already ran, which tells nothing to
       // show; callers that know which skip it.
       return i18n.t("errors.captureControl.takenOver");
+    case "speaker_session_changed":
+      return i18n.t("speakerIdentity.reconnect.errors.speaker_session_changed");
+    case "speaker_cluster_unknown":
+      return i18n.t("speakerIdentity.reconnect.errors.speaker_cluster_unknown");
+    case "speaker_not_linked":
+      return i18n.t("speakerIdentity.reconnect.errors.speaker_not_linked");
+    case "speaker_edit_not_saved":
+      return i18n.t("speakerIdentity.reconnect.errors.speaker_edit_not_saved");
+    case "speaker_invalid_name":
+      return i18n.t("speakerIdentity.reconnect.errors.invalidName");
+    case "speaker_self_name_missing":
+      return i18n.t("speakerIdentity.reconnect.errors.self");
+    case "speaker_edit_outcome_unknown":
+      // The write may have landed, so this never uses the "nothing was
+      // changed" text of `speaker_edit_not_saved`.
+      return i18n.t("speakerIdentity.reconnect.errors.generic");
+    case "speaker_state_unavailable":
+      return i18n.t("speakerIdentity.reconnect.errors.generic");
     case "unknown":
       if (err.message === "logging/open_logs_dir_failed") {
         return i18n.t("errors.openLogsDirFailed");

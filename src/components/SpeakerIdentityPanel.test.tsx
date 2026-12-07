@@ -129,9 +129,9 @@ function installBackend(initial: SessionSpeakerCluster[]) {
   } | null = null;
   let listGate: Promise<void> | undefined;
   let releaseList: (() => void) | undefined;
-  let mutError: string | null = null;
+  let mutError: unknown = null;
   let successfulCallsBeforeFailure = 0;
-  let listError: string | null = null;
+  let listError: unknown = null;
 
   mockedInvoke.mockImplementation(async (cmd: unknown, args?: unknown) => {
     const record = {
@@ -142,14 +142,18 @@ function installBackend(initial: SessionSpeakerCluster[]) {
     if (cmd !== "list_session_speaker_clusters") {
       if (held) await held.promise;
       if (mutError !== null && successfulCallsBeforeFailure-- === 0) {
-        const message = mutError;
+        const failure = mutError;
         mutError = null;
-        throw new Error(message);
+        throw typeof failure === "string" ? new Error(failure) : failure;
       }
     }
     switch (cmd) {
       case "list_session_speaker_clusters": {
-        if (listError !== null) throw new Error(listError);
+        if (listError !== null) {
+          throw typeof listError === "string"
+            ? new Error(listError)
+            : listError;
+        }
         const snapshot = current.map((c) => ({ ...c }));
         if (listGate) await listGate;
         return snapshot;
@@ -270,10 +274,10 @@ function installBackend(initial: SessionSpeakerCluster[]) {
     commandCalls(cmd: string) {
       return calls.filter((c) => c.cmd === cmd);
     },
-    failNextList(message: string) {
-      listError = message;
+    failNextList(error: unknown) {
+      listError = error;
     },
-    /** Make the next mutation command reject with `message`. */
+    /** Make the next mutation command reject with `error`. */
     holdNextList() {
       listGate = new Promise<void>((resolve) => {
         releaseList = resolve;
@@ -283,9 +287,9 @@ function installBackend(initial: SessionSpeakerCluster[]) {
         releaseList?.();
       };
     },
-    failNextMutation(message: string, after = 0) {
+    failNextMutation(error: unknown, after = 0) {
       successfulCallsBeforeFailure = after;
-      mutError = message;
+      mutError = error;
     },
     /** Hold the next mutation open until `release()` (in-flight window). */
     holdNextMutation() {
@@ -1151,17 +1155,65 @@ describe("SpeakerIdentityPanel", () => {
 
   it("surfaces a failed cluster-list read in an alert region", async () => {
     const backend = installBackend([anonCluster()]);
-    backend.failNextList("speaker session has changed");
+    backend.failNextList({ code: "speaker_session_changed" });
     render(<SpeakerIdentityPanel />);
 
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toMatch(
-        /no longer the current session/i,
+      expect(screen.getByRole("alert").textContent).toBe(
+        en.speakerIdentity.reconnect.errors.speaker_session_changed,
       ),
     );
     // Still a usable surface: the empty copy renders alongside the error.
     expect(
       screen.getByText(/no speaker clusters in this session yet/i),
     ).toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      { code: "speaker_session_changed" },
+      en.speakerIdentity.reconnect.errors.speaker_session_changed,
+    ],
+    [
+      { code: "speaker_cluster_unknown" },
+      en.speakerIdentity.reconnect.errors.speaker_cluster_unknown,
+    ],
+    [
+      { code: "speaker_not_linked" },
+      en.speakerIdentity.reconnect.errors.speaker_not_linked,
+    ],
+    [
+      { code: "speaker_edit_not_saved" },
+      en.speakerIdentity.reconnect.errors.speaker_edit_not_saved,
+    ],
+    [
+      { code: "speaker_invalid_name" },
+      en.speakerIdentity.reconnect.errors.invalidName,
+    ],
+    [
+      { code: "speaker_self_name_missing" },
+      en.speakerIdentity.reconnect.errors.self,
+    ],
+    [
+      { code: "speaker_state_unavailable" },
+      en.speakerIdentity.reconnect.errors.generic,
+    ],
+    // The write may have landed: not the text that says nothing was changed.
+    [
+      { code: "speaker_edit_outcome_unknown" },
+      en.speakerIdentity.reconnect.errors.generic,
+    ],
+  ])("translates structured AppError payload %o without leaking codes", async (payload, message) => {
+    const backend = installBackend([anonCluster(), boundCluster()]);
+    backend.failNextMutation(payload);
+    render(<SpeakerIdentityPanel />);
+    await waitFor(() => expect(backend.listCalls().length).toBeGreaterThan(0));
+
+    const row = backend.rowFor("Speaker 1");
+    fireEvent.click(within(row).getByRole("button", { name: "This is me" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(message);
+    expect(alert.textContent).not.toContain(payload.code);
   });
 });

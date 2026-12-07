@@ -755,12 +755,39 @@ fn emit_and_dispatch_diarization_span_revision<E: DiarizationEventSink + ?Sized>
     outcome
 }
 
+/// The closed code for a failed speaker edit. Every failure of
+/// [`emit_and_dispatch_speaker_relabel_batch`] happens before the live
+/// timeline is changed, so the only one that can leave something behind is an
+/// append whose outcome is not known. That one must not become
+/// `SpeakerEditNotSaved`, which tells the user that nothing was changed.
+pub(crate) fn speaker_relabel_error(error: &str) -> crate::error::AppError {
+    use crate::error::AppError;
+    if error.starts_with(crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN) {
+        return AppError::SpeakerEditOutcomeUnknown;
+    }
+    match error {
+        "speaker session has changed" => AppError::SpeakerSessionChanged,
+        "speaker_cluster_unknown"
+        | "unknown speaker cluster"
+        | "unknown surviving speaker cluster" => AppError::SpeakerClusterUnknown,
+        // Unlinking a speaker that has no link is the same refusal as
+        // separating one.
+        "speaker_not_linked" | "speaker is already anonymous" => AppError::SpeakerNotLinked,
+        "invalid or reserved speaker name" => AppError::SpeakerInvalidName,
+        "transcript ledger unavailable"
+        | "speaker timeline unavailable"
+        | "knowledge graph unavailable" => AppError::SpeakerStateUnavailable,
+        // A refusal before the write, or an append the log rejected.
+        _ => AppError::SpeakerEditNotSaved,
+    }
+}
+
 pub(crate) fn separate_speaker_cluster(
     state: &crate::state::AppState,
     app: &AppHandle,
     session_id: &str,
     cluster: &crate::identity::ClusterRef,
-) -> Result<usize, &'static str> {
+) -> crate::error::Result<usize> {
     emit_and_dispatch_speaker_relabel_batch(
         state,
         app,
@@ -768,12 +795,7 @@ pub(crate) fn separate_speaker_cluster(
         cluster,
         crate::identity::ManualEdit::Separate,
     )
-    .map_err(|error| match error.as_str() {
-        "speaker session has changed" => "speaker_session_changed",
-        "speaker_cluster_unknown" => "speaker_cluster_unknown",
-        "speaker_not_linked" => "speaker_not_linked",
-        _ => "speaker_edit_not_saved",
-    })
+    .map_err(|error| speaker_relabel_error(&error))
 }
 
 /// Commit a user edit in the same timeline admission order as incoming spans.
@@ -15806,6 +15828,43 @@ mod tests_status {
     }
 
     #[test]
+    fn speaker_edit_codes_keep_an_uncertain_write_apart_from_a_refusal() {
+        use crate::error::AppError;
+        use crate::persistence::speaker_log::SPEAKER_WRITE_UNCERTAIN;
+        let code = |error: &str| {
+            serde_json::to_value(super::speaker_relabel_error(error)).unwrap()["code"].clone()
+        };
+        // The record may be on disk: never the code whose text says nothing changed.
+        let uncertain = format!("{SPEAKER_WRITE_UNCERTAIN}: OutcomeUncertain(..)");
+        assert!(matches!(
+            super::speaker_relabel_error(&uncertain),
+            AppError::SpeakerEditOutcomeUnknown
+        ));
+        assert_eq!(code(&uncertain), "speaker_edit_outcome_unknown");
+        // An append the log rejected wrote nothing, and so did a refusal before it.
+        assert_eq!(
+            code("speaker append: Rejected(EventIdConflict)"),
+            "speaker_edit_not_saved"
+        );
+        assert_eq!(
+            code("cannot merge a cluster into itself"),
+            "speaker_edit_not_saved"
+        );
+        // Unlinking a speaker with no link is told so, not asked to save again.
+        assert_eq!(code("speaker is already anonymous"), "speaker_not_linked");
+        assert_eq!(code("speaker_not_linked"), "speaker_not_linked");
+        assert_eq!(code("unknown speaker cluster"), "speaker_cluster_unknown");
+        assert_eq!(
+            code("invalid or reserved speaker name"),
+            "speaker_invalid_name"
+        );
+        assert_eq!(
+            code("speaker timeline unavailable"),
+            "speaker_state_unavailable"
+        );
+    }
+
+    #[test]
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn deepgram_reconnect_preserves_final_timeline_and_identity() {
         use crate::asr::deepgram::DeepgramEvent;
@@ -16063,22 +16122,32 @@ mod tests_status {
         let path = crate::persistence::diarization_events_path(&session).unwrap();
         let before = std::fs::read(&path).unwrap();
         let timeline_before = app.speaker_timeline.lock().unwrap().clone();
+        let separate_code = |id, cluster: &ClusterRef| {
+            let err = separate(id, cluster).expect_err("expected refusal");
+            serde_json::to_value(&err).unwrap()
+        };
         assert_eq!(
-            separate("changed", &replacement),
-            Err("speaker_session_changed")
+            separate_code("changed", &replacement),
+            serde_json::json!({"code": "speaker_session_changed"})
         );
         let mut unknown = original.clone();
         unknown.speaker_id.clear();
-        assert_eq!(separate(&session, &unknown), Err("speaker_cluster_unknown"));
-        assert_eq!(separate(&session, &original), Err("speaker_not_linked"));
+        assert_eq!(
+            separate_code(&session, &unknown),
+            serde_json::json!({"code": "speaker_cluster_unknown"})
+        );
+        assert_eq!(
+            separate_code(&session, &original),
+            serde_json::json!({"code": "speaker_not_linked"})
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // Occupy the append path with a directory in this test's isolated root.
         let saved = path.with_extension("saved");
         std::fs::rename(&path, &saved).unwrap();
         std::fs::create_dir(&path).unwrap();
         assert_eq!(
-            separate(&session, &replacement),
-            Err("speaker_edit_not_saved")
+            separate_code(&session, &replacement),
+            serde_json::json!({"code": "speaker_edit_not_saved"})
         );
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
         std::fs::remove_dir(&path).unwrap();

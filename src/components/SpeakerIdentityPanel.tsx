@@ -15,6 +15,7 @@ import type {
   DiarizationSpanRevisionEvent,
   SessionSpeakerCluster,
 } from "../types";
+import { isAppErrorPayload } from "../utils/errorToMessage";
 import { separateSpeakerCluster } from "../utils/separateSpeakerCluster";
 import Button from "./Button";
 
@@ -84,22 +85,28 @@ function earlierNames(
 }
 
 function errorKey(error: unknown, fallback: "generic" | "list") {
-  const code = error instanceof Error ? error.message : error;
+  const code = isAppErrorPayload(error)
+    ? error.code
+    : error instanceof Error
+      ? error.message
+      : error;
   switch (code) {
     case "speaker_session_changed":
     case "speaker_cluster_unknown":
     case "speaker_not_linked":
     case "speaker_edit_not_saved":
       return code;
-    case "speaker session has changed":
-      return "speaker_session_changed";
+    case "speaker_invalid_name":
     case "invalid or reserved speaker name":
       return "invalidName";
+    case "speaker_self_name_missing":
+    case "set your display name first":
+      return "self";
+    case "speaker session has changed":
+      return "speaker_session_changed";
     case "unknown speaker cluster":
     case "unknown surviving speaker cluster":
       return "speaker_cluster_unknown";
-    case "set your display name first":
-      return "self";
     default:
       return fallback;
   }

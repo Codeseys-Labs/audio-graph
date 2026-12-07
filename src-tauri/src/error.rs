@@ -129,6 +129,25 @@ pub enum AppError {
     /// superseded, or a newer command of its attachment already executed.
     /// Nothing changed.
     StaleCommand(Box<StaleCommand>),
+    /// A speaker-cluster command named a session that is not the active
+    /// in-memory speaker timeline.
+    SpeakerSessionChanged,
+    /// The referenced speaker cluster is not present in the active session.
+    SpeakerClusterUnknown,
+    /// The referenced speaker cluster is not linked to another cluster.
+    SpeakerNotLinked,
+    /// A speaker identity edit could not be saved; nothing was changed.
+    SpeakerEditNotSaved,
+    /// A speaker identity edit was written with an outcome that is not known:
+    /// it may be on disk, and the live view was not changed. Never shown as
+    /// "nothing was changed".
+    SpeakerEditOutcomeUnknown,
+    /// The supplied speaker label is empty, reserved, or otherwise invalid.
+    SpeakerInvalidName,
+    /// Marking a speaker as self requires a configured display name first.
+    SpeakerSelfNameMissing,
+    /// Internal speaker or settings state was unavailable (poisoned lock).
+    SpeakerStateUnavailable,
     /// Catch-all for errors not yet migrated to a typed variant.
     Unknown(String),
 }
@@ -247,6 +266,14 @@ enum LegacyAppErrorWire<'a> {
     TranscriptionRefused(&'a TranscriptionRefusal),
     CaptureAttachSuperseded,
     StaleCommand(&'a StaleCommand),
+    SpeakerSessionChanged,
+    SpeakerClusterUnknown,
+    SpeakerNotLinked,
+    SpeakerEditNotSaved,
+    SpeakerEditOutcomeUnknown,
+    SpeakerInvalidName,
+    SpeakerSelfNameMissing,
+    SpeakerStateUnavailable,
     PrivacyPolicyBlocked {
         mode: &'a str,
         action: &'a str,
@@ -330,6 +357,14 @@ impl serde::Serialize for AppError {
             }
             Self::CaptureAttachSuperseded => LegacyAppErrorWire::CaptureAttachSuperseded,
             Self::StaleCommand(stale) => LegacyAppErrorWire::StaleCommand(stale),
+            Self::SpeakerSessionChanged => LegacyAppErrorWire::SpeakerSessionChanged,
+            Self::SpeakerClusterUnknown => LegacyAppErrorWire::SpeakerClusterUnknown,
+            Self::SpeakerNotLinked => LegacyAppErrorWire::SpeakerNotLinked,
+            Self::SpeakerEditNotSaved => LegacyAppErrorWire::SpeakerEditNotSaved,
+            Self::SpeakerEditOutcomeUnknown => LegacyAppErrorWire::SpeakerEditOutcomeUnknown,
+            Self::SpeakerInvalidName => LegacyAppErrorWire::SpeakerInvalidName,
+            Self::SpeakerSelfNameMissing => LegacyAppErrorWire::SpeakerSelfNameMissing,
+            Self::SpeakerStateUnavailable => LegacyAppErrorWire::SpeakerStateUnavailable,
             Self::PrivacyPolicyBlocked {
                 mode,
                 action,
@@ -458,6 +493,30 @@ impl fmt::Display for AppError {
                     "A command older than one already executed from this window was refused"
                 ),
             },
+            AppError::SpeakerSessionChanged => {
+                write!(f, "This is no longer the current session")
+            }
+            AppError::SpeakerClusterUnknown => {
+                write!(f, "That speaker is no longer in this session")
+            }
+            AppError::SpeakerNotLinked => {
+                write!(f, "That speaker is not linked to a name")
+            }
+            AppError::SpeakerEditNotSaved => {
+                write!(f, "The speaker change could not be saved")
+            }
+            AppError::SpeakerEditOutcomeUnknown => {
+                write!(f, "The speaker change may not have been saved")
+            }
+            AppError::SpeakerInvalidName => {
+                write!(f, "Invalid or reserved speaker name")
+            }
+            AppError::SpeakerSelfNameMissing => {
+                write!(f, "Set your display name first")
+            }
+            AppError::SpeakerStateUnavailable => {
+                write!(f, "Speaker state is unavailable")
+            }
             AppError::Unknown(msg) => write!(f, "{}", msg),
         }
     }
@@ -966,6 +1025,38 @@ mod tests {
                     "code": "network_timeout",
                     "message": {"service": "provider readiness"},
                 }),
+            ),
+            (
+                AppError::SpeakerSessionChanged,
+                serde_json::json!({"code": "speaker_session_changed"}),
+            ),
+            (
+                AppError::SpeakerClusterUnknown,
+                serde_json::json!({"code": "speaker_cluster_unknown"}),
+            ),
+            (
+                AppError::SpeakerNotLinked,
+                serde_json::json!({"code": "speaker_not_linked"}),
+            ),
+            (
+                AppError::SpeakerEditNotSaved,
+                serde_json::json!({"code": "speaker_edit_not_saved"}),
+            ),
+            (
+                AppError::SpeakerEditOutcomeUnknown,
+                serde_json::json!({"code": "speaker_edit_outcome_unknown"}),
+            ),
+            (
+                AppError::SpeakerInvalidName,
+                serde_json::json!({"code": "speaker_invalid_name"}),
+            ),
+            (
+                AppError::SpeakerSelfNameMissing,
+                serde_json::json!({"code": "speaker_self_name_missing"}),
+            ),
+            (
+                AppError::SpeakerStateUnavailable,
+                serde_json::json!({"code": "speaker_state_unavailable"}),
             ),
             (
                 AppError::Unknown("legacy failure".into()),
