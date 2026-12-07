@@ -8481,9 +8481,11 @@ fn run_deepgram_session(
     // see `run_deepgram_event_receiver`'s use of this flag.
     let provider_native_diarization_active = deepgram_config.enable_diarization;
 
-    // Create and connect the Deepgram client.
+    // Create and connect the Deepgram client. This is a plain OS thread, so
+    // it blocks on the shared runtime; the session task runs there (#717).
+    let runtime = crate::shared_runtime::handle();
     let mut client = DeepgramStreamingClient::new(deepgram_config);
-    match client.connect() {
+    match runtime.block_on(client.connect(&runtime)) {
         Ok(()) => {
             log::info!("Deepgram streaming: connected successfully");
         }
@@ -8608,11 +8610,11 @@ fn run_deepgram_session(
     }
 
     // Disconnect the client.
-    client.disconnect();
+    runtime.block_on(client.close());
 
     // audio-graph-64e3: drop `client` explicitly (rather than waiting for
-    // this function's own end-of-scope drop) so the tokio runtime backing
-    // it shuts down NOW and every clone of `event_tx` it held goes with it.
+    // this function's own end-of-scope drop) so its own `event_tx` goes NOW;
+    // `close()` above has already ended the session task that held the rest.
     // `run_deepgram_event_receiver`'s loop only breaks out of its
     // `Disconnected` arm once `event_rx.recv_timeout` observes every sender
     // gone -- dropping `client` here, before the join below, is what makes
@@ -8621,8 +8623,8 @@ fn run_deepgram_session(
     // receiver was already detached and un-joined).
     drop(client);
 
-    // Bounded join on the receiver thread. `disconnect()` above already
-    // blocked until Deepgram's close-drain finished, so every tail-of-
+    // Bounded join on the receiver thread. `close()` above already
+    // waited until Deepgram's close-drain finished, so every tail-of-
     // utterance final is already sitting in `event_rx`'s buffer; the
     // receiver only has to drain it (fast: extraction submission is
     // fire-and-forget, see `coalesce_submit`/`spawn_extraction_task`) and
@@ -8638,7 +8640,7 @@ fn run_deepgram_session(
     // NOT a claim that this function's OWN join by `stop_capture_impl` will
     // do it transitively. That distinction matters: the sender loop above
     // typically observes the cleared `is_transcribing` flag and returns from
-    // `disconnect()`/`drop(client)` fast enough that THIS function's thread
+    // `close()`/`drop(client)` fast enough that THIS function's thread
     // joins well inside `stop_capture_impl`'s 3s bound even when the
     // receiver itself is still draining, so relying on the outer join alone
     // would leave the receiver fully detached with no fencing at all for
@@ -8706,8 +8708,8 @@ fn join_worker_with_bounded_wait(
 /// disconnecting the Deepgram client, for the event receiver thread to drain
 /// its already-buffered tail events and exit (audio-graph-64e3).
 ///
-/// Chosen because: by the time this wait starts, `disconnect()` has already
-/// blocked (up to `DEEPGRAM_CLOSE_DRAIN_TIMEOUT` + 500ms, ~1.4s) until every
+/// Chosen because: by the time this wait starts, `close()` has already
+/// waited (up to `DEEPGRAM_CLOSE_DRAIN_TIMEOUT` + 500ms, ~1.4s) until every
 /// tail-of-utterance event is sitting in the channel buffer, so the receiver
 /// only has to drain what's already there -- writing a handful of JSONL rows
 /// and dispatching fire-and-forget extraction/projection work, not waiting on
@@ -8718,11 +8720,11 @@ fn join_worker_with_bounded_wait(
 ///
 /// Disclosed composed worst case (not accounted for by the paragraph above):
 /// the explicit `drop(client)` immediately before this wait runs
-/// `DeepgramStreamingClient`'s `Drop`, which calls
-/// `rt.shutdown_timeout(Duration::from_secs(3))` -- so the sender-loop
-/// thread's total worst case is disconnect's ~1.4s + up to 3s of runtime
-/// shutdown + this 2s wait, ~6.4s, which EXCEEDS `stop_capture_impl`'s own
-/// 3s join bound on that thread. When that happens `join_worker_with_timeout`
+/// `DeepgramStreamingClient`'s `Drop`, which no longer waits for anything
+/// (#717: it cancels what is left of the session task and returns) -- so the
+/// sender-loop thread's total worst case is close's ~1.5s + this 2s wait,
+/// ~3.5s, which still EXCEEDS `stop_capture_impl`'s own 3s join bound on
+/// that thread. When that happens `join_worker_with_timeout`
 /// spills the sender-loop handle into `retired_session_workers` too (the
 /// safe failure mode: `ensure_session_workers_quiesced` then rejects the next
 /// Start/New Session with a retry-in-a-moment error instead of racing it) --
@@ -9481,14 +9483,14 @@ fn run_deepgram_event_receiver_routed(
         // actually disconnecting (below) -- NOT by `is_transcribing`.
         // `is_transcribing` clears on the stop path BEFORE the Deepgram
         // client's close-drain runs (audio-graph-653a): the audio-sender
-        // loop only calls `client.disconnect()` after observing the cleared
-        // flag, and `disconnect()` itself now blocks until the drain
+        // loop only calls `client.close()` after observing the cleared
+        // flag, and `close()` itself waits until the drain
         // finishes. Breaking here on the flag -- or discarding an
         // already-dequeued event because the flag had cleared -- would
         // throw away exactly the drained tail-of-utterance events the drain
         // exists to recover, even after the client-side fix lets them
         // arrive. The channel closes deterministically and boundedly once
-        // the client that owns `event_tx` is torn down (`disconnect()`'s own
+        // the client that owns `event_tx` is torn down (`close()`'s own
         // bounded wait, followed by the caller dropping the client), so
         // waiting for `RecvTimeoutError::Disconnected` cannot hang.
         let event = match event_rx.recv_timeout(Duration::from_millis(500)) {
@@ -10124,9 +10126,11 @@ pub(crate) fn run_assemblyai_speech_processor(
         is_transcribing,
     } = channels;
 
-    // Create and connect the AssemblyAI client.
+    // Create and connect the AssemblyAI client. This is a plain OS thread, so
+    // it blocks on the shared runtime; the session task runs there (#717).
+    let runtime = crate::shared_runtime::handle();
     let mut client = AssemblyAIClient::new(assemblyai_config);
-    match client.connect() {
+    match runtime.block_on(client.connect(&runtime)) {
         Ok(()) => {
             log::info!("AssemblyAI streaming: connected successfully");
         }
@@ -10234,7 +10238,7 @@ pub(crate) fn run_assemblyai_speech_processor(
     }
 
     // Disconnect the client.
-    client.disconnect();
+    runtime.block_on(client.close());
 
     log::info!(
         "AssemblyAI streaming: audio sender exiting. Chunks sent={}",
@@ -10445,8 +10449,11 @@ pub(crate) fn run_soniox_speech_processor(
         is_transcribing,
     } = channels;
 
+    // A plain OS thread: it blocks on the shared runtime, and the session
+    // task runs there (#717).
+    let runtime = crate::shared_runtime::handle();
     let mut client = SonioxClient::new(soniox_config);
-    match client.connect() {
+    match runtime.block_on(client.connect(&runtime)) {
         Ok(()) => {
             log::info!("Soniox streaming: connected successfully");
         }
@@ -10518,7 +10525,7 @@ pub(crate) fn run_soniox_speech_processor(
         }
     }
 
-    client.disconnect();
+    runtime.block_on(client.close());
 
     log::info!(
         "Soniox streaming: audio sender exiting. Chunks sent={}",
@@ -10700,9 +10707,12 @@ pub(crate) fn run_openai_realtime_speech_processor(
         is_transcribing,
     } = channels;
 
-    // Create and connect the OpenAI Realtime client.
+    // Create and connect the OpenAI Realtime client. This is a plain OS
+    // thread, so it blocks on the shared runtime; the session task runs
+    // there (#717).
+    let runtime = crate::shared_runtime::handle();
     let mut client = OpenAiRealtimeClient::new(openai_config);
-    match client.connect() {
+    match runtime.block_on(client.connect(&runtime)) {
         Ok(()) => {
             log::info!("OpenAI Realtime streaming: connected successfully");
         }
@@ -10852,7 +10862,7 @@ pub(crate) fn run_openai_realtime_speech_processor(
     }
 
     // Disconnect the client.
-    client.disconnect();
+    runtime.block_on(client.close());
 
     log::info!(
         "OpenAI Realtime streaming: audio sender exiting. Chunks sent={}",
@@ -11118,7 +11128,11 @@ pub(crate) fn run_aws_transcribe_speech_processor(
         );
     };
 
-    let result = crate::asr::aws_transcribe::run_aws_transcribe_session(
+    // A plain OS thread: it blocks on the shared runtime for the length of
+    // the session, so every callback below still runs on this thread (#717).
+    let runtime = crate::shared_runtime::handle();
+    let result = runtime.block_on(crate::asr::aws_transcribe::run_aws_transcribe_session(
+        &runtime,
         processed_rx,
         is_transcribing,
         aws_config,
@@ -11205,7 +11219,7 @@ pub(crate) fn run_aws_transcribe_speech_processor(
             );
         },
         on_status,
-    );
+    ));
 
     if let Err(e) = result {
         // Keep the legacy AWS event until its owning migration deletes it, but

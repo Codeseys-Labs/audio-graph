@@ -15,20 +15,19 @@
 //!
 //! # Threading model
 //!
-//! Same as the Gemini client: the public API is **synchronous** (called from
-//! `std::thread` workers). Internally a dedicated tokio runtime drives the
-//! WebSocket, with audio forwarded via `tokio::sync::mpsc` and events
+//! `connect` and `close` are `async`, and the session task that drives the
+//! WebSocket runs on the runtime whose handle `connect` is given (#717; the
+//! client builds none). `send_audio` and `event_rx` are synchronous and never
+//! block: audio is forwarded via `tokio::sync::mpsc` and events are
 //! delivered back through `crossbeam_channel`.
 
 use super::{
-    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId, asr_diagnostic,
+    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId,
     is_terminal_reconnect_error, required_api_key, websocket_close, websocket_diagnostic,
     websocket_error, websocket_upgrade_error, websocket_write_error,
 };
 use crate::error::AppError;
-use audio_graph_ipc_contract::runtime_diagnostic::{
-    RuntimeDiagnostic, RuntimeErrorCode as Code, RuntimeTransport,
-};
+use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
 
 #[cfg(test)]
 use super::reconnect::backoff_for_attempt;
@@ -755,10 +754,10 @@ type WsReader = futures_util::stream::SplitStream<
 
 /// An AssemblyAI real-time streaming ASR client.
 ///
-/// The public methods (`connect`, `send_audio`, `disconnect`, `event_rx`) are
-/// all **synchronous** — they block the caller's thread just long enough to
-/// hand off work to the internal async runtime. This matches the threading
-/// model used by `commands.rs` where worker threads run in `std::thread`.
+/// `connect` and `close` are `async`; `connect` takes the handle of the
+/// runtime the session task runs on (#717). `send_audio` and `event_rx` are
+/// synchronous and never block, so the speech processor's `std::thread`
+/// workers call them directly.
 pub struct AssemblyAIClient {
     config: AssemblyAIConfig,
     /// crossbeam event channel — writer side (background reader task pushes here).
@@ -767,11 +766,9 @@ pub struct AssemblyAIClient {
     event_rx: crossbeam_channel::Receiver<AssemblyAIEvent>,
     /// Whether the WebSocket is connected.
     connected: Arc<AtomicBool>,
-    /// Set to `true` when the user has explicitly called `disconnect()`.
+    /// Set to `true` when the user has explicitly called `close()`.
     /// Suppresses auto-reconnect on teardown.
     stop_signal: Arc<AsrSessionStop>,
-    /// Tokio runtime that owns the WebSocket tasks.
-    rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands -> async writer task.
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
     /// Cuts the audio handed to `send_audio` into frames of an allowed
@@ -786,8 +783,10 @@ pub struct AssemblyAIClient {
     /// backlog cap; see `reconnect::active_audio_backlog_cap` (Codex P2).
     reconnect_backlog_active: std::sync::atomic::AtomicBool,
     /// Handle to the session task (owns both halves and reconnect logic).
-    #[allow(dead_code)]
     session_handle: Option<tokio::task::JoinHandle<()>>,
+    /// The session's outbox as this client sees it: what is still waiting
+    /// for the consumer, and what was dropped.
+    delivery: Option<crate::session_events::OutboxState<AssemblyAIEvent>>,
 }
 
 impl AssemblyAIClient {
@@ -800,12 +799,12 @@ impl AssemblyAIClient {
             event_rx,
             connected: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AsrSessionStop::default()),
-            rt: None,
             audio_tx: None,
             framer: std::sync::Mutex::default(),
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
             session_handle: None,
+            delivery: None,
         }
     }
 
@@ -815,20 +814,12 @@ impl AssemblyAIClient {
 
     /// Connect to the AssemblyAI real-time transcription API.
     ///
-    /// Blocks the caller until the WebSocket is open, then spawns a background
-    /// session task on an internal tokio runtime. The session task handles
-    /// audio writing, server message reading, and automatic reconnection with
-    /// exponential backoff if the WebSocket drops mid-session.
-    pub fn connect(&mut self) -> Result<(), AppError> {
+    /// Resolves once the WebSocket is open, having spawned the session task
+    /// on `runtime`. The session task handles audio writing, server message
+    /// reading, and automatic reconnection with exponential backoff if the
+    /// WebSocket drops mid-session.
+    pub async fn connect(&mut self, runtime: &tokio::runtime::Handle) -> Result<(), AppError> {
         required_api_key(&self.config.api_key, BuiltInCredentialSetId::Assemblyai)?;
-
-        // Build a dedicated single-threaded tokio runtime for the WebSocket.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("assemblyai-ws-rt")
-            .build()
-            .map_err(|_| asr_diagnostic(Code::Internal, RuntimeTransport::Native))?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -846,36 +837,42 @@ impl AssemblyAIClient {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let pending_chunks = Arc::clone(&self.pending_chunks);
 
-        // Perform the blocking initial connect inside the runtime.
-        let (audio_tx, session_handle) = rt.block_on(async move {
-            let (writer, reader) = open_ws(&config).await?;
+        // The initial connect is awaited here so the caller sees auth /
+        // network errors immediately instead of through the reconnect loop.
+        let (writer, reader) = open_ws(&config).await?;
 
-            log::info!("AssemblyAI: WebSocket connected");
-            connected.store(true, Ordering::SeqCst);
+        log::info!("AssemblyAI: WebSocket connected");
+        connected.store(true, Ordering::SeqCst);
 
-            let (atx, arx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
+        let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
 
-            let session_handle = tokio::spawn(session_task(AssemblyAISessionCtx {
-                writer,
-                reader,
-                audio_rx: arx,
-                config,
-                event_tx,
-                connected,
-                stop_signal,
-                pending_chunks,
-                #[cfg(test)]
-                reconnect_opener: None,
-                #[cfg(test)]
-                run_io_entries: None,
-            }));
-
-            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
-        })?;
+        let (session_handle, delivery) = super::spawn_session(
+            runtime,
+            event_tx,
+            Arc::clone(&stop_signal),
+            "AssemblyAIClient",
+            |_| {},
+            move |event_tx| {
+                session_task(AssemblyAISessionCtx {
+                    writer,
+                    reader,
+                    audio_rx,
+                    config,
+                    event_tx,
+                    connected,
+                    stop_signal,
+                    pending_chunks,
+                    #[cfg(test)]
+                    reconnect_opener: None,
+                    #[cfg(test)]
+                    run_io_entries: None,
+                })
+            },
+        );
 
         self.audio_tx = Some(audio_tx);
         self.session_handle = Some(session_handle);
-        self.rt = Some(rt);
+        self.delivery = Some(delivery);
 
         Ok(())
     }
@@ -1019,12 +1016,35 @@ impl AssemblyAIClient {
 
     /// Disconnect from the AssemblyAI API and clean up resources.
     ///
-    /// Sends `Terminate`, closes the WebSocket, and shuts down
-    /// the internal tokio runtime on Drop. Setting `stop_signal`
-    /// prevents the session task from attempting to auto-reconnect.
-    pub fn disconnect(&self) {
+    /// Sends `Terminate`, closes the WebSocket, and waits for the session
+    /// task to end.
+    ///
+    /// Takes at most [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`] (3 s)
+    /// in all, against one deadline fixed when it starts. Until 100 ms
+    /// before it the session task may finish its stop sequence and hand over
+    /// what it has sent; a task that has not ended by then is cancelled and
+    /// what it still held is dropped. The return value says which:
+    /// `Finished` only if the task ended by itself with everything
+    /// delivered. The client owns the task until this returns, so a `close`
+    /// that is itself cancelled part-way can be called again.
+    pub async fn close(&mut self) -> crate::shared_runtime::TaskEnd {
         log::info!("AssemblyAIClient: disconnecting");
+        let deadline =
+            crate::shared_runtime::close_deadline(crate::shared_runtime::SESSION_CLOSE_TIMEOUT);
+        self.request_stop();
+        super::close_session(
+            &mut self.session_handle,
+            self.delivery.as_ref(),
+            deadline,
+            "AssemblyAIClient",
+        )
+        .await
+    }
 
+    /// Ask the session task to stop, without waiting for it. Setting
+    /// `stop_signal` prevents the session task from attempting to
+    /// auto-reconnect.
+    fn request_stop(&self) {
         // Mark this teardown as user-initiated so the session task does not
         // try to reconnect after the close frame is observed.
         self.stop_signal.request(AsrStopReason::UserRequested);
@@ -1048,9 +1068,10 @@ impl Drop for AssemblyAIClient {
         self.queue_stop();
         self.audio_tx = None;
 
-        // Shut down the tokio runtime (this joins background tasks).
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        // Cancel what is left of the session task. Never blocks, so the
+        // client can be dropped on a runtime thread.
+        if let Some(session) = self.session_handle.take() {
+            session.abort();
         }
 
         log::info!("AssemblyAIClient: dropped");
@@ -2649,14 +2670,14 @@ mod tests {
         assert!(!client.is_connected());
     }
 
-    #[test]
-    fn connect_fails_without_api_key() {
+    #[tokio::test]
+    async fn connect_fails_without_api_key() {
         let mut client = AssemblyAIClient::new(AssemblyAIConfig {
             api_key: String::new(),
             enable_diarization: false,
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
         });
-        let result = client.connect();
+        let result = client.connect(&tokio::runtime::Handle::current()).await;
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -2731,7 +2752,7 @@ mod tests {
         );
         assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 2);
 
-        client.disconnect();
+        client.request_stop();
         let mut frames = sent_before_stop;
         frames.extend(queued_audio_frames(&mut audio_rx));
         assert_eq!(frames.len(), 3, "the tail leaves with the stop");
@@ -3673,5 +3694,139 @@ mod tests {
             .await
             .expect("initial server task should finish")
             .expect("initial server task panicked");
+    }
+
+    // ---- #717: delivery without a blocking call on a runtime worker ----
+
+    /// On a runtime with one worker, with the consumer's queue full and
+    /// nobody reading it. The provider sends a result before the stop, so
+    /// when the stop comes the session holds an event it cannot hand over.
+    /// The session task must not be inside a blocking send: the stop has to
+    /// reach it and go out on the wire, and `close` has to come back at its
+    /// deadline with the task gone, saying that events were left behind.
+    #[test]
+    fn a_stalled_consumer_does_not_keep_close_from_ending_the_session() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(30), false, || async {
+            let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+                socket
+                    .send(Message::Text(
+                        r#"{"type":"Turn","turn_order":1,"transcript":"no room","end_of_turn":true,"words":[{"text":"room","start":0,"end":500,"confidence":0.9}]}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                // Answer the client's Terminate as the provider does, so the
+                // session ends by its own stop sequence.
+                let mut closed = false;
+                while let Some(Ok(message)) = socket.next().await {
+                    match message {
+                        Message::Text(text) if text.contains("Terminate") => {
+                            socket
+                                .send(Message::Text(r#"{"type":"Termination"}"#.into()))
+                                .await
+                                .unwrap();
+                        }
+                        Message::Close(_) => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                closed
+            })
+            .await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
+
+            let mut client = AssemblyAIClient::new(test_config());
+            client.connected.store(true, Ordering::SeqCst);
+            // The consumer has stalled: its queue is full and nobody reads.
+            while client
+                .event_tx
+                .try_send(AssemblyAIEvent::Reconnected)
+                .is_ok()
+            {}
+            let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (handle, delivery) = crate::asr::spawn_session(
+                &tokio::runtime::Handle::current(),
+                client.event_tx.clone(),
+                Arc::clone(&client.stop_signal),
+                "AssemblyAIClient",
+                {
+                    let dropped = Arc::clone(&dropped);
+                    move |event: &AssemblyAIEvent| {
+                        dropped
+                            .lock()
+                            .unwrap()
+                            .push(matches!(event, AssemblyAIEvent::ServerMessage { .. }));
+                    }
+                },
+                {
+                    let connected = Arc::clone(&client.connected);
+                    let stop_signal = Arc::clone(&client.stop_signal);
+                    let pending_chunks = Arc::clone(&client.pending_chunks);
+                    move |event_tx| {
+                        session_task(AssemblyAISessionCtx {
+                            writer,
+                            reader,
+                            audio_rx,
+                            config: test_config(),
+                            event_tx,
+                            connected,
+                            stop_signal,
+                            pending_chunks,
+                            reconnect_opener: None,
+                            run_io_entries: None,
+                        })
+                    }
+                },
+            );
+            client.audio_tx = Some(audio_tx);
+            client.session_handle = Some(handle);
+            client.delivery = Some(delivery.clone());
+            // The session has read the provider's turn and has nowhere to
+            // put it: the event is staged and undelivered before the stop.
+            delivery.until_waiting().await;
+
+            let end = client.close().await;
+            assert_eq!(
+                end,
+                crate::shared_runtime::TaskEnd::Undelivered,
+                "the stop sequence ran and the consumer never took the events"
+            );
+            assert!(client.session_handle.is_none(), "the session task is gone");
+            assert_eq!(
+                dropped.lock().unwrap().first(),
+                Some(&true),
+                "the turn sent before the stop was held, then dropped at the deadline"
+            );
+            assert!(
+                server.await.expect("the server did not panic"),
+                "the stop went out on the wire as a close"
+            );
+        });
+    }
+
+    /// A `close` whose future is dropped part-way (an outer timeout, a
+    /// cancelled command) must leave the session task owned, so the next
+    /// `close` still ends it. Before the fix the first `close` took the
+    /// handle out of the client, the task was detached, and the second
+    /// `close` returned at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cancelled_part_way_can_be_called_again() {
+        let mut client = AssemblyAIClient::new(test_config());
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        client.session_handle = Some(task);
+
+        let first = tokio::time::timeout(Duration::from_millis(10), client.close()).await;
+        assert!(first.is_err(), "the first close is cancelled part-way");
+        assert!(client.session_handle.is_some(), "the task is still owned");
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Cancelled
+        );
+        assert!(client.session_handle.is_none());
+        dropped.await.expect("the second close ended the task");
     }
 }

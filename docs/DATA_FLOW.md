@@ -152,13 +152,15 @@ flagged explicitly.
 | `audio-mixer` | 1 (streaming ASR only) | `audio/mixer.rs` (`spawn_mixer`) | Sum per-source streams into one "mixed" stream | Sequential |
 | `audio-session-guard` | 1 (AssemblyAI / AWS / Sherpa) | `audio/mixer.rs` (`spawn_single_session_guard`) | Pass one source through untouched; mix once a second source appears | Sequential |
 | `diarization-bus` | 1 (sessions with local diarization lanes) | `speech/local_diarization.rs` | Route bus chunks to per-source diarization lanes | Sequential |
-| `deepgram-ws-rt` etc. | 1 runtime per streaming ASR session | `asr/deepgram.rs:264`, `assemblyai.rs:554` | Provider WebSocket I/O | **tokio**, 1 worker |
+| streaming ASR session task | 1 task per streaming ASR session, on the shared runtime (#717) | `shared_runtime::handle()`; spawned in each client's `connect` (`asr/deepgram.rs`, `soniox.rs`, `assemblyai.rs`, `openai_realtime.rs`) | Provider WebSocket I/O | **tokio**, the application's shared runtime |
+| AWS Transcribe session | no task of its own: the session future runs on the `speech-processor` thread | `speech/mod.rs` (`run_aws_transcribe_speech_processor` calls `block_on(run_aws_transcribe_session(..))` on the shared runtime's handle) | AWS SDK event stream; transcript callbacks run on that thread | Polled inline by the calling OS thread |
+| AWS Transcribe audio forwarder | 1 per stream attempt | `asr/aws_transcribe.rs` (`spawn_blocking`) | Blocking `recv_timeout` loop that feeds captured audio to the SDK stream | The shared runtime's **blocking pool** |
 | `deepgram-event-rx` (deepgram/assemblyai) | 1 | `speech/mod.rs:4200` | Consume provider events → finals/partials | Sequential |
 | `extraction-*` pool | 4 | `speech/mod.rs:26` | Background entity extraction | **rayon**, parallel |
 | `agent-react-*` pool | 2 | `speech/mod.rs:42` | Heuristic agent proposals | **rayon**, parallel |
 | `diarization-clustering` | 1 per source lane (live clustering only) | `diarization/worker.rs` (`LiveDiarizationWorker::spawn`) | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
 | `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time |
-| `gemini-ws-rt` | 1 runtime | `gemini/mod.rs:513` | Gemini Live WebSocket | **tokio**, 1 worker |
+| realtime agent session task | 1 task per session, on the shared runtime (#717) | `gemini/mod.rs`, `openai_realtime/mod.rs` (`connect_authorized`) | Gemini Live / OpenAI Realtime WebSocket | **tokio**, the application's shared runtime |
 | `gemini-audio-sender` | 1 | `commands.rs:3572` | Pump PCM to Gemini | Sequential |
 | `gemini-event-receiver` | 1 | `commands.rs:3656` | Consume `GeminiEvent`, feed graph | Sequential |
 | `audio-player` | 1 | `playback/mod.rs:190` | cpal output stream (`!Send`) | Sequential + lock-free ringbuf |
@@ -729,7 +731,7 @@ sequenceDiagram
     autonumber
     participant DISP as dispatcher
     participant SEND as gemini-audio-sender thread
-    participant RT as gemini-ws-rt (tokio, 1 worker)
+    participant RT as Gemini session task (shared tokio runtime)
     participant RX as gemini-event-receiver thread
     participant G as Knowledge Graph
     participant UI as React
@@ -752,9 +754,15 @@ sequenceDiagram
 
 - **Wiring:** `start_gemini` (`commands.rs:3406`) registers the `gemini-notes`
   consumer and spawns the two std-threads (`gemini-audio-sender`
-  `commands.rs:3572`, `gemini-event-receiver` `:3656`); the client owns a
-  dedicated 1-worker tokio runtime (`gemini/mod.rs:513`) with one `session_task`
-  driving reader+writer in a single `select!` (`gemini/mod.rs:1241`).
+  `commands.rs:3572`, `gemini-event-receiver` `:3656`); the client builds no
+  runtime: `connect_authorized` spawns one `session_task` on the application's
+  shared tokio runtime (`shared_runtime::handle()`, #717), driving reader+writer
+  in a single `select!`. Like every streaming session task it reports through
+  an outbox (`session_events::run_session`): a full event queue holds the task
+  back at an await point instead of blocking a runtime worker, and a stop or a
+  cancellation still reaches it. What a session has sent waits for the consumer;
+  it is dropped only when the session is cancelled or when `close` reaches its
+  one deadline, and `close` then says so (`TaskEnd::Undelivered`).
 - **Feeds the same graph:** Gemini transcripts run through the identical
   `speech::spawn_extraction_task` path as Track A, but with a hardcoded speaker
   `"Gemini"` and no diarization context (`commands.rs:3694`).

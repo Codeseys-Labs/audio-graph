@@ -122,6 +122,115 @@ impl AsrSessionStop {
             result = operation => Some(result),
         }
     }
+
+    /// What event delivery does with a full consumer queue: once a stop is
+    /// requested the session task is no longer held back by it.
+    fn stopping(&self) -> crate::session_events::Stopping {
+        match self.reason() {
+            Some(_) => crate::session_events::Stopping::Graceful,
+            None => crate::session_events::Stopping::No,
+        }
+    }
+}
+
+/// Spawn a streaming session task on `runtime`.
+///
+/// `session` is given the sender its code reports events through. That
+/// sender never blocks: [`crate::session_events::run_session`] moves the
+/// events on to `out`, the consumer's bounded queue, so a consumer that has
+/// stopped reading cannot hold a runtime worker or keep the task from seeing
+/// a stop.
+///
+/// Returns the task and the client's view of its outbox. `on_dropped` is
+/// told about each event that was dropped without being delivered.
+fn spawn_session<T, F>(
+    runtime: &tokio::runtime::Handle,
+    out: crossbeam_channel::Sender<T>,
+    stop: std::sync::Arc<AsrSessionStop>,
+    label: &'static str,
+    on_dropped: impl FnMut(&T) + Send + 'static,
+    session: impl FnOnce(crossbeam_channel::Sender<T>) -> F,
+) -> (
+    tokio::task::JoinHandle<()>,
+    crate::session_events::OutboxState<T>,
+)
+where
+    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (events, outbox) = crate::session_events::outbox();
+    let delivery = outbox.state(&events);
+    let task = runtime.spawn(crate::session_events::run_session(
+        session(events),
+        outbox.on_dropped(on_dropped),
+        out,
+        move || stop.stopping(),
+        label,
+    ));
+    (task, delivery)
+}
+
+/// The waiting half of a `close`: wait for the session task in `slot` until
+/// `deadline`, cancel it there, and say how the session ended.
+///
+/// [`crate::shared_runtime::TaskEnd::Finished`] means the task ended by
+/// itself and everything it had sent was delivered. What it could not
+/// deliver by the deadline is dropped with the task and counted in
+/// `delivery`. Anything but a clean end is logged with a closed code.
+async fn close_session<T>(
+    slot: &mut Option<tokio::task::JoinHandle<()>>,
+    delivery: Option<&crate::session_events::OutboxState<T>>,
+    deadline: tokio::time::Instant,
+    label: &'static str,
+) -> crate::shared_runtime::TaskEnd {
+    let closed = crate::shared_runtime::close_task(slot, deadline).await;
+    // With no task left (an earlier `close` ended it) the answer is still
+    // about the same session: what it dropped stays dropped.
+    let end = closed.unwrap_or(crate::shared_runtime::TaskEnd::Finished);
+    let end = delivery.map_or(end, |delivery| delivery.outcome(end));
+    if closed.is_some() {
+        crate::shared_runtime::report(label, end);
+    }
+    end
+}
+
+/// Send a client's terminal event from `close` if the session has not
+/// delivered it, waiting for room until `deadline`. Returns whether the
+/// event is with the consumer.
+///
+/// `delivered` is the client's one-shot mark for that event. It is set here
+/// only once the event is in the queue, so a `close` that is dropped while
+/// this waits leaves it clear and the next `close` sends the event. Call it
+/// when the session task is gone: a mark the task had set for an event that
+/// was then dropped has been taken back by then.
+async fn deliver_terminal_once<T>(
+    out: &crossbeam_channel::Sender<T>,
+    event: T,
+    delivered: &std::sync::atomic::AtomicBool,
+    deadline: tokio::time::Instant,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if delivered.load(Ordering::SeqCst) {
+        return true;
+    }
+    if crate::session_events::send_until(out, event, deadline).await {
+        delivered.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// A close that could not deliver its terminal event did not end cleanly,
+/// whatever the task did. Logs the closed code.
+fn terminal_undelivered(
+    end: crate::shared_runtime::TaskEnd,
+    label: &'static str,
+) -> crate::shared_runtime::TaskEnd {
+    log::warn!("{label}: close could not deliver the terminal event code=event_delivery_abandoned");
+    match end {
+        crate::shared_runtime::TaskEnd::Finished => crate::shared_runtime::TaskEnd::Undelivered,
+        other => other,
+    }
 }
 
 /// Convert a structural ASR failure before it can reach an event or log.
