@@ -48,7 +48,7 @@ tauri-build = { version = "2.5.6", features = [] }
 default = ["local-ml", "cloud"]
 # In-process local LLM serving is consolidated on llama.cpp; the un-wired
 # mistral.rs backend and its `llm-mistralrs` feature were retired in #695.
-local-ml = ["asr-whisper", "llm-llama"]
+local-ml = ["asr-whisper", "llm-llama", "vad-silero"]
 # Full cloud support includes both SDKs. cloud-core omits both.
 cloud = ["cloud-core", "provider-aws", "provider-vertex"]
 cloud-core = []
@@ -56,6 +56,7 @@ provider-aws = ["dep:aws-config", "dep:aws-sdk-transcribestreaming", "dep:aws-sd
 provider-vertex = ["dep:gcp_auth"]
 asr-whisper = ["dep:whisper-rs", "whisper-rs/raw-api", "audio-graph-gpu-pc/whisper"]
 llm-llama = ["dep:llama-cpp-2", "audio-graph-gpu-pc/llama"]
+vad-silero = ["audio-graph-local-compute/vad-silero"]
 decision-laya = ["audio-graph-decision-engine/decision-laya"]
 decision-d3 = ["audio-graph-decision-engine/decision-d3"]
 decision-clef = ["audio-graph-decision-engine/decision-clef"]

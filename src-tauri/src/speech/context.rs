@@ -139,6 +139,8 @@ impl SpeechShared {
 pub(crate) struct SpeechConfig {
     pub local_compute: crate::settings::LocalComputeSettings,
     pub models_dir: PathBuf,
+    pub vad_min_silence_ms: u32,
+    pub vad_max_utterance_secs: u32,
     pub llm_provider: LlmProvider,
     /// Whether the session's privacy mode allows session content to leave the
     /// device (`PrivacyMode::ByokCloud`).

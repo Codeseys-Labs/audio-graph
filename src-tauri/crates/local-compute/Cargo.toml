@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = []
+vad-silero = ["dep:tract-onnx"]
 onnx-runtime = ["dep:ort"]
 # sherpa-onnx 1.13.4 is compiled against ORT 1.27, not just ort's API 24.
 sherpa-onnx-runtime = ["onnx-runtime"]
@@ -14,6 +15,7 @@ audio-graph-ipc-contract = { path = "../ipc-contract" }
 serde = { version = "1", features = ["derive"] }
 schemars = "1"
 num_cpus = "1.17"
+tract-onnx = { version = "=0.23.11", default-features = false, optional = true }
 ort = { workspace = true, optional = true }
 libloading = "=0.8.9"
 

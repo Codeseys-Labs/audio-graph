@@ -1978,6 +1978,8 @@ export interface AppSettings {
   self_display_name?: string | null;
   asr_provider: AsrProvider;
   whisper_model: string;
+  vad_min_silence_ms?: number;
+  vad_max_utterance_secs?: number;
   llm_provider: LlmProvider;
   openrouter_routing_policy?: OpenRouterRoutingPolicy | null;
   llm_api_config: LlmApiConfig | null;

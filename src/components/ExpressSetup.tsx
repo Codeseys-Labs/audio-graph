@@ -661,6 +661,8 @@ function ExpressSetup({
         local_compute: settings?.local_compute,
         asr_provider: asrProvider,
         whisper_model: settings?.whisper_model ?? "ggml-small.en.bin",
+        vad_min_silence_ms: settings?.vad_min_silence_ms,
+        vad_max_utterance_secs: settings?.vad_max_utterance_secs,
         llm_provider: llmProvider,
         llm_api_config: llmApiConfig,
         tts_provider: ttsProvider,
