@@ -3,6 +3,159 @@ import type { ProviderDescriptor } from "../types";
 
 export const GENERATED_PROVIDER_REGISTRY = [
   {
+    "id": "embedding.ollama_loopback",
+    "display_name": "Ollama embeddings",
+    "stage": "embeddings",
+    "settings_variant": "embedding.ollama_loopback",
+    "status": "implemented",
+    "ui_selectable": false,
+    "transport": "http",
+    "credential_keys": [],
+    "required_features": [],
+    "model_catalog": "user_supplied",
+    "local_models": [],
+    "settings_groups": [
+      "basic",
+      "model_catalog"
+    ],
+    "lifecycle": {
+      "auth": "none",
+      "session": "per_request",
+      "keepalive": "none",
+      "close": "request_completes"
+    },
+    "privacy": {
+      "data_leaves_device": true,
+      "data_boundary": "user_configured_endpoint",
+      "data_classes_sent": [
+        "transcript_text",
+        "prompt_text",
+        "notes",
+        "graph_context"
+      ],
+      "data_classes_returned": [
+        "embeddings",
+        "usage_metadata"
+      ],
+      "health_check_data_classes": [],
+      "cloud_transfer_acknowledgement_required": true,
+      "retention_policy": "unknown",
+      "training_policy": "unknown",
+      "deletion_policy": "unknown",
+      "enterprise_no_training_config": "unknown",
+      "data_residency": "unknown",
+      "sensitive_error_policy": "audio_graph_redacted"
+    },
+    "supports_streaming": false,
+    "supports_partial_revisions": false,
+    "supports_diarization": false
+  },
+  {
+    "id": "embedding.vllm_loopback",
+    "display_name": "vLLM embeddings",
+    "stage": "embeddings",
+    "settings_variant": "embedding.vllm_loopback",
+    "status": "implemented",
+    "ui_selectable": false,
+    "transport": "http",
+    "credential_keys": [],
+    "required_features": [],
+    "model_catalog": "user_supplied",
+    "local_models": [],
+    "settings_groups": [
+      "basic",
+      "model_catalog"
+    ],
+    "lifecycle": {
+      "auth": "none",
+      "session": "per_request",
+      "keepalive": "none",
+      "close": "request_completes"
+    },
+    "privacy": {
+      "data_leaves_device": true,
+      "data_boundary": "user_configured_endpoint",
+      "data_classes_sent": [
+        "transcript_text",
+        "prompt_text",
+        "notes",
+        "graph_context"
+      ],
+      "data_classes_returned": [
+        "embeddings",
+        "usage_metadata"
+      ],
+      "health_check_data_classes": [],
+      "cloud_transfer_acknowledgement_required": true,
+      "retention_policy": "unknown",
+      "training_policy": "unknown",
+      "deletion_policy": "unknown",
+      "enterprise_no_training_config": "unknown",
+      "data_residency": "unknown",
+      "sensitive_error_policy": "audio_graph_redacted"
+    },
+    "supports_streaming": false,
+    "supports_partial_revisions": false,
+    "supports_diarization": false
+  },
+  {
+    "id": "embedding.openai_compatible",
+    "display_name": "OpenAI-compatible embeddings",
+    "stage": "embeddings",
+    "settings_variant": "embedding.openai_compatible",
+    "status": "implemented",
+    "ui_selectable": false,
+    "transport": "http",
+    "credential_keys": [
+      "openai_api_key",
+      "cerebras_api_key",
+      "sambanova_api_key",
+      "openrouter_api_key",
+      "groq_api_key",
+      "together_api_key",
+      "fireworks_api_key"
+    ],
+    "required_features": [],
+    "model_catalog": "user_supplied",
+    "local_models": [],
+    "settings_groups": [
+      "basic",
+      "model_catalog",
+      "health"
+    ],
+    "lifecycle": {
+      "auth": "openai_compatible_api_key",
+      "session": "per_request",
+      "keepalive": "none",
+      "close": "request_completes"
+    },
+    "privacy": {
+      "data_leaves_device": true,
+      "data_boundary": "user_configured_endpoint",
+      "data_classes_sent": [
+        "transcript_text",
+        "prompt_text",
+        "notes",
+        "graph_context"
+      ],
+      "data_classes_returned": [
+        "embeddings",
+        "usage_metadata"
+      ],
+      "health_check_data_classes": [],
+      "cloud_transfer_acknowledgement_required": true,
+      "retention_policy": "unknown",
+      "training_policy": "unknown",
+      "deletion_policy": "unknown",
+      "enterprise_no_training_config": "unknown",
+      "data_residency": "unknown",
+      "sensitive_error_policy": "audio_graph_redacted"
+    },
+    "supports_streaming": false,
+    "supports_partial_revisions": false,
+    "supports_diarization": false
+  },
+  {
     "id": "decision.laya",
     "display_name": "Native Laya",
     "stage": "decision",

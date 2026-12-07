@@ -315,7 +315,10 @@ fn is_policy_blocked(diagnostic: &RuntimeDiagnostic) -> bool {
 
 /// The contract privacy mode behind an app content policy. An allowing policy
 /// is the BYOK-cloud mode by construction (`ProviderContentEgressPolicy::allow`).
-fn contract_privacy_mode(policy: ContractPolicy) -> ContractPrivacyMode {
+///
+/// The embedding routes read the mode of a dispatch through this too, so one
+/// label means one mode in every modality.
+pub(crate) fn contract_privacy_mode(policy: ContractPolicy) -> ContractPrivacyMode {
     match policy.privacy_mode() {
         "byok_cloud" => ContractPrivacyMode::ByokCloud,
         "cloud_disabled_readiness_only" => ContractPrivacyMode::CloudDisabledReadinessOnly,

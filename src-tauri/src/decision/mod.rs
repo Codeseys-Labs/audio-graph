@@ -4,6 +4,7 @@ pub mod eval;
 pub mod route;
 pub mod shadow;
 
+use crate::settings::names_a_cloud_model;
 use audio_graph_decision_contract::{
     Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, Egress, EngineLimits,
     Question, WireResponse, async_trait,
@@ -99,7 +100,7 @@ impl EndpointKind {
             }
             Self::Ollama { url, model } | Self::Vllm { url, model } => {
                 // A local engine must never silently become a cloud relay.
-                if model.contains(":cloud") {
+                if names_a_cloud_model(model) {
                     return Err(DecisionError::UnsupportedQuestion);
                 }
                 url.clone()
