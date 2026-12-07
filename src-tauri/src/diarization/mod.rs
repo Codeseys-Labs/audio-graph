@@ -241,14 +241,14 @@ impl SortformerEngine {
         model_path: &std::path::Path,
         settings: &crate::settings::LocalComputeSettings,
         scheduler: &audio_graph_local_compute::LocalResourceScheduler,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, bus::LaneOpenError> {
         use parakeet_rs::sortformer::{DiarizationConfig as SfConfig, Sortformer};
 
         use crate::settings::compute;
         use audio_graph_local_compute::{ComputeBackend, WorkloadKind};
         use parakeet_rs::{ExecutionConfig, ExecutionProvider};
         let bytes = std::fs::metadata(model_path)
-            .map_err(|_| "Sortformer model unavailable")?
+            .map_err(|_| bus::LaneOpenError::Permanent("Sortformer model unavailable"))?
             .len();
         let request = compute::model_request(WorkloadKind::DiarizationLive, bytes, false);
         let (profile, mut lease) = compute::admit(
@@ -258,7 +258,13 @@ impl SortformerEngine {
             compute::ORT,
             request,
         )
-        .map_err(|code| format!("runtime/{code}"))?;
+        .map_err(|code| {
+            use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::*;
+            match code {
+                LocalResourceBusy | LocalVramExhausted => bus::LaneOpenError::TransientBusy(code),
+                _ => bus::LaneOpenError::Permanent("Invalid Sortformer compute configuration"),
+            }
+        })?;
         let provider = match profile.resolved_backend {
             ComputeBackend::Cpu => ExecutionProvider::Cpu,
             #[cfg(all(feature = "gpu-cuda", any(target_os = "windows", target_os = "linux")))]
@@ -267,7 +273,11 @@ impl SortformerEngine {
             ComputeBackend::DirectMl => ExecutionProvider::DirectML,
             #[cfg(all(feature = "gpu-coreml", target_os = "macos"))]
             ComputeBackend::CoreMl => ExecutionProvider::CoreML,
-            _ => return Err("Unsupported Sortformer compute backend".into()),
+            _ => {
+                return Err(bus::LaneOpenError::Permanent(
+                    "Unsupported Sortformer compute backend",
+                ));
+            }
         };
         let mut execution = ExecutionConfig::new()
             .with_execution_provider(provider)
@@ -279,7 +289,7 @@ impl SortformerEngine {
             });
         }
         let engine = Sortformer::with_config(model_path, Some(execution), SfConfig::callhome())
-            .map_err(|_| "Sortformer model load failed".to_string())?;
+            .map_err(|_| bus::LaneOpenError::Permanent("Sortformer model load failed"))?;
 
         log::info!(
             "SortformerEngine loaded: chunk_len={}, right_context={}, latency={:.2}s",
@@ -332,7 +342,7 @@ impl SortformerStream {
         model_path: &std::path::Path,
         settings: &crate::settings::LocalComputeSettings,
         scheduler: &audio_graph_local_compute::LocalResourceScheduler,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, bus::LaneOpenError> {
         SortformerEngine::new(model_path, settings, scheduler).map(|engine| Self { engine })
     }
 

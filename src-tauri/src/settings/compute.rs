@@ -356,6 +356,7 @@ mod admission_tests {
     impl VramProbe for Probe {
         fn sample(&self) -> Option<VramBudget> {
             Some(VramBudget {
+                adapter_id: 0,
                 kind: MemoryKind::Discrete,
                 total: 8192 * MIB,
                 free: 8192 * MIB,

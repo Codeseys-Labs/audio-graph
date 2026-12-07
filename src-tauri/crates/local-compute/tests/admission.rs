@@ -11,7 +11,12 @@ const GIB: u64 = 1024 * MIB;
 struct Probe(Arc<Mutex<Option<VramBudget>>>);
 impl Probe {
     fn new(kind: MemoryKind, total: u64, free: u64) -> Self {
-        Self(Arc::new(Mutex::new(Some(VramBudget { kind, total, free }))))
+        Self(Arc::new(Mutex::new(Some(VramBudget {
+            adapter_id: 0,
+            kind,
+            total,
+            free,
+        }))))
     }
     fn free(&self, free: u64) {
         self.0.lock().unwrap().as_mut().unwrap().free = free;
@@ -433,4 +438,39 @@ fn simultaneous_loads_cannot_claim_the_same_live_headroom() {
             3
         );
     });
+}
+
+#[test]
+fn other_adapter_neither_charges_headroom_nor_projects_eviction() {
+    let a = Probe::new(MemoryKind::Discrete, 2 * GIB, 2 * GIB);
+    let b = Probe::new(MemoryKind::Discrete, 2 * GIB, 2 * GIB);
+    b.0.lock().unwrap().as_mut().unwrap().adapter_id = 1;
+    let scheduler = LocalResourceScheduler::new(a, 8 * GIB, 4);
+    let low = Request {
+        bytes_per_layer: 1536 * MIB,
+        gpu: GpuPolicy::RequireFullOffload,
+        ..request(Priority::P4Elastic)
+    };
+    let high = Request {
+        priority: Priority::P1LiveStt,
+        ..low
+    };
+    let settings = LocalComputeSettings {
+        max_vram_fraction: 1.0,
+        ..Default::default()
+    };
+    let first = scheduler.admit(low).unwrap();
+    let second = scheduler.admit_with_limits(high, &b, &settings).unwrap();
+    assert_eq!(
+        scheduler.try_snapshot().unwrap().pending_vram_bytes,
+        3072 * MIB
+    );
+    drop(second);
+    let idle = first.park(());
+    b.free(512 * MIB);
+    assert_eq!(
+        scheduler.admit_with_limits(high, &b, &settings).err(),
+        Some(LocalVramExhausted)
+    );
+    assert!(idle.resume().is_some());
 }

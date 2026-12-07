@@ -12,6 +12,9 @@ pub enum MemoryKind {
 /// A fresh reading from the adapter that the inference backend will use.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct VramBudget {
+    /// Stable physical adapter identity within this process.
+    #[serde(skip)]
+    pub adapter_id: u128,
     pub kind: MemoryKind,
     /// Physical VRAM or unified memory capacity (or a conservative heap limit).
     pub total: u64,

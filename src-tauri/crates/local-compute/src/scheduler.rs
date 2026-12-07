@@ -90,6 +90,7 @@ struct Usage {
 
 #[derive(Clone, Copy)]
 struct Resident {
+    adapter_id: Option<u128>,
     allocation: Allocation,
     priority: Priority,
     pending: bool,
@@ -108,20 +109,24 @@ impl Resident {
 }
 
 impl Usage {
-    fn add(&mut self, r: Resident) {
+    fn add(&mut self, r: Resident, adapter: Option<u128>) {
         self.ram += r.host_charge();
-        self.vram += r.allocation.vram;
-        if r.pending {
-            self.pending += r.allocation.vram;
+        if adapter.is_none() || adapter == r.adapter_id {
+            self.vram += r.allocation.vram;
+            if r.pending {
+                self.pending += r.allocation.vram;
+            }
         }
         self.threads += r.allocation.threads.total();
         self.vad |= r.priority == Priority::P0PinnedVad;
     }
 
-    fn without_idle(mut self, r: Resident) -> Self {
+    fn without_idle(mut self, r: Resident, same_adapter: bool) -> Self {
         // Parked residents are fully loaded; P0 is never an eviction candidate.
         self.ram -= r.host_charge();
-        self.vram -= r.allocation.vram;
+        if same_adapter {
+            self.vram -= r.allocation.vram;
+        }
         self.threads -= r.allocation.threads.total();
         self
     }
@@ -137,11 +142,11 @@ struct State {
 }
 
 impl State {
-    fn usage(&self) -> Usage {
+    fn usage(&self, adapter: Option<u128>) -> Usage {
         self.residents
             .values()
             .fold(Usage::default(), |mut usage, &resident| {
-                usage.add(resident);
+                usage.add(resident, adapter);
                 usage
             })
     }
@@ -254,14 +259,24 @@ impl Scheduler {
             return None;
         }
         let mut oldest = None;
-        for (index, (id, _)) in state.idle.iter().enumerate() {
+        let sampled = budget.map(|b| b.adapter_id);
+        // Reclaim from the selected adapter first. Other adapters can relieve
+        // shared RAM or thread pressure, but cannot improve its GPU budget.
+        let candidates = state.idle.iter().enumerate();
+        let local = |id: &u64| sampled.is_none() || state.residents[id].adapter_id == sampled;
+        for (index, (id, _)) in candidates
+            .clone()
+            .filter(|(_, (id, _))| local(id))
+            .chain(candidates.filter(|(_, (id, _))| !local(id)))
+        {
             let resident = state.residents[id];
             if !request.priority.can_evict_idle(resident.priority) {
                 continue;
             }
             oldest.get_or_insert(index);
-            usage = usage.without_idle(resident);
-            if let Some(b) = &mut budget {
+            let same_adapter = resident.adapter_id == sampled;
+            usage = usage.without_idle(resident, same_adapter);
+            if same_adapter && let Some(b) = &mut budget {
                 b.free = b.free.saturating_add(resident.allocation.vram).min(b.total);
             }
             if let Ok(projected) = self.plan(request, usage, budget, limit)
@@ -299,7 +314,7 @@ impl LocalResourceScheduler {
 
     pub fn try_snapshot(&self) -> Option<ResourceLedgerSnapshot> {
         let state = self.0.state.try_lock().ok()?;
-        let usage = state.usage();
+        let usage = state.usage(None);
         Some(ResourceLedgerSnapshot {
             reserved_vram_bytes: usage.vram,
             pending_vram_bytes: usage.pending,
@@ -337,12 +352,13 @@ impl LocalResourceScheduler {
         }
         loop {
             let mut state = self.0.state.lock().unwrap();
-            let usage = state.usage();
             let budget = if request.gpu == GpuPolicy::CpuOnly || request.layers == 0 {
                 None
             } else {
                 probe.sample()
             };
+            let adapter = budget.map(|b| b.adapter_id);
+            let usage = state.usage(adapter);
             let limit = budget.map_or(0, |b| {
                 let fraction = settings.max_vram_fraction;
                 if !(0.0..=1.0).contains(&fraction) {
@@ -370,6 +386,7 @@ impl LocalResourceScheduler {
             state.residents.insert(
                 id,
                 Resident {
+                    adapter_id: adapter.filter(|_| allocation.vram > 0),
                     allocation,
                     priority: request.priority,
                     pending: true,

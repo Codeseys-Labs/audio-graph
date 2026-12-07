@@ -1174,10 +1174,24 @@ impl LocalLlamaLlm {
     }
 
     /// The loaded engine, or the closed reason there is none.
-    fn loaded(&self) -> Result<LlmEngine, RuntimeDiagnostic> {
+    async fn loaded(&self) -> Result<LlmEngine, RuntimeDiagnostic> {
         let Some(slot) = &self.engine else {
             return Err(engine_failure(Code::Internal));
         };
+        #[cfg(feature = "llm-llama")]
+        {
+            if let Ok(guard) = slot.try_lock()
+                && let Some(engine) = guard.as_ref()
+                && let Ok(engine) = engine.pinned()
+            {
+                return Ok(engine);
+            }
+            let slot = slot.clone();
+            tokio::task::spawn_blocking(move || LlmEngine::load_slot(&slot, None, false))
+                .await
+                .map_err(|_| engine_failure(Code::Internal))?
+        }
+        #[cfg(not(feature = "llm-llama"))]
         match slot.lock() {
             Ok(guard) => guard
                 .as_ref()
@@ -1218,7 +1232,7 @@ impl LlmProvider for LocalLlamaLlm {
         let Some((history, context)) = grounded_turn(request.prompt) else {
             return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
-        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
+        let engine = self.loaded().await.map_err(|d| refusal(&template, d))?;
         // The request's sampling, as `stream` honours it.
         let params = stream_params(request.sampling, local_default_params());
         let params = LlmChatParams {
@@ -1288,7 +1302,10 @@ impl LlmProvider for LocalLlamaLlm {
         let Some((history, context)) = grounded_turn(request.prompt) else {
             return Err(refusal(&template, unsupported_diagnostic(&request.auth)));
         };
-        let engine = self.loaded().map_err(|d| refusal(&template, d))?;
+        let engine = self.loaded().await.map_err(|d| refusal(&template, d))?;
+        if cancel.is_cancelled() {
+            return Err(refusal(&template, cancelled_diagnostic(&request.auth)));
+        }
         let (event_tx, event_rx) = mpsc::channel(64);
         engine
             .stream_chat(

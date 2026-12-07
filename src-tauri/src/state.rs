@@ -368,8 +368,6 @@ pub struct AppState {
     pub llm_engine: Arc<Mutex<Option<LlmEngine>>>,
     /// Shared owner of local admission reservations across all loaders.
     pub local_resource_scheduler: audio_graph_local_compute::LocalResourceScheduler,
-    /// Advanced under the engine lock when an explicit reload begins.
-    pub llm_load_generation: Arc<AtomicU64>,
 
     /// OpenAI-compatible API client (alternative to native LLM).
     pub api_client: Arc<Mutex<Option<ApiClient>>>,
@@ -1192,7 +1190,6 @@ impl AppState {
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
             llm_engine,
             local_resource_scheduler,
-            llm_load_generation: Arc::default(),
             api_client,
             openrouter_client,
             mistralrs_engine,
