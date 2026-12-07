@@ -26,6 +26,9 @@ pub(crate) enum SendRefused {
     Poisoned,
     /// The slot holds another client, or none.
     Replaced,
+    /// The caller cancelled the call: no further request is sent for it, a
+    /// redirect hop or a resend included.
+    Cancelled,
 }
 
 impl SendRefused {
@@ -38,6 +41,7 @@ impl SendRefused {
                 log::warn!("LLM job refused: its client was replaced after it was queued");
                 Code::PolicyBlocked
             }
+            Self::Cancelled => Code::Cancelled,
         }
     }
 }

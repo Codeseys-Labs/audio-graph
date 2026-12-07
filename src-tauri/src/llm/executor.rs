@@ -556,6 +556,7 @@ impl LlmExecutor {
             // could record it: on record here as a receipt that moved nothing.
             let diagnostic = match refused {
                 SendRefused::Poisoned => executor_failure(Code::Internal),
+                SendRefused::Cancelled => executor_failure(Code::Cancelled),
                 SendRefused::Replaced => {
                     log::warn!(
                         "LLM chat refused: its client is not the one its request was admitted with"
@@ -979,12 +980,9 @@ fn chat_on_route(
     // guard records the send, as `metered_wire` does for a projection's.
     let template = provider.wire_template(&request.auth);
     let requests_sent = || provider.requests_sent();
-    let mut unwind = template.as_ref().map(|template| ReceiptOnUnwind {
-        template,
-        requests_sent: &requests_sent,
-        sent_before: requests_sent(),
-        recorded: false,
-    });
+    let mut unwind = template
+        .as_ref()
+        .map(|template| ReceiptOnUnwind::new(template, &requests_sent));
     // The executor's worker is a plain thread: blocking client calls run
     // inline under `block_on`, as they did before the contract existed.
     let outcome = block_on(dispatch_completion(
@@ -1750,30 +1748,29 @@ fn transcript_call_template(
 
 /// Run one wire call and record its receipt.
 ///
-/// Exactly one receipt for the call however it ends: a call that unwinds
-/// after its client handed a request to the transport is recorded as sent,
-/// with a closed `internal` diagnostic and unknown usage, by
-/// [`ReceiptOnUnwind`].
+/// Exactly one receipt for each wire attempt however the call ends: a call
+/// that unwinds after its client handed a request to the transport is
+/// recorded by [`ReceiptOnUnwind`], each earlier attempt with its own receipt
+/// and the attempt that unwound as sent, with a closed `internal` diagnostic
+/// and unknown usage, when it reached the transport.
 fn metered_wire<T>(
     template: &LlmReceiptTemplate,
     requests_sent: &dyn Fn() -> u64,
     call: impl FnOnce() -> Result<T, HttpFailure>,
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> Result<T, HttpFailure> {
-    let mut guard = ReceiptOnUnwind {
-        template,
-        requests_sent,
-        sent_before: requests_sent(),
-        recorded: false,
-    };
+    let mut guard = ReceiptOnUnwind::new(template, requests_sent);
     let (result, receipt) = metered(template, requests_sent, call, evidence);
     guard.recorded = true;
     record_receipt(&receipt);
     result
 }
 
-/// Records a sent receipt for a wire call that unwound before its own
-/// receipt was recorded, if its client sent a request during it.
+/// Records the receipts of a wire call that unwound before its own receipt
+/// was recorded: the earlier attempts the call reported through
+/// [`crate::llm::http_diag::wire_attempts`], then the attempt that unwound,
+/// as sent if it reached the transport. A call that reported nothing falls
+/// back to the client's own send counter.
 struct ReceiptOnUnwind<'a> {
     template: &'a LlmReceiptTemplate,
     requests_sent: &'a dyn Fn() -> u64,
@@ -1781,14 +1778,51 @@ struct ReceiptOnUnwind<'a> {
     recorded: bool,
 }
 
+impl<'a> ReceiptOnUnwind<'a> {
+    fn new(template: &'a LlmReceiptTemplate, requests_sent: &'a dyn Fn() -> u64) -> Self {
+        // An unwind an earlier call left behind is not this call's.
+        let _ = crate::llm::http_diag::wire_attempts::take_unwound();
+        Self {
+            template,
+            requests_sent,
+            sent_before: requests_sent(),
+            recorded: false,
+        }
+    }
+}
+
 impl Drop for ReceiptOnUnwind<'_> {
     fn drop(&mut self) {
-        if !self.recorded && (self.requests_sent)() > self.sent_before {
-            record_receipt(&self.template.sent(
-                None,
-                UsageReport::default(),
-                Some(executor_failure(Code::Internal)),
-            ));
+        let unwound = crate::llm::http_diag::wire_attempts::take_unwound();
+        if self.recorded {
+            return;
+        }
+        let internal = || Some(executor_failure(Code::Internal));
+        let counted = (self.requests_sent)() > self.sent_before;
+        match unwound {
+            // The observed call unwound: each earlier attempt it reported (a
+            // followed redirect, a retried failure) was sent and gets its own
+            // receipt; the attempt that unwound is classified by its own
+            // send, as `metered` classifies a returned one.
+            Some(observed) => {
+                let single_attempt = observed.earlier.is_empty();
+                for (diagnostic, usage) in observed.earlier {
+                    record_receipt(&self.template.sent(
+                        None,
+                        crate::llm::provider::usage_from_wire(usage),
+                        diagnostic,
+                    ));
+                }
+                if observed.final_sent || (single_attempt && counted) {
+                    record_receipt(&self.template.sent(None, UsageReport::default(), internal()));
+                } else if !single_attempt {
+                    record_receipt(&self.template.not_sent(executor_failure(Code::Internal)));
+                }
+            }
+            None if counted => {
+                record_receipt(&self.template.sent(None, UsageReport::default(), internal()));
+            }
+            None => {}
         }
     }
 }
@@ -2304,7 +2338,7 @@ fn extraction_client_refused<T>(refused: SendRefused) -> Option<T> {
             log::warn!("LLM extraction falling back: the backend slot is poisoned");
             None
         }
-        refused @ SendRefused::Replaced => {
+        refused @ (SendRefused::Replaced | SendRefused::Cancelled) => {
             // The same closed code a refusal at the send reports, and no
             // detail of either client.
             log::warn!(
@@ -7279,6 +7313,60 @@ mod tests {
         assert_eq!(
             run_chat(&handles, &openrouter, &[], "ctx").expect_err("no client"),
             executor_failure(Code::InvalidConfiguration)
+        );
+    }
+
+    /// #773 review: a wire call that followed a redirect and then unwound on
+    /// the redirected send leaves one receipt per request: the redirected
+    /// POST sent with no diagnostic, and the unwound one sent with the
+    /// closed `internal` diagnostic. The aggregate counter alone would
+    /// record only one.
+    #[test]
+    fn an_unwind_after_a_followed_redirect_records_both_sends() {
+        let provider = api_provider_with_model("http://127.0.0.1:9/v1", "probe-model");
+        let auth = provider
+            .mint(&crate::llm::provider::CHAT_DATA_CLASSES)
+            .expect("mint");
+        let template = LlmReceiptTemplate::from_dispatch(&auth, "cloud_http", None, None);
+        let receipts = std::thread::spawn(move || {
+            let sends = std::cell::Cell::new(0_u64);
+            let requests_sent = || sends.get();
+            let capture = crate::llm::provider::ReceiptCapture::start();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = metered_wire(
+                    &template,
+                    &requests_sent,
+                    || -> Result<(), HttpFailure> {
+                        sends.set(sends.get() + 1);
+                        crate::llm::http_diag::wire_attempts::sent();
+                        crate::llm::http_diag::wire_attempts::redirected();
+                        sends.set(sends.get() + 1);
+                        crate::llm::http_diag::wire_attempts::sent();
+                        panic!("the redirected send unwinds");
+                    },
+                    |_| (None, UsageReport::default()),
+                );
+            }));
+            assert!(unwound.is_err(), "the call unwound");
+            capture.finish()
+        })
+        .join()
+        .expect("the test thread");
+        assert_eq!(receipts.len(), 2, "{receipts:?}");
+        for receipt in &receipts {
+            assert_eq!(
+                receipt.data_classes,
+                crate::llm::provider::CHAT_DATA_CLASSES.to_vec(),
+                "each request was sent"
+            );
+        }
+        assert_eq!(
+            receipts[0].terminal_diagnostic, None,
+            "the followed redirect"
+        );
+        assert_eq!(
+            receipts[1].terminal_diagnostic,
+            Some(executor_failure(Code::Internal))
         );
     }
 

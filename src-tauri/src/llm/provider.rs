@@ -53,6 +53,7 @@ use crate::llm::admission::{ClientSlot, SendRefused};
 use crate::llm::engine::{
     ChatMessage, ChatOutcome, LlmChatParams, engine_failure, engine_not_loaded,
 };
+use crate::llm::http_diag::wire_attempts::AttemptHandoff;
 use crate::llm::http_diag::{HttpFailure, INFERENCE, diagnostic};
 use crate::llm::openrouter::{OpenRouterConfig, PromptCacheHint};
 use crate::llm::route::{
@@ -544,8 +545,25 @@ pub(super) fn metered<T>(
     call: impl FnOnce() -> Result<T, HttpFailure>,
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> (Result<T, HttpFailure>, DataMovementReceipt) {
+    metered_handing_off(template, requests_sent, None, call, evidence)
+}
+
+/// [`metered`] for a call run on a worker thread for an async caller that
+/// may stop waiting. `handoff` settles with that caller which of them
+/// records each attempt (see [`AttemptHandoff`]): an attempt the caller
+/// claimed is not recorded here, and once the caller has left, the final
+/// attempt's receipt is recorded here if it was sent, since no one will
+/// receive the one returned.
+fn metered_handing_off<T>(
+    template: &LlmReceiptTemplate,
+    requests_sent: &dyn Fn() -> u64,
+    handoff: Option<&Arc<AttemptHandoff>>,
+    call: impl FnOnce() -> Result<T, HttpFailure>,
+    evidence: impl Fn(&T) -> (Option<String>, UsageReport),
+) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let before = requests_sent();
-    let (result, observed) = crate::llm::http_diag::wire_attempts::observe(call);
+    let (result, observed) =
+        crate::llm::http_diag::wire_attempts::observe_with(handoff.cloned(), call);
     let single_attempt = observed.earlier.is_empty();
     for (diagnostic, usage) in observed.earlier {
         record_receipt(&template.sent(None, usage_from_wire(usage), diagnostic));
@@ -565,6 +583,9 @@ pub(super) fn metered<T>(
         ),
         Err(failure) => template.not_sent(failure.diagnostic.clone()),
     };
+    if sent && handoff.is_some_and(|handoff| handoff.worker_owns_final()) {
+        record_receipt(&receipt);
+    }
     (result, receipt)
 }
 
@@ -841,10 +862,12 @@ type MeteredWireCall = Result<
     BlockingAbandoned,
 >;
 
-/// Finish a blocking call's result into the contract's shape.
+/// Finish a blocking call's result into the contract's shape. `handoff` is
+/// the one the call's worker metered its attempts through.
 fn finish_blocking(
     template: &LlmReceiptTemplate,
     auth: &AuthorizedDispatch,
+    handoff: &AttemptHandoff,
     outcome: MeteredWireCall,
 ) -> Result<LlmCompletion, LlmCallError> {
     match outcome {
@@ -853,12 +876,16 @@ fn finish_blocking(
             diagnostic: failure.diagnostic,
             receipt: Box::new(receipt),
         }),
-        // Started work may already have put the request on the wire;
-        // positive-evidence bias (ADR-0034) records it as sent. Work
-        // cancelled while it waited for a thread never ran: nothing moved.
+        // An attempt in flight may already have put the request on the
+        // wire; positive-evidence bias (ADR-0034) records it as sent, here,
+        // and the worker records it no more. Work cancelled while it waited
+        // for a thread never ran, and a cancel between attempts (in a retry's
+        // backoff, say) stops one not yet sent: nothing moved for it, and
+        // each earlier attempt keeps the one receipt the worker records.
         Err(BlockingAbandoned::Cancelled { started }) => {
             let diagnostic = cancelled_diagnostic(auth);
-            let receipt = if started {
+            let claimed = handoff.abandon();
+            let receipt = if started && claimed {
                 template.sent(None, UsageReport::default(), Some(diagnostic.clone()))
             } else {
                 template.not_sent(diagnostic.clone())
@@ -897,7 +924,9 @@ fn finish_blocking(
 /// one receipt: [`Drop`] records it as cancelled, sent once the work is under
 /// way (positive-evidence bias, ADR-0034), not sent when it never was. Work
 /// is under way once the producer has been polled, or from the start for a
-/// stream whose work an engine accepted before the stream was returned.
+/// stream whose work an engine accepted before the stream was returned. An
+/// SSE producer reports its own evidence instead: its work is under way once
+/// it entered its send, so a cancel before that moved nothing.
 struct ProducerStream {
     producer: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     frames: mpsc::Receiver<TokenDelta>,
@@ -908,6 +937,9 @@ struct ProducerStream {
     /// Whether the call's work may be under way: the producer has been
     /// polled, so a request may have left, or an engine already accepted it.
     moving: bool,
+    /// For a producer that reports it, whether it entered its send. That,
+    /// and not a poll, is then the evidence a request may have left.
+    entered_send: Option<Arc<std::sync::atomic::AtomicBool>>,
     finished: bool,
 }
 
@@ -926,6 +958,38 @@ fn producer_stream_from(
     already_moving: bool,
     producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> LlmEventStream {
+    producer_stream_with(template, auth, already_moving, None, producer)
+}
+
+/// An SSE stream: its request may have left once its producer entered the
+/// send, and not before (#773 review). A stream cancelled before that moved
+/// nothing, however often it was polled.
+fn sse_stream(
+    template: LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
+    request: StreamRequest,
+    cancel: CancellationToken,
+) -> LlmEventStream {
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let producer_entered = entered.clone();
+    producer_stream_with(template, auth, false, Some(entered), move |tx| {
+        Box::pin(crate::llm::streaming::run_sse_stream(
+            request,
+            tx,
+            cancel,
+            StreamContextMetadata::default(),
+            producer_entered,
+        ))
+    })
+}
+
+fn producer_stream_with(
+    template: LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
+    already_moving: bool,
+    entered_send: Option<Arc<std::sync::atomic::AtomicBool>>,
+    producer: impl FnOnce(mpsc::Sender<TokenDelta>) -> Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> LlmEventStream {
     let (tx, frames) = mpsc::channel(64);
     Box::pin(ProducerStream {
         producer: Some(producer(tx)),
@@ -934,6 +998,7 @@ fn producer_stream_from(
         cancelled: cancelled_diagnostic(auth),
         forwarded: String::new(),
         moving: already_moving,
+        entered_send,
         finished: false,
     })
 }
@@ -944,7 +1009,7 @@ impl Drop for ProducerStream {
             // The terminal carried this call's receipt to the consumer.
             return;
         }
-        let receipt = if self.moving {
+        let receipt = if self.may_have_moved() {
             self.template
                 .sent(None, UsageReport::default(), Some(self.cancelled.clone()))
         } else {
@@ -955,6 +1020,16 @@ impl Drop for ProducerStream {
 }
 
 impl ProducerStream {
+    /// Whether the call's work may be under way: by the producer's own
+    /// report of its send where it gives one, else by a poll or an engine's
+    /// acceptance.
+    fn may_have_moved(&self) -> bool {
+        match &self.entered_send {
+            Some(entered) => entered.load(std::sync::atomic::Ordering::Acquire),
+            None => self.moving,
+        }
+    }
+
     fn terminal(
         &mut self,
         end: LlmStreamEnd,
@@ -974,11 +1049,14 @@ impl ProducerStream {
         // before it builds a request, so a stream that ends on one with no
         // output moved nothing. Any other end may follow a send:
         // positive-evidence bias (ADR-0034) records it as sent.
+        // A producer that reports its send and never entered it moved
+        // nothing either, whatever ended it: a cancel before the send.
         let receipt = match terminal_diagnostic {
             Some(diagnostic)
-                if is_policy_blocked(&diagnostic)
-                    && full_text.is_empty()
-                    && self.forwarded.is_empty() =>
+                if !self.may_have_moved()
+                    || (is_policy_blocked(&diagnostic)
+                        && full_text.is_empty()
+                        && self.forwarded.is_empty()) =>
             {
                 self.template.not_sent(diagnostic)
             }
@@ -1487,6 +1565,8 @@ impl LlmProvider for OpenAiCompatLlm {
             HttpTarget::Admitted(_) => None,
         };
         let call_template = template.clone();
+        let handoff = Arc::new(AttemptHandoff::default());
+        let call_handoff = handoff.clone();
         let outcome = run_blocking(&cancel, move || {
             // A client for a request snapshot is built, used and dropped on
             // this blocking thread, never inside the async runtime.
@@ -1494,15 +1574,16 @@ impl LlmProvider for OpenAiCompatLlm {
                 let (config, policy) = built.expect("a request target carries its config");
                 ApiClient::new(config).with_content_egress_policy(policy)
             });
-            metered(
+            metered_handing_off(
                 &call_template,
                 &|| client.requests_sent(),
+                Some(&call_handoff),
                 || client.chat_completion_with_wire_outcome(tuples, form),
                 wire_evidence,
             )
         })
         .await;
-        finish_blocking(&template, &request.auth, outcome)
+        finish_blocking(&template, &request.auth, &handoff, outcome)
     }
 
     async fn stream(
@@ -1515,14 +1596,7 @@ impl LlmProvider for OpenAiCompatLlm {
             .sse_request(&request)
             .expect("the OpenAI-compatible adapter speaks SSE")
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, &request.auth, |tx| {
-            Box::pin(crate::llm::streaming::run_sse_stream(
-                stream_request,
-                tx,
-                cancel,
-                StreamContextMetadata::default(),
-            ))
-        }))
+        Ok(sse_stream(template, &request.auth, stream_request, cancel))
     }
 }
 
@@ -1699,6 +1773,8 @@ impl LlmProvider for OpenRouterLlm {
         // The retry loop reads the token too: `run_blocking` stops waiting
         // on a cancel, but only the loop can stop a retry being sent.
         let call_cancel = cancel.clone();
+        let handoff = Arc::new(AttemptHandoff::default());
+        let call_handoff = handoff.clone();
         let outcome = run_blocking(&cancel, move || {
             let client = client
                 .unwrap_or_else(|| {
@@ -1706,15 +1782,16 @@ impl LlmProvider for OpenRouterLlm {
                     OpenRouterClient::new(config).with_content_egress_policy(policy)
                 })
                 .with_cancel(call_cancel);
-            metered(
+            metered_handing_off(
                 &call_template,
                 &|| client.requests_sent(),
+                Some(&call_handoff),
                 || client.chat_completion_diagnostic(tuples, &form, hint),
                 wire_evidence,
             )
         })
         .await;
-        finish_blocking(&template, &request.auth, outcome)
+        finish_blocking(&template, &request.auth, &handoff, outcome)
     }
 
     async fn stream(
@@ -1727,14 +1804,7 @@ impl LlmProvider for OpenRouterLlm {
             .sse_request(&request)
             .expect("the OpenRouter adapter speaks SSE")
             .map_err(|d| refusal(&template, d))?;
-        Ok(producer_stream(template, &request.auth, |tx| {
-            Box::pin(crate::llm::streaming::run_sse_stream(
-                stream_request,
-                tx,
-                cancel,
-                StreamContextMetadata::default(),
-            ))
-        }))
+        Ok(sse_stream(template, &request.auth, stream_request, cancel))
     }
 }
 
@@ -2337,6 +2407,50 @@ mod tests {
     }
 
     // ----- cancellation ---------------------------------------------------------
+
+    /// #773 review: an SSE stream cancelled after it was opened but before
+    /// its producer entered the send moved nothing, though the terminal was
+    /// polled for. One cancelled while its send is in flight is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_sse_stream_cancelled_before_its_send_records_nothing_moved() {
+        let (endpoint, connections) = silent_listener(Duration::from_secs(2)).await;
+        let adapter = api_request_adapter(&endpoint, AppPolicy::allow());
+        let expected =
+            cancelled_diagnostic(&adapter.mint(&CHAT_DATA_CLASSES).expect("the adapter mints"));
+
+        let cancel = CancellationToken::new();
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let stream = dispatch_stream(&adapter, request, cancel.clone())
+            .await
+            .unwrap_or_else(|_| panic!("the stream opens"));
+        cancel.cancel();
+        let (end, receipt) = terminal_of(stream).await;
+        assert!(matches!(end, LlmStreamEnd::Cancelled), "{end:?}");
+        assert_eq!(receipt.terminal_diagnostic, Some(expected.clone()));
+        assert!(
+            receipt.data_classes.is_empty(),
+            "the send was never entered"
+        );
+        assert_eq!(connections.load(Ordering::SeqCst), 0);
+
+        let cancel = CancellationToken::new();
+        let request = adapter
+            .chat_request(&history(), "graph", LlmSamplingParams::default())
+            .expect("mint");
+        let mut stream = dispatch_stream(&adapter, request, cancel.clone())
+            .await
+            .unwrap_or_else(|_| panic!("the stream opens"));
+        // Polled until the request reached the listener: its send is in flight.
+        let first = tokio::time::timeout(Duration::from_millis(300), stream.next()).await;
+        assert!(first.is_err(), "the silent server sent nothing yet");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        cancel.cancel();
+        let (end, receipt) = terminal_of(stream).await;
+        assert!(matches!(end, LlmStreamEnd::Cancelled), "{end:?}");
+        assert_eq!(receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_token_stops_blocking_and_streaming_calls_before_they_connect() {
@@ -3028,29 +3142,138 @@ mod tests {
     // ----- #773 review: send state per attempt and per abandonment -----------
 
     /// A blocking call cancelled while its work was still queued moved
-    /// nothing; one cancelled after its work started is recorded as sent.
+    /// nothing; one cancelled while an attempt was in flight is recorded as
+    /// sent.
     #[test]
-    fn a_cancelled_blocking_call_is_sent_only_if_its_work_started() {
+    fn a_cancelled_blocking_call_is_sent_only_if_an_attempt_was_in_flight() {
+        use crate::llm::http_diag::wire_attempts;
+
         let adapter = api_request_adapter("http://127.0.0.1:9/v1", AppPolicy::allow());
         let auth = adapter.mint(&CHAT_DATA_CLASSES).expect("mint");
         let template = adapter.template(&auth);
         let queued = finish_blocking(
             &template,
             &auth,
+            &AttemptHandoff::default(),
             Err(BlockingAbandoned::Cancelled { started: false }),
         )
         .expect_err("cancelled");
         assert_eq!(queued.diagnostic, cancelled_diagnostic(&auth));
         assert!(queued.receipt.data_classes.is_empty(), "nothing moved");
 
+        let handoff = Arc::new(AttemptHandoff::default());
+        let ((), _) = wire_attempts::observe_with(Some(handoff.clone()), wire_attempts::sending);
         let started = finish_blocking(
             &template,
             &auth,
+            &handoff,
             Err(BlockingAbandoned::Cancelled { started: true }),
         )
         .expect_err("cancelled");
         assert_eq!(started.diagnostic, cancelled_diagnostic(&auth));
         assert_eq!(started.receipt.data_classes, CHAT_DATA_CLASSES.to_vec());
+    }
+
+    /// #773 review: the caller and the worker of a blocking call record each
+    /// attempt once between them. A cancel in a retry's backoff leaves the
+    /// 503 the worker's sent receipt and the caller's cancellation not sent;
+    /// a cancel while an attempt is in flight leaves that attempt the
+    /// caller's sent receipt and nothing more from the worker; an attempt the
+    /// worker sends after the caller left is the worker's to record.
+    #[test]
+    fn a_blocking_call_and_its_caller_record_each_attempt_once() {
+        use crate::llm::http_diag::wire_attempts;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Cancel {
+            InBackoff,
+            InFlightRetried,
+            InFlightFinal,
+            BeforeSend,
+        }
+        let adapter = api_request_adapter("http://127.0.0.1:9/v1", AppPolicy::allow());
+        let auth = adapter.mint(&CHAT_DATA_CLASSES).expect("mint");
+        let template = adapter.template(&auth);
+        let unavailable = diagnostic(Code::ProviderUnavailable, INFERENCE);
+        for cancel in [
+            Cancel::InBackoff,
+            Cancel::InFlightRetried,
+            Cancel::InFlightFinal,
+            Cancel::BeforeSend,
+        ] {
+            let handoff = Arc::new(AttemptHandoff::default());
+            let capture = ReceiptCapture::start();
+            let mut caller = None;
+            let mut cancel_now = || {
+                caller = Some(
+                    finish_blocking(
+                        &template,
+                        &auth,
+                        &handoff,
+                        Err(BlockingAbandoned::Cancelled { started: true }),
+                    )
+                    .expect_err("cancelled")
+                    .receipt,
+                );
+            };
+            let _ = metered_handing_off(
+                &template,
+                &|| 0,
+                Some(&handoff),
+                || -> Result<(), HttpFailure> {
+                    match cancel {
+                        Cancel::InBackoff => {
+                            wire_attempts::sending();
+                            wire_attempts::sent();
+                            wire_attempts::retried(unavailable.clone(), None);
+                            cancel_now();
+                            // The retry loop sees the token: no retry is sent.
+                            Err(HttpFailure::new(Code::Cancelled, INFERENCE))
+                        }
+                        Cancel::InFlightRetried => {
+                            wire_attempts::sending();
+                            cancel_now();
+                            wire_attempts::sent();
+                            wire_attempts::retried(unavailable.clone(), None);
+                            Err(HttpFailure::new(Code::Cancelled, INFERENCE))
+                        }
+                        Cancel::InFlightFinal => {
+                            wire_attempts::sending();
+                            cancel_now();
+                            wire_attempts::sent();
+                            Ok(())
+                        }
+                        Cancel::BeforeSend => {
+                            cancel_now();
+                            wire_attempts::sending();
+                            wire_attempts::sent();
+                            Ok(())
+                        }
+                    }
+                },
+                |_| (None, UsageReport::default()),
+            );
+            let worker = capture.finish();
+            let caller = caller.expect("the caller cancelled");
+            let sent = |receipt: &DataMovementReceipt| !receipt.data_classes.is_empty();
+            match cancel {
+                Cancel::InBackoff => {
+                    assert!(!sent(&caller), "{cancel:?}: the retry was never sent");
+                    assert_eq!(worker.len(), 1, "{cancel:?}: {worker:?}");
+                    assert!(sent(&worker[0]));
+                    assert_eq!(worker[0].terminal_diagnostic, Some(unavailable.clone()));
+                }
+                Cancel::InFlightRetried | Cancel::InFlightFinal => {
+                    assert!(sent(&caller), "{cancel:?}: the caller claimed it");
+                    assert!(worker.is_empty(), "{cancel:?}: {worker:?}");
+                }
+                Cancel::BeforeSend => {
+                    assert!(!sent(&caller), "{cancel:?}");
+                    assert_eq!(worker.len(), 1, "{cancel:?}: {worker:?}");
+                    assert!(sent(&worker[0]));
+                }
+            }
+        }
     }
 
     /// A stream whose work an engine accepted before the stream was returned

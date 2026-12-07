@@ -713,11 +713,14 @@ pub(crate) fn sse_client_builder(
     }
 }
 
+/// `entered_send` is set once the request's send is first polled, and only
+/// then: a stream cancelled or failed before it moved nothing (#773 review).
 pub(crate) async fn run_sse_stream(
     request: StreamRequest,
     tx: mpsc::Sender<TokenDelta>,
     cancel: CancellationToken,
     metadata: StreamContextMetadata,
+    entered_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let client = match sse_client_builder(&request.url, reqwest::Client::builder()).build() {
         Ok(c) => c,
@@ -755,7 +758,10 @@ pub(crate) async fn run_sse_stream(
             ).await;
             return;
         }
-        result = req.send() => match result {
+        result = async {
+            entered_send.store(true, std::sync::atomic::Ordering::Release);
+            req.send().await
+        } => match result {
             Ok(r) => r,
             Err(e) => {
                 send_terminal(
@@ -3476,21 +3482,48 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let moved = Arc::new(AtomicUsize::new(0));
         let moved_for_task = moved.clone();
+        // The body the redirected hop carried.
+        let moved_body = Arc::new(std::sync::Mutex::new(None::<String>));
+        let moved_body_for_task = moved_body.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let moved = moved_for_task.clone();
+                let moved_body = moved_body_for_task.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 4096];
-                    let mut total = String::new();
-                    while !total.contains("\r\n\r\n") {
+                    let mut total = Vec::new();
+                    let head_end = loop {
+                        if let Some(at) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
                         match stream.read(&mut buf).await {
                             Ok(0) | Err(_) => return,
-                            Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            Ok(n) => total.extend_from_slice(&buf[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&total[..head_end]).into_owned();
+                    let declared = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while total.len() < head_end + declared {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total.extend_from_slice(&buf[..n]),
                         }
                     }
-                    let path = total.split_whitespace().nth(1).unwrap_or_default();
+                    let body_end = total.len().min(head_end + declared);
+                    let body = String::from_utf8_lossy(&total[head_end..body_end]).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default();
                     let response = if path.starts_with("/moved") {
                         moved.fetch_add(1, Ordering::SeqCst);
+                        *moved_body.lock().expect("moved body") = Some(body);
                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     } else if path.starts_with("/cross") {
@@ -3532,6 +3565,11 @@ mod tests {
             moved.load(Ordering::SeqCst),
             1,
             "the hop carried the request"
+        );
+        assert_eq!(
+            moved_body.lock().expect("moved body").as_deref(),
+            Some("prompt"),
+            "the redirected POST kept its body"
         );
 
         let cross = client

@@ -1490,8 +1490,13 @@ impl OpenRouterClient {
     }
 
     /// [`Self::leave_to_send`] for a transport attempt about to start, which
-    /// is recorded once it passes.
+    /// is recorded once it passes. A caller that cancelled is refused here,
+    /// before every send: a retry, a same-origin redirect hop and an HTTP/2
+    /// refused-stream resend alike, while an earlier send keeps its receipt.
     fn admit_attempt(&self) -> Result<(), SendRefused> {
+        if self.is_cancelled() {
+            return Err(SendRefused::Cancelled);
+        }
         self.leave_to_send()?;
         self.attempt_admitted.store(true, Ordering::Release);
         Ok(())
@@ -4769,6 +4774,72 @@ mod tests {
             } else {
                 assert_eq!(result.as_deref(), Ok("kept"));
                 assert_eq!(requests.load(SeqCst), 2);
+            }
+        }
+    }
+
+    /// #773 review: a caller that cancels while the first POST is in flight
+    /// stops the same-origin redirect hop: the call ends `cancelled`, one
+    /// request reached the server, and that POST is still reported as an
+    /// earlier sent attempt while the unsent hop is not. Uncancelled, the
+    /// hop is followed.
+    #[test]
+    fn a_cancel_during_a_post_stops_its_redirect_hop() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _accounting = ACCOUNTING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let allow = crate::asr::ProviderContentEgressPolicy::allow;
+        for cancel in [true, false] {
+            let token = tokio_util::sync::CancellationToken::new();
+            let fire = {
+                let token = token.clone();
+                move || {
+                    if cancel {
+                        token.cancel();
+                    }
+                }
+            };
+            let (base, requests) = rt.block_on(spawn_scripted_mock_hooked(
+                vec![
+                    (
+                        307,
+                        "Temporary Redirect",
+                        "Location: /moved/chat/completions\r\n",
+                        String::new(),
+                    ),
+                    (
+                        200,
+                        "OK",
+                        "",
+                        serde_json::json!({ "choices": [{ "message": { "content": "kept" } }] })
+                            .to_string(),
+                    ),
+                ],
+                fire,
+            ));
+            let client = OpenRouterClient::new(retry_test_config(base))
+                .with_content_egress_policy(allow())
+                .with_cancel(token);
+            let (result, observed) = std::thread::spawn(move || {
+                crate::llm::http_diag::wire_attempts::observe(|| {
+                    client.chat_completion(vec![("user".into(), "hi".into())], false)
+                })
+            })
+            .join()
+            .unwrap();
+
+            if cancel {
+                assert_eq!(result, Err("runtime/cancelled".to_string()));
+                assert_eq!(requests.load(SeqCst), 1, "the hop was never sent");
+                assert_eq!(observed.earlier.len(), 1, "the POST keeps its receipt");
+                assert!(!observed.final_sent, "the cancelled hop moved nothing");
+            } else {
+                assert_eq!(result.as_deref(), Ok("kept"));
+                assert_eq!(requests.load(SeqCst), 2);
+                assert!(observed.final_sent);
             }
         }
     }

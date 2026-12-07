@@ -102,6 +102,10 @@ pub(super) enum SendError {
 impl SendError {
     pub(super) fn into_failure(self) -> HttpFailure {
         match self {
+            // The caller stopped waiting: not a refusal of its client.
+            Self::Refused(crate::llm::admission::SendRefused::Cancelled) => {
+                HttpFailure::new(Code::Cancelled, INFERENCE)
+            }
             Self::Refused(refused) => HttpFailure {
                 refused_at_admission: true,
                 ..HttpFailure::new(refused.report(), INFERENCE)
@@ -191,11 +195,14 @@ pub(super) fn send_admitted_with(
             if left.is_zero() {
                 return Err(SendError::DeadlineExceeded { sent });
             }
+            wire_attempts::sending();
             let outcome = builder.timeout(left).send();
             sent = true;
             // A builder error (a header value that cannot be sent, say) is
             // returned before anything reaches the transport: not a send.
-            if !matches!(&outcome, Err(error) if error.is_builder()) {
+            if matches!(&outcome, Err(error) if error.is_builder()) {
+                wire_attempts::not_sent();
+            } else {
                 sent_one();
                 wire_attempts::sent();
             }
@@ -255,6 +262,7 @@ pub(super) fn send_admitted_with(
 /// called it, and only a call under [`observe`] records anything.
 pub(crate) mod wire_attempts {
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
     use audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic;
 
@@ -270,6 +278,8 @@ pub(crate) mod wire_attempts {
         attempts: Vec<RetriedAttempt>,
         /// Whether the attempt under way has reached the transport.
         current_sent: bool,
+        /// The caller's side of a call run for it on another thread.
+        handoff: Option<Arc<AttemptHandoff>>,
     }
 
     /// One observed call's earlier attempts, and whether its final attempt
@@ -279,22 +289,145 @@ pub(crate) mod wire_attempts {
         pub(crate) final_sent: bool,
     }
 
-    thread_local! {
-        static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    /// The one owner of each attempt's receipt, when a blocking call runs on
+    /// a worker thread for an async caller that may stop waiting (#773
+    /// review).
+    ///
+    /// The worker marks each attempt in flight from just before its send
+    /// until the attempt closes (a retry, a followed redirect), and its final
+    /// attempt stays claimable until the call's value is handed back. A
+    /// caller that cancels [`Self::abandon`]s the call and claims the attempt
+    /// in flight, if any, recording it as sent itself; the worker then
+    /// records no receipt for that attempt. Every attempt the caller did not
+    /// claim, one sent after the caller left included, the worker records.
+    #[derive(Debug, Default)]
+    pub(crate) struct AttemptHandoff(Mutex<HandoffState>);
+
+    #[derive(Debug, Default)]
+    struct HandoffState {
+        /// The attempt under way, counted from 0.
+        attempt: u64,
+        /// Whether the attempt under way may have reached the transport.
+        in_flight: bool,
+        /// The attempt the caller claimed when it stopped waiting.
+        claimed: Option<u64>,
+        abandoned: bool,
     }
 
-    /// Stops observing however the call ends, an unwind included.
+    impl AttemptHandoff {
+        fn state(&self) -> MutexGuard<'_, HandoffState> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn sending(&self) {
+            self.state().in_flight = true;
+        }
+
+        fn not_sent(&self) {
+            let mut state = self.state();
+            if state.claimed != Some(state.attempt) {
+                state.in_flight = false;
+            }
+        }
+
+        /// Close the attempt under way; whether the caller claimed it.
+        fn close(&self) -> bool {
+            let mut state = self.state();
+            let claimed = state.claimed == Some(state.attempt);
+            state.attempt += 1;
+            state.in_flight = false;
+            claimed
+        }
+
+        /// The caller stops waiting. Whether it claimed an attempt in flight,
+        /// whose receipt it then records as sent.
+        pub(crate) fn abandon(&self) -> bool {
+            let mut state = self.state();
+            state.abandoned = true;
+            if state.in_flight && state.claimed.is_none() {
+                state.claimed = Some(state.attempt);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Whether the worker records the final attempt's receipt itself:
+        /// the caller stopped waiting and did not claim it.
+        pub(crate) fn worker_owns_final(&self) -> bool {
+            let state = self.state();
+            state.abandoned && state.claimed != Some(state.attempt)
+        }
+    }
+
+    thread_local! {
+        static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
+        /// What an observed call that unwound had reported, kept for the
+        /// unwind guard that records its receipts (#773 review).
+        static UNWOUND: RefCell<Option<Observed>> = const { RefCell::new(None) };
+    }
+
+    /// Stops observing however the call ends, an unwind included. A call
+    /// that unwinds never reaches the line in [`observe`] that hands its
+    /// attempts back, so they are set aside here before the outer state is
+    /// restored: a followed redirect sent before the unwind is not lost.
     struct Observing(Option<Observation>);
 
     impl Drop for Observing {
         fn drop(&mut self) {
-            OBSERVED.with(|slot| *slot.borrow_mut() = self.0.take());
+            let inner =
+                OBSERVED.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.take()));
+            if std::thread::panicking()
+                && let Some(inner) = inner
+            {
+                UNWOUND.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    match slot.as_mut() {
+                        // A nested call unwound first: this call's own
+                        // attempts were all sent before it.
+                        Some(nested) => {
+                            let mut earlier = inner.attempts;
+                            earlier.append(&mut nested.earlier);
+                            nested.earlier = earlier;
+                        }
+                        None => {
+                            *slot = Some(Observed {
+                                earlier: inner.attempts,
+                                final_sent: inner.current_sent,
+                            });
+                        }
+                    }
+                });
+            }
         }
     }
 
-    /// Run `call`, collecting the attempts it reports.
+    /// Take what the last observed call that unwound on this thread had
+    /// reported, if one did since the last take.
+    pub(crate) fn take_unwound() -> Option<Observed> {
+        UNWOUND.with(|slot| slot.borrow_mut().take())
+    }
+
+    /// Run `call`, collecting the attempts it reports. If `call` unwinds,
+    /// what it reported is left for [`take_unwound`].
+    #[cfg(test)]
     pub(crate) fn observe<T>(call: impl FnOnce() -> T) -> (T, Observed) {
-        let outer = OBSERVED.with(|slot| slot.borrow_mut().replace(Observation::default()));
+        observe_with(None, call)
+    }
+
+    /// [`observe`], keeping `handoff` told of each attempt's send state. An
+    /// earlier attempt the caller claimed is left out of what is returned.
+    pub(crate) fn observe_with<T>(
+        handoff: Option<Arc<AttemptHandoff>>,
+        call: impl FnOnce() -> T,
+    ) -> (T, Observed) {
+        // An earlier unwind that no guard consumed is not this call's.
+        UNWOUND.with(|slot| slot.borrow_mut().take());
+        let observation = Observation {
+            handoff,
+            ..Observation::default()
+        };
+        let outer = OBSERVED.with(|slot| slot.borrow_mut().replace(observation));
         let guard = Observing(outer);
         let value = call();
         let observation = OBSERVED
@@ -318,26 +451,52 @@ pub(crate) mod wire_attempts {
         });
     }
 
+    /// The attempt under way is about to hand a request to the transport.
+    pub(crate) fn sending() {
+        with_observation(|observation| {
+            if let Some(handoff) = &observation.handoff {
+                handoff.sending();
+            }
+        });
+    }
+
+    /// The attempt under way was stopped before anything reached the
+    /// transport after all.
+    pub(crate) fn not_sent() {
+        with_observation(|observation| {
+            if let Some(handoff) = &observation.handoff {
+                handoff.not_sent();
+            }
+        });
+    }
+
     /// The attempt under way handed a request to the transport.
     pub(crate) fn sent() {
         with_observation(|observation| observation.current_sent = true);
     }
 
+    /// Close the attempt under way as `attempt`, unless the caller claimed
+    /// its receipt.
+    fn close(observation: &mut Observation, attempt: RetriedAttempt) {
+        let claimed = observation
+            .handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff.close());
+        if !claimed {
+            observation.attempts.push(attempt);
+        }
+        observation.current_sent = false;
+    }
+
     /// Report an attempt that was sent and ended in `diagnostic`, after which
     /// the call went on to another attempt.
     pub(crate) fn retried(diagnostic: RuntimeDiagnostic, usage: Option<ReportedTokenUsage>) {
-        with_observation(|observation| {
-            observation.attempts.push((Some(diagnostic), usage));
-            observation.current_sent = false;
-        });
+        with_observation(|observation| close(observation, (Some(diagnostic), usage)));
     }
 
     /// Report an attempt that was answered with a redirect the call followed.
     pub(crate) fn redirected() {
-        with_observation(|observation| {
-            observation.attempts.push((None, None));
-            observation.current_sent = false;
-        });
+        with_observation(|observation| close(observation, (None, None)));
     }
 }
 

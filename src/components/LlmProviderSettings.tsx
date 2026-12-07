@@ -314,7 +314,7 @@ export default function LlmProviderSettings({
   };
 
   const applyVllmPreset = () => {
-    dispatch(setField("llmEndpoint", "http://localhost:8000/v1"));
+    dispatch(setField("llmEndpoint", "http://127.0.0.1:8000/v1"));
     dispatch(setField("llmModel", "Qwen/Qwen2.5-1.5B-Instruct"));
     dispatch(setField("llmApiKey", ""));
   };
@@ -369,7 +369,7 @@ export default function LlmProviderSettings({
       (llmType === "cerebras" || llmType === "sambanova") &&
       value === "api"
     ) {
-      const nextEndpoint = "http://localhost:8000/v1";
+      const nextEndpoint = "http://127.0.0.1:8000/v1";
       dispatch(setField("llmEndpoint", nextEndpoint));
       const cached =
         state.endpointCredentials[endpointCredentialKey(nextEndpoint)] ?? "";
@@ -505,7 +505,7 @@ export default function LlmProviderSettings({
               type="text"
               value={llmEndpoint}
               onChange={(e) => handleLlmEndpointChange(e.target.value)}
-              placeholder="http://localhost:8000/v1"
+              placeholder="http://127.0.0.1:8000/v1"
             />
           </div>
           <SecretCredentialControl
