@@ -28986,8 +28986,14 @@ mod tests {
     fn shutdown_saves_graph_after_panicked_autosave_join() {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
-            *state.graph_autosave_thread.lock().unwrap() =
-                Some(std::thread::spawn(|| panic!("fixture")));
+            // The worker has unwound before shutdown starts, so the join budget
+            // cannot run out first. It skips the panic hook: printing a
+            // backtrace takes over a second in a Windows debug build.
+            let worker = std::thread::spawn(|| std::panic::resume_unwind(Box::new("fixture")));
+            while !worker.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            *state.graph_autosave_thread.lock().unwrap() = Some(worker);
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
             let logs = crate::test_log_capture::render(&capture.finish());
