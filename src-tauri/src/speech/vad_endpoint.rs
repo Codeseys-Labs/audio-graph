@@ -69,7 +69,7 @@ impl VadEndpoint {
             samples = &samples[count..];
             if self.pending == FRAME_SAMPLES {
                 self.pending = 0;
-                if self.detector.speech(&self.frame)? {
+                if self.detector.speech(&self.frame, self.active)? {
                     self.active = true;
                     self.silent_samples = 0;
                 } else if self.active {
@@ -84,10 +84,12 @@ impl VadEndpoint {
         self.active
     }
 
-    pub(super) fn should_end(&self, buffered: usize) -> bool {
-        self.active
-            && (self.silent_samples >= self.min_silence
-                || buffered + FRAME_SAMPLES > self.max_samples)
+    pub(super) fn pause_ended(&self) -> bool {
+        self.active && self.silent_samples >= self.min_silence
+    }
+
+    pub(super) fn cap_reached(&self, buffered: usize) -> bool {
+        self.active && buffered + FRAME_SAMPLES > self.max_samples
     }
 
     pub(super) fn finish(&mut self) {

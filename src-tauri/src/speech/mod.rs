@@ -6341,9 +6341,13 @@ impl AudioAccumulator {
                 log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
                 self.endpoint = None;
                 (self.audio.len() >= TARGET_FRAMES).then(|| self.take())
-            } else if endpoint.should_end(self.audio.len()) {
+            } else if endpoint.pause_ended() {
                 endpoint.finish();
                 Some(self.take_without_overlap())
+            } else if endpoint.cap_reached(self.audio.len()) {
+                // A cap cut is not a pause: continue the triggered utterance
+                // and retain the same word context as fixed-window ASR.
+                Some(self.take())
             } else if !endpoint.active() {
                 self.retain_preroll();
                 None
@@ -6386,8 +6390,12 @@ impl AudioAccumulator {
     /// `OVERLAP_FRAMES` samples for continuity with the next segment in the
     /// same clock generation.
     fn take(&mut self) -> AccumulatedSegment {
+        let capacity = self
+            .endpoint
+            .as_ref()
+            .map_or(TARGET_FRAMES, |vad| vad.capacity());
         let full_audio: Vec<f32> =
-            std::mem::replace(&mut self.audio, VecDeque::with_capacity(TARGET_FRAMES)).into();
+            std::mem::replace(&mut self.audio, VecDeque::with_capacity(capacity)).into();
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
@@ -7020,8 +7028,8 @@ pub(crate) fn run_speech_processor(
     }
 
     // ── Create internal channel: accumulator → ASR worker ───────────────
-    // Capacity 4 = up to 8s of buffered segments; prevents unbounded growth
-    // while giving the ASR worker headroom for inference latency.
+    // Capacity 4 = up to 60s of segments at the default 15s VAD cap
+    // (8s with fixed windows), bounding the ASR backlog.
     let (asr_seg_tx, asr_seg_rx) = crossbeam_channel::bounded::<AccumulatedSegment>(4);
 
     // ── Spawn ASR + processing worker thread ────────────────────────────
@@ -7049,7 +7057,21 @@ pub(crate) fn run_speech_processor(
             }
         });
 
-    if asr_worker_handle.is_err() || ready.recv().is_err() {
+    let Ok(asr_worker_handle) = asr_worker_handle else {
+        if !is_transcribing.load(Ordering::Acquire) {
+            return;
+        }
+        log::warn!("Whisper startup failed; continuing in diarization-only mode");
+        fallback_diarization_only!();
+    };
+    if ready.recv().is_err() {
+        drop(asr_seg_tx);
+        join_worker_with_bounded_wait(
+            asr_worker_handle,
+            Duration::from_secs(2),
+            "local ASR worker",
+            &shared.retired_session_workers,
+        );
         if !is_transcribing.load(Ordering::Acquire) {
             return;
         }
@@ -7057,6 +7079,13 @@ pub(crate) fn run_speech_processor(
         fallback_diarization_only!();
     }
     if !is_transcribing.load(Ordering::Acquire) {
+        drop(asr_seg_tx);
+        join_worker_with_bounded_wait(
+            asr_worker_handle,
+            Duration::from_secs(2),
+            "local ASR worker",
+            &shared.retired_session_workers,
+        );
         return;
     }
     let _whisper_lanes = LocalDiarizationSession::start(
@@ -7106,15 +7135,27 @@ pub(crate) fn run_speech_processor(
         }
     }
 
-    // Flush remaining audio. Bounded blocking send (not try_send) so the final
-    // accumulated segment isn't dropped if the ASR channel is briefly full
-    // exactly when the user stops (critique H3).
+    // Stop closes admission, not this queue. A full queue must drain before
+    // accepting the final utterance. Stop's existing three-second outer join
+    // retires this processor if backpressure outlasts its deadline.
     for segment in flush_source_accumulators(accumulators) {
-        let _ = asr_seg_tx.send_timeout(segment, std::time::Duration::from_secs(1));
+        if asr_seg_tx.send(segment).is_err() {
+            log::warn!("Local ASR worker disconnected before final audio was handed off");
+            break;
+        }
     }
 
     // Drop the sender to signal the ASR worker to exit
     drop(asr_seg_tx);
+    // The nested handle must be joined or retained before the processor exits.
+    // Start/New Session reject live retired workers, fencing their transcript
+    // writes even when the bounded Stop join times out.
+    join_worker_with_bounded_wait(
+        asr_worker_handle,
+        Duration::from_secs(2),
+        "local ASR worker",
+        &shared.retired_session_workers,
+    );
 
     log::info!("Speech processor (accumulator): exiting");
 }
@@ -7319,6 +7360,20 @@ fn whisper_devices() -> Vec<(usize, String)> {
     }
 }
 
+#[cfg(any(test, feature = "asr-whisper"))]
+fn next_local_asr_segment(
+    rx: &Receiver<AccumulatedSegment>,
+    mut on_idle: impl FnMut(),
+) -> Option<AccumulatedSegment> {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(segment) => return Some(segment),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => on_idle(),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// ASR worker thread: receives accumulated segments, runs Whisper transcription,
 /// diarization, stores results, emits events, and fires off extraction as
 /// fire-and-forget tasks to avoid blocking the processing loop.
@@ -7444,30 +7499,9 @@ fn run_asr_worker(
 
     log::info!("ASR worker: entering processing loop");
 
-    loop {
-        // `mut` is required by the FA-5 zero-clone path below (`mem::take` of
-        // `segment.audio` on the last transcript); harmless otherwise.
-        let mut segment = match asr_seg_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(seg) => seg,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                if !is_transcribing.load(Ordering::Relaxed) {
-                    log::info!("ASR worker: is_transcribing flag cleared, exiting");
-                    break;
-                }
-                flush_pending_if_due(&ctx, &extraction_count, &graph_update_count);
-                continue;
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                log::info!("ASR worker: segment channel disconnected, exiting");
-                break;
-            }
-        };
-
-        if !is_transcribing.load(Ordering::Relaxed) {
-            log::info!("ASR worker: is_transcribing flag cleared, exiting");
-            break;
-        }
-
+    while let Some(mut segment) = next_local_asr_segment(&asr_seg_rx, || {
+        flush_pending_if_due(&ctx, &extraction_count, &graph_update_count);
+    }) {
         // 1. Run ASR transcription
         let speech_segment = AccumulatedSegment::to_asr_segment(&segment);
         let asr_start = Instant::now();

@@ -10,7 +10,14 @@ pub fn has_energy(samples: &[f32]) -> bool {
 }
 
 pub trait SpeechDetector: Send {
-    fn speech(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<bool, String>;
+    fn probability(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<f32, String>;
+
+    /// Silero's onset threshold is 0.5; while triggered its negative
+    /// threshold is 0.35. The caller owns the silence duration and trigger.
+    fn speech(&mut self, frame: &[f32; FRAME_SAMPLES], active: bool) -> Result<bool, String> {
+        self.probability(frame)
+            .map(|p| p >= if active { 0.35 } else { 0.5 })
+    }
     fn reset(&mut self);
 }
 
@@ -68,20 +75,41 @@ mod silero {
     }
 
     impl SpeechDetector for SileroVad {
-        fn speech(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<bool, String> {
+        fn probability(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<f32, String> {
             if !has_energy(frame) {
-                self.reset();
-                return Ok(false);
+                // Skip compute without destroying the recurrent speech state.
+                // The next inference still receives the real trailing context.
+                self.input[..CONTEXT].copy_from_slice(&frame[FRAME_SAMPLES - CONTEXT..]);
+                return Ok(0.0);
             }
-            self.probability(frame)
-                .map(|p| p >= 0.5)
-                .map_err(|e| e.to_string())
+            SileroVad::probability(self, frame).map_err(|e| e.to_string())
         }
 
         fn reset(&mut self) {
             self.state = self.zero.clone();
             self.input.fill(0.0);
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires the SHA-256-verified pinned Silero model (AG_SILERO_VAD_MODEL)"]
+    fn silent_frame_preserves_recurrent_state() {
+        let path = std::env::var_os("AG_SILERO_VAD_MODEL").expect("verified model required");
+        let mut vad = SileroVad::load(Path::new(&path)).unwrap();
+        vad.probability(&[0.1; FRAME_SAMPLES]).unwrap();
+        let before = vad.state.clone();
+        assert!(!vad.speech(&[0.0; FRAME_SAMPLES], true).unwrap());
+        assert_eq!(
+            vad.state.to_plain_array_view::<f32>().unwrap(),
+            before.to_plain_array_view::<f32>().unwrap()
+        );
+        assert_eq!(&vad.input[..CONTEXT], &[0.0; CONTEXT]);
+        vad.reset();
+        assert_eq!(
+            vad.state.to_plain_array_view::<f32>().unwrap(),
+            vad.zero.to_plain_array_view::<f32>().unwrap()
+        );
     }
 }
 
@@ -101,11 +129,10 @@ mod tests {
 
     #[cfg(feature = "vad-silero")]
     #[test]
+    #[ignore = "requires the SHA-256-verified pinned Silero model (AG_SILERO_VAD_MODEL)"]
     fn silero_fixture_parity_and_reset() {
-        let Some(path) = std::env::var_os("AG_SILERO_VAD_MODEL") else {
-            eprintln!("Set AG_SILERO_VAD_MODEL to the pinned model for parity verification");
-            return;
-        };
+        let path = std::env::var_os("AG_SILERO_VAD_MODEL")
+            .expect("AG_SILERO_VAD_MODEL must name the verified pinned model");
         let mut vad = SileroVad::load(std::path::Path::new(&path)).unwrap();
         let wav = include_bytes!(
             "../../../fixtures/source_separation/audio/librispeech-1320-122617-0022-3s.wav"
@@ -117,13 +144,14 @@ mod tests {
             .collect();
         let expected = [
             0.08451709, 0.05652577, 0.07536104, 0.10424688, 0.38995951, 0.32440633, 0.70259941,
-            0.99470496, 0.98101985, 0.98685759,
+            0.99470496, 0.98101985, 0.98685759, 0.99770260, 0.99868214, 0.99949884, 0.99973071,
+            0.99989831, 0.99989140, 0.99965572, 0.99978471, 0.99966240, 0.99964505,
         ];
         for _ in 0..2 {
             for (frame, reference) in samples.chunks_exact(FRAME_SAMPLES).zip(expected) {
                 let probability = vad.probability(frame.try_into().unwrap()).unwrap();
                 assert!(
-                    (probability - reference).abs() < 1e-5,
+                    (probability - reference).abs() < 1e-6,
                     "{probability} != {reference}"
                 );
             }

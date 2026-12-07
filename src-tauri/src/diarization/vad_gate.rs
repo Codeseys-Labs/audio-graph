@@ -49,7 +49,7 @@ impl WindowVad {
             detector.reset();
             let mut frames = window.chunks_exact(FRAME_SAMPLES);
             for frame in &mut frames {
-                match detector.speech(frame.try_into().unwrap()) {
+                match detector.speech(frame.try_into().unwrap(), false) {
                     Ok(true) => return true,
                     Ok(false) => continue,
                     Err(error) => {
@@ -96,5 +96,70 @@ mod tests {
         );
         assert_eq!(runs, 1);
         assert_eq!(registry.len(), 1);
+    }
+
+    struct ScriptedDetector {
+        replies: Vec<Result<f32, String>>,
+        cursor: usize,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SpeechDetector for ScriptedDetector {
+        fn probability(&mut self, _: &[f32; FRAME_SAMPLES]) -> Result<f32, String> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let reply = self.replies.get(self.cursor).cloned().unwrap_or(Ok(0.0));
+            self.cursor += 1;
+            reply
+        }
+
+        fn reset(&mut self) {
+            self.cursor = 0;
+        }
+    }
+
+    fn scripted(
+        replies: Vec<Result<f32, String>>,
+    ) -> (WindowVad, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            WindowVad {
+                detector: Some(Box::new(ScriptedDetector {
+                    replies,
+                    cursor: 0,
+                    calls: calls.clone(),
+                })),
+            },
+            calls,
+        )
+    }
+
+    #[test]
+    fn overlapping_windows_reset_detector() {
+        let (mut gate, calls) = scripted(vec![Ok(0.4), Ok(0.8)]);
+        let window = [0.1; FRAME_SAMPLES * 2];
+        for _ in 0..2 {
+            assert_eq!(gate.run_if_speech(&window, || 42), Some(42));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn window_stops_inference_at_first_positive() {
+        let (mut gate, calls) = scripted(vec![Ok(0.4), Ok(0.8), Ok(0.0)]);
+        assert_eq!(
+            gate.run_if_speech(&[0.1; FRAME_SAMPLES * 3], || 42),
+            Some(42)
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn inference_error_falls_back_for_current_and_following_windows() {
+        let (mut gate, calls) = scripted(vec![Err("inference failed".into())]);
+        assert_eq!(gate.run_if_speech(&[0.1; FRAME_SAMPLES], || 42), Some(42));
+        assert_eq!(gate.run_if_speech(&[0.0; FRAME_SAMPLES], || 42), None);
+        assert_eq!(gate.run_if_speech(&[0.1; FRAME_SAMPLES], || 42), Some(42));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

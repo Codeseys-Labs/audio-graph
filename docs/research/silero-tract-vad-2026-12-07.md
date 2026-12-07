@@ -4,7 +4,7 @@ Issue: [#704](https://github.com/Codeseys-Labs/audio-graph/issues/704). Baseline
 
 ## Result
 
-Silero VAD v6.3 **runs correctly** on tract-onnx 0.23.11 (default features disabled), on Windows x64/MSVC with Rust 1.96.0. The tested runtime allocates internally during inference, and its linear-algebra dependency uses native build tooling. The cascade therefore keeps the new audio buffering allocation-free per frame, while running tract outside the capture callback.
+Silero VAD v6.3 **runs correctly** on tract-onnx 0.23.11 (default features disabled), on Windows x64/MSVC with Rust 1.96.0. Inference allocates per active frame both in `Tensor::from_shape` in our adapter and internally in tract. The model runs inline on the local ASR accumulator thread or the live diarization worker, not in the capture callback. The linear-algebra dependency uses native build tooling.
 
 | Check | Observed | Target |
 |---|---:|---:|
