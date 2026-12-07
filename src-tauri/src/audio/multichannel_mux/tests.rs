@@ -279,7 +279,9 @@ fn channel_labels_persist_the_map() {
     ];
     assert_eq!(ChannelMap::from_persisted(persisted), Some(map));
 
-    // An incomplete or contradictory record is not a map.
+    // An incomplete or contradictory record is not a map. A channel has a
+    // label only if it was answered on, so a session in which zoom stayed
+    // silent reads back as no map (#787).
     assert_eq!(
         ChannelMap::from_persisted([("mic", "ch0/2:physical")]),
         None
@@ -846,6 +848,113 @@ fn the_pump_waits_once_for_a_missing_lane_and_flushes_a_quiet_remainder() {
         out.borrow()
             .iter()
             .all(|chunk| chunk.channel(1).iter().all(|sample| *sample == 0.0))
+    );
+}
+
+/// A pump whose zoom lane has been flushed without a frame: zoom is not
+/// waited for. `with_zoom_audio` gives zoom a frame first, so its next audio
+/// is not a lane's first (which is given a lead-in of its own).
+fn pump_with_starved_zoom(
+    with_zoom_audio: bool,
+    emit: &mut impl FnMut(MultichannelAudioChunk) -> bool,
+) -> (MuxPump, Instant) {
+    let mut pump = MuxPump::new(mic_and_zoom(), ms(80));
+    let start = Instant::now();
+    pump.mux.ingest(&chunk("mic", 0.5, 0));
+    if with_zoom_audio {
+        pump.mux.ingest(&chunk("zoom", 0.25, 0));
+        pump.mux.ingest(&chunk("mic", 0.5, 32));
+    }
+    assert!(pump.pump(start, emit));
+    assert!(pump.pump(start + ms(80), emit));
+    assert!(!pump.mux.has_buffered());
+    (pump, start + ms(80))
+}
+
+/// CodeRabbit multichannel_mux.rs:1102. A source's chunks can sit together in
+/// the queue (`mic, mic, zoom, zoom`). Zoom is not being waited for, and the
+/// frames its audio belongs to must still not leave with silence on its
+/// channel while that audio is two chunks further down the queue: its audio
+/// would then sit 64 ms behind the mic's, and a provider that is sent the PCM
+/// alone cannot put it back.
+#[test]
+fn a_lane_not_waited_for_is_not_padded_while_its_audio_is_still_queued() {
+    let out = std::cell::RefCell::new(Vec::new());
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.borrow_mut().push(chunk);
+        true
+    };
+    let (mut pump, now) = pump_with_starved_zoom(true, &mut emit);
+    assert_eq!(out.borrow().len(), 2, "a frame of both, then the mic alone");
+
+    // Read as the mux thread reads a burst: each chunk with more behind it.
+    for queued in [
+        chunk("mic", 0.5, 64),
+        chunk("mic", 0.5, 96),
+        chunk("zoom", 0.25, 64),
+        chunk("zoom", 0.25, 96),
+    ] {
+        pump.mux.ingest(&queued);
+        assert!(pump.pump_queued(true, &mut emit));
+    }
+    assert!(pump.pump(now + ms(1), &mut emit));
+
+    let channel = |index: u16| -> Vec<f32> {
+        out.borrow()
+            .iter()
+            .flat_map(|chunk| chunk.channel(index))
+            .collect()
+    };
+    assert_eq!(channel(0), vec![0.5; 4 * FRAME]);
+    // The one frame zoom missed is silence. Its queued audio then sits beside
+    // the mic audio of the same 32 ms, with no silence put before it.
+    assert_eq!(
+        channel(1),
+        [vec![0.25; FRAME], vec![0.0; FRAME], vec![0.25; 2 * FRAME]].concat()
+    );
+    assert!(!pump.mux.has_buffered());
+    let stats = pump.mux.stats();
+    assert_eq!(stats.lanes[1].padded_frames, FRAME as u64);
+    assert_eq!(stats.lanes[1].skew_frames, 0);
+}
+
+/// What emitting during a burst is for (CodeRabbit multichannel_mux.rs:1074)
+/// still holds beside a lane that is not waited for: three seconds of the mic
+/// with nothing of zoom behind them leave before the 2 s lane cap discards
+/// any, and a full output does not hold them once the lane is half-way there.
+#[test]
+fn a_long_burst_beside_a_lane_not_waited_for_leaves_before_the_cap_discards_it() {
+    let out = std::cell::RefCell::new(Vec::new());
+    let mut emit = |chunk: MultichannelAudioChunk| {
+        out.borrow_mut().push(chunk);
+        true
+    };
+    let (mut pump, now) = pump_with_starved_zoom(false, &mut emit);
+    assert_eq!(out.borrow().len(), 1);
+
+    let burst = 94u64;
+    assert!(burst as usize * FRAME > MAX_BUFFERED_FRAMES);
+    for index in 1..=burst {
+        pump.mux.ingest(&chunk("mic", 0.5, index * 32));
+        assert!(pump.pump_queued(false, &mut emit));
+        // Not held past half the cap, whether the output has room or not.
+        assert!(pump.mux.max_buffered_frames() < MAX_BUFFERED_FRAMES / 2);
+    }
+    assert!(pump.pump(now + ms(1), &mut emit));
+
+    let stats = pump.mux.stats();
+    assert_eq!(stats.lanes[0].discarded_frames, 0);
+    assert_eq!(stats.emitted_frames, (burst + 1) * FRAME as u64);
+    let mic: Vec<f32> = out
+        .borrow()
+        .iter()
+        .flat_map(|chunk| chunk.channel(0))
+        .collect();
+    assert_eq!(mic, vec![0.5; (burst as usize + 1) * FRAME]);
+    assert!(
+        out.borrow()
+            .iter()
+            .all(|chunk| chunk.discontinuities.is_empty())
     );
 }
 

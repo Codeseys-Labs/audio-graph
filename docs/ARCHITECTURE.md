@@ -787,7 +787,10 @@ under Seed `audio-graph-eb6c`). Readers should distinguish four distinct concept
   (`channel_scope`), so a lifecycle event such as `Disconnected` cannot come
   between an answer and its channel. The map is recorded on the session's speech revisions as the
   `channel` label (`ch{i}/{N}:{provenance}`) beside `source_id`, and
-  `ChannelMap::from_persisted` rebuilds it from them. Every other provider
+  `ChannelMap::from_persisted` rebuilds it from them when every channel
+  produced a revision. A source that stayed silent for the whole session
+  leaves no label: its revisions aside, the session then has no record of
+  which source was on that channel (#787). Every other provider
   keeps the mixed stream whatever the setting says. Deepgram bills
   multichannel audio per channel.
 - **Source-only attribution (#703).** `DiarizationMode::SourceOnly` runs no
