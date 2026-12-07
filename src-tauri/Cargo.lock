@@ -558,7 +558,9 @@ name = "audio-graph-local-compute"
 version = "0.1.0-rc.1"
 dependencies = [
  "ash",
+ "async-trait",
  "audio-graph-ipc-contract",
+ "audio-graph-provider-contract",
  "libc",
  "libloading 0.8.9",
  "metal",
@@ -567,6 +569,9 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tokenizers 0.22.2",
+ "tokio",
  "tract-onnx",
  "windows 0.62.2",
  "windows-registry",

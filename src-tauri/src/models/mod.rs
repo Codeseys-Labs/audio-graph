@@ -297,11 +297,41 @@ pub const DIAR_EMB_TITANET_MIN_BYTES: u64 = 8 * 1024 * 1024;
 pub fn min_model_size_bytes(filename: &str) -> Option<u64> {
     match filename {
         DIAR_EMB_TITANET_FILENAME => Some(DIAR_EMB_TITANET_MIN_BYTES),
+        // Pinned files: the exact size is the floor. Their digest is checked
+        // on download and again on load, not on every readiness poll.
+        #[cfg(feature = "embed-onnx")]
+        audio_graph_local_compute::embed::WEIGHTS_FILE => {
+            Some(audio_graph_local_compute::embed::WEIGHTS_SIZE)
+        }
+        #[cfg(feature = "embed-onnx")]
+        audio_graph_local_compute::embed::TOKENIZER_FILE => {
+            Some(audio_graph_local_compute::embed::TOKENIZER_SIZE)
+        }
         _ => None,
     }
 }
 
 const MODELS: &[ModelDef] = &[
+    #[cfg(feature = "embed-onnx")]
+    ModelDef {
+        name: "MiniLM L6 v2 semantic embeddings (weights)",
+        filename: audio_graph_local_compute::embed::WEIGHTS_FILE,
+        url: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx",
+        expected_size: Some(audio_graph_local_compute::embed::WEIGHTS_SIZE),
+        description: "Optional local semantic text embeddings (Apache-2.0).",
+        archive_required_files: None,
+        component_required_files: None,
+    },
+    #[cfg(feature = "embed-onnx")]
+    ModelDef {
+        name: "MiniLM L6 v2 semantic embeddings (tokenizer)",
+        filename: audio_graph_local_compute::embed::TOKENIZER_FILE,
+        url: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json",
+        expected_size: Some(audio_graph_local_compute::embed::TOKENIZER_SIZE),
+        description: "Optional local semantic text tokenizer (Apache-2.0).",
+        archive_required_files: None,
+        component_required_files: None,
+    },
     #[cfg(feature = "vad-silero")]
     ModelDef {
         name: "Silero VAD v6.3 (16 kHz)",
@@ -771,6 +801,19 @@ pub fn silero_vad_valid(path: &Path) -> bool {
 }
 
 fn verify_bare_model(path: &Path, def: &ModelDef) -> bool {
+    #[cfg(feature = "embed-onnx")]
+    {
+        use audio_graph_local_compute::embed::*;
+        let pin = match def.filename {
+            WEIGHTS_FILE => Some(WEIGHTS_SHA256),
+            TOKENIZER_FILE => Some(TOKENIZER_SHA256),
+            _ => None,
+        };
+        if let Some(pin) = pin {
+            return verify_model_file(path, def.expected_size)
+                && component_digest_matches(path, pin);
+        }
+    }
     if def.filename == SILERO_VAD_FILENAME {
         silero_vad_valid(path)
     } else {
@@ -1603,6 +1646,27 @@ mod tests {
         if let Some(pinned) = std::env::var_os("AG_SILERO_VAD_MODEL") {
             assert!(silero_vad_valid(Path::new(&pinned)));
         }
+    }
+
+    #[cfg(feature = "embed-onnx")]
+    #[test]
+    fn semantic_embeddings_files_reject_same_size_wrong_bytes() {
+        use audio_graph_local_compute::embed::*;
+        let path =
+            crate::storage_roots::test_root::process_root().join("wrong-semantic-tokenizer.json");
+        let def = MODELS
+            .iter()
+            .find(|def| def.filename == TOKENIZER_FILE)
+            .unwrap();
+        fs::write(&path, vec![0; TOKENIZER_SIZE as usize]).unwrap();
+        assert!(verify_model_file(&path, Some(TOKENIZER_SIZE)));
+        assert!(!verify_bare_model(&path, def));
+        fs::remove_file(&path).unwrap();
+        assert!(
+            MODELS
+                .iter()
+                .any(|def| def.filename == WEIGHTS_FILE && def.expected_size == Some(WEIGHTS_SIZE))
+        );
     }
 
     #[test]

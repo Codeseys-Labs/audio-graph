@@ -1,6 +1,8 @@
 //! Local inference memory and CPU admission.
 
 mod budget;
+#[cfg(feature = "embed-onnx")]
+pub mod embed;
 mod hardware;
 #[cfg(feature = "onnx-runtime")]
 mod onnx;

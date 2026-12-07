@@ -86,6 +86,8 @@ returns a `provider_deferred` error.
 
 `decision-laya` (Laya), `diarization` (Sortformer), `diarization-clustering`
 and `sherpa-streaming` (sherpa-onnx) are opt-in and can be compiled together.
+`embed-onnx` adds an optional internal semantic text embedding route; it
+does not download its model or enable product dispatch automatically.
 They use the shared **ONNX Runtime 1.27.0** CPU library shipped in the
 [sherpa-onnx v1.13.4 shared-library releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.4).
 Download the archive for your platform (Linux x64 `linux-x64-shared-lib`,
@@ -121,7 +123,7 @@ cd src-tauri
 cargo check --locked --no-default-features --features cloud,diarization,diarization-clustering,decision-laya
 ```
 
-For Laya or Sortformer without sherpa, set `ORT_DYLIB_PATH` to the absolute
+For Laya, Sortformer, or embeddings without sherpa, set `ORT_DYLIB_PATH` to the absolute
 path of `onnxruntime.dll`, `libonnxruntime.so` or `libonnxruntime.dylib`.
 A relative path is refused, and an empty value counts as unset. Set it
 explicitly on Windows: without it the search can find the older

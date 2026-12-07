@@ -3,6 +3,68 @@ import type { ProviderDescriptor } from "../types";
 
 export const GENERATED_PROVIDER_REGISTRY = [
   {
+    "id": "embedding.local_onnx",
+    "display_name": "Local ONNX embeddings",
+    "stage": "embeddings",
+    "settings_variant": "embedding.local_onnx",
+    "status": "implemented",
+    "ui_selectable": false,
+    "transport": "local",
+    "credential_keys": [],
+    "required_features": [
+      "embed-onnx"
+    ],
+    "model_catalog": "local_files",
+    "local_models": [
+      {
+        "model_id": "all-minilm-l6-v2.onnx",
+        "kind": "file",
+        "required_files": [
+          "all-minilm-l6-v2.onnx"
+        ]
+      },
+      {
+        "model_id": "all-minilm-l6-v2-tokenizer.json",
+        "kind": "file",
+        "required_files": [
+          "all-minilm-l6-v2-tokenizer.json"
+        ]
+      }
+    ],
+    "default_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "settings_groups": [
+      "basic",
+      "model_catalog"
+    ],
+    "lifecycle": {
+      "auth": "none",
+      "session": "local_in_process",
+      "keepalive": "none",
+      "close": "drop_runtime"
+    },
+    "privacy": {
+      "data_leaves_device": false,
+      "data_boundary": "local_only",
+      "data_classes_sent": [],
+      "data_classes_returned": [
+        "embeddings",
+        "usage_metadata"
+      ],
+      "health_check_data_classes": [],
+      "cloud_transfer_acknowledgement_required": false,
+      "retention_policy": "not_applicable",
+      "training_policy": "not_applicable",
+      "deletion_policy": "not_applicable",
+      "enterprise_no_training_config": "not_applicable",
+      "data_residency": "not_applicable",
+      "sensitive_error_policy": "local_only",
+      "processor_identity": "Local device"
+    },
+    "supports_streaming": false,
+    "supports_partial_revisions": false,
+    "supports_diarization": false
+  },
+  {
     "id": "embedding.ollama_loopback",
     "display_name": "Ollama embeddings",
     "stage": "embeddings",
