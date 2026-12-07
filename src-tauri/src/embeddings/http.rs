@@ -132,6 +132,22 @@ impl EmbeddingHttpProvider {
         })
     }
 
+    /// Build an index key only when the caller has independently verified the
+    /// weights served by this endpoint. The HTTP model name supplies no digest.
+    pub fn index_key(
+        &self,
+        verified_served_pin: &[u8; 32],
+        requested_dimensions: Option<usize>,
+    ) -> Option<super::route::EmbeddingIndexKey> {
+        super::route::EmbeddingIndexKey::for_http(
+            self.route.route(),
+            &self.embeddings_url,
+            &self.config,
+            verified_served_pin,
+            requested_dimensions,
+        )
+    }
+
     fn authenticated(&self, request: RequestBuilder) -> RequestBuilder {
         match &self.config.credential {
             Some(key) => request.bearer_auth(key.as_str()),
@@ -259,7 +275,9 @@ fn http_code(status: reqwest::StatusCode) -> RuntimeErrorCode {
 }
 
 fn transport_code(error: &reqwest::Error) -> RuntimeErrorCode {
-    if error.is_timeout() {
+    if error.is_builder() {
+        RuntimeErrorCode::InvalidConfiguration
+    } else if error.is_timeout() {
         RuntimeErrorCode::Timeout
     } else if error.is_decode() {
         RuntimeErrorCode::InvalidResponse
@@ -317,7 +335,11 @@ impl EmbeddingProvider for EmbeddingHttpProvider {
                 .json(&wire)
                 .send()
                 .await
-                .map_err(|e| transport_code(&e))?;
+                .map_err(|error| {
+                    // A builder error is a known refusal before transport.
+                    attempted = !error.is_builder();
+                    transport_code(&error)
+                })?;
             if !response.status().is_success() {
                 return Err(http_code(response.status()));
             }
@@ -390,6 +412,7 @@ impl ProviderHealthProbe for EmbeddingHttpProvider {
 
     async fn probe(
         &self,
+        privacy_mode: PrivacyMode,
         cancel: CancellationToken,
     ) -> Result<HealthProbeOutcome, RuntimeDiagnostic> {
         let start = Instant::now();
@@ -397,12 +420,26 @@ impl ProviderHealthProbe for EmbeddingHttpProvider {
             RuntimeErrorDiagnostic::new(
                 code,
                 false,
-                RuntimeSafeRecoveryAction::None,
+                match code {
+                    RuntimeErrorCode::PolicyBlocked => RuntimeSafeRecoveryAction::ReviewPolicy,
+                    RuntimeErrorCode::InvalidConfiguration => {
+                        RuntimeSafeRecoveryAction::ReviewConfiguration
+                    }
+                    RuntimeErrorCode::CredentialRejected => {
+                        RuntimeSafeRecoveryAction::ReenterCredential
+                    }
+                    _ => RuntimeSafeRecoveryAction::None,
+                },
                 RuntimeDiagnosticContext::new(RuntimeOperation::ProviderReadiness)
                     .with_transport(RuntimeTransport::Http),
             )
             .into()
         };
+        if self.route.route().kind.egress() == EgressBoundary::Cloud
+            && privacy_mode != PrivacyMode::ByokCloud
+        {
+            return Err(probe_diagnostic(RuntimeErrorCode::PolicyBlocked));
+        }
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(probe_diagnostic(RuntimeErrorCode::Cancelled)),

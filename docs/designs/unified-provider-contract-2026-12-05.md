@@ -158,6 +158,7 @@ pub trait ProviderHealthProbe: Send + Sync {
     fn provider_id(&self) -> ProviderId;
     async fn probe(
         &self,
+        privacy_mode: PrivacyMode,
         cancel: CancellationToken,
     ) -> Result<HealthProbeOutcome, RuntimeDiagnostic>;
 }
@@ -360,8 +361,10 @@ pub trait EmbeddingProvider: Send + Sync {
     3. Optional `candle` path reusing `local-compute`'s pinned `candle-core`/`candle-nn` + `qwen35` for CUDA/Metal/CPU.
   - **Network-Capable Adapters (`crates/providers-net::embed`):**
     - **Loopback HTTP (`route.embedding.ollama_loopback`, `route.embedding.vllm_loopback`):** Lives in `providers-net` (never `local-compute`) because it uses `reqwest`; enforces ADR-0049 §2 loopback IP-literal rules, rejects `:cloud` tags, no proxy/redirects, never auto-selected.
-    - **Cloud Opt-In (`route.embedding.openai_compatible`, `route.embedding.aws_bedrock`):** Must pass Provider Addition Content-Egress Checklist (blocked-policy wire test, auth-only readiness probe — never dummy `"hello"` embed calls, zero payload echo).
-- **ADR-0029 Rebuildable Index Keying:** Any vector index manifest MUST record `(route_id, model_pin_digest, dimensions, metric)`. Changing route, model pin, or dimensions invalidates and rebuilds cleanly rather than mixing vector spaces. Cross-session User World embeddings are **Local-Only** (`EgressBoundary::LocalInProcess`), matching ADR-0049 M6.
+    - **Cloud Opt-In (`route.embedding.openai_compatible`, `route.embedding.aws_bedrock`):** The HTTP adapter checks the current session mode before each readiness probe. Only BYOK cloud permits its authenticated model-list request. The Provider Addition Content-Egress Checklist also requires a blocked-policy wire test and zero payload echo.
+- **ADR-0029 rebuildable index key.** A vector index records the route ID, verified model pin, effective output dimensions, distance metric, L2 normalization flag and provider configuration fingerprint. A change to any field requires a rebuild from canonical data. An older manifest missing a field also requires a rebuild. Cross-session User World embeddings require `EgressBoundary::LocalInProcess`, matching ADR-0049 M6.
+- **HTTP configuration identity.** The fingerprint uses SHA-256 over the validated, canonical embedding request URL (including its deployment path), the exact requested model ID and the four exact UTF-8 prefixes in document, query, graph entity and note section order. Each field is byte-length-prefixed within the versioned fingerprint. The manifest stores the digest. Credential rotation and equivalent URL spellings preserve the key.
+- **HTTP pin evidence.** A configured pin states which weights are expected. An OpenAI-compatible embedding response can report a model name but provides no verified weight digest. Before using a persistent HTTP index, a caller must independently verify the weights served for this endpoint and model, and supply their SHA-256 to the provider's key constructor. A missing or mismatched configured pin prevents key construction. With the current response alone, vectors are available for immediate use only.
 
 ### 3.6 Sibling Native S2S (`provider_contract::realtime`)
 Preserves ADR-0006 separation from the composed STT→LLM→TTS pipeline while adopting `AuthorizedDispatch`, fail-closed `ProviderContentEgressPolicy`, `RuntimeDiagnostic`, `UsageReport`, `DataMovementReceipt`, and `CancellationToken` across `gemini/` and `openai_realtime/` (unblocking `#516`).

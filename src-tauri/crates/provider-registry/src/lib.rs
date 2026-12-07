@@ -2280,13 +2280,16 @@ const fn embedding_descriptor(
                 ProviderDataClass::PromptText,
                 ProviderDataClass::Notes,
                 ProviderDataClass::GraphContext,
+                ProviderDataClass::ProviderConfiguration,
+                ProviderDataClass::CredentialAuth,
             ],
             data_classes_returned: &[
                 ProviderDataClass::Embeddings,
                 ProviderDataClass::UsageMetadata,
             ],
-            // The internal probe is not exposed through a product IPC command.
-            health_check_data_classes: NO_DATA_CLASSES,
+            // GET /models uses the configured endpoint and can carry a bearer
+            // credential even on loopback. It has no model or content payload.
+            health_check_data_classes: AUTH_HEALTH_DATA_CLASSES,
             ..CLOUD_POLICY_UNKNOWN
         },
         enterprise: None,
@@ -3574,6 +3577,19 @@ mod registry_tests {
             .any(is_runtime_content_data_class)
     }
 
+    // These adapters implement ProviderHealthProbe without an IPC command.
+    const HTTP_EMBEDDING_PROBE_IDS: &[&str] = &[
+        "embedding.ollama_loopback",
+        "embedding.vllm_loopback",
+        "embedding.openai_compatible",
+    ];
+
+    fn has_provider_probe(descriptor: &ProviderDescriptor) -> bool {
+        descriptor.health_check_command.is_some()
+            || descriptor.model_catalog_command.is_some()
+            || HTTP_EMBEDDING_PROBE_IDS.contains(&descriptor.id)
+    }
+
     #[test]
     fn provider_ids_are_unique() {
         let mut ids = HashSet::new();
@@ -3597,6 +3613,33 @@ mod registry_tests {
         assert!(!descriptor.ui_selectable);
         assert!(!descriptor.privacy.data_leaves_device);
         assert_eq!(descriptor.privacy.data_classes_sent, NO_DATA_CLASSES);
+    }
+
+    #[test]
+    fn http_embedding_descriptors_disclose_authenticated_probes_and_requests() {
+        use ProviderDataClass::*;
+
+        for &id in HTTP_EMBEDDING_PROBE_IDS {
+            let descriptor = descriptor_by_id(id);
+            assert!(!descriptor.ui_selectable, "{id}");
+            assert_eq!(
+                descriptor.privacy.health_check_data_classes,
+                &[CredentialAuth, ProviderConfiguration],
+                "{id}"
+            );
+            assert_eq!(
+                descriptor.privacy.data_classes_sent,
+                &[
+                    TranscriptText,
+                    PromptText,
+                    Notes,
+                    GraphContext,
+                    ProviderConfiguration,
+                    CredentialAuth
+                ],
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -3841,9 +3884,7 @@ mod registry_tests {
                 descriptor.id
             );
 
-            let has_probe = descriptor.health_check_command.is_some()
-                || descriptor.model_catalog_command.is_some();
-            if has_probe {
+            if has_provider_probe(descriptor) {
                 assert!(
                     !descriptor.privacy.health_check_data_classes.is_empty(),
                     "{} readiness/model probes must declare their non-content data classes",
@@ -3852,7 +3893,7 @@ mod registry_tests {
             } else {
                 assert!(
                     descriptor.privacy.health_check_data_classes.is_empty(),
-                    "{} cannot declare readiness data egress without a readiness/model command",
+                    "{} cannot declare readiness data egress without a probe",
                     descriptor.id
                 );
             }
@@ -4117,9 +4158,7 @@ mod registry_tests {
                     "{} cloud provider must declare outbound data classes",
                     descriptor.id
                 );
-                let has_provider_probe = descriptor.health_check_command.is_some()
-                    || descriptor.model_catalog_command.is_some();
-                if has_provider_probe {
+                if has_provider_probe(descriptor) {
                     assert_eq!(
                         privacy.health_check_data_classes, AUTH_HEALTH_DATA_CLASSES,
                         "{} health/model probes must be auth/config only until proven otherwise",
@@ -4128,7 +4167,7 @@ mod registry_tests {
                 } else {
                     assert!(
                         privacy.health_check_data_classes.is_empty(),
-                        "{} cannot declare health-check egress without a health/model command",
+                        "{} cannot declare health-check egress without a probe",
                         descriptor.id
                     );
                 }
