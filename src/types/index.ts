@@ -1332,6 +1332,7 @@ export type ProviderStage =
   | "diarization"
   | "llm"
   | "decision"
+  | "embeddings"
   | "tts"
   | "realtime_agent";
 
@@ -1503,6 +1504,7 @@ export type ProviderDataClass =
   | "prompt_text"
   | "notes"
   | "graph_context"
+  | "embeddings"
   | "generated_text"
   | "generated_audio"
   | "speaker_labels"
