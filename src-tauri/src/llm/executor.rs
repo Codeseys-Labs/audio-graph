@@ -621,6 +621,36 @@ impl LlmExecutor {
         provider: LlmProvider,
         admitted: AdmittedClients,
     ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+        let reply = self.submit_chat(messages, graph_context, provider, admitted)?;
+        Self::chat_reply(reply.recv_blocking())
+    }
+
+    /// Client admission may take backend locks. Once enqueued, the executor
+    /// owns the job and its network request can use the runtime's blocking
+    /// pool for DNS while this caller waits asynchronously.
+    pub(crate) async fn chat_with_history_async(
+        &self,
+        messages: Vec<ChatMessage>,
+        graph_context: String,
+        provider: LlmProvider,
+        admitted: AdmittedClients,
+    ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+        let executor = self.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            executor.submit_chat(messages, graph_context, provider, admitted)
+        })
+        .await
+        .map_err(|_| executor_failure(Code::Internal))??;
+        Self::chat_reply(reply.recv().await)
+    }
+
+    fn submit_chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        graph_context: String,
+        provider: LlmProvider,
+        admitted: AdmittedClients,
+    ) -> Result<async_channel::Receiver<LlmJobResult>, RuntimeDiagnostic> {
         let backends = self.backends.admit(&provider);
         if let Err(refused) = backends.is_approved(&admitted) {
             // Refused before the job was queued, so before `chat_on_route`
@@ -653,7 +683,13 @@ impl LlmExecutor {
             },
         );
 
-        match response_rx.recv_blocking() {
+        Ok(response_rx)
+    }
+
+    fn chat_reply(
+        reply: Result<LlmJobResult, async_channel::RecvError>,
+    ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+        match reply {
             Ok(LlmJobResult::Chat(result)) => result,
             // The worker answered a chat job with another job's result.
             Ok(LlmJobResult::Extraction(_) | LlmJobResult::ProjectionPatch(_)) => {

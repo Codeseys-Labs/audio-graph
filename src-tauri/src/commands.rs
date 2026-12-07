@@ -4972,13 +4972,11 @@ fn llm_capacity_diagnostic() -> RuntimeDiagnostic {
 /// local-model generation.
 const BLOCKING_LLM_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Most blocking LLM executor calls outstanding at once, counting timed-out
-/// calls whose threads are still parked: one running behind the executor's
-/// single worker, and one waiting.
+/// At most one running command job and one queued behind the executor's
+/// single worker. A caller timing out or cancelling does not free its slot.
 const MAX_OUTSTANDING_BLOCKING_LLM_CALLS: usize = 2;
 
-/// The blocking LLM executor calls outstanding from the commands, counting
-/// timed-out calls whose threads are still parked (#550).
+/// Capacity shared by notes and non-streaming chat (#550).
 #[derive(Default)]
 pub struct BlockingLlmCalls {
     outstanding: std::sync::atomic::AtomicUsize,
@@ -4988,6 +4986,18 @@ pub struct BlockingLlmCalls {
 }
 
 impl BlockingLlmCalls {
+    fn reserve(self: &Arc<Self>) -> Result<OutstandingBlockingLlmCall, RuntimeDiagnostic> {
+        self.outstanding
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
+                (outstanding < MAX_OUTSTANDING_BLOCKING_LLM_CALLS).then_some(outstanding + 1)
+            })
+            .map(|_| OutstandingBlockingLlmCall(Arc::clone(self)))
+            .map_err(|_| {
+                log::warn!("An LLM call was refused: too many are still outstanding");
+                llm_capacity_diagnostic()
+            })
+    }
+
     /// Test-only: wait up to `bound` until no call is outstanding.
     #[cfg(test)]
     fn wait_until_idle(&self, bound: std::time::Duration) -> bool {
@@ -5008,8 +5018,7 @@ impl BlockingLlmCalls {
     }
 }
 
-/// Frees an outstanding blocking LLM call's slot when the call returns, which
-/// for a timed-out call is whenever its parked thread finally does.
+/// Releases admission when the worker receives the executor's reply.
 struct OutstandingBlockingLlmCall(Arc<BlockingLlmCalls>);
 
 impl Drop for OutstandingBlockingLlmCall {
@@ -5039,17 +5048,7 @@ async fn bounded_blocking_llm_call<T: Send + 'static>(
     limit: std::time::Duration,
     call: impl FnOnce() -> Result<T, RuntimeDiagnostic> + Send + 'static,
 ) -> Result<T, RuntimeDiagnostic> {
-    if calls
-        .outstanding
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
-            (outstanding < MAX_OUTSTANDING_BLOCKING_LLM_CALLS).then_some(outstanding + 1)
-        })
-        .is_err()
-    {
-        log::warn!("A blocking LLM call was refused: too many are still outstanding");
-        return Err(llm_capacity_diagnostic());
-    }
-    let slot = OutstandingBlockingLlmCall(Arc::clone(calls));
+    let slot = calls.reserve()?;
     let job = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         call()
@@ -5889,6 +5888,7 @@ pub async fn synthesize_notes(
     state: State<'_, AppState>,
 ) -> AppResult<SynthesizedNotes> {
     let session_lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(&state)?;
     // Notes synthesis sends the transcript and graph to the selected LLM. Keep
     // the product gate ahead of client synchronization or context reads just
     // like the interactive chat entry points (ADR-0033).
@@ -5965,21 +5965,39 @@ async fn synthesize_notes_admitted(
         content: prompt,
     }];
 
-    drop(session_lifecycle);
-
     let executor = state.llm_executor.clone();
     let llm_provider = settings.llm_provider.clone();
     let admitted = LlmClientTargets::from_settings(settings).admitted();
-    let outcome = bounded_blocking_llm_call(
-        &state.blocking_llm_calls,
-        BLOCKING_LLM_CALL_TIMEOUT,
-        move || executor.chat_with_history(messages, graph_context, llm_provider, admitted),
-    )
-    .await
-    .map_err(|diagnostic| {
-        log::warn!("synthesize_notes failed: {diagnostic}");
-        AppError::from(diagnostic)
-    })?;
+    let slot = state.blocking_llm_calls.reserve()?;
+    let (send, reply) = tokio::sync::oneshot::channel();
+    // Register before releasing the lifecycle. Exit owns the join and the
+    // worker keeps its capacity slot even if the waiting command goes away.
+    if !state
+        .app_workers
+        .spawn_task_on(&tokio::runtime::Handle::current(), async move {
+            let outcome = executor
+                .chat_with_history_async(messages, graph_context, llm_provider, admitted)
+                .await;
+            drop(slot);
+            let _ = send.send(outcome);
+        })
+    {
+        return Err(AppError::SessionInvalid {
+            reason: "Application is shutting down".into(),
+        });
+    }
+    drop(session_lifecycle);
+
+    let outcome = tokio::time::timeout(BLOCKING_LLM_CALL_TIMEOUT, reply)
+        .await
+        .map_err(|_| llm_timeout_diagnostic())?
+        .map_err(|_| llm_internal_diagnostic())?
+        .map_err(|diagnostic| {
+            log::warn!("synthesize_notes failed: {diagnostic}");
+            AppError::from(diagnostic)
+        })?;
+    let _lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(state)?;
     if state.current_session() != session {
         log::info!("The session rotated while notes were synthesized; they are not returned");
         return Err(llm_cancelled_diagnostic().into());
@@ -37202,6 +37220,125 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    fn notes_reply() -> String {
+        let body =
+            r#"{"choices":[{"message":{"content":"fixture notes"},"finish_reason":"stop"}]}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_resolves_a_hostname_with_one_blocking_slot() {
+        crate::user_data::in_private_test_process(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            tauri::async_runtime::set(rt.handle().clone());
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let app = crate::speech::shared_test_app_handle();
+            let result = rt.block_on(async {
+                let endpoint = spawn_raw_http_mock(notes_reply()).await;
+                point_state_at_mock_llm_provider(
+                    &manager.state(),
+                    endpoint.replace("127.0.0.1", "localhost"),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    synthesize_notes(app, manager.state()),
+                )
+                .await
+            });
+            rt.shutdown_background();
+            assert_eq!(
+                result
+                    .expect("DNS and notes must share one blocking slot")
+                    .unwrap()
+                    .markdown,
+                "fixture notes"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_queued_behind_exit_refuses_before_client_admission() {
+        crate::user_data::in_private_test_process(|| {
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let state = manager.state::<AppState>();
+            let app = crate::speech::shared_test_app_handle();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (endpoint, contacted) = spawn_contact_recording_http_mock(notes_reply()).await;
+                point_state_at_mock_llm_provider(&state, endpoint);
+                let exit = state.session_lifecycle.lock().await;
+                let mut notes = std::pin::pin!(synthesize_notes(app, manager.state()));
+                assert!(futures_util::poll!(&mut notes).is_pending());
+                state.app_workers.close();
+                drop(exit);
+                assert!(matches!(notes.await, Err(AppError::SessionInvalid { .. })));
+                assert!(state.api_client.lock().unwrap().is_none());
+                assert!(!contacted.load(Ordering::SeqCst));
+            });
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_keeps_late_work_owned_after_timeout_or_cancellation() {
+        crate::user_data::in_private_test_process(|| {
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let state = manager.state::<AppState>();
+            let app = crate::speech::shared_test_app_handle();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let initial = state.app_workers.pending();
+                for timeout in [true, false] {
+                    let session = state.current_session_id();
+                    let (endpoint, contacted, release) = spawn_held_http_mock(notes_reply()).await;
+                    point_state_at_mock_llm_provider(&state, endpoint);
+                    let mut notes = Box::pin(synthesize_notes(app.clone(), manager.state()));
+                    tokio::select! {
+                        result = &mut notes => panic!("notes ended before provider release: {result:?}"),
+                        result = tokio::time::timeout(Duration::from_secs(10), contacted) => result.unwrap().unwrap(),
+                    }
+                    if timeout {
+                        tokio::time::pause();
+                        tokio::time::advance(BLOCKING_LLM_CALL_TIMEOUT + Duration::from_secs(1)).await;
+                        assert_eq!(notes.as_mut().await.unwrap_err().to_string(), "runtime/timeout");
+                        tokio::time::resume();
+                    }
+                    drop(notes);
+                    assert_eq!(state.app_workers.pending(), initial + 1, "exit must still own the request");
+                    assert_eq!(state.blocking_llm_calls.outstanding.load(Ordering::SeqCst), 1);
+                    let next = uuid::Uuid::new_v4().to_string();
+                    assert!(matches!(state.rotate_session(&next), crate::state::RotateOutcome::Rotated(_)));
+                    release.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.app_workers.pending() != initial {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }).await.unwrap();
+                    assert_eq!(state.blocking_llm_calls.outstanding.load(Ordering::SeqCst), 0);
+                    for id in [&session, &next] {
+                        assert!(FileMemoryRepository::user_data().load_materialized_notes(id).unwrap().is_none());
+                    }
+                    assert!(state.chat_history.read().unwrap().messages().is_empty());
+                }
+            });
+        });
     }
 
     #[test]
