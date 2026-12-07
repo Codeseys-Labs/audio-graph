@@ -1377,6 +1377,9 @@ pub struct OpenRouterClient {
     /// Requests this copy handed to the transport, for the projection job's
     /// call count. Changes nothing about sending.
     requests_sent: Arc<AtomicU64>,
+    /// The caller's token for one call, when it can be cancelled. The retry
+    /// loop reads it before every retry, so an abandoned call sends no more.
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl OpenRouterClient {
@@ -1416,7 +1419,21 @@ impl OpenRouterClient {
             admitted_from: None,
             attempt_admitted: Arc::default(),
             requests_sent: Arc::default(),
+            cancel: None,
         }
+    }
+
+    /// This client, for a call `cancel` can abandon: once it is cancelled,
+    /// the retry loop sends no further attempt.
+    pub(crate) fn with_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
     /// As [`Self::new`], but refuses a client that could never dispatch. A
@@ -1438,7 +1455,6 @@ impl OpenRouterClient {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn content_egress_policy(&self) -> crate::asr::ProviderContentEgressPolicy {
         self.content_egress_policy
     }
@@ -1474,9 +1490,17 @@ impl OpenRouterClient {
     }
 
     /// [`Self::leave_to_send`] for a transport attempt about to start, which
-    /// is recorded once it passes.
+    /// is recorded once it passes. A caller that cancelled is refused here,
+    /// before every send: a retry, a same-origin redirect hop and an HTTP/2
+    /// refused-stream resend alike, while an earlier send keeps its receipt.
     fn admit_attempt(&self) -> Result<(), SendRefused> {
+        if self.is_cancelled() {
+            return Err(SendRefused::Cancelled);
+        }
         self.leave_to_send()?;
+        if self.is_cancelled() {
+            return Err(SendRefused::Cancelled);
+        }
         self.attempt_admitted.store(true, Ordering::Release);
         Ok(())
     }
@@ -1769,6 +1793,11 @@ impl OpenRouterClient {
             // Attempts are 1-based; the request body must be rebuilt each try
             // because `.json()` + `.send()` consume the builder.
             let attempt = attempt_number;
+            // A caller that cancelled during the backoff has stopped waiting
+            // for this call: no retry is admitted or sent for it.
+            if attempt > 1 && self.is_cancelled() {
+                return Err(HttpFailure::new(Code::Cancelled, INFERENCE));
+            }
             // Asked before every attempt, a retry after backoff and a
             // same-origin redirect hop included.
             let outcome = send_admitted(
@@ -1791,10 +1820,12 @@ impl OpenRouterClient {
                     let status = response.status();
                     if !status.is_success() {
                         if is_retryable_chat_status(status) && attempt < CHAT_MAX_ATTEMPTS {
+                            let failure = HttpFailure::status(status, INFERENCE, credential_sent);
                             log::warn!(
-                                "OpenRouter chat transient HTTP failure (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying: {}",
-                                HttpFailure::status(status, INFERENCE, credential_sent)
+                                "OpenRouter chat transient HTTP failure (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying: {failure}"
                             );
+                            // This attempt was sent: it gets its own receipt.
+                            crate::llm::http_diag::wire_attempts::retried(failure.diagnostic, None);
                             // Honor a server-provided Retry-After (clamped so the
                             // total budget stays bounded); otherwise fall back to
                             // the jittered default (CodeRabbit on PR #83).
@@ -1837,6 +1868,10 @@ impl OpenRouterClient {
                                 log::warn!(
                                     "OpenRouter chat completion response decode failed (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying"
                                 );
+                                crate::llm::http_diag::wire_attempts::retried(
+                                    e.into_failure(INFERENCE).diagnostic,
+                                    None,
+                                );
                                 let backoff = chat_retry_jittered_backoff(
                                     chat_retry_backoff_base_ms(attempt),
                                 );
@@ -1854,6 +1889,12 @@ impl OpenRouterClient {
                     if is_retryable_chat_transport_error(&e) && attempt < CHAT_MAX_ATTEMPTS {
                         log::warn!(
                             "OpenRouter chat completion transient transport error (attempt {attempt}/{CHAT_MAX_ATTEMPTS}); retrying"
+                        );
+                        // Positive-evidence bias (ADR-0034): a request that
+                        // reached the transport may have been received.
+                        crate::llm::http_diag::wire_attempts::retried(
+                            HttpFailure::request(&e, INFERENCE).diagnostic,
+                            None,
                         );
                         let backoff =
                             chat_retry_jittered_backoff(chat_retry_backoff_base_ms(attempt));
@@ -1958,15 +1999,18 @@ impl OpenRouterClient {
         context: &str,
     ) -> Result<ExtractionResult, String> {
         self.extract_entities_diagnostic(text, speaker, context)
+            .map(|(result, _)| result)
             .map_err(String::from)
     }
 
+    /// The extraction and the wire outcome of the attempt that answered it,
+    /// so the call's receipt keeps the served model and the usage reported.
     pub(super) fn extract_entities_diagnostic(
         &self,
         text: &str,
         speaker: &str,
         context: &str,
-    ) -> Result<ExtractionResult, HttpFailure> {
+    ) -> Result<(ExtractionResult, WireOutcome), HttpFailure> {
         let system_prompt = crate::ontology::extraction_system_prompt();
 
         // Prepend recent conversation as read-only context so the model can
@@ -1989,9 +2033,10 @@ impl OpenRouterClient {
             ("user".to_string(), user_prompt),
         ];
 
-        let (raw, _, _) =
+        let (raw, _, wire) =
             self.chat_completion_send(messages, &RequestOutputForm::JsonObject, None)?;
         serde_json::from_str::<ExtractionResult>(&raw)
+            .map(|result| (result, wire))
             .map_err(|_| HttpFailure::new(Code::InvalidResponse, INFERENCE))
     }
 
@@ -2025,30 +2070,6 @@ impl OpenRouterClient {
         }
 
         self.chat_completion_with_usage(api_messages, false)
-    }
-
-    /// Like [`chat_with_history_with_usage`](Self::chat_with_history_with_usage)
-    /// but also returns the content-free [`WireOutcome`], so the executor can
-    /// record the normalized terminal status for the dispatched route.
-    pub(crate) fn chat_with_history_with_wire_outcome(
-        &self,
-        messages: &[crate::llm::engine::ChatMessage],
-        graph_context: &str,
-    ) -> Result<(String, u32, WireOutcome), RuntimeDiagnostic> {
-        let system_prompt = format!(
-            "You are a knowledge graph assistant analyzing a live audio conversation. \
-             Here is the current knowledge graph context:\n\n{}\n\n\
-             Answer the user's question about the conversation, people, topics, or relationships discussed.",
-            graph_context
-        );
-
-        let mut api_messages = vec![("system".to_string(), system_prompt)];
-        for msg in messages {
-            api_messages.push((msg.role.clone(), msg.content.clone()));
-        }
-
-        self.chat_completion_diagnostic(api_messages, &RequestOutputForm::Unconstrained, None)
-            .map_err(|failure| failure.diagnostic)
     }
 }
 
@@ -4756,6 +4777,72 @@ mod tests {
             } else {
                 assert_eq!(result.as_deref(), Ok("kept"));
                 assert_eq!(requests.load(SeqCst), 2);
+            }
+        }
+    }
+
+    /// #773 review: a caller that cancels while the first POST is in flight
+    /// stops the same-origin redirect hop: the call ends `cancelled`, one
+    /// request reached the server, and that POST is still reported as an
+    /// earlier sent attempt while the unsent hop is not. Uncancelled, the
+    /// hop is followed.
+    #[test]
+    fn a_cancel_during_a_post_stops_its_redirect_hop() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _accounting = ACCOUNTING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let allow = crate::asr::ProviderContentEgressPolicy::allow;
+        for cancel in [true, false] {
+            let token = tokio_util::sync::CancellationToken::new();
+            let fire = {
+                let token = token.clone();
+                move || {
+                    if cancel {
+                        token.cancel();
+                    }
+                }
+            };
+            let (base, requests) = rt.block_on(spawn_scripted_mock_hooked(
+                vec![
+                    (
+                        307,
+                        "Temporary Redirect",
+                        "Location: /moved/chat/completions\r\n",
+                        String::new(),
+                    ),
+                    (
+                        200,
+                        "OK",
+                        "",
+                        serde_json::json!({ "choices": [{ "message": { "content": "kept" } }] })
+                            .to_string(),
+                    ),
+                ],
+                fire,
+            ));
+            let client = OpenRouterClient::new(retry_test_config(base))
+                .with_content_egress_policy(allow())
+                .with_cancel(token);
+            let (result, observed) = std::thread::spawn(move || {
+                crate::llm::http_diag::wire_attempts::observe(|| {
+                    client.chat_completion(vec![("user".into(), "hi".into())], false)
+                })
+            })
+            .join()
+            .unwrap();
+
+            if cancel {
+                assert_eq!(result, Err("runtime/cancelled".to_string()));
+                assert_eq!(requests.load(SeqCst), 1, "the hop was never sent");
+                assert_eq!(observed.earlier.len(), 1, "the POST keeps its receipt");
+                assert!(!observed.final_sent, "the cancelled hop moved nothing");
+            } else {
+                assert_eq!(result.as_deref(), Ok("kept"));
+                assert_eq!(requests.load(SeqCst), 2);
+                assert!(observed.final_sent);
             }
         }
     }

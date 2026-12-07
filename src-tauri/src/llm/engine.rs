@@ -193,6 +193,7 @@ enum EngineReq {
     Chat {
         messages: Vec<ChatMessage>,
         graph_context: String,
+        params: LlmChatParams,
         reply: SyncSender<Result<ChatOutcome, RuntimeDiagnostic>>,
     },
     StreamChat {
@@ -295,11 +296,23 @@ impl LlmEngine {
         messages: &[ChatMessage],
         graph_context: &str,
     ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+        self.chat_with_params(messages, graph_context, LlmChatParams::default())
+    }
+
+    /// [`Self::chat`] with the caller's sampling: the blocking provider path
+    /// honours a request's `max_tokens` and `temperature` as streaming does.
+    pub fn chat_with_params(
+        &self,
+        messages: &[ChatMessage],
+        graph_context: &str,
+        params: LlmChatParams,
+    ) -> Result<ChatOutcome, RuntimeDiagnostic> {
         let (reply, reply_rx) = sync_channel(1);
         self.tx
             .send(EngineReq::Chat {
                 messages: messages.to_vec(),
                 graph_context: graph_context.to_string(),
+                params,
                 reply,
             })
             .map_err(|_| engine_failure(Code::Internal))?;
@@ -398,6 +411,48 @@ impl LlmEngine {
             })
             .expect("spawn stream test LLM engine thread");
         Self { tx }
+    }
+
+    /// A test engine whose blocking chat answers `text` and records the
+    /// sampling each chat request carried.
+    #[cfg(test)]
+    pub(crate) fn test_recording_chat_params(
+        text: &str,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<LlmChatParams>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let text = text.to_string();
+        let (tx, rx) = channel::<EngineReq>();
+        std::thread::Builder::new()
+            .name("llm-engine-params-test".to_string())
+            .spawn(move || {
+                for req in rx {
+                    match req {
+                        EngineReq::Extract { reply, .. } => {
+                            let _ = reply.send(Err(engine_failure(Code::Unsupported)));
+                        }
+                        EngineReq::Chat { params, reply, .. } => {
+                            recorded.lock().unwrap().push(params);
+                            let _ = reply.send(Ok(ChatOutcome {
+                                text: text.clone(),
+                                tokens_used: 9,
+                            }));
+                        }
+                        EngineReq::StreamChat { params, events, .. } => {
+                            recorded.lock().unwrap().push(params);
+                            let _ = events.blocking_send(LlmStreamEvent::Done {
+                                full_text: text.clone(),
+                                finish_reason: FinishReason::Stop,
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                total_tokens: 0,
+                            });
+                        }
+                    }
+                }
+            })
+            .expect("spawn params test LLM engine thread");
+        (Self { tx }, seen)
     }
 
     #[cfg(test)]
@@ -539,9 +594,10 @@ fn engine_loop(
             EngineReq::Chat {
                 messages,
                 graph_context,
+                params,
                 reply,
             } => {
-                let _ = reply.send(do_chat(&model, &mut ctx, &messages, &graph_context));
+                let _ = reply.send(do_chat(&model, &mut ctx, &messages, &graph_context, params));
             }
             EngineReq::StreamChat {
                 messages,
@@ -645,8 +701,9 @@ fn do_chat(
     ctx: &mut LlamaContext,
     messages: &[ChatMessage],
     graph_context: &str,
+    params: LlmChatParams,
 ) -> Result<ChatOutcome, RuntimeDiagnostic> {
-    let generation = build_chat_generation(messages, graph_context, LlmChatParams::default());
+    let generation = build_chat_generation(messages, graph_context, params);
     let outcome = run_inference(
         model,
         ctx,
@@ -1108,6 +1165,14 @@ impl LlmEngine {
         &self,
         _messages: &[ChatMessage],
         _graph_context: &str,
+    ) -> Result<ChatOutcome, RuntimeDiagnostic> {
+        Err(engine_failure(Code::Unsupported))
+    }
+    pub fn chat_with_params(
+        &self,
+        _messages: &[ChatMessage],
+        _graph_context: &str,
+        _params: LlmChatParams,
     ) -> Result<ChatOutcome, RuntimeDiagnostic> {
         Err(engine_failure(Code::Unsupported))
     }

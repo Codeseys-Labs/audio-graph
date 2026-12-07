@@ -1,20 +1,23 @@
-//! Streaming chat dispatch for OpenAI-compatible providers (plan A3 / ADR-0006).
+//! Streaming chat dispatch (plan A3 / ADR-0006), through the provider
+//! contract (#698).
 //!
-//! Today this module covers the two providers whose wire format is OpenAI
-//! Chat Completions over SSE:
+//! [`run_stream_request`] resolves the request's settings to ONE route's
+//! provider ([`crate::llm::provider::resolve_stream_provider`]), mints the
+//! request's sealed dispatch proof from that provider's content policy, and
+//! streams through `audio_graph_provider_contract::llm::dispatch_stream`.
+//! There is no second provider to try. Each terminal carries a
+//! `DataMovementReceipt`, which is recorded here.
 //!
-//! - [`LlmProvider::Api`]          — generic OpenAI-compatible endpoints
-//!   (Ollama, LM Studio, vLLM, OpenAI itself when configured as a generic Api).
-//! - [`LlmProvider::OpenRouter`]   — first-class OpenRouter (ADR-0005) with
-//!   attribution headers + provider-routing passthrough.
+//! The adapters behind the contract:
 //!
-//! `LocalLlama` and `MistralRs` use the provider-neutral request path plus an
-//! explicit backend handle. Each local engine owns its own token loop and emits
-//! engine-level stream events that this module bridges into `TokenDelta`
-//! (`run_local_llama_stream` / `run_mistralrs_stream`). `AwsBedrock` is a
-//! non-SSE adapter: it builds an `aws_sdk_bedrockruntime` client on demand and
-//! drives the `ConverseStream` event stream into `TokenDelta` (see
-//! [`crate::llm::bedrock`]).
+//! - `Api` and `OpenRouter` (ADR-0005) speak OpenAI Chat Completions over SSE;
+//!   this module owns their request builders and SSE loop
+//!   ([`run_sse_stream`]).
+//! - `LocalLlama` and the retired `MistralRs` own their token loops; their
+//!   engine events are bridged into `TokenDelta`
+//!   ([`drain_engine_stream_events`], [`mistralrs_stream_producer`]).
+//! - `AwsBedrock` drives the `ConverseStream` event stream (see
+//!   [`crate::llm::bedrock`]).
 //!
 //! Wire shape: see `crate::llm::sse` for the SSE chunk parser and the
 //! OpenAI-compat `StreamChunk` deserialization shape that both SSE providers
@@ -32,13 +35,12 @@ use crate::llm::engine::{
     ChatMessage, LlmChatParams, LlmStreamEvent, engine_failure, engine_not_loaded,
 };
 use crate::llm::http_diag::{HttpFailure, INFERENCE, diagnostic, same_origin_redirects};
-use crate::llm::openrouter::{DEFAULT_APP_TITLE, DEFAULT_HTTP_REFERER, OpenRouterConfig};
+use crate::llm::openrouter::OpenRouterConfig;
 use crate::llm::sse::{SseDecoder, SseEvent, StreamChunk};
 pub use crate::llm::stream_contract::{
     FinishReason, StreamBackendHandles, StreamChatRequest, StreamContextMetadata, StreamParams,
     StreamSourceMetadata, StreamTerminalEvent, StreamTerminalReason, StreamUsage,
 };
-use crate::settings::LlmProvider;
 
 /// One incremental update from the streaming-chat task.
 ///
@@ -105,30 +107,27 @@ impl TokenDelta {
 
 /// Configuration for a single streaming chat request.
 ///
-/// The active provider is materialized into an HTTP request shape here
-/// rather than passing the full `LlmProvider` enum down through the SSE
-/// loop, so the loop itself stays provider-agnostic.
-struct StreamRequest {
-    url: String,
-    headers: Vec<(String, String)>,
-    body: serde_json::Value,
+/// A provider adapter materializes its request into this HTTP shape, so the
+/// SSE loop itself stays provider-agnostic.
+pub(crate) struct StreamRequest {
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: serde_json::Value,
     /// Whether the request carries a provider credential.
-    credential_sent: bool,
+    pub(crate) credential_sent: bool,
 }
 
 /// Build an OpenAI-style chat-completion `messages` array from the chat
 /// history + a synthesized system prompt that injects the graph context.
 ///
-/// Mirrors the prompt shape used by `ApiClient::chat_with_history` and
-/// `OpenRouterClient::chat_with_history` so the streaming and blocking
-/// paths produce comparable replies.
-fn build_messages(history: &[ChatMessage], graph_context: &str) -> Vec<serde_json::Value> {
-    let system_prompt = format!(
-        "You are a knowledge graph assistant analyzing a live audio conversation. \
-         Here is the current knowledge graph context:\n\n{}\n\n\
-         Answer the user's question about the conversation, people, topics, or relationships discussed.",
-        graph_context
-    );
+/// The system prompt is the one the blocking clients render
+/// ([`crate::llm::provider::knowledge_graph_system_prompt`]), so the streaming
+/// and blocking paths produce comparable replies.
+pub(crate) fn build_messages(
+    history: &[ChatMessage],
+    graph_context: &str,
+) -> Vec<serde_json::Value> {
+    let system_prompt = crate::llm::provider::knowledge_graph_system_prompt(graph_context);
 
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(serde_json::json!({
@@ -144,15 +143,14 @@ fn build_messages(history: &[ChatMessage], graph_context: &str) -> Vec<serde_jso
     messages
 }
 
-/// Build the wire-shape request for a generic OpenAI-compatible provider
-/// (`LlmProvider::Api`). The endpoint URL must already be validated upstream
-/// (see `commands::validate_endpoint_url`).
-fn build_api_request(
+/// Build the wire-shape request for a generic OpenAI-compatible endpoint. The
+/// endpoint URL must already be validated upstream (see
+/// `commands::validate_endpoint_url`).
+pub(crate) fn build_api_request_with_messages(
     endpoint: &str,
     api_key: &str,
     model: &str,
-    history: &[ChatMessage],
-    graph_context: &str,
+    messages: Vec<serde_json::Value>,
     max_tokens: u32,
     temperature: f32,
 ) -> StreamRequest {
@@ -167,7 +165,7 @@ fn build_api_request(
     }
     let body = serde_json::json!({
         "model": model,
-        "messages": build_messages(history, graph_context),
+        "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": true,
@@ -184,10 +182,19 @@ fn build_api_request(
 /// Build the wire-shape request for the first-class OpenRouter provider.
 /// Always sends attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`)
 /// and forwards `provider.order` when configured.
+#[cfg(test)]
 fn build_openrouter_request(
     config: &OpenRouterConfig,
     history: &[ChatMessage],
     graph_context: &str,
+) -> StreamRequest {
+    build_openrouter_request_with_messages(config, build_messages(history, graph_context))
+}
+
+/// [`build_openrouter_request`] for an already rendered `messages` array.
+pub(crate) fn build_openrouter_request_with_messages(
+    config: &OpenRouterConfig,
+    messages: Vec<serde_json::Value>,
 ) -> StreamRequest {
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     let headers = vec![
@@ -202,7 +209,7 @@ fn build_openrouter_request(
 
     let mut body = serde_json::json!({
         "model": config.model,
-        "messages": build_messages(history, graph_context),
+        "messages": messages,
         "max_tokens": config.max_tokens,
         "temperature": config.temperature,
         "stream": true,
@@ -221,101 +228,27 @@ fn build_openrouter_request(
     }
 }
 
-/// Convert an [`LlmProvider`] enum value into a [`StreamRequest`], or `None`
-/// if the variant doesn't have streaming support yet.
+/// The SSE request a streaming chat request's route would send, built through
+/// the same route-resolved provider production dispatch uses. `Ok(None)` for
+/// a provider that does not speak SSE (local engines, Bedrock).
 ///
-/// `max_tokens` / `temperature` come from the caller (the user-configured
-/// `llm_api_config`, with the same fallback the blocking chat path uses).
-/// They are NOT hardcoded here: a hardcode silently discards the user's
-/// configured sampling settings, which the blocking executor honours — see
-/// `commands::api_config_from_runtime_settings` /
-/// `openrouter_config_from_runtime_settings`.
-///
-/// Variants returning `None`: `LocalLlama`, `MistralRs`, `AwsBedrock`.
-/// `LocalLlama` and `MistralRs` are handled by `run_local_llama_stream` /
-/// `run_mistralrs_stream` before this HTTP/SSE request builder is consulted, so
-/// they never reach the `None` arm in practice. Bedrock needs a separate
-/// `ConverseStream` adapter and remains deferred.
+/// `max_tokens` / `temperature` come from the request (the user-configured
+/// `llm_api_config`, with the same fallback the blocking chat path uses), never
+/// a literal.
+#[cfg(test)]
 fn build_request_for_provider(
     request: &StreamChatRequest,
 ) -> Result<Option<StreamRequest>, RuntimeDiagnostic> {
-    check_streaming_http_content_egress(request)?;
-
-    let StreamParams {
-        max_tokens,
-        temperature,
-    } = request.params;
-    Ok(match &request.provider {
-        LlmProvider::Api {
-            endpoint,
-            api_key,
-            model,
-        } => Some(build_api_request(
-            endpoint,
-            api_key,
-            model,
-            &request.history,
-            &request.graph_context,
-            max_tokens,
-            temperature,
-        )),
-        LlmProvider::OpenRouter {
-            api_key,
-            model,
-            base_url,
-            provider_order,
-            include_usage_in_stream,
-            ..
-        } => {
-            let config = OpenRouterConfig {
-                api_key: api_key.clone(),
-                model: model.clone(),
-                base_url: base_url.clone(),
-                provider_order: provider_order.clone(),
-                // From the request, never the shared client cache: the cache
-                // follows the live settings, and by the time this runs it can
-                // be empty or hold another configuration.
-                routing_policy: request.openrouter_routing_policy.clone(),
-                include_usage_in_stream: *include_usage_in_stream,
-                http_referer: DEFAULT_HTTP_REFERER.to_string(),
-                app_title: DEFAULT_APP_TITLE.to_string(),
-                max_tokens,
-                temperature,
-            };
-            Some(build_openrouter_request(
-                &config,
-                &request.history,
-                &request.graph_context,
-            ))
-        }
-        LlmProvider::LocalLlama
-        | LlmProvider::MistralRs { .. }
-        | LlmProvider::AwsBedrock { .. } => None,
-    })
-}
-
-fn streaming_http_provider_policy_name(provider: &LlmProvider) -> Option<&'static str> {
-    match provider {
-        LlmProvider::Api { .. } => Some("llm.api"),
-        LlmProvider::OpenRouter { .. } => Some("llm.openrouter"),
-        LlmProvider::LocalLlama
-        | LlmProvider::MistralRs { .. }
-        | LlmProvider::AwsBedrock { .. } => None,
+    let provider = crate::llm::provider::resolve_stream_provider(request);
+    if !provider.speaks_sse() {
+        return Ok(None);
     }
-}
-
-fn check_streaming_http_content_egress(
-    request: &StreamChatRequest,
-) -> Result<(), RuntimeDiagnostic> {
-    let Some(provider) = streaming_http_provider_policy_name(&request.provider) else {
-        return Ok(());
-    };
-
-    request
-        .content_egress_policy
-        .check_prompt(provider)
-        .and_then(|()| request.content_egress_policy.check_json(provider))
-        .map_err(|_| diagnostic(Code::PolicyBlocked, INFERENCE))
+    let llm_request = provider.chat_request(
+        &request.history,
+        &request.graph_context,
+        crate::llm::provider::stream_sampling(request.params),
+    )?;
+    provider.sse_request(&llm_request).transpose()
 }
 
 #[cfg(test)]
@@ -434,87 +367,40 @@ pub fn stream_chat_with_request(
 
 /// The producer task of [`stream_chat_with_request`]: it sends exactly one
 /// terminal frame, then drops `tx`.
+///
+/// The request's settings snapshot resolves to ONE route-resolved provider
+/// ([`crate::llm::provider::resolve_stream_provider`]); its sealed dispatch
+/// proof is minted from the request's own content policy, so a blocked policy
+/// ends the stream before any request is built. The provider's contract stream
+/// is then forwarded frame by frame. A failed route ends the stream: there is
+/// no second provider to try (ADR-0038).
 async fn run_stream_request(
     request: StreamChatRequest,
     tx: mpsc::Sender<TokenDelta>,
     cancel_for_task: CancellationToken,
 ) {
+    use audio_graph_provider_contract::llm::{LlmStreamEnd, LlmStreamItem, dispatch_stream};
+
     let metadata = request.metadata.clone();
-    if matches!(&request.provider, LlmProvider::LocalLlama) {
-        run_local_llama_stream(request, tx, cancel_for_task, metadata).await;
-        return;
+    let provider = crate::llm::provider::resolve_stream_provider(&request);
+    if provider.speaks_sse() {
+        #[cfg(test)]
+        producer_probe::held(metadata.source.session_id.as_deref());
+        #[cfg(test)]
+        before_request_build_test_point();
     }
-    if matches!(&request.provider, LlmProvider::MistralRs { .. }) {
-        run_mistralrs_stream(request, tx, cancel_for_task, metadata).await;
-        return;
-    }
-
-    // AwsBedrock is a non-SSE provider: it builds an aws_sdk_bedrockruntime
-    // client on demand and drives the ConverseStream event stream into
-    // TokenDelta. Branch before `build_request_for_provider` (it stays in
-    // that builder's `=> None` arm because it does not use the SSE request
-    // shape), mirroring the LocalLlama early-return above.
-    if let LlmProvider::AwsBedrock {
-        region,
-        model_id,
-        credential_source,
-    } = request.provider.clone()
-    {
-        // Honor the same content-egress policy gate the SSE path applies
-        // before any cloud request leaves the machine.
-        if request
-            .content_egress_policy
-            .check_prompt("llm.aws_bedrock")
-            .and_then(|()| request.content_egress_policy.check_json("llm.aws_bedrock"))
-            .is_err()
-        {
-            send_terminal(
-                &tx,
-                StreamTerminalEvent::failure(
-                    crate::llm::bedrock::policy_blocked(),
-                    String::new(),
-                    metadata,
-                ),
-            )
-            .await;
-            return;
-        }
-        let adapter = crate::llm::bedrock::BedrockConverseStreamAdapter::new(
-            region,
-            model_id,
-            credential_source,
-            request.history,
-            request.graph_context,
-            request.params.max_tokens,
-            request.params.temperature,
-        )
-        // Defense-in-depth: thread the same policy into the adapter so the
-        // provider client carries a second egress gate even though the
-        // router-level check above already gated this request.
-        .with_content_egress_policy(request.content_egress_policy);
-        adapter.run(tx, cancel_for_task, metadata).await;
-        return;
-    }
-
-    #[cfg(test)]
-    producer_probe::held(metadata.source.session_id.as_deref());
-    #[cfg(test)]
-    before_request_build_test_point();
-    let stream_request = match build_request_for_provider(&request) {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            send_terminal(
-                &tx,
-                StreamTerminalEvent::failure(
-                    diagnostic(Code::Unsupported, INFERENCE),
-                    String::new(),
-                    metadata,
-                ),
-            )
-            .await;
-            return;
-        }
+    let llm_request = match provider.chat_request(
+        &request.history,
+        &request.graph_context,
+        crate::llm::provider::stream_sampling(request.params),
+    ) {
+        Ok(llm_request) => llm_request,
         Err(diagnostic) => {
+            // Refused before any proof existed: a receipt that moved nothing.
+            crate::llm::provider::record_receipt(&crate::llm::provider::unminted_receipt(
+                &provider.capabilities(),
+                diagnostic.clone(),
+            ));
             send_terminal(
                 &tx,
                 StreamTerminalEvent::failure(diagnostic, String::new(), metadata),
@@ -523,7 +409,70 @@ async fn run_stream_request(
             return;
         }
     };
-    run_sse_stream(stream_request, tx, cancel_for_task, metadata).await;
+    let mut stream =
+        match dispatch_stream(provider.as_ref(), llm_request, cancel_for_task.clone()).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                crate::llm::provider::record_receipt(&error.receipt);
+                let event = if cancel_for_task.is_cancelled() {
+                    StreamTerminalEvent::cancelled(String::new(), metadata)
+                } else {
+                    StreamTerminalEvent::failure(error.diagnostic, String::new(), metadata)
+                };
+                send_terminal(&tx, event).await;
+                return;
+            }
+        };
+    loop {
+        // A receiver dropped while the provider is silent abandons the stream
+        // now, not at the next frame: dropping `stream` drops its in-flight
+        // request and records the abandoned call's one receipt.
+        let next = tokio::select! {
+            biased;
+            () = tx.closed() => return,
+            next = futures_util::StreamExt::next(&mut stream) => next,
+        };
+        let Some(item) = next else {
+            return;
+        };
+        let frame = match item {
+            LlmStreamItem::Delta {
+                content,
+                finish_reason,
+            } => TokenDelta::Delta {
+                content,
+                finish_reason: finish_reason.map(|reason| reason.as_str().to_string()),
+            },
+            LlmStreamItem::Terminal {
+                end,
+                full_text,
+                usage,
+                receipt,
+            } => {
+                crate::llm::provider::record_receipt(&receipt);
+                match end {
+                    LlmStreamEnd::Done { finish_reason } => TokenDelta::Done {
+                        full_text,
+                        usage: usage
+                            .as_ref()
+                            .map(crate::llm::provider::stream_usage_from_report),
+                        finish_reason: finish_reason.as_str().to_string(),
+                    },
+                    LlmStreamEnd::Failed(diagnostic) => TokenDelta::Error {
+                        diagnostic,
+                        full_text,
+                    },
+                    LlmStreamEnd::Cancelled => TokenDelta::Cancelled { full_text },
+                }
+            }
+        };
+        let terminal = !matches!(frame, TokenDelta::Delta { .. });
+        // A dropped receiver abandons the stream, and with it the provider's
+        // in-flight request.
+        if tx.send(frame).await.is_err() || terminal {
+            return;
+        }
+    }
 }
 
 /// Test-only: which streaming producers, by their request id, have ended.
@@ -608,122 +557,29 @@ fn local_usage_from_done(
     })
 }
 
-/// Local llama.cpp streaming adapter.
-///
-/// The persistent-context actor owns the model/context and emits one
-/// [`LlmStreamEvent::Delta`] for each generated non-EOG token piece. Cancellation
-/// is observed by that actor between token decodes; an in-progress llama.cpp
-/// `ctx.decode` call cannot be interrupted through the safe API.
-async fn run_local_llama_stream(
-    request: StreamChatRequest,
-    tx: mpsc::Sender<TokenDelta>,
-    cancel: CancellationToken,
-    metadata: StreamContextMetadata,
-) {
-    if cancel.is_cancelled() {
-        send_terminal(&tx, StreamTerminalEvent::cancelled(String::new(), metadata)).await;
-        return;
-    }
-
-    let Some(local_llama) = request.backend_handles.local_llama.clone() else {
-        // The caller did not pass the engine handle with the request.
-        send_terminal(
-            &tx,
-            StreamTerminalEvent::failure(engine_failure(Code::Internal), String::new(), metadata),
-        )
-        .await;
-        return;
-    };
-
-    let engine = match local_llama.lock() {
-        Ok(guard) => guard.as_ref().cloned().ok_or(engine_not_loaded()),
-        Err(_) => Err(engine_failure(Code::Internal)),
-    };
-
-    let engine = match engine {
-        Ok(engine) => engine,
-        Err(diagnostic) => {
-            send_terminal(
-                &tx,
-                StreamTerminalEvent::failure(diagnostic, String::new(), metadata),
-            )
-            .await;
-            return;
-        }
-    };
-
-    let local_params = LlmChatParams {
-        max_tokens: request.params.max_tokens,
-        temperature: request.params.temperature,
-    };
-    let (event_tx, event_rx) = mpsc::channel(64);
-    if let Err(diagnostic) = engine.stream_chat(
-        request.history,
-        request.graph_context,
-        local_params,
-        cancel.clone(),
-        event_tx,
-    ) {
-        send_terminal(
-            &tx,
-            StreamTerminalEvent::failure(diagnostic, String::new(), metadata),
-        )
-        .await;
-        return;
-    }
-
-    drain_engine_stream_events(event_rx, &tx, metadata).await;
-}
-
-/// mistral.rs (Candle GGUF) streaming adapter — retired backend (#695).
+/// mistral.rs (Candle GGUF) stream producer — retired backend (#695).
 ///
 /// No build can load a mistral.rs engine any more, so in practice this always
-/// reaches the missing-or-unloaded `Error` terminal below. The bridge is kept so
-/// a persisted `MistralRs` selection that slips past the start gates still ends
-/// with exactly one terminal event. Mirrors [`run_local_llama_stream`]: the engine owns the async stream over its
-/// dedicated tokio runtime and emits one [`LlmStreamEvent::Delta`] per streamed
-/// content fragment, then exactly one terminal `Done` / `Cancelled` / `Error`.
-/// This bridge pulls the explicit `mistralrs_engine` backend handle, locks it,
-/// reports a single `Error` for a missing or unloaded engine, and otherwise
-/// drains the engine's `LlmStreamEvent` channel into [`TokenDelta`].
-async fn run_mistralrs_stream(
-    request: StreamChatRequest,
-    tx: mpsc::Sender<TokenDelta>,
+/// reaches the missing-or-unloaded `Error` terminal below. It is kept so a
+/// persisted `MistralRs` selection that slips past the start gates still ends
+/// with exactly one terminal event. The engine is NOT `Clone` and drives its
+/// whole stream synchronously, so the shared handle moves into a blocking
+/// thread that locks it for the generation, exactly as the blocking chat path
+/// does; tokens arrive over the engine's event channel as it generates.
+pub(crate) async fn mistralrs_stream_producer(
+    mistralrs: Arc<std::sync::Mutex<Option<crate::llm::MistralRsEngine>>>,
+    history: Vec<ChatMessage>,
+    graph_context: String,
+    params: LlmChatParams,
     cancel: CancellationToken,
-    metadata: StreamContextMetadata,
+    tx: mpsc::Sender<TokenDelta>,
 ) {
+    let metadata = StreamContextMetadata::default();
     if cancel.is_cancelled() {
         send_terminal(&tx, StreamTerminalEvent::cancelled(String::new(), metadata)).await;
         return;
     }
-
-    let Some(mistralrs) = request.backend_handles.mistralrs_engine.clone() else {
-        // The caller did not pass the engine handle with the request.
-        send_terminal(
-            &tx,
-            StreamTerminalEvent::failure(engine_failure(Code::Internal), String::new(), metadata),
-        )
-        .await;
-        return;
-    };
-
-    let mistralrs_params = LlmChatParams {
-        max_tokens: request.params.max_tokens,
-        temperature: request.params.temperature,
-    };
     let (event_tx, event_rx) = mpsc::channel(64);
-
-    // Unlike the llama actor (whose `stream_chat` returns immediately after
-    // handing the request to its actor thread), the mistral.rs engine is NOT
-    // `Clone` and drives the whole stream synchronously on its own dedicated
-    // tokio runtime via `block_on`. So we move the shared handle into a blocking
-    // thread, lock it there (the lock is held for the generation, exactly as the
-    // blocking chat path does), and call `stream_chat` on the borrowed engine.
-    // Tokens arrive over `event_rx` as it generates; missing/unloaded engine and
-    // request-rejection each surface as a single terminal Error on that channel.
-    let cancel_for_engine = cancel.clone();
-    let history = request.history;
-    let graph_context = request.graph_context;
     let engine_tx = event_tx.clone();
     tokio::task::spawn_blocking(move || {
         let guard = crate::llm::MistralRsEngine::lock_for_inference(&mistralrs);
@@ -734,21 +590,17 @@ async fn run_mistralrs_stream(
             });
             return;
         };
-        if let Err(diagnostic) = engine.stream_chat(
-            history,
-            graph_context,
-            mistralrs_params,
-            cancel_for_engine,
-            engine_tx.clone(),
-        ) {
+        if let Err(diagnostic) =
+            engine.stream_chat(history, graph_context, params, cancel, engine_tx.clone())
+        {
             let _ = engine_tx.blocking_send(LlmStreamEvent::Error {
                 diagnostic,
                 full_text: String::new(),
             });
         }
     });
-    // The drain loop owns the only remaining receiver end; drop our extra sender
-    // clone so the channel closes once the blocking task finishes.
+    // The drain loop owns the only remaining receiver end; drop our extra
+    // sender clone so the channel closes once the blocking task finishes.
     drop(event_tx);
 
     drain_engine_stream_events(event_rx, &tx, metadata).await;
@@ -766,7 +618,7 @@ async fn run_mistralrs_stream(
 ///
 /// The consumer replaces what it showed with the terminal's text, so a failure
 /// that brings no text of its own carries the fragments already forwarded.
-async fn drain_engine_stream_events(
+pub(crate) async fn drain_engine_stream_events(
     mut event_rx: mpsc::Receiver<LlmStreamEvent>,
     tx: &mpsc::Sender<TokenDelta>,
     metadata: StreamContextMetadata,
@@ -846,17 +698,31 @@ async fn drain_engine_stream_events(
 /// All early exits (HTTP non-2xx, network error, malformed JSON, cancel
 /// token tripped) emit exactly one terminal frame, so the consumer side
 /// always sees one terminator regardless of the failure mode.
-async fn run_sse_stream(
+/// The client builder for an SSE request to `url`, from `base`. An IP-literal
+/// loopback endpoint gets the loopback invariant (#698): no proxy and no
+/// redirect. Any other endpoint follows same-origin redirects only.
+pub(crate) fn sse_client_builder(
+    url: &str,
+    base: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    let builder = base.connect_timeout(std::time::Duration::from_secs(10));
+    if crate::settings::endpoint_is_ip_loopback(url) {
+        crate::llm::http_diag::loopback_async_builder(builder)
+    } else {
+        builder.redirect(same_origin_redirects())
+    }
+}
+
+/// `entered_send` is set once the request's send is first polled, and only
+/// then: a stream cancelled or failed before it moved nothing (#773 review).
+pub(crate) async fn run_sse_stream(
     request: StreamRequest,
     tx: mpsc::Sender<TokenDelta>,
     cancel: CancellationToken,
     metadata: StreamContextMetadata,
+    entered_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let client = match reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(same_origin_redirects())
-        .build()
-    {
+    let client = match sse_client_builder(&request.url, reqwest::Client::builder()).build() {
         Ok(c) => c,
         Err(_) => {
             send_terminal(
@@ -881,6 +747,24 @@ async fn run_sse_stream(
         req = req.header(k, v);
     }
 
+    // Build before marking `entered_send` so header/URL build rejections
+    // (for example, an API key with an embedded newline) never report movement.
+    let built = match req.build() {
+        Ok(r) => r,
+        Err(e) => {
+            send_terminal(
+                &tx,
+                StreamTerminalEvent::failure(
+                    HttpFailure::request(&e, INFERENCE).diagnostic,
+                    String::new(),
+                    metadata,
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+
     // Issue the request, racing against cancellation. If the user cancels
     // before the headers come back we abort cleanly with no partial text.
     let resp = tokio::select! {
@@ -892,7 +776,10 @@ async fn run_sse_stream(
             ).await;
             return;
         }
-        result = req.send() => match result {
+        result = async {
+            entered_send.store(true, std::sync::atomic::Ordering::Release);
+            client.execute(built).await
+        } => match result {
             Ok(r) => r,
             Err(e) => {
                 send_terminal(
@@ -1205,7 +1092,9 @@ pub enum ChatStreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::openrouter::{DEFAULT_APP_TITLE, DEFAULT_HTTP_REFERER};
     use crate::llm::openrouter::{OpenRouterDataCollectionPolicy, OpenRouterRoutingPolicy};
+    use crate::settings::LlmProvider;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2643,16 +2532,15 @@ mod tests {
             Some("graph-context:session-1")
         );
         // `build_request_for_provider` still returns `None` for MistralRs — but
-        // NOT because streaming is deferred: MistralRs is dispatched by
-        // `run_mistralrs_stream` via the early-return in
-        // `stream_chat_with_request`, so the HTTP/SSE request builder is never
-        // consulted for it. The `None` here just confirms the local engine path
-        // owns this provider rather than the cloud egress path.
+        // NOT because streaming is deferred: its route's provider streams from
+        // the engine's own token loop and speaks no SSE, so the HTTP/SSE request
+        // builder is never consulted for it. The `None` here just confirms the
+        // local engine path owns this provider rather than the cloud egress path.
         assert!(
             build_request_for_provider(&request)
                 .expect("local engine providers do not require cloud egress")
                 .is_none(),
-            "MistralRs is dispatched to run_mistralrs_stream before the HTTP/SSE builder, so the builder yields None"
+            "MistralRs streams from its engine, not the HTTP/SSE builder, so the builder yields None"
         );
     }
 
@@ -3372,6 +3260,348 @@ mod tests {
         assert!(
             saw_error,
             "truncated Content-Length must surface as a redacted stream read Error"
+        );
+    }
+
+    /// A finished stream records one receipt: the route it ran on, the data
+    /// classes it carried, and the usage its last frame reported. A stream
+    /// reports no cache counts, so they stay unknown.
+    #[tokio::test]
+    async fn a_finished_stream_records_its_receipt_and_usage() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"heron\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3111,\"completion_tokens\":2,\"total_tokens\":3113}}\n\n\
+                    data: [DONE]\n\n";
+        let base = spawn_sse_mock(body).await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            "graph context".to_string(),
+            StreamParams::default(),
+        ));
+        loop {
+            match rx.recv().await.expect("a terminal frame") {
+                TokenDelta::Delta { .. } => {}
+                TokenDelta::Done { .. } => break,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        let receipts =
+            crate::llm::provider::recorded_receipts(|r| r.usage.input_tokens == Some(3111));
+        assert_eq!(receipts.len(), 1, "one stream, one receipt");
+        let receipt = &receipts[0];
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert_eq!(
+            receipt.data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ]
+        );
+        assert_eq!(receipt.usage.output_tokens, Some(2));
+        assert_eq!(receipt.usage.total_tokens, Some(3113));
+        assert_eq!(receipt.usage.cache_read_tokens, None);
+        assert_eq!(receipt.terminal_diagnostic, None);
+    }
+
+    /// #698: a consumer that drops its receiver while deltas are still being
+    /// forwarded abandons the stream before its terminal. The call already
+    /// sent its prompt, so it still records exactly one receipt: sent, with
+    /// the closed `cancelled` diagnostic.
+    ///
+    /// A current-thread runtime runs the producer task on this thread, so the
+    /// capture sees this call's receipts and no other test's.
+    #[tokio::test]
+    async fn a_receiver_dropped_mid_stream_still_records_one_cancelled_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"content\":\"second\"}}]}\n\n\
+                    data: [DONE]\n\n";
+        let (base, _started) = spawn_slow_sse_mock(body).await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            "graph context".to_string(),
+            StreamParams::default(),
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(TokenDelta::Delta { .. })),
+            "the first delta arrives"
+        );
+        assert_eq!(capture.count(), 0, "no terminal yet, no receipt yet");
+        drop(rx);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while capture.count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough for a second receipt, were one ever recorded.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "exactly one receipt: {receipts:?}");
+        let receipt = &receipts[0];
+        assert_eq!(receipt.route_id, "route.openai_compatible");
+        assert_eq!(
+            receipt.data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ],
+            "the prompt was sent"
+        );
+        assert_eq!(
+            receipt
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/cancelled")
+        );
+    }
+
+    /// #698: a stream that runs to its terminal records exactly one receipt,
+    /// the terminal's: the abandoned-stream guard adds none.
+    #[tokio::test]
+    async fn a_finished_stream_records_exactly_one_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let base = spawn_sse_mock(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"heron\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            String::new(),
+            StreamParams::default(),
+        ));
+        while let Some(frame) = rx.recv().await {
+            if !matches!(frame, TokenDelta::Delta { .. }) {
+                break;
+            }
+        }
+        // The producer drops its stream after the terminal.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "{receipts:?}");
+        assert_eq!(receipts[0].terminal_diagnostic, None);
+    }
+
+    /// An SSE server that sends `first` and then stays silent, holding the
+    /// connection open. The returned receiver fires when the client closes
+    /// the connection.
+    async fn spawn_stalling_sse_mock(
+        first: &'static str,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let mut total = String::new();
+                while !total.contains("\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => total.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let chunk = format!("{:x}\r\n{first}\r\n", first.len());
+                if stream.write_all(header.as_bytes()).await.is_err()
+                    || stream.write_all(chunk.as_bytes()).await.is_err()
+                {
+                    return;
+                }
+                // Silent from here on: only the client closing ends this.
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                let _ = closed_tx.send(());
+            }
+        });
+        (format!("http://{}", addr), closed_rx)
+    }
+
+    /// #773 review: a consumer that drops its receiver while the provider is
+    /// silent abandons the stream at once, not at the provider's next frame:
+    /// the request is dropped, and the call records exactly one receipt,
+    /// sent, with the closed `cancelled` diagnostic.
+    #[tokio::test]
+    async fn a_receiver_dropped_while_the_provider_is_silent_records_one_receipt() {
+        let capture = crate::llm::provider::ReceiptCapture::start();
+        let (base, closed) = spawn_stalling_sse_mock(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+        )
+        .await;
+        let (mut rx, _cancel) = stream_chat_for_test(allowed_stream_request(
+            api_provider(base),
+            vec![],
+            "graph context".to_string(),
+            StreamParams::default(),
+        ));
+        assert!(
+            matches!(rx.recv().await, Some(TokenDelta::Delta { .. })),
+            "the first delta arrives"
+        );
+        assert_eq!(capture.count(), 0, "no terminal yet, no receipt yet");
+        drop(rx);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed)
+            .await
+            .expect("the provider connection is closed while the server is silent")
+            .expect("the server saw the close");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while capture.count() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Long enough for a second receipt, were one ever recorded.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let receipts = capture.finish();
+        assert_eq!(receipts.len(), 1, "exactly one receipt: {receipts:?}");
+        assert_eq!(
+            receipts[0].data_classes,
+            vec![
+                audio_graph_provider_contract::DataClass::Prompts,
+                audio_graph_provider_contract::DataClass::GraphContext,
+            ],
+            "the prompt was sent"
+        );
+        assert_eq!(
+            receipts[0]
+                .terminal_diagnostic
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("runtime/cancelled")
+        );
+    }
+
+    /// #773 review: an SSE client for a hostname endpoint takes the
+    /// non-loopback redirect policy, [`same_origin_redirects`]: it follows a
+    /// same-origin 307 with the prompt, and stops at a cross-origin one
+    /// without opening a connection there. The server listens on
+    /// `127.0.0.1` and is addressed as `localhost`, a hostname.
+    #[tokio::test]
+    async fn a_hostname_sse_client_follows_only_same_origin_redirects() {
+        let elsewhere = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let elsewhere_port = elsewhere.local_addr().expect("addr").port();
+        let elsewhere_connections = Arc::new(AtomicUsize::new(0));
+        let counted = elsewhere_connections.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = elsewhere.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let moved = Arc::new(AtomicUsize::new(0));
+        let moved_for_task = moved.clone();
+        // The body the redirected hop carried.
+        let moved_body = Arc::new(std::sync::Mutex::new(None::<String>));
+        let moved_body_for_task = moved_body.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let moved = moved_for_task.clone();
+                let moved_body = moved_body_for_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let mut total = Vec::new();
+                    let head_end = loop {
+                        if let Some(at) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => total.extend_from_slice(&buf[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&total[..head_end]).into_owned();
+                    let declared = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while total.len() < head_end + declared {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => total.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body_end = total.len().min(head_end + declared);
+                    let body = String::from_utf8_lossy(&total[head_end..body_end]).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default();
+                    let response = if path.starts_with("/moved") {
+                        moved.fetch_add(1, Ordering::SeqCst);
+                        *moved_body.lock().expect("moved body") = Some(body);
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if path.starts_with("/cross") {
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\n\
+                             Location: http://127.0.0.1:{elsewhere_port}/chat/completions\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /moved/chat/completions\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://localhost:{port}");
+        let target = format!("{base}/v1/chat/completions");
+        assert!(
+            !crate::settings::endpoint_is_ip_loopback(&target),
+            "a hostname is not an IP-literal loopback"
+        );
+        // No proxy from the environment: the test must reach its own server.
+        let client = sse_client_builder(&target, reqwest::Client::builder().no_proxy())
+            .build()
+            .expect("sse client");
+
+        let same = client
+            .post(&target)
+            .body("prompt")
+            .send()
+            .await
+            .expect("a same-origin redirect is followed");
+        assert_eq!(same.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            moved.load(Ordering::SeqCst),
+            1,
+            "the hop carried the request"
+        );
+        assert_eq!(
+            moved_body.lock().expect("moved body").as_deref(),
+            Some("prompt"),
+            "the redirected POST kept its body"
+        );
+
+        let cross = client
+            .post(format!("{base}/cross/chat/completions"))
+            .body("prompt")
+            .send()
+            .await
+            .expect("the redirect is handed back");
+        assert_eq!(cross.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            elsewhere_connections.load(Ordering::SeqCst),
+            0,
+            "no connection was opened to the other origin"
         );
     }
 }

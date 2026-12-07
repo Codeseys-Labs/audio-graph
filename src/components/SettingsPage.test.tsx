@@ -4263,6 +4263,26 @@ describe("SettingsPage", () => {
     expect(screen.getByPlaceholderText("en-US")).toBeInTheDocument();
   });
 
+  it("seeds the built-in vLLM endpoint as an IP-literal loopback", () => {
+    resetStore();
+    render(<SettingsPage />);
+    goToTab(/language model/i);
+    const endpoint = () =>
+      screen.getByLabelText(/endpoint url/i, { selector: "input" });
+    fireEvent.change(endpoint(), {
+      target: { value: "https://example.invalid/v1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /vLLM local preset/i }));
+    expect(endpoint()).toHaveValue("http://127.0.0.1:8000/v1");
+
+    fireEvent.click(screen.getByRole("radio", { name: /cerebras/i }));
+    expect(endpoint()).toHaveValue("https://api.cerebras.ai/v1");
+    fireEvent.click(
+      screen.getByRole("radio", { name: /OpenAI-compatible LLM/i }),
+    );
+    expect(endpoint()).toHaveValue("http://127.0.0.1:8000/v1");
+  });
+
   it("OpenAI-compatible LLM uses the shared model picker and saves a custom model when no catalog is available", async () => {
     const saveSettings = vi.fn<(settings: AppSettings) => Promise<void>>(
       async () => {},
@@ -4272,7 +4292,7 @@ describe("SettingsPage", () => {
     goToTab(/language model/i);
     // Default state is already llmType === "api", so the fields render.
     expect(
-      screen.getByPlaceholderText("http://localhost:8000/v1"),
+      screen.getByPlaceholderText("http://127.0.0.1:8000/v1"),
     ).toBeInTheDocument();
     const llmGroup = screen
       .getByRole("heading", { name: /LLM Provider/i, level: 3 })

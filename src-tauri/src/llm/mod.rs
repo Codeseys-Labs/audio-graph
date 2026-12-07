@@ -26,6 +26,7 @@ pub(crate) mod http_diag;
 pub mod mistralrs_engine;
 pub mod openrouter;
 pub mod projection_job_log;
+pub(crate) mod provider;
 pub mod route;
 pub mod sse;
 pub mod stream_contract;

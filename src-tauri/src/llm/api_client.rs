@@ -13,7 +13,8 @@ use std::time::Duration;
 use crate::graph::entities::ExtractionResult;
 use crate::llm::admission::{ClientSlot, SendRefused, leave_to_send};
 use crate::llm::http_diag::{
-    HttpFailure, INFERENCE, SchemaRejection, job_client_builder, json_and_body, send_admitted,
+    HttpFailure, INFERENCE, SchemaRejection, job_client_builder, json_and_body,
+    loopback_blocking_builder, send_admitted_with,
 };
 use crate::llm::route::{
     RequestOutputForm, WireOutcome, route_for_api_endpoint, sanitize_model_id,
@@ -258,11 +259,16 @@ pub struct ApiClient {
 impl ApiClient {
     /// Create a new API client with the given configuration.
     pub fn new(config: ApiConfig) -> Self {
-        let client = job_client_builder()
+        let builder = job_client_builder()
             .connect_timeout(API_CONNECT_TIMEOUT)
-            .timeout(API_REQUEST_TIMEOUT)
-            .build()
-            .ok();
+            .timeout(API_REQUEST_TIMEOUT);
+        // A loopback endpoint (#698): no proxy, no redirect.
+        let builder = if crate::settings::endpoint_is_ip_loopback(&config.endpoint) {
+            loopback_blocking_builder(builder)
+        } else {
+            builder
+        };
+        let client = builder.build().ok();
         #[cfg(test)]
         let client = client.filter(|_| !crate::llm::http_diag::client_build::take_failure());
         if client.is_none() {
@@ -303,7 +309,6 @@ impl ApiClient {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn content_egress_policy(&self) -> crate::asr::ProviderContentEgressPolicy {
         self.content_egress_policy
     }
@@ -507,10 +512,12 @@ impl ApiClient {
             .filter(|key| !key.is_empty());
 
         // Leave is asked last before every attempt, a same-origin redirect
-        // hop included, so only the send itself follows the answer.
-        let response = send_admitted(
+        // hop included, so only the send itself follows the answer. A
+        // loopback endpoint follows no redirect at all (#698).
+        let response = send_admitted_with(
             &url,
             API_REQUEST_TIMEOUT,
+            !crate::settings::endpoint_is_ip_loopback(&self.config.endpoint),
             || self.admit_attempt(),
             |url| {
                 let builder = client.post(url).json(&request);
@@ -585,15 +592,18 @@ impl ApiClient {
         context: &str,
     ) -> Result<ExtractionResult, String> {
         self.extract_entities_diagnostic(text, speaker, context)
+            .map(|(result, _)| result)
             .map_err(String::from)
     }
 
+    /// The extraction and the wire outcome of the attempt that answered it,
+    /// so the call's receipt keeps the served model and the usage reported.
     pub(super) fn extract_entities_diagnostic(
         &self,
         text: &str,
         speaker: &str,
         context: &str,
-    ) -> Result<ExtractionResult, HttpFailure> {
+    ) -> Result<(ExtractionResult, WireOutcome), HttpFailure> {
         let system_prompt = crate::ontology::extraction_system_prompt();
 
         // See OpenRouterClient::extract_entities: recent context for reference
@@ -614,13 +624,13 @@ impl ApiClient {
             ("user".to_string(), user_prompt),
         ];
 
-        let raw = if self.prefers_vllm_structured_outputs() {
+        let (raw, _, wire) = if self.prefers_vllm_structured_outputs() {
             let schema = Self::extraction_json_schema()?;
             match self.chat_completion_with_wire_outcome(
                 messages.clone(),
                 RequestOutputForm::VllmStructuredOutputs { schema },
             ) {
-                Ok((raw, _, _)) => raw,
+                Ok(answer) => answer,
                 // A mode downgrade answers a refused request and nothing else.
                 // Resending after any other failure would repeat a timeout's
                 // unknown remote effect, bury a rate limit under the retry, or
@@ -633,17 +643,18 @@ impl ApiClient {
                 // origin that already received this prompt.
                 Err(error) if error.schema_rejection == Some(SchemaRejection::Request) => {
                     log::warn!("vLLM structured output failed; falling back to JSON mode: {error}");
+                    // The refused attempt was sent: it gets its own receipt.
+                    crate::llm::http_diag::wire_attempts::retried(error.diagnostic, error.usage);
                     self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)?
-                        .0
                 }
                 Err(error) => return Err(error),
             }
         } else {
             self.chat_completion_with_wire_outcome(messages, RequestOutputForm::JsonObject)?
-                .0
         };
 
         serde_json::from_str::<ExtractionResult>(&raw)
+            .map(|result| (result, wire))
             .map_err(|_| HttpFailure::new(Code::InvalidResponse, INFERENCE))
     }
 
@@ -697,29 +708,14 @@ impl ApiClient {
 
     /// Like [`chat_with_history`](Self::chat_with_history) but also returns the
     /// backend-reported `total_tokens`. `0` when the provider omits a `usage`
-    /// block (reported, never fabricated). The executor's `chat_api` attempt
-    /// (and Bedrock, which routes through `ApiClient`) uses this.
+    /// block (reported, never fabricated). The executor's chat goes through
+    /// the provider contract instead (`crate::llm::provider`).
     pub fn chat_with_history_with_usage(
         &self,
         messages: &[crate::llm::engine::ChatMessage],
         graph_context: &str,
     ) -> Result<(String, u32), String> {
         self.chat_completion_with_usage(self.history_messages(messages, graph_context), false)
-    }
-
-    /// Like [`chat_with_history_with_usage`](Self::chat_with_history_with_usage)
-    /// but also returns the content-free [`WireOutcome`], so the executor can
-    /// record the normalized terminal status for the dispatched route.
-    pub(crate) fn chat_with_history_with_wire_outcome(
-        &self,
-        messages: &[crate::llm::engine::ChatMessage],
-        graph_context: &str,
-    ) -> Result<(String, u32, WireOutcome), RuntimeDiagnostic> {
-        self.chat_completion_with_wire_outcome(
-            self.history_messages(messages, graph_context),
-            RequestOutputForm::Unconstrained,
-        )
-        .map_err(|failure| failure.diagnostic)
     }
 
     /// Build the `(role, content)` message list for the history chat paths:

@@ -4956,7 +4956,7 @@ async fn collect_chat_reply(
 /// Api/OpenRouter stream provider chunks directly; LocalLlama uses the explicit
 /// backend-handle request path and emits one honest local delta until the local
 /// engine exposes token callbacks; MistralRs is retired (#695) and its bridge
-/// ([`crate::llm::streaming::run_mistralrs_stream`]) only reports the
+/// ([`crate::llm::streaming::mistralrs_stream_producer`]) only reports the
 /// missing-or-unloaded engine terminal;
 /// AwsBedrock drives the `ConverseStream` event stream via the on-demand
 /// `aws_sdk_bedrockruntime` adapter ([`crate::llm::bedrock`]).
@@ -17862,7 +17862,7 @@ mod tests {
             ..crate::settings::AppSettings::default()
         };
         settings.llm_provider = crate::settings::LlmProvider::Api {
-            endpoint: "http://localhost:11434/v1".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
             api_key: String::new(),
             model: "llama3.2".to_string(),
         };
@@ -17874,6 +17874,22 @@ mod tests {
         assert!(
             policy.check_prompt("llm.api").is_ok(),
             "local-only mode should allow loopback OpenAI-compatible LLM endpoints"
+        );
+
+        // #698: a hostname is resolved by the system, so `localhost` is not
+        // treated as loopback and local-only mode refuses it.
+        settings.llm_provider = crate::settings::LlmProvider::Api {
+            endpoint: "http://localhost:11434/v1".to_string(),
+            api_key: String::new(),
+            model: "llama3.2".to_string(),
+        };
+        let hostname_policy = provider_content_egress_policy_from_settings(
+            &settings,
+            settings.llm_provider.requires_cloud_content_transfer(),
+        );
+        assert!(
+            hostname_policy.check_prompt("llm.api").is_err(),
+            "local-only mode refuses a hostname LLM endpoint"
         );
 
         settings.llm_provider = crate::settings::LlmProvider::Api {

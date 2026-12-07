@@ -235,13 +235,52 @@ pub enum LlmProvider {
 }
 ```
 
-**Streaming chat:** all four LLM providers stream token deltas (no longer
-deferred). `Api`/`OpenRouter` stream OpenAI-compatible SSE; `LocalLlama` and
-`MistralRs` use their engines' token loops bridged into `TokenDelta`
-(`run_local_llama_stream` / `run_mistralrs_stream` in `llm/streaming.rs`); and
-`AwsBedrock` drives the native `ConverseStream` event stream via
-`BedrockConverseStreamAdapter` (`llm/bedrock.rs`). `provider_supports_streaming`
-(`commands.rs`) returns `true` for all of them.
+**Streaming chat:** the live LLM providers stream token deltas.
+`Api`/`OpenRouter` stream OpenAI-compatible SSE; `LocalLlama` bridges the
+in-process llama.cpp token loop into `TokenDelta`
+(`drain_engine_stream_events` in `llm/streaming.rs`); and `AwsBedrock` drives
+the native `ConverseStream` event stream via `BedrockConverseStreamAdapter`
+(`llm/bedrock.rs`). Since #698 every route is reached through one
+`provider_contract::llm::LlmProvider` adapter (`llm/provider.rs`), resolved
+from the settings once, for blocking and streaming calls alike.
+
+`MistralRs` is a retired compatibility route (#695), separate from
+`LocalLlama`: the variant still deserializes from saved settings so old
+configurations load, but no build can load its engine. For a persisted
+`MistralRs` selection the public chat commands, `start_streaming_chat` and
+`send_chat_message`, return a command error before any stream opens: the
+ADR-0033 start gate and the provider availability check both refuse the
+selection first. Only a request that reaches `mistralrs_stream_producer`
+directly (past those gates) ends its stream with the terminal not-loaded
+error rather than running inference, and the adapter's blocking calls fail
+with the same closed diagnostic.
+
+The in-process routes (`LocalLlama` and the retired `MistralRs`) render only
+grounded chat into their own chat template, so they report
+`accepts_caller_messages: false` and refuse a caller-rendered `Messages` prompt
+as `unsupported`. A streaming request may only ask for `Unconstrained` output:
+no streaming wire skin carries a schema or JSON mode, so `dispatch_stream`
+refuses any other output form as `unsupported` before the provider sends
+anything. Constrained output stays on the blocking path.
+
+An `Api` endpoint counts as `LoopbackEndpoint` only when its host is an
+IP-literal loopback address (`127.0.0.1`, `[::1]`). Its clients then connect
+with no proxy and follow no redirect. A hostname, `localhost` included, is
+resolved by the system, so it stays behind the cloud content policy and is
+refused as `policy_blocked` in local-only mode. The default Ollama endpoint is
+therefore `http://127.0.0.1:11434/v1`, so a fresh install reaches Ollama in
+local-only mode.
+
+An existing setting saved as `http://localhost:11434/v1` (the default before
+#698) is refused in local-only mode. To keep using a local Ollama without
+enabling cloud transfer, change the LLM endpoint field in Settings from
+`http://localhost:11434/v1` to `http://127.0.0.1:11434/v1` (or
+`http://[::1]:11434/v1` when Ollama listens on IPv6 only) and save. The
+privacy mode stays local-only, and the endpoint is then minted as
+`LoopbackEndpoint`. The app does not rewrite the saved endpoint itself:
+`localhost` is resolved by the system and can point somewhere other than this
+machine, so only the user can confirm that the IP literal names the same
+server.
 
 ### 3. Full Pipeline (Speech + Extraction combined)
 
