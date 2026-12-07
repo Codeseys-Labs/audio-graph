@@ -51,7 +51,11 @@ impl Document<'_> {
                 // All implicit boolean, number and null spellings fit this
                 // alphabet. Quote other text so block-only punctuation cannot
                 // become YAML syntax inside a flow collection.
-                if *style == ScalarStyle::Plain
+                if *style == ScalarStyle::Plain && value.is_empty() && tag.is_none() {
+                    // Untagged empty plain scalars (including anchored ones like `a: &x`)
+                    // represent YAML null, not empty strings.
+                    out.push_str("null");
+                } else if *style == ScalarStyle::Plain
                     && !value.is_empty()
                     && value
                         .bytes()
@@ -173,5 +177,38 @@ mod tests {
     fn explicit_null_rejected_for_skip_serializing_migration_collections() {
         assert!(parse_yaml::<CredentialMigrationState>(Some(b"superseded_keys: null\n")).is_err());
         assert!(parse_yaml::<CredentialMigrationState>(Some(b"version: 1\n")).is_ok());
+    }
+
+    #[test]
+    fn anchored_empty_plain_scalars_keep_null_semantics_while_quoted_stay_empty_strings() {
+        let yaml = b"future: &a\nother: *a\nquoted: &q \"\"\nother_q: *q\n";
+        let preserved = unknown_yaml_entries(Some(yaml), &[]).expect("preserve unknown yaml");
+        assert_eq!(
+            preserved,
+            "future : &a1 null\nother : *a1\nquoted : &a2 \"\"\nother_q : *a2\n"
+        );
+        let doc = Document::parse(&preserved).expect("preserved YAML must parse cleanly");
+        // Verify AST nodes directly: `future` / `other` resolve to plain `null`,
+        // while `quoted` / `other_q` resolve to double-quoted empty strings.
+        let mut by_key = std::collections::BTreeMap::new();
+        let mut i = 1;
+        while i < doc.nodes[0].end {
+            let key = doc.resolve(i).unwrap();
+            let val = doc.resolve(doc.nodes[i].end).unwrap();
+            if let Event::Scalar(k, ..) = &doc.nodes[key].event {
+                by_key.insert(k.to_string(), val);
+            }
+            i = doc.nodes[doc.nodes[i].end].end;
+        }
+        assert!(matches!(
+            doc.nodes[by_key["future"]].event,
+            Event::Scalar(ref s, ScalarStyle::Plain, ..) if s == "null"
+        ));
+        assert_eq!(by_key["other"], by_key["future"]);
+        assert!(matches!(
+            doc.nodes[by_key["quoted"]].event,
+            Event::Scalar(ref s, ScalarStyle::DoubleQuoted, ..) if s.is_empty()
+        ));
+        assert_eq!(by_key["other_q"], by_key["quoted"]);
     }
 }

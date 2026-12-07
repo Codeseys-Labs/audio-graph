@@ -3392,18 +3392,34 @@ mod tests {
         );
         let result = config.open();
         assert!(result.is_err());
-        // Issue #145: same closed `invalid_configuration` diagnostic.
-        assert!(matches!(
-            result.err().expect("invalid configuration"),
-            crate::error::AppError::RuntimeDiagnostic(
-                audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
-                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
-                        code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::InvalidConfiguration,
-                        ..
-                    }
+        let err = result.err().expect("expected vertex config error");
+        if cfg!(feature = "provider-vertex") {
+            // Issue #145: same closed `invalid_configuration` diagnostic.
+            assert!(matches!(
+                err,
+                crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::InvalidConfiguration,
+                            ..
+                        }
+                    )
                 )
-            )
-        ));
+            ));
+        } else {
+            assert!(matches!(
+                err,
+                crate::error::AppError::RuntimeDiagnostic(
+                    audio_graph_ipc_contract::runtime_diagnostic::RuntimeDiagnostic::Runtime(
+                        audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorDiagnostic {
+                            code: audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::Unsupported,
+                            recovery_action: audio_graph_ipc_contract::runtime_diagnostic::RuntimeSafeRecoveryAction::ChooseSupportedProvider,
+                            ..
+                        }
+                    )
+                )
+            ));
+        }
     }
 
     /// The shared local guard the IPC commands also call: blank (including
