@@ -411,6 +411,19 @@ Closing the app from inside the test ends the WebDriver connection before Webdri
 
 After a run, `evidence/summary.json` holds a `result` (`pass`, `fail` or `not_testable`) and the numbers for each check. Re-create it at any time with `bun "$(cygpath -w "$KIT")\\summarize.ts" "$(cygpath -w "$RUN")"`, with `RUN` set as in step 4 of "A full rehearsal, in order" (section 4).
 
+**2026-12-06 — speaker-resolved graph reads (#735):** A materialized node with
+`speaker_origin` displays the current user-confirmed group name only when
+all spans of that origin agree on a group; otherwise it displays its
+anonymous label. Linked active nodes in one confirmed group display as the
+canonical origin's node (the earliest graph-order node if absent); edges
+follow the representative, newly collapsed self-edges disappear, existing
+self-edges remain, and duplicate folded relations keep the first edge id.
+The live saved-graph view refreshes on speaker revisions independent of
+Graph patches, as do reads after Stop, historical review, and session
+export. Resolution is a view: materialized files, patch logs, and reducer
+state retain stored names and bytes. Untied nodes and origin-free older
+graphs are unchanged. See [panel Question A](../reviews/2026-12-06-panel-goal-6-designs.md#question-a-how-does-a-speaker-rename-reach-the-saved-graph-735).
+
 | Check | Passes when |
 |---|---|
 | a. Live transcript, saved | A transcript row appears within 180 s of the Live session state (none fails this check and ends the live phase; `liveFailure` names it, and `audioReachedPipeline` says whether audio got that far). At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |

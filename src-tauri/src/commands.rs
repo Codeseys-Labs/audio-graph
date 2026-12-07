@@ -12609,9 +12609,12 @@ fn gather_projection_lens_state(
     let has_refs = lens == crate::projections::ProjectionKind::Notes
         && history.patches.iter().flat_map(|p| &p.operations).any(|op| matches!(op,
             crate::projections::ProjectionOperation::UpsertNote { speaker_refs, .. } if !speaker_refs.is_empty()));
-    let display_speakers = speakers.as_ref().filter(|_| has_refs).and_then(|rows| {
-        crate::projections::SpeakerTimeline::replay(session_id, rows.iter().cloned()).ok()
-    });
+    let display_speakers = speakers
+        .as_ref()
+        .filter(|_| has_refs || lens == crate::projections::ProjectionKind::Graph)
+        .and_then(|rows| {
+            crate::projections::SpeakerTimeline::replay(session_id, rows.iter().cloned()).ok()
+        });
     let view = rebuild_projection_view(session_id, &history, &transcript, speakers)?;
     Ok((history, view, display_speakers))
 }
@@ -12821,6 +12824,46 @@ pub async fn load_session_graph_artifact_cmd(
     Ok(result)
 }
 
+/// Read the current graph and speaker state without replacing either reducer.
+#[tauri::command]
+pub async fn read_live_graph_view(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> AppResult<Option<crate::projections::MaterializedGraph>> {
+    let lifecycle = state.session_lifecycle.lock().await;
+    if let Some(graph) = live_graph_view_for_state(&state, &session_id) {
+        return Ok(Some(graph));
+    }
+    drop(lifecycle);
+    load_session_graph_artifact_impl(session_id)
+}
+
+fn live_graph_view_for_state(
+    state: &AppState,
+    session_id: &str,
+) -> Option<crate::projections::MaterializedGraph> {
+    if state.current_session_id() != session_id {
+        return None;
+    }
+    let speakers = state
+        .speaker_timeline
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let graph = state
+        .materialized_projection_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .graph
+        .clone();
+    if graph.session_id != session_id || speakers.session_id != session_id {
+        return None;
+    }
+    Some(crate::graph_speakers::resolve_graph_view(
+        graph,
+        Some(&speakers),
+    ))
+}
+
 fn load_session_graph_artifact_impl(
     session_id: String,
 ) -> AppResult<Option<crate::projections::MaterializedGraph>> {
@@ -12862,9 +12905,34 @@ fn load_session_graph_artifact_for_admitted_session(
     let loaded_graph = repository
         .read_materialized_graph_classified(session_id)
         .map_err(|error| lens_read_failed("materialized_graph", error.fault))?;
-    let (history, view, _) =
+    let (history, view, display_speakers) =
         gather_projection_lens_state(session_id, crate::projections::ProjectionKind::Graph)?;
-    let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present);
+    let materialized_graph = choose_materialized_graph(loaded_graph, Some(&view), history.present)
+        .map(|graph| {
+            if !graph.nodes.iter().any(|node| node.speaker_origin.is_some()) {
+                return graph;
+            }
+            let speakers = if history.present {
+                display_speakers
+            } else {
+                let path = crate::user_data::resolve_diarization_events_path(session_id).ok();
+                path.and_then(|path| {
+                    enforce_artifact_ceiling(
+                        &path,
+                        MAX_DIARIZATION_EVENTS_BYTES,
+                        "diarization_events",
+                    )
+                    .ok()?;
+                    let rows = repository
+                        .load_speaker_revision_stream(session_id)
+                        .ok()?
+                        .speaker_history(session_id)
+                        .ok()??;
+                    crate::projections::SpeakerTimeline::replay(session_id, rows).ok()
+                })
+            };
+            crate::graph_speakers::resolve_graph_view(graph, speakers.as_ref())
+        });
     if history.basis_unavailable.is_some() {
         return Ok(materialized_graph);
     }
@@ -13047,7 +13115,18 @@ fn session_export_for_admitted_session(
         repository.load_materialized_graph(session_id)?,
         Some(&view),
         history.present,
-    );
+    )
+    .map(|graph| {
+        if !graph.nodes.iter().any(|node| node.speaker_origin.is_some()) {
+            return graph;
+        }
+        let speakers = crate::projections::SpeakerTimeline::replay(
+            session_id,
+            diarization_events.iter().cloned(),
+        )
+        .ok();
+        crate::graph_speakers::resolve_graph_view(graph, speakers.as_ref())
+    });
 
     let labels = historical_note_labels(session_id, notes.as_ref(), || {
         crate::projections::SpeakerTimeline::replay(session_id, diarization_events.iter().cloned())

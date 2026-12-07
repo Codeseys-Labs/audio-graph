@@ -1,9 +1,17 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { render, renderHook, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAudioGraphStore } from "../store";
 import type { GraphSnapshot, MaterializedGraph } from "../types";
+import { diarizationSpan } from "./reviewTestUtils";
 import { useActiveGraphSnapshot } from "./useActiveGraphSnapshot";
 
 const EMPTY_SNAPSHOT: GraphSnapshot = {
@@ -316,5 +324,161 @@ describe("useActiveGraphSnapshot — no remaining inline duplicates of the fallb
       offenders,
       `found a duplicate inline fallback outside useActiveGraphSnapshot.ts: ${offenders.join(", ")}`,
     ).toEqual([]);
+  });
+});
+
+describe("speaker-resolved live graph", () => {
+  it("refreshes the display on revisions without replacing the patch reducer", async () => {
+    const node = {
+      id: "tied",
+      name: "Stored name",
+      entity_type: "person",
+      confidence: 1,
+      valid_from_ms: 0,
+      updated_by_sequence: 1,
+      updated_at_ms: 0,
+      basis: null,
+      provenance: null,
+      speaker_origin: {
+        provider: "deepgram",
+        timeline_id: "fixture",
+        speaker_id: "1",
+      },
+    };
+    const stored = materializedGraph({ nodes: [node] });
+    const mock = vi.mocked(invoke);
+    mock.mockResolvedValueOnce({
+      ...stored,
+      nodes: [{ ...node, name: "Speaker 1" }],
+    });
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    await waitFor(() =>
+      expect(result.current.snapshot.nodes[0]?.name).toBe("Speaker 1"),
+    );
+    mock.mockResolvedValueOnce({
+      ...stored,
+      nodes: [{ ...node, name: "Name A" }],
+    });
+    act(() =>
+      useAudioGraphStore.setState({
+        diarizationSpanRevisions: [diarizationSpan("fixture", "1", "Name A")],
+      }),
+    );
+    await waitFor(() =>
+      expect(result.current.snapshot.nodes[0]?.name).toBe("Name A"),
+    );
+    expect(useAudioGraphStore.getState().materializedProjectionGraph).toBe(
+      stored,
+    );
+    expect(stored.nodes[0]?.name).toBe("Stored name");
+  });
+  it("keeps surviving view keys across a link and unlink with no patch", async () => {
+    const first = {
+      id: "a",
+      name: "Speaker 1",
+      entity_type: "person",
+      confidence: 1,
+      valid_from_ms: 0,
+      updated_by_sequence: 1,
+      updated_at_ms: 0,
+      basis: null,
+      provenance: null,
+      speaker_origin: {
+        provider: "deepgram",
+        timeline_id: "fixture",
+        speaker_id: "1",
+      },
+    };
+    const second = {
+      ...first,
+      id: "b",
+      name: "Name B",
+      speaker_origin: { ...first.speaker_origin, speaker_id: "2" },
+    };
+    const topic = {
+      ...first,
+      id: "topic",
+      name: "Topic",
+      entity_type: "topic",
+      speaker_origin: undefined,
+    };
+    const edge = {
+      id: "first",
+      source: "a",
+      target: "topic",
+      relation_type: "discusses",
+      weight: 1,
+      confidence: 1,
+      valid_from_ms: 0,
+      updated_by_sequence: 1,
+      updated_at_ms: 0,
+      basis: null,
+      provenance: null,
+    };
+    const stored = materializedGraph({
+      nodes: [first, second, topic],
+      edges: [edge, { ...edge, id: "second", source: "b" }],
+    });
+    const mock = vi.mocked(invoke);
+    mock.mockResolvedValueOnce(stored);
+    useAudioGraphStore.setState({
+      loadedSessionId: null,
+      materializedProjectionGraph: stored,
+      diarizationSpanRevisions: [],
+      graphSnapshot: EMPTY_SNAPSHOT,
+    });
+    const { result } = renderHook(() => useActiveGraphSnapshot());
+    await waitFor(() =>
+      expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
+        "a",
+        "b",
+        "topic",
+      ]),
+    );
+    mock.mockResolvedValueOnce({
+      ...stored,
+      nodes: [second, topic],
+      edges: [{ ...edge, source: "b" }],
+    });
+    act(() =>
+      useAudioGraphStore.setState({
+        diarizationSpanRevisions: [diarizationSpan("fixture", "1", "Name B")],
+      }),
+    );
+    await waitFor(() =>
+      expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
+        "b",
+        "topic",
+      ]),
+    );
+    expect(result.current.snapshot.links.map((e) => e.id)).toEqual(["first"]);
+    mock.mockResolvedValueOnce(stored);
+    act(() =>
+      useAudioGraphStore.setState({
+        diarizationSpanRevisions: [
+          diarizationSpan("fixture", "1", "Speaker 1"),
+        ],
+      }),
+    );
+    await waitFor(() =>
+      expect(result.current.snapshot.nodes.map((n) => n.id)).toEqual([
+        "a",
+        "b",
+        "topic",
+      ]),
+    );
+    expect(result.current.snapshot.links.map((e) => e.id)).toEqual([
+      "first",
+      "second",
+    ]);
+    expect(useAudioGraphStore.getState().materializedProjectionGraph).toBe(
+      stored,
+    );
   });
 });

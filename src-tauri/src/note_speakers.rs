@@ -116,6 +116,44 @@ fn lineage(span: &DiarizationSpanRevision) -> Option<(ClusterRef, ClusterRef)> {
     Some((origin, canonical))
 }
 
+pub(crate) fn origin_cohesion(
+    speakers: &SpeakerTimeline,
+) -> HashMap<ClusterRef, Option<ClusterRef>> {
+    let mut cohesion: HashMap<ClusterRef, Option<ClusterRef>> = HashMap::new();
+    for span in &speakers.latest_spans {
+        if let Some((origin, canonical)) = lineage(span) {
+            cohesion
+                .entry(origin)
+                .and_modify(|held| {
+                    if held.as_ref() != Some(&canonical) {
+                        *held = None;
+                    }
+                })
+                .or_insert(Some(canonical));
+        }
+    }
+    cohesion
+}
+
+pub(crate) enum ConfirmedNameError {
+    Unconfirmed,
+    BadLabel,
+}
+
+pub(crate) fn confirmed_name<'a>(
+    identity: Option<&crate::identity::SpeakerIdentityStamp>,
+    label: Option<&'a str>,
+) -> Result<&'a str, ConfirmedNameError> {
+    if !identity.is_some_and(|s| s.state == BindingState::UserConfirmed && s.person_ref.is_some()) {
+        return Err(ConfirmedNameError::Unconfirmed);
+    }
+    let name = label.unwrap_or_default().trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(ConfirmedNameError::BadLabel);
+    }
+    Ok(name)
+}
+
 pub fn resolve_note_speaker_labels<'a>(
     anchors: impl IntoIterator<Item = &'a NoteSpeakerAnchor>,
     speakers: &SpeakerTimeline,
@@ -131,20 +169,8 @@ pub fn resolve_note_speaker_labels<'a>(
     }
     let winners = crate::timeline::speaker_attribution_index(speakers);
     stats.spans_visited = speakers.latest_spans.len() as u32;
-    let mut cohesion: HashMap<ClusterRef, Option<ClusterRef>> = HashMap::new();
-    for span in &speakers.latest_spans {
-        stats.spans_visited += 1;
-        if let Some((origin, canonical)) = lineage(span) {
-            cohesion
-                .entry(origin)
-                .and_modify(|held| {
-                    if held.as_ref() != Some(&canonical) {
-                        *held = None;
-                    }
-                })
-                .or_insert(Some(canonical));
-        }
-    }
+    let cohesion = origin_cohesion(speakers);
+    stats.spans_visited += speakers.latest_spans.len() as u32;
     for a in anchors {
         stats.anchors_resolved += 1;
         let Some(w) = crate::timeline::resolve_speaker(
@@ -164,19 +190,17 @@ pub fn resolve_note_speaker_labels<'a>(
             stats.divided += 1;
             continue;
         }
-        if !w
-            .identity
-            .as_ref()
-            .is_some_and(|s| s.state == BindingState::UserConfirmed && s.person_ref.is_some())
-        {
-            stats.unconfirmed += 1;
-            continue;
-        }
-        let name = w.speaker_label.as_deref().unwrap_or_default().trim();
-        if name.is_empty() || name.chars().any(char::is_control) {
-            stats.bad_label += 1;
-            continue;
-        }
+        let name = match confirmed_name(w.identity.as_ref(), w.speaker_label.as_deref()) {
+            Ok(name) => name,
+            Err(ConfirmedNameError::Unconfirmed) => {
+                stats.unconfirmed += 1;
+                continue;
+            }
+            Err(ConfirmedNameError::BadLabel) => {
+                stats.bad_label += 1;
+                continue;
+            }
+        };
         result.labels.insert(a.key(), name.to_owned());
         stats.resolved += 1;
     }
