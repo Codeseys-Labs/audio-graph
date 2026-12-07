@@ -408,6 +408,241 @@ fn interrupted_directory_swap_recovers_the_old_install_under_exclusive_claim() {
     assert_eq!(fs::read(target.join("old")).unwrap(), DATA);
 }
 
+fn write_bundle(dir: &Path, files: &[(&str, &[u8])]) {
+    for &(name, bytes) in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+#[test]
+fn restart_discovery_restores_the_local_name_before_considering_roaming() {
+    let store = Store::new();
+    let root = &store.0;
+    #[cfg(windows)]
+    let local = crate::storage_roots::test_root::process_root()
+        .join("local-data")
+        .join(root.file_name().unwrap())
+        .join("models");
+    #[cfg(not(windows))]
+    let local = root.join("models");
+    let name = "fixture";
+    assert_eq!(
+        crate::storage_roots::model_path(&local, name),
+        local.join(name)
+    );
+    assert!(!local.exists(), "a fresh lookup created the store");
+    #[cfg(windows)]
+    let roaming = crate::storage_roots::legacy_models_root(&local).unwrap();
+    #[cfg(windows)]
+    {
+        write_bundle(&roaming.join(name), &[("weights", b"roaming")]);
+        assert_eq!(
+            crate::storage_roots::model_path(&local, name),
+            roaming.join(name)
+        );
+        assert!(
+            !local.exists(),
+            "a roaming-only lookup created the local store"
+        );
+    }
+    let target = local.join(name);
+    write_bundle(&target, &[("weights", b"local")]);
+    let claim = Workspace::claim(&local, name).unwrap();
+    let workspace = local.join(".fixture.transfer");
+    write_bundle(&workspace.join("ready"), &[("weights", b"new")]);
+    fs::rename(&target, workspace.join("previous")).unwrap();
+    drop(claim); // Process exit releases the OS lock at this disk state.
+
+    let resolved = crate::storage_roots::model_path(&local, name);
+    assert_eq!(resolved, target);
+    assert_eq!(fs::read(resolved.join("weights")).unwrap(), b"local");
+    assert_eq!(fs::read(workspace.join("ready/weights")).unwrap(), b"new");
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            fs::read(roaming.join("fixture/weights")).unwrap(),
+            b"roaming"
+        );
+        fs::remove_dir_all(roaming.parent().unwrap()).unwrap();
+        fs::remove_dir_all(local.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn restart_discovery_does_not_roll_back_an_active_publisher() {
+    let store = Store::new();
+    let root = store.0.clone();
+    let target = root.join("fixture");
+    write_bundle(&target, &[("weights", b"old")]);
+    let claim = Workspace::claim(&root, "fixture").unwrap();
+    let workspace = root.join(".fixture.transfer");
+    let stage = workspace.join("ready");
+    write_bundle(&stage, &[("weights", b"new")]);
+    fs::rename(&target, workspace.join("previous")).unwrap();
+
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        let path = crate::storage_roots::model_path(&root, "fixture");
+        send.send(fs::read(path.join("weights"))).unwrap();
+    });
+    waiting.recv().unwrap();
+    let early = receive.recv_timeout(Duration::from_millis(100)).ok();
+    assert!(
+        !target.exists(),
+        "lookup moved the active publisher's backup"
+    );
+    fs::rename(stage, &target).unwrap();
+    drop(claim);
+    let observed = early.unwrap_or_else(|| receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    reader.join().unwrap();
+    assert_eq!(observed.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn restart_reuses_staged_components_and_verified_parts_offline() {
+    let names = &["a", "sub/b"];
+    let mut def = bare("offline");
+    def.component_required_files = Some(names);
+    let pins = Manifest {
+        files: BTreeMap::from([("a".into(), pin(b"new-a")), ("sub/b".into(), pin(b"new-b"))]),
+        ..Default::default()
+    };
+    for all_staged in [false, true] {
+        let store = Store::new();
+        let root = &store.0;
+        let target = root.join("fixture");
+        write_bundle(&target, &[("old", b"old")]);
+        let claim = Workspace::claim(root, "fixture").unwrap();
+        let workspace = root.join(".fixture.transfer");
+        let stage = workspace.join("ready");
+        write_bundle(
+            &stage,
+            &[("a", b"new-a"), ("unexpected", b"do not publish")],
+        );
+        if all_staged {
+            write_bundle(&stage, &[("sub/b", b"new-b")]);
+            fs::rename(&target, workspace.join("previous")).unwrap();
+        } else {
+            fs::write(
+                workspace.join(format!("1-{}.part", pin(b"new-b").sha256)),
+                b"new-b",
+            )
+            .unwrap();
+        }
+        drop(claim);
+        install(&def, &pins, root, |_| {}).await.unwrap();
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"new-a");
+        assert_eq!(fs::read(target.join("sub/b")).unwrap(), b"new-b");
+        assert!(!target.join("unexpected").exists());
+        assert!(!Workspace::has_partial(root, "fixture"));
+    }
+}
+
+#[tokio::test]
+async fn restart_rechecks_staged_hashes_before_replacing_the_old_model() {
+    let store = Store::new();
+    let root = &store.0;
+    let mut def = bare("offline");
+    def.component_required_files = Some(&["a", "b"]);
+    let pins = Manifest {
+        files: BTreeMap::from([("a".into(), pin(b"new-a")), ("b".into(), pin(b"new-b"))]),
+        ..Default::default()
+    };
+    let target = root.join("fixture");
+    write_bundle(&target, &[("old", b"old")]);
+    let claim = Workspace::claim(root, "fixture").unwrap();
+    let workspace = root.join(".fixture.transfer");
+    write_bundle(
+        &workspace.join("ready"),
+        &[("a", b"new-a"), ("b", b"WRONG")],
+    );
+    fs::rename(&target, workspace.join("previous")).unwrap();
+    drop(claim);
+    assert!(install(&def, &pins, root, |_| {}).await.is_err());
+    assert_eq!(fs::read(target.join("old")).unwrap(), b"old");
+    // The verified component survived the failed retry; only b needs a response.
+    let (url, server) = serve(vec![reply(None, "200 OK", b"new-b")]).await;
+    def.url = &url;
+    install(&def, &pins, root, |_| {}).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"new-a");
+    assert_eq!(fs::read(target.join("b")).unwrap(), b"new-b");
+}
+
+#[tokio::test]
+async fn restart_publishes_a_complete_archive_stage_without_fetch_or_expansion() {
+    let store = Store::new();
+    let root = &store.0;
+    let mut def = bare("offline");
+    def.archive_required_files = Some(&["weights.onnx"]);
+    let pins = Manifest {
+        payload: Some(pin(&archive())),
+        files: BTreeMap::from([("weights.onnx".into(), pin(DATA))]),
+    };
+    let claim = Workspace::claim(root, "fixture").unwrap();
+    let stage = root.join(".fixture.transfer/ready");
+    write_bundle(&stage, &[("weights.onnx", DATA)]);
+    drop(claim);
+    install(&def, &pins, root, |_| {}).await.unwrap();
+    assert_eq!(fs::read(root.join("fixture/weights.onnx")).unwrap(), DATA);
+}
+
+#[test]
+fn restart_discard_removes_a_stage_only_download_under_the_filename_claim() {
+    let store = Store::new();
+    let root = &store.0;
+    let claim = Workspace::claim(root, "fixture").unwrap();
+    let stage = root.join(".fixture.transfer/ready");
+    write_bundle(&stage, &[("a", b"staged")]);
+    assert!(Workspace::has_partial(root, "fixture"));
+    assert!(Workspace::claim(root, "fixture").is_err());
+    drop(claim);
+    let next = Workspace::claim(root, "fixture").unwrap();
+    assert!(next.discard_partials().unwrap());
+    assert!(!stage.exists());
+    assert!(!Workspace::has_partial(root, "fixture"));
+    assert!(root.join(".fixture.transfer/lock").is_file());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn restart_after_windows_denies_publication_preserves_both_installations() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ};
+    let store = Store::new();
+    let root = &store.0;
+    let (url, server) = serve(vec![reply(None, "200 OK", DATA)]).await;
+    let mut def = bare(&url);
+    def.component_required_files = Some(&["a"]);
+    let pins = Manifest {
+        files: BTreeMap::from([("a".into(), pin(DATA))]),
+        ..Default::default()
+    };
+    let target = root.join("fixture");
+    write_bundle(&target, &[("a", b"old")]);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&target)
+        .unwrap();
+    assert!(install(&def, &pins, root, |_| {}).await.is_err());
+    server.await.unwrap();
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"old");
+    assert_eq!(
+        fs::read(root.join(".fixture.transfer/ready/a")).unwrap(),
+        DATA
+    );
+    drop(held);
+    def.url = "offline";
+    install(&def, &pins, root, |_| {}).await.unwrap();
+    assert_eq!(fs::read(target.join("a")).unwrap(), DATA);
+}
+
 #[test]
 fn each_compiled_catalog_entry_has_complete_integrity_metadata() {
     for def in MODELS {
