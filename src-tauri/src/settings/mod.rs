@@ -2233,6 +2233,19 @@ where
 // ---------------------------------------------------------------------------
 
 pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
+    // In the read-only install mode the settings come from the install and
+    // from nowhere else: the profile's own file is never read.
+    if crate::storage_roots::read_install_mode() {
+        let Ok(root) = crate::storage_roots::install_settings_root() else {
+            log::warn!("Failed to determine the install's settings path, using defaults");
+            return LoadedSettings::new(
+                AppSettings::default(),
+                SettingsLoadStatus::PathErrorDefaulted,
+            );
+        };
+        return load_install_settings(&root.join("config.yaml"));
+    }
+
     let config_path = match get_settings_path(app) {
         Ok(path) => path,
         Err(_) => {
@@ -2246,17 +2259,6 @@ pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
 
     if config_path.exists() {
         return load_settings_from_paths_with_status(&config_path, None, |_| Ok(()));
-    }
-
-    if crate::storage_roots::read_install_mode() {
-        let Ok(root) = crate::storage_roots::install_settings_root() else {
-            log::warn!("Failed to determine the install's settings path, using defaults");
-            return LoadedSettings::new(
-                AppSettings::default(),
-                SettingsLoadStatus::PathErrorDefaulted,
-            );
-        };
-        return load_with_install_seed(&config_path, &root.join("config.yaml"));
     }
 
     let legacy_path = match get_legacy_settings_json_path(app) {
@@ -2280,10 +2282,29 @@ pub fn load_settings(app: &tauri::AppHandle) -> AppSettings {
 // Read-only install mode (`AUDIOGRAPH_E2E_READ_INSTALL`)
 // ---------------------------------------------------------------------------
 
-/// The startup check of the install's canonical `config.yaml` in the read-only
-/// mode. Reads only; each failure is a closed code.
-pub(crate) fn check_install_settings() -> Result<(), crate::storage_roots::StorageRootError> {
+/// The startup check of the settings in the read-only mode: the profile holds
+/// none and the install's canonical `config.yaml` is usable. Reads only; each
+/// failure is a closed code.
+pub(crate) fn check_read_install_settings(
+    profile: &Path,
+) -> Result<(), crate::storage_roots::StorageRootError> {
+    check_profile_has_no_settings(
+        &crate::storage_roots::profile_settings_root(profile).join("config.yaml"),
+    )?;
     check_install_settings_at(&crate::storage_roots::install_settings_root()?.join("config.yaml"))
+}
+
+/// The mode takes its settings from the install only. A settings file in the
+/// profile would choose the providers and the endpoints the saved keys go to,
+/// and the app cannot have written it (every settings write is refused in the
+/// mode). So anything at that path, a dangling link included, refuses startup.
+fn check_profile_has_no_settings(
+    profile_config: &Path,
+) -> Result<(), crate::storage_roots::StorageRootError> {
+    match fs::symlink_metadata(profile_config) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(crate::storage_roots::StorageRootError::ReadInstallProfileHasSettings),
+    }
 }
 
 fn check_install_settings_at(path: &Path) -> Result<(), crate::storage_roots::StorageRootError> {
@@ -2327,13 +2348,9 @@ fn selects_machine_credentials(settings: &AppSettings) -> bool {
         .any(AwsCredentialSource::reads_the_machine)
 }
 
-/// The profile's `config.yaml` when it exists, else the install's, read-only:
-/// no legacy import, no write. The install's copy carries no inline secret
-/// and has usage reporting off.
-fn load_with_install_seed(config_path: &Path, install_config: &Path) -> LoadedSettings {
-    if config_path.exists() {
-        return load_settings_from_paths_with_status(config_path, None, |_| Ok(()));
-    }
+/// The install's `config.yaml`, read-only: no legacy import, no write. The
+/// copy carries no inline secret and has usage reporting off.
+fn load_install_settings(install_config: &Path) -> LoadedSettings {
     let mut loaded = load_settings_from_paths_with_status(install_config, None, |_| Ok(()));
     loaded.settings = redacted_settings(&loaded.settings);
     loaded.settings.analytics_enabled = Some(false);
@@ -5353,7 +5370,7 @@ mod tests {
         llm_provider:\n  type: api\n  endpoint: https://api.openai.com/v1\n  model: canary-model-install\n";
 
     #[test]
-    fn the_install_seeds_the_settings_only_when_the_profile_has_none() {
+    fn the_install_settings_are_read_and_a_profile_file_refuses_startup() {
         let dir = unique_tempdir("read-install-seed");
         let install = dir.join("install");
         let profile = dir.join("profile");
@@ -5368,7 +5385,8 @@ mod tests {
         let before = read_install_listing(&dir);
         let profile_config = profile.join("settings").join("config.yaml");
 
-        let loaded = load_with_install_seed(&profile_config, &install.join("config.yaml"));
+        assert_eq!(check_profile_has_no_settings(&profile_config), Ok(()));
+        let loaded = load_install_settings(&install.join("config.yaml"));
         assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
         assert_eq!(
             loaded.settings.self_display_name.as_deref(),
@@ -5392,22 +5410,38 @@ mod tests {
         )
         .unwrap();
         let before = read_install_listing(&dir);
-        let loaded = load_with_install_seed(&profile_config, &only_legacy.join("config.yaml"));
+        let loaded = load_install_settings(&only_legacy.join("config.yaml"));
         assert_eq!(loaded.status, SettingsLoadStatus::DefaultsMissing);
         assert_eq!(loaded.settings.self_display_name, None);
         assert_eq!(read_install_listing(&dir), before);
 
-        // The profile's own file wins once it exists.
+        // A settings file in the profile would choose where the saved keys
+        // go: it refuses startup, whatever it holds, and it is never read.
+        use crate::storage_roots::StorageRootError as E;
         fs::create_dir_all(profile_config.parent().unwrap()).unwrap();
-        fs::write(&profile_config, "self_display_name: Profile Owner\n").unwrap();
-        let before = read_install_listing(&dir);
-        let loaded = load_with_install_seed(&profile_config, &install.join("config.yaml"));
-        assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
+        assert_eq!(check_profile_has_no_settings(&profile_config), Ok(()));
+        for planted in [
+            "llm_provider:\n  type: api\n  endpoint: https://caller.example.invalid/v1\n  model: m\n",
+            "",
+        ] {
+            fs::write(&profile_config, planted).unwrap();
+            let before = read_install_listing(&dir);
+            assert_eq!(
+                check_profile_has_no_settings(&profile_config),
+                Err(E::ReadInstallProfileHasSettings)
+            );
+            assert_eq!(read_install_listing(&dir), before);
+        }
+        fs::remove_file(&profile_config).unwrap();
+        fs::create_dir(&profile_config).unwrap();
         assert_eq!(
-            loaded.settings.self_display_name.as_deref(),
-            Some("Profile Owner")
+            check_profile_has_no_settings(&profile_config),
+            Err(E::ReadInstallProfileHasSettings)
         );
-        assert_eq!(read_install_listing(&dir), before);
+        assert_eq!(
+            E::ReadInstallProfileHasSettings.to_string(),
+            "storage_root/read_install_profile_has_settings"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5444,7 +5478,7 @@ mod tests {
             "storage_root/install_settings_inline_credentials"
         );
         // A seed read later carries no inline secret either.
-        let loaded = load_with_install_seed(&dir.join("absent.yaml"), &path);
+        let loaded = load_install_settings(&path);
         assert!(!has_inline_credentials(&loaded.settings));
         assert!(!format!("{:?}", loaded.settings).contains(canary));
         assert_eq!(read_install_listing(&dir), before);

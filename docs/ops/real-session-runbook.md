@@ -16,7 +16,7 @@ The run drives the real compiled app through its own UI with the embedded Webdri
 
 The app runs in an isolated per-run profile (`AUDIOGRAPH_PROFILE_DIR=<run>\profile`) with the explicit read-only install switch (`AUDIOGRAPH_E2E_READ_INSTALL=read-only`). The switch is accepted only by an end-to-end (`wdio-e2e`) build with a valid profile and never in CI (`CI` or `GITHUB_ACTIONS`). While the mode is on:
 
-1. **What the app reads from the install, and how.** Through its own code, the app reads the desktop install's canonical `config.yaml` (under identifier `com.rsac.audiograph`) when the profile has none, with usage reporting off in the copy it uses; it never reads legacy `settings.json` and refuses to start if `config.yaml` is missing, unreadable or carries inline credentials. For provider keys, a separate read-only reader performs one OS keychain read per allowed key under the install's service name and reads `credentials-state.yaml` for deletion marks (without creating its folder); `credentials.yaml` is never opened, so a key kept only there reads as missing. Nothing is copied into the profile and nothing is written to the install or the keychain.
+1. **What the app reads from the install, and how.** Through its own code, the app reads the desktop install's canonical `config.yaml` (under identifier `com.rsac.audiograph`), with usage reporting off in the copy it uses; it never reads legacy `settings.json` and refuses to start if `config.yaml` is missing, unreadable or carries inline credentials. The run's profile must hold no settings file of its own: the app refuses to start if `<run>\profile\settings\config.yaml` exists, and never reads it. For provider keys, a separate read-only reader performs one OS keychain read per allowed key under the install's service name and reads `credentials-state.yaml` for deletion marks (without creating its folder); `credentials.yaml` is never opened, so a key kept only there reads as missing. Nothing is copied into the profile and nothing is written to the install or the keychain.
 2. **What is refused while the mode is on.** Every credential save, set or delete is refused with a closed code before any store is called; `save_settings_cmd` is refused with a closed code; and any command that takes an endpoint or base URL from its caller refuses to fall back to a saved key.
 3. **What the driver still never does.** The driver calls no settings or credential command and never opens Settings. It reads the planned-route chip after the app's own startup probe settles, and stops before playback with `failure_reason: "providers_not_ready"` if the strip still reads `planned: not configured`.
 4. **What the kit checks afterwards.** Before the first launch and after the last process has gone, `run.sh` runs `scripts/real-folder-fingerprint.py` from the checkout (entry metadata only; no file contents, no path printed) and records `config_files_unchanged` (`true`, `false` or `"unavailable"`) and `config_files_changed_group` (`"none"`, the changed group name(s) or `"unavailable"`) in `evidence/run.json`. With the read-only mode nothing in the real folders may change, so `config_files_unchanged: true` is required on every machine and anything else fails acceptance. `run.sh` also checks that `<run>\profile\credentials` is absent or empty by listing count only (`profile_credentials_empty: true`, never opening any file) and fails acceptance on `false`. The real session root `~\.audiograph` is also checked with the metadata fingerprint in `e2e/dataRoot.ts` (`real_root_unchanged`).
@@ -220,13 +220,14 @@ Read `audioReachedPipeline` (section 7) to see whether audio reached the app.
 
 #### How a failed live phase ends
 
-`providers_not_ready`, `player_exited_early`, `player_spawn_failed`, `player_not_advancing`,
-`player_stalled` and `no_first_transcript` all take the same path: the driver
+`provider_probe_timeout`, `providers_not_ready`, `player_exited_early`, `player_spawn_failed`,
+`player_not_advancing`, `player_stalled` and `no_first_transcript` all take the same path: the driver
 records a `failure` row with the closed reason, stops the player, clicks Stop if
 Start was clicked and Stop was not, waits for an idle Ready, closes the app and
-records the close. For `providers_not_ready` (when the strip still reads
-`planned: not configured` after the app's startup probe settles), the driver
-stops before starting the player, and `run.json` records `providers_not_ready`
+records the close. For `provider_probe_timeout` (the app's startup probe did not
+settle within 30 s, so the strip says nothing yet) and for `providers_not_ready`
+(the strip still reads `planned: not configured` after the probe settled), the driver
+stops before starting the player, and `run.json` records the reason
 in both `failure_reason` and `live_failure`. The live phase writes no `done` record, so the relaunch phase
 does not run; the live log is still scanned and `run.json` and `summary.json`
 are still written. `run.json` holds the reason in `live_failure`, the player
@@ -385,7 +386,7 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 
 **Live phase**
 
-1. Waits for the shell and for the app's startup probe (`data-onboarding-probe`) to settle; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
+1. Waits for the shell and, up to 30 s, for the app's startup probe (`data-onboarding-probe`) to settle; a probe still pending after that records `failure` with `provider_probe_timeout` and aborts before the route is read; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. If the strip still reads `planned: not configured` (for example when a required key is absent from the OS keychain in read-only install mode), records `failure` with `providers_not_ready` and aborts before selecting audio sources or starting the player.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
 4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`). `firstTranscript.msFromStart` counts from the Start click and `msFromLive` from the moment the strip read Live session.
@@ -632,8 +633,9 @@ Left on the machine by design: the run directory (`profile\` with the data root 
 
 ### Troubleshooting
 
-- **The app exits at startup before the embedded WebDriver is ready.** Read `startup_code` in `evidence/run.json`. It holds the single closed `storage_root/<code_name>` code printed on stderr (for example `storage_root/profile_dir_required`, `storage_root/read_install_requires_e2e_build`, `storage_root/read_install_invalid`, `storage_root/read_install_in_ci`, `storage_root/install_settings_missing`, `storage_root/install_settings_unreadable`, `storage_root/install_settings_inline_credentials` or `storage_root/install_settings_machine_credentials`), or `"unknown"` if stderr held something else. No other stderr text is copied into `run.json` or `summary.json`.
+- **The app exits at startup before the embedded WebDriver is ready.** Read `startup_code` in `evidence/run.json`. It holds the single closed `storage_root/<code_name>` code printed on stderr (for example `storage_root/profile_dir_required`, `storage_root/read_install_requires_e2e_build`, `storage_root/read_install_invalid`, `storage_root/read_install_in_ci`, `storage_root/install_settings_missing`, `storage_root/install_settings_unreadable`, `storage_root/install_settings_inline_credentials`, `storage_root/install_settings_machine_credentials` or `storage_root/read_install_profile_has_settings`), or `"unknown"` if stderr held something else. No other stderr text is copied into `run.json` or `summary.json`.
 - **`startup_code` is `storage_root/install_settings_machine_credentials`.** The install's settings select AWS Transcribe or AWS Bedrock with the default credential chain or a named AWS profile. Those credentials belong to the machine, not to the app's store, and read-only install mode does not use them. Choose access keys for that provider in the desktop app's Settings and save them there, or select another provider, then re-run `smoke`.
+- **`failure_reason: "provider_probe_timeout"` before playback starts.** The app's startup probe was still pending 30 s after the shell appeared, so the planned-route chip was not read. It says nothing about which keys exist. In read-only install mode the probe reads the OS keychain; a keychain that prompts, or is slow to answer the end-to-end binary, shows up here. Re-run `smoke` once; if it repeats, report the reason as it is.
 - **`failure_reason: "providers_not_ready"` before playback starts.** The planned-route chip stayed `planned: not configured` after the app's startup probe settled. In read-only install mode the app reads keys only from the OS keychain (honoring deletion marks in `credentials-state.yaml`) and never opens `credentials.yaml`. Save any missing key once in the desktop app's Settings so it is stored in the OS keychain, then re-run `smoke`.
 - **`config_files_unchanged` is `false` or `"unavailable"`.** Read `config_files_changed_group` in `evidence/run.json`. A group name (`session data`, `credentials and logs`, `settings`, `models`, `local app data` or `test identifiers`) says which real storage group changed across the run; `"unavailable"` means the before/after metadata comparison could not run and does not count as unchanged.
 - **`profile_credentials_empty` is `false`.** An entry appeared in `<run>\profile\credentials\` during the run, which is forbidden while read-only install mode is active.
@@ -991,8 +993,8 @@ cleanup() {
           ({kind, result, exitCode, signal, early, specific, condition, retired, attempt, frames, ended}));
       // The closed reason that failed the live phase, a player one or not.
       run.live_failure = metrics.find(r => r.phase === "live" && r.kind === "failure")?.condition ?? null;
-      if (run.failure_reason === "none" && run.live_failure === "providers_not_ready") {
-        run.failure_reason = "providers_not_ready";
+      if (run.failure_reason === "none" && ["providers_not_ready", "provider_probe_timeout"].includes(run.live_failure)) {
+        run.failure_reason = run.live_failure;
       }
       // If a launch exited before the embedded WebDriver was ready, read the single
       // closed storage_root/* code from captured backend stderr; copy no other text.
@@ -2547,11 +2549,12 @@ async function waitFor(pred: () => Promise<boolean>, timeoutMs: number, stepMs =
   return null;
 }
 
-async function shellReady(): Promise<void> {
+// Resolves to whether the app's startup probe settled within its wait.
+async function shellReady(): Promise<boolean> {
   await $("#workspace-tab-capture").waitForDisplayed({ timeout: 90000 });
   // Wait for the app's startup credential/settings probe to settle so the
   // planned-route chip reflects saved keys rather than the empty initial state.
-  await waitFor(
+  const settledMs = await waitFor(
     async () => Boolean(await browser.execute(() => !document.querySelector('[data-onboarding-probe="pending"]'))),
     30000,
     250,
@@ -2560,6 +2563,7 @@ async function shellReady(): Promise<void> {
   // The `wide` tier (>= 1280 px) pins the Speaker identity panel.
   await browser.setWindowSize(1680, 1050).catch(() => record("note", { setWindowSize: "failed" }));
   await installToastObserver();
+  return settledMs !== null;
 }
 
 // ── Phase: live ─────────────────────────────────────────────────────────────
@@ -3263,7 +3267,12 @@ describe(`real session (${PHASE})`, () => {
       const NAME_AT_MIN = Number(required("RS_NAME_AT_MIN"));
       const SAMPLE_S = Number(required("RS_SAMPLE_S"));
       const FORCE_RECONNECT_AT_MIN = Number(required("RS_FORCE_RECONNECT_AT_MIN"));
-      await shellReady();
+      if (!(await shellReady())) {
+        // The probe is still running, so the route chip says nothing yet: an
+        // unsettled route must not read as a missing provider.
+        record("failure", { condition: "provider_probe_timeout" });
+        throw new Error("provider_probe_timeout");
+      }
       const route = (await browser.execute(() => {
         for (const el of document.querySelectorAll('.ag-chip[data-tone="neutral"]')) {
           const t = (el.textContent ?? "").trim();

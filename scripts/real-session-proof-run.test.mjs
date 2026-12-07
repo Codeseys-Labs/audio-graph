@@ -142,7 +142,7 @@ function it(_, body) { live = body; }
 function after(body) { cleanup = body; }
 `;
 const harnessRun = `
-shellReady = async () => {};
+shellReady = async () => scenario.probeSettled ?? true;
 probe = async () => ({ transcript: { segments: rows() } });
 nameSpeakers = async () => {};
 notesEvidence = async () => ({ complete: false });
@@ -247,6 +247,24 @@ test("an unconfigured provider route stops before the player starts with provide
     assert.equal(summary.checks.a.result, "not_testable");
     assert.equal(summary.checks.b.result, "not_testable");
     assert.equal(summary.checks.d.result, "not_testable");
+    assert.equal(summary.redactedStrings, 0);
+});
+
+test("a startup probe that never settles stops before the route is read, and is not a missing provider", (t) => {
+    // The chip would read "not configured" while the probe is still running.
+    const run = runLive(t, { probeSettled: false, route: { configured: false } });
+    assert.equal(run.failure, "provider_probe_timeout");
+    assert.equal(run.spawns.length, 0);
+    assert.equal(run.startClicks, 0);
+    assert.deepEqual(conditions(run), ["provider_probe_timeout"]);
+    assert.equal(run.all("route").length, 0);
+    assert.equal(run.all("sources").length, 0);
+    assert.equal(run.all("done").length, 0);
+    const summary = run.summary();
+    assert.equal(summary.run.failure_reason, "provider_probe_timeout");
+    assert.equal(summary.run.live_failure, "provider_probe_timeout");
+    assert.equal(summary.checks.a.liveFailure, "provider_probe_timeout");
+    assert.equal(summary.checks.a.result, "not_testable");
     assert.equal(summary.redactedStrings, 0);
 });
 
@@ -559,7 +577,7 @@ test("with one speaker at the reconnect and one more later, the ordinary naming 
 
 // The relaunch phase's own block, with its reads stubbed: only the wiring is under test.
 const relaunchRun = `
-shellReady = async () => {};
+shellReady = async () => true;
 probe = async () => ({});
 notesEvidence = async () => ({ complete: false });
 reviewLenses = async (_, onTranscript) => { if (onTranscript) await onTranscript(); };

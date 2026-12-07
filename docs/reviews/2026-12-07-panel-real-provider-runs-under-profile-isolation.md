@@ -73,7 +73,7 @@ no test and no end-to-end run writes to the real folders or the keychain.
 | Question | Seats | Decision |
 |---|---|---|
 | What the reader reads for keys | One seat (Anthropic): the keychain only. Two seats (Google, Moonshot AI): the keychain, the state file and the legacy file, with the install's whole precedence applied in memory. One seat (OpenAI): two slots only, the keychain and the legacy file compared, and a refusal when they disagree. | **The keychain, and the state file for deletion marks. The legacy file is never opened.** See below. |
-| Settings | Three seats: read the install's canonical `config.yaml`, read-only (one of them only a validated subset; one with inline secrets redacted, two with inline secrets as a refusal). One seat (Anthropic): the kit writes a pinned settings file into the profile and the app reads nothing of the install's settings. | **Read the install's `config.yaml`, read-only, when the profile has none.** Inline credentials in it are a refusal. |
+| Settings | Three seats: read the install's canonical `config.yaml`, read-only (one of them only a validated subset; one with inline secrets redacted, two with inline secrets as a refusal). One seat (Anthropic): the kit writes a pinned settings file into the profile and the app reads nothing of the install's settings. | **Read the install's `config.yaml`, read-only.** Inline credentials in it are a refusal, and so is a settings file in the profile (see "The decision, as built"). |
 | A saved key sent to a destination the caller chose | One seat: bind every saved key to its provider's destination before the mode exists, which makes two pull requests. One seat: refuse saving settings while the mode is on. One seat: a separate issue; it is as open as it was before #755. One seat did not raise it. | **Refuse, while the mode is on, every command that would attach a saved key to a caller-supplied endpoint, and refuse saving settings. The general fix is #774.** |
 | The switch in a normal build | Two seats: refuse to start. One seat: compiled out, so ignored. One seat: a second Cargo feature on top. | **Refuse to start.** A switch that is silently ignored cannot be told from one that works. |
 | Now or later | Three seats: one pull request, now. One seat (OpenAI): two pull requests, so close Goal 6 at the measurement. | **One pull request, now.** If it cannot be kept to one reviewable pull request, the goal closes at the measurement. |
@@ -129,6 +129,7 @@ hook and the logger:
 | Set without a valid profile | Startup fails (the profile check already does this) |
 | Set while `CI` or `GITHUB_ACTIONS` is set | Startup fails with a closed code |
 | Set, valid, but the install has no canonical `config.yaml`, or it does not parse, or it carries inline credentials, or it selects AWS with credentials that belong to the machine | Startup fails with a closed code |
+| Set, valid, but the profile already holds a settings file | Startup fails with a closed code |
 
 **Keys.** A separate read-only reader in the credential module:
 
@@ -141,11 +142,17 @@ hook and the logger:
 4. Save, set and delete return a closed code before any store is called. The
    typed saver used by the example binary refuses in a profile.
 
-**Settings.** When the profile has no `config.yaml` and the mode is on, the app
-reads the install's canonical `config.yaml`, under the desktop identifier, with
-the existing parser. It does not read the legacy `settings.json` and never
-writes to the install. Inline secrets are dropped from the copy it uses and
-usage reporting is off in it. Every settings write is refused while the mode is
+**Settings.** When the mode is on, the app reads the install's canonical
+`config.yaml`, under the desktop identifier, with the existing parser. It does
+not read the legacy `settings.json` and never writes to the install. Inline
+secrets are dropped from the copy it uses and usage reporting is off in it.
+The profile's own settings file is never read in the mode, and startup refuses
+a profile that holds one. The first version read the profile's file when it
+existed; CodeRabbit's review of the pull request pointed out that such a file
+could name an endpoint of its author's choice and receive a saved key through
+the settings' own key selection (#774). The app cannot have written that file,
+since every settings write is refused, so a profile that holds one is not a
+run of this kit. Every settings write is refused while the mode is
 on, with the closed code `storage_root/read_install_write_refused`: the save
 command, the usage-reporting switch, and the app's own writes at startup, which
 log the refusal and carry on with the settings in memory.

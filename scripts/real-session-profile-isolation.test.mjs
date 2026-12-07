@@ -598,6 +598,7 @@ test("startup_code records closed storage_root/* codes, none when started, and u
     "storage_root/install_settings_unreadable",
     "storage_root/install_settings_inline_credentials",
     "storage_root/install_settings_machine_credentials",
+    "storage_root/read_install_profile_has_settings",
   ]) {
     const res = reduceRun(t, {
       runJson: { failure_reason: "none", wdio_live: 1, wdio_relaunch: null },
@@ -874,20 +875,24 @@ test("run.sh exit grading fails when config_files_unchanged or profile_credentia
 });
 
 // ── shellReady waits for data-onboarding-probe to settle ───────────────────
-test("shellReady waits for data-onboarding-probe to leave pending before returning", (t) => {
+test("shellReady waits for data-onboarding-probe to leave pending, and says when it never does", (t) => {
   const waitSnippet = driver.slice(
     driver.indexOf("async function waitFor("),
     driver.indexOf("\n// ── Phase: live"),
   );
   const file = join(dirFor(t), "shell-ready.ts");
+  // The waits move a fake clock, so the 30 s limit costs no real time.
   writeFileSync(
     file,
     `
+const settlesAtPoll = Number(process.argv[2]);
 const t0 = 0;
+let clock = 0;
+Date.now = () => clock;
 let polls = 0;
 const records: unknown[] = [];
 const assertPlayerAlive = () => {};
-const playerPause = async () => {};
+const playerPause = async (ms: number) => { clock += ms; };
 const record = (kind: string, data: unknown) => records.push({ kind, data });
 const installToastObserver = async () => {};
 const $ = () => ({ waitForDisplayed: async () => {} });
@@ -897,19 +902,28 @@ const browser = {
     polls += 1;
     (globalThis as Record<string, unknown>).document = {
       querySelector: (sel: string) =>
-        sel === '[data-onboarding-probe="pending"]' && polls < 3 ? {} : null,
+        sel === '[data-onboarding-probe="pending"]' && polls < settlesAtPoll ? {} : null,
     };
     return fn();
   },
 };
 ${waitSnippet}
-await shellReady();
-console.log(JSON.stringify({ polls, records }));
+const settled = await shellReady();
+console.log(JSON.stringify({ settled, polls, waitedMs: clock, records }));
 `,
   );
-  const out = spawnSync("bun", [file], { encoding: "utf8" });
-  assert.equal(out.status, 0, out.stderr);
-  const parsed = JSON.parse(out.stdout);
-  assert.equal(parsed.polls, 3);
-  assert.equal(parsed.records[0].kind, "shell");
+  const shell = (settlesAtPoll) => {
+    const out = spawnSync("bun", [file, String(settlesAtPoll)], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const settled = shell(3);
+  assert.equal(settled.settled, true);
+  assert.equal(settled.polls, 3);
+  assert.equal(settled.records[0].kind, "shell");
+
+  const never = shell(1e9);
+  assert.equal(never.settled, false);
+  assert.equal(never.waitedMs, 30000);
+  assert.equal(never.records[0].kind, "shell");
 });

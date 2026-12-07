@@ -57,6 +57,9 @@ pub enum StorageRootError {
     /// The install's `config.yaml` selects a provider whose credentials come
     /// from the machine, not from the app's store.
     InstallSettingsMachineCredentials,
+    /// The profile holds a settings file while the read-only install mode is
+    /// on. The mode takes its settings from the install only.
+    ReadInstallProfileHasSettings,
     /// A settings write while the read-only install mode is on.
     ReadInstallWriteRefused,
     #[cfg(windows)]
@@ -88,6 +91,7 @@ impl StorageRootError {
             Self::InstallSettingsUnreadable => "install_settings_unreadable",
             Self::InstallSettingsInlineCredentials => "install_settings_inline_credentials",
             Self::InstallSettingsMachineCredentials => "install_settings_machine_credentials",
+            Self::ReadInstallProfileHasSettings => "read_install_profile_has_settings",
             Self::ReadInstallWriteRefused => "read_install_write_refused",
             #[cfg(windows)]
             Self::WebviewProfileConflict => "webview_profile_conflict",
@@ -353,12 +357,17 @@ pub(crate) fn logs_root() -> Result<PathBuf, StorageRootError> {
     Ok(path)
 }
 
+/// Where a profile keeps its `config.yaml`.
+pub(crate) fn profile_settings_root(profile: &std::path::Path) -> PathBuf {
+    profile.join("settings")
+}
+
 /// `config.yaml`.
 pub(crate) fn settings_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
     let path = match profile_root()? {
-        Some(profile) => profile.join("settings"),
+        Some(profile) => profile_settings_root(&profile),
         None => settings_root_in(base::config(), identifier(app))?,
     };
     #[cfg(test)]
@@ -1077,6 +1086,10 @@ mod tests {
             (
                 E::InstallSettingsMachineCredentials,
                 "storage_root/install_settings_machine_credentials",
+            ),
+            (
+                E::ReadInstallProfileHasSettings,
+                "storage_root/read_install_profile_has_settings",
             ),
         ] {
             assert_eq!(error.to_string(), code);

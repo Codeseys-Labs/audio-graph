@@ -497,8 +497,10 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         return Err(storage_roots::StorageRootError::WebviewProfileConflict);
     }
     // Decided once for the process; the environment cannot change it later.
-    if storage_roots::establish_read_install(profile.is_some())? {
-        settings::check_install_settings()?;
+    if storage_roots::establish_read_install(profile.is_some())?
+        && let Some(profile) = &profile
+    {
+        settings::check_read_install_settings(profile)?;
     }
     storage_roots::data_root()?;
     // Install the global panic hook before anything else so panics during

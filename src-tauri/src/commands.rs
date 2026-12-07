@@ -39965,6 +39965,10 @@ mod tests {
     /// The profile list opens no shared AWS file in the read-only install mode.
     #[test]
     fn the_aws_profile_list_reads_nothing_in_the_read_install_mode() {
+        // The paths below are built from the home folder, twice.
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(aws_profile_files(true), (None, None));
         // Outside the mode: the same two paths as before (built, not opened).
         assert_eq!(
