@@ -84,6 +84,139 @@ fn reply(range: Option<u64>, headers: &'static str, body: &[u8]) -> Reply {
     }
 }
 
+fn laya_download<'a>(checkpoint: &str, url: &'a str) -> (ModelDef<'a>, Manifest) {
+    let mut def = bare(url);
+    let (name, files) = match checkpoint {
+        LAYA_ENGLISH => (LAYA_ENGLISH, LAYA_BUNDLE_FILES),
+        LAYA_MULTILINGUAL => (LAYA_MULTILINGUAL, LAYA_MULTILINGUAL_FILES),
+        _ => panic!("unknown fixture checkpoint"),
+    };
+    def.filename = name;
+    def.component_required_files = Some(files);
+    let pins = Manifest {
+        files: files
+            .iter()
+            .map(|file| (file.to_string(), pin(DATA)))
+            .collect(),
+        ..Default::default()
+    };
+    (def, pins)
+}
+
+fn write_laya_files(dir: &Path, files: &[&str], bytes: &[u8]) {
+    for name in files {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+}
+
+async fn laya_install_without_http(root: &Path, checkpoint: &str) -> Result<String, String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (def, pins) = laya_download(checkpoint, &url);
+    tokio::select! {
+        connection = listener.accept() => panic!("unexpected Laya download: {connection:?}"),
+        result = install(&def, &pins, root, |_| {}) => result,
+    }
+}
+
+#[tokio::test]
+async fn laya_explicit_import_survives_download_with_hosted_filenames() {
+    for (checkpoint, files) in [
+        (LAYA_ENGLISH, LAYA_BUNDLE_FILES),
+        (LAYA_MULTILINGUAL, LAYA_MULTILINGUAL_FILES),
+    ] {
+        let store = Store::new();
+        let source = store.0.join("source");
+        write_laya_files(&source, files, b"local export");
+        let imported = install_laya_bundle_into(&store.0, checkpoint, &source).unwrap();
+        assert_eq!(
+            Path::new(
+                &laya_install_without_http(&store.0, checkpoint)
+                    .await
+                    .unwrap()
+            ),
+            imported
+        );
+        for name in files {
+            assert_eq!(fs::read(imported.join(name)).unwrap(), b"local export");
+        }
+        fs::remove_file(imported.join(files[0])).unwrap();
+        assert!(
+            laya_install_without_http(&store.0, checkpoint)
+                .await
+                .unwrap_err()
+                .contains("delete")
+        );
+    }
+}
+
+#[tokio::test]
+async fn laya_legacy_english_import_requires_explicit_deletion_before_pinned_download() {
+    let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+    context.config_mut().identifier = format!("com.audiograph.laya-test-{}", uuid::Uuid::new_v4());
+    let app = tauri::test::mock_builder().build(context).unwrap();
+    let root = get_models_dir(app.handle()).unwrap();
+    let target = root.join(LAYA_ENGLISH);
+    write_laya_files(&target, LAYA_BUNDLE_FILES, b"local-bytes");
+    assert!(decision_model_cached(&root, LAYA_ENGLISH));
+    let error = laya_install_without_http(&root, LAYA_ENGLISH)
+        .await
+        .unwrap_err();
+    assert!(error.contains("delete"), "{error}");
+    assert_eq!(fs::read(target.join("laya.onnx")).unwrap(), b"local-bytes");
+    assert!(decision_model_cached(&root, LAYA_ENGLISH));
+
+    delete_model(app.handle(), LAYA_ENGLISH).unwrap();
+    let replies = LAYA_BUNDLE_FILES
+        .iter()
+        .map(|_| reply(None, FULL, DATA))
+        .collect();
+    let (url, server) = serve(replies).await;
+    let (def, pins) = laya_download(LAYA_ENGLISH, &url);
+    install(&def, &pins, &root, |_| {}).await.unwrap();
+    server.await.unwrap();
+    for file in LAYA_BUNDLE_FILES {
+        assert_eq!(fs::read(target.join(file)).unwrap(), DATA);
+    }
+    laya_install_without_http(&root, LAYA_ENGLISH)
+        .await
+        .unwrap();
+    fs::write(target.join("laya.onnx"), b"wrong-bytes").unwrap();
+    assert!(
+        laya_install_without_http(&root, LAYA_ENGLISH)
+            .await
+            .unwrap_err()
+            .contains("delete")
+    );
+}
+
+#[tokio::test]
+async fn laya_mixed_multilingual_verifies_the_files_selected_for_loading() {
+    let store = Store::new();
+    let target = store.0.join(LAYA_MULTILINGUAL);
+    write_laya_files(&target, LAYA_BUNDLE_FILES, b"local export");
+    fs::write(target.join("model-fp32.onnx"), b"stray").unwrap();
+    assert!(decision_model_cached(&store.0, LAYA_MULTILINGUAL));
+    laya_install_without_http(&store.0, LAYA_MULTILINGUAL)
+        .await
+        .unwrap();
+
+    // With both layouts complete, the preferred hosted graph needs its own valid pins.
+    write_laya_files(&target, LAYA_MULTILINGUAL_FILES, DATA);
+    laya_install_without_http(&store.0, LAYA_MULTILINGUAL)
+        .await
+        .unwrap();
+    fs::write(target.join("model-fp32.onnx"), b"wrong-bytes").unwrap();
+    assert!(
+        laya_install_without_http(&store.0, LAYA_MULTILINGUAL)
+            .await
+            .unwrap_err()
+            .contains("delete")
+    );
+}
+
 #[tokio::test]
 async fn interrupted_transfers_resume_restart_and_verify_before_replacement() {
     let cases = [
