@@ -15,20 +15,19 @@
 //!
 //! # Threading model
 //!
-//! Same as the Gemini client: the public API is **synchronous** (called from
-//! `std::thread` workers). Internally a dedicated tokio runtime drives the
-//! WebSocket, with audio forwarded via `tokio::sync::mpsc` and events
+//! `connect` and `close` are `async`, and the session task that drives the
+//! WebSocket runs on the runtime whose handle `connect` is given (#717; the
+//! client builds none). `send_audio` and `event_rx` are synchronous and never
+//! block: audio is forwarded via `tokio::sync::mpsc` and events are
 //! delivered back through `crossbeam_channel`.
 
 use super::{
-    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId, asr_diagnostic,
+    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId,
     is_terminal_reconnect_error, required_api_key, websocket_close, websocket_diagnostic,
     websocket_error, websocket_upgrade_error, websocket_write_error,
 };
 use crate::error::AppError;
-use audio_graph_ipc_contract::runtime_diagnostic::{
-    RuntimeDiagnostic, RuntimeErrorCode as Code, RuntimeTransport,
-};
+use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
 
 #[cfg(test)]
 use super::reconnect::backoff_for_attempt;
@@ -755,10 +754,10 @@ type WsReader = futures_util::stream::SplitStream<
 
 /// An AssemblyAI real-time streaming ASR client.
 ///
-/// The public methods (`connect`, `send_audio`, `disconnect`, `event_rx`) are
-/// all **synchronous** — they block the caller's thread just long enough to
-/// hand off work to the internal async runtime. This matches the threading
-/// model used by `commands.rs` where worker threads run in `std::thread`.
+/// `connect` and `close` are `async`; `connect` takes the handle of the
+/// runtime the session task runs on (#717). `send_audio` and `event_rx` are
+/// synchronous and never block, so the speech processor's `std::thread`
+/// workers call them directly.
 pub struct AssemblyAIClient {
     config: AssemblyAIConfig,
     /// crossbeam event channel — writer side (background reader task pushes here).
@@ -767,11 +766,9 @@ pub struct AssemblyAIClient {
     event_rx: crossbeam_channel::Receiver<AssemblyAIEvent>,
     /// Whether the WebSocket is connected.
     connected: Arc<AtomicBool>,
-    /// Set to `true` when the user has explicitly called `disconnect()`.
+    /// Set to `true` when the user has explicitly called `close()`.
     /// Suppresses auto-reconnect on teardown.
     stop_signal: Arc<AsrSessionStop>,
-    /// Tokio runtime that owns the WebSocket tasks.
-    rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands -> async writer task.
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
     /// Cuts the audio handed to `send_audio` into frames of an allowed
@@ -786,7 +783,6 @@ pub struct AssemblyAIClient {
     /// backlog cap; see `reconnect::active_audio_backlog_cap` (Codex P2).
     reconnect_backlog_active: std::sync::atomic::AtomicBool,
     /// Handle to the session task (owns both halves and reconnect logic).
-    #[allow(dead_code)]
     session_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -800,7 +796,6 @@ impl AssemblyAIClient {
             event_rx,
             connected: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AsrSessionStop::default()),
-            rt: None,
             audio_tx: None,
             framer: std::sync::Mutex::default(),
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -815,20 +810,12 @@ impl AssemblyAIClient {
 
     /// Connect to the AssemblyAI real-time transcription API.
     ///
-    /// Blocks the caller until the WebSocket is open, then spawns a background
-    /// session task on an internal tokio runtime. The session task handles
-    /// audio writing, server message reading, and automatic reconnection with
-    /// exponential backoff if the WebSocket drops mid-session.
-    pub fn connect(&mut self) -> Result<(), AppError> {
+    /// Resolves once the WebSocket is open, having spawned the session task
+    /// on `runtime`. The session task handles audio writing, server message
+    /// reading, and automatic reconnection with exponential backoff if the
+    /// WebSocket drops mid-session.
+    pub async fn connect(&mut self, runtime: &tokio::runtime::Handle) -> Result<(), AppError> {
         required_api_key(&self.config.api_key, BuiltInCredentialSetId::Assemblyai)?;
-
-        // Build a dedicated single-threaded tokio runtime for the WebSocket.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("assemblyai-ws-rt")
-            .build()
-            .map_err(|_| asr_diagnostic(Code::Internal, RuntimeTransport::Native))?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -846,36 +833,32 @@ impl AssemblyAIClient {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let pending_chunks = Arc::clone(&self.pending_chunks);
 
-        // Perform the blocking initial connect inside the runtime.
-        let (audio_tx, session_handle) = rt.block_on(async move {
-            let (writer, reader) = open_ws(&config).await?;
+        // The initial connect is awaited here so the caller sees auth /
+        // network errors immediately instead of through the reconnect loop.
+        let (writer, reader) = open_ws(&config).await?;
 
-            log::info!("AssemblyAI: WebSocket connected");
-            connected.store(true, Ordering::SeqCst);
+        log::info!("AssemblyAI: WebSocket connected");
+        connected.store(true, Ordering::SeqCst);
 
-            let (atx, arx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
+        let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
 
-            let session_handle = tokio::spawn(session_task(AssemblyAISessionCtx {
-                writer,
-                reader,
-                audio_rx: arx,
-                config,
-                event_tx,
-                connected,
-                stop_signal,
-                pending_chunks,
-                #[cfg(test)]
-                reconnect_opener: None,
-                #[cfg(test)]
-                run_io_entries: None,
-            }));
-
-            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
-        })?;
+        let session_handle = runtime.spawn(session_task(AssemblyAISessionCtx {
+            writer,
+            reader,
+            audio_rx,
+            config,
+            event_tx,
+            connected,
+            stop_signal,
+            pending_chunks,
+            #[cfg(test)]
+            reconnect_opener: None,
+            #[cfg(test)]
+            run_io_entries: None,
+        }));
 
         self.audio_tx = Some(audio_tx);
         self.session_handle = Some(session_handle);
-        self.rt = Some(rt);
 
         Ok(())
     }
@@ -1019,12 +1002,26 @@ impl AssemblyAIClient {
 
     /// Disconnect from the AssemblyAI API and clean up resources.
     ///
-    /// Sends `Terminate`, closes the WebSocket, and shuts down
-    /// the internal tokio runtime on Drop. Setting `stop_signal`
-    /// prevents the session task from attempting to auto-reconnect.
-    pub fn disconnect(&self) {
+    /// Sends `Terminate`, closes the WebSocket, and waits for the session
+    /// task to end. Bounded by
+    /// [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a session task that
+    /// has not ended by then is cancelled.
+    pub async fn close(&mut self) {
         log::info!("AssemblyAIClient: disconnecting");
+        self.request_stop();
+        if let Some(session) = self.session_handle.take() {
+            crate::shared_runtime::join_or_cancel(
+                session,
+                crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+            )
+            .await;
+        }
+    }
 
+    /// Ask the session task to stop, without waiting for it. Setting
+    /// `stop_signal` prevents the session task from attempting to
+    /// auto-reconnect.
+    fn request_stop(&self) {
         // Mark this teardown as user-initiated so the session task does not
         // try to reconnect after the close frame is observed.
         self.stop_signal.request(AsrStopReason::UserRequested);
@@ -1048,9 +1045,10 @@ impl Drop for AssemblyAIClient {
         self.queue_stop();
         self.audio_tx = None;
 
-        // Shut down the tokio runtime (this joins background tasks).
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        // Cancel what is left of the session task. Never blocks, so the
+        // client can be dropped on a runtime thread.
+        if let Some(session) = self.session_handle.take() {
+            session.abort();
         }
 
         log::info!("AssemblyAIClient: dropped");
@@ -2649,14 +2647,14 @@ mod tests {
         assert!(!client.is_connected());
     }
 
-    #[test]
-    fn connect_fails_without_api_key() {
+    #[tokio::test]
+    async fn connect_fails_without_api_key() {
         let mut client = AssemblyAIClient::new(AssemblyAIConfig {
             api_key: String::new(),
             enable_diarization: false,
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
         });
-        let result = client.connect();
+        let result = client.connect(&tokio::runtime::Handle::current()).await;
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -2731,7 +2729,7 @@ mod tests {
         );
         assert_eq!(client.pending_chunks.load(Ordering::Relaxed), 2);
 
-        client.disconnect();
+        client.request_stop();
         let mut frames = sent_before_stop;
         frames.extend(queued_audio_frames(&mut audio_rx));
         assert_eq!(frames.len(), 3, "the tail leaves with the stop");

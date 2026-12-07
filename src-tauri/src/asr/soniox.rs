@@ -6,14 +6,12 @@
 //! evidence is strong enough to promote Soniox from planned to selectable.
 
 use super::{
-    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId, asr_diagnostic,
+    AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId,
     is_terminal_reconnect_error, required_api_key, websocket_close, websocket_diagnostic,
     websocket_error, websocket_upgrade_error, websocket_write_error,
 };
 use crate::error::AppError;
-use audio_graph_ipc_contract::runtime_diagnostic::{
-    RuntimeDiagnostic, RuntimeErrorCode as Code, RuntimeTransport,
-};
+use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
 
 #[cfg(test)]
 use super::reconnect::backoff_for_attempt;
@@ -512,13 +510,11 @@ pub struct SonioxClient {
     event_rx: crossbeam_channel::Receiver<SonioxEvent>,
     connected: Arc<AtomicBool>,
     stop_signal: Arc<AsrSessionStop>,
-    rt: Option<tokio::runtime::Runtime>,
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
     pending_chunks: Arc<std::sync::atomic::AtomicUsize>,
     /// Latch for the reconnect-scoped backlog cap; see
     /// `reconnect::active_audio_backlog_cap` (Codex P2).
     reconnect_backlog_active: std::sync::atomic::AtomicBool,
-    #[allow(dead_code)]
     session_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -531,7 +527,6 @@ impl SonioxClient {
             event_rx,
             connected: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AsrSessionStop::default()),
-            rt: None,
             audio_tx: None,
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
@@ -539,18 +534,13 @@ impl SonioxClient {
         }
     }
 
-    pub fn connect(&mut self) -> Result<(), AppError> {
+    /// Open the WebSocket and spawn the session task on `runtime`. The
+    /// client builds no runtime of its own (#717).
+    pub async fn connect(&mut self, runtime: &tokio::runtime::Handle) -> Result<(), AppError> {
         required_api_key(&self.config.api_key, BuiltInCredentialSetId::Soniox)?;
         if self.config.model.trim().is_empty() {
             return Err(websocket_diagnostic(Code::RequestRejected).into());
         }
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("soniox-ws-rt")
-            .build()
-            .map_err(|_| asr_diagnostic(Code::Internal, RuntimeTransport::Native))?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -564,31 +554,27 @@ impl SonioxClient {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let pending_chunks = Arc::clone(&self.pending_chunks);
 
-        let (audio_tx, session_handle) = rt.block_on(async move {
-            let (writer, reader) = open_ws(&config).await?;
-            connected.store(true, Ordering::SeqCst);
-            let _ = event_tx.send(SonioxEvent::Connected);
-            let (atx, arx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
-            let session_handle = tokio::spawn(session_task(SonioxSessionCtx {
-                writer,
-                reader,
-                audio_rx: arx,
-                config,
-                event_tx,
-                connected,
-                stop_signal,
-                pending_chunks,
-                #[cfg(test)]
-                reconnect_opener: None,
-                #[cfg(test)]
-                run_io_entries: None,
-            }));
-            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
-        })?;
+        let (writer, reader) = open_ws(&config).await?;
+        connected.store(true, Ordering::SeqCst);
+        let _ = event_tx.send(SonioxEvent::Connected);
+        let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
+        let session_handle = runtime.spawn(session_task(SonioxSessionCtx {
+            writer,
+            reader,
+            audio_rx,
+            config,
+            event_tx,
+            connected,
+            stop_signal,
+            pending_chunks,
+            #[cfg(test)]
+            reconnect_opener: None,
+            #[cfg(test)]
+            run_io_entries: None,
+        }));
 
         self.audio_tx = Some(audio_tx);
         self.session_handle = Some(session_handle);
-        self.rt = Some(rt);
         Ok(())
     }
 
@@ -648,8 +634,24 @@ impl SonioxClient {
         self.connected.load(Ordering::SeqCst)
     }
 
-    pub fn disconnect(&self) {
+    /// Finish the stream and wait for the session task to end.
+    ///
+    /// Bounded by [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a session
+    /// task that has not ended by then is cancelled.
+    pub async fn close(&mut self) {
         log::info!("SonioxClient: disconnecting");
+        self.request_stop();
+        if let Some(session) = self.session_handle.take() {
+            crate::shared_runtime::join_or_cancel(
+                session,
+                crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+            )
+            .await;
+        }
+    }
+
+    /// Ask the session task to stop, without waiting for it.
+    fn request_stop(&self) {
         self.stop_signal.request(AsrStopReason::UserRequested);
         self.connected.store(false, Ordering::SeqCst);
         if let Some(ref tx) = self.audio_tx {
@@ -660,14 +662,12 @@ impl SonioxClient {
 
 impl Drop for SonioxClient {
     fn drop(&mut self) {
-        self.stop_signal.request(AsrStopReason::UserRequested);
-        self.connected.store(false, Ordering::SeqCst);
-        if let Some(ref tx) = self.audio_tx {
-            let _ = tx.send(AudioCmd::Stop);
-        }
+        self.request_stop();
         self.audio_tx = None;
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(Duration::from_secs(3));
+        // Cancel what is left of the session task. Never blocks, so the
+        // client can be dropped on a runtime thread.
+        if let Some(session) = self.session_handle.take() {
+            session.abort();
         }
         log::info!("SonioxClient: dropped");
     }
@@ -1658,7 +1658,7 @@ mod tests {
                     .pending_chunks
                     .store(RECONNECT_AUDIO_BUFFER_MAX_CHUNKS, Ordering::SeqCst);
                 assert_eq!(client.send_audio(&[0.1]).unwrap_err(), "runtime/timeout");
-                client.disconnect();
+                client.request_stop();
                 assert_eq!(client.send_audio(&[0.1]).unwrap_err(), "runtime/timeout");
             } else {
                 client
@@ -2344,14 +2344,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn blank_api_key_reports_missing_credential() {
+    #[tokio::test]
+    async fn blank_api_key_reports_missing_credential() {
         use super::super::{CredentialErrorCode, CredentialSafeRecoveryAction, CredentialSetId};
 
         let mut config = test_config();
         config.api_key = " ".into();
         let Err(AppError::RuntimeDiagnostic(RuntimeDiagnostic::Credential(error))) =
-            SonioxClient::new(config).connect()
+            SonioxClient::new(config)
+                .connect(&tokio::runtime::Handle::current())
+                .await
         else {
             panic!("expected credential error");
         };

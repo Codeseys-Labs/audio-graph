@@ -668,6 +668,7 @@ impl AudioForwarder {
 }
 
 fn spawn_audio_forwarder(
+    runtime: &tokio::runtime::Handle,
     audio_rx: Receiver<ProcessedAudioChunk>,
     audio_tx: tokio::sync::mpsc::Sender<
         Result<AudioStream, transcribe::types::error::AudioStreamError>,
@@ -678,13 +679,13 @@ fn spawn_audio_forwarder(
 ) -> AudioForwarder {
     let active = Arc::new(AtomicBool::new(true));
     let active_task = Arc::clone(&active);
-    // The loop is blocking by nature (crossbeam `recv_timeout`). The session
-    // drives a CURRENT-THREAD tokio runtime, so running this inside
-    // `tokio::spawn` would block the only runtime thread — stalling the
-    // transcript stream and the AWS SDK I/O whenever audio idles (CodeRabbit
-    // on PR #83). `spawn_blocking` moves it to the blocking pool; stream sends
-    // use `blocking_send`, which is safe (and intended) off the async runtime.
-    let handle = tokio::task::spawn_blocking(move || {
+    // The loop is blocking by nature (crossbeam `recv_timeout`), so running
+    // it inside `spawn` would hold a runtime worker for the whole session —
+    // stalling whatever else that worker drives whenever audio idles
+    // (CodeRabbit on PR #83). `spawn_blocking` moves it to the runtime's
+    // blocking pool; stream sends use `blocking_send`, which is safe (and
+    // intended) off the async workers.
+    let handle = runtime.spawn_blocking(move || {
         // Deliver one chunk to the stream, or return it for carryover when the
         // stream channel has died so the chunk reaches the NEXT stream instead
         // of vanishing with the abandoned one.
@@ -864,42 +865,17 @@ async fn retry_stream<F: Future<Output = ()>>(
     }
 }
 
-/// Run an AWS Transcribe streaming session. Blocking — meant for a dedicated thread.
+/// Run an AWS Transcribe streaming session to its end.
 ///
 /// Reads ProcessedAudioChunks from the receiver, streams them to AWS Transcribe,
 /// and returns TranscriptSegments via the provided callback.
-pub fn run_aws_transcribe_session(
-    audio_rx: Receiver<ProcessedAudioChunk>,
-    is_transcribing: Arc<AtomicBool>,
-    config: impl AwsTranscribeSessionConfig + Send + 'static,
-    on_transcript: impl FnMut(AwsTranscribeFinal) + Send + 'static,
-    on_partial: impl FnMut(AwsTranscribePartial) + Send + 'static,
-    on_status: impl FnMut(AwsTranscribeStatus) + Send + 'static,
-) -> Result<(), TranscribeFailure> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_source| {
-            RuntimeDiagnostic::internal(
-                RuntimeDiagnosticContext::new(RuntimeOperation::Transcription)
-                    .with_transport(RuntimeTransport::Native),
-            )
-        })?;
-
-    rt.block_on(async {
-        run_streaming_session(
-            audio_rx,
-            is_transcribing,
-            config,
-            on_transcript,
-            on_partial,
-            on_status,
-        )
-        .await
-    })
-}
-
-async fn run_streaming_session(
+///
+/// Builds no runtime (#717). The audio forwarder runs on `runtime`'s blocking
+/// pool. The session itself, and with it every callback, runs wherever this
+/// future is polled: the speech processor blocks a dedicated thread on it, so
+/// the callbacks run on that thread and not on a runtime worker.
+pub async fn run_aws_transcribe_session(
+    runtime: &tokio::runtime::Handle,
     audio_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
     config: impl AwsTranscribeSessionConfig + Send + 'static,
@@ -1002,6 +978,7 @@ async fn run_streaming_session(
         let stream_established_at = std::time::Instant::now();
 
         let forwarder = spawn_audio_forwarder(
+            runtime,
             audio_rx.clone(),
             audio_tx,
             Arc::clone(&is_transcribing),
@@ -1344,14 +1321,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn default_policy_rejects_audio_before_streaming_setup() {
+    #[tokio::test]
+    async fn default_policy_rejects_audio_before_streaming_setup() {
         let (tx, rx) = unbounded();
         tx.send(test_chunk()).unwrap();
         let unread_rx = rx.clone();
         let config = test_config();
 
         let error = run_aws_transcribe_session(
+            &tokio::runtime::Handle::current(),
             rx,
             Arc::new(AtomicBool::new(true)),
             config,
@@ -1359,6 +1337,7 @@ mod tests {
             |_: AwsTranscribePartial| {},
             |_: AwsTranscribeStatus| {},
         )
+        .await
         .unwrap_err();
 
         assert_runtime_diagnostic(
@@ -1376,8 +1355,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn blocked_policy_rejects_audio_before_streaming_setup() {
+    #[tokio::test]
+    async fn blocked_policy_rejects_audio_before_streaming_setup() {
         let (tx, rx) = unbounded();
         tx.send(test_chunk()).unwrap();
         let unread_rx = rx.clone();
@@ -1385,6 +1364,7 @@ mod tests {
             .with_content_egress_policy(ProviderContentEgressPolicy::block("local_only"));
 
         let error = run_aws_transcribe_session(
+            &tokio::runtime::Handle::current(),
             rx,
             Arc::new(AtomicBool::new(true)),
             config,
@@ -1392,6 +1372,7 @@ mod tests {
             |_: AwsTranscribePartial| {},
             |_: AwsTranscribeStatus| {},
         )
+        .await
         .unwrap_err();
 
         assert_runtime_diagnostic(
@@ -1409,14 +1390,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn blocked_policy_error_redacts_aws_audio_and_source_values() {
+    #[tokio::test]
+    async fn blocked_policy_error_redacts_aws_audio_and_source_values() {
         let (tx, rx) = unbounded();
         tx.send(test_chunk()).unwrap();
         let config = test_config()
             .with_content_egress_policy(ProviderContentEgressPolicy::block("local_only"));
 
         let error = run_aws_transcribe_session(
+            &tokio::runtime::Handle::current(),
             rx,
             Arc::new(AtomicBool::new(true)),
             config,
@@ -1424,6 +1406,7 @@ mod tests {
             |_: AwsTranscribePartial| {},
             |_: AwsTranscribeStatus| {},
         )
+        .await
         .unwrap_err();
 
         let serialized = serde_json::to_string(&error.diagnostic).expect("policy diagnostic JSON");
@@ -2173,6 +2156,7 @@ mod tests {
         let carryover: CarryoverQueue = Arc::new(Mutex::new(VecDeque::new()));
 
         let forwarder1 = spawn_audio_forwarder(
+            &tokio::runtime::Handle::current(),
             capture_rx.clone(),
             stream1_tx,
             Arc::clone(&is_transcribing),
@@ -2214,6 +2198,7 @@ mod tests {
             Result<AudioStream, transcribe::types::error::AudioStreamError>,
         >(16);
         let forwarder2 = spawn_audio_forwarder(
+            &tokio::runtime::Handle::current(),
             capture_rx.clone(),
             stream2_tx,
             Arc::clone(&is_transcribing),
@@ -2256,6 +2241,7 @@ mod tests {
         capture_tx.send(newer).unwrap();
 
         let forwarder = spawn_audio_forwarder(
+            &tokio::runtime::Handle::current(),
             capture_rx,
             stream_tx,
             Arc::clone(&is_transcribing),
@@ -2323,6 +2309,7 @@ mod tests {
         let carryover: CarryoverQueue = Arc::new(Mutex::new(VecDeque::new()));
 
         let forwarder = spawn_audio_forwarder(
+            &tokio::runtime::Handle::current(),
             capture_rx.clone(),
             stream_tx,
             Arc::clone(&is_transcribing),
@@ -2397,6 +2384,7 @@ mod tests {
         push_carryover(&carryover, newer);
 
         let forwarder = spawn_audio_forwarder(
+            &tokio::runtime::Handle::current(),
             capture_rx,
             stream_tx,
             Arc::clone(&is_transcribing),

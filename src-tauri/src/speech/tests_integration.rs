@@ -2746,8 +2746,8 @@ fn run_deepgram_speech_processor_joins_the_event_receiver_after_disconnecting_th
     let body = &source[body_start..body_end];
 
     let disconnect_pos = body
-        .find("client.disconnect();")
-        .expect("run_deepgram_speech_processor must call client.disconnect()");
+        .find("runtime.block_on(client.close());")
+        .expect("run_deepgram_speech_processor must close the client");
     let drop_pos = body
         .find("drop(client);")
         .expect("run_deepgram_speech_processor must explicitly drop the client before joining");
@@ -2757,7 +2757,7 @@ fn run_deepgram_speech_processor_joins_the_event_receiver_after_disconnecting_th
 
     assert!(
         disconnect_pos < drop_pos && drop_pos < join_pos,
-        "the ordering must be disconnect() -> drop(client) -> join -- dropping the client is \
+        "the ordering must be close() -> drop(client) -> join -- dropping the client is \
          what makes `event_rx` observe every sender gone, which is what lets the join's \
          bounded wait actually resolve instead of always hitting its timeout"
     );

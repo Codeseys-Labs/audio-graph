@@ -16,7 +16,7 @@ async fn stop_with_briefly_full_buffer(resume_ms: u64, queued_chunk: bool) -> Ve
     }
     let (event_tx, events) = crossbeam_channel::unbounded();
     let stop_signal = Arc::new(AsrSessionStop::default());
-    // DeepgramStreamingClient::disconnect order: latch, then Stop command.
+    // DeepgramStreamingClient::close order: latch, then Stop command.
     stop_signal.request(AsrStopReason::UserRequested);
     audio.send(AudioCmd::Stop).unwrap();
     let peer = tokio::spawn(async move {

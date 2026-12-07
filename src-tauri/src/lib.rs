@@ -75,6 +75,7 @@ pub mod provider_registry;
 pub mod reconnect;
 pub mod sessions;
 pub mod settings;
+pub(crate) mod shared_runtime;
 pub mod speak_aloud;
 pub mod speech;
 pub mod speech_span_revision;

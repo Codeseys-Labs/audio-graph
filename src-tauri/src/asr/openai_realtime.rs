@@ -25,10 +25,11 @@
 //!
 //! # Threading model
 //!
-//! Identical to the Deepgram / AssemblyAI clients: the public API is
-//! **synchronous** (called from `std::thread` workers in the speech
-//! processor). Internally a dedicated tokio runtime drives the WebSocket;
-//! audio is forwarded from the caller's thread to the async writer via an
+//! Identical to the Deepgram / AssemblyAI clients: `connect` and `close` are
+//! `async`, and the session task that drives the WebSocket runs on the
+//! runtime whose handle `connect` is given (#717; the client builds none).
+//! `send_audio`, `commit` and `event_rx` are synchronous and never block:
+//! audio is forwarded from the caller's thread to the session task via an
 //! unbounded `tokio::sync::mpsc` channel, and events flow back through a
 //! `crossbeam_channel` that the speech processor consumes.
 //!
@@ -42,14 +43,11 @@
 
 use super::{
     AsrReconnectReason, AsrSessionStop, AsrStopReason, BuiltInCredentialSetId,
-    SESSION_SETUP_TIMEOUT, asr_diagnostic, is_terminal_reconnect_error, required_api_key,
-    websocket_close, websocket_diagnostic, websocket_error, websocket_upgrade_error,
-    websocket_write_error,
+    SESSION_SETUP_TIMEOUT, is_terminal_reconnect_error, required_api_key, websocket_close,
+    websocket_diagnostic, websocket_error, websocket_upgrade_error, websocket_write_error,
 };
 use crate::error::AppError;
-use audio_graph_ipc_contract::runtime_diagnostic::{
-    RuntimeDiagnostic, RuntimeErrorCode as Code, RuntimeTransport,
-};
+use audio_graph_ipc_contract::runtime_diagnostic::{RuntimeDiagnostic, RuntimeErrorCode as Code};
 
 #[cfg(test)]
 use super::reconnect::backoff_for_attempt;
@@ -237,11 +235,10 @@ type WsReader = futures_util::stream::SplitStream<
 
 /// An OpenAI Realtime transcription (STT) client.
 ///
-/// The public methods (`connect`, `send_audio`, `commit`, `disconnect`,
-/// `event_rx`) are all **synchronous** — they block the caller's thread just
-/// long enough to hand off work to the internal async runtime. This matches
-/// the threading model used by the speech processor where worker threads run
-/// in `std::thread`.
+/// `connect` and `close` are `async`; `connect` takes the handle of the
+/// runtime the session task runs on. `send_audio`, `commit` and `event_rx`
+/// are synchronous and never block, so the speech processor's `std::thread`
+/// workers call them directly.
 pub struct OpenAiRealtimeClient {
     config: OpenAiRealtimeConfig,
     /// crossbeam event channel — writer side (background reader task pushes here).
@@ -253,20 +250,18 @@ pub struct OpenAiRealtimeClient {
     /// when the readiness frame is parsed — never merely on socket open — so it
     /// matches the contract of [`OpenAiRealtimeEvent::Connected`].
     connected: Arc<AtomicBool>,
-    /// Set to `true` when the user has explicitly called `disconnect()`.
+    /// Set to `true` when the user has explicitly called `close()`.
     ///
     /// Used by the session task to distinguish a user-initiated teardown (do
     /// not auto-reconnect) from a network error or server close (auto-reconnect
     /// with exponential backoff).
     stop_signal: Arc<AsrSessionStop>,
     /// One-shot guard ensuring `Disconnected` is emitted **at most once** per
-    /// teardown. `disconnect()`/`Drop` and the session task can both observe the
+    /// teardown. `close()`/`Drop` and the session task can both observe the
     /// same shutdown; routing every `Disconnected` emission through this guard
     /// (via [`emit_disconnected_once`]) collapses the duplicate so downstream
     /// state machines see a single teardown event.
     disconnected_emitted: Arc<AtomicBool>,
-    /// Tokio runtime that owns the WebSocket tasks.
-    rt: Option<tokio::runtime::Runtime>,
     /// Sender for audio commands -> async writer task.
     audio_tx: Option<tokio_mpsc::UnboundedSender<AudioCmd>>,
     /// Approximate count of audio chunks buffered in `audio_tx` awaiting
@@ -291,7 +286,6 @@ impl OpenAiRealtimeClient {
             connected: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AsrSessionStop::default()),
             disconnected_emitted: Arc::new(AtomicBool::new(false)),
-            rt: None,
             audio_tx: None,
             pending_chunks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             reconnect_backlog_active: std::sync::atomic::AtomicBool::new(false),
@@ -305,21 +299,13 @@ impl OpenAiRealtimeClient {
 
     /// Connect to the OpenAI Realtime transcription API.
     ///
-    /// Blocks the caller until the WebSocket is open and the transcription
-    /// session has been configured (`session.update` sent), then spawns a
-    /// background session task on an internal tokio runtime. The session task
-    /// handles audio writing, server message reading, and automatic reconnect
-    /// with exponential backoff (re-sending `session.update` on each reconnect).
-    pub fn connect(&mut self) -> Result<(), AppError> {
+    /// Resolves once the WebSocket is open and the transcription session has
+    /// been configured (`session.update` sent), having spawned the session
+    /// task on `runtime`. The session task handles audio writing, server
+    /// message reading, and automatic reconnect with exponential backoff
+    /// (re-sending `session.update` on each reconnect).
+    pub async fn connect(&mut self, runtime: &tokio::runtime::Handle) -> Result<(), AppError> {
         required_api_key(&self.config.api_key, BuiltInCredentialSetId::Openai)?;
-
-        // Build a dedicated multi-threaded (1 worker) tokio runtime for the WS.
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("openai-realtime-ws-rt")
-            .build()
-            .map_err(|_| asr_diagnostic(Code::Internal, RuntimeTransport::Native))?;
 
         let config = self.config.clone();
         let event_tx = self.event_tx.clone();
@@ -341,42 +327,37 @@ impl OpenAiRealtimeClient {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         let pending_chunks = Arc::clone(&self.pending_chunks);
 
-        // Perform the blocking initial connect + session.update inside the
-        // runtime so the caller sees auth / network errors immediately rather
-        // than through the reconnect loop. NOTE: we deliberately do **not**
-        // emit `Connected` here — the socket is merely open and the
-        // `session.update` has been sent but not yet acknowledged. The session
-        // task emits `Connected` once the server confirms with
-        // `session.updated`, matching the event's documented contract.
-        let (audio_tx, session_handle) = rt.block_on(async move {
-            let (writer, reader) = open_ws(&config).await?;
+        // Await the initial connect + session.update here so the caller sees
+        // auth / network errors immediately rather than through the reconnect
+        // loop. NOTE: we deliberately do **not** emit `Connected` here — the
+        // socket is merely open and the `session.update` has been sent but
+        // not yet acknowledged. The session task emits `Connected` once the
+        // server confirms with `session.updated`, matching the event's
+        // documented contract.
+        let (writer, reader) = open_ws(&config).await?;
 
-            log::info!("OpenAI Realtime: WebSocket open; awaiting session.updated");
+        log::info!("OpenAI Realtime: WebSocket open; awaiting session.updated");
 
-            let (atx, arx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
+        let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
 
-            let session_handle = tokio::spawn(session_task(OpenAiRealtimeSessionCtx {
-                writer,
-                reader,
-                audio_rx: arx,
-                config,
-                event_tx,
-                connected,
-                stop_signal,
-                disconnected_emitted,
-                pending_chunks: Arc::clone(&pending_chunks),
-                #[cfg(test)]
-                reconnect_opener: None,
-                #[cfg(test)]
-                run_io_entries: None,
-            }));
-
-            Ok::<_, RuntimeDiagnostic>((atx, session_handle))
-        })?;
+        let session_handle = runtime.spawn(session_task(OpenAiRealtimeSessionCtx {
+            writer,
+            reader,
+            audio_rx,
+            config,
+            event_tx,
+            connected,
+            stop_signal,
+            disconnected_emitted,
+            pending_chunks,
+            #[cfg(test)]
+            reconnect_opener: None,
+            #[cfg(test)]
+            run_io_entries: None,
+        }));
 
         self.audio_tx = Some(audio_tx);
         self._session_handle = Some(session_handle);
-        self.rt = Some(rt);
 
         Ok(())
     }
@@ -503,12 +484,26 @@ impl OpenAiRealtimeClient {
 
     /// Disconnect from OpenAI and clean up resources.
     ///
-    /// Sends a close frame, waits for background tasks to finish, and shuts
-    /// down the internal tokio runtime on Drop. Setting `stop_signal`
-    /// prevents the session task from attempting to auto-reconnect.
-    pub fn disconnect(&self) {
+    /// Commits the trailing audio, sends a close frame and waits for the
+    /// session task to end. Bounded by
+    /// [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a session task that
+    /// has not ended by then is cancelled.
+    pub async fn close(&mut self) {
         log::info!("OpenAiRealtimeClient: disconnecting");
+        self.request_stop();
+        if let Some(session) = self._session_handle.take() {
+            crate::shared_runtime::join_or_cancel(
+                session,
+                crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+            )
+            .await;
+        }
+    }
 
+    /// Ask the session task to stop, without waiting for it. Setting
+    /// `stop_signal` prevents the session task from attempting to
+    /// auto-reconnect.
+    fn request_stop(&self) {
         self.stop_signal.request(AsrStopReason::UserRequested);
         self.connected.store(false, Ordering::SeqCst);
 
@@ -526,7 +521,7 @@ impl OpenAiRealtimeClient {
 impl Drop for OpenAiRealtimeClient {
     fn drop(&mut self) {
         // Mark teardown as user-initiated so the session task exits cleanly
-        // instead of trying to reconnect after we shut the runtime down.
+        // instead of trying to reconnect.
         self.stop_signal.request(AsrStopReason::UserRequested);
         self.connected.store(false, Ordering::SeqCst);
 
@@ -535,8 +530,10 @@ impl Drop for OpenAiRealtimeClient {
         }
         self.audio_tx = None;
 
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(std::time::Duration::from_secs(3));
+        // Cancel what is left of the session task. Never blocks, so the
+        // client can be dropped on a runtime thread.
+        if let Some(session) = self._session_handle.take() {
+            session.abort();
         }
 
         log::info!("OpenAiRealtimeClient: dropped");
@@ -706,7 +703,7 @@ struct OpenAiRealtimeSessionCtx {
 }
 
 /// Emit [`OpenAiRealtimeEvent::Disconnected`] exactly once across all the
-/// places that can observe a single teardown (`disconnect()`/`Drop` and the
+/// places that can observe a single teardown (`close()`/`Drop` and the
 /// session task's exit/reconnect paths). Returns `true` if this call was the
 /// one that actually emitted, `false` if a previous call already did.
 fn emit_disconnected_once(
@@ -1639,7 +1636,7 @@ mod tests {
                 .store(RECONNECT_AUDIO_BUFFER_MAX_CHUNKS, Ordering::SeqCst);
             assert_eq!(client.send_audio(&[0.1]).unwrap_err(), "runtime/timeout");
             // Model the caller cleaning up after the failed audio send.
-            client.disconnect();
+            client.request_stop();
             assert_eq!(client.commit().unwrap_err(), "runtime/timeout");
 
             peer.await.unwrap();
@@ -2564,12 +2561,12 @@ mod tests {
         assert!(!client.is_connected());
     }
 
-    #[test]
-    fn connect_fails_without_api_key() {
+    #[tokio::test]
+    async fn connect_fails_without_api_key() {
         let mut config = test_config();
         config.api_key.clear();
         let mut client = OpenAiRealtimeClient::new(config);
-        let result = client.connect();
+        let result = client.connect(&tokio::runtime::Handle::current()).await;
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -2581,12 +2578,17 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn connect_fails_with_whitespace_api_key() {
+    #[tokio::test]
+    async fn connect_fails_with_whitespace_api_key() {
         let mut config = test_config();
         config.api_key = "   ".into();
         let mut client = OpenAiRealtimeClient::new(config);
-        assert!(client.connect().is_err());
+        assert!(
+            client
+                .connect(&tokio::runtime::Handle::current())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -3198,7 +3200,7 @@ mod tests {
 
         // First caller wins and emits.
         assert!(emit_disconnected_once(&tx, &guard));
-        // All subsequent callers (disconnect() + session task) are no-ops.
+        // All subsequent callers (close() + session task) are no-ops.
         assert!(!emit_disconnected_once(&tx, &guard));
         assert!(!emit_disconnected_once(&tx, &guard));
 
