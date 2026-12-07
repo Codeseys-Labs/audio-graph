@@ -704,6 +704,14 @@ remaining provenance fields are an accepted target, not fully implemented
 behavior; current processing must not be described as preserving all capture
 loss or source-clock truth.
 
+Local Whisper currently batches incoming chunks into approximately 2 s segments
+with 0.5 s retained overlap (`speech/mod.rs`, `AudioAccumulator`); live
+clustering runs its scheduled windows even when the input is silent. The
+pause-driven segmentation and silence gate proposed in #704 are not implemented.
+The [Silero/tract compatibility probe](research/silero-tract-vad-2026-12-07.md)
+demonstrates numerical parity, but also identifies allocation and native-build
+constraints that must be resolved before enabling the cascade.
+
 > **Implementation note:** for the `Simple` and `Sortformer` backends,
 > diarization does **not** run on a dedicated thread in the live path.
 > `DiarizationWorker::run()` exists but the pipeline calls `process_input(...)`
