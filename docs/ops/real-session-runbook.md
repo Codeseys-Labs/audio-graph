@@ -379,18 +379,18 @@ The exit status is non-zero when a phase did not finish (WebdriverIO's status, o
 1. Waits for the shell; sets the window to 1680 × 1050 so the `wide` layout tier pins the Speaker identity panel; installs a notification observer in the page that counts every notification element added, by severity and by kind (question card naming an anonymous label, a renamed cluster's anonymous label, a run label, or other).
 2. Records the planned-route chip. Aborts if the strip says the route is not configured.
 3. Calls `list_audio_sources`; requires exactly one source whose type is `SystemDefault` (default route) or a supported `Device` output whose exact device id matches the private snapshot (explicit route), and exactly one source row showing it; ticks it; aborts before Start unless it is then the only ticked row. The evidence records the source type, not its name or id.
-4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`).
-5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold.
-6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable.
-7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView. After it, the driver records `stopCoverage`: what the app's Stop pass says about each lane (section 7, "Stop coverage per lane").
-8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Right after Stop the app shows the just-stopped session from the data it already holds and does not load it when its row is selected; that view keeps only the latest 500 segments and has no timeline. So the driver waits up to 5 s for the detail's **Saved version** control and, if it is there, presses it (once; it does nothing if the control is already on), which shows the session as saved. After a relaunch there is no such control: selecting the row loads the session. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). On the Transcript lens the driver also waits, within the same 90 s, for the stored session's Review pane, which loads before it shows rows. An app that offers no saved version keeps the resident view, which is read as it is when the 90 s end. The lens record's `review` says which of the two was read, and its `loadMs` includes this wait. On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
+4. Starts the player on the cut audio (`ffplay` for default, SoundCard on the decoded PCM for explicit). The default route waits 3 s; the explicit route waits 3 to 8 s for the frame count to rise above the first one a read succeeds in getting at or after the 3 s mark, restarts once, then fails with `player_not_advancing` (section 4). Then clicks **Start** (`button[aria-label="Start"]`; Start is capture plus transcription). Times Start to the "Live session" state (abort after 60 s) and Start to the first transcript row (up to 180 s from the Live session state; none fails the phase with `no_first_transcript`). `firstTranscript.msFromStart` counts from the Start click and `msFromLive` from the moment the strip read Live session.
+5. At the mode's sample interval (section 4), takes a sample of transcript counts per speaker label and seconds, live graph counts and node types, stage states (the `capture` and `pipeline` stages carry no count: this app leaves both at zero), the player's progress on the explicit route, projection scheduler counters including each lane's `stale_discards_by_code`, speaker clusters, notes counts, materialized graph counts and coverage, the session's index row, and the DOM (live state, mounted transcript rows, speaker chips, visible toasts, alerts, observer counts). Additional diagnostic-only chronology records adjacent equal and backward starts, repeated segment ids, first/last time and per-label seconds for original and replacement Deepgram socket speaker ids (missing speaker ids are unclassified), and the refused-final counter. Saved reads record the same counts and equality of ordered ids/times with live; a private digest compares the saved order after relaunch. None of these additions changes a grading threshold. Each saved graph read is also reduced per speaker group inside the WebView: a group is a cluster from `list_session_speaker_clusters` with the speakers linked into it, and each group's counts leave the page with no label or origin (section 7, "Check c saved graph"). The driver keeps every sample's group counts in its memory; when a rename makes a group a target, it records that target's counts from the earlier samples as one `graphSpeakerBefore` record, and later samples carry them under `materializedGraph.speakers`. Saved reads also count the notes still active (`notes.active`) and read the saved timeline the way the Timeline lens does, at most 200 entries (`timeline.entries`, with the session's `total`).
+6. From the mode's naming minute (section 4), or at the forced reconnect if it comes first and both speakers are there, as soon as two anonymous clusters with at least 2 spans exist, names the two largest through the Speaker identity panel: **Rename**, type `E1 Host` or `E1 Guest`, **Save name**. It classifies the panel's response (`renamed` only when the status line reads exactly "Renamed to <name>"), then reads the cluster list back and records whether that cluster now carries the name with state `user_confirmed`. It keeps waiting for the second cluster until 30 s before Stop; if two clusters never appear by then, check c is recorded as not testable. Each `nameResult` holds `questionToastsAtRename`, the observer's count of question notifications at that moment. Right before each rename and right after its read-back, the driver reads the saved graph for that speaker once more; a verified rename records the two reads as one `graphSpeakerAtRename` record, with the counts a sample holds.
+7. At the capture length, clicks **Stop**, records the player's position (explicit route), and waits up to 60 s for the strip to read "Ready". `stop.toReadyMs` counts from when the Stop click returned and `toReadyFromStopClickMs` from just before the click began. Stops the player and waits for it to exit. Samples again at 5, 15, 30, 60 and 120 s after Stop, comparing the live transcript's last segment with the saved transcript. The 120 s sample also reads production note display and reduces check c evidence inside the WebView. After it, the driver records `stopCoverage`: what the app's Stop pass says about each lane (section 7, "Stop coverage per lane").
+8. Opens **Sessions**, selects the session row, and opens the Transcript, Notes, Graph and Timeline lenses. Right after Stop the app shows the just-stopped session from the data it already holds and does not load it when its row is selected; that view keeps only the latest 500 segments and has no timeline. So the driver waits up to 5 s for the detail's **Saved version** control and, if it is there, presses it (once; it does nothing if the control is already on), which shows the session as saved. After a relaunch there is no such control: selecting the row loads the session. Each lens is polled until it leaves "Loading…" (up to 90 s) and classified as `loaded`, `empty`, `error`, `blank` or `timeout`, with any known notice (behind transcript, basis unavailable, projection gap, stale view). The Notes and Timeline lens records also hold `items`: the notes the lens lists, and the timeline blocks it draws. On the Transcript lens the driver also waits, within the same 90 s, for the stored session's Review pane, which loads before it shows rows. An app that offers no saved version keeps the resident view, which is read as it is when the 90 s end. The lens record's `review` says which of the two was read, and its `loadMs` includes this wait. On the Transcript lens, which opens with the last 200 segments, it presses the "Show N earlier segments" control until the first saved segment is mounted or the control is gone, at most 25 times (200 segments a press). It then scrolls to the top and records the presses, the rows mounted, why it stopped pressing (`first_mounted`, `control_gone`, `press_limit` when the bound is hit, `press_no_effect` when a press mounts nothing within 10 s) and whether the first saved segment is mounted.
 9. Closes the app through its main window (`CloseMainWindow`, the same as clicking the window's X) and waits up to 30 s, whether or not the request was accepted (a hidden window does not accept it). The driver records `appClose` with close-request acceptance, elapsed milliseconds to observed process exit (null if not observed), whether it exited on its own within the wait, whether the kit requested a forced exit, and the observed ending actor. On timeout the kit attempts the fallback kill before WebdriverIO teardown, so a timeout remains `timeout` even if the kill succeeds. An unconfirmed termination is `unknown`, never graceful; the phase shell cleanup outcome and WDIO status remain separate evidence. `run.phase_closes` exports these observations for both phases (including nulls for an unobserved or unattempted close). `wdioTeardownEnded: false` means WebdriverIO's teardown did not end the process: either it was already gone before teardown (`processGoneBeforeWdioTeardown: true`), or it was still running after teardown and the phase's shell cleanup dealt with it (`processGoneBeforeWdioTeardown: false`, with `cleanup` of `graceful`, `forced` or `still_running`). Null means attribution is unknown, not that teardown was proven to end it. A failed live phase that issued Start but has not observed Ready first tries Stop (if it has not already clicked Stop) and polls for Ready with a 60 s polling budget (individual WebDriver calls retain their transport timeout), without the player-aware wait. `captureStoppedBeforeClose` is true when Ready was observed, false when this recovery could not confirm Ready (the app may still be capturing), and null when Start was not issued, including relaunch. `graceful` means only that the process went away by itself within the wait, regardless of whether the request was accepted; `closeRequested` and the observed process `exitCode` (null when not observed or unavailable) are separate facts. `none` means no matching process was present at close; its ending actor is unknown. `not_unique` means more than one matching process was present and the driver did not choose one to close. `error` means the close observation failed. `phaseRan` means the wrapper ran that WebdriverIO phase, not that a close request was issued. `run.player` exports the closed playback lifecycle records.
 
 **Reconnect modes only: the restart notice and one re-link**
 
 These steps happen at the forced reconnect, inside step 5, and again in the relaunch phase. Check i (section 7) grades them. They use the controls a person would use. No suggestion is confirmed or dismissed. Records hold counts, booleans, milliseconds and closed words; no speaker name or transcript text.
 
-1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`). `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
+1. **A name before the restart.** If step 6 already renamed the largest speaker to `E1 Host` and the cluster list confirms it, that name is used (`testName: run_label`) and nothing is renamed again, so check c keeps its name. Otherwise the speaker with the most spans is renamed to `Kit Speaker A` through its card: **Rename**, the input, **Save name** (`testName: kit_name`); that speaker is then a third target of the saved graph reading (`kit_speaker`), with the same two reads around its rename. `renameBeforeReconnect` is `done`, `no_speaker` (no card within 60 s), `control_missing` (the panel, the card or a control is not there) or `refused` (the cluster list does not show the confirmed name within 30 s). A naming step still pending goes first when both speakers are there, so the rename here cannot take one of its two. With only one speaker there, this rename takes it, and step 6 then needs two other anonymous speakers. Then the reconnect is forced, and `forcedReconnect.sinceStartS` is the time it was forced (the fixture's `coverage` places the drop with it).
 2. **Notice and marker.** Up to 120 s for the restart notice in the page and a restart marker in the live transcript. `reconnectNotice` records whether each was seen, the milliseconds from the forced reconnect, and the marker count.
 3. **Link.** Up to 120 s for a quick link whose accessible name starts `Same as <name>: link `, preferring one whose speaker has a row after the last marker. With `RS_RELINK_MIN_S` set (section 4, "Optional late re-link"), the driver then waits before the click: until the minimum time since the notice has passed and at least one active note shows the anonymous label of this speaker, or until the maximum. It reads the session export about every 10 s for that, in the page, and keeps counts only. `reconnectLateLink` records `minS`, `maxS`, `waitedMs`, `sinceNoticeMs`, `notesAtLink`, `rowsAtLink` (mounted transcript rows showing that speaker's label), `linked` (whether the button was clicked) and `reason`: `note_shows_label`, `max_wait`, `notes_unreadable` (the maximum passed and the export never gave a count) or `no_notice` (nothing to wait from; it links at once). What the link tracks is read after the wait. 30 s after the click that made the link that stays (the second one, or the first if no Undo was offered), `reconnectLateLinkAfter` records how many notes still show the label (`notes`) and the time since that click (`sinceLinkMs`). Before the click the driver notes the ids of that speaker's rows after the marker (`trackedRows` is their number; the ids stay in its memory). The button is found in that speaker's card by its accessible name and clicked in one page call; if there is not exactly one enabled match for 10 s, the result is `link_gone` and the steps end. It then waits up to 30 s for **Undo** and for the tracked rows to show the name. Recorded: `trackedPresent` and `trackedNamed` (tracked rows still in the page, and those showing the name), `undoPresent`, focus (`undo`, `body` or `other`), whether the speaker's label is `anonymous` or `named`, and `beforeMarkerKept` (a row from before the marker that showed the name still does; null if there was none or it left the page). A marker is not a row.
 4. **Undo.** Clicks **Undo** and waits up to 30 s. Recorded: whether Undo is gone (`undoGone`), whether the linked speaker's own card is back (`cardBack`), speaker cards before and after, focus (`card`, `panel`, `body` or `other`), and the same two tracked-row counts.
@@ -402,7 +402,7 @@ These steps happen at the forced reconnect, inside step 5, and again in the rela
 **Relaunch phase**
 
 1. Starts the same binary on the same data root, waits for the shell, installs the observer.
-2. Reads the stored session's index row, notes and materialized graph counts, then repeats the note display probe and records whether the private digest agrees. The active-cluster IPC is scoped to the active session. Check c derives reload identities from the verified speaker history in the export of the stored session.
+2. Reads the stored session's index row, notes, saved timeline and materialized graph counts (per target too, with the groups taken from the verified speaker history in the export), then repeats the note display probe and records whether the private digest agrees. The active-cluster IPC is scoped to the active session. Check c derives reload identities from the verified speaker history in the export of the stored session.
 3. Reviews the four lenses as in step 8, then closes the app the same way.
 
 Closing the app from inside the test ends the WebDriver connection before WebdriverIO's own teardown. WebdriverIO then reports the spec as `FAILED` and exits 1, with `DELETE /session/<id>` refused (`ECONNREFUSED`) and "Failed launching test session" in `evidence/wdio/wdio.log`. That is the expected teardown after a normal close, seen in both phases of the first kit smoke: the `done` record in `metrics.jsonl` is the authority for the checks, and `run.sh` reports the teardown as a note (section 4). Any other error in `wdio.log` is a real failure.
@@ -426,19 +426,52 @@ graphs are unchanged. See [panel Question A](../reviews/2026-12-06-panel-goal-6-
 
 | Check | Passes when |
 |---|---|
-| a. Live transcript, saved | A transcript row appears within 180 s of the Live session state (none fails this check and ends the live phase; `liveFailure` names it, and `audioReachedPipeline` says whether audio got that far). At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. |
+| a. Live transcript, saved | A transcript row appears within 180 s of the Live session state (none fails this check and ends the live phase; `liveFailure` names it, and `audioReachedPipeline` says whether audio got that far). At Stop + 120 s, the saved and live segment counts match. No sampled live transcript has a start time earlier than the previous segment. The last saved end time is within 10% of the capture length, with at least 15 s of tolerance for short runs. Evidence contains counts and times only. `firstTranscriptMs` counts from the Start click; `firstTranscriptFromLiveMs`, reported, from the Live session state. |
 | b. Diarization | At least two speaker labels each hold at least 5 % of the transcribed seconds. Reported: labels, segments, seconds and share per label |
-| c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, both graph views, and the relaunched Transcript lens show both names. Sample the saved lens after revealing earlier rows. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below; on the rehearsal audio it reads `not_testable` until the fixture's `coverage` step and a second `summarize.ts` (section 4, "A full rehearsal, in order", step 5). Exercised through **Rename**. |
+| c. Speaker identification | Both eligible clusters were renamed and read back as `user_confirmed`. The first transcript chip sample after the rename, the live graph and the relaunched Transcript lens show both names. In the saved graph, each renamed speaker's tied node shows its name in every sample after the rename and after the relaunch ("Check c saved graph" below). Sample the saved lens after revealing earlier rows. No question notification uses a renamed cluster's anonymous label after rename. The Notes part uses the two display reads and corpus qualification described below; on the rehearsal audio it reads `not_testable` until the fixture's `coverage` step and a second `summarize.ts` (section 4, "A full rehearsal, in order", step 5). Exercised through **Rename**. |
 | d. Notes | Notes exist, the count never falls across live samples, and it is higher at Stop than at mid-capture |
-| e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
-| f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed |
-| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts. Each launch must also have closed cleanly: by its exit codes, and with the driver seeing the process go by itself ("Exit" below) |
+| e. Knowledge graph | Live and materialized node counts must each grow after mid-capture and never fall between successful live reads, with one allowance for the materialized count: between two consecutive reads it may fall by at most as much as its tied count (nodes with a speaker origin) fell, because a resolved read folds the tied nodes of linked speakers into one. A fall of untied nodes is a loss. `materializedFoldFalls` reports the falls the allowance covered and `materializedTied` the last tied count. A failed read supplies no sample. A successful read of an absent materialized graph counts as zero. The summary reports missing sample counts. If either series lacks its midpoint or last live count, growth is `not_testable` unless an observed failure already settles the check. |
+| f. Stop | The strip returns to Ready within 60 s of Stop (a timeout fails), and the live transcript's last segment 120 s after Stop is in the saved transcript. This does not measure whether the last seconds of speech before Stop were transcribed. `toReadyMs` counts from when the Stop click returned; `toReadyFromStopClickMs`, reported, from just before the click began |
+| g. Reload | 120 s after Stop, with the app still running, the session row reads `complete` with a duration. This in-process read is the evidence for #607: `active` exists only inside the running process, because a normal exit finalizes the row and the next launch marks a killed one `crashed`. After the relaunch the row still reads `complete`; this part is graded only when the live phase closed the app normally (`liveAppClose: graceful`), because a forced close leaves `crashed` by design. The relaunch, a fresh process, must read the same counts as the live end state: saved segments, notes, materialized nodes and edges (`sameAfterRelaunch`). Every lens reaches `loaded` with no notice, after Stop and after the relaunch (#608 shows as `behind_transcript`). The first saved segment is mounted after pressing "Show N earlier segments" until it is there or the control is gone, then scrolling to the top (#611, #630); graded in the live phase, reported for the relaunch. `firstSegmentAccess` holds the presses, the rows mounted before and after, and why the pressing stopped; `press_limit` and `press_no_effect` are failures of the control or the kit, so look before blaming the app. A session of 200 segments or fewer, every smoke included, has no such control and reads 0 presses. The Graph lens counts equal the materialized graph counts; both sides are resolved reads, so a fold of linked speakers' nodes shows on both. Reported, not graded: `notesLensMatchesSaved` (the Notes lens lists as many notes as are active in the saved notes) and `timelineLensMatchesSaved` (the Timeline lens draws as many blocks as the saved timeline read returns), each after Stop and after the relaunch, null when either side was not read. Each launch must also have closed cleanly: by its exit codes, and with the driver seeing the process go by itself ("Exit" below) |
 | h. No crash, error toast or stuck state | At Stop + 120 s, neither `entity_extraction` nor `graph` reads `Running` (#609). The observer saw no error notification and no sample saw an alert region. The live log contains zero `ERROR` lines and zero refused transcript finals. A reconnect mode also requires IPC acceptance, one observed forced socket drop, and a reconnect attempt. |
 | i. Restart notice and one re-link | The two reconnect modes only; other modes read `not_applicable`. The notice and the marker are seen within 120 s. The rows judged are the linked speaker's rows after the marker, tracked from before the click: the link gives every one still in the page the name, a row before the marker keeps the name, and **Undo** is offered. Undo takes the name off the tracked rows, removes its own control and brings the speaker's card back; the second link is `done` and puts the name back. After the relaunch the transcript has a marker with the review text and at least one row after it with the name. Focus after link and Undo is reported, never graded. `not_measured`: no speaker to name before the restart (whatever the notice did: the app then has none to show), or the notice and marker seen and `no_quick_link`. `not_testable`: no tracked row, or none left in the page at a step, with nothing else failing; `panel_unavailable`; `link_gone` |
 
 A full rehearsal of the speaker work ([#667](https://github.com/Codeseys-Labs/audio-graph/issues/667)) is a `reconnect` run on the rehearsal audio with every check from a to h passing and check i passing: "8 of 8 plus i". Section 4, "A full rehearsal, in order", has the commands, the fixture `coverage` step included. A `reconnect-smoke` run is never one. `not_measured` is not a pass; run it again with audio in which two speakers talk on both sides of the restart.
 
 **Short runs.** A smoke (3 minutes) checks that the kit and the app work end to end. Its b, c, d and e verdicts depend on the window: a second speaker may say little; the rename may come so late that no question notification or note follows it; and growth past mid-capture is measured over 90 seconds. Read b, c, d and e from a long run; do not report a smoke's b, c, d or e as an app result, and do not lower the thresholds to make a short run pass. The same holds for `reconnect-smoke`; its check i and exit checks are graded as in `reconnect`.
+
+### Check c saved graph
+
+The app ties a Person node to the speaker it stands for (`speaker_origin`: provider, timeline and speaker id) when it accepts a Graph patch, and the saved graph read shows that node under its speaker's current name ([#735](https://github.com/Codeseys-Labs/audio-graph/issues/735)). Check c reads this per rename target: `host` (`E1 Host`), `guest` (`E1 Guest`) and, in a reconnect mode where the kit renamed that speaker before the forced reconnect, `kit_speaker` (`Kit Speaker A`). A target's group is its cluster and every speaker linked into it. During capture the groups come from `list_session_speaker_clusters`; after the relaunch, from the verified speaker history in the export of the stored session. A group's anonymous labels are the labels its speakers had before any name.
+
+At every saved graph read the WebView counts, for each target, over rows not invalidated:
+
+| Field | Counts |
+|---|---|
+| `tiedNodes` | nodes tied to one of the group's speakers |
+| `tiedNamed` | of those, the nodes whose name is the group's confirmed name |
+| `tiedAnonymous` | of those, the nodes whose name is one of the group's anonymous labels |
+| `tiedEdges` | edges with a tied node at either end |
+| `tiedUpdatedBySequence` | the highest `updated_by_sequence` of the tied nodes (null with none) |
+| `oldLabelNodes`, `oldLabelEdges` | nodes named with one of the group's anonymous labels, tied or not, and the edges on them |
+| `oldLabelTied` | of those nodes, the ones tied to the group |
+| `untiedPersonNamed` | untied Person nodes with the group's confirmed name |
+
+Each read also records the graph's `lastSequence`, `tied` (every row with a speaker origin, as `nodes` counts every row) and `tiedUnknownOrigin` (tied rows whose origin is in no group; null when the groups could not be read). An app build that writes no `speaker_origin` reads zero tied nodes everywhere.
+
+`checks.c.savedGraph.<target>` grades the rows after that target's rename (the rename verified as `user_confirmed`) and the relaunch row:
+
+- `fail` with `failures`: `tied_node_not_named` (a row with a tied node that is not all named), `fold_did_not_hold` (more than one tied node in a row: the read did not fold the group into one) or `tied_node_lost` (no tied node in a row after one was seen, the relaunch included).
+- `pass` when nothing failed, a tied node was seen, and the relaunch row has one.
+- `not_testable` otherwise: no tied node after the rename, or no relaunch row (`reloadSample: false`). A target that was not renamed is null.
+
+A successful read of an absent graph is a row with no tied node, during capture and after the relaunch, so a tied node seen before it reads as lost. A failed read, or one where the speaker groups could not be read, is no row.
+
+`checks.c.savedGraph.result` passes when every target passes, fails when one fails, and is otherwise `not_testable`. It is part of check c. Reported with it, never graded: `samplesAfterRename`, `samplesWithTiedNode` and `firstSampleWithTiedNode` (seconds since Start; null without rows); `followedWithoutPatch`, true when the name changed between two rows and the tied node's `updated_by_sequence` did not, false when every such change came with a write, null when no change from the anonymous label to the name was sampled; `followedPair`, the two rows of that change with whether the graph's `lastSequence` moved between them; `oldLabelNodesMax`, `oldLabelEdgesMax` and `untiedPersonNamedMax` over the rows after the rename; and `rows`, every row with `afterRename`. The two reads around the rename itself are rows too (`stage` `before_rename` and `after_rename`): a few seconds apart, they leave a patch little time to come in between, so `followedWithoutPatch` usually rests on them. They are reported and never graded; the verdict reads the samples and the relaunch. `checks.c.materializedGraphNamed`, whether any saved node had the name at the last sample, is reported and no longer graded.
+
+A saved graph read that could not use the session's speaker history shows tied nodes under their fallback labels and folds nothing; the app then logs `graph_speaker_labels_unavailable` at WARN. `graphSpeakerLabelsUnavailable` in `summary.json` counts those lines per launch (null without a counted log, or from a scan by an earlier kit). Read a `tied_node_not_named` or a `fold_did_not_hold` together with it: a count above zero says the read lacked the history; zero says the history was read and the name still did not show.
+
+`checks.c.questionToastsAfterRename` reports, per rename, the question notifications of any kind the observer counted between that rename and the 120 s sample (null when either count is missing), beside the graded zero of `questionToastsWithRenamedAnonLabel`.
 
 ### Check c note display and corpus
 
@@ -482,9 +515,9 @@ Beside the lanes, `format` is `fail` when any of these lines is not exactly its 
 
 **Late re-link** ([#257](https://github.com/Codeseys-Labs/audio-graph/issues/257)). `checks.i.lateLink` is null unless the run asked for it. Otherwise it holds the fields of `reconnectLateLink` and, under `after`, the 30 s count. The count at the end of the run is `checks.i.notesShowingLinkedLabel` (`stopPlus120`, and `reload` after the relaunch), which every reconnect run has. All of it is reported, never graded.
 
-**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
+**The app log.** With `AUDIOGRAPH_DATA_DIR` set, the app writes its log under that data root: `<run>\data\logs\audio-graph.log`, at its saved level (trace on the E1 machine, which can include provider payload fragments), and archives it at the next launch on the same data root, leaving `%APPDATA%\audio-graph\logs\` untouched. Without `AUDIOGRAPH_DATA_DIR` the app writes there, as before. `logscan.ts` is given the data root and reads that file and no other; the kit never reads the logs folder under `%APPDATA%`. When it cannot count the run's log, `log-*.json` holds `{"unavailable": <reason>}`, `logScan` in `summary.json` names the reason per launch, and every check that reads the log has no evidence for that launch: `no_run_logs_folder` (an app build that logs elsewhere), `no_run_log_file`, `run_log_unreadable`, `log_outside_run_data_root` (the logs folder or the log is a link that leads elsewhere), `no_log_lines` or `log_starts_before_phase`. `logScan` reads `scanned` for a counted log and `no_scan` when the scan itself failed. A fresh run folder has no `logs` folder, so the live phase leaves only the active log, and the relaunch moves it to `audio-graph-<YYYYMMDD-HHMMSS>.log` and starts a new one. Further archives in the same second add a ten-digit counter before the extension, starting at `_0000000001`. `logscan.ts` counts the archived logs beside the active one, without reading them, before it reads that one and again after, also when it then gives up on it, and `summary.json` reports them as `archivedLogs.live` and `archivedLogs.relaunch`: expected 0, then 1. More means another copy used the same data root during the run; then every counted log reads `extra_run_log` in `logScan`, and no check takes evidence from either launch's log. `logscan.ts` reads the log right after each phase and emits only: line counts per level; `WARN` and `ERROR` lines counted by target and by known message template (`projection_apply_failed`, `projection_generation_failed`, `credential_store_warning`, `asr_reconnecting`, `session_export_bundle.response_large`, `session_export_bundle`, `graph_speaker_labels_unavailable`, a holdback or Stop code under its own name, otherwise `unlisted`; known close and shutdown codes at `WARN` are left to "Exit" and not repeated here), with `kind=Notes|Graph` where the line names a lane (`lane=notes` or the older `kind=Notes`); closed `error_code=` and `reason=` values; reconnect attempts; lines mentioning `network_unreachable` at any level; and receiver disconnects (one is the normal close at Stop). Keepalive send failures count under `asr_keepalive_failed`; stalled-socket and reconnect reasons appear as `reason=` codes. It also counts the app's close and shutdown codes ("Exit" below). It also counts the capture and pipeline lines of `captureFlow`, the `Projection stale discard` lines described above, and the `projection.coverage_latency` lines; these give numbers, closed words and the latency lines' field names only. `projectionProblemsBeforeForcedReconnect` and `projectionProblemsAfterForcedReconnect` split the failed Notes and Graph job lines (WARN and ERROR, by template, lane and `error_code`) at the forced reconnect's log line; the older names `projectionProblemsBefore` and `projectionProblemsAfter` hold the same counts for one more release, and `summary.json` adds the new names to a scan that has only the old ones. `graphSpeakerOrigins` counts the Graph job's `projection.graph_speaker_origins lane=graph tied=<n> shared_label_untied=<n> tied_merges_refused=<n>` lines and sums each field (null with no line); `malformed` counts lines with the marker in another form. `logging` counts the file logger's `logging/file_enabled mode=<archive|overwrite>`, `logging/level_applied level=<OFF|ERROR|WARN|INFO|DEBUG|TRACE>` and `logging/archives_purged` lines; a value outside those sets is counted as `unlisted_value` and other forms as `malformed`. `summary.json` reports both per launch as `graphSpeakerOrigins` and `logging`. Read them together with `levels.INFO`: zero counts can also mean the saved log level did not include INFO.
 
-**Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0). `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
+**Holdback and Stop codes.** `logLive.projectionStop` and `logRelaunch.projectionStop` count, per launch, each of `projection_stop.waiting_for_transcript_tail`, `projection_stop.transcript_tail_unconfirmed`, `projection_stop.policy_refused`, `projection_stop.superseded`, `projection_capture.coverage_unverified`, `projection_observation.clock_spawn_failed` and `projection_dispatch.stopped`, whole message only; `unknown` counts any other line that starts with one of those four prefixes (expected 0), except the retry lines below, which `projectionStop.retry` counts. `projection_dispatch.stopped` is logged at DEBUG, so a 0 at a saved level of INFO says nothing about it. Reported; a code logged at ERROR still counts for check h like any ERROR line. The offline tests fail when the source gains or loses one.
 
 **Stop retry amendment, 2026-12-06.** Each lane can generate one new draft on
 the failed, still-current final basis within its original attempt and time
@@ -493,8 +526,13 @@ supersession, no patch is submitted to the writer. An admitted write retains
 receipt recovery. The eligibility table is in [ADR-0045](../adr/0045-schedule-projections-on-per-kind-coalescing-slots-with-derived-coverage-heads.md#amendment-2026-12-06--one-retry-at-stop).
 The rationale is in [Question B](../reviews/2026-12-06-panel-goal-6-designs.md).
 
-The app emits these INFO lines. The current kit counts them as unknown Stop
-lines. The lane is `notes` or `graph`.
+The app emits these INFO lines. The lane is `notes` or `graph`.
+`projectionStop.retry` counts them per launch: `started` by lane and cause,
+`outcomes` by lane, outcome and cause (`none` unless the outcome is `failed`)
+and `notRetried` by lane and reason. A value outside the closed sets is counted
+as `unlisted_value`, never copied; a line with the marker in another form is
+counted in `malformed` (expected 0). None is counted in `unknown`. `summary.json`
+reports them as `stopRetry.live` and `stopRetry.relaunch`.
 
 | Line | Closed fields |
 |---|---|
@@ -577,6 +615,7 @@ jq -c 'select(.kind=="nameResult")' "$M"
 - `audio_restore` is 0. If not, the terminal says `AUDIO NOT RESTORED`; set the output device back by hand.
 - `ffplay_processes_left` is 0 and `app_close_at_cleanup` is `none` (the phases already closed the app) or `graceful`.
 - `real_root_unchanged` is `true`.
+- `build` names what ran, taken before the live phase: `app_sha256` (the app executable), `kit_sha256` (each kit file; null for one that is not there), `commit` (the checkout's `HEAD`) and `tree_clean` (whether `git status` showed nothing). It is null when the identity could not be taken.
 - `git status` in the checkout shows no `e2e/real-session-*` directory. If one is left, it held files the run did not create; look before deleting.
 
 Left on the machine by design: the run directory (data root with the run's app logs, private with the player's progress counts on the explicit route, evidence) and the kit with its cached audio. With `AUDIOGRAPH_DATA_DIR` set, a build that logs under the data root writes no log files into `%APPDATA%\audio-graph\logs\`. A build from before [#724](https://github.com/Codeseys-Labs/audio-graph/pull/724) leaves the run's log in that default folder, where deleting the run directory does not remove it. Delete the run directory when its report is merged; it holds the session's transcript and its logs. Delete the kit directory, and with it the cached audio, when no more runs need it.
@@ -597,6 +636,7 @@ E1 ran an earlier driver. Its numbers stand, but these differences matter when c
 - Up to and including that run, the Transcript lens's `loadMs` also counted the first-segment step (at least 2 s of scrolling and waiting). Now it stops when the lens is loaded, so it reads about 2 s lower for the same load.
 - Up to and including the Goal 5 run ([#686](https://github.com/Codeseys-Labs/audio-graph/issues/686)), the driver could read the just-stopped session's resident Transcript lens just before the app replaced it with the Review pane. The first-segment step then found that pane still loading, with no rows and no control, and check g failed on a transcript that was there. Now the driver waits for the Review pane first.
 - Up to the app change of [#737](https://github.com/Codeseys-Labs/audio-graph/issues/737), selecting the just-stopped session's row loaded it and replaced its ready lenses with Review panes, and the driver read the Review pane. Now the app keeps the ready lenses on that click, and the driver presses **Saved version** (there is no such control after a relaunch) to read the saved session, as before.
+- Up to the Goal 5 runs, check c passed the saved graph when any saved node had the name, check e counted every fall of the saved node count as a loss, and the Stop retry lines counted as unknown Stop codes. Now check c grades the node tied to each renamed speaker in every sample after the rename and after the relaunch, check e allows a fall that the fold of tied nodes accounts for, and the retry lines have their own counts. `run.json` also names the build.
 - E1's smoke and long runs shared one data root and one metrics file because variables leaked between shells. Now each run has its own directory and takes no overrides.
 - Up to 2026-12-05 the kit clicked Start 3 s after launching the player, kept capturing with no first transcript, and sampled `capture` and `pipeline` stage counts that are always zero. One run captured for 25 minutes from a hung player. Now the explicit route requires progress, a missing first transcript ends the live phase, and those two counts are gone.
 - Up to 2026-12-05 the kit counted three shutdown INFO templates and graded no part of the close, and had no check i. Now it counts the app's exit codes, check g fails on an unclean close, and a `reconnect` run drives the restart notice and one re-link.
@@ -753,6 +793,25 @@ PLAYER_STOP=$(cygpath -w "$RUN/private/player-stop")
 note "run directory $RUNW"
 
 STARTED=false AUDIO_SOURCE=none AUDIO_FIXTURE_HASH=null SETUP_STATUS=0 WDIO_LIVE= WDIO_RELAUNCH= RESTORE_STATUS= TONE_PID= DEFAULT_STATUS= MONITOR_PID= MONITOR_STATUS= DRV_FILES=()
+# What this run graded, set before the driver files go into the checkout; null until then.
+BUILD_JSON=null
+# The build's identity, as closed values: the SHA-256 of the app executable and
+# of each kit file, the checkout's commit, and whether its tree was clean.
+build_identity() {
+  local f h kit= commit clean
+  sha() { local s; s=$(sha256sum -- "$1" 2>/dev/null | cut -c1-64) || true; [[ "$s" =~ ^[0-9a-f]{64}$ ]] && echo "\"$s\"" || echo null; }
+  for f in run.sh audio.py wdio.conf.ts session.e2e.ts logscan.ts summarize.ts; do
+    h=$(sha "$KIT/$f"); kit+="${kit:+,}\"$f\":$h"
+  done
+  commit=$(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null) || commit=
+  [[ "$commit" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && commit="\"$commit\"" || commit=null
+  if clean=$(git -C "$CHECKOUT" status --porcelain 2>/dev/null); then
+    [[ -z "$clean" ]] && clean=true || clean=false
+  else
+    clean=null
+  fi
+  printf '{"app_sha256":%s,"kit_sha256":{%s},"commit":%s,"tree_clean":%s}' "$(sha "$APP")" "$kit" "$commit" "$clean"
+}
 cfg_meta() {
   find "$APPDATAU/com.rsac.audiograph" "$APPDATAU/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\n' 2>/dev/null \
     | sort | sha256sum | cut -c1-64
@@ -830,9 +889,9 @@ cleanup() {
   if [[ -d "$RUN/download" ]] && inside "$RUN/download" "$RUN"; then rm -rf -- "$RUN/download"; fi
   local fp_after cfg_after
   fp_after=$(fingerprint); cfg_after=$(cfg_meta)
-  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s}\n' \
+  printf '{"mode":"%s","started":%s,"failure_reason":"%s","audio_source":"%s","audio_fixture_sha256":%s,"specific_output":%s,"default_monitor_status":%s,"default_guard_status":%s,"targeted_players_left":%s,"setup_status":%s,"wdio_live":%s,"wdio_relaunch":%s,"audio_restore":%s,"app_close_at_cleanup":"%s","ffplay_processes_left":%s,"real_root_unchanged":%s,"config_files_unchanged":%s,"build":%s}\n' \
     "$MODE" "$STARTED" "${FAIL_REASON:-none}" "$AUDIO_SOURCE" "$AUDIO_FIXTURE_HASH" "$SPECIFIC_OUTPUT" "${MONITOR_STATUS:-null}" "${DEFAULT_STATUS:-null}" "${targeted_left:-null}" "$status" "${WDIO_LIVE:-null}" "${WDIO_RELAUNCH:-null}" "${RESTORE_STATUS:-null}" "$app_close" "${player_left:-null}" \
-    "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" \
+    "$([[ "$fp_after" == "$FP_BEFORE" ]] && echo true || echo false)" "$([[ "$cfg_after" == "$CFG_BEFORE" ]] && echo true || echo false)" "$BUILD_JSON" \
     > "$EV/run.json"
   bun -e '
       const fs = require("node:fs");
@@ -941,7 +1000,9 @@ if [[ "$SPECIFIC_OUTPUT" == true ]]; then
   [[ "$decoded_us" =~ ^[0-9]+$ ]] && (( decoded_us >= NEED_S * 1000000 )) || not_started audio_too_short "decoded PCM is too short"
 fi
 
-# ── Driver files: a new directory in the checkout, never an existing one ───
+# ── Build identity, then the driver files: a new directory in the checkout ──
+# Taken before that directory exists, so `tree_clean` describes the checkout as built.
+BUILD_JSON=$(build_identity) || BUILD_JSON=null
 mkdir "$DRV" || die "$DRV already exists"
 for f in wdio.conf.ts session.e2e.ts; do
   [[ -e "$DRV/$f" ]] && die "refusing to overwrite $DRV/$f"
@@ -1462,9 +1523,12 @@ function scrub(value: unknown): unknown {
   }
   return value;
 }
-function record(kind: string, data: Record<string, unknown> = {}): void {
-  const line = scrub({ kind, phase: PHASE, at: new Date().toISOString(), t: (Date.now() - t0) / 1000, ...data });
+/** Append one record; returns its `t`, so a private note can be matched to it later. */
+function record(kind: string, data: Record<string, unknown> = {}): number {
+  const t = (Date.now() - t0) / 1000;
+  const line = scrub({ kind, phase: PHASE, at: new Date().toISOString(), t, ...data });
   appendFileSync(METRICS, `${JSON.stringify(line)}\n`);
+  return t;
 }
 
 // Private phase handoff. Its fields stay out of metrics.
@@ -1640,24 +1704,23 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
       else {
         out.notes = {
           notes: na.v.notes?.notes?.length ?? 0,
+          // The notes the Notes lens lists: those not invalidated.
+          active: (na.v.notes?.notes ?? []).filter((n: { valid_until_ms?: unknown }) => n.valid_until_ms == null).length,
           lastSequence: na.v.notes?.last_sequence ?? null,
           projectionEvents: na.v.projection_events?.length ?? 0,
           basisUnavailable: Boolean(na.v.basis_unavailable),
           coverage: typeof na.v.notes?.transcript_coverage === "string" ? na.v.notes.transcript_coverage : null,
         };
       }
-      const mg = await call("load_session_graph_artifact_cmd", { sessionId: a.sessionId });
-      out.materializedGraph = mg.error
-        ? { error: mg.error }
-        : mg.v === null
-          ? null
-          : {
-              nodes: mg.v.nodes.length,
-              edges: mg.v.edges.length,
-              lastSequence: mg.v.last_sequence,
-              coverage: typeof mg.v.transcript_coverage === "string" ? mg.v.transcript_coverage : null,
-              labelNodes: a.labels.map((l) => mg.v.nodes.some((n: { name?: string }) => n.name === l)),
-            };
+      // The saved graph is read by collectGraphEvidence, after this call.
+      if (a.checkSaved) {
+        // The fold the Timeline lens shows, capped as the lens caps it (TRANSCRIPT_WINDOW_SIZE).
+        const tl = await call("build_session_timeline_cmd", { sessionId: a.sessionId, limit: 200 });
+        out.timeline = tl.error ? { error: tl.error } : {
+          entries: Array.isArray(tl.v?.entries) ? tl.v.entries.length : null,
+          total: typeof tl.v?.total_count === "number" ? tl.v.total_count : null,
+        };
+      }
       const ls = await call("list_sessions", {});
       if (ls.error) out.sessions = { error: ls.error };
       else {
@@ -1700,10 +1763,225 @@ async function probe(args: ProbeArgs): Promise<Record<string, unknown>> {
     if (PHASE === "live") writeState({ savedOrderDigest: digest });
     else observed.sameSavedOrderAsStop = digest === readState().savedOrderDigest;
   }
+  if (args.sessionId) {
+    // While the session is live its groups come from the cluster list; after
+    // the relaunch from the verified speaker history in the export.
+    const evidence = await browser.tauri.execute(collectGraphEvidence,
+      { sessionId: args.sessionId, labels: args.labels, source: PHASE === "live" ? "clusters" : "export" })
+      .catch(() => ({ graph: { error: "unclassified" }, groups: null })) as unknown as GraphEvidence;
+    latestGraphGroups = evidence.groups;
+    observed.materializedGraph = savedGraphRecord(evidence, renameTargetOrigins());
+  }
   return observed;
 }
 
 interface ClusterRef { provider: string; timeline_id: string; speaker_id: string }
+
+// ── The saved graph per rename target (#735) ───────────────────────────────
+/** What one group of speakers has in the saved graph. Numbers only. */
+interface GraphSpeakerCounts {
+  tiedNodes: number; tiedNamed: number; tiedAnonymous: number; tiedEdges: number; tiedUpdatedBySequence: number | null;
+  oldLabelNodes: number; oldLabelEdges: number; oldLabelTied: number; untiedPersonNamed: number;
+}
+/** `groups[].origins` are origin keys: they stay in this process, never in a record. */
+interface GraphEvidence {
+  graph: Record<string, unknown> | null;
+  groups: { origins: string[]; counts: GraphSpeakerCounts }[] | null;
+}
+interface GraphProbeArgs { sessionId: string; labels: string[]; source: "clusters" | "export" }
+const originKey = (c: ClusterRef) => JSON.stringify([c.provider, c.timeline_id, c.speaker_id]);
+/** The groups of the latest saved-graph read; null when it gave none. */
+let latestGraphGroups: GraphEvidence["groups"] = null;
+/** The rename targets known now, by closed word: the naming step's two, then the
+ * speaker renamed before the forced reconnect when that was a third one.
+ */
+function renameTargetOrigins(): [string, ClusterRef][] {
+  const state = readState();
+  const words = ["host", "guest"];
+  const targets = (Array.isArray(state.renameTargets) ? state.renameTargets as RenameTarget[] : [])
+    .flatMap((t): [string, ClusterRef][] => words[t.slot] && t.cluster ? [[words[t.slot], t.cluster]] : []);
+  const extra = state.reconnectTarget as ClusterRef | null | undefined;
+  return extra ? [...targets, ["kit_speaker", extra]] : targets;
+}
+/** The group that holds a target's origin; null when the read gave no groups or none holds it. */
+function targetCounts(groups: GraphEvidence["groups"], cluster: ClusterRef): GraphSpeakerCounts | null {
+  return groups?.find((g) => g.origins.includes(originKey(cluster)))?.counts ?? null;
+}
+/** The saved-graph part of a sample: the graph's counts and, per target, its group's counts. */
+function savedGraphRecord(evidence: GraphEvidence, targets: [string, ClusterRef][]) {
+  if (evidence.graph === null || "error" in evidence.graph) return evidence.graph;
+  return {
+    ...evidence.graph,
+    speakers: evidence.groups === null ? null
+      : Object.fromEntries(targets.map(([word, cluster]) => [word, targetCounts(evidence.groups, cluster)])),
+  };
+}
+/** Samples of the live loop, kept here so a target's rows from before its rename can be recorded once it is known. */
+const graphHistory: { t: number; sinceStartS: number; lastSequence: unknown; tied: unknown; tiedUnknownOrigin: unknown; groups: GraphEvidence["groups"] }[] = [];
+const graphBeforeRecorded = new Set<string>();
+/** For each target that became known since the last call, its rows from the samples before its rename. */
+function recordGraphBefore(): void {
+  for (const [word, cluster] of renameTargetOrigins()) {
+    if (graphBeforeRecorded.has(word)) continue;
+    graphBeforeRecorded.add(word);
+    record("graphSpeakerBefore", {
+      target: word,
+      rows: graphHistory.filter((h) => h.groups !== null).map((h) => ({
+        t: h.t, sinceStartS: h.sinceStartS, lastSequence: h.lastSequence, tied: h.tied, tiedUnknownOrigin: h.tiedUnknownOrigin,
+        speaker: targetCounts(h.groups, cluster),
+      })),
+    });
+  }
+}
+
+/** When Start was clicked (ms since the epoch); null before it. For reads made outside the sample loop. */
+let startedAt: number | null = null;
+/** One saved-graph read for one speaker's group, outside the sample loop: the
+ * group's counts with the graph's, as a row of `graphSpeakerBefore` holds them.
+ * Null when the read gave no graph.
+ */
+async function graphSpeakerRead(sessionId: string, cluster: ClusterRef): Promise<Record<string, unknown> | null> {
+  const evidence = await browser.tauri.execute(collectGraphEvidence, { sessionId, labels: LABELS, source: "clusters" })
+    .catch(() => null) as unknown as GraphEvidence | null;
+  const graph = evidence?.graph;
+  if (!evidence || !graph || "error" in graph) return null;
+  return {
+    t: (Date.now() - t0) / 1000, sinceStartS: startedAt === null ? null : (Date.now() - startedAt) / 1000,
+    lastSequence: graph.lastSequence ?? null, tied: graph.tied ?? null, tiedUnknownOrigin: graph.tiedUnknownOrigin ?? null,
+    speaker: targetCounts(evidence.groups, cluster),
+  };
+}
+/** The saved graph for one target right before its rename and right after it,
+ * so that the change of name is read with no time for a patch in between.
+ */
+async function recordGraphAtRename(sessionId: string, target: string, cluster: ClusterRef, before: Record<string, unknown> | null): Promise<void> {
+  record("graphSpeakerAtRename", { target, before, after: await graphSpeakerRead(sessionId, cluster) });
+}
+
+// This function is serialized by WebdriverIO. Graph content, names, labels and
+// origins stay in the page; it returns counts, and origin keys the driver keeps
+// to itself. Names are compared exactly, as the app compares them.
+// biome-ignore lint/suspicious/noExplicitAny: IPC payloads are reduced below
+async function collectGraphEvidence({ core }: { core: { invoke: (...args: any[]) => Promise<any> } }, a: GraphProbeArgs) {
+  const code = (e: unknown) => {
+    const c = e !== null && typeof e === "object" ? (e as { code?: unknown }).code : null;
+    return typeof c === "string" && /^[a-z][a-z0-9_]{1,63}$/.test(c) ? c : "unclassified";
+  };
+  // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+  let graph: any;
+  try {
+    graph = await core.invoke("load_session_graph_artifact_cmd", { sessionId: a.sessionId });
+  } catch (e) {
+    return { graph: { error: code(e) }, groups: null };
+  }
+  // A successful read of an absent graph.
+  if (graph === null || graph === undefined) return { graph: null, groups: null };
+  // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+  const key = (c: any) => JSON.stringify([c?.provider, c?.timeline_id, c?.speaker_id]);
+  // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+  const active = (row: any) => row.valid_until_ms === null || row.valid_until_ms === undefined;
+  // One group of speakers: its origins, its confirmed name (null when not
+  // confirmed) and the anonymous labels of its origins.
+  type Group = { origins: string[]; name: string | null; anon: string[] };
+  let groups: Group[] | null = null;
+  const known = new Set<string>();
+  try {
+    if (a.source === "clusters") {
+      // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+      const list: any[] = await core.invoke("list_session_speaker_clusters", { sessionId: a.sessionId });
+      // An origin's anonymous label, as first seen in this page: the label of an
+      // anonymous cluster, or a linked speaker's original label.
+      const anon: Record<string, string> = (window.__rsAnon ??= {});
+      for (const c of list) {
+        if (c.state === "anonymous" && typeof c.label === "string") anon[key(c.cluster)] ??= c.label;
+        for (const m of c.merged_speakers ?? []) {
+          if (typeof m.original_label === "string") anon[key(m.cluster)] ??= m.original_label;
+        }
+      }
+      groups = list.map((c) => {
+        // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+        const origins = [key(c.cluster), ...(c.merged_speakers ?? []).map((m: any) => key(m.cluster))];
+        return {
+          origins,
+          name: c.state === "user_confirmed" && typeof c.label === "string" ? c.label : null,
+          anon: origins.flatMap((o) => typeof anon[o] === "string" ? [anon[o]] : []),
+        };
+      });
+    } else {
+      const bundle = await core.invoke("export_session_bundle", { sessionId: a.sessionId });
+      if (bundle?.session_id === a.sessionId && Array.isArray(bundle.diarization_events)) {
+        const anonymous = new Map<string, string>();
+        // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+        const latest = new Map<string, any>();
+        for (const event of bundle.diarization_events) {
+          latest.set(event.span_id, event); // Verified export history is in accepted revision order.
+          const label = event.speaker_label?.trim();
+          if (event.speaker_id != null && event.identity == null && label && !anonymous.has(key(event))) {
+            anonymous.set(key(event), label);
+          }
+        }
+        // A group is the cluster its spans name; an origin whose spans name two is in both.
+        const byGroup = new Map<string, { origins: Set<string>; name: string | null }>();
+        for (const event of latest.values()) {
+          if (event.speaker_id == null) continue;
+          const origin = key(event);
+          const canonical = event.identity?.cluster_ref ? key(event.identity.cluster_ref) : origin;
+          const group = byGroup.get(canonical) ?? { origins: new Set([canonical]), name: null };
+          group.origins.add(origin);
+          if (event.identity?.state === "user_confirmed" && typeof event.speaker_label === "string") group.name = event.speaker_label;
+          byGroup.set(canonical, group);
+        }
+        groups = [...byGroup.values()].map((g) => ({
+          origins: [...g.origins],
+          name: g.name,
+          anon: [...g.origins].flatMap((o) => anonymous.has(o) ? [anonymous.get(o) as string] : []),
+        }));
+      }
+    }
+  } catch {
+    groups = null;
+  }
+  for (const g of groups ?? []) for (const o of g.origins) known.add(o);
+  // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+  const nodes: any[] = Array.isArray(graph.nodes) ? graph.nodes : [];
+  // biome-ignore lint/suspicious/noExplicitAny: IPC payload
+  const activeEdges = (Array.isArray(graph.edges) ? graph.edges : []).filter(active) as any[];
+  const edgesOn = (ids: Set<unknown>) => activeEdges.filter((e) => ids.has(e.source) || ids.has(e.target)).length;
+  const tiedRows = nodes.filter((n) => n.speaker_origin != null);
+  const counts = (g: Group) => {
+    const members = new Set(g.origins);
+    const labels = new Set(g.anon);
+    const tiedHere = (n: { speaker_origin?: unknown }) => n.speaker_origin != null && members.has(key(n.speaker_origin));
+    const tied = nodes.filter((n) => active(n) && tiedHere(n));
+    const old = nodes.filter((n) => active(n) && labels.has(n.name));
+    const sequences = tied.map((n) => n.updated_by_sequence).filter((s) => Number.isSafeInteger(s));
+    return {
+      tiedNodes: tied.length,
+      tiedNamed: g.name === null ? 0 : tied.filter((n) => n.name === g.name).length,
+      tiedAnonymous: tied.filter((n) => labels.has(n.name)).length,
+      tiedEdges: edgesOn(new Set(tied.map((n) => n.id))),
+      tiedUpdatedBySequence: sequences.length > 0 ? Math.max(...sequences) : null,
+      oldLabelNodes: old.length,
+      oldLabelEdges: edgesOn(new Set(old.map((n) => n.id))),
+      oldLabelTied: old.filter(tiedHere).length,
+      untiedPersonNamed: g.name === null ? 0 : nodes.filter((n) => active(n) && n.speaker_origin == null &&
+        String(n.entity_type).toLowerCase() === "person" && n.name === g.name).length,
+    };
+  };
+  return {
+    graph: {
+      nodes: nodes.length,
+      edges: Array.isArray(graph.edges) ? graph.edges.length : 0,
+      lastSequence: graph.last_sequence,
+      coverage: typeof graph.transcript_coverage === "string" ? graph.transcript_coverage : null,
+      labelNodes: a.labels.map((l) => nodes.some((n) => n.name === l)),
+      // Rows with a speaker_origin, invalidated ones included, as `nodes` counts rows.
+      tied: tiedRows.length,
+      tiedUnknownOrigin: groups === null ? null : tiedRows.filter((n) => !known.has(key(n.speaker_origin))).length,
+    },
+    groups: groups === null ? null : groups.map((g) => ({ origins: g.origins, counts: counts(g) })),
+  };
+}
 interface RenameTarget { slot: number; cluster: ClusterRef }
 /** `linked` is the panel's cluster key of the speaker check i linked, if any.
  * `countOnly` is for the counts during capture: only the export is read.
@@ -1970,7 +2248,10 @@ async function lensState(lens: string) {
     else if (segments > 0 || canvas > 0 || text.trim().length > 0) state = "loaded";
     // Transcript only: whether this is the stored session's Review pane.
     const view = l === "transcript" ? { review: panel.querySelector("[data-review-session-id]") !== null } : {};
-    return { state, notices, segments, chips, canvas, alerts, graphNodes: stats ? Number(stats[1]) : null, graphEdges: stats ? Number(stats[2]) : null, ...view };
+    // Notes and Timeline: the items the lens lists (notes shown; timeline entries shown).
+    const ITEMS: Record<string, string> = { notes: "[data-note-id]", timeline: '[data-testid="seek-timeline-block"]' };
+    const items = l in ITEMS ? { items: panel.querySelectorAll(ITEMS[l]).length } : {};
+    return { state, notices, segments, chips, canvas, alerts, graphNodes: stats ? Number(stats[1]) : null, graphEdges: stats ? Number(stats[2]) : null, ...view, ...items };
   }, lens, LABELS)) as unknown as { state: string } & Record<string, unknown>;
 }
 
@@ -2359,6 +2640,7 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
       continue;
     }
     const li = (await $$(`${panel} li[data-cluster-key]`))[index];
+    const graphBefore = await graphSpeakerRead(sessionId, c.cluster);
     const began = Date.now();
     await (await li.$("button=Rename")).click();
     const input = await li.$("input");
@@ -2387,14 +2669,20 @@ async function nameSpeakers(sessionId: string, clusters: Cluster[], playbackAt: 
       targets.push({ slot: i, cluster: c.cluster });
       writeState({ renameTargets: targets });
     }
+    // Question notifications the observer has counted so far, of every kind: the
+    // summary reports how many came after this rename.
+    const questionToasts = await browser.execute(() => Object.entries(window.__rs?.counts ?? {})
+      .filter(([k]) => k.includes(":question_")).reduce((s, [, v]) => s + (v as number), 0)).catch(() => null);
     record("nameResult", {
       label: LABELS[i],
       ms: Date.now() - began,
       outcome,
       verified,
+      questionToastsAtRename: typeof questionToasts === "number" ? questionToasts : null,
       audioRenameFromS: (renameClickAt - playbackAt) / 1000,
       audioRenameToS: (renameStatusAt - playbackAt) / 1000,
     });
+    if (outcome === "renamed" && verified === true) await recordGraphAtRename(sessionId, ["host", "guest"][i], c.cluster, graphBefore);
     await browser.pause(2000);
   }
   const renamed = top.flatMap((c) => c.anon === null ? [] : [c.anon]);
@@ -2540,6 +2828,7 @@ async function renameForReconnect(sessionId: string): Promise<{ result: string; 
   const largest = [...(await list())].sort((x, y) => y.span_count - x.span_count)[0];
   if (!largest) return none("no_speaker");
   const key = [largest.cluster.provider, largest.cluster.timeline_id, largest.cluster.speaker_id].join(":");
+  const graphBefore = await graphSpeakerRead(sessionId, largest.cluster);
   if (!(await pressOnCard(key, "Rename"))) return none("control_missing");
   // Only the card being renamed has an input.
   const input = await $(`${IDENTITY_PANEL} li[data-cluster-key] input`);
@@ -2549,6 +2838,11 @@ async function renameForReconnect(sessionId: string): Promise<{ result: string; 
   if (!(await pressOnCard(key, "Save name"))) return none("control_missing");
   let saved = false;
   await waitFor(async () => (saved = await confirmed(KIT_NAME)), 30000, 1000);
+  // A third rename target for the saved-graph part of check c; not a Notes target.
+  if (saved) {
+    writeState({ reconnectTarget: largest.cluster });
+    await recordGraphAtRename(sessionId, "kit_speaker", largest.cluster, graphBefore);
+  }
   return saved ? { result: "done", name: KIT_NAME, by: "kit_name" } : none("refused");
 }
 
@@ -2862,22 +3156,25 @@ describe(`real session (${PHASE})`, () => {
       if (selection.checked !== 1 || !selection.systemChecked) throw new Error("the matched source must be the only selected source");
 
       // Play, then Start. Start is not clicked unless playback is under way.
-      writeState({ notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [], linkedCluster: null });
+      writeState({ notesKey: randomBytes(32).toString("hex"), notesDigest: null, renameTargets: [], reconnectTarget: null, linkedCluster: null });
       const playbackAt = await startPlayback();
       const start = await $('button[aria-label="Start"]');
       await start.waitForEnabled({ timeout: 30000 });
       assertPlayerAlive();
       const startAt = Date.now();
+      startedAt = startAt;
       // A remote click may have taken effect even if its reply is lost.
       startClicked = true;
       await start.click();
       const toLive = await waitFor(async () => (await captureDom()).liveState === "live", 60000, 250);
+      const liveAt = Date.now();
       record("live", { msFromStart: toLive, audioCaptureFromS: (startAt - playbackAt) / 1000 });
       if (toLive === null) throw new Error("never reached Live session");
       const sessionId = (await browser.tauri.execute(({ core }) => core.invoke("get_session_id"))) as string;
       writeState({ sessionId });
       const firstMs = await waitFor(async () => ((await captureDom()).mountedSegments ?? 0) > 0, 180000, 250);
-      record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt });
+      // msFromStart counts from the Start click; msFromLive from the moment the strip read Live session.
+      record("firstTranscript", { msFromStart: firstMs === null ? null : Date.now() - startAt, msFromLive: firstMs === null ? null : Date.now() - liveAt });
       // No transcript, no run: a full capture would only grade an empty session.
       if (firstMs === null) {
         record("failure", { condition: "no_first_transcript" });
@@ -2889,7 +3186,11 @@ describe(`real session (${PHASE})`, () => {
       while (Date.now() - startAt < CAPTURE_MIN * 60000) {
         const s = await probe({ sessionId, labels: LABELS, checkSaved: false });
         const progress = specificPlayer ? readProgress() : null;
-        record("sample", { stage: "live", sinceStartS: (Date.now() - startAt) / 1000, ...s, player: progress });
+        const sinceStartS = (Date.now() - startAt) / 1000;
+        const sampledAt = record("sample", { stage: "live", sinceStartS, ...s, player: progress });
+        const graph = s.materializedGraph as { lastSequence?: unknown; tied?: unknown; tiedUnknownOrigin?: unknown } | null | undefined;
+        graphHistory.push({ t: sampledAt, sinceStartS, lastSequence: graph?.lastSequence ?? null, tied: graph?.tied ?? null,
+          tiedUnknownOrigin: graph?.tiedUnknownOrigin ?? null, groups: latestGraphGroups });
         assertPlayerAlive();
         assertPlayerProgress();
         const minutes = (Date.now() - startAt) / 60000;
@@ -2906,6 +3207,7 @@ describe(`real session (${PHASE})`, () => {
           // A name confirmed before the restart, for the re-link after it.
           const renamed = await interfaceStep("rename", () => renameForReconnect(sessionId));
           record("reconnectRename", { renameBeforeReconnect: renamed?.result ?? "control_missing", testName: renamed?.by ?? null });
+          recordGraphBefore();
           writeState({ reconnectName: renamed?.name ?? null });
           const forcedAt = Date.now();
           const accepted = await browser.tauri.execute(async ({ core }) => {
@@ -2928,6 +3230,7 @@ describe(`real session (${PHASE})`, () => {
           if (eligible >= 2) await nameSpeakers(sessionId, clusters, playbackAt);
           else record("nameStart", { notTestable: "fewer_than_two_clusters", eligible });
         }
+        recordGraphBefore();
         await playerPause(SAMPLE_S * 1000);
       }
 
@@ -2946,13 +3249,15 @@ describe(`real session (${PHASE})`, () => {
         : null;
       const toReady = await waitFor(async () => (await captureDom()).liveState === "ready", 60000, 250);
       captureReady = toReady !== null;
-      record("stop", { toReadyMs: toReady, captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000, player: position });
+      // toReadyMs counts from when the Stop click returned; toReadyFromStopClickMs from just before it began.
+      record("stop", { toReadyMs: toReady, toReadyFromStopClickMs: toReady === null ? null : Date.now() - stopAt,
+        captureS: (stopAt - startAt) / 1000, audioCaptureToS: (stopAt - playbackAt) / 1000, player: position });
       record("playerStop", await stopPlayer());
       for (const waitS of [5, 15, 30, 60, 120]) {
         await browser.pause(Math.max(0, waitS * 1000 - (Date.now() - stopAt)));
         const s = await probe({ sessionId, labels: LABELS, checkSaved: true });
         const notesSpeakerRefs = waitS === 120 ? await notesEvidence(sessionId) : undefined;
-        record("sample", { stage: `post-stop+${waitS}s`, ...s, notesSpeakerRefs });
+        record("sample", { stage: `post-stop+${waitS}s`, sinceStartS: (Date.now() - startAt) / 1000, ...s, notesSpeakerRefs });
       }
       record("stopCoverage", stopCoverage(sessionId));
       await reviewLenses(sessionId);
@@ -2966,7 +3271,7 @@ describe(`real session (${PHASE})`, () => {
       const s = await probe({ sessionId, labels: LABELS, checkSaved: true });
       const notesSpeakerRefs = await notesEvidence(sessionId);
       record("relaunchRow", { sessions: s.sessions, clusters: s.clusters, notes: s.notes, materializedGraph: s.materializedGraph, notesSpeakerRefs,
-        saved: s.saved, sameSavedOrderAsStop: s.sameSavedOrderAsStop });
+        saved: s.saved, sameSavedOrderAsStop: s.sameSavedOrderAsStop, timeline: s.timeline });
       const name = (readState().reconnectName as string | null | undefined) ?? null;
       // A reconnect run also reads the restart marker in review.
       await reviewLenses(sessionId, Number(process.env.RS_FORCE_RECONNECT_AT_MIN) > 0
@@ -3078,6 +3383,8 @@ const TEMPLATES: [string, RegExp][] = [
   ["asr_keepalive_failed", /^[\w ]+: failed to send keepalive/],
   ["session_export_bundle.response_large", new RegExp(`^session_export_bundle\\.response_large ${EXPORT_BUNDLE_COUNTS}$`)],
   ["session_export_bundle", new RegExp(`^session_export_bundle ${EXPORT_BUNDLE_COUNTS}$`)],
+  // A saved graph with tied nodes was read without the session's speaker history (#735), from graph_speakers.rs.
+  ["graph_speaker_labels_unavailable", /^graph_speaker_labels_unavailable$/],
 ];
 const LINE = /^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{3}) (TRACE|DEBUG|INFO|WARN|ERROR)\s+([A-Za-z0-9_:]+)\] (.*)$/;
 const bump = (o: Record<string, number>, k: string) => {
@@ -3129,6 +3436,64 @@ const PROJECTION_CODES = [
 ];
 const projectionCodes: Record<string, number> = Object.fromEntries(PROJECTION_CODES.map((code) => [code, 0]));
 let unknownProjectionCodes = 0;
+// The one retry a lane may take at Stop, from projection_scheduler/stop_coverage.rs.
+// Each line is read whole; a value outside its closed set is counted under
+// `unlisted_value`, never copied, and a line with a marker but another form is malformed.
+const RETRY_MARK = /^projection_stop\.(retry_started|retry_outcome|not_retried)(?![a-z0-9_])/;
+const RETRY_LANES = ["notes", "graph"];
+const RETRY_OUTCOMES = ["covered", "deadline_exceeded", "superseded"];
+const RETRY_REASONS = ["cause_never_retried", "attempts_used_up", "too_little_time_left", "basis_no_longer_current",
+  "cause_unknown", "retry_already_used"];
+// The cause of the failure a retry follows, or of the retry's own failure: a
+// generation cause, an apply cause, an apply code, or one of these.
+const RETRY_OTHER_CAUSES = ["stale_basis", "executor_unavailable", "unknown"];
+const RETRY_STARTED = /^projection_stop\.retry_started lane=([a-z_]{1,40}) cause=([a-z_]{1,63})$/;
+const RETRY_OUTCOME = /^projection_stop\.retry_outcome lane=([a-z_]{1,40}) outcome=([a-z_]{1,63})$/;
+const RETRY_FAILED = /^projection_stop\.retry_outcome lane=([a-z_]{1,40}) outcome=failed cause=([a-z_]{1,63})$/;
+const NOT_RETRIED = /^projection_stop\.not_retried lane=([a-z_]{1,40}) reason=([a-z_]{1,63})$/;
+const retryRows = { started: new Map<string, number>(), outcomes: new Map<string, number>(), notRetried: new Map<string, number>() };
+let retryMalformed = 0;
+function countRetry(msg: string) {
+  const closed = (value: string, values: string[]) => (values.includes(value) ? value : "unlisted_value");
+  const causes = [...GENERATION_CAUSES, ...APPLY_CAUSES.filter((c) => c !== "none"), ...APPLY_CODES, ...RETRY_OTHER_CAUSES];
+  const add = (rows: Map<string, number>, key: string[]) => rows.set(key.join(" "), (rows.get(key.join(" ")) ?? 0) + 1);
+  let m = msg.match(RETRY_STARTED);
+  if (m) return add(retryRows.started, [closed(m[1], RETRY_LANES), closed(m[2], causes)]);
+  m = msg.match(RETRY_FAILED);
+  if (m) return add(retryRows.outcomes, [closed(m[1], RETRY_LANES), "failed", closed(m[2], causes)]);
+  m = msg.match(RETRY_OUTCOME);
+  if (m && m[2] !== "failed") return add(retryRows.outcomes, [closed(m[1], RETRY_LANES), closed(m[2], RETRY_OUTCOMES), "none"]);
+  m = msg.match(NOT_RETRIED);
+  if (m) return add(retryRows.notRetried, [closed(m[1], RETRY_LANES), closed(m[2], RETRY_REASONS)]);
+  retryMalformed += 1;
+}
+const retryTable = (rows: Map<string, number>, names: string[]) => [...rows].sort(([x], [y]) => x.localeCompare(y))
+  .map(([key, count]) => ({ ...Object.fromEntries(key.split(" ").map((value, i) => [names[i], value])), count }));
+// One INFO line per accepted Graph job (#735), from llm/projection_job_log.rs.
+const ORIGINS_MARK = "projection.graph_speaker_origins";
+const ORIGINS_LINE = /^projection\.graph_speaker_origins lane=graph tied=(\d{1,15}) shared_label_untied=(\d{1,15}) tied_merges_refused=(\d{1,15})$/;
+const originCounts = { lines: 0, malformed: 0, tied: 0, shared_label_untied: 0, tied_merges_refused: 0 };
+// The file logger's own lines, from logging/mod.rs.
+const LOGGING_MODES = ["archive", "overwrite"];
+const LOGGING_LEVELS = ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+const loggingLines = {
+  fileEnabled: { lines: 0, mode: Object.fromEntries([...LOGGING_MODES, "unlisted_value"].map((v) => [v, 0])) },
+  levelApplied: { lines: 0, level: Object.fromEntries([...LOGGING_LEVELS, "unlisted_value"].map((v) => [v, 0])) },
+  archivesPurged: 0,
+  malformed: 0,
+};
+function countLogging(msg: string) {
+  const mode = msg.match(/^logging\/file_enabled mode=([a-z_]{1,40})$/);
+  const level = msg.match(/^logging\/level_applied level=([A-Za-z_]{1,40})$/);
+  if (mode) {
+    loggingLines.fileEnabled.lines += 1;
+    loggingLines.fileEnabled.mode[LOGGING_MODES.includes(mode[1]) ? mode[1] : "unlisted_value"] += 1;
+  } else if (level) {
+    loggingLines.levelApplied.lines += 1;
+    loggingLines.levelApplied.level[LOGGING_LEVELS.includes(level[1]) ? level[1] : "unlisted_value"] += 1;
+  } else if (msg === "logging/archives_purged") loggingLines.archivesPurged += 1;
+  else if (/^logging\/(file_enabled|level_applied|archives_purged)\b/.test(msg)) loggingLines.malformed += 1;
+}
 const STEP_CODE = new RegExp(`^shutdown\\.(${EXIT_STEPS.join("|")})\\.(${STEP_OUTCOMES.join("|")})$`);
 const ROWS_UNWRITTEN = /^shutdown\.transcript_rows_unwritten count=(\d{1,15})$/;
 const exitCodes: Record<string, number> = {};
@@ -3406,8 +3771,20 @@ for (const raw of content.split(/\r?\n/)) {
   }
   const projectionCode = PROJECTION_CODES.includes(msg) ? msg : null;
   if (projectionCode) bump(projectionCodes, projectionCode);
+  else if (RETRY_MARK.test(msg)) countRetry(msg);
   // A renamed or new code shows up here instead of vanishing.
   else if (/^projection_(stop|capture|observation|dispatch)\./.test(msg)) unknownProjectionCodes += 1;
+  if (msg.startsWith(ORIGINS_MARK)) {
+    const o = msg.match(ORIGINS_LINE);
+    if (!o) originCounts.malformed += 1;
+    else {
+      originCounts.lines += 1;
+      originCounts.tied += Number(o[1]);
+      originCounts.shared_label_untied += Number(o[2]);
+      originCounts.tied_merges_refused += Number(o[3]);
+    }
+  }
+  if (msg.startsWith("logging/")) countLogging(msg);
   if (/ session: reconnecting \(attempt \d+\)/.test(msg)) reconnectAttempts += 1;
   if (msg === "Deepgram test hook: forced reconnect") {
     forcedReconnects += 1;
@@ -3496,9 +3873,28 @@ const projectionJobs = {
   }),
   lanes: Object.fromEntries(LANES.map((lane) => [lane, jobLane(lane)])),
 };
+const stopRetry = {
+  started: retryTable(retryRows.started, ["lane", "cause"]),
+  outcomes: retryTable(retryRows.outcomes, ["lane", "outcome", "cause"]),
+  notRetried: retryTable(retryRows.notRetried, ["lane", "reason"]),
+  malformed: retryMalformed,
+};
+// A sum over no well-formed line is null: not measured, never zero.
+const graphSpeakerOrigins = {
+  lines: originCounts.lines,
+  malformed: originCounts.malformed,
+  ...Object.fromEntries((["tied", "shared_label_untied", "tied_merges_refused"] as const)
+    .map((k) => [k, originCounts.lines === 0 ? null : originCounts[k]])),
+};
 console.log(JSON.stringify({ archivedLogs, levels, problems, codes, reconnectAttempts, forcedReconnects, receiverDisconnects, networkUnreachable, notesWriter,
   forcedReconnectLevel, dropDisconnectLevel, firstReplacementResultMs, firstReplacementFinalMs,
-  projectionProblemsBefore, projectionProblemsAfter, projectionStop: { codes: projectionCodes, unknown: unknownProjectionCodes },
+  // Failed projection jobs before and after the forced reconnect (all of them
+  // "before" in a run without one). The two shorter names are the same counts,
+  // kept for one release of the kit so that earlier readers still find them.
+  projectionProblemsBeforeForcedReconnect: projectionProblemsBefore, projectionProblemsAfterForcedReconnect: projectionProblemsAfter,
+  projectionProblemsBefore, projectionProblemsAfter,
+  projectionStop: { codes: projectionCodes, unknown: unknownProjectionCodes, retry: stopRetry },
+  graphSpeakerOrigins, logging: loggingLines,
   exit, captureFlow, staleDiscards, coverageLatency, projectionJobs }, null, 2));
 ```
 
@@ -3563,7 +3959,14 @@ const liveFailure: string | null = one(live, "failure")?.condition ?? null;
 function logScanOf(f: string): { log: Rec | null; state: string } {
   const log = json(f);
   if (log === null) return { log: null, state: "no_scan" };
-  if (log.unavailable === undefined) return { log, state: "scanned" };
+  if (log.unavailable === undefined) {
+    // A scan by an earlier kit has only the two shorter names of the counts split at the forced reconnect.
+    if (log.projectionProblemsBeforeForcedReconnect === undefined && log.projectionProblemsBefore !== undefined) {
+      log.projectionProblemsBeforeForcedReconnect = log.projectionProblemsBefore;
+      log.projectionProblemsAfterForcedReconnect = log.projectionProblemsAfter ?? null;
+    }
+    return { log, state: "scanned" };
+  }
   const reason = /^[a-z_]{1,40}$/.test(String(log.unavailable)) ? String(log.unavailable) : "no_scan";
   return { log: null, state: reason };
 }
@@ -3590,7 +3993,9 @@ const firstChunks = logHasInfo ? count(logLive.captureFlow?.pipeline_first_chunk
 const sawRows = first !== null || samples.some((r) => (r.transcript?.segments ?? 0) > 0);
 const audioReachedPipeline: boolean | null = firstChunks === null ? null : firstChunks > 0 ? true : sawRows ? null : false;
 const a = {
-  firstTranscriptMs: first, segments: segs, savedSegments: saved,
+  // From the Start click. Reported beside it: from the moment the strip read Live session.
+  firstTranscriptMs: first, firstTranscriptFromLiveMs: one(live, "firstTranscript")?.msFromLive ?? null,
+  segments: segs, savedSegments: saved,
   minutesCovered: savedLastEnd === null ? null : +(savedLastEnd / 60).toFixed(1),
   captureS, maxBackwardStarts, liveFailure, audioReachedPipeline,
 };
@@ -3745,14 +4150,124 @@ const notesOk = allObserved([
   notesPhaseOk(stopNotes), notesPhaseOk(reloadNotes), displayMatchesReload,
   writerComplete && corpusQualified ? true : null,
 ]);
+// The saved graph per rename target (#735): the node tied to the target's
+// speakers shows the confirmed name in every sample after the rename.
+const speakerFields = ["tiedNodes", "tiedNamed", "tiedAnonymous", "tiedEdges", "oldLabelNodes", "oldLabelEdges",
+  "oldLabelTied", "untiedPersonNamed"];
+/** One target's counts in one sample; null when that sample did not measure them. */
+function speakerCounts(row: Rec | null | undefined): Rec | null {
+  const counts = numberFields(row, speakerFields);
+  return counts === null ? null : { ...counts, tiedUpdatedBySequence: count(row?.tiedUpdatedBySequence) };
+}
+/** When the target was renamed and read back as user_confirmed (driver seconds); null when it was not. */
+function renamedAt(word: string): number | null {
+  if (word === "kit_speaker") {
+    const row = one(live, "reconnectRename");
+    return row?.renameBeforeReconnect === "done" && row?.testName === "kit_name" && Number.isFinite(row?.t) ? row.t : null;
+  }
+  const row = names.find((n) => n.label === runLabels[word === "host" ? 0 : 1]);
+  return row?.outcome === "renamed" && row?.verified === true && Number.isFinite(row?.t) ? row.t : null;
+}
+const relaunchGraph = one(relaunch, "relaunchRow")?.materializedGraph;
+function savedGraphTarget(word: string) {
+  const renameAt = renamedAt(word);
+  if (renameAt === null) return null;
+  const graphRow = (graph: Rec | null | undefined) => ({ lastSequence: count(graph?.lastSequence), tied: count(graph?.tied),
+    tiedUnknownOrigin: count(graph?.tiedUnknownOrigin) });
+  const before = (live.find((r) => r.kind === "graphSpeakerBefore" && r.target === word)?.rows ?? []) as Rec[];
+  // The two reads the driver makes around the rename itself: reported, and
+  // read for `followedWithoutPatch`. The verdict reads the samples.
+  const atRename = live.find((r) => r.kind === "graphSpeakerAtRename" && r.target === word);
+  const around = ([["before_rename", atRename?.before], ["after_rename", atRename?.after]] as [string, Rec | null | undefined][])
+    .flatMap(([stage, r]) => {
+      const counts = speakerCounts(r?.speaker);
+      return r && counts && Number.isFinite(r.t) ? [{ stage, t: r.t, sinceStartS: r.sinceStartS ?? null, ...graphRow(r), ...counts }] : [];
+    });
+  const isAround = (r: Rec) => r.stage === "before_rename" || r.stage === "after_rename";
+  // A successful read of an absent graph (null) has no node of any speaker: a
+  // row of zeros, so a tied node seen before it reads as lost. A failed read,
+  // or one that gave no groups, is no row.
+  const countsIn = (graph: Rec | null | undefined): Rec | null => graph === null
+    ? { ...Object.fromEntries(speakerFields.map((k) => [k, 0])), tiedUpdatedBySequence: null }
+    : speakerCounts(graph?.speakers?.[word]);
+  const rows: Rec[] = [
+    ...before.flatMap((r) => {
+      const counts = speakerCounts(r.speaker);
+      return counts && Number.isFinite(r.t) ? [{ stage: "live", t: r.t, sinceStartS: r.sinceStartS ?? null,
+        ...graphRow(r), ...counts }] : [];
+    }),
+    ...around,
+    ...samples.flatMap((r) => {
+      const counts = countsIn(r.materializedGraph);
+      return counts && Number.isFinite(r.t) ? [{ stage: r.stage, t: r.t, sinceStartS: r.sinceStartS ?? null,
+        ...graphRow(r.materializedGraph), ...counts }] : [];
+    }),
+  ].sort((x, y) => x.t - y.t);
+  const reload = countsIn(relaunchGraph);
+  if (reload) rows.push({ stage: "relaunch", t: null, sinceStartS: null, ...graphRow(relaunchGraph), ...reload });
+  const after = rows.filter((r) => !isAround(r) && (r.stage === "relaunch" || r.t > renameAt));
+  const failures = new Set<string>();
+  let seen = false;
+  for (const r of after) {
+    if (r.tiedNodes > 0) {
+      seen = true;
+      if (r.tiedNamed < r.tiedNodes) failures.add("tied_node_not_named");
+      if (r.tiedNodes > 1) failures.add("fold_did_not_hold");
+    } else if (seen) failures.add("tied_node_lost");
+  }
+  const atReload = after.find((r) => r.stage === "relaunch");
+  // The name came from the read: it changed between two samples, and no patch wrote the node in between.
+  const changes = rows.slice(1).map((r, i) => [rows[i], r])
+    .filter(([p, r]) => p.tiedNodes > 0 && p.tiedAnonymous > 0 && p.tiedNamed === 0 && r.tiedNodes > 0 && r.tiedNamed > 0);
+  const unwritten = changes.find(([p, r]) => p.tiedUpdatedBySequence !== null && p.tiedUpdatedBySequence === r.tiedUpdatedBySequence);
+  const pair = unwritten ?? changes[0];
+  const most = (k: string) => (after.length === 0 ? null : Math.max(...after.map((r) => r[k])));
+  const measured = rows.length > 0;
+  return {
+    result: failures.size > 0 ? "fail" : seen && (atReload?.tiedNodes ?? 0) > 0 ? "pass" : "not_testable",
+    failures: [...failures],
+    reloadSample: atReload !== undefined,
+    samplesAfterRename: measured ? after.length : null,
+    samplesWithTiedNode: measured ? after.filter((r) => r.tiedNodes > 0).length : null,
+    firstSampleWithTiedNode: after.find((r) => r.tiedNodes > 0)?.sinceStartS ?? null,
+    // Reported, never graded.
+    followedWithoutPatch: changes.length === 0 ? null : unwritten !== undefined,
+    followedPair: pair ? {
+      fromStage: pair[0].stage, toStage: pair[1].stage, fromS: pair[0].sinceStartS, toS: pair[1].sinceStartS,
+      lastSequenceMoved: pair[0].lastSequence === null || pair[1].lastSequence === null ? null : pair[1].lastSequence !== pair[0].lastSequence,
+    } : null,
+    // Findings for the report, never graded.
+    oldLabelNodesMax: most("oldLabelNodes"),
+    oldLabelEdgesMax: most("oldLabelEdges"),
+    untiedPersonNamedMax: most("untiedPersonNamed"),
+    rows: rows.map(({ t, ...r }) => ({ ...r,
+      afterRename: isAround(r) ? r.stage === "after_rename" : r.stage === "relaunch" || t > renameAt })),
+  };
+}
+const savedGraphTargets = Object.fromEntries(["host", "guest", "kit_speaker"].map((word) => [word, savedGraphTarget(word)]));
+const savedGraphResults = Object.values(savedGraphTargets).filter((x) => x !== null).map((x) => x!.result);
+const savedGraphOk = savedGraphResults.length === 0 ? null
+  : allObserved(savedGraphResults.map((r) => (r === "fail" ? false : r === "pass" ? true : null)));
+// Question notifications of any kind after each rename, beside the graded zero for old labels.
+const questionsAt = (r: Rec | undefined) => r?.dom?.observedToasts == null ? null : Object.entries(r.dom.observedToasts as Record<string, number>)
+  .filter(([k]) => k.includes(":question_")).reduce((s, [, v]) => s + v, 0);
+const questionToastsAfterRename = runLabels.map((label) => {
+  const at = count(names.find((n) => n.label === label)?.questionToastsAtRename);
+  // The 120 s sample itself: an earlier sample may be from before the rename.
+  const end = questionsAt(post(120));
+  return at === null || end === null ? null : Math.max(0, end - at);
+});
 const c = {
   notTestable: one(live, "nameStart")?.notTestable ?? null,
   renames: names.map((r) => ({ label: r.label, outcome: r.outcome, verified: r.verified, ms: r.ms })),
   chipsNamedAfter: namedChips(firstAfter?.dom?.chips),
   liveGraphNamed: last?.graph?.labelNodes ?? null,
+  // Reported, no longer graded: whether any saved node has the name at the last sample.
   materializedGraphNamed: last?.materializedGraph?.labelNodes ?? null,
+  savedGraph: { result: verdict(savedGraphOk), ...savedGraphTargets },
   reloadChipsNamed: namedChips(relaunchTranscript?.chips),
   questionToastsWithRenamedAnonLabel: qAnonAfter,
+  questionToastsAfterRename,
   notesSpeakerRefs: {
     result: verdict(notesOk),
     stopPlus120: stopNotes, reload: reloadNotes, displayMatchesReload, writer,
@@ -3764,7 +4279,7 @@ const graphNamesOk = (v: unknown) => Array.isArray(v) && v.length === runLabels.
 const cOk = allObserved([
   renameOk,
   renameOk === true ? allObserved([c.chipsNamedAfter, c.reloadChipsNamed,
-    graphNamesOk(c.liveGraphNamed), graphNamesOk(c.materializedGraphNamed), qAnonAfter === null ? null : qAnonAfter === 0]) : null,
+    graphNamesOk(c.liveGraphNamed), savedGraphOk, qAnonAfter === null ? null : qAnonAfter === 0]) : null,
   notesOk,
 ]);
 
@@ -3775,12 +4290,23 @@ function graphGrowth(key: "graph" | "materializedGraph") {
     if (key === "materializedGraph" && r[key] === null) return 0;
     return typeof r[key]?.nodes === "number" ? r[key].nodes : null;
   });
-  const observed = counts.filter((n): n is number => n !== null);
-  const declined = observed.some((n, i) => i > 0 && n < observed[i - 1]);
+  // Saved graph only: its tied rows (with a speaker_origin) at each read. A
+  // resolved read folds the tied nodes of linked speakers into one.
+  const tied = liveSamples.map((r): number | null => key !== "materializedGraph" ? null : r[key] === null ? 0 : count(r[key]?.tied));
+  const reads = counts.flatMap((n, i) => (n === null ? [] : [{ n, tied: tied[i] }]));
+  // Between two consecutive successful reads the count may fall by at most as
+  // much as the tied rows fell. A fall of untied nodes is a loss.
+  const allowed = (p: { tied: number | null }, x: { tied: number | null }) =>
+    p.tied === null || x.tied === null ? 0 : Math.max(0, p.tied - x.tied);
+  const falls = reads.flatMap((x, i) => (i > 0 && x.n < reads[i - 1].n ? [{ by: reads[i - 1].n - x.n, allowed: allowed(reads[i - 1], x) }] : []));
+  const declined = falls.some((f) => f.by > f.allowed);
   const mid = counts[Math.floor(counts.length / 2)];
   const end = counts.at(-1);
   const grew = declined ? false : mid == null || end == null ? null : end > mid;
-  return { grew, missing: counts.length - observed.length };
+  return { grew, missing: counts.length - observed(counts), foldFalls: key === "materializedGraph" ? falls.filter((f) => f.by <= f.allowed).length : null };
+}
+function observed(counts: (number | null)[]) {
+  return counts.filter((n) => n !== null).length;
 }
 const liveGraph = graphGrowth("graph");
 const savedGraph = graphGrowth("materializedGraph");
@@ -3791,16 +4317,23 @@ const e = {
   materializedEdges: last?.materializedGraph?.edges ?? null,
   missingLiveSamples: liveGraph.missing,
   missingMaterializedSamples: savedGraph.missing,
+  // Falls of the saved count that the fold of tied nodes accounts for. Reported.
+  materializedFoldFalls: savedGraph.foldFalls,
+  materializedTied: count(last?.materializedGraph?.tied),
   keptGrowing: liveGraph.grew === false || savedGraph.grew === false ? false : liveGraph.grew && savedGraph.grew,
 };
 
 // f. Stop
 const stop = one(live, "stop");
-const f = { toReadyMs: stop?.toReadyMs ?? null, lastSegmentSaved: last?.saved?.lastSegmentSaved ?? null, segmentsAtPlus5: post(5)?.transcript?.segments ?? null };
+// toReadyMs starts when the Stop click returned; toReadyFromStopClickMs, reported, just before it began.
+const f = { toReadyMs: stop?.toReadyMs ?? null, toReadyFromStopClickMs: stop?.toReadyFromStopClickMs ?? null, lastSegmentSaved: last?.saved?.lastSegmentSaved ?? null, segmentsAtPlus5: post(5)?.transcript?.segments ?? null };
 
 // g. Reload
 const lensSummary = (rs: Rec[]) =>
-  Object.fromEntries(["transcript", "notes", "graph", "timeline"].map((l) => [l, { state: lens(rs, l)?.state ?? "absent", notices: lens(rs, l)?.notices ?? [], loadMs: lens(rs, l)?.loadMs ?? null }]));
+  Object.fromEntries(["transcript", "notes", "graph", "timeline"].map((l) => [l, { state: lens(rs, l)?.state ?? "absent", notices: lens(rs, l)?.notices ?? [], loadMs: lens(rs, l)?.loadMs ?? null,
+    ...(l === "notes" || l === "timeline" ? { items: count(lens(rs, l)?.items) } : {}) }]));
+// The items a lens lists against the saved data's count: reported, not graded (no run has measured it yet).
+const itemsMatch = (shown: unknown, stored: unknown) => count(shown) === null || count(stored) === null ? null : shown === stored;
 const access = lens(live, "transcript")?.access ?? null;
 const rowAfterStop = last?.sessions?.row ?? null;
 const rowAfterRelaunch = one(relaunch, "relaunchRow")?.sessions?.row ?? null;
@@ -3827,6 +4360,14 @@ const g = {
   firstSegmentAccessRelaunch: lens(relaunch, "transcript")?.access ?? null,
   graphLensCounts: { nodes: lens(live, "graph")?.graphNodes ?? null, edges: lens(live, "graph")?.graphEdges ?? null },
   sameAfterRelaunch,
+  notesLensMatchesSaved: {
+    afterStop: itemsMatch(lens(live, "notes")?.items, last?.notes?.active),
+    afterRelaunch: itemsMatch(lens(relaunch, "notes")?.items, relaunchRow?.notes?.active),
+  },
+  timelineLensMatchesSaved: {
+    afterStop: itemsMatch(lens(live, "timeline")?.items, last?.timeline?.entries),
+    afterRelaunch: itemsMatch(lens(relaunch, "timeline")?.items, relaunchRow?.timeline?.entries),
+  },
 };
 const lensesOk = (rs: Rec[]) => ["transcript", "notes", "graph", "timeline"].every((l) => lens(rs, l)?.state === "loaded" && (lens(rs, l)?.notices ?? []).length === 0);
 const gOk =
@@ -3916,6 +4457,11 @@ function launchExit(log: Rec | null, rows: Rec[]) {
   };
 }
 const logRelaunch = scanRelaunch.log;
+// WARN lines `graph_speaker_labels_unavailable` of one launch (#735). Null
+// without a counted log, and for a scan by a kit that did not know the line.
+const labelsUnavailable = (log: Rec | null): number | null => log === null || log.graphSpeakerOrigins === undefined ? null
+  : Object.entries((log.problems ?? {}) as Record<string, number>)
+    .filter(([key]) => key.split(" ").at(-1) === "graph_speaker_labels_unavailable").reduce((sum, [, n]) => sum + n, 0);
 const exit = { live: launchExit(logLive, live), relaunch: launchExit(logRelaunch, relaunch) };
 const exitOk = Object.values(exit).map((launch) => launch.result === "not_testable" ? null : launch.result === "pass");
 
@@ -4029,6 +4575,15 @@ console.log(
       coverageLatency: logLive?.coverageLatency ?? null,
       // The live launch's failed projection jobs and token counts. Reported.
       projectionJobs: projectionJobsOf(logLive),
+      // Per launch, reported: Graph jobs' speaker-origin counts, the one retry at
+      // Stop, and the file logger's own lines. Null without a counted log or
+      // from a scan by an earlier kit.
+      graphSpeakerOrigins: { live: logLive?.graphSpeakerOrigins ?? null, relaunch: logRelaunch?.graphSpeakerOrigins ?? null },
+      stopRetry: { live: logLive?.projectionStop?.retry ?? null, relaunch: logRelaunch?.projectionStop?.retry ?? null },
+      logging: { live: logLive?.logging ?? null, relaunch: logRelaunch?.logging ?? null },
+      // Per launch, reported: saved graph reads made without the session's
+      // speaker history. Such a read shows tied nodes under their fallback labels.
+      graphSpeakerLabelsUnavailable: { live: labelsUnavailable(logLive), relaunch: labelsUnavailable(logRelaunch) },
       exit,
       checks: {
         a: {
