@@ -135,9 +135,9 @@ pub enum DiarizationBackend {
     Sortformer { model_path: PathBuf },
     /// Unbounded offline clustering diarization via sherpa-onnx, run on a rolling
     /// window with cross-window label stabilization (ADR-0017 / B16). Requires
-    /// the `diarization-clustering` feature; mutually exclusive with `Sortformer`
-    /// at build time (ORT link conflict, enforced by a `compile_error!` in
-    /// `lib.rs`). The `worker` module owns the live engine.
+    /// the `diarization-clustering` feature; can coexist with `Sortformer`
+    /// at build time (shared ONNX Runtime, ADR-0058). The `worker` module owns
+    /// the live engine.
     Clustering {
         /// pyannote segmentation ONNX (`models::DIAR_SEG_PYANNOTE_*`).
         segmentation_model: PathBuf,
@@ -293,6 +293,8 @@ impl SortformerEngine {
                 Ok(builder.with_memory_pattern(false)?)
             });
         }
+        audio_graph_local_compute::LocalComputeRuntime::onnx()
+            .map_err(bus::LaneOpenError::RuntimeUnavailable)?;
         let engine = Sortformer::with_config(model_path, Some(execution), SfConfig::callhome())
             .map_err(|_| bus::LaneOpenError::Permanent("Sortformer model load failed"))?;
 
@@ -459,8 +461,7 @@ impl DiarizationWorker {
             }
             // Simple, and the unbounded Clustering backend (whose live engine is
             // `worker::LiveDiarizationWorker`, not this per-utterance worker),
-            // use no Sortformer engine here. Clustering is also unreachable while
-            // the `diarization` feature is on (mutually exclusive per lib.rs).
+            // use no Sortformer engine here.
             DiarizationBackend::Simple | DiarizationBackend::Clustering { .. } => None,
         };
 
@@ -1115,6 +1116,30 @@ impl ClusteringSpeakerStats {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "diarization",
+        feature = "diarization-clustering",
+        feature = "decision-laya"
+    ))]
+    #[test]
+    fn shared_onnx_runtime_adopts_sherpa_image() {
+        // Calling the native C API confirms this process links sherpa, not just
+        // its Rust facade. No models, microphone, or audio device are opened.
+        assert_eq!(sherpa_onnx::version(), "1.13.4");
+        let runtime = audio_graph_local_compute::LocalComputeRuntime::onnx().unwrap();
+        assert!(runtime.reused_loaded_image());
+        assert!(runtime.library_path().is_absolute());
+        if let Some(expected) = std::env::var_os("AG_TEST_ORT_LIBRARY") {
+            assert_eq!(
+                std::fs::read(runtime.library_path()).unwrap(),
+                std::fs::read(expected).unwrap(),
+            );
+        }
+        assert!(std::ptr::eq(
+            runtime,
+            audio_graph_local_compute::LocalComputeRuntime::onnx().unwrap()
+        ));
+    }
     use super::*;
 
     // -- AudioFeatures / extract_features ----------------------------------

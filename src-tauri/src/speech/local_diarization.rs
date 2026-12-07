@@ -557,8 +557,10 @@ mod engine {
     enum LaneEngine {
         #[cfg(feature = "diarization-clustering")]
         Clustering(clustering::ClusteringLane),
+        // Boxed: several times the size of the clustering lane, which is only
+        // handles to its worker threads.
         #[cfg(feature = "diarization")]
-        Sortformer(sortformer::SortformerLane),
+        Sortformer(Box<sortformer::SortformerLane>),
     }
 
     /// One source's lane.
@@ -621,16 +623,23 @@ mod engine {
                 segmentation_model,
                 embedding_model,
                 threshold,
-            } => clustering::ClusteringLane::open(
-                segmentation_model,
-                embedding_model,
-                *threshold,
-                emitter,
-            )
-            .map(LaneEngine::Clustering)
-            .ok_or(crate::diarization::bus::LaneOpenError::Permanent(
-                "Clustering unavailable",
-            )),
+            } => {
+                // Asked first, so a library that cannot be loaded is reported
+                // as that and not as a model the engine rejected. The result
+                // is cached for the process; the engine asks again for free.
+                audio_graph_local_compute::LocalComputeRuntime::onnx()
+                    .map_err(crate::diarization::bus::LaneOpenError::RuntimeUnavailable)?;
+                clustering::ClusteringLane::open(
+                    segmentation_model,
+                    embedding_model,
+                    *threshold,
+                    emitter,
+                )
+                .map(LaneEngine::Clustering)
+                .ok_or(crate::diarization::bus::LaneOpenError::Permanent(
+                    "Clustering unavailable",
+                ))
+            }
             #[cfg(feature = "diarization")]
             DiarizationBackend::Sortformer { model_path } => sortformer::SortformerLane::open(
                 model_path,
@@ -638,7 +647,7 @@ mod engine {
                 &shared.local_resource_scheduler,
                 emitter,
             )
-            .map(LaneEngine::Sortformer),
+            .map(|lane| LaneEngine::Sortformer(Box::new(lane))),
             _ => Err(crate::diarization::bus::LaneOpenError::Permanent(
                 "No neural backend",
             )),

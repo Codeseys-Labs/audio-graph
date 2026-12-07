@@ -82,7 +82,6 @@ use crate::llm::projection_job_log::ProjectionJobOutcome;
 use crate::llm::{
     ApiClient, LlmExecutor, LlmPriority, LlmSlot, MistralRsEngine, ProjectionPatchAttempt,
 };
-#[cfg(not(feature = "diarization-clustering"))]
 use crate::models::SORTFORMER_MODEL_FILENAME;
 use crate::persistence::{FileMemoryRepository, LocalMemoryRepository, MAX_TRANSCRIPT_GROUP};
 use crate::projection_scheduler::{
@@ -2139,8 +2138,10 @@ impl DiarizationDegradationReason {
 ///    used to pass `.exists()` and only fail once handed to the ONNX loader).
 /// 3. **Simple** signal-based fallback otherwise.
 ///
-/// Clustering and Sortformer are mutually exclusive at build time (ORT link
-/// conflict, enforced in `lib.rs`), so at most one neural branch is reachable.
+/// A build can compile either engine, both, or neither (ADR-0058: they share
+/// one ONNX Runtime). With both, the order above holds: clustering when its
+/// models are on disk, otherwise a ready Sortformer, and when neither can run
+/// the degradation names the clustering models, the engine the build prefers.
 ///
 /// Returns the selected config (a neural backend is run by the bus consumer in
 /// `local_diarization`; the per-utterance `DiarizationWorker` gets
@@ -2202,6 +2203,8 @@ fn make_diarization_config(
         return (DiarizationConfig::default(), None);
     }
 
+    let clustering_compiled = cfg!(feature = "diarization-clustering");
+
     #[cfg(feature = "diarization-clustering")]
     {
         let (seg, emb) = crate::diarization::clustering::managed_model_paths(models_dir);
@@ -2217,74 +2220,45 @@ fn make_diarization_config(
             );
         }
         log::info!("Clustering diarization models unavailable");
-        // Returns directly here (review fix, audio-graph-586b: previously
-        // fell through to the `diarization`-feature check below, which
-        // reported `EngineNotCompiled` — false under this exact build
-        // configuration, since we are inside a `#[cfg(feature =
-        // "diarization-clustering")]` block: a neural engine IS compiled, only
-        // its OWN two-file asset pair is missing).
-        //
-        // This is this block's (and, under `diarization-clustering`, this
-        // FUNCTION's) tail expression, not a `return` — clippy's
-        // `needless_return` correctly flags a `return` here as redundant:
-        // the `diarization`-feature check + Sortformer match below are
-        // gated `#[cfg(not(feature = "diarization-clustering"))]`, so under
-        // THIS build this cfg-active block is the last thing in the
-        // function body and its trailing expression already IS the
-        // function's return value with no `return` needed. Kept as a
-        // trailing expression rather than restructured further specifically
-        // so an unconditional `return` here does not make the
-        // `diarization`-feature check below provably-dead code under THIS
-        // build (which `rustc`'s unreachable-code lint — run under
-        // `-D warnings` — would otherwise flag). `diarization` and
-        // `diarization-clustering` are mutually exclusive at build time (ORT
-        // link conflict, `lib.rs`) regardless of this `cfg` split, so no
-        // build's actual backend-selection behavior changes.
-        (
+    }
+
+    if cfg!(feature = "diarization") {
+        let readiness = crate::models::sortformer_readiness(models_dir);
+        if readiness == crate::models::ModelReadiness::Ready {
+            log::info!("Sortformer model ready");
+            return (
+                DiarizationConfig::sortformer(models_dir.join(SORTFORMER_MODEL_FILENAME)),
+                None,
+            );
+        }
+        // With the clustering engine compiled too, its models are the remedy
+        // to name (below): it is the engine this build prefers.
+        if !clustering_compiled {
+            let reason = if readiness == crate::models::ModelReadiness::Invalid {
+                log::warn!("Sortformer model failed size verification; using basic diarization");
+                DiarizationDegradationReason::AssetInvalid
+            } else {
+                log::info!("Sortformer model missing; using basic diarization");
+                DiarizationDegradationReason::AssetNotDownloaded
+            };
+            return (DiarizationConfig::default(), Some(reason));
+        }
+    }
+
+    if clustering_compiled {
+        // A neural engine is compiled; only its own model pair is missing
+        // (audio-graph-586b: this used to report `EngineNotCompiled`).
+        return (
             DiarizationConfig::default(),
             Some(DiarizationDegradationReason::ClusteringAssetsNotDownloaded),
-        )
+        );
     }
 
-    #[cfg(not(feature = "diarization-clustering"))]
-    {
-        if !cfg!(feature = "diarization") {
-            log::info!(
-                "Neural diarization engine (`diarization` feature) not compiled into this \
-                 build — using Simple backend."
-            );
-            return (
-                DiarizationConfig::default(),
-                Some(DiarizationDegradationReason::EngineNotCompiled),
-            );
-        }
-
-        let sortformer_path = models_dir.join(SORTFORMER_MODEL_FILENAME);
-        // Trailing expression (not `return ...;`), same `needless_return`
-        // reasoning as the clustering block above — this is the tail of
-        // this `#[cfg(not(feature = "diarization-clustering"))]` block, and
-        // under THIS build that block is the function's own tail position.
-        match crate::models::sortformer_readiness(models_dir) {
-            crate::models::ModelReadiness::Ready => {
-                log::info!("Sortformer model ready");
-                (DiarizationConfig::sortformer(sortformer_path), None)
-            }
-            crate::models::ModelReadiness::NotDownloaded => {
-                log::info!("Sortformer model missing; using basic diarization");
-                (
-                    DiarizationConfig::default(),
-                    Some(DiarizationDegradationReason::AssetNotDownloaded),
-                )
-            }
-            crate::models::ModelReadiness::Invalid => {
-                log::warn!("Sortformer model failed size verification; using basic diarization");
-                (
-                    DiarizationConfig::default(),
-                    Some(DiarizationDegradationReason::AssetInvalid),
-                )
-            }
-        }
-    }
+    log::info!("No neural diarization engine is compiled into this build — using Simple backend.");
+    (
+        DiarizationConfig::default(),
+        Some(DiarizationDegradationReason::EngineNotCompiled),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -11790,7 +11764,10 @@ mod tests_status {
         let _ = std::fs::remove_dir_all(&models_dir);
     }
 
-    #[cfg(feature = "diarization")]
+    // The two Sortformer remedies are named only where Sortformer is the one
+    // engine compiled; a build with clustering too names the clustering models
+    // (`a_build_with_both_engines_follows_the_documented_order`).
+    #[cfg(all(feature = "diarization", not(feature = "diarization-clustering")))]
     #[test]
     fn diarization_mode_local_with_missing_sortformer_asset_reports_not_downloaded() {
         let models_dir = unique_tempdir("mode-local-missing-asset");
@@ -11809,7 +11786,7 @@ mod tests_status {
         let _ = std::fs::remove_dir_all(&models_dir);
     }
 
-    #[cfg(feature = "diarization")]
+    #[cfg(all(feature = "diarization", not(feature = "diarization-clustering")))]
     #[test]
     fn diarization_mode_hybrid_with_corrupt_sortformer_asset_reports_invalid() {
         let models_dir = unique_tempdir("mode-hybrid-corrupt-asset");
@@ -11848,6 +11825,62 @@ mod tests_status {
             crate::diarization::DiarizationBackend::Sortformer { .. }
         ));
         assert_eq!(degradation, None);
+        let _ = std::fs::remove_dir_all(&models_dir);
+    }
+
+    /// ADR-0058 lets one build compile both engines. Selection then follows
+    /// the order `make_diarization_config` documents.
+    #[cfg(all(feature = "diarization", feature = "diarization-clustering"))]
+    #[test]
+    fn a_build_with_both_engines_follows_the_documented_order() {
+        use crate::diarization::DiarizationBackend;
+        use crate::settings::DiarizationMode;
+
+        let models_dir = unique_tempdir("both-engines-order");
+        let sortformer = models_dir.join(crate::models::SORTFORMER_MODEL_FILENAME);
+
+        // Nothing on disk: Simple, and the remedy is the preferred engine's.
+        let (config, degradation) = make_diarization_config(&models_dir, DiarizationMode::Local);
+        assert!(matches!(config.backend, DiarizationBackend::Simple));
+        assert_eq!(
+            degradation,
+            Some(DiarizationDegradationReason::ClusteringAssetsNotDownloaded)
+        );
+
+        // A corrupt Sortformer file does not change that.
+        std::fs::write(&sortformer, vec![0u8; 1024]).expect("write truncated model file");
+        let (config, degradation) = make_diarization_config(&models_dir, DiarizationMode::Local);
+        assert!(matches!(config.backend, DiarizationBackend::Simple));
+        assert_eq!(
+            degradation,
+            Some(DiarizationDegradationReason::ClusteringAssetsNotDownloaded)
+        );
+
+        // A ready Sortformer runs when the clustering models are missing.
+        let file = std::fs::File::create(&sortformer).expect("create model file");
+        file.set_len(crate::models::SORTFORMER_EXPECTED_SIZE)
+            .expect("size sparse model file");
+        drop(file);
+        let (config, degradation) = make_diarization_config(&models_dir, DiarizationMode::Local);
+        assert!(matches!(
+            config.backend,
+            DiarizationBackend::Sortformer { .. }
+        ));
+        assert_eq!(degradation, None);
+
+        // With both engines' models on disk, clustering is chosen.
+        let (seg, emb) = crate::diarization::clustering::managed_model_paths(&models_dir);
+        std::fs::create_dir_all(seg.parent().expect("segmentation model directory"))
+            .expect("create segmentation model directory");
+        std::fs::write(&seg, []).expect("write segmentation model");
+        std::fs::write(&emb, []).expect("write embedding model");
+        let (config, degradation) = make_diarization_config(&models_dir, DiarizationMode::Local);
+        assert!(matches!(
+            config.backend,
+            DiarizationBackend::Clustering { .. }
+        ));
+        assert_eq!(degradation, None);
+
         let _ = std::fs::remove_dir_all(&models_dir);
     }
 

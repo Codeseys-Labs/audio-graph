@@ -64,6 +64,7 @@ after acceptance — to change one, write a new ADR that supersedes it.
 | [0055] | Decide the On-Disk Layout Before the First Release | accepted | Layout unchanged for now; preparation in #639; closes as frozen at layout 1 on 2027-03-01 if not reopened | 2026-11-29 |
 | [0056] | Pause Credential v2 With a Dated Default | accepted | Defers the rollout of ADR-0052, 0053 and 0054 without superseding them; default is removal on 2027-02-01 (#521) | 2026-11-29 |
 | [0057] | Resolve Anchored Note Speaker References | accepted | Amends Notes relabel behavior in the speaker identity design (#257) | 2026-11-30 |
+| [0058] | Share ONNX Runtime | accepted | Supersedes the mutual-exclusion clause of ADR-0017 (#712) | 2026-12-07 |
 
 [0001]: 0001-parallel-realtime-pipeline.md
 [0002]: 0002-openai-realtime-provider.md
@@ -122,6 +123,7 @@ after acceptance — to change one, write a new ADR that supersedes it.
 [0055]: 0055-decide-the-on-disk-layout-before-the-first-release.md
 [0056]: 0056-pause-credential-v2-with-a-dated-default.md
 [0057]: 0057-resolve-anchored-note-speaker-references.md
+[0058]: 0058-share-onnx-runtime.md
 
 > **ADR-0043 lineage warning:** The immutable restored ADR was authored in a
 > non-ancestor canonical-log lineage. Its internal ADR-0035 and ADR-0036

@@ -156,6 +156,11 @@ On Windows library/test builds, set
 test uses the repository's supported CRT manifest. Cloud-only focused gates use
 `--no-default-features --features cloud` and must still use `--locked`.
 
+For ONNX-enabled optional builds (`diarization`, `diarization-clustering`,
+`sherpa-streaming`, `decision-laya`), follow the
+[pinned shared-library setup](../README.md#optional-onnx-engines) before
+running the optional-feature matrix.
+
 `storage_roots.rs` resolves all four app storage roots under a temporary
 folder in a Rust unit-test build. To check a Windows library run, close the
 app and compare the real folders by name, size and modification time. The

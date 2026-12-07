@@ -407,32 +407,24 @@ fn endpoint_admission_rejects_non_loopback_names_cloud_tags_and_insecure_cloud()
             assert!(endpoints(url, kind, &spec).is_err());
         }
         assert!(endpoints("http://[::1]:11434/v1/", kind, &spec).is_ok());
-        for model_id in ["model:cloud", "gpt-oss:120b-cloud", "Model:120B-Cloud"] {
-            assert!(
-                endpoints(
-                    "http://127.0.0.1/v1",
-                    kind,
-                    &EmbeddingModelSpec {
-                        model_id: model_id.into(),
-                        ..spec.clone()
-                    }
-                )
-                .is_err(),
+        for (model_id, allowed) in [
+            ("model:cloud", false),
+            ("gpt-oss:120b-cloud", false),
+            ("Model:120B-Cloud", false),
+            ("cloud-embed:latest", true),
+            ("localhost:5000/library/my-cloud", true),
+            ("localhost:5000/library/my-cloud:120B-Cloud", false),
+        ] {
+            let spec = EmbeddingModelSpec {
+                model_id: model_id.into(),
+                ..spec.clone()
+            };
+            assert_eq!(
+                endpoints("http://127.0.0.1/v1", kind, &spec).is_ok(),
+                allowed,
                 "{model_id}"
             );
         }
-        // A name that only contains the word is a local model.
-        assert!(
-            endpoints(
-                "http://127.0.0.1/v1",
-                kind,
-                &EmbeddingModelSpec {
-                    model_id: "cloud-embed:latest".into(),
-                    ..spec.clone()
-                }
-            )
-            .is_ok()
-        );
     }
     assert!(
         endpoints(

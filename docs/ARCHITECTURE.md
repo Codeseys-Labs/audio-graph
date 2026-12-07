@@ -508,7 +508,8 @@ flowchart TD
 - **Streaming:** Yes (online ONNX inference with optional endpoint detection)
 - **Settings:** `model_dir`, `enable_endpoint_detection`
 - **Credentials:** None required
-- **Compilation:** Gated behind the `sherpa-streaming` Cargo feature to avoid ONNX Runtime linker conflicts with `parakeet-rs` diarization
+- **Compilation:** Opt-in `sherpa-streaming` Cargo feature; shared ONNX Runtime
+  native linkage (ADR-0058) composes with `diarization` and `decision-laya`.
 - **Implementation:** `asr/sherpa_streaming.rs`
 
 ### LLM Provider Details
@@ -1437,7 +1438,18 @@ audio-graph/
 | `cuda` | whisper-rs, llama-cpp-2 | NVIDIA GPU (requires CUDA Toolkit) |
 | `vulkan` | whisper-rs, llama-cpp-2 | Cross-vendor GPU (requires Vulkan SDK) |
 | `diarization` | parakeet-rs | Sortformer ONNX diarization model |
+| `diarization-clustering`, `sherpa-streaming` | sherpa-onnx | Shared native C API / ONNX Runtime |
+| `decision-laya` | ort | ONNX decision inference |
 | *(macOS auto)* | whisper-rs, llama-cpp-2 | Metal GPU (enabled in platform-specific deps) |
+
+The optional ONNX engines share the pinned `ort` API-24 client and sherpa's
+ONNX Runtime 1.27.0 native image. `local-compute` owns the process-wide
+Rust initialization and refuses a conflicting library override. Sherpa's
+shared C API links eagerly; native libraries must be present before process
+startup. See [ADR-0058](adr/0058-share-onnx-runtime.md) and the
+[developer setup](../README.md#optional-onnx-engines); end-user provisioning
+is deferred to #324. Neither default nor cloud-only builds require these
+optional ONNX libraries.
 
 ### Frontend Dependencies (package.json)
 

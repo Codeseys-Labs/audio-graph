@@ -226,6 +226,10 @@ pub enum DecisionError {
     Credential,
     #[error("decision engine unavailable: enable feature {feature}")]
     EngineUnavailable { feature: &'static str },
+    #[error(
+        "decision ONNX Runtime unavailable (check ORT_DYLIB_PATH or the installed library): {0}"
+    )]
+    RuntimeUnavailable(audio_graph_provider_contract::RuntimeDiagnostic),
     #[error("internal decision engine error")]
     Internal,
     #[error("local VRAM exhausted")]
@@ -258,6 +262,7 @@ impl From<DecisionError> for audio_graph_provider_contract::RuntimeDiagnostic {
             DecisionError::EngineUnavailable { .. } => {
                 (Code::Unsupported, false, Action::ChooseSupportedProvider)
             }
+            DecisionError::RuntimeUnavailable(diagnostic) => return diagnostic,
             DecisionError::Internal => (Code::Internal, false, Action::None),
             DecisionError::LocalVramExhausted => {
                 (Code::LocalVramExhausted, true, Action::RetryAfterDelay)

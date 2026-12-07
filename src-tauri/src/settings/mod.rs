@@ -454,6 +454,16 @@ pub fn endpoint_is_ip_loopback(endpoint: &str) -> bool {
     }
 }
 
+/// Loopback adapters reject Ollama's `:cloud` tag prefix and `-cloud` tag suffix.
+pub(crate) fn names_a_cloud_model(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    model_id.contains(":cloud")
+        || model_id
+            .rsplit_once(':')
+            // A slash after the last colon puts that colon in the registry prefix.
+            .is_some_and(|(_, tag)| tag.ends_with("-cloud") && !tag.contains('/'))
+}
+
 impl AsrProvider {
     pub fn runtime_provider_id(&self) -> &'static str {
         match self {
