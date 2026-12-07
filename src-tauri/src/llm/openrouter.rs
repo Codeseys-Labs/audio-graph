@@ -1498,6 +1498,9 @@ impl OpenRouterClient {
             return Err(SendRefused::Cancelled);
         }
         self.leave_to_send()?;
+        if self.is_cancelled() {
+            return Err(SendRefused::Cancelled);
+        }
         self.attempt_admitted.store(true, Ordering::Release);
         Ok(())
     }

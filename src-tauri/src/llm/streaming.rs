@@ -747,6 +747,24 @@ pub(crate) async fn run_sse_stream(
         req = req.header(k, v);
     }
 
+    // Build before marking `entered_send` so header/URL build rejections
+    // (for example, an API key with an embedded newline) never report movement.
+    let built = match req.build() {
+        Ok(r) => r,
+        Err(e) => {
+            send_terminal(
+                &tx,
+                StreamTerminalEvent::failure(
+                    HttpFailure::request(&e, INFERENCE).diagnostic,
+                    String::new(),
+                    metadata,
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+
     // Issue the request, racing against cancellation. If the user cancels
     // before the headers come back we abort cleanly with no partial text.
     let resp = tokio::select! {
@@ -760,7 +778,7 @@ pub(crate) async fn run_sse_stream(
         }
         result = async {
             entered_send.store(true, std::sync::atomic::Ordering::Release);
-            req.send().await
+            client.execute(built).await
         } => match result {
             Ok(r) => r,
             Err(e) => {

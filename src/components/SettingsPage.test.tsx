@@ -3022,48 +3022,49 @@ describe("SettingsPage", () => {
       providerId: "asr.revai",
       message: "Rev AI realtime: Missing key",
     },
-  ])(
-    "keeps planned provider-only credential slot $key without a settings input unrouted",
-    async ({ key, providerId, message }) => {
-      mockedInvoke.mockImplementation(async (cmd: string) => {
-        if (cmd === "load_credential_presence_cmd") {
-          return presenceAnswer([
-            {
-              key,
-              present: true,
-              source: "credentials_yaml",
-            },
-          ]);
-        }
-        if (cmd === "get_provider_readiness_cmd") {
-          return [
-            {
-              provider_id: providerId,
-              status: "missing_credentials",
-              note: { kind: "missing_credentials", keys: [key] },
-              checked_at: null,
-              stale: false,
-              credential_epoch: 0,
-              credentials: [{ key, present: true }],
-            },
-          ];
-        }
-        if (cmd === "list_aws_profiles") return [];
-        return undefined;
-      });
+  ])("keeps planned provider-only credential slot $key without a settings input unrouted", async ({
+    key,
+    providerId,
+    message,
+  }) => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "load_credential_presence_cmd") {
+        return presenceAnswer([
+          {
+            key,
+            present: true,
+            source: "credentials_yaml",
+          },
+        ]);
+      }
+      if (cmd === "get_provider_readiness_cmd") {
+        return [
+          {
+            provider_id: providerId,
+            status: "missing_credentials",
+            note: { kind: "missing_credentials", keys: [key] },
+            checked_at: null,
+            stale: false,
+            credential_epoch: 0,
+            credentials: [{ key, present: true }],
+          },
+        ];
+      }
+      if (cmd === "list_aws_profiles") return [];
+      return undefined;
+    });
 
-      render(<SettingsPage />);
+    render(<SettingsPage />);
 
-      await waitFor(() =>
-        expect(credentialHealthRowForKey(key)).toBeInTheDocument(),
-      );
-      const row = credentialHealthRowForKey(key);
-      expect(row).toHaveTextContent(message);
-      expect(
-        within(row).queryByRole("button", { name: /replace/i }),
-      ).not.toBeInTheDocument();
-    },
-  );
+    await waitFor(() =>
+      expect(credentialHealthRowForKey(key)).toBeInTheDocument(),
+    );
+    const row = credentialHealthRowForKey(key);
+    expect(row).toHaveTextContent(message);
+    expect(
+      within(row).queryByRole("button", { name: /replace/i }),
+    ).not.toBeInTheDocument();
+  });
 
   it("routes shared openai_api_key replacement to the active STT API field", async () => {
     resetStore({
