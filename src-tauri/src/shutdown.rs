@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) struct ExitDeadline {
-    armed: std::sync::OnceLock<bool>,
+    armed: std::sync::OnceLock<(Instant, bool)>,
     close_requested: AtomicBool,
     budget: Duration,
 }
@@ -18,11 +18,20 @@ impl ExitDeadline {
         }
     }
     pub(super) fn arm(&self) {
-        self.armed.get_or_init(|| arm_exit_deadline(self.budget));
+        self.armed.get_or_init(|| {
+            let deadline = Instant::now() + self.budget;
+            (deadline, arm_exit_deadline(deadline))
+        });
     }
 
     pub(super) fn is_armed(&self) -> bool {
-        self.armed.get() == Some(&true)
+        self.armed.get().is_some_and(|(_, armed)| *armed)
+    }
+
+    pub(super) fn deadline(&self) -> Instant {
+        self.armed
+            .get()
+            .map_or_else(|| Instant::now() + self.budget, |&(deadline, _)| deadline)
     }
 }
 
@@ -87,10 +96,9 @@ pub(super) struct PendingStep {
 
 pub(super) fn start_step(
     name: &'static str,
-    budget: Duration,
+    deadline: Instant,
     work: impl FnOnce() -> Outcome + Send + 'static,
 ) -> PendingStep {
-    let deadline = Instant::now() + budget;
     let (send, result) = mpsc::channel();
     let _ = thread::Builder::new()
         .name(format!("shutdown-{name}"))
@@ -130,19 +138,19 @@ impl PendingStep {
     }
 }
 
+#[cfg(test)]
 pub(super) fn run_step(
     name: &'static str,
     budget: Duration,
     work: impl FnOnce() -> Outcome + Send + 'static,
 ) -> Outcome {
-    start_step(name, budget, work).finish()
+    start_step(name, Instant::now() + budget, work).finish()
 }
 
 /// Covers the interval between the accepted window close and Tauri's final
 /// process cleanup, including stalls outside our Exit callback. A healthy
 /// process exits of its own accord while this detached thread is sleeping.
-fn arm_exit_deadline(budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
+fn arm_exit_deadline(deadline: Instant) -> bool {
     if thread::Builder::new()
         .name("close-deadline".into())
         .spawn(move || {
@@ -199,7 +207,10 @@ pub(crate) mod tests {
         let deadline = ExitDeadline::new(Duration::from_secs(300));
         // Isolate the ordering test from the terminal OS action. A separate child
         // exercises arming an actual watchdog through the same accepted close.
-        deadline.armed.set(false).unwrap();
+        deadline
+            .armed
+            .set((Instant::now() + deadline.budget, false))
+            .unwrap();
         for _ in 0..2 {
             main_window_close(
                 &AtomicBool::new(true),

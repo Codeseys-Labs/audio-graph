@@ -100,23 +100,23 @@ pub(crate) mod test_log_capture;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use state::AppState;
 use tauri::Manager;
 
 mod shutdown;
 mod worker_group;
-use shutdown::{Outcome, run_step};
+use shutdown::Outcome;
 
 const STEP_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_BUDGET: Duration = Duration::from_secs(20);
 const WRITER_JOIN: Duration = Duration::from_secs(3);
 const WAIT_MARGIN: Duration = Duration::from_millis(100);
-// One pass: pre-exit analytics 1.1 + capture 1 + status 0.5 + producers 1.1
-// + three writers 9.3 + join/save 1.5/2.5 + finalize 1 + cards 0.5 = 18.5 s.
-// Terminal analytics overlaps the pass. Normally 1.5 s remains for framework
-// teardown. Late persistence waits run in the time the 20 s watchdog leaves.
+// Per-step caps share the watchdog armed at the accepted close, including
+// pre-exit analytics and time spent reaching Tauri's Exit event.
+const FRAMEWORK_RESERVE: Duration = Duration::from_secs(1);
+const LATE_SAVE_RESERVE: Duration = Duration::from_secs(1);
 const AUTOSAVE_JOIN_BUDGET: Duration = Duration::from_millis(1500);
 const GRAPH_SAVE_BUDGET: Duration = Duration::from_millis(2500);
 const LATE_SAVE_FALLBACK: Duration = Duration::from_secs(1);
@@ -140,6 +140,26 @@ impl ShutdownHandles {
         Self {
             state: state.clone(),
             exit_deadline: Arc::new(shutdown::ExitDeadline::new(CLOSE_BUDGET)),
+        }
+    }
+
+    fn save_step(
+        self: &Arc<Self>,
+        late: &mut Vec<(&'static str, std::sync::mpsc::Receiver<bool>)>,
+        name: &'static str,
+        deadline: Instant,
+        work: impl FnOnce(&Self) -> Outcome + Send + 'static,
+    ) {
+        let handles = self.clone();
+        let (saved, completion) = std::sync::mpsc::channel();
+        let outcome = shutdown::start_step(name, deadline, move || {
+            let outcome = work(&handles);
+            let _ = saved.send(outcome == Outcome::Done);
+            outcome
+        })
+        .finish();
+        if outcome == Outcome::Timeout {
+            late.push((name, completion));
         }
     }
 }
@@ -221,77 +241,117 @@ fn close_capture_movement(
 
 fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     log::info!("shutdown.begin");
+    let late_deadline = handles.exit_deadline.deadline() - FRAMEWORK_RESERVE;
+    let first_pass = late_deadline - LATE_SAVE_RESERVE;
+    let cutoff = |budget| first_pass.min(Instant::now() + budget);
     handles.app_workers.stop_producers();
+    let services = shutdown::start_step("process_services", first_pass, || {
+        worker_group::process_workers().close();
+        Outcome::Done
+    });
     // The budget includes acquiring every slot and lock inside the step.
     // Timed-out workers keep ownership of their resources until process exit.
-    let step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
+    let step = |name, budget, work: fn(&ShutdownHandles, Instant) -> Outcome| {
         let handles = handles.clone();
-        run_step(name, budget, move || work(&handles))
+        let deadline = cutoff(budget);
+        shutdown::start_step(name, deadline, move || work(&handles, deadline)).finish()
     };
     let mut late = Vec::new();
-    let mut save_step = |name, budget, work: fn(&ShutdownHandles) -> Outcome| {
-        let handles = handles.clone();
-        let (saved, completion) = std::sync::mpsc::channel();
-        let first_pass = run_step(name, budget, move || {
-            let outcome = work(&handles);
-            let _ = saved.send(outcome == Outcome::Done);
-            outcome
-        });
-        if first_pass == Outcome::Timeout {
-            late.push((name, completion));
-        }
-    };
     handles.autosave_stop.store(true, Ordering::SeqCst);
-    let analytics = shutdown::start_step("analytics", Duration::from_secs(2) + WAIT_MARGIN, || {
-        Outcome::analytics(crate::analytics::flush_on_exit())
+    let analytics = shutdown::start_step(
+        "analytics",
+        cutoff(Duration::from_secs(2) + WAIT_MARGIN),
+        || Outcome::analytics(crate::analytics::flush_on_exit()),
+    );
+    step("capture", STEP_BUDGET, |h, _| {
+        stop_captures_and_close_movement(h)
     });
-    step("capture", STEP_BUDGET, stop_captures_and_close_movement);
-    step("status", DISPLAY_STEP_BUDGET, |h| {
+    step("status", DISPLAY_STEP_BUDGET, |h, _| {
         h.status.publish(|status| {
             status.end_transcription();
             *status.realtime_mut() = crate::events::RealtimeModes::default();
         });
         Outcome::Done
     });
-    step("session_workers", STEP_BUDGET + WAIT_MARGIN, |h| {
-        commands::join_workers_on_exit(&h.state, STEP_BUDGET)
-    });
-    step("transcript_producers", STEP_BUDGET + WAIT_MARGIN, |h| {
-        if h.transcript_producers.wait_for_drain(None, STEP_BUDGET) {
-            Outcome::Done
-        } else {
-            Outcome::Timeout
-        }
-    });
-    // Producers may overrun. Always close the writer and persist everything it accepted.
-    save_step(
-        "transcript_writer",
-        WRITER_JOIN + WAIT_MARGIN,
-        |h| match take_writer(&h.transcript_writer) {
-            Some(writer) => Outcome::writer(writer.shutdown_result(None)),
-            None => Outcome::Absent,
+    step(
+        "session_workers",
+        STEP_BUDGET + WAIT_MARGIN,
+        |h, deadline| {
+            commands::join_workers_on_exit(&h.state, deadline.min(Instant::now() + STEP_BUDGET))
         },
     );
-    save_step(
+    step(
+        "transcript_producers",
+        STEP_BUDGET + WAIT_MARGIN,
+        |h, deadline| {
+            if h.transcript_producers.wait_for_drain(
+                None,
+                STEP_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
+            ) {
+                Outcome::Done
+            } else {
+                Outcome::Timeout
+            }
+        },
+    );
+    // The canonical writer retries its last uncertain commit on shutdown.
+    // Its callback can still append the display row and submit extraction.
+    let (canonical_done, canonical_completion) = std::sync::mpsc::channel();
+    handles.save_step(
+        &mut late,
         "transcript_event_writer",
-        WRITER_JOIN + WAIT_MARGIN,
-        |h| match take_writer(&h.transcript_event_writer) {
-            Some(writer) => Outcome::writer(writer.shutdown_result(None)),
-            None => Outcome::Absent,
+        cutoff(WRITER_JOIN + WAIT_MARGIN),
+        move |h| {
+            let outcome = match take_writer(&h.transcript_event_writer) {
+                Some(writer) => Outcome::writer(writer.shutdown_result(None)),
+                None => Outcome::Absent,
+            };
+            let _ = canonical_done.send(());
+            outcome
         },
     );
-    save_step(
+    handles.save_step(
+        &mut late,
+        "transcript_writer",
+        cutoff(WRITER_JOIN + WAIT_MARGIN),
+        move |h| {
+            // A late canonical writer still owns its accepted display rows.
+            // Leave time to flush the flat writer even if recovery is wedged.
+            let _ = canonical_completion
+                .recv_timeout(first_pass.saturating_duration_since(Instant::now()));
+            match take_writer(&h.transcript_writer) {
+                Some(writer) => Outcome::writer(writer.shutdown_result(None)),
+                None => Outcome::Absent,
+            }
+        },
+    );
+    handles.save_step(
+        &mut late,
         "projection_event_writer",
-        WRITER_JOIN + WAIT_MARGIN,
+        cutoff(WRITER_JOIN + WAIT_MARGIN),
         |h| match take_writer(&h.projection_event_writer) {
             Some(writer) => Outcome::writer(writer.shutdown_result(None)),
             None => Outcome::Absent,
         },
     );
+    step("app_workers", STEP_BUDGET + WAIT_MARGIN, |h, deadline| {
+        let deadline = deadline.min(Instant::now() + STEP_BUDGET);
+        let speech = h.speech_workers.current().drain_session_on_exit(deadline);
+        let gemini = h.gemini_workers.current().drain_session_on_exit(deadline);
+        let services = worker_group::finalization_workers().drain_on_exit(deadline)
+            & worker_group::retiring_providers().drain_on_exit(deadline)
+            & h.app_workers.drain_on_exit(deadline)
+            & worker_group::process_workers().drain_on_exit(deadline);
+        if speech && gemini && services {
+            Outcome::Done
+        } else {
+            Outcome::Timeout
+        }
+    });
     step(
         "autosave_join",
         AUTOSAVE_JOIN_BUDGET,
-        |h| match take_writer(&h.graph_autosave_thread) {
+        |h, _| match take_writer(&h.graph_autosave_thread) {
             Some(handle) => match handle.join() {
                 Ok(()) => Outcome::Done,
                 Err(_) => Outcome::Failed,
@@ -301,7 +361,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     );
     // Both graph writers serialize on the graph mutex. A late or panicked
     // periodic worker must never suppress the final snapshot.
-    save_step("graph_save", GRAPH_SAVE_BUDGET, |h| {
+    handles.save_step(&mut late, "graph_save", cutoff(GRAPH_SAVE_BUDGET), |h| {
         let ok = crate::persistence::autosave_final_save(
             &h.session_id,
             &h.knowledge_graph,
@@ -309,7 +369,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         );
         if ok { Outcome::Done } else { Outcome::Failed }
     });
-    save_step("finalize", STEP_BUDGET, |h| {
+    handles.save_step(&mut late, "finalize", cutoff(STEP_BUDGET), |h| {
         let session = h
             .session_id
             .read()
@@ -321,7 +381,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Outcome::Failed
         }
     });
-    step("card_summary", DISPLAY_STEP_BUDGET, |h| {
+    step("card_summary", DISPLAY_STEP_BUDGET, |h, _| {
         let current_sid = h
             .session_id
             .read()
@@ -333,35 +393,19 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Outcome::Failed
         }
     });
-    step("app_workers", STEP_BUDGET + WAIT_MARGIN, |h| {
-        let deadline = std::time::Instant::now() + STEP_BUDGET;
-        if worker_group::process_workers().drain_on_exit(deadline)
-            & worker_group::retiring_providers().drain_on_exit(deadline)
-            & h.speech_workers.current().drain_on_exit(deadline)
-            & h.gemini_workers.current().drain_on_exit(deadline)
-            & h.app_workers.drain_on_exit(deadline)
-        {
-            Outcome::Done
-        } else {
-            Outcome::Timeout
-        }
-    });
+    services.finish();
     analytics.finish();
-    let fallback_deadline = std::time::Instant::now() + LATE_SAVE_FALLBACK;
+    let late_deadline = if handles.exit_deadline.is_armed() {
+        late_deadline
+    } else {
+        late_deadline.min(Instant::now() + LATE_SAVE_FALLBACK)
+    };
     for (name, completion) in late {
         log::warn!("shutdown.{name}.late");
-        // Keep waiting for the original worker. Only an unarmed exit has a
-        // local deadline, shared across the entire list in dispatch order.
+        // Keep waiting for the original workers against one shared cutoff.
         use std::sync::mpsc::RecvTimeoutError;
-        let result = if handles.exit_deadline.is_armed() {
-            completion
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            completion.recv_timeout(
-                fallback_deadline.saturating_duration_since(std::time::Instant::now()),
-            )
-        };
+        let result =
+            completion.recv_timeout(late_deadline.saturating_duration_since(Instant::now()));
         match result {
             Ok(true) => log::info!("shutdown.{name}.late_done"),
             Ok(false) | Err(RecvTimeoutError::Disconnected) => {
@@ -771,9 +815,12 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         .run(move |_app_handle, event| match event {
             tauri::RunEvent::ExitRequested { .. } => {
                 exit_deadline.arm();
-                run_step("pre_exit_analytics", STEP_BUDGET + WAIT_MARGIN, || {
+                let deadline = (exit_deadline.deadline() - FRAMEWORK_RESERVE - LATE_SAVE_RESERVE)
+                    .min(Instant::now() + STEP_BUDGET + WAIT_MARGIN);
+                shutdown::start_step("pre_exit_analytics", deadline, || {
                     Outcome::analytics(crate::analytics::flush(STEP_BUDGET))
-                });
+                })
+                .finish();
             }
             tauri::RunEvent::Exit => graceful_shutdown(&shutdown),
             _ => {}

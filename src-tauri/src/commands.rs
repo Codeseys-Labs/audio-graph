@@ -1234,8 +1234,10 @@ pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()>
 
 /// Runs on a shutdown step thread. The lifecycle lock orders a racing Start
 /// before the final claim on its worker handles.
-pub(crate) fn join_workers_on_exit(state: &AppState, budget: Duration) -> crate::shutdown::Outcome {
-    let deadline = std::time::Instant::now() + budget;
+pub(crate) fn join_workers_on_exit(
+    state: &AppState,
+    deadline: std::time::Instant,
+) -> crate::shutdown::Outcome {
     let speech;
     let gemini;
     {
@@ -1257,8 +1259,8 @@ pub(crate) fn join_workers_on_exit(state: &AppState, budget: Duration) -> crate:
         state.chat_requests.cancel_older_generations(u64::MAX);
         speech = state.speech_workers.current();
         gemini = state.gemini_workers.current();
-        speech.close();
-        gemini.close();
+        speech.stop_producers();
+        gemini.stop_producers();
         state.projection_lane_stopping.store(true, Ordering::SeqCst);
         state.converse_capture_gate.store(false, Ordering::SeqCst);
         state
@@ -1333,7 +1335,7 @@ pub(crate) fn join_workers_on_exit(state: &AppState, budget: Duration) -> crate:
             state.app_workers.retain_thread(handle);
         }
     }
-    let finished = speech.drain_on_exit(deadline) & gemini.drain_on_exit(deadline);
+    let finished = speech.drain_session_on_exit(deadline) & gemini.drain_session_on_exit(deadline);
     let app_done = state.app_workers.drain_on_exit(deadline);
     for handle in state
         .retired_session_workers
@@ -3439,7 +3441,7 @@ async fn end_capture(
         let stop_session_id = state.current_session_id();
         let writer_slot = state.transcript_writer.clone();
         let transcript_producers = state.transcript_producers.clone();
-        let flush_ok = tokio::task::spawn_blocking(move || {
+        let (flush_ok, tail_deadline) = tokio::task::spawn_blocking(move || {
             if let Some(handle) = sp {
                 join_worker_with_timeout(
                     handle,
@@ -3483,6 +3485,7 @@ async fn end_capture(
             );
             // The outer speech worker can finish while a nested receiver
             // or its deferred canonical receipt still owns a final row.
+            let tail_deadline = std::time::Instant::now() + Duration::from_secs(3);
             let producers_done =
                 transcript_producers.wait_for_drain(Some(id), Duration::from_secs(3));
             let reply = writer_slot
@@ -3492,10 +3495,10 @@ async fn end_capture(
                 .and_then(|writer| writer.request_flush());
             let flushed =
                 reply.is_some_and(|rx| rx.recv_timeout(Duration::from_secs(3)) == Ok(true));
-            producers_done && flushed
+            (producers_done && flushed, tail_deadline)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or_else(|_| (false, std::time::Instant::now()));
         if !flush_ok {
             cleanup_error_count += 1;
             log::error!("capture_stop.transcript_tail_unconfirmed");
@@ -3555,7 +3558,8 @@ async fn end_capture(
         // mirrors stop_converse so a last-capture stop cannot leave playback,
         // provider client state, or the gemini-converse runtime consumer alive.
         let (speech_done, gemini_done) = tokio::join!(
-            speech_workers.drain_session(Duration::from_secs(3)),
+            speech_workers
+                .drain_session(tail_deadline.saturating_duration_since(std::time::Instant::now())),
             gemini_workers.drain_session(Duration::from_secs(3)),
         );
         if !speech_done || !gemini_done {
@@ -4463,23 +4467,13 @@ pub(crate) async fn stop_transcribe_impl(
     let retired_speech_workers = state.retired_session_workers.clone();
     let display_transcript_write_misses = state.display_transcript_write_misses.clone();
     let stop_session_id = state.current_session_id();
+    for handle in [sp, asr].into_iter().flatten() {
+        workers.retain_thread(handle);
+    }
+    if !workers.drain_session(Duration::from_secs(3)).await {
+        log::warn!("transcribe_stop.session_workers_pending");
+    }
     tokio::task::spawn_blocking(move || {
-        if let Some(h) = sp {
-            join_worker_with_timeout(
-                h,
-                std::time::Duration::from_secs(3),
-                "speech processor",
-                &retired_speech_workers,
-            );
-        }
-        if let Some(h) = asr {
-            join_worker_with_timeout(
-                h,
-                std::time::Duration::from_secs(3),
-                "ASR worker",
-                &retired_speech_workers,
-            );
-        }
         drain_projection_job_workers(
             &projection_job_workers,
             PROJECTION_JOB_FLUSH_TIMEOUT,
@@ -4510,9 +4504,6 @@ pub(crate) async fn stop_transcribe_impl(
         stages.graph = StageStatus::Idle;
     });
 
-    if !workers.drain_session(Duration::from_secs(3)).await {
-        log::warn!("transcribe_stop.session_workers_pending");
-    }
     speech::finish_capture_projections(state, target.capture, true);
     log::info!("Stopped transcription");
     Ok(CommandReply::new(StopOutcome::Stopped, state))
@@ -9731,9 +9722,12 @@ async fn start_gemini_impl(
             let transcript_ledger = state.transcript_ledger.clone();
             let processed_audio_consumers = state.processed_audio_consumers.clone();
 
+            let publisher = Arc::new(());
+            workers.track_publisher(publisher.clone());
             let handle = match std::thread::Builder::new()
                 .name("gemini-event-receiver".to_string())
                 .spawn(move || {
+                    let _publisher = publisher;
                     log::info!("Gemini event receiver: starting");
 
                     // Extraction counters shared with fire-and-forget tasks on
@@ -29155,6 +29149,50 @@ mod tests {
             assert_eq!(entry.status, "complete");
             assert!(entry.ended_at.is_some() && entry.duration_seconds.is_some());
             assert_late_codes(&logs.finish(), "finalize", "late_done");
+        });
+    }
+
+    #[test]
+    fn worker_lifecycle_armed_exit_reserves_time_with_stalled_service_and_save() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let (release, held) = std::sync::mpsc::channel();
+            let (signalled, stopped) = std::sync::mpsc::channel();
+            let writer = state.transcript_writer.clone();
+            crate::worker_group::process_workers()
+                .spawn_service(
+                    "held-service",
+                    move || {
+                        let _ = held.recv();
+                    },
+                    move || {
+                        let _ = signalled.send(writer.lock().unwrap().is_some());
+                    },
+                )
+                .unwrap();
+            let (save, held_save) = std::sync::mpsc::channel();
+            *crate::sessions::FINALIZE_AFTER.lock().unwrap() = Some(held_save);
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            let start = std::time::Instant::now();
+            handles.exit_deadline.arm();
+            // Enter Exit late enough that the individual step maxima cannot
+            // fit before the production watchdog armed by ExitRequested.
+            std::thread::sleep(crate::CLOSE_BUDGET - Duration::from_secs(4));
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&handles);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < crate::CLOSE_BUDGET - crate::FRAMEWORK_RESERVE / 2,
+                "{elapsed:?}"
+            );
+            assert!(
+                stopped.try_recv().unwrap(),
+                "service signalled after persistence closed"
+            );
+            assert!(crate::worker_group::process_workers().pending() > 0);
+            assert_late_codes(&logs.finish(), "finalize", "abandoned");
+            release.send(()).unwrap();
+            save.send(()).unwrap();
         });
     }
 

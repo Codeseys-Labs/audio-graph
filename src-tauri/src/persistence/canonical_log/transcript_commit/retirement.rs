@@ -215,7 +215,7 @@ impl<E: CommitPayload> PreparedStorage<E> {
         if !queue_guard.running {
             queue_guard.running = true;
             drop(queue_guard);
-            if crate::worker_group::process_workers()
+            if crate::worker_group::finalization_workers()
                 .spawn_thread("retired-stream-recovery", || run(queue()))
                 .is_err()
             {

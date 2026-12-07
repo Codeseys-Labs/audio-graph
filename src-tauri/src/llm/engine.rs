@@ -537,7 +537,7 @@ impl LlmEngine {
         let path = model_path.to_string();
 
         let actor = std::sync::Arc::downgrade(&sender);
-        crate::worker_group::process_workers()
+        crate::worker_group::finalization_workers()
             .spawn_service(
                 "llm-engine",
                 move || {

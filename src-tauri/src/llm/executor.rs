@@ -500,7 +500,7 @@ impl LlmExecutor {
         let run = self.run.clone();
         // The spawn error is OS prose; the failure itself is the whole signal.
         let owner = Arc::downgrade(&queue);
-        let spawned = crate::worker_group::process_workers().spawn_service(
+        let spawned = crate::worker_group::finalization_workers().spawn_service(
             "llm-executor",
             move || worker_loop(queue, run),
             move || {

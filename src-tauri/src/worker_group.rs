@@ -61,6 +61,9 @@ impl<T: Send + 'static> Drop for OwnedTask<T> {
 }
 
 enum Worker {
+    // A native receiver can hand its last reference to canonical write
+    // recovery. That callback is still a producer until it submits its tail.
+    Publisher(std::sync::Weak<dyn Send + Sync>),
     Thread(
         std::thread::JoinHandle<()>,
         Option<Box<dyn FnOnce() + Send>>,
@@ -73,6 +76,7 @@ enum Worker {
 impl Worker {
     fn finished(&self) -> bool {
         match self {
+            Self::Publisher(owner) => owner.strong_count() == 0,
             Self::Thread(handle, _) => handle.is_finished(),
             Self::Task(handle) => handle.finished(),
             Self::Timer(handle) => handle.is_finished(),
@@ -82,6 +86,7 @@ impl Worker {
 
     fn join(self) {
         let panicked = match self {
+            Self::Publisher(_) => false,
             Self::Thread(handle, _) => handle.join().is_err(),
             Self::Writer(handle) => !matches!(handle.join(), Ok(true)),
             Self::Timer(handle) => {
@@ -98,11 +103,19 @@ impl Worker {
 #[derive(Default)]
 struct Members {
     native_closed: bool,
+    draining_session: bool,
     closed: bool,
+    publishers: Vec<std::sync::Weak<dyn Send + Sync>>,
     handles: Vec<Worker>,
 }
 
 impl Members {
+    fn stop_producers(&mut self) {
+        self.native_closed = true;
+        self.handles
+            .extend(self.publishers.drain(..).map(Worker::Publisher));
+    }
+
     fn reap(&mut self) {
         let mut index = 0;
         while index < self.handles.len() {
@@ -111,6 +124,14 @@ impl Members {
             } else {
                 index += 1;
             }
+        }
+        if self.draining_session
+            && !self
+                .handles
+                .iter()
+                .any(|w| matches!(w, Worker::Thread(..) | Worker::Publisher(_)))
+        {
+            self.closed = true;
         }
     }
 }
@@ -126,6 +147,21 @@ pub(crate) struct SessionWorkerGroup {
 }
 
 impl SessionWorkerGroup {
+    /// Register at capture admission under the lifecycle lock. While capture
+    /// is live the writer owns its normal rotation/recovery protocol. Stop
+    /// also waits for this exact generation's remaining publishers.
+    pub(crate) fn track_publisher(&self, owner: Arc<dyn Send + Sync>) {
+        let mut members = self.members();
+        if !members.closed {
+            let publisher = Arc::downgrade(&owner);
+            if members.native_closed {
+                members.handles.push(Worker::Publisher(publisher));
+            } else {
+                members.publishers.retain(|p| p.strong_count() != 0);
+                members.publishers.push(publisher);
+            }
+        }
+    }
     fn members(&self) -> std::sync::MutexGuard<'_, Members> {
         self.members.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -182,8 +218,8 @@ impl SessionWorkerGroup {
 
     pub(crate) fn spawn_timer(&self, work: impl Future<Output = ()> + Send + 'static) {
         let mut members = self.members();
+        members.reap();
         if !members.closed {
-            members.reap();
             members
                 .handles
                 .push(Worker::Timer(crate::shared_runtime::handle().spawn(work)));
@@ -219,10 +255,10 @@ impl SessionWorkerGroup {
         work: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
         let mut members = self.members();
+        members.reap();
         if members.closed {
             return false;
         }
-        members.reap();
         members
             .handles
             .push(Worker::Task(Box::new(runtime.spawn(work))));
@@ -236,10 +272,10 @@ impl SessionWorkerGroup {
         work: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
         let mut members = self.members();
+        members.reap();
         if members.closed {
             return false;
         }
-        members.reap();
         // Bound both running jobs and the number of futures waiting for a slot.
         let Ok(admission) = lane.capacity.try_acquire() else {
             log::warn!("worker_group.saturated lane={}", lane.name);
@@ -276,34 +312,32 @@ impl SessionWorkerGroup {
     }
 
     pub(crate) fn stop_producers(&self) {
-        self.members().native_closed = true;
+        self.members().stop_producers();
     }
 
     /// Existing receivers can submit the last coalesced utterance while they
-    /// drain. Seal follow-ups when the last producer exits or the deadline
-    /// expires. Both phases spend the same Stop budget.
+    /// drain. Timeout ends the wait. The last receiver or canonical callback
+    /// still owns admission, and its submitted jobs still fence restart.
     pub(crate) async fn drain_session(&self, timeout: Duration) -> bool {
-        self.stop_producers();
+        self.begin_session_drain();
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let native = {
-                let mut members = self.members();
-                members.reap();
-                members
-                    .handles
-                    .iter()
-                    .any(|h| matches!(h, Worker::Thread(..)))
-            };
-            if !native || tokio::time::Instant::now() >= deadline {
-                break;
+        while self.pending() != 0 {
+            if tokio::time::Instant::now() >= deadline {
+                self.signal_services(false);
+                return false;
             }
             tokio::time::sleep_until(
                 deadline.min(tokio::time::Instant::now() + Duration::from_millis(5)),
             )
             .await;
         }
-        self.drain(deadline.saturating_duration_since(tokio::time::Instant::now()))
-            .await
+        true
+    }
+
+    fn begin_session_drain(&self) {
+        let mut members = self.members();
+        members.stop_producers();
+        members.draining_session = true;
     }
 
     // Transfers of existing handles remain legal after admission closes.
@@ -326,9 +360,13 @@ impl SessionWorkerGroup {
     }
 
     pub(crate) fn close(&self) {
+        self.signal_services(true);
+    }
+
+    fn signal_services(&self, close: bool) {
         let stops: Vec<_> = {
             let mut members = self.members();
-            members.closed = true;
+            members.closed |= close;
             members
                 .handles
                 .iter_mut()
@@ -338,7 +376,7 @@ impl SessionWorkerGroup {
                         timer.abort();
                         None
                     }
-                    Worker::Writer(_) | Worker::Task(_) => None,
+                    Worker::Writer(_) | Worker::Task(_) | Worker::Publisher(_) => None,
                 })
                 .collect()
         };
@@ -370,6 +408,19 @@ impl SessionWorkerGroup {
 
     pub(crate) fn drain_on_exit(&self, deadline: Instant) -> bool {
         self.close();
+        self.wait_on_exit(deadline)
+    }
+
+    pub(crate) fn drain_session_on_exit(&self, deadline: Instant) -> bool {
+        self.begin_session_drain();
+        let done = self.wait_on_exit(deadline);
+        if !done {
+            self.signal_services(false);
+        }
+        done
+    }
+
+    fn wait_on_exit(&self, deadline: Instant) -> bool {
         while self.pending() != 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -449,12 +500,13 @@ impl WorkerGeneration {
 
     pub(crate) fn begin(&self) -> crate::error::Result<()> {
         let mut group = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        group.close();
+        group.stop_producers();
         if group.pending() != 0 {
             return Err(crate::error::AppError::SessionInvalid {
                 reason: "Previous session workers are still stopping".into(),
             });
         }
+        group.close();
         *group = Arc::default();
         Ok(())
     }
@@ -478,6 +530,14 @@ pub(crate) fn retiring_providers() -> &'static SessionWorkerGroup {
 /// Standalone desktop services can also be created through the legacy public
 /// constructors. They register before spawn returns, even without an AppHandle.
 pub(crate) fn process_workers() -> &'static SessionWorkerGroup {
+    static GROUP: std::sync::LazyLock<SessionWorkerGroup> =
+        std::sync::LazyLock::new(Default::default);
+    &GROUP
+}
+
+/// Inference and canonical write recovery remain available while the final
+/// transcript receipts and their follow-ups drain on exit.
+pub(crate) fn finalization_workers() -> &'static SessionWorkerGroup {
     static GROUP: std::sync::LazyLock<SessionWorkerGroup> =
         std::sync::LazyLock::new(Default::default);
     &GROUP

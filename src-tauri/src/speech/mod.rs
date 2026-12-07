@@ -12782,6 +12782,179 @@ mod tests_status {
         question
     }
 
+    const FINAL_QUESTION: &str = "What about \"orchard\"?";
+
+    fn assert_final_work_once(app: &AppState) {
+        assert_eq!(app.transcript_buffer.read().unwrap().len(), 1);
+        assert_eq!(
+            app.transcript_buffer.read().unwrap()[0].text,
+            FINAL_QUESTION
+        );
+        let session = app.current_session_id();
+        assert_eq!(
+            load_transcript_events(&session)
+                .unwrap()
+                .iter()
+                .filter(|e| e.is_final)
+                .count(),
+            1
+        );
+        assert!(committed_question(app).is_some(), "final proposal");
+        let graph = app.knowledge_graph.lock().unwrap().snapshot();
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.name == "orchard")
+                .map(|n| n.mention_count),
+            Some(1),
+            "final extraction"
+        );
+    }
+
+    fn held_canonical_final(app: &AppState) -> (std::sync::mpsc::Sender<()>, Arc<AtomicU64>) {
+        let ctx = super::shared_to_transcript_context(
+            moonshine_shared_for_app(app, super::shared_test_app_handle()),
+            LlmProvider::default(),
+            false,
+            "soniox",
+        );
+        let (begin, failed, resume) = {
+            let writer = app.transcript_event_writer.lock().unwrap();
+            let writer = writer.as_ref().unwrap();
+            writer
+                .client()
+                .append_live(
+                    &projection_asr_payload("seed", 1, "", false).into(),
+                    app.transcript_ledger.clone(),
+                )
+                .unwrap();
+            writer.pause_recovery_after_next_sync_failure()
+        };
+        let count = Arc::new(AtomicU64::new(0));
+        let mut group = super::ProviderReceipts::new(&ctx, &count, &Arc::default());
+        let mut row = projection_asr_payload("question", 1, FINAL_QUESTION, true);
+        row.provider = "soniox".into();
+        group.submit(&ctx, row, 1, None);
+        begin.send(()).unwrap();
+        failed.recv_timeout(Duration::from_secs(10)).unwrap();
+        group.publish();
+        drop(ctx);
+        (resume, count)
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn worker_lifecycle_late_canonical_writer_recovers_before_display_writer_closes() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let (resume, count) = held_canonical_final(&app);
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            let release = std::thread::spawn(move || {
+                // The canonical writer exceeded its first wait. Let its shutdown
+                // recovery deliver the final while the display writer is draining.
+                wait_until("canonical writer timeout", || {
+                    crate::test_log_capture::process_logs_contain(
+                        "shutdown.transcript_event_writer.timeout",
+                    )
+                });
+                resume.send(()).unwrap();
+            });
+            let handles = Arc::new(crate::ShutdownHandles::new(&app));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            release.join().unwrap();
+            let observed = crate::test_log_capture::render(&logs.finish());
+            assert!(observed.contains("shutdown.transcript_event_writer.late_done"));
+            assert_final_work_once(&app);
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            let path = crate::user_data::transcript_path(&app.current_session_id()).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 1);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn worker_lifecycle_stop_keeps_a_recovering_final_after_receiver_exit() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            app.status.publish(|s| {
+                s.begin_transcription(s.capture_state().id);
+            });
+            let target = app.status.read(|s| s.transcription()).unwrap();
+            let (resume, count) = held_canonical_final(&app);
+            let stopped = std::time::Instant::now();
+            crate::shared_runtime::block_on(crate::commands::stop_transcribe_impl(&app, target))
+                .unwrap();
+            assert!(stopped.elapsed() < Duration::from_secs(6));
+            let fenced = crate::commands::ensure_session_workers_quiesced(&app).is_err();
+            resume.send(()).unwrap();
+            wait_until("recovered final", || {
+                !app.transcript_buffer.read().unwrap().is_empty()
+            });
+            assert!(
+                app.transcript_producers
+                    .wait_for_drain(None, Duration::from_secs(5))
+            );
+            assert!(crate::shared_runtime::block_on(
+                app.speech_workers
+                    .current()
+                    .drain_session(Duration::from_secs(5))
+            ));
+            assert_final_work_once(&app);
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert!(
+                fenced,
+                "restart admitted a generation with an unresolved receipt"
+            );
+            crate::commands::ensure_session_workers_quiesced(&app).unwrap();
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn worker_lifecycle_exit_accepts_deepgram_final_and_flushes_extraction() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let shared = moonshine_shared_for_app(&app, super::shared_test_app_handle());
+            let workers = shared.workers.clone();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            *app.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                super::run_deepgram_event_receiver(
+                    rx,
+                    shared,
+                    moonshine_speech_config(
+                        crate::storage_roots::test_root::process_root().join("models"),
+                    ),
+                    Arc::new(RwLock::new(Some("mic".into()))),
+                    0,
+                    false,
+                );
+            }));
+            let provider = std::thread::spawn(move || {
+                wait_until("exit to stop new producers", || workers.is_closed());
+                tx.send(crate::asr::deepgram::DeepgramEvent::Transcript {
+                    text: FINAL_QUESTION.into(),
+                    confidence: 1.0,
+                    is_final: true,
+                    speech_final: true,
+                    start: 0.0,
+                    duration: 1.0,
+                    words: vec![],
+                    channel_scope: None,
+                })
+                .unwrap();
+            });
+            let handles = Arc::new(crate::ShutdownHandles::new(&app));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            provider.join().unwrap();
+            assert_final_work_once(&app);
+            let path = crate::user_data::transcript_path(&app.current_session_id()).unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap().lines().count(), 1);
+        });
+    }
+
     fn moonshine_test_app() -> (tauri::AppHandle, tauri::AppHandle) {
         // Returns (kept-alive handle, handle) to preserve the prior 2-tuple shape
         // at call sites; both are the shared process-wide handle now.

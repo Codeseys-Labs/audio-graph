@@ -99,11 +99,14 @@ impl SpeechShared {
         app_handle: AppHandle,
         capture: crate::events::CaptureId,
     ) -> Self {
+        let workers = app.speech_workers.current();
+        let transcript_producer = app.transcript_producers.register(capture);
+        workers.track_publisher(transcript_producer.clone());
         SpeechShared {
-            workers: app.speech_workers.current(),
+            workers,
             active_session_id: app.session_id.clone(),
             transcript_buffer: app.transcript_buffer.clone(),
-            transcript_producer: app.transcript_producers.register(capture),
+            transcript_producer,
             transcript_writer: app.transcript_writer.clone(),
             display_transcript_write_misses: app.display_transcript_write_misses.clone(),
             retired_session_workers: app.retired_session_workers.clone(),
