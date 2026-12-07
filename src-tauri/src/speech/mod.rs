@@ -2154,10 +2154,7 @@ fn make_diarization_config(
 
     #[cfg(feature = "diarization-clustering")]
     {
-        let seg = models_dir
-            .join(crate::models::DIAR_SEG_PYANNOTE_DIR)
-            .join(crate::models::DIAR_SEG_PYANNOTE_FILE);
-        let emb = models_dir.join(crate::models::DIAR_EMB_TITANET_FILENAME);
+        let (seg, emb) = crate::diarization::clustering::managed_model_paths(models_dir);
         if seg.exists() && emb.exists() {
             log::info!("Clustering diarization models ready");
             return (
@@ -11181,6 +11178,39 @@ mod tests_status {
              degradation, not claim no neural engine is compiled"
         );
         let _ = std::fs::remove_dir_all(&models_dir);
+    }
+
+    #[cfg(feature = "diarization-clustering")]
+    #[test]
+    fn diarization_config_selects_managed_titanet_pair() {
+        use crate::diarization::DiarizationBackend;
+        let models_dir = unique_tempdir("managed-titanet-config");
+        let seg = models_dir
+            .join("sherpa-onnx-pyannote-segmentation-3-0")
+            .join("model.int8.onnx");
+        let emb = models_dir.join("nemo_en_titanet_small.onnx");
+        std::fs::create_dir_all(seg.parent().unwrap()).unwrap();
+        std::fs::write(&seg, []).unwrap();
+        std::fs::write(&emb, []).unwrap();
+        let (config, degradation) =
+            make_diarization_config(&models_dir, crate::settings::DiarizationMode::Local);
+        assert_eq!(degradation, None);
+        match config.backend {
+            DiarizationBackend::Clustering {
+                segmentation_model,
+                embedding_model,
+                threshold,
+            } => {
+                assert_eq!(segmentation_model, seg);
+                assert_eq!(embedding_model, emb);
+                assert_eq!(
+                    threshold,
+                    crate::diarization::clustering::DEFAULT_CLUSTERING_THRESHOLD
+                );
+            }
+            other => panic!("expected managed clustering backend, got {other:?}"),
+        }
+        std::fs::remove_dir_all(models_dir).unwrap();
     }
 
     // Review follow-up (audio-graph-586b): every degradation code must be a

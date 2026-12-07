@@ -375,10 +375,10 @@ mod imp {
 
     use ringbuf::traits::{Consumer, Observer, Producer, Split};
     use ringbuf::{HeapCons, HeapProd, HeapRb};
-    use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
     use super::super::bus::ClockInterval;
     use super::super::clustering::{CLUSTERING_SAMPLE_RATE, ClusterSegment, ClusteringDiarizer};
+    use super::super::speaker_clusterer::ClustererConfig;
     use super::super::stabilize::{LocalCluster, SpeakerRegistry, WindowSchedule};
 
     /// A relabeled, stabilized diarization span emitted by the live worker, on
@@ -465,13 +465,10 @@ mod imp {
         }
     }
 
-    /// Live rolling-window clustering diarizer. Owns exactly one
-    /// [`ClusteringDiarizer`], one [`SpeakerEmbeddingExtractor`] (pointed at the
-    /// **same** embedding model), one [`SpeakerRegistry`], and one
-    /// [`WindowSchedule`]; runs the diarization loop on a dedicated thread.
+    /// Live rolling-window clustering diarizer. Owns a [`ClusteringDiarizer`],
+    /// [`SpeakerRegistry`] and [`WindowSchedule`] on a dedicated thread.
     pub struct LiveDiarizationWorker {
         diarizer: ClusteringDiarizer,
-        embedder: SpeakerEmbeddingExtractor,
         registry: SpeakerRegistry,
         schedule: WindowSchedule,
         cons: HeapCons<f32>,
@@ -507,24 +504,35 @@ mod imp {
             hop_secs: f32,
             min_start_secs: f32,
         ) -> Result<(Self, DiarizationFeed), String> {
-            let diarizer = ClusteringDiarizer::new(segmentation_model, embedding_model, threshold)?;
+            Self::with_clustering_config(
+                segmentation_model,
+                embedding_model,
+                ClustererConfig {
+                    distance_threshold: threshold,
+                    ..Default::default()
+                },
+                window_secs,
+                hop_secs,
+                min_start_secs,
+            )
+        }
+
+        pub fn with_clustering_config(
+            segmentation_model: &Path,
+            embedding_model: &Path,
+            clustering: ClustererConfig,
+            window_secs: f32,
+            hop_secs: f32,
+            min_start_secs: f32,
+        ) -> Result<(Self, DiarizationFeed), String> {
+            let diarizer =
+                ClusteringDiarizer::with_config(segmentation_model, embedding_model, clustering)?;
             let sample_rate = diarizer.sample_rate();
             if sample_rate != CLUSTERING_SAMPLE_RATE {
                 return Err(format!(
                     "diarizer expects {CLUSTERING_SAMPLE_RATE} Hz, model reports {sample_rate}"
                 ));
             }
-
-            // A second sherpa object on the SAME embedding model — the diarizer
-            // doesn't expose per-cluster embeddings (research §1.5).
-            let emb_config = SpeakerEmbeddingExtractorConfig {
-                model: Some(embedding_model.display().to_string()),
-                ..Default::default()
-            };
-            let embedder = SpeakerEmbeddingExtractor::create(&emb_config).ok_or_else(|| {
-                "failed to create sherpa-onnx SpeakerEmbeddingExtractor (bad/missing model?)"
-                    .to_string()
-            })?;
 
             let rb = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES);
             let (prod, cons) = rb.split();
@@ -543,7 +551,6 @@ mod imp {
 
             let worker = Self {
                 diarizer,
-                embedder,
                 registry: SpeakerRegistry::with_defaults(),
                 schedule,
                 cons,
@@ -686,7 +693,7 @@ mod imp {
             let mut local_ids: Vec<i32> = Vec::with_capacity(cluster_ranges.len());
             for cluster in &cluster_ranges {
                 let samples = gather_cluster_samples(window, &cluster.ranges);
-                let embedding = self.embed(&samples).unwrap_or_default();
+                let embedding = self.diarizer.embed(&samples).unwrap_or_default();
                 locals.push(LocalCluster {
                     embedding,
                     duration_secs: cluster.duration_secs,
@@ -736,22 +743,6 @@ mod imp {
                 }
             }
             Ok(out_segs)
-        }
-
-        /// Run the sherpa embedding stream over one cluster's concatenated
-        /// samples. Returns `None` (skip — too short / not ready) per research
-        /// §1.5; `compute()` is raw, un-normalized (stabilize normalizes).
-        fn embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
-            if samples.is_empty() {
-                return None;
-            }
-            let stream = self.embedder.create_stream()?;
-            stream.accept_waveform(self.sample_rate as i32, samples);
-            stream.input_finished();
-            if !self.embedder.is_ready(&stream) {
-                return None;
-            }
-            self.embedder.compute(&stream)
         }
 
         /// Number of global speakers identified so far.

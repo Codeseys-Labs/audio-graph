@@ -14496,10 +14496,8 @@ fn local_runtime_probe_outcome(
         "diarization.clustering" => {
             #[cfg(feature = "diarization-clustering")]
             {
-                let segmentation_model = models_dir
-                    .join(crate::models::DIAR_SEG_PYANNOTE_DIR)
-                    .join(crate::models::DIAR_SEG_PYANNOTE_FILE);
-                let embedding_model = models_dir.join(crate::models::DIAR_EMB_TITANET_FILENAME);
+                let (segmentation_model, embedding_model) =
+                    crate::diarization::clustering::managed_model_paths(models_dir);
                 let model_id = diarization_clustering_runtime_model_id();
 
                 if diarization_clustering_runtime_file_preflight(
