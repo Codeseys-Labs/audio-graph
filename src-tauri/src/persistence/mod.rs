@@ -284,6 +284,80 @@ fn append_jsonl<T: serde::Serialize>(value: &T, path: &Path, label: &str) -> Res
 /// not guarantee that complete JSON rows cannot interleave.
 static DATA_MOVEMENT_APPEND_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+static DATA_MOVEMENT_APPEND_ATTEMPT: std::sync::OnceLock<tokio::sync::Notify> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+#[test]
+fn shadow_receipt_leaves_tokio_responsive_while_the_ledger_is_locked() {
+    use crate::decision::shadow::{ShadowRuntime, ShadowWork};
+    use std::{sync::mpsc, time::Duration};
+
+    crate::user_data::in_private_test_process(|| {
+        let session = "shadow-heartbeat";
+        let work = ShadowWork {
+            settings: crate::settings::DecisionRouteSettings {
+                shadow_enabled: true,
+                ..Default::default()
+            },
+            models_dir: crate::user_data::data_root().unwrap().join("empty-models"),
+            local_compute: Default::default(),
+            privacy: crate::settings::PrivacyMode::LocalOnly,
+            runtime: std::sync::Arc::new(ShadowRuntime::with_scheduler(
+                session,
+                crate::settings::compute::scheduler(),
+            )),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (locked, lock_acquired) = mpsc::channel();
+        let (beat, heartbeat) = mpsc::channel();
+        let attempting = DATA_MOVEMENT_APPEND_ATTEMPT.get_or_init(Default::default);
+        let holder = std::thread::spawn(move || {
+            let _lock = DATA_MOVEMENT_APPEND_LOCK.lock().unwrap();
+            locked.send(()).unwrap();
+            heartbeat.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        lock_acquired.recv().unwrap();
+        let records = rt.block_on(async {
+            let evaluation = tokio::spawn(async move {
+                work.evaluate(
+                    session,
+                    "a note",
+                    0.9,
+                    None,
+                    crate::events::SignalGrade::Strong,
+                    &[],
+                )
+                .await
+            });
+            // Only send the heartbeat once the real append reaches the held lock.
+            tokio::time::timeout(Duration::from_secs(10), attempting.notified())
+                .await
+                .expect("shadow evaluation reaches the movement ledger");
+            let _ = beat.send(());
+            evaluation.await.unwrap()
+        });
+        assert!(
+            holder.join().unwrap(),
+            "Tokio must deliver the heartbeat before the ledger is released"
+        );
+        assert_eq!(records[0].error_class.as_deref(), Some("no_cached_route"));
+        let rows = FileMemoryRepository::user_data()
+            .load_data_movement_events(session)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].event_type,
+            DataMovementEventType::ProviderCallFailed
+        );
+    });
+}
+
 /// Serialize live-assist card writes within this process. Card answers, new
 /// cards and dismissals land from different threads, and each rewrites the
 /// session's whole current-cards file through one temp path, so two at once
@@ -1960,6 +2034,10 @@ impl LocalMemoryRepository for FileMemoryRepository {
         session_id: &str,
         event: &DataMovementEvent,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(attempt) = DATA_MOVEMENT_APPEND_ATTEMPT.get() {
+            attempt.notify_one();
+        }
         let _append_guard = DATA_MOVEMENT_APPEND_LOCK
             .lock()
             .map_err(|error| format!("data movement append lock poisoned: {error}"))?;

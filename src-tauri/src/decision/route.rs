@@ -999,12 +999,44 @@ fn movement(
         .append_data_movement_event(context.session_id, &builder.build())
 }
 
+pub(super) struct PreparedDecision {
+    pub(super) engine: Arc<dyn DecisionEngine>,
+    pub(super) attempt: DecisionAttempt,
+}
+
+pub(super) struct DecisionAttempt {
+    route: &'static DecisionRoute,
+    records: Vec<DecisionRecord>,
+    start: Instant,
+}
+
+/// Direct dispatch with caller-owned, borrowed backends. Preparation and
+/// receipt writes run on the caller's thread. The live shadow path owns its
+/// context and schedules those phases separately from the provider future.
 pub async fn dispatch(
     id: Option<&str>,
     request: &DecisionRequest,
     context: &DispatchContext<'_>,
     heuristics: &[(&str, &str)],
 ) -> Vec<DecisionRecord> {
+    match prepare_dispatch(id, request, context, heuristics) {
+        Ok(prepared) => {
+            prepared
+                .attempt
+                .finish(request, context, prepared.engine.system_one(request).await)
+        }
+        Err(records) => records,
+    }
+}
+
+/// Includes client/model acquisition and the durable start receipt. Only
+/// a successfully admitted attempt can reach the asynchronous provider.
+pub(super) fn prepare_dispatch(
+    id: Option<&str>,
+    request: &DecisionRequest,
+    context: &DispatchContext<'_>,
+    heuristics: &[(&str, &str)],
+) -> Result<PreparedDecision, Vec<DecisionRecord>> {
     let start = Instant::now();
     let route = id.and_then(route_by_id);
     let mut records = records(route, request, context, heuristics);
@@ -1026,7 +1058,7 @@ pub async fn dispatch(
                     false,
                 );
             }
-            return records;
+            return Err(records);
         }
     };
     let engine = if authorized.route.engine.native() {
@@ -1051,7 +1083,9 @@ pub async fn dispatch(
     };
     match engine {
         Ok(engine) => {
-            dispatch_authorized(&authorized, engine.as_ref(), request, context, records).await
+            let attempt =
+                start_authorized(&authorized, engine.as_ref(), request, context, records)?;
+            Ok(PreparedDecision { engine, attempt })
         }
         Err(error) => {
             use audio_graph_decision_contract::DecisionError;
@@ -1069,7 +1103,7 @@ pub async fn dispatch(
                     false,
                 );
             }
-            records
+            Err(records)
         }
     }
 }
@@ -1089,13 +1123,13 @@ fn route_preflight(route: &DecisionRoute, request: &DecisionRequest) -> Result<(
     let _ = (route, request);
     Ok(())
 }
-async fn dispatch_authorized(
+fn start_authorized(
     authorized: &AuthorizedDecisionRoute,
     engine: &dyn DecisionEngine,
     request: &DecisionRequest,
     context: &DispatchContext<'_>,
     mut records: Vec<DecisionRecord>,
-) -> Vec<DecisionRecord> {
+) -> Result<DecisionAttempt, Vec<DecisionRecord>> {
     let start = Instant::now();
     let route = authorized.route;
     let preflight = if engine.egress() != route.engine.egress() || engine.id() != route.engine_id {
@@ -1116,7 +1150,7 @@ async fn dispatch_authorized(
                 false,
             );
         }
-        return records;
+        return Err(records);
     }
     if records.first().is_none_or(|record| {
         movement(
@@ -1128,26 +1162,46 @@ async fn dispatch_authorized(
         .is_err()
     }) {
         fail(&mut records, "ledger_unavailable", start);
-        return records;
+        return Err(records);
     }
-    match engine.system_one(request).await {
-        Ok(response) if super::validate_answers(request, &response).is_ok() => {
-            apply_response(route, request, &response, &mut records, start)
+    Ok(DecisionAttempt {
+        route,
+        records,
+        start,
+    })
+}
+
+impl DecisionAttempt {
+    pub(super) fn finish(
+        self,
+        request: &DecisionRequest,
+        context: &DispatchContext<'_>,
+        response: Result<DecisionResponse, audio_graph_decision_contract::DecisionError>,
+    ) -> Vec<DecisionRecord> {
+        let Self {
+            route,
+            mut records,
+            start,
+        } = self;
+        match response {
+            Ok(response) if super::validate_answers(request, &response).is_ok() => {
+                apply_response(route, request, &response, &mut records, start)
+            }
+            Ok(_) => fail(&mut records, "invalid_response", start),
+            Err(_) => fail(&mut records, "engine_error", start),
         }
-        Ok(_) => fail(&mut records, "invalid_response", start),
-        Err(_) => fail(&mut records, "engine_error", start),
-    }
-    if let Some(record) = records.first() {
-        let event_type = if record.error_class.is_some() {
-            persistence::DataMovementEventType::ProviderCallFailed
-        } else {
-            persistence::DataMovementEventType::ProviderCallSucceeded
-        };
-        if movement(context, record, event_type, true).is_err() {
-            fail(&mut records, "ledger_unavailable", start);
+        if let Some(record) = records.first() {
+            let event_type = if record.error_class.is_some() {
+                persistence::DataMovementEventType::ProviderCallFailed
+            } else {
+                persistence::DataMovementEventType::ProviderCallSucceeded
+            };
+            if movement(context, record, event_type, true).is_err() {
+                fail(&mut records, "ledger_unavailable", start);
+            }
         }
+        records
     }
-    records
 }
 
 fn apply_response(
@@ -1372,7 +1426,10 @@ pub(crate) async fn dispatch_fixture(
         fail(&mut records, code, Instant::now());
         return records;
     }
-    dispatch_authorized(&authorized, engine, request, context, records).await
+    match start_authorized(&authorized, engine, request, context, records) {
+        Ok(attempt) => attempt.finish(request, context, engine.system_one(request).await),
+        Err(records) => records,
+    }
 }
 
 #[cfg(test)]
