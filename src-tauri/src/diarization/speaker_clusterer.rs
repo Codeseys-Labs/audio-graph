@@ -2,6 +2,7 @@
 
 use kodama::{Method, linkage};
 use nalgebra::{DMatrix, linalg::SymmetricEigen};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClusteringAlgorithm {
@@ -35,6 +36,16 @@ impl Default for ClustererConfig {
 /// (empty, non-finite, zero norm or inconsistent dimension) abstain with None.
 /// Bounds count only valid embeddings; the upper bound wins if they conflict.
 pub fn cluster_embeddings(embeddings: &[Vec<f32>], config: ClustererConfig) -> Vec<Option<usize>> {
+    cluster_embeddings_with_constraints(embeddings, config, &[])
+}
+
+/// Hard cannot-link edges refer to indices in the original embeddings.
+/// Simultaneous speakers must remain distinct even when this exceeds max_clusters.
+pub(crate) fn cluster_embeddings_with_constraints(
+    embeddings: &[Vec<f32>],
+    config: ClustererConfig,
+    cannot_link: &[(usize, usize)],
+) -> Vec<Option<usize>> {
     let mut labels = vec![None; embeddings.len()];
     let mut valid = Vec::new();
     let mut indices = Vec::new();
@@ -72,6 +83,14 @@ pub fn cluster_embeddings(embeddings: &[Vec<f32>], config: ClustererConfig) -> V
         })
         .clamp(1, n);
     let min = config.min_clusters.unwrap_or(1).clamp(1, max);
+    let mut valid_index = vec![None; embeddings.len()];
+    for (i, &original) in indices.iter().enumerate() {
+        valid_index[original] = Some(i);
+    }
+    let conflicts: Vec<_> = cannot_link
+        .iter()
+        .filter_map(|&(a, b)| Some((valid_index[a]?, valid_index[b]?)))
+        .collect();
     let threshold = if config.distance_threshold.is_finite() {
         f64::from(config.distance_threshold.clamp(0.0, 2.0))
     } else {
@@ -98,7 +117,15 @@ pub fn cluster_embeddings(embeddings: &[Vec<f32>], config: ClustererConfig) -> V
             spectral(&valid, min, max)
         }
     } else {
-        ahc(&valid, threshold, min, max)
+        ahc_with_constraints(&valid, threshold, min, max, &conflicts, None)
+    };
+    // Spectral model-order estimation and k-means (including the single-speaker
+    // guards) propose groups. Split conflicting groups by constrained average
+    // linkage in cosine space, keeping unrelated spectral groups intact.
+    let partition = if conflicts.iter().any(|&(a, b)| partition[a] == partition[b]) {
+        ahc_with_constraints(&valid, 2.0, 1, 1, &conflicts, Some(&partition))
+    } else {
+        partition
     };
     let mut canonical = vec![None; n];
     let mut next = 0;
@@ -143,6 +170,76 @@ fn ahc(x: &[Vec<f64>], threshold: f64, min: usize, max: usize) -> Vec<usize> {
         let b = representative[step.cluster2];
         parent[b] = a;
         representative.push(a);
+        count -= 1;
+    }
+    for i in 0..n {
+        let mut root = parent[i];
+        while parent[root] != root {
+            root = parent[root];
+        }
+        parent[i] = root;
+    }
+    parent
+}
+
+fn ahc_with_constraints(
+    x: &[Vec<f64>],
+    threshold: f64,
+    min: usize,
+    max: usize,
+    conflicts: &[(usize, usize)],
+    partition: Option<&[usize]>,
+) -> Vec<usize> {
+    if conflicts.is_empty() && partition.is_none() {
+        return ahc(x, threshold, min, max);
+    }
+    let n = x.len();
+    let mut distances = vec![vec![None; n]; n];
+    let mut queue = BinaryHeap::new();
+    for (a, row) in x.iter().enumerate() {
+        for b in a + 1..n {
+            if partition.is_some_and(|p| p[a] != p[b]) {
+                continue;
+            }
+            let d = 1.0 - cosine(row, &x[b]);
+            distances[a][b] = Some(d);
+            distances[b][a] = Some(d);
+            queue.push(Reverse((d.to_bits(), a, b)));
+        }
+    }
+    for &(a, b) in conflicts {
+        distances[a][b] = None;
+        distances[b][a] = None;
+    }
+    let mut parent: Vec<_> = (0..n).collect();
+    let mut sizes = vec![1usize; n];
+    let mut count = n;
+    while let Some(Reverse((bits, a, b))) = queue.pop() {
+        let d = f64::from_bits(bits);
+        if sizes[a] == 0 || sizes[b] == 0 || distances[a][b] != Some(d) {
+            continue;
+        }
+        if count <= min || (count <= max && d > threshold) {
+            break;
+        }
+        for c in 0..n {
+            if c == a || c == b || sizes[c] == 0 {
+                continue;
+            }
+            // A forbidden edge survives every merge, rather than being diluted
+            // by the distances of other cluster members.
+            let merged = distances[a][c].zip(distances[b][c]).map(|(da, db)| {
+                (da * sizes[a] as f64 + db * sizes[b] as f64) / (sizes[a] + sizes[b]) as f64
+            });
+            distances[a][c] = merged;
+            distances[c][a] = merged;
+            if let Some(value) = merged {
+                queue.push(Reverse((value.to_bits(), a.min(c), a.max(c))));
+            }
+        }
+        parent[b] = a;
+        sizes[a] += sizes[b];
+        sizes[b] = 0;
         count -= 1;
     }
     for i in 0..n {

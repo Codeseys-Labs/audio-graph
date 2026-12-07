@@ -26,10 +26,44 @@ pub const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.5;
 /// resampled to this mono rate before [`ClusteringDiarizer::diarize`].
 pub const CLUSTERING_SAMPLE_RATE: i32 = 16_000;
 
+#[cfg(any(test, feature = "diarization-clustering"))]
+pub(crate) fn managed_model_paths(
+    models_dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use crate::models::{DIAR_EMB_TITANET_FILENAME, DIAR_SEG_PYANNOTE_DIR, DIAR_SEG_PYANNOTE_FILE};
+    (
+        models_dir
+            .join(DIAR_SEG_PYANNOTE_DIR)
+            .join(DIAR_SEG_PYANNOTE_FILE),
+        models_dir.join(DIAR_EMB_TITANET_FILENAME),
+    )
+}
+
+#[cfg(any(test, feature = "diarization-clustering"))]
+fn append_tile_constraints(
+    segments: &[ClusterSegment],
+    observations: &[(i32, usize)],
+    cannot_link: &mut Vec<(usize, usize)>,
+) {
+    for (i, &(speaker, a)) in observations.iter().enumerate() {
+        for &(other, b) in &observations[i + 1..] {
+            if segments.iter().filter(|s| s.speaker == speaker).any(|s| {
+                segments
+                    .iter()
+                    .any(|t| t.speaker == other && s.start < t.end && t.start < s.end)
+            }) {
+                cannot_link.push((a, b));
+            }
+        }
+    }
+}
+
 #[cfg(feature = "diarization-clustering")]
 mod imp {
-    use super::{CLUSTERING_SAMPLE_RATE, ClusterSegment};
-    use crate::diarization::speaker_clusterer::{ClustererConfig, cluster_embeddings};
+    use super::{CLUSTERING_SAMPLE_RATE, ClusterSegment, append_tile_constraints};
+    use crate::diarization::speaker_clusterer::{
+        ClustererConfig, cluster_embeddings_with_constraints,
+    };
     use crate::diarization::worker::{cluster_sample_ranges, gather_cluster_samples};
     use std::{collections::HashMap, path::Path};
 
@@ -183,6 +217,7 @@ mod imp {
             };
             let mut embeddings = Vec::new();
             let mut observations = Vec::new();
+            let mut cannot_link = Vec::new();
             let mut padded = vec![0.0; MODEL_WINDOW];
             for core_start in (0..samples.len()).step_by(core_size) {
                 let core_end = (core_start + core_size).min(samples.len());
@@ -211,6 +246,7 @@ mod imp {
                     .collect();
                 let core_from = (core_start - start) as f32 / sr;
                 let core_to = (core_end - start) as f32 / sr;
+                let mut tile_observations = Vec::new();
                 for group in
                     cluster_sample_ranges(&segments, CLUSTERING_SAMPLE_RATE as u32, chunk.len())
                 {
@@ -235,12 +271,14 @@ mod imp {
                     let ranges = exclusive_ranges(&segments, group.local_speaker, chunk.len());
                     let audio = gather_cluster_samples(chunk, &ranges);
                     embeddings.push(self.embed(&audio).unwrap_or_default());
+                    tile_observations.push((group.local_speaker, observations.len()));
                     observations.push(spans);
                 }
+                append_tile_constraints(&segments, &tile_observations, &mut cannot_link);
             }
             Ok(relabel_observations(
                 observations,
-                cluster_embeddings(&embeddings, self.config),
+                cluster_embeddings_with_constraints(&embeddings, self.config, &cannot_link),
             ))
         }
     }
@@ -484,6 +522,61 @@ mod model_backed_tests {
     }
 
     #[test]
+    #[ignore = "requires AG_DIAR_MODELS_DIR containing the managed Pyannote and TitaNet artifacts"]
+    fn managed_titanet_diarizes_labeled_speech() {
+        let root =
+            PathBuf::from(std::env::var_os("AG_DIAR_MODELS_DIR").expect("set AG_DIAR_MODELS_DIR"));
+        let (seg, emb) = managed_model_paths(&root);
+        let diarizer = ClusteringDiarizer::new(&seg, &emb, DEFAULT_CLUSTERING_THRESHOLD)
+            .expect("load managed Pyannote and TitaNet");
+        let wav = crate::audio::wav_io::decode(include_bytes!(
+            "../../fixtures/source_separation/audio/two-speaker-turn-taking-librispeech.wav"
+        ))
+        .expect("decode labeled LibriSpeech fixture");
+        assert_eq!(wav.sample_rate, CLUSTERING_SAMPLE_RATE as u32);
+        assert_eq!(wav.channels, 1);
+        let sr = CLUSTERING_SAMPLE_RATE as usize;
+        let mut samples: Vec<_> = wav
+            .samples
+            .iter()
+            .map(|&s| f32::from(s) / 32768.0)
+            .collect();
+        // Repeat across a tile boundary, with 1.2 s of silence between clips.
+        samples.resize(8 * sr, 0.0);
+        samples.extend(wav.samples.iter().map(|&s| f32::from(s) / 32768.0));
+        let spans = diarizer
+            .diarize(&samples)
+            .expect("diarize managed TitaNet fixture");
+        let mut speakers = std::collections::BTreeSet::new();
+        for s in &spans {
+            assert!(s.start >= 0.0 && s.start < s.end && s.end <= samples.len() as f32 / sr as f32);
+            speakers.insert(s.speaker);
+        }
+        assert_eq!(speakers.len(), 2, "expected two speakers: {spans:?}");
+        let dominant = |start: f32, end: f32| {
+            let mut coverage = std::collections::BTreeMap::<i32, f32>::new();
+            for s in &spans {
+                *coverage.entry(s.speaker).or_default() +=
+                    (s.end.min(end) - s.start.max(start)).max(0.0);
+            }
+            let (&id, &seconds) = coverage
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .expect("speech");
+            assert!(
+                seconds > 1.5,
+                "missing speaker coverage in {start}..{end}: {spans:?}"
+            );
+            id
+        };
+        let a = dominant(0.0, 3.0);
+        let b = dominant(3.4, 6.4);
+        assert_ne!(a, b);
+        assert_eq!(a, dominant(8.0, 11.0));
+        assert_eq!(b, dominant(11.4, 14.4));
+    }
+
+    #[test]
     fn diarizes_a_clip_into_speaker_segments() {
         let Some((seg, emb, wav)) = paths() else {
             eprintln!("skipping diarizes_a_clip_into_speaker_segments: set AG_DIAR_* env vars");
@@ -518,5 +611,115 @@ mod model_backed_tests {
             segments.len(),
             speakers.len()
         );
+    }
+}
+#[cfg(test)]
+mod constraint_tests {
+    use super::*;
+    use crate::diarization::speaker_clusterer::{
+        ClustererConfig, ClusteringAlgorithm, cluster_embeddings_with_constraints,
+    };
+
+    fn span(start: f32, end: f32, speaker: i32) -> ClusterSegment {
+        ClusterSegment {
+            start,
+            end,
+            speaker,
+        }
+    }
+
+    #[test]
+    fn tile_overlap_is_a_hard_constraint_but_cross_tile_overlap_is_not() {
+        let mut conflicts = Vec::new();
+        append_tile_constraints(
+            &[span(1.0, 5.0, 0), span(3.0, 7.0, 1)],
+            &[(0, 0), (1, 1)],
+            &mut conflicts,
+        );
+        append_tile_constraints(&[span(2.0, 6.0, 0)], &[(0, 2)], &mut conflicts);
+        assert_eq!(conflicts, vec![(0, 1)]);
+        let embeddings = [vec![1.0, 0.0], vec![0.98, 0.2], vec![1.0, 0.01]];
+        for algorithm in [
+            ClusteringAlgorithm::AverageLinkage,
+            ClusteringAlgorithm::NmeSpectral,
+        ] {
+            let config = ClustererConfig {
+                algorithm,
+                ..Default::default()
+            };
+            assert_eq!(
+                cluster_embeddings_with_constraints(&embeddings[..2], config, &conflicts),
+                vec![Some(0), Some(1)]
+            );
+            assert_eq!(
+                cluster_embeddings_with_constraints(&embeddings, config, &conflicts),
+                vec![Some(0), Some(1), Some(0)]
+            );
+            assert_eq!(
+                cluster_embeddings_with_constraints(
+                    &[embeddings[0].clone(), embeddings[2].clone()],
+                    config,
+                    &[]
+                ),
+                vec![Some(0), Some(0)]
+            );
+        }
+    }
+
+    #[test]
+    fn spectral_partition_cannot_collapse_simultaneous_speakers() {
+        let embeddings = [
+            vec![1.0, 0.0],
+            vec![0.98, 0.2],
+            vec![1.0, 0.01],
+            vec![-1.0, 0.0],
+            vec![-1.0, -0.01],
+        ];
+        let config = ClustererConfig {
+            algorithm: ClusteringAlgorithm::NmeSpectral,
+            min_clusters: Some(2),
+            max_clusters: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            cluster_embeddings_with_constraints(&embeddings, config, &[]),
+            vec![Some(0), Some(0), Some(0), Some(1), Some(1)]
+        );
+        assert_eq!(
+            cluster_embeddings_with_constraints(&embeddings, config, &[(0, 1)]),
+            vec![Some(0), Some(1), Some(0), Some(2), Some(2)]
+        );
+    }
+
+    #[test]
+    fn cannot_link_overrides_cluster_cap_and_survives_invalid_embeddings() {
+        let embeddings = [vec![1.0, 0.0], vec![], vec![0.99, 0.1], vec![1.0, 0.01]];
+        for algorithm in [
+            ClusteringAlgorithm::AverageLinkage,
+            ClusteringAlgorithm::NmeSpectral,
+        ] {
+            let config = ClustererConfig {
+                algorithm,
+                max_clusters: Some(1),
+                distance_threshold: f32::NAN,
+                ..Default::default()
+            };
+            assert_eq!(
+                cluster_embeddings_with_constraints(&embeddings, config, &[(0, 1), (0, 2)]),
+                vec![Some(0), None, Some(1), Some(0)]
+            );
+        }
+    }
+
+    #[test]
+    fn managed_model_paths_select_pyannote_and_titanet() {
+        let root = std::path::Path::new("models");
+        let (seg, emb) = managed_model_paths(root);
+        assert_eq!(
+            seg,
+            root.join("sherpa-onnx-pyannote-segmentation-3-0")
+                .join("model.int8.onnx")
+        );
+        assert_eq!(emb, root.join("nemo_en_titanet_small.onnx"));
     }
 }
