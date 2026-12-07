@@ -243,6 +243,22 @@ impl FeedCursor {
         self.mark_due = true;
     }
 
+    /// Plan a push of `presented` samples into a ring that had `vacant` free
+    /// slots when it was last looked at: how many samples to offer it, and
+    /// the mark to send first, if one is due.
+    ///
+    /// Both answers come from the one `vacant` reading. The worker frees
+    /// space while the feed runs, so a second look at the ring could find
+    /// room the first did not: a push sized by it would be accepted with no
+    /// mark sent for it, and the worker would place those samples on the
+    /// clock from before the move. Offering no more than `vacant` means the
+    /// ring takes exactly what the mark was sent for, and a ring seen full is
+    /// offered nothing, whatever it has room for a moment later.
+    pub fn plan_push(&mut self, presented: usize, vacant: usize) -> (usize, Option<FeedMark>) {
+        let offered = presented.min(vacant);
+        (offered, self.mark_before_push(offered > 0))
+    }
+
     /// The mark to send before the next push, if one is due. `ring_has_room`
     /// says whether the push will be accepted at all; a mark is held back
     /// until it is, so a ring that stays full does not queue a mark per push.
@@ -416,15 +432,23 @@ mod imp {
         /// shortfall is added to the dropped-sample counter and never blocks the
         /// audio thread.
         pub fn push(&mut self, samples: &[f32]) -> usize {
+            // One reading of the ring's free space decides both whether a
+            // mark is sent and how much PCM is offered (`plan_push`). The
+            // worker only ever frees space, so the ring takes all of it.
+            let (offered, mark) = self.cursor.plan_push(samples.len(), self.prod.vacant_len());
             // The mark goes out before the sample it names, so the worker has
             // it by the time it pops that sample. Marks are bounded by the
             // ring: each precedes at least one accepted sample.
-            if let Some(mark) = self.cursor.mark_before_push(self.prod.vacant_len() > 0) {
+            if let Some(mark) = mark {
                 // A closed channel means the worker is gone, and with it
                 // anyone who would stamp a window.
                 let _ = self.marks.send(mark);
             }
-            let wrote = self.prod.push_slice(samples);
+            let wrote = if offered == 0 {
+                0
+            } else {
+                self.prod.push_slice(&samples[..offered])
+            };
             // The clock moves over EVERY sample presented, even ones the ring
             // can't accept — they still occupy real audio time.
             self.cursor.pushed(samples.len(), wrote);
@@ -740,6 +764,62 @@ mod imp {
     fn schedule_window_capacity(sample_rate: u32, window_secs: f32) -> usize {
         ((window_secs + 1.0) * sample_rate as f32) as usize
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The feed against a real ring (no models): a full ring takes
+        /// nothing and gets no mark, and the PCM that fits after the worker
+        /// frees space is preceded by the mark for its own position.
+        #[test]
+        fn a_full_ring_gets_neither_pcm_nor_a_mark() {
+            let (prod, mut cons) = HeapRb::<f32>::new(1_024).split();
+            let (marks_tx, marks_rx) = crossbeam_channel::unbounded();
+            let mut feed = DiarizationFeed {
+                prod,
+                dropped: Arc::new(AtomicU64::new(0)),
+                cursor: FeedCursor::default(),
+                marks: marks_tx,
+            };
+            let live = ClockInterval::default();
+            feed.set_clock(0, live);
+            assert_eq!(feed.push(&[0.1; 1_024]), 1_024);
+            assert_eq!(
+                marks_rx.try_iter().collect::<Vec<_>>(),
+                vec![FeedMark {
+                    index: 0,
+                    position: 0,
+                    interval: live,
+                }]
+            );
+
+            // The ring is full: the chunk is dropped whole, with no mark.
+            assert_eq!(feed.push(&[0.2; 512]), 0);
+            assert_eq!(feed.dropped_samples(), 512);
+            assert!(marks_rx.try_recv().is_err());
+
+            // The worker frees 200 samples. The next chunk's first 200 fit,
+            // and their mark says where they sit: after the dropped chunk.
+            let mut popped = [0.0f32; 200];
+            assert_eq!(cons.pop_slice(&mut popped), 200);
+            assert_eq!(feed.push(&[0.3; 512]), 200);
+            assert_eq!(feed.dropped_samples(), 512 + 312);
+            assert_eq!(
+                marks_rx.try_iter().collect::<Vec<_>>(),
+                vec![FeedMark {
+                    index: 1_024,
+                    position: 1_024 + 512,
+                    interval: live,
+                }]
+            );
+            let mut rest = vec![0.0f32; 2_048];
+            let n = cons.pop_slice(&mut rest);
+            assert_eq!(n, 1_024);
+            assert!(rest[..824].iter().all(|sample| *sample == 0.1));
+            assert!(rest[824..n].iter().all(|sample| *sample == 0.3));
+        }
+    }
 }
 
 #[cfg(feature = "diarization-clustering")]
@@ -921,9 +1001,11 @@ mod tests {
             }
         }
 
-        /// The feed pushes `presented` samples; the ring takes `accepted`.
-        fn push(&mut self, presented: usize, accepted: usize) {
-            if let Some(mark) = self.cursor.mark_before_push(accepted > 0) {
+        /// The feed pushes `presented` samples into a ring with `vacant`
+        /// free slots; the ring takes what it was offered.
+        fn push(&mut self, presented: usize, vacant: usize) {
+            let (accepted, mark) = self.cursor.plan_push(presented, vacant);
+            if let Some(mark) = mark {
                 self.marks.push_back(mark);
             }
             self.cursor.pushed(presented, accepted);
@@ -1035,6 +1117,71 @@ mod tests {
             vec![piece(0, 100, live), piece(3 * 512, 4 * 512, live)],
             "the accepted samples sit where they were captured"
         );
+    }
+
+    /// CodeRabbit worker.rs:422. The ring is full when the feed looks at it,
+    /// so no mark is sent; the worker then frees space before the PCM is
+    /// written. Nothing may be written on that later room: those samples
+    /// would have no mark and sit on the clock from before the move.
+    #[test]
+    fn a_push_is_sized_by_the_same_vacancy_reading_that_sent_its_mark() {
+        let live = interval(0, 0);
+        let mut cursor = FeedCursor::default();
+        cursor.set_clock(1_000, live);
+        assert_eq!(
+            cursor.plan_push(512, 512),
+            (
+                512,
+                Some(FeedMark {
+                    index: 0,
+                    position: 1_000,
+                    interval: live,
+                })
+            )
+        );
+        cursor.pushed(512, 512);
+
+        // A gap moves the clock, and the ring is full at the reading.
+        cursor.set_clock(9_000, live);
+        assert_eq!(
+            cursor.plan_push(512, 0),
+            (0, None),
+            "a ring seen full is offered nothing and gets no mark"
+        );
+        cursor.pushed(512, 0);
+
+        // The next push finds room for part of a chunk: the mark goes out
+        // first and names the position of the first sample actually written.
+        assert_eq!(
+            cursor.plan_push(512, 200),
+            (
+                200,
+                Some(FeedMark {
+                    index: 512,
+                    position: 9_512,
+                    interval: live,
+                })
+            ),
+            "no more is offered than the reading had room for"
+        );
+        cursor.pushed(512, 200);
+
+        // The samples that did not fit are elapsed audio: what follows needs
+        // a mark of its own, even though the clock was not moved again.
+        assert_eq!(
+            cursor.plan_push(512, 512),
+            (
+                512,
+                Some(FeedMark {
+                    index: 712,
+                    position: 10_024,
+                    interval: live,
+                })
+            )
+        );
+        cursor.pushed(512, 512);
+        assert_eq!(cursor.plan_push(512, 512), (512, None), "contiguous audio");
+        assert_eq!(cursor.plan_push(0, 512), (0, None), "nothing to push");
     }
 
     #[test]

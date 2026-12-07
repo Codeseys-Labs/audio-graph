@@ -1864,10 +1864,13 @@ pub(crate) struct AccumulatedSegment {
     pub end_time: Duration,
     /// Number of audio frames (equal to `audio.len()`).
     pub num_frames: usize,
-    /// The source's capture clock generation the segment was captured in
-    /// (`ProcessedAudioMetadata::clock_generation`). A segment never spans
-    /// two; `start_time`/`end_time` are comparable only within one.
-    pub clock_generation: u64,
+    /// The stretch of the source's capture clock the segment was captured in:
+    /// its clock generation (`ProcessedAudioMetadata::clock_generation`) and
+    /// the restart within it. `start_time`/`end_time` are comparable only
+    /// within one stretch, and local diarization spans are looked up by it. A
+    /// segment never spans two generations; `None` when its audio spans a
+    /// restart within one, and so has no time on any one stretch.
+    pub clock_stretch: Option<crate::diarization::bus::ClockStretch>,
 }
 
 /// Target number of frames per accumulated segment (~2 seconds at 16kHz).
@@ -5765,6 +5768,14 @@ struct AudioAccumulator {
     segment_end: Duration,
     clock_generation: Option<u64>,
     has_unemitted_audio: bool,
+    /// Names the stretch of the source's clock each chunk belongs to, the way
+    /// the source's diarization lane counts it.
+    stretches: crate::diarization::bus::ClockStretchTracker,
+    /// The stretch of the newest buffered audio.
+    stretch: Option<crate::diarization::bus::ClockStretch>,
+    /// Where in `audio` that stretch begins. Everything buffered is of one
+    /// stretch when this is 0.
+    stretch_start: usize,
 }
 
 impl AudioAccumulator {
@@ -5776,7 +5787,16 @@ impl AudioAccumulator {
             segment_end: Duration::ZERO,
             clock_generation: None,
             has_unemitted_audio: false,
+            stretches: Default::default(),
+            stretch: None,
+            stretch_start: 0,
         }
+    }
+
+    /// The stretch of the clock the buffered audio came from, when it is all
+    /// of one.
+    fn buffered_stretch(&self) -> Option<crate::diarization::bus::ClockStretch> {
+        self.stretch.filter(|_| self.stretch_start == 0)
     }
 
     fn chunk_crosses_clock_boundary(&self, chunk: &ProcessedAudioChunk) -> bool {
@@ -5801,6 +5821,7 @@ impl AudioAccumulator {
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.stretch_start = 0;
     }
 
     fn take_without_overlap(&mut self) -> AccumulatedSegment {
@@ -5808,16 +5829,18 @@ impl AudioAccumulator {
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
+        let clock_stretch = self.buffered_stretch();
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.stretch_start = 0;
         AccumulatedSegment {
             source_id: self.source_id.clone(),
             audio: full_audio,
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
-            clock_generation: self.clock_generation.unwrap_or(0),
+            clock_stretch,
         }
     }
 
@@ -5853,6 +5876,11 @@ impl AudioAccumulator {
             } else if self.segment_start.is_none() {
                 self.segment_end = Duration::ZERO;
             }
+            let stretch = self.stretches.observe(chunk);
+            if self.stretch != Some(stretch) {
+                self.stretch = Some(stretch);
+                self.stretch_start = self.audio.len();
+            }
             self.audio.extend_from_slice(&chunk.data);
             self.has_unemitted_audio = true;
         }
@@ -5874,11 +5902,15 @@ impl AudioAccumulator {
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
+        let clock_stretch = self.buffered_stretch();
 
         // Retain the last OVERLAP_FRAMES samples for the next segment
         let overlap_start = num_frames.saturating_sub(OVERLAP_FRAMES);
         self.audio.extend_from_slice(&full_audio[overlap_start..]);
         self.has_unemitted_audio = false;
+        // A restart that falls inside the retained overlap is in the next
+        // segment too.
+        self.stretch_start = self.stretch_start.saturating_sub(overlap_start);
 
         // Compute overlap duration so the next segment's start time is set correctly
         let overlap_duration =
@@ -5893,7 +5925,7 @@ impl AudioAccumulator {
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
-            clock_generation: self.clock_generation.unwrap_or(0),
+            clock_stretch,
         }
     }
 
@@ -6772,7 +6804,7 @@ fn run_asr_worker(
                     // not covered this time yet, the Simple label stands.
                     let speaker_info_to_emit = match local_labels.label(
                         &final_segment.source_id,
-                        segment.clock_generation,
+                        segment.clock_stretch,
                         final_segment.start_time,
                         final_segment.end_time,
                     ) {
@@ -7030,7 +7062,7 @@ pub(crate) fn run_speech_processor_diarization_only(
             // so suppress the Simple one then.
             let emit_simple_speaker = match local_labels.label(
                 &final_segment.source_id,
-                segment.clock_generation,
+                segment.clock_stretch,
                 final_segment.start_time,
                 final_segment.end_time,
             ) {
@@ -7430,7 +7462,7 @@ fn run_cloud_asr_worker(
                     let mut final_segment = diarized.segment;
                     let speaker_info_to_emit = match local_labels.label(
                         &final_segment.source_id,
-                        segment.clock_generation,
+                        segment.clock_stretch,
                         final_segment.start_time,
                         final_segment.end_time,
                     ) {
@@ -9065,7 +9097,12 @@ pub(crate) fn run_assemblyai_speech_processor(
     }
 
     let event_rx = client.event_rx();
-    let source_id_hint = Arc::new(RwLock::new(None::<String>));
+    // Which capture source each stretch of the audio sent was. The receiver
+    // attributes a turn by where its audio sits in the stream, not by what
+    // the sender happens to be sending when the turn arrives.
+    let source_timeline = Arc::new(RwLock::new(
+        crate::asr::assemblyai::StreamSourceTimeline::default(),
+    ));
 
     // Spawn the AssemblyAI event receiver thread (processes transcript results).
     let is_transcribing_rx = is_transcribing.clone();
@@ -9075,7 +9112,7 @@ pub(crate) fn run_assemblyai_speech_processor(
         .spawn({
             let shared_for_receiver = shared.clone();
             let config_for_receiver = config.clone();
-            let source_id_hint_for_receiver = source_id_hint.clone();
+            let source_timeline_for_receiver = source_timeline.clone();
 
             move || {
                 run_assemblyai_event_receiver(
@@ -9083,7 +9120,7 @@ pub(crate) fn run_assemblyai_speech_processor(
                     is_transcribing_rx,
                     shared_for_receiver,
                     config_for_receiver,
-                    source_id_hint_for_receiver,
+                    source_timeline_for_receiver,
                 );
             }
         });
@@ -9096,6 +9133,9 @@ pub(crate) fn run_assemblyai_speech_processor(
     // Audio sender loop: reads chunks and forwards to AssemblyAI.
     log::info!("AssemblyAI streaming: entering audio sender loop");
     let mut chunks_sent: u64 = 0;
+    // Samples handed to the stream so far: the stream's own audio clock.
+    let mut samples_sent: u64 = 0;
+    let mut sending_source: Option<Arc<str>> = None;
 
     loop {
         let chunk = match processed_rx.recv_timeout(Duration::from_millis(500)) {
@@ -9120,8 +9160,14 @@ pub(crate) fn run_assemblyai_speech_processor(
             break;
         }
 
-        if let Ok(mut hint) = source_id_hint.write() {
-            *hint = Some(chunk.source_id.to_string());
+        // The source changes when the single-session guard switches from one
+        // capture source to the mix. Record where in the stream it does, so
+        // turns of the audio already sent keep the source they were spoken to.
+        if sending_source.as_ref() != Some(&chunk.source_id) {
+            if let Ok(mut timeline) = source_timeline.write() {
+                timeline.record(&chunk.source_id, assemblyai_stream_offset_ms(samples_sent));
+            }
+            sending_source = Some(Arc::clone(&chunk.source_id));
         }
 
         // NOTE: intentionally no longer checks `client.is_connected()` — the
@@ -9136,6 +9182,7 @@ pub(crate) fn run_assemblyai_speech_processor(
             break;
         }
 
+        samples_sent += chunk.data.len() as u64;
         chunks_sent += 1;
         if chunks_sent.is_multiple_of(100) {
             log::debug!("AssemblyAI streaming: sent {} audio chunks", chunks_sent);
@@ -9151,6 +9198,13 @@ pub(crate) fn run_assemblyai_speech_processor(
     );
 }
 
+/// Where `samples_sent` samples into an AssemblyAI stream is on the stream's
+/// audio clock: the milliseconds a `Turn`'s word offsets count in.
+fn assemblyai_stream_offset_ms(samples_sent: u64) -> u64 {
+    samples_sent.saturating_mul(1_000)
+        / u64::from(crate::audio::pipeline::PROCESSED_AUDIO_SAMPLE_RATE_HZ)
+}
+
 /// AssemblyAI event receiver thread — processes transcript events from the
 /// AssemblyAI WebSocket and feeds them into the diarization + storage + events
 /// + extraction pipeline (same downstream path as Deepgram).
@@ -9159,7 +9213,7 @@ fn run_assemblyai_event_receiver(
     is_transcribing: Arc<std::sync::atomic::AtomicBool>,
     shared: SpeechShared,
     config: SpeechConfig,
-    source_id_hint: Arc<RwLock<Option<String>>>,
+    source_timeline: Arc<RwLock<crate::asr::assemblyai::StreamSourceTimeline>>,
 ) {
     use crate::asr::assemblyai::AssemblyAIEvent;
     let mut reconnect_status = AsrReconnectStatus::default();
@@ -9211,14 +9265,20 @@ fn run_assemblyai_event_receiver(
                 frame,
                 received_at_ms,
             } => {
-                let source_id = source_hint_or_fallback(&source_id_hint, "assemblyai-stream");
+                let sources = source_timeline
+                    .read()
+                    .map(|timeline| timeline.clone())
+                    .unwrap_or_default();
                 let parser = v3_parser.get_or_insert_with(|| {
-                    crate::asr::assemblyai::AssemblyAiV3Parser::new(source_id.clone())
+                    crate::asr::assemblyai::AssemblyAiV3Parser::new("assemblyai-stream")
                 });
                 // A session's audio starts as one capture source and
-                // becomes the mix when a second one appears. Turns already
-                // reported keep the source they were reported under.
-                parser.set_source_id_for_new_turns(&source_id);
+                // becomes the mix when a second one appears. A turn is
+                // attributed by where its audio sits in the stream: one
+                // spoken before the switch is that source's even when it is
+                // parsed after it, and turns already reported keep the source
+                // they were reported under.
+                parser.set_source_timeline(&sources);
 
                 let parsed = match parser.parse_message(frame.as_str(), received_at_ms) {
                     Ok(parsed) => parsed,
@@ -15074,7 +15134,7 @@ mod tests_status {
                     running(),
                     shared,
                     config,
-                    hint(),
+                    Arc::default(),
                 ),
                 "soniox" => super::run_soniox_event_receiver(
                     events(
@@ -15959,7 +16019,7 @@ mod tests_status {
                 start_time: Duration::from_secs(start),
                 end_time: Duration::from_secs(start + 1),
                 num_frames: 512,
-                clock_generation: 0,
+                clock_stretch: None,
             })
             .unwrap();
         }
@@ -16297,7 +16357,13 @@ mod tests_status {
         check(
             |events| {
                 run_receiver(&app, &dir, events, |rx, shared, config| {
-                    super::run_assemblyai_event_receiver(rx, active(), shared, config, source());
+                    super::run_assemblyai_event_receiver(
+                        rx,
+                        active(),
+                        shared,
+                        config,
+                        Arc::default(),
+                    );
                 })
             },
             AssemblyAIEvent::Reconnecting {

@@ -178,6 +178,57 @@ impl DiarizationFeedClock {
     }
 }
 
+/// The stretch of a source's capture clock that a transcript's audio came
+/// from, as the transcript's own reader of the bus counted it.
+///
+/// A lane's [`ClockInterval`] counts every restart the lane has seen since it
+/// opened, so it cannot be compared with a count kept by another reader of the
+/// bus: the two have queues of their own and may each miss a chunk the other
+/// got. Within one clock generation both agree on how many times the clock
+/// has restarted, and that is what a stretch is named by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ClockStretch {
+    /// The source's capture clock generation.
+    pub generation: u64,
+    /// Times the clock restarted within `generation` before this stretch.
+    pub restart: u64,
+}
+
+/// Names the [`ClockStretch`] of each chunk of one source, for a reader of the
+/// bus other than the source's lane (an ASR worker accumulating audio for a
+/// transcript). It follows the chunks with the lane's own clock rules, so
+/// both name a stretch the same way.
+#[derive(Debug, Default, Clone)]
+pub struct ClockStretchTracker {
+    clock: DiarizationFeedClock,
+    restart: u64,
+}
+
+impl ClockStretchTracker {
+    /// The stretch `chunk` belongs to. A chunk a lane would not be fed (no
+    /// samples, or not processed-audio PCM) does not move the clock.
+    pub fn observe(&mut self, chunk: &ProcessedAudioChunk) -> ClockStretch {
+        if !chunk.data.is_empty() && chunk.matches_processed_audio_contract() {
+            let previous = self.clock.next.map(|_| self.clock.interval.generation);
+            let advance = self.clock.advance(
+                chunk.timestamp,
+                chunk.metadata.clock_generation,
+                chunk.metadata.has_clock_change(),
+                chunk.data.len(),
+            );
+            if previous.is_some_and(|generation| generation != advance.interval.generation) {
+                self.restart = 0;
+            } else if advance.step == FeedStep::ClockReset {
+                self.restart += 1;
+            }
+        }
+        ClockStretch {
+            generation: self.clock.interval.generation,
+            restart: self.restart,
+        }
+    }
+}
+
 /// The engine side of one lane.
 pub trait DiarizationLane {
     /// Move the lane's clock so the next pushed sample sits at `position`
@@ -495,10 +546,19 @@ impl FeedFailureBudget {
 /// rarely sees more than one or two.
 const GENERATION_HISTORY: usize = 8;
 
+/// The live interval of one clock generation of a lane.
+#[derive(Debug, Clone, Copy)]
+struct LiveInterval {
+    interval: ClockInterval,
+    /// Times the lane's clock restarted within the generation before this
+    /// interval: the [`ClockStretch::restart`] of the transcripts it labels.
+    restart: u64,
+}
+
 #[derive(Debug, Default)]
 struct LaneSpans {
     /// The live interval of each recent generation, oldest first.
-    live: VecDeque<ClockInterval>,
+    live: VecDeque<LiveInterval>,
     /// Spans of the live intervals only, oldest first.
     spans: VecDeque<(ClockInterval, SessionSpeakerSpan)>,
 }
@@ -510,25 +570,39 @@ impl LaneSpans {
         match self
             .live
             .iter_mut()
-            .find(|live| live.generation == interval.generation)
+            .find(|live| live.interval.generation == interval.generation)
         {
-            Some(live) if live.epoch > interval.epoch => return false,
-            Some(live) if live.epoch == interval.epoch => return true,
+            Some(live) if live.interval.epoch > interval.epoch => return false,
+            Some(live) if live.interval.epoch == interval.epoch => return true,
             Some(live) => {
-                live.epoch = interval.epoch;
+                live.interval.epoch = interval.epoch;
+                live.restart += 1;
                 self.spans.retain(|(kept, _)| {
                     kept.generation != interval.generation || kept.epoch == interval.epoch
                 });
             }
-            None => self.live.push_back(interval),
+            None => self.live.push_back(LiveInterval {
+                interval,
+                restart: 0,
+            }),
         }
         while self.live.len() > GENERATION_HISTORY {
             if let Some(dropped) = self.live.pop_front() {
                 self.spans
-                    .retain(|(kept, _)| kept.generation != dropped.generation);
+                    .retain(|(kept, _)| kept.generation != dropped.interval.generation);
             }
         }
         true
+    }
+
+    /// The interval whose spans may label a transcript of `stretch`: the live
+    /// one of its generation, if it is that same stretch.
+    fn interval_of(&self, stretch: ClockStretch) -> Option<ClockInterval> {
+        self.live
+            .iter()
+            .find(|live| live.interval.generation == stretch.generation)
+            .filter(|live| live.restart == stretch.restart)
+            .map(|live| live.interval)
     }
 }
 
@@ -537,9 +611,11 @@ impl LaneSpans {
 /// overlap). Cheap to clone; empty when no local lane is running.
 ///
 /// Spans are kept by source and [`ClockInterval`]. A transcript is matched
-/// only against spans of its own capture clock generation, and within a
-/// generation only against the lane's latest stretch of it: a span from before
-/// a clock restart never labels speech from after it.
+/// only against spans of the stretch of the clock its own audio came from
+/// ([`ClockStretch`]): the same capture clock generation and the same restart
+/// within it. A span from before a clock restart never labels speech from
+/// after it, and a span from after one never labels a transcript, still on
+/// its way, of the speech before it.
 #[derive(Debug, Clone, Default)]
 pub struct LocalDiarizationSpans {
     lanes: Arc<RwLock<HashMap<String, LaneSpans>>>,
@@ -579,13 +655,15 @@ impl LocalDiarizationSpans {
     }
 
     /// The speaker of `source_id`'s lane that overlaps `[start, end]` (seconds
-    /// on the source's capture clock, in clock generation `clock_generation`)
-    /// the most, or `None` when the lane has not covered that time in that
-    /// generation yet or the source has no lane.
+    /// on the source's capture clock, in the stretch `stretch` of it) the
+    /// most. `None` when the source has no lane, when the lane has not
+    /// covered that time yet, or when the lane's spans are of another stretch
+    /// of the clock: the lane has restarted since the transcript's audio (its
+    /// spans of that stretch are gone), or has not reached it yet.
     pub fn overlap_speaker(
         &self,
         source_id: &str,
-        clock_generation: u64,
+        stretch: ClockStretch,
         start: f64,
         end: f64,
     ) -> Option<u32> {
@@ -594,11 +672,11 @@ impl LocalDiarizationSpans {
                 .lanes
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            lanes
-                .get(source_id)?
-                .spans
+            let lane = lanes.get(source_id)?;
+            let interval = lane.interval_of(stretch)?;
+            lane.spans
                 .iter()
-                .filter(|(interval, _)| interval.generation == clock_generation)
+                .filter(|(kept, _)| *kept == interval)
                 .map(|(_, span)| *span)
                 .collect()
         };
@@ -650,6 +728,13 @@ mod tests {
 
     fn interval(generation: u64, epoch: u64) -> ClockInterval {
         ClockInterval { generation, epoch }
+    }
+
+    fn stretch(generation: u64, restart: u64) -> ClockStretch {
+        ClockStretch {
+            generation,
+            restart,
+        }
     }
 
     fn chunk(source: &str, index: u64, sample: f32) -> ProcessedAudioChunk {
@@ -1162,10 +1247,22 @@ mod tests {
         spans.record("mic", live, span(10.0, 0));
         spans.record("system", live, span(10.0, 3));
 
-        assert_eq!(spans.overlap_speaker("mic", 0, 10.2, 10.8), Some(0));
-        assert_eq!(spans.overlap_speaker("system", 0, 10.2, 10.8), Some(3));
-        assert_eq!(spans.overlap_speaker("mic", 0, 20.0, 21.0), None);
-        assert_eq!(spans.overlap_speaker("other", 0, 10.2, 10.8), None);
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(0, 0), 10.2, 10.8),
+            Some(0)
+        );
+        assert_eq!(
+            spans.overlap_speaker("system", stretch(0, 0), 10.2, 10.8),
+            Some(3)
+        );
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(0, 0), 20.0, 21.0),
+            None
+        );
+        assert_eq!(
+            spans.overlap_speaker("other", stretch(0, 0), 10.2, 10.8),
+            None
+        );
 
         let shared = spans.clone();
         for index in 0..SPAN_HISTORY + 10 {
@@ -1174,7 +1271,7 @@ mod tests {
         assert_eq!(spans.span_count("mic"), SPAN_HISTORY);
         assert_eq!(spans.span_count("system"), 1);
         assert_eq!(
-            spans.overlap_speaker("mic", 0, 10.2, 10.8),
+            spans.overlap_speaker("mic", stretch(0, 0), 10.2, 10.8),
             None,
             "the oldest spans were dropped"
         );
@@ -1193,25 +1290,37 @@ mod tests {
         // The lane restarted; it has nothing to say about the new clock yet.
         spans.begin_interval("mic", after);
         assert_eq!(
-            spans.overlap_speaker("mic", 1, 5.5, 6.5),
+            spans.overlap_speaker("mic", stretch(1, 0), 5.5, 6.5),
             None,
             "the caller keeps its fallback label instead of a stale speaker"
         );
         // A transcript of the old clock that is still in flight is matched
         // with the old clock's spans.
-        assert_eq!(spans.overlap_speaker("mic", 0, 5.5, 6.5), Some(4));
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(0, 0), 5.5, 6.5),
+            Some(4)
+        );
 
         // The new clock's spans label the new clock's speech only, even
         // against an equal overlap from the old one.
         spans.record("mic", after, span(5.0, 9));
         spans.record("mic", after, span(6.0, 9));
-        assert_eq!(spans.overlap_speaker("mic", 1, 5.5, 6.5), Some(9));
-        assert_eq!(spans.overlap_speaker("mic", 0, 5.5, 6.5), Some(4));
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(1, 0), 5.5, 6.5),
+            Some(9)
+        );
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(0, 0), 5.5, 6.5),
+            Some(4)
+        );
 
         // A delayed result of the old clock is still recorded under it.
         spans.record("mic", before, span(7.0, 5));
-        assert_eq!(spans.overlap_speaker("mic", 0, 7.2, 7.8), Some(5));
-        assert_eq!(spans.overlap_speaker("mic", 1, 7.2, 7.8), None);
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(0, 0), 7.2, 7.8),
+            Some(5)
+        );
+        assert_eq!(spans.overlap_speaker("mic", stretch(1, 0), 7.2, 7.8), None);
     }
 
     #[test]
@@ -1222,20 +1331,110 @@ mod tests {
         spans.record("system", interval(3, 0), span(5.0, 6));
         spans.begin_interval("mic", interval(3, 1));
 
-        assert_eq!(spans.overlap_speaker("mic", 3, 5.2, 5.8), None);
+        assert_eq!(spans.overlap_speaker("mic", stretch(3, 0), 5.2, 5.8), None);
+        assert_eq!(spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8), None);
         assert_eq!(spans.span_count("mic"), 0);
         assert_eq!(
-            spans.overlap_speaker("system", 3, 5.2, 5.8),
+            spans.overlap_speaker("system", stretch(3, 0), 5.2, 5.8),
             Some(6),
             "another source's lane is untouched"
         );
 
         // A result the engine still held for the earlier stretch is not kept.
         spans.record("mic", interval(3, 0), span(5.0, 4));
-        assert_eq!(spans.overlap_speaker("mic", 3, 5.2, 5.8), None);
+        assert_eq!(spans.overlap_speaker("mic", stretch(3, 0), 5.2, 5.8), None);
+        assert_eq!(spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8), None);
 
         spans.record("mic", interval(3, 1), span(5.0, 8));
-        assert_eq!(spans.overlap_speaker("mic", 3, 5.2, 5.8), Some(8));
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8),
+            Some(8),
+            "a transcript of the new stretch is labelled from it"
+        );
+        assert_eq!(
+            spans.overlap_speaker("mic", stretch(3, 0), 5.2, 5.8),
+            None,
+            "a transcript of the earlier stretch, still in flight, is not"
+        );
+    }
+
+    /// CodeRabbit bus.rs:588. A `mic` transcript at 5.2-5.8 s is queued while
+    /// the lane is in generation 3. The source then steps back within that
+    /// generation and the lane publishes speaker 8 over 5-6 s of the new
+    /// stretch. The queued transcript is looked up only after that.
+    #[test]
+    fn a_transcript_is_matched_by_the_stretch_its_audio_came_from() {
+        let spans = LocalDiarizationSpans::default();
+        let mut lane = DiarizationFeedClock::default();
+        let mut transcript_side = ClockStretchTracker::default();
+        // Both read the same chunks off the bus, each from a queue of its own.
+        let mut feed = |index: u64| {
+            let mut chunk = chunk("mic", index, 0.1);
+            chunk.metadata.clock_generation = 3;
+            let advance = lane.advance(chunk.timestamp, 3, false, CHUNK);
+            if advance.reposition {
+                spans.begin_interval("mic", advance.interval);
+            }
+            (advance.interval, transcript_side.observe(&chunk))
+        };
+
+        // 5.2 s into the capture, in the lane's first stretch.
+        let (first, queued) = feed(162);
+        assert_eq!((first, queued), (interval(3, 0), stretch(3, 0)));
+        feed(163);
+        // The source steps back to 1 s without changing its generation.
+        let (second, _) = feed(31);
+        assert_eq!(second, interval(3, 1));
+        // It runs on to 5.2 s again: later speech, at the same clock times.
+        let mut current = stretch(3, 0);
+        for index in 32..=163 {
+            current = feed(index).1;
+        }
+        assert_eq!(current, stretch(3, 1), "one restart, counted once");
+        spans.record("mic", second, span(5.0, 8));
+
+        assert_eq!(
+            spans.overlap_speaker("mic", queued, 5.2, 5.8),
+            None,
+            "the queued transcript keeps its fallback label"
+        );
+        assert_eq!(
+            spans.overlap_speaker("mic", current, 5.2, 5.8),
+            Some(8),
+            "a transcript of the new stretch is labelled"
+        );
+    }
+
+    #[test]
+    fn a_stretch_is_named_the_same_whatever_was_missed_before_its_generation() {
+        // The lane saw generations 1 and 2 come and go; the transcript's
+        // reader lost the chunks of generation 2 from its queue.
+        let generations = |seen: &[u64]| {
+            let mut tracker = ClockStretchTracker::default();
+            let mut last = ClockStretch::default();
+            for (index, generation) in seen.iter().enumerate() {
+                let mut chunk = chunk("mic", 100 * index as u64, 0.1);
+                chunk.metadata.clock_generation = *generation;
+                last = tracker.observe(&chunk);
+            }
+            last
+        };
+        assert_eq!(generations(&[0, 1, 2, 3]), stretch(3, 0));
+        assert_eq!(generations(&[0, 1, 3]), stretch(3, 0));
+
+        // Untimed audio at the start of a generation, then its first
+        // timestamp: the lane re-anchors there, and so does the tracker.
+        let mut tracker = ClockStretchTracker::default();
+        tracker.observe(&chunk("mic", 0, 0.1));
+        let mut untimed = chunk_at("mic", None, CHUNK, 0.1);
+        untimed.metadata.clock_generation = 8;
+        assert_eq!(tracker.observe(&untimed), stretch(8, 0));
+        let mut timed = chunk("mic", 3, 0.1);
+        timed.metadata.clock_generation = 8;
+        assert_eq!(tracker.observe(&timed), stretch(8, 1));
+        // A chunk no lane is fed does not move the clock.
+        let empty = chunk_at("mic", Some(Duration::ZERO), 0, 0.0);
+        assert_eq!(tracker.observe(&empty), stretch(8, 1));
     }
 
     #[test]
@@ -1245,9 +1444,9 @@ mod tests {
             spans.record("mic", interval(generation, generation), span(1.0, 1));
         }
         assert_eq!(spans.span_count("mic"), GENERATION_HISTORY);
-        assert_eq!(spans.overlap_speaker("mic", 0, 1.2, 1.8), None);
+        assert_eq!(spans.overlap_speaker("mic", stretch(0, 0), 1.2, 1.8), None);
         assert_eq!(
-            spans.overlap_speaker("mic", GENERATION_HISTORY as u64 + 2, 1.2, 1.8),
+            spans.overlap_speaker("mic", stretch(GENERATION_HISTORY as u64 + 2, 0), 1.2, 1.8),
             Some(1)
         );
     }

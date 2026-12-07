@@ -229,10 +229,56 @@ pub struct AssemblyAiV3ProviderError {
 
 pub use super::AsrParseError as AssemblyAiV3ParseError;
 
+/// The capture source of each stretch of the audio one stream was sent, on
+/// the stream's own audio clock: milliseconds of audio sent before it. That
+/// is the clock a `Turn`'s word offsets are on.
+///
+/// The audio one stream carries can change source mid-session: a single
+/// capture source is sent as itself until a second one appears, and the mix
+/// of both from then on. The sender records each change here as it sends;
+/// the receiver reads it to tell which source a turn's audio was.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamSourceTimeline {
+    /// `(first millisecond of the stretch, its source)`, oldest first.
+    starts: Vec<(u64, Arc<str>)>,
+}
+
+impl StreamSourceTimeline {
+    /// The audio sent from `start_ms` on is `source_id`'s. A no-op when the
+    /// stream already carries that source.
+    pub fn record(&mut self, source_id: &Arc<str>, start_ms: u64) {
+        if self.latest() != Some(source_id) {
+            self.starts.push((start_ms, Arc::clone(source_id)));
+        }
+    }
+
+    /// The source of the audio being sent now.
+    pub fn latest(&self) -> Option<&Arc<str>> {
+        self.starts.last().map(|(_, source_id)| source_id)
+    }
+
+    /// The source of the audio at `offset_ms` of the stream.
+    fn source_at(&self, offset_ms: u64) -> Option<&Arc<str>> {
+        self.starts
+            .iter()
+            .rev()
+            .find(|(start_ms, _)| *start_ms <= offset_ms)
+            .or(self.starts.first())
+            .map(|(_, source_id)| source_id)
+    }
+}
+
 #[derive(Debug)]
 pub struct AssemblyAiV3Parser {
-    /// The source a turn first seen now is attributed to.
+    /// The source a turn is attributed to when the stream's sources are not
+    /// known: the one given at construction.
     source_id: Arc<str>,
+    /// The source of each stretch of the stream's audio, as last told.
+    sources: StreamSourceTimeline,
+    /// Provider sessions begun on this stream. A reconnect begins a new one,
+    /// whose word offsets count from its own first audio and no longer line
+    /// up with `sources`.
+    sessions_begun: u64,
     response_sequence: u64,
     turns: HashMap<u64, AssemblyAiV3Turn>,
 }
@@ -299,23 +345,40 @@ impl AssemblyAiV3Parser {
     pub fn new(source_id: impl Into<String>) -> Self {
         Self {
             source_id: Arc::from(source_id.into()),
+            sources: StreamSourceTimeline::default(),
+            sessions_begun: 0,
             response_sequence: 0,
             turns: HashMap::new(),
         }
     }
 
-    /// Attribute turns first seen from now on to `source_id`.
+    /// Tell the parser which source each stretch of the stream's audio was.
     ///
-    /// The audio one stream carries can change source mid-session: a single
-    /// capture source is sent as itself until a second one appears, and the
-    /// mix of both from then on. Turns already emitted keep the source — and
-    /// so the span id — they were emitted under, including a turn still in
-    /// progress; only turns the provider has not reported yet take the new
-    /// one.
-    pub fn set_source_id_for_new_turns(&mut self, source_id: &str) {
-        if self.source_id.as_ref() != source_id {
-            self.source_id = Arc::from(source_id);
+    /// A turn first seen from now on is attributed to the source of the audio
+    /// it starts in, by its first word's offset in the stream. The sender has
+    /// usually moved on by the time a turn is parsed: a turn spoken into one
+    /// source can arrive after the stream switched to the mix, and it is
+    /// still that source's. Turns already emitted keep the source — and so
+    /// the span id — they were emitted under, including a turn still in
+    /// progress.
+    ///
+    /// A turn with no word offsets, or one of a provider session begun by a
+    /// reconnect (its offsets restart), cannot be placed: it takes the source
+    /// the stream carries now.
+    pub fn set_source_timeline(&mut self, sources: &StreamSourceTimeline) {
+        if self.sources != *sources {
+            self.sources = sources.clone();
         }
+    }
+
+    /// The source a turn first seen now, starting at `start_ms` of the
+    /// stream's audio, is attributed to.
+    fn source_for_new_turn(&self, start_ms: Option<u64>) -> Arc<str> {
+        let placed = match start_ms {
+            Some(start_ms) if self.sessions_begun <= 1 => self.sources.source_at(start_ms),
+            _ => self.sources.latest(),
+        };
+        Arc::clone(placed.unwrap_or(&self.source_id))
     }
 
     pub fn parse_message(
@@ -331,13 +394,16 @@ impl AssemblyAiV3Parser {
         self.response_sequence += 1;
 
         match response.message_type.as_str() {
-            "Begin" => Ok(AssemblyAiV3ParsedMessage {
-                session_id: response.id,
-                revisions: Vec::new(),
-                speaker_revisions: Vec::new(),
-                terminated: false,
-                error: None,
-            }),
+            "Begin" => {
+                self.sessions_begun += 1;
+                Ok(AssemblyAiV3ParsedMessage {
+                    session_id: response.id,
+                    revisions: Vec::new(),
+                    speaker_revisions: Vec::new(),
+                    terminated: false,
+                    error: None,
+                })
+            }
             "SpeechStarted" => Ok(AssemblyAiV3ParsedMessage {
                 session_id: None,
                 revisions: Vec::new(),
@@ -396,12 +462,14 @@ impl AssemblyAiV3Parser {
 
         let turn_order = response.turn_order.unwrap_or(self.response_sequence - 1);
         let provider_item_id = assemblyai_v3_provider_item_id(turn_order);
+        let new_turn_source = (!self.turns.contains_key(&turn_order))
+            .then(|| self.source_for_new_turn(min_start_ms(&response.words)));
         let turn = self
             .turns
             .entry(turn_order)
             .or_insert_with(|| AssemblyAiV3Turn {
                 revision_number: 0,
-                source_id: Arc::clone(&self.source_id),
+                source_id: new_turn_source.unwrap_or_else(|| Arc::clone(&self.source_id)),
             });
         turn.revision_number += 1;
         let revision_number = turn.revision_number;
@@ -452,9 +520,10 @@ impl AssemblyAiV3Parser {
     /// The source `turn_order`'s span is named for: the one the turn was
     /// emitted under, or the current one for a turn not emitted yet.
     fn turn_source_id(&self, turn_order: u64) -> &str {
-        self.turns
-            .get(&turn_order)
-            .map_or(&self.source_id, |turn| &turn.source_id)
+        self.turns.get(&turn_order).map_or_else(
+            || self.sources.latest().unwrap_or(&self.source_id),
+            |turn| &turn.source_id,
+        )
     }
 
     fn parse_speaker_revisions(
@@ -1954,20 +2023,46 @@ mod tests {
         .await;
     }
 
+    fn turn_at(order: u64, text: &str, end_of_turn: bool, start_ms: Option<u64>) -> String {
+        let word = match start_ms {
+            Some(start) => {
+                json!({"text": text, "start": start, "end": start + 500, "confidence": 0.9})
+            }
+            None => json!({"text": text, "confidence": 0.9}),
+        };
+        json!({
+            "type": "Turn",
+            "turn_order": order,
+            "transcript": text,
+            "end_of_turn": end_of_turn,
+            "words": [word],
+        })
+        .to_string()
+    }
+
+    fn turn_revision(
+        parser: &mut AssemblyAiV3Parser,
+        frame: String,
+    ) -> crate::events::AsrSpanRevisionPayload {
+        let mut parsed = parser.parse_message(&frame, 1).unwrap();
+        assert_eq!(parsed.revisions.len(), 1);
+        parsed.revisions.remove(0).payload
+    }
+
+    /// `mic` from the start of the stream, the mix from `switch_ms` on.
+    fn mic_then_mixed(switch_ms: Option<u64>) -> StreamSourceTimeline {
+        let mut sources = StreamSourceTimeline::default();
+        sources.record(&Arc::from("mic"), 0);
+        if let Some(switch_ms) = switch_ms {
+            sources.record(&Arc::from("mixed"), switch_ms);
+        }
+        sources
+    }
+
     /// The single-session guard sends one capture source as itself until a
     /// second one appears, then the mix of both (#702).
     #[test]
     fn turns_after_a_switch_to_mixed_audio_are_attributed_to_the_mix() {
-        fn turn(order: u64, text: &str, end_of_turn: bool) -> String {
-            json!({
-                "type": "Turn",
-                "turn_order": order,
-                "transcript": text,
-                "end_of_turn": end_of_turn,
-                "words": [{"text": text, "start": 0, "end": 500, "confidence": 0.9}],
-            })
-            .to_string()
-        }
         fn speaker_revision(order: u64) -> String {
             json!({
                 "type": "SpeakerRevision",
@@ -1975,25 +2070,20 @@ mod tests {
             })
             .to_string()
         }
-        let revision = |parser: &mut AssemblyAiV3Parser, frame: String| {
-            let mut parsed = parser.parse_message(&frame, 1).unwrap();
-            assert_eq!(parsed.revisions.len(), 1);
-            parsed.revisions.remove(0).payload
-        };
 
         let mut parser = AssemblyAiV3Parser::new("mic");
         // Before any turn the source is whatever the stream carries now.
-        parser.set_source_id_for_new_turns("mic");
-        let finished = revision(&mut parser, turn(0, "hello", true));
-        let open = revision(&mut parser, turn(1, "how are", false));
+        parser.set_source_timeline(&mic_then_mixed(None));
+        let finished = turn_revision(&mut parser, turn_at(0, "hello", true, Some(0)));
+        let open = turn_revision(&mut parser, turn_at(1, "how are", false, Some(4_000)));
         assert_eq!(finished.source_id, "mic");
         assert_eq!(open.source_id, "mic");
 
-        // A second source appears: the guard now sends the mix.
-        parser.set_source_id_for_new_turns("mixed");
+        // A second source appears 6 s in: the guard now sends the mix.
+        parser.set_source_timeline(&mic_then_mixed(Some(6_000)));
 
         // The turn in progress keeps its source and its span.
-        let continued = revision(&mut parser, turn(1, "how are you", true));
+        let continued = turn_revision(&mut parser, turn_at(1, "how are you", true, Some(4_000)));
         assert_eq!(continued.source_id, "mic");
         assert_eq!(continued.span_id, open.span_id);
         assert_eq!(continued.revision_number, 2);
@@ -2002,8 +2092,8 @@ mod tests {
             Some(format!("{}@rev1", open.span_id).as_str())
         );
 
-        // A turn first reported after the switch is the mix's.
-        let mixed = revision(&mut parser, turn(2, "fine thanks", true));
+        // A turn of the audio sent after the switch is the mix's.
+        let mixed = turn_revision(&mut parser, turn_at(2, "fine thanks", true, Some(6_200)));
         assert_eq!(mixed.source_id, "mixed");
         assert_eq!(mixed.revision_number, 1);
         assert_ne!(mixed.span_id, assemblyai_v3_span_id("mic", 2));
@@ -2021,6 +2111,82 @@ mod tests {
         assert_eq!(spans(&mut parser, 0), finished.span_id);
         assert_eq!(spans(&mut parser, 1), open.span_id);
         assert_eq!(spans(&mut parser, 2), mixed.span_id);
+    }
+
+    /// CodeRabbit speech/mod.rs:9221. A mic-only turn is already on its way
+    /// when the sender switches to the mix; the receiver parses it after the
+    /// switch is recorded, before any mixed audio has even been sent.
+    #[test]
+    fn a_turn_of_audio_sent_before_the_switch_is_not_attributed_to_the_mix() {
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(None));
+        parser
+            .parse_message(r#"{"type":"Begin","id":"session"}"#, 1)
+            .unwrap();
+        // 30 s of mic audio were sent; the next chunk sent is the mix.
+        parser.set_source_timeline(&mic_then_mixed(Some(30_000)));
+
+        // A turn spoken at 28 s, first reported now.
+        let late = turn_revision(
+            &mut parser,
+            turn_at(0, "one more thing", false, Some(28_000)),
+        );
+        assert_eq!(late.source_id, "mic", "its audio was the mic's alone");
+        assert_eq!(late.span_id, assemblyai_v3_span_id("mic", 0));
+
+        // Its later revisions stay on that source, whatever the stream sends.
+        let revised = turn_revision(
+            &mut parser,
+            turn_at(0, "one more thing to add", true, Some(28_000)),
+        );
+        assert_eq!(revised.source_id, "mic");
+        assert_eq!(revised.span_id, late.span_id);
+        assert_eq!(revised.revision_number, 2);
+
+        // The first turn of mixed audio is the mix's.
+        let mixed = turn_revision(&mut parser, turn_at(1, "hello both", true, Some(30_000)));
+        assert_eq!(mixed.source_id, "mixed");
+
+        // A turn that says nothing of where it starts cannot be placed: it
+        // takes what the stream carries now.
+        let unplaced = turn_revision(&mut parser, turn_at(2, "no offsets", true, None));
+        assert_eq!(unplaced.source_id, "mixed");
+    }
+
+    #[test]
+    fn turns_of_a_reconnected_session_are_not_placed_by_the_old_offsets() {
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(Some(30_000)));
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        parser.parse_message(begin, 1).unwrap();
+        // The socket reconnects: the new session's offsets start over, so
+        // 2 s is not 2 s of the stream the timeline describes.
+        parser.parse_message(begin, 2).unwrap();
+        let turn = turn_revision(
+            &mut parser,
+            turn_at(0, "after reconnect", true, Some(2_000)),
+        );
+        assert_eq!(turn.source_id, "mixed");
+    }
+
+    #[test]
+    fn a_stream_source_timeline_records_changes_only() {
+        let mic: Arc<str> = Arc::from("mic");
+        let mixed: Arc<str> = Arc::from("mixed");
+        let mut sources = StreamSourceTimeline::default();
+        assert_eq!(sources.latest(), None);
+        assert_eq!(sources.source_at(5), None);
+
+        sources.record(&mic, 0);
+        sources.record(&mic, 640);
+        sources.record(&mixed, 30_000);
+        sources.record(&mixed, 30_032);
+        assert_eq!(sources.starts.len(), 2);
+        assert_eq!(sources.latest(), Some(&mixed));
+        assert_eq!(sources.source_at(0), Some(&mic));
+        assert_eq!(sources.source_at(29_999), Some(&mic));
+        assert_eq!(sources.source_at(30_000), Some(&mixed));
+        assert_eq!(sources.source_at(90_000), Some(&mixed));
     }
 
     #[test]

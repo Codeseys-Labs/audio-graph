@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::audio::pipeline::ProcessedAudioChunk;
+use crate::diarization::bus::ClockStretch;
 
 /// Build a `ProcessedAudioChunk` filled with `value` samples.
 fn chunk(
@@ -409,7 +410,11 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert!(flushed.end_time >= flushed.start_time);
     assert!(flushed.audio.iter().all(|s| (*s - 0.25).abs() < 1e-6));
     assert_eq!(
-        flushed.clock_generation, 0,
+        flushed.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 0
+        }),
         "the flushed window is labelled with the clock it was captured on"
     );
 
@@ -421,9 +426,75 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert_eq!(next.start_time, Duration::from_millis(5));
     assert_eq!(next.end_time, Duration::from_millis(5));
     assert!(next.audio.iter().all(|s| (*s - 0.75).abs() < 1e-6));
-    // Local diarization spans are looked up by this generation, so a span of
+    // Local diarization spans are looked up by this stretch, so a span of
     // the old clock at the same seconds cannot label this segment (#702).
-    assert_eq!(next.clock_generation, 1);
+    assert_eq!(
+        next.clock_stretch,
+        Some(ClockStretch {
+            generation: 1,
+            restart: 0
+        })
+    );
+}
+
+/// CodeRabbit bus.rs:588. A source steps back without changing its clock
+/// generation. The window before it and the window after it are at the same
+/// seconds of two different stretches of the clock, and each says which.
+#[test]
+fn a_step_back_within_one_generation_gives_each_window_its_own_stretch() {
+    let mut acc = AudioAccumulator::new();
+    assert!(acc.feed(&chunk("src", 1_024, 0.25, Some(5_200))).is_none());
+    assert!(acc.feed(&chunk("src", 1_024, 0.25, Some(5_264))).is_none());
+
+    // Same generation, four seconds of capture clock earlier.
+    let before = acc
+        .feed(&chunk("src", 512, 0.75, Some(1_000)))
+        .expect("the window of the earlier stretch is flushed on its own");
+    assert_eq!(before.num_frames, 2_048);
+    assert_eq!(
+        before.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 0
+        })
+    );
+
+    let after = acc.flush().expect("the audio after the step back");
+    assert_eq!(after.num_frames, 512);
+    assert_eq!(
+        after.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 1
+        }),
+        "a span of this stretch cannot label the window queued before it"
+    );
+}
+
+#[test]
+fn a_window_that_spans_a_restart_names_no_stretch() {
+    // Audio with no timestamp, then the source's first timestamp: the clock
+    // re-anchors there, inside one window. The window has no time on either
+    // stretch, so it names none and keeps its fallback speaker label.
+    let mut acc = AudioAccumulator::new();
+    assert!(acc.feed(&chunk("src", 1_024, 0.1, None)).is_none());
+    assert!(acc.feed(&chunk("src", 1_024, 0.2, Some(9_000))).is_none());
+    let remaining = TARGET_FRAMES - 2_048;
+    let mixed = acc
+        .feed(&chunk("src", remaining, 0.2, Some(9_064)))
+        .expect("the window fills");
+    assert_eq!(mixed.clock_stretch, None);
+
+    // The overlap kept for the next window is all from after the restart.
+    let next = acc.flush().expect("retained overlap");
+    assert_eq!(next.num_frames, OVERLAP_FRAMES);
+    assert_eq!(
+        next.clock_stretch,
+        Some(ClockStretch {
+            generation: 0,
+            restart: 1
+        })
+    );
 }
 
 #[test]

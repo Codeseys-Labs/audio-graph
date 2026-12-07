@@ -27,7 +27,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 use crate::audio::pipeline::ProcessedAudioChunk;
 use crate::diarization::bus::{
-    ClockInterval, DiarizationBusStats, DiarizationLane, LocalDiarizationSpans,
+    ClockInterval, ClockStretch, DiarizationBusStats, DiarizationLane, LocalDiarizationSpans,
     PerSourceDiarizationRouter,
 };
 use crate::diarization::{DiarizationBackend, DiarizationConfig, SessionSpeakerSpan};
@@ -233,20 +233,23 @@ impl LocalLaneLabels {
 
     /// `(speaker_id, speaker_label)` of the lane speaker that overlaps the
     /// transcript `[start, end]` (seconds on `source_id`'s capture clock, in
-    /// its clock generation `clock_generation`) the most. `None` when the
-    /// source has no lane or the lane has not covered that time of that
-    /// generation yet (an engine lags live audio by up to its window; after
-    /// the source's clock restarts, spans of the old clock do not count).
+    /// the stretch `stretch` of it that the transcript's audio came from) the
+    /// most. `None` when the source has no lane or the lane has not covered
+    /// that time of that stretch yet (an engine lags live audio by up to its
+    /// window; once the source's clock restarts, the lane's spans are of
+    /// another stretch and do not count). `None` too when `stretch` is: the
+    /// transcript's audio is not all of one stretch, so it has no time on any
+    /// one of them, and it keeps the label it has.
     pub(crate) fn label(
         &self,
         source_id: &str,
-        clock_generation: u64,
+        stretch: Option<ClockStretch>,
         start: f64,
         end: f64,
     ) -> Option<(String, String)> {
         let speaker = self
             .spans
-            .overlap_speaker(source_id, clock_generation, start, end)?;
+            .overlap_speaker(source_id, stretch?, start, end)?;
         let (id, mut label) = crate::identity::local_cluster_key(source_id, speaker);
         let timeline = self
             .timeline
@@ -1453,7 +1456,17 @@ mod tests {
             spans: LocalDiarizationSpans::default(),
             timeline: Arc::new(Mutex::new(SpeakerTimeline::new("session"))),
         };
-        assert_eq!(labels.label("mic", 0, 10.0, 12.0), None, "no lane yet");
+        let stretch = |generation| {
+            Some(ClockStretch {
+                generation,
+                restart: 0,
+            })
+        };
+        assert_eq!(
+            labels.label("mic", stretch(0), 10.0, 12.0),
+            None,
+            "no lane yet"
+        );
 
         let span = SessionSpeakerSpan {
             start: 10.0,
@@ -1461,15 +1474,19 @@ mod tests {
             global_speaker: 2,
         };
         labels.spans.record("mic", ClockInterval::default(), span);
-        let (id, label) = labels.label("mic", 0, 10.5, 11.5).unwrap();
+        let (id, label) = labels.label("mic", stretch(0), 10.5, 11.5).unwrap();
         assert_eq!(
             (id.clone(), label),
             crate::identity::local_cluster_key("mic", 2)
         );
         assert!(id.starts_with("local-cluster:"));
-        assert_eq!(labels.label("mic", 0, 30.0, 31.0), None, "not covered yet");
         assert_eq!(
-            labels.label("system", 0, 10.5, 11.5),
+            labels.label("mic", stretch(0), 30.0, 31.0),
+            None,
+            "not covered yet"
+        );
+        assert_eq!(
+            labels.label("system", stretch(0), 10.5, 11.5),
             None,
             "another source's lane does not label this one"
         );
@@ -1477,7 +1494,7 @@ mod tests {
         // The mic's capture clock restarts. A transcript of the new clock at
         // the same seconds is not this speaker's until the lane says so.
         assert_eq!(
-            labels.label("mic", 1, 10.5, 11.5),
+            labels.label("mic", stretch(1), 10.5, 11.5),
             None,
             "a span of the old clock does not label the new one"
         );
@@ -1493,13 +1510,18 @@ mod tests {
             },
         );
         assert_eq!(
-            labels.label("mic", 1, 10.5, 11.5).unwrap(),
+            labels.label("mic", stretch(1), 10.5, 11.5).unwrap(),
             crate::identity::local_cluster_key("mic", 5)
         );
         assert_eq!(
-            labels.label("mic", 0, 10.5, 11.5).unwrap(),
+            labels.label("mic", stretch(0), 10.5, 11.5).unwrap(),
             crate::identity::local_cluster_key("mic", 2),
             "a late transcript of the old clock keeps the old clock's speaker"
+        );
+        assert_eq!(
+            labels.label("mic", None, 10.5, 11.5),
+            None,
+            "a transcript with no one stretch of the clock keeps its own label"
         );
     }
 }

@@ -165,10 +165,14 @@ flagged explicitly.
 | `graph-autosave` | 1 | spawned at capture start | Persist graph + transcript every 30 s | Sequential |
 
 > **Note on diarization:** the ASR workers run only the **Simple** speaker
-> heuristic inline. `DiarizationWorker::process_input(...)` is called on the ASR
-> worker/event-receiver thread, immediately after ASR, and always with the
-> Simple backend (`per_utterance_diarization_config`); its label is the fallback
-> a local lane's label replaces.
+> heuristic inline, and only on the paths that label their own transcripts:
+> Local Whisper, cloud batch and the diarization-only fallback. There
+> `DiarizationWorker::process_input(...)` is called on the ASR worker thread,
+> immediately after ASR, and always with the Simple backend
+> (`per_utterance_diarization_config`); its label is the fallback a local
+> lane's label replaces. The streaming event receivers run no speaker
+> heuristic: their transcripts carry the speaker the provider supplies, or
+> none.
 >
 > The **neural** backends never run inline. Both are fed by the `diarization-bus`
 > thread, one lane per capture source (section 6.2), in builds that compile
@@ -381,9 +385,14 @@ source (`diarization/bus.rs`):
   the default build. `make_diarization_config` returns the `Simple` backend
   when the feature is missing or the model is not ready, and then no lane
   starts and the consumer's queue stays closed, whatever the diarization mode.
-  **A default build in `Local` mode runs no neural lane**: speakers come from
-  the Simple heuristic, and the diarization stage reports itself degraded with
-  the reason. The mode rules below apply only once these prerequisites hold.
+  **A default build in `Local` mode runs no neural lane**, and the
+  diarization stage reports itself degraded with the reason. What a transcript
+  is labelled with then depends on its path. Local Whisper, cloud batch and
+  the diarization-only fallback label their own transcripts with the Simple
+  heuristic. A streaming transcript gets no Simple label: it carries the
+  speaker its provider supplies, and when the provider supplies none (Deepgram
+  with no word speaker on a final) both speaker fields stay unset. The mode
+  rules below apply only once these prerequisites hold.
 - **Every provider, one feed.** The lanes are fed the same way whichever ASR
   provider transcribes. They run next to every provider when the diarization
   mode is `Local` or `Hybrid`; under `Provider` they run only on the paths with
@@ -407,19 +416,33 @@ source (`diarization/bus.rs`):
   reaches the lane (a capture gap, or chunks dropped from the consumer's full
   queue) moves the clock forward without being fed; a source clock reset
   restarts it. Diarization spans and transcript segments of one source are
-  therefore on one timeline, and a transcript is labelled by time overlap.
+  therefore on one timeline.
+- **Which transcripts the spans label.** A lane publishes its spans to the
+  session `SpeakerTimeline` on every path it runs next to. Only the paths that
+  label their own transcripts look them up: Local Whisper, cloud batch and the
+  diarization-only fallback map each transcript onto its source's lane by time
+  overlap (`LocalLaneLabels::label`, `overlap_speaker_for_segment`) and
+  replace the Simple label with the lane's speaker once the lane has covered
+  that time. A streaming session can run lanes too (`Local`, `Hybrid`), but
+  its transcripts are not relabelled from them; they keep the provider's
+  speaker, or none.
 - **A clock restart starts a new interval.** Times before and after a restart
   are not comparable, so each stretch of a lane's clock is a `ClockInterval`:
   the source's capture `clock_generation` plus a per-lane restart count. A
   generation change is followed even when the chunk that reported it was
   dropped or carries no timestamp (the lane restarts at once and re-anchors on
-  the first timestamp). Spans are kept and looked up by interval: a transcript
-  segment carries its own clock generation and is matched only against spans
-  of that generation, so a span from before a restart never labels speech
-  after it, and until the lane has covered the new clock the transcript keeps
-  its fallback label. A span id includes the interval after the first one, so
-  the same speaker over the same seconds of a new clock is a new span, not a
-  conflicting revision of the old one.
+  the first timestamp). Spans are kept and looked up by interval. A
+  transcript segment carries the stretch of the clock its own audio came from
+  (`ClockStretch`: the clock generation and the restart within it, counted by
+  the ASR accumulator with the lane's clock rules) and is matched only against
+  spans of that stretch. So a span from before a restart never labels speech
+  after it; a span from after one never labels a transcript, still queued, of
+  the speech before it; and until the lane has covered the new clock the
+  transcript keeps its fallback label. A transcript whose audio spans a
+  restart names no stretch and keeps its fallback label too. A span id
+  includes the interval after the first one, so the same speaker over the same
+  seconds of a new clock is a new span, not a conflicting revision of the old
+  one.
 - **Spans are placed from the audio they cover.** An engine counts the samples
   it was fed and knows nothing of gaps or restarts. Each clock move is recorded
   against the sample it precedes, and a span is cut at every move it crosses:
@@ -483,7 +506,8 @@ sequenceDiagram
     Note over ASR: STRICTLY SEQUENTIAL per segment
     ASR->>ASR: Whisper full() inference  asr/mod.rs:234
     ASR->>DIAR: process_input(...)  speech/mod.rs:3454
-    DIAR->>ASR: speaker label
+    DIAR->>ASR: Simple speaker label
+    ASR->>ASR: local lane span covers this time? → lane's speaker replaces it
     ASR->>ASR: emit turn-event (LocalWindow) + transcript-update
     ASR->>POOL: spawn extraction + agent tasks (FIRE-AND-FORGET)
     POOL->>G: entities + relations (parallel, off critical path)
@@ -495,6 +519,15 @@ The batch path is the clearest example of **sequential-then-parallel**:
   one segment at a time on a single thread (`speech/mod.rs:1315-1411`). Whisper
   inference is blocking CPU work (`asr/mod.rs:234`); HTTP is a blocking
   `reqwest::blocking` POST with a 30 s timeout (`asr/cloud.rs:121`).
+- **Speaker label: Simple, then the local lane.** The inline diarization step
+  is the Simple heuristic. When the segment's source has a local lane (section
+  6.2), the worker then looks the segment up in the lane's spans by time
+  overlap, within the stretch of the capture clock the segment's audio came
+  from, and the lane's speaker replaces the Simple label. With no lane, or one
+  that has not covered that time yet, the Simple label stands. The
+  diarization-only fallback (`run_speech_processor_diarization_only`, entered
+  when a local streaming runtime is unavailable) labels its segments the same
+  way. This lookup happens on these paths only.
 - **Parallel after emit:** `emit_transcript_and_extract` (`speech/mod.rs:564`)
   dispatches two **fire-and-forget** tasks onto bounded rayon pools so the ASR
   critical path is never blocked by LLM I/O:
@@ -526,7 +559,7 @@ sequenceDiagram
     MIX->>WS: PCM (f32→i16 LE)  unbounded tokio mpsc
     WS-->>RX: interim hypothesis → asr-partial (no graph work)
     WS-->>RX: final + turn events
-    RX->>RX: remap speaker labels (provider or local diarization)
+    RX->>RX: normalize the provider's speaker labels
     RX->>POOL: spawn extraction + agent (finals only)
     POOL->>G: entities + relations
 ```
@@ -543,7 +576,10 @@ sequenceDiagram
   contributing source's discontinuities (gaps, rate changes, clock resets) and
   capture-drop counters are carried onto the mixed chunk that contains the
   audio after them. A reference clock reset, or a new reference after the old
-  one is evicted, starts a new mixed clock generation. Samples the mixer itself
+  one is evicted, starts a new mixed clock generation. When the reference's
+  clock resets on audio that carries no timestamp, the new generation is
+  unstamped until the reference's first timestamp, which is then followed as
+  it is; the old clock is not counted on into it. Samples the mixer itself
   drops from an overfull source buffer are reported as a gap.
 - **A mixed chunk ends at a discontinuity, for every source.** When any source
   has a discontinuity inside the next frame, the frame is cut there for all of
@@ -551,7 +587,8 @@ sequenceDiagram
   same span of time. Such a chunk is shorter than 512 frames; its length is its
   own `num_frames`, and the mixed clock advances by that length. Nothing is
   padded with silence to fill it out. What is left after the last boundary is
-  flushed when the sources go quiet.
+  flushed when the sources go quiet, and at once when the mixer's input closes
+  while transcription is still on (a stopped transcription discards it).
 - **Only the reference moves the mixed clock.** A boundary of a source that is
   not the clock reference is carried with `contributor_only: true`: it reports
   what happened to that source without restarting the mixed timeline
@@ -565,10 +602,17 @@ sequenceDiagram
   with the previous chunk of the same source. A clock change or gap whose
   boundary chunk never arrived (dropped from a full queue on the way to the
   mixer) is reported from that comparison, so a lost chunk cannot hide a reset.
+  A chunk that does carry a gap boundary reports what the pipeline saw missing
+  before it; when the timestamps show a longer hole, because chunks before it
+  were dropped, the part not yet reported is added as a second gap.
 - **The mix runs at audio rate.** When one source stops delivering while others
   have a full frame, the mixer waits once (80 ms) for it, then emits every
   frame that is ready and keeps up from there, silence-filling the laggard,
-  until the sources line up again.
+  until it has audio again. The wait is kept per source. A source that returns
+  is waited for afresh and waits for the others in turn, so two sources whose
+  chunks arrive out of step are still summed into one frame per period rather
+  than each leaving alone as it arrives; and a different source falling behind
+  later gets a wait of its own.
 - **Single-session providers never get interleaved sources.** Deepgram, Soniox
   and OpenAI Realtime always read the mixer. **AssemblyAI, AWS Transcribe and
   Sherpa-ONNX streaming** read through `spawn_single_session_guard`: with one
@@ -576,23 +620,35 @@ sequenceDiagram
   source id), and when a second source appears the guard switches, for the
   rest of the session, to the same `"mixed"` mix; the first source stays a
   contributor from the first mixed frame on. Transcript attribution follows the
-  audio: an AssemblyAI turn reported before the switch keeps the source (and
-  span id) it was reported under, including a turn still in progress, and a
-  turn first reported after it is attributed to `mixed`. Local Whisper and
-  cloud-batch ASR handle N sources independently and are unaffected.
+  audio: the AssemblyAI sender records the stream offset at which it starts
+  sending the mix, and a turn is attributed by where its first word sits in
+  the stream. A turn spoken before the switch is the first source's even when
+  it arrives after it; a turn already reported keeps the source (and span id)
+  it was reported under, including a turn still in progress; a turn of the
+  audio sent after the switch is attributed to `mixed`. A turn with no word
+  offsets, or one of a session re-established by a reconnect (its offsets
+  start over), takes the source the stream carries when it arrives. Local
+  Whisper and cloud-batch ASR handle N sources independently and are
+  unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**
   downstream work; only finals build a `TranscriptSegment` and run extraction
   (Deepgram `speech/mod.rs:2025-2112`, AssemblyAI `:2379-2445`).
-- **Diarization normalization (provider or local):** the "remap speaker labels"
-  step is a metadata join, not an audio split. Each final segment that carries a
-  speaker is normalized into a provider-neutral `DiarizationSpanRevision`
-  (`diarization_span_revision_for_transcript`, `speech/mod.rs:233`) keyed by a
-  provider-neutral `span_id`; the raw provider speaker id is provenance-only. The
-  local lanes (section 6.2) instead emit their own spans and a transcript is
-  mapped onto them by time overlap within its capture clock generation
-  (`overlap_speaker_for_segment`). All of these feed the session `SpeakerTimeline`
+- **Diarization normalization (provider speakers):** the "normalize the
+  provider's speaker labels" step is a metadata join, not an audio split. Each
+  final segment that carries a speaker is normalized into a provider-neutral
+  `DiarizationSpanRevision` (`diarization_span_revision_for_transcript`,
+  `speech/mod.rs:233`) keyed by a provider-neutral `span_id`; the raw provider
+  speaker id is provenance-only. A final with no provider speaker has both
+  speaker fields unset. These revisions feed the session `SpeakerTimeline`
   ledger (`projections.rs`); see
   [`ARCHITECTURE.md`](ARCHITECTURE.md#speaker-timeline-and-diarization-normalization).
+- **Local lanes next to a streaming provider.** Under `Local` or `Hybrid` a
+  streaming session also runs the local lanes (section 6.2), in a build that
+  has a neural engine. They emit their own spans into the same
+  `SpeakerTimeline`, per capture source. The streaming receivers do not look
+  those spans up: a streaming transcript is not relabelled from them. The
+  time-overlap lookup that does relabel a transcript belongs to the batch and
+  fallback paths (section 7.2).
 - **AWS** is the exception: it runs `block_on` on a current-thread runtime
   **inline on the processor thread** (no separate event-receiver), using
   callbacks for partial/final (`asr/aws_transcribe.rs:146-262`).
