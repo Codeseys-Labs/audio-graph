@@ -237,6 +237,15 @@ Not checked by anyone, because no one may look: which keys on the test machine
 are in the keychain and which only in the legacy file. The smoke step answers
 it with closed codes.
 
+**Answered by the run of 2026-12-07.** The dry run and the graded run both
+started at the first attempt
+([report](../ops/real-session-run-2026-12-07-goal6-podcast.md)). The keys the
+route needs were read from the keychain, the app's startup probe settled, and
+a real session streamed for 25 minutes. The real folders were unchanged
+afterwards. None of the conditions below occurred. No operating-system prompt
+was seen; the operator could not watch the screen, and a denied read would not
+have let the route settle.
+
 ## What would reopen this
 
 - The smoke step reports a needed key as missing or rejected for a legacy-file
