@@ -1370,16 +1370,14 @@ impl AppState {
         let _guard = RotationGuard {
             flag: &self.rotation_in_progress,
         };
-        if self.app_workers.is_closed()
-            || !self
-                .speech_workers
-                .current()
-                .seal_idle_pair(&self.gemini_workers.current())
-        {
-            return RotateOutcome::Failed {
-                current_session_id: self.current_session_id(),
-                reason: "session workers still own the active generation".into(),
-            };
+        let speech = self.speech_workers.current();
+        let gemini = self.gemini_workers.current();
+        let workers_busy = || RotateOutcome::Failed {
+            current_session_id: self.current_session_id(),
+            reason: "session workers still own the active generation".into(),
+        };
+        if self.app_workers.is_closed() || speech.pending() != 0 || gemini.pending() != 0 {
+            return workers_busy();
         }
 
         // Prepare every required canonical writer before mutating active
@@ -1421,6 +1419,15 @@ impl AppState {
                     };
                 }
             };
+
+        // Writer preparation can fail, or an old producer can submit during it.
+        // Only seal admission when the replacement writers are ready to install.
+        if self.app_workers.is_closed() || !speech.seal_idle_pair(&gemini) {
+            new_transcript_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            new_transcript_event_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            new_projection_event_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            return workers_busy();
+        }
 
         // Keep the old id published until every session-scoped aggregate and
         // canonical writer has been reset. The graph autosave loop also sees
@@ -2868,13 +2875,11 @@ mod rotation_tests {
     }
 
     #[test]
-    #[ignore = "mutates AUDIOGRAPH_DATA_DIR; run with --test-threads=1"]
     fn rotate_session_writer_open_failure_preserves_current_session() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let dir = unique_tempdir("writer-open-failure");
-        let _guard = HomeGuard::set(&dir);
+        crate::user_data::in_private_test_process(check_writer_open_failure);
+    }
+
+    fn check_writer_open_failure() {
         let app = AppState::new();
         let original_session_id = app.current_session_id();
         app.transcript_buffer
@@ -2897,7 +2902,11 @@ mod rotation_tests {
         std::fs::create_dir_all(&blocked_path)
             .expect("directory-shaped target forces file open failure");
 
+        let old_workers = app.speech_workers.current();
         let outcome = app.rotate_session(target_session_id);
+        old_workers
+            .spawn_thread("old-session-after-writer-failure", || {})
+            .expect("failed rotation must preserve admission to the current session");
         assert!(
             matches!(
                 outcome,
@@ -2938,7 +2947,6 @@ mod rotation_tests {
 
         std::fs::remove_dir(&blocked_path).expect("remove blocked target");
         drain_writers(&app);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -6530,22 +6530,11 @@ fn autoload_local_llm(shared: &SpeechShared, config: &SpeechConfig) {
             scheduler: shared.local_resource_scheduler.clone(),
         };
         if spec.path.is_file() {
-            app.app_workers.submit(
+            crate::llm::LlmEngine::schedule_autoload(
+                &app.app_workers,
                 &crate::shared_runtime::handle(),
-                &crate::worker_group::AUTOLOAD,
-                async move {
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        if let Err(diagnostic) =
-                            crate::llm::LlmEngine::load_slot(&slot, Some(spec), false)
-                        {
-                            log::warn!("Local LLM autoload unavailable: {diagnostic}");
-                        }
-                    })
-                    .await
-                    {
-                        log::warn!("llm.autoload_worker_failed panic={}", error.is_panic());
-                    }
-                },
+                slot,
+                spec,
             );
         }
     }
@@ -18644,10 +18633,28 @@ mod tests_status {
             "fern"
         );
         receipts.submit(&ctx, payload("branch", 1, "pond", false), 1, None);
+        let workers = app.speech_workers.current();
+        let other_producer = app.gemini_workers.current();
+        let (release, hold) = std::sync::mpsc::channel();
+        workers
+            .spawn_thread("old-burst-worker", move || {
+                let _ = hold.recv();
+            })
+            .unwrap();
+        assert!(matches!(
+            app.rotate_session("rotated-burst"),
+            crate::state::RotateOutcome::Failed { reason, .. }
+                if reason == "session workers still own the active generation"
+        ));
+        release.send(()).unwrap();
+        assert!(crate::shared_runtime::block_on(
+            workers.drain_session(std::time::Duration::from_secs(3))
+        ));
         assert!(matches!(
             app.rotate_session("rotated-burst"),
             crate::state::RotateOutcome::Rotated(_)
         ));
+        assert!(other_producer.is_closed());
         receipts.publish();
         assert!(observed.received.try_recv().is_err());
         assert_eq!(

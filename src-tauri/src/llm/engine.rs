@@ -588,6 +588,33 @@ impl LlmEngine {
         // On error the sender's final drop asks the actor to shut down.
     }
 
+    pub(crate) fn schedule_autoload(
+        workers: &std::sync::Arc<crate::worker_group::SessionWorkerGroup>,
+        runtime: &tokio::runtime::Handle,
+        slot: std::sync::Arc<std::sync::Mutex<LlmSlot>>,
+        spec: LlmLoadSpec,
+    ) -> bool {
+        let owner = workers.clone();
+        workers.submit(runtime, &crate::worker_group::AUTOLOAD, async move {
+            if let Err(error) = tokio::task::spawn_blocking(move || match slot.lock() {
+                Ok(mut slot) if !owner.is_closed() => {
+                    if let Err(diagnostic) = slot.load(Some(spec), false) {
+                        log::warn!("Local LLM autoload unavailable: {diagnostic}");
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => log::warn!(
+                    "Local LLM autoload unavailable: {}",
+                    engine_failure(Code::Internal)
+                ),
+            })
+            .await
+            {
+                log::warn!("llm.autoload_worker_failed panic={}", error.is_panic());
+            }
+        })
+    }
+
     /// Serialize lookup, replacement and installation on the application slot.
     /// The returned handle pins the resident across the gap to its first send.
     pub(crate) fn load_slot(
@@ -1483,6 +1510,25 @@ fn scheduled_test_load(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnosti
 #[cfg(all(test, feature = "llm-llama"))]
 mod model_backed_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn app_exit_fences_a_previously_scheduled_autoload() {
+        let (slot, spec) = scheduled_test_slot();
+        let slot = std::sync::Arc::new(slot);
+        let scheduler = spec.scheduler.clone();
+        let workers = std::sync::Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        assert!(LlmEngine::schedule_autoload(
+            &workers,
+            &tokio::runtime::Handle::current(),
+            slot.clone(),
+            spec,
+        ));
+        // No task can start on this runtime until the drain yields.
+        workers.close();
+        assert!(workers.drain(std::time::Duration::from_secs(3)).await);
+        assert!(!slot.lock().unwrap().has_load_target());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+    }
 
     #[test]
     fn request_acceptance_pins_resident_until_stream_terminal() {

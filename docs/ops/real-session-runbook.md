@@ -583,9 +583,9 @@ The app logs its close as fixed codes. `logscan.ts` counts each one per launch, 
 
 - `close.hidden_capturing`, `close.capturing_no_tray`, `close.exit_requested`, `close.hide_failed`;
 - `shutdown.begin`, `shutdown.exit`, `shutdown.exit.deadline`, `shutdown.watchdog_unavailable`, `shutdown.capture_ledger_uncertain`, `shutdown.capture_ledger_failed`;
-- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `capture`, `status`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
+- `shutdown.<step>.<outcome>`, where the step is `pre_exit_analytics`, `capture`, `status`, `session_workers`, `transcript_producers`, `transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `autosave_join`, `graph_save`, `finalize`, `card_summary`, `app_workers` or `analytics`, and the outcome is `done`, `timeout`, `failed`, `absent`, `late`, `late_done`, `late_failed` or `abandoned`. The kit accepts every outcome for every step. Today only the five save steps (`transcript_writer`, `transcript_event_writer`, `projection_event_writer`, `graph_save`, `finalize`) log the four late outcomes, and only an exit without an armed watchdog logs `abandoned`;
 - `shutdown.transcript_rows_unwritten count=<n>`, summed into `transcriptRowsUnwritten`;
-- `capture_stop.transcript_tail_unconfirmed`.
+- `capture_stop.transcript_tail_unconfirmed` and `capture_stop.session_workers_pending`. The latter records that Stop reached its deadline with session workers still running.
 
 Any other line starting `close.` or `shutdown.` is counted in `unknown_exit_code` (expected 0). It means the app gained a code the kit does not know: read the source before trusting the verdict. The offline tests fail when a step name or a code in `src-tauri/src` is unknown to the kit.
 
@@ -3556,11 +3556,12 @@ const bump = (o: Record<string, number>, k: string) => {
   o[k] = (o[k] ?? 0) + 1;
 };
 // The fixed codes the app logs while it closes, from src-tauri/src/lib.rs and
-// shutdown.rs, and the one Stop logs from commands.rs. A line is one code, whole.
+// shutdown.rs, and the Stop codes from commands.rs. A line is one code, whole.
 const EXIT_STEPS = [
   "pre_exit_analytics",
   "capture",
   "status",
+  "session_workers",
   "transcript_producers",
   "transcript_writer",
   "transcript_event_writer",
@@ -3569,6 +3570,7 @@ const EXIT_STEPS = [
   "graph_save",
   "finalize",
   "card_summary",
+  "app_workers",
   "analytics",
 ];
 // Every step may log every one of these, so that a step gaining the late codes
@@ -3586,6 +3588,7 @@ const EXIT_CODES = [
   "shutdown.capture_ledger_uncertain",
   "shutdown.capture_ledger_failed",
   "capture_stop.transcript_tail_unconfirmed",
+  "capture_stop.session_workers_pending",
 ];
 // The closed codes the app logs for its projection holdback and Stop, from
 // src-tauri/src. A line is one code, whole. `projection_dispatch.stopped` is
