@@ -122,6 +122,10 @@ jobs:
         working-directory: audio-graph
         run: node scripts/check-docs-secret-hygiene.mjs
 
+      - name: Test the release layout ADR gate
+        working-directory: audio-graph
+        run: python3 scripts/test-check-release-layout-adr.py
+
       # Reads files only (no toolchain, well under a second). Pins the
       # manifest and workflow lines the native durability evidence depends on.
       - name: Native durability evidence contract

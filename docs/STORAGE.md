@@ -48,6 +48,8 @@ At startup AudioGraph reads `<session data root>/layout.json` before starting wr
 
 Layout 1 freezes the identifiers **`.audiograph`**, **`audio-graph`** and **`com.rsac.audiograph`** in their roles above. ADR-0055 calls for a migrate-or-freeze decision before the first non-rc release. Preparing that release, a second installation with real data, resumed credential v2 work, or a maintainer request to move or sync a profile reopens the question. If none occurs by **2027-03-01**, the decision closes as **“frozen at layout 1.”** Any migration requires a separate ADR with the target tree and a procedure that preserves existing data. [ADR-0055](adr/0055-decide-the-on-disk-layout-before-the-first-release.md)
 
+Before building a stable release, the release workflow checks the tagged commit for a new numbered ADR in `docs/adr/`. Record the outcome in its front matter with `status: accepted`, `supersedes: ADR-0055`, and either `layout-decision: migrate` or `layout-decision: freeze`. Prerelease tags and manual dry runs can proceed while the question is open. [Release gate](../scripts/check-release-layout-adr.py) · [Release workflow](../.github/workflows/release.yml)
+
 **2026-12-06 — speaker-resolved graph reads (#735):** A materialized node with
 `speaker_origin` displays the current user-confirmed group name only when
 all spans of that origin agree on a group; otherwise it displays its
