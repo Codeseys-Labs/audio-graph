@@ -1083,8 +1083,14 @@ impl RealtimeAgentSession for GeminiLiveClient {
             self.disconnect();
         }
         if let (Some(rt), Some(handle)) = (self.rt.as_ref(), self._session_handle.take()) {
-            let result =
-                event_sender::finish_worker(rt, handle, &self.event_rx, self.cancel.clone());
+            let result = event_sender::finish_worker(
+                rt,
+                handle,
+                &self.event_tx,
+                &self.event_rx,
+                self.cancel.clone(),
+                |event| matches!(event, GeminiEvent::Disconnected),
+            );
             if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
                 accounting.record_terminal(diagnostic);
             }
@@ -2150,6 +2156,9 @@ fn handle_server_message_accounted(
     let usage = parsed
         .get("usageMetadata")
         .and_then(|v| serde_json::from_value::<UsageMetadata>(v.clone()).ok());
+    if let (Some(accounting), Some(usage)) = (accounting, usage.as_ref()) {
+        accounting.record_usage(&usage_delta(usage_baseline, usage.into()));
+    }
 
     // ── serverContent envelope ──────────────────────────────────────────
     if let Some(server_content) = parsed.get("serverContent") {
@@ -2232,9 +2241,6 @@ fn handle_server_message_accounted(
 
         // --- turnComplete ──────────────────────────────────────────────
         if server_content.get("turnComplete").is_some() {
-            if let (Some(accounting), Some(usage)) = (accounting, usage.as_ref()) {
-                accounting.record_usage(&usage_delta(usage_baseline, usage.into()));
-            }
             // Issue #145: no token counts in diagnostic logs; usage rides the
             // `TurnComplete` data event below.
             let _ = tx.send(GeminiEvent::TurnComplete {
@@ -2251,9 +2257,6 @@ fn handle_server_message_accounted(
     // `TurnComplete` with usage populated — same path the frontend already
     // listens on for per-turn accounting.
     if let Some(u) = usage {
-        if let Some(accounting) = accounting {
-            accounting.record_usage(&usage_delta(usage_baseline, (&u).into()));
-        }
         // Issue #145: no token counts in diagnostic logs; usage rides the
         // `TurnComplete` data event below.
         log::debug!("Gemini Live: standalone usage frame");
@@ -2615,7 +2618,10 @@ mod tests {
             );
             for _ in 0..300 {
                 if socket.send(frame.clone()).await.is_err() {
-                    return;
+                    if cancelled {
+                        return;
+                    }
+                    break;
                 }
             }
             if !cancelled {

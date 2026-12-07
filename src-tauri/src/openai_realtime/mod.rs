@@ -914,8 +914,10 @@ impl RealtimeAgentSession for OpenAiRealtimeClient {
             let result = crate::gemini::event_sender::finish_worker(
                 rt,
                 handle,
+                &self.event_tx,
                 &self.event_rx,
                 self.cancel.clone(),
+                |event| matches!(event, OpenAiRealtimeEvent::Disconnected),
             );
             if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
                 accounting.record_terminal(diagnostic);
@@ -1307,6 +1309,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
         match disconnect {
             DisconnectKind::UserRequested | DisconnectKind::WriterEnded => {
                 log::info!("OpenAI Realtime S2S session: ending ({disconnect:?})");
+                if let (Some(accounting), Some((_, diagnostic))) =
+                    (&accounting, pending_auth.take())
+                {
+                    accounting.record_terminal(diagnostic);
+                }
                 emit_disconnected_once(&event_tx, &disconnected_emitted);
                 break;
             }
@@ -1327,6 +1334,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
             }
             _ => {
                 if user_disconnected.load(Ordering::SeqCst) {
+                    if let (Some(accounting), Some((_, diagnostic))) =
+                        (&accounting, pending_auth.take())
+                    {
+                        accounting.record_terminal(diagnostic);
+                    }
                     emit_disconnected_once(&event_tx, &disconnected_emitted);
                     break;
                 }
@@ -1377,6 +1389,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                                 if user_disconnected.load(Ordering::SeqCst) {
                                     log::info!("OpenAI Realtime S2S session: user cancelled during backoff");
+                                    if let (Some(accounting), Some((_, diagnostic))) =
+                                        (&accounting, pending_auth.take())
+                                    {
+                                        accounting.record_terminal(diagnostic);
+                                    }
                                     emit_disconnected_once(&event_tx, &disconnected_emitted);
                                     return;
                                 }
@@ -1388,6 +1405,11 @@ async fn session_task(ctx: OpenAiRealtimeSessionCtx) {
                         log::info!(
                             "OpenAI Realtime S2S session: user cancelled before reconnect open"
                         );
+                        if let (Some(accounting), Some((_, diagnostic))) =
+                            (&accounting, pending_auth.take())
+                        {
+                            accounting.record_terminal(diagnostic);
+                        }
                         emit_disconnected_once(&event_tx, &disconnected_emitted);
                         return;
                     }
@@ -1563,7 +1585,13 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
 
                 match result {
                     Ok(Message::Text(text)) => {
-                        if handle_server_message_accounted(&text, event_tx, accounting) && !session_confirmed {
+                        if handle_server_message_accounted(
+                            &text,
+                            event_tx,
+                            accounting,
+                            Some(pending_auth),
+                        ) && !session_confirmed
+                        {
                             loop {
                                 {
                                     let mut delivered = disconnected_emitted.lock().expect("disconnect state");
@@ -1639,7 +1667,7 @@ async fn run_io(ctx: RunIoCtx<'_>) -> DisconnectKind {
 /// events.
 ///
 /// Returns `true` iff the message is a session-readiness frame
-/// (`session.updated` / `session.created`), signalling the caller that the
+/// (`session.updated`), signalling the caller that the
 /// session is now configured and it may emit `Connected`/`Reconnected`. The
 /// readiness *event* is emitted by the caller (so the once-only gating lives
 /// next to the `connected` flag), keeping this parser free of cross-message
@@ -1653,6 +1681,7 @@ pub(crate) fn handle_server_message(
         text,
         &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
         None,
+        None,
     )
 }
 
@@ -1660,6 +1689,7 @@ fn handle_server_message_accounted(
     text: &str,
     tx: &RealtimeEventSender<OpenAiRealtimeEvent>,
     accounting: Option<&RealtimeSessionAccounting>,
+    pending_auth: Option<&mut Option<(OpenAiRealtimeErrorCategory, RuntimeDiagnostic)>>,
 ) -> bool {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -1730,9 +1760,9 @@ fn handle_server_message_accounted(
             if matches!(
                 category,
                 OpenAiRealtimeErrorCategory::Auth | OpenAiRealtimeErrorCategory::AuthExpired
-            ) && let Some(accounting) = accounting
+            ) && let Some(slot) = pending_auth
             {
-                accounting.record_terminal(diagnostic.clone());
+                *slot = Some((category.clone(), diagnostic.clone()));
             }
             let _ = tx.send(OpenAiRealtimeEvent::error(
                 OpenAiRealtimeErrorSite::ErrorFrame,
@@ -1741,8 +1771,12 @@ fn handle_server_message_accounted(
             ));
             false
         }
-        "session.updated" | "session.created" => {
-            log::debug!("OpenAI Realtime S2S: {msg_type} (session configured)");
+        "session.created" => {
+            log::debug!("OpenAI Realtime S2S: session.created; awaiting session.updated");
+            false
+        }
+        "session.updated" => {
+            log::debug!("OpenAI Realtime S2S: session.updated (session configured)");
             true
         }
         _ => {
@@ -2016,7 +2050,10 @@ mod tests {
             let frame = Message::Text(json!({"type":"response.output_audio_transcript.delta","delta":"queued"}).to_string().into());
             for _ in 0..500 {
                 if socket.send(frame.clone()).await.is_err() {
-                    return;
+                    if cancelled {
+                        return;
+                    }
+                    break;
                 }
             }
             if cancelled {
@@ -2801,13 +2838,13 @@ mod tests {
     }
 
     #[test]
-    fn session_updated_and_created_signal_readiness() {
+    fn session_updated_signals_readiness_and_session_created_waits() {
         let (tx, rx) = crossbeam_channel::bounded(16);
         assert!(handle_server_message(
             r#"{"type":"session.updated","session":{}}"#,
             &tx
         ));
-        assert!(handle_server_message(
+        assert!(!handle_server_message(
             r#"{"type":"session.created","session":{}}"#,
             &tx
         ));
