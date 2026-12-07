@@ -2971,7 +2971,37 @@ fn apply_source_attribution(
     if asr_meta.channel.is_none() {
         asr_meta.channel = Some(speaker.channel_label());
     }
-    *speaker_info = attribution.record(&speaker, segment);
+    // Counted by ASR span: a final that supersedes a promoted interim of the
+    // same span replaces what that one counted.
+    *speaker_info = attribution.record(
+        &speaker,
+        segment,
+        asr_meta.span_id.as_deref().unwrap_or(&segment.id),
+        asr_meta.revision_number.unwrap_or(1),
+    );
+}
+
+/// [`apply_source_attribution`] for a final revision on the grouped receipt
+/// path ([`ProviderReceipts::submit`]), which publishes a provider's payload
+/// as it stands and never reaches the shared tail (Soniox). In
+/// `DiarizationMode::SourceOnly` (#703) the payload and its transcript
+/// segment both leave with the capture source's lane in place of whatever
+/// speaker the provider attached, and the payload's `channel` carries the
+/// provenance unless a channel label is already there. Returns the lane's
+/// totals for the speaker list. `None`, and nothing touched, in every other
+/// mode.
+fn apply_source_attribution_to_grouped_final(
+    attribution: &SourceAttribution,
+    payload: &mut events::AsrSpanRevisionPayload,
+    segment: &mut TranscriptSegment,
+) -> Option<SpeakerInfo> {
+    let speaker = attribution.attribute(segment)?;
+    payload.speaker_id = segment.speaker_id.clone();
+    payload.speaker_label = segment.speaker_label.clone();
+    if payload.channel.is_none() {
+        payload.channel = Some(speaker.channel_label());
+    }
+    attribution.record(&speaker, segment, &payload.span_id, payload.revision_number)
 }
 
 /// [`apply_source_attribution`] for a partial revision, before it is
@@ -5531,16 +5561,27 @@ impl ProviderReceipts {
         turn: Option<TurnEventInput>,
     ) {
         use crate::persistence::canonical_log::TranscriptCommitError;
+        // #703: a grouped revision is committed and published as it stands,
+        // without the shared tail. In `SourceOnly` it is attributed here, ahead
+        // of the commit, so what is saved and what is published both carry the
+        // capture source's lane and nothing of the provider's speaker.
+        let mut speaker_info = None;
         let segment = if payload.is_final {
-            let Some(segment) = final_transcript_segment_from_asr_payload(&payload) else {
+            let Some(mut segment) = final_transcript_segment_from_asr_payload(&payload) else {
                 return;
             };
             // Match final normalization in emit_transcript_and_extract_with_meta.
             payload.transcript_segment_id = Some(segment.id.clone());
             payload.stability = events::AsrSpanStability::Final;
             payload.end_of_turn = true;
+            speaker_info = apply_source_attribution_to_grouped_final(
+                &ctx.source_attribution,
+                &mut payload,
+                &mut segment,
+            );
             Some(segment)
         } else {
+            apply_source_attribution_to_partial(&ctx.source_attribution, &mut payload);
             None
         };
         let extractions = self.extractions.clone();
@@ -5553,7 +5594,7 @@ impl ProviderReceipts {
                     publish_accepted_final(
                         ctx,
                         segment,
-                        None,
+                        speaker_info.clone(),
                         payload,
                         count,
                         0,
@@ -7545,15 +7586,6 @@ pub(crate) fn run_speech_processor_diarization_only(
                 }
                 None => true,
             };
-            // #703: in `SourceOnly` the placeholder is attributed to its
-            // capture source, as a transcript would be.
-            let mut speaker_info = diarized.speaker_info;
-            let topology_speaker = shared.source_attribution.attribute(&mut final_segment);
-            if let Some(speaker) = &topology_speaker {
-                speaker_info = shared.source_attribution.record(speaker, &final_segment);
-            }
-            let topology_channel = topology_speaker.map(|speaker| speaker.channel_label());
-
             let final_meta = final_only_revision_meta(
                 "local_diarization",
                 &final_segment.source_id,
@@ -7564,6 +7596,19 @@ pub(crate) fn run_speech_processor_diarization_only(
                 .span_id
                 .unwrap_or_else(|| final_segment.id.clone());
             let final_provider_item_id = final_meta.provider_item_id;
+
+            // #703: in `SourceOnly` the placeholder is attributed to its
+            // capture source, as a transcript would be, and counted by its
+            // ASR span. The placeholder's one revision is revision 1.
+            let mut speaker_info = diarized.speaker_info;
+            let topology_speaker = shared.source_attribution.attribute(&mut final_segment);
+            if let Some(speaker) = &topology_speaker {
+                speaker_info =
+                    shared
+                        .source_attribution
+                        .record(speaker, &final_segment, &final_span_id, 1);
+            }
+            let topology_channel = topology_speaker.map(|speaker| speaker.channel_label());
             let asr_payload = events::AsrSpanRevisionPayload {
                 span_id: final_span_id.clone(),
                 provider: "local_diarization".to_string(),
@@ -8127,9 +8172,14 @@ struct DeepgramEventSource {
     channel_index: Option<u16>,
 }
 
+/// A Deepgram event's channel as the `[index, count]` pair the provider sent.
+fn deepgram_channel_pair(scope: Option<crate::asr::deepgram::ChannelScope>) -> Option<(u16, u16)> {
+    scope.map(|scope| (scope.channel_index, scope.channel_count))
+}
+
 impl DeepgramSourceRouting {
     /// The source of an event scoped to `scope` (`[index, count]`, from the
-    /// `ChannelScope` in front of it).
+    /// `channel_scope` the event carries).
     ///
     /// A multichannel session attributes an event only to the channel the
     /// provider named, and only when the provider's channel count is the
@@ -9169,10 +9219,9 @@ fn run_deepgram_event_receiver_routed(
 
     log::info!("Deepgram event receiver: entering processing loop");
 
-    // #703: the channel the next event is about (`ChannelScope`), the speaker
-    // numbering that keeps two channels' speakers apart, and how many events
-    // of a multichannel session named no channel of its map.
-    let mut pending_scope: Option<(u16, u16)> = None;
+    // #703: the speaker numbering that keeps two channels' speakers apart, and
+    // how many events of a multichannel session named no channel of its map.
+    // The channel itself arrives inside each transcript and turn event.
     let mut channel_speakers = ChannelSpeakerScope::default();
     let mut unrouted_events: u64 = 0;
 
@@ -9260,18 +9309,6 @@ fn run_deepgram_event_receiver_routed(
         }
         let Some(event) = event else { break };
 
-        // A channel marker scopes the one event after it and is nothing else:
-        // it neither publishes receipts nor counts as provider activity.
-        if let DeepgramEvent::ChannelScope {
-            channel_index,
-            channel_count,
-        } = event
-        {
-            pending_scope = Some((channel_index, channel_count));
-            continue;
-        }
-        let scope = pending_scope.take();
-
         if !matches!(
             &event,
             DeepgramEvent::Transcript {
@@ -9292,6 +9329,7 @@ fn run_deepgram_event_receiver_routed(
                 start,
                 duration,
                 mut words,
+                channel_scope,
             } => {
                 // The source first: an answer that has none is dropped before
                 // it can touch the session's clock.
@@ -9299,7 +9337,7 @@ fn run_deepgram_event_receiver_routed(
                     source_id,
                     channel,
                     channel_index,
-                }) = routing.source(scope)
+                }) = routing.source(deepgram_channel_pair(channel_scope))
                 else {
                     // A multichannel answer that names no channel of this
                     // session's map belongs to no source. It is dropped, never
@@ -9686,10 +9724,13 @@ fn run_deepgram_event_receiver_routed(
                 end,
                 confidence,
                 turn_index,
+                channel_scope,
             } => {
                 // As for a transcript: a turn event with no source is dropped
                 // before it can move the reconnect clock.
-                let Some(DeepgramEventSource { source_id, .. }) = routing.source(scope) else {
+                let Some(DeepgramEventSource { source_id, .. }) =
+                    routing.source(deepgram_channel_pair(channel_scope))
+                else {
                     unrouted_events += 1;
                     continue;
                 };
@@ -9765,8 +9806,6 @@ fn run_deepgram_event_receiver_routed(
                 saved_speech_final = None;
                 log::info!("Deepgram event receiver: disconnected; waiting for reconnect or stop");
             }
-            // Consumed above, before the match: it scopes the next event.
-            DeepgramEvent::ChannelScope { .. } => {}
             DeepgramEvent::Connected => {
                 log::debug!("Deepgram event receiver: connected event received");
             }
@@ -17130,6 +17169,7 @@ mod tests_status {
             start,
             duration: 0.5,
             words: vec![],
+            channel_scope: None,
         };
         let error_after = |events| match run(events) {
             StageStatus::Error { diagnostic } => diagnostic,
@@ -17184,6 +17224,7 @@ mod tests_status {
                 start: 3.0,
                 duration: 0.5,
                 words: vec![],
+                channel_scope: None,
             },
             Event::Error {
                 message: rejected.clone(),

@@ -783,7 +783,9 @@ under Seed `audio-graph-eb6c`). Readers should distinguish four distinct concept
   becomes a lane; when one is offered the session falls back to the mixed
   stream. Each provider answer is routed to the source on the channel it
   names; an answer that names no channel of the map is dropped, never given to
-  another lane. The map is recorded on the session's speech revisions as the
+  another lane. The channel travels inside the transcript or turn event
+  (`channel_scope`), so a lifecycle event such as `Disconnected` cannot come
+  between an answer and its channel. The map is recorded on the session's speech revisions as the
   `channel` label (`ch{i}/{N}:{provenance}`) beside `source_id`, and
   `ChannelMap::from_persisted` rebuilds it from them. Every other provider
   keeps the mixed stream whatever the setting says. Deepgram bills

@@ -45,12 +45,24 @@ struct Lanes {
     provenance: HashMap<String, AudioChannelProvenanceKind>,
     /// Speaking totals per source, in the order the sources were first heard.
     stats: Vec<LaneStats>,
+    /// What each ASR span counts for in `stats`, by ASR span id. A span is
+    /// counted once however many final revisions it has: a later revision
+    /// takes the place of the one before it.
+    contributions: HashMap<String, SpanContribution>,
 }
 
 struct LaneStats {
     source_id: String,
     total_speaking_time: f64,
     segment_count: u32,
+}
+
+/// One ASR span's share of a lane's totals.
+struct SpanContribution {
+    /// Index of the lane in `Lanes::stats`. Lanes are only ever appended.
+    lane: usize,
+    duration: f64,
+    revision_number: u64,
 }
 
 /// What the sources capturing now are, or `None` when the capture manager
@@ -114,7 +126,7 @@ impl SourceAttribution {
                         .into_iter()
                         .map(|(source_id, kind)| (source_id.into(), kind))
                         .collect(),
-                    stats: Vec::new(),
+                    ..Lanes::default()
                 }),
             })),
         }
@@ -147,12 +159,21 @@ impl SourceAttribution {
         Some(speaker)
     }
 
-    /// Counts `segment` towards its lane and returns the lane's totals for the
-    /// speaker list. Call once per final transcript.
+    /// Counts `segment`, the final transcript of ASR span `asr_span_id` at
+    /// `revision_number`, towards its lane and returns the lane's totals for
+    /// the speaker list.
+    ///
+    /// A span counts once. A final that supersedes an earlier final of the
+    /// same span (a provider's own final after an interim was promoted in its
+    /// absence) replaces what that one counted: the lane keeps one segment,
+    /// of the newer revision's length. A revision older than the one counted
+    /// changes nothing, as it changes nothing in the transcript.
     pub(crate) fn record(
         &self,
         speaker: &SourceTopologySpeaker,
         segment: &TranscriptSegment,
+        asr_span_id: &str,
+        revision_number: u64,
     ) -> Option<SpeakerInfo> {
         let inner = self.inner.as_ref()?;
         let mut lanes = inner.lanes.lock().unwrap_or_else(|p| p.into_inner());
@@ -171,12 +192,35 @@ impl SourceAttribution {
                 lanes.stats.len() - 1
             }
         };
-        let lane = &mut lanes.stats[index];
-        let duration = segment.end_time - segment.start_time;
-        if duration.is_finite() && duration > 0.0 {
+        let superseded = lanes
+            .contributions
+            .get(asr_span_id)
+            .is_some_and(|counted| counted.revision_number > revision_number);
+        if !superseded {
+            let duration = segment.end_time - segment.start_time;
+            let duration = if duration.is_finite() && duration > 0.0 {
+                duration
+            } else {
+                0.0
+            };
+            let replaced = lanes.contributions.insert(
+                asr_span_id.to_string(),
+                SpanContribution {
+                    lane: index,
+                    duration,
+                    revision_number,
+                },
+            );
+            if let Some(replaced) = replaced {
+                let lane = &mut lanes.stats[replaced.lane];
+                lane.total_speaking_time = (lane.total_speaking_time - replaced.duration).max(0.0);
+                lane.segment_count = lane.segment_count.saturating_sub(1);
+            }
+            let lane = &mut lanes.stats[index];
             lane.total_speaking_time += duration;
+            lane.segment_count = lane.segment_count.saturating_add(1);
         }
-        lane.segment_count = lane.segment_count.saturating_add(1);
+        let lane = &lanes.stats[index];
         Some(SpeakerInfo {
             id: speaker.speaker_id.clone(),
             label: speaker.speaker_label.clone(),
@@ -310,7 +354,7 @@ mod tests {
         let record = |source: &str, start: f64, end: f64| {
             let mut seg = segment(source, start, end);
             let speaker = attribution.attribute(&mut seg).unwrap();
-            attribution.record(&speaker, &seg).unwrap()
+            attribution.record(&speaker, &seg, &seg.id, 1).unwrap()
         };
         let zoom = record("zoom", 0.0, 2.0);
         let mic = record("mic", 0.5, 1.5);
@@ -328,6 +372,58 @@ mod tests {
         let inactive = SourceAttribution::default();
         let mut seg = segment("mic", 0.0, 1.0);
         let speaker = attribution.attribute(&mut seg).unwrap();
-        assert!(inactive.record(&speaker, &seg).is_none());
+        assert!(inactive.record(&speaker, &seg, &seg.id, 1).is_none());
+    }
+
+    /// CodeRabbit speech/mod.rs:2974. Deepgram's interim is promoted to a
+    /// final when its own final has not come, and that final can still come:
+    /// two finals of one ASR span, the second superseding the first. The
+    /// transcript keeps one row for the span, and the lane one segment.
+    #[test]
+    fn a_final_that_supersedes_a_promoted_interim_replaces_what_it_counted() {
+        let attribution =
+            SourceAttribution::with_sources([("mic", Physical), ("zoom", AppProcessDerived)]);
+        let record = |source: &str, span: &str, revision: u64, start: f64, end: f64| {
+            let mut seg = segment(source, start, end);
+            let speaker = attribution.attribute(&mut seg).unwrap();
+            let info = attribution.record(&speaker, &seg, span, revision).unwrap();
+            (info.segment_count, info.total_speaking_time)
+        };
+
+        // The promoted interim covers one second; revision 2 of its span.
+        assert_eq!(record("mic", "deepgram:mic:0", 2, 0.0, 1.0), (1, 1.0));
+        // Another span of the lane, and one of the other lane.
+        assert_eq!(record("mic", "deepgram:mic:2000", 1, 2.0, 2.5), (2, 1.5));
+        assert_eq!(record("zoom", "deepgram:zoom:0", 1, 0.0, 4.0), (1, 4.0));
+        // The provider's own final of the first span, a little longer: still
+        // two segments, and the final's 1.5 s in place of the interim's 1 s.
+        assert_eq!(record("mic", "deepgram:mic:0", 3, 0.0, 1.5), (2, 2.0));
+        // The same revision again (a retried publication) counts nothing more.
+        assert_eq!(record("mic", "deepgram:mic:0", 3, 0.0, 1.5), (2, 2.0));
+        // A revision older than the one counted is not the span's transcript.
+        assert_eq!(record("mic", "deepgram:mic:0", 2, 0.0, 9.0), (2, 2.0));
+        // The other lane was never touched.
+        assert_eq!(record("zoom", "deepgram:zoom:4000", 1, 4.0, 5.0), (2, 5.0));
+    }
+
+    #[test]
+    fn a_span_that_moves_lanes_takes_its_count_with_it() {
+        let attribution =
+            SourceAttribution::with_sources([("mic", Physical), ("zoom", AppProcessDerived)]);
+        let record = |source: &str, revision: u64, end: f64| {
+            let mut seg = segment(source, 0.0, end);
+            let speaker = attribution.attribute(&mut seg).unwrap();
+            let info = attribution
+                .record(&speaker, &seg, "span", revision)
+                .unwrap();
+            (info.segment_count, info.total_speaking_time)
+        };
+        assert_eq!(record("mic", 1, 1.0), (1, 1.0));
+        assert_eq!(record("zoom", 2, 2.0), (1, 2.0));
+        // Nothing of the span is left on the lane it was first counted on.
+        let mut other = segment("mic", 5.0, 5.5);
+        let speaker = attribution.attribute(&mut other).unwrap();
+        let mic = attribution.record(&speaker, &other, "other", 1).unwrap();
+        assert_eq!((mic.segment_count, mic.total_speaking_time), (1, 0.5));
     }
 }

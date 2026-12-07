@@ -40,12 +40,11 @@
   ],
   "expected_events": [
     {
-      "type": "channel_scope",
-      "channel_index": 1,
-      "channel_count": 2
-    },
-    {
       "type": "transcript",
+      "channel_scope": {
+        "channel_index": 1,
+        "channel_count": 2
+      },
       "text": "we should ship",
       "confidence": 0.5,
       "is_final": false,
@@ -77,12 +76,11 @@
       ]
     },
     {
-      "type": "channel_scope",
-      "channel_index": 0,
-      "channel_count": 2
-    },
-    {
       "type": "transcript",
+      "channel_scope": {
+        "channel_index": 0,
+        "channel_count": 2
+      },
       "text": "i agree with that",
       "confidence": 0.5,
       "is_final": true,
@@ -121,12 +119,11 @@
       ]
     },
     {
-      "type": "channel_scope",
-      "channel_index": 0,
-      "channel_count": 2
-    },
-    {
       "type": "turn",
+      "channel_scope": {
+        "channel_index": 0,
+        "channel_count": 2
+      },
       "kind": "speech_final",
       "text": "i agree with that",
       "start": 0.4,
@@ -135,12 +132,11 @@
       "turn_index": null
     },
     {
-      "type": "channel_scope",
-      "channel_index": 1,
-      "channel_count": 2
-    },
-    {
       "type": "transcript",
+      "channel_scope": {
+        "channel_index": 1,
+        "channel_count": 2
+      },
       "text": "we should ship on friday",
       "confidence": 0.5,
       "is_final": true,
@@ -186,12 +182,11 @@
       ]
     },
     {
-      "type": "channel_scope",
-      "channel_index": 1,
-      "channel_count": 2
-    },
-    {
       "type": "turn",
+      "channel_scope": {
+        "channel_index": 1,
+        "channel_count": 2
+      },
       "kind": "speech_final",
       "text": "we should ship on friday",
       "start": 0.0,
@@ -200,12 +195,11 @@
       "turn_index": null
     },
     {
-      "type": "channel_scope",
-      "channel_index": 0,
-      "channel_count": 2
-    },
-    {
       "type": "turn",
+      "channel_scope": {
+        "channel_index": 0,
+        "channel_count": 2
+      },
       "kind": "utterance_end",
       "text": null,
       "start": null,
@@ -214,12 +208,11 @@
       "turn_index": null
     },
     {
-      "type": "channel_scope",
-      "channel_index": 1,
-      "channel_count": 2
-    },
-    {
       "type": "turn",
+      "channel_scope": {
+        "channel_index": 1,
+        "channel_count": 2
+      },
       "kind": "speech_started",
       "text": null,
       "start": 2.6,

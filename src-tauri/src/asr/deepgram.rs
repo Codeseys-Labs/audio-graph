@@ -71,6 +71,9 @@ pub enum DeepgramEvent {
         start: f64,
         duration: f64,
         words: Vec<DeepgramWord>,
+        /// The channel this result is about; `None` for single-channel audio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_scope: Option<ChannelScope>,
     },
     /// The session ended with a terminal diagnostic.
     #[serde(rename = "error")]
@@ -113,24 +116,30 @@ pub enum DeepgramEvent {
         end: Option<f64>,
         confidence: Option<f32>,
         turn_index: Option<u64>,
+        /// The channel this turn signal is about; `None` for single-channel
+        /// audio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_scope: Option<ChannelScope>,
     },
-    /// The channel the next event belongs to (#703).
-    ///
-    /// A multichannel session (`multichannel=true`) answers each channel in
-    /// messages of its own, and says which in `channel_index: [index, count]`
-    /// (`channel: [index, count]` on `UtteranceEnd` and `SpeechStarted`). This
-    /// marker is sent immediately before every [`Self::Transcript`] and
-    /// [`Self::Turn`] of such a message and scopes that one event only: an
-    /// event with no marker in front of it names no channel. Never sent for a
-    /// message of single-channel audio (`count` 1), so a mono session's events
-    /// are what they always were.
-    #[serde(rename = "channel_scope")]
-    ChannelScope {
-        /// Zero-based channel of the interleaved audio.
-        channel_index: u16,
-        /// How many channels the provider says the audio has.
-        channel_count: u16,
-    },
+}
+
+/// The channel a [`DeepgramEvent::Transcript`] or [`DeepgramEvent::Turn`] is
+/// about (#703).
+///
+/// A multichannel session (`multichannel=true`) answers each channel in
+/// messages of its own, and says which in `channel_index: [index, count]`
+/// (`channel: [index, count]` on `UtteranceEnd` and `SpeechStarted`). The
+/// scope travels inside the event it scopes, never as a message of its own:
+/// the event channel has other senders (`disconnect()`'s fallback
+/// `Disconnected`), and nothing they send can come between an answer and its
+/// channel. An event of single-channel audio (`count` 1) carries none, so a
+/// mono session's events are what they always were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelScope {
+    /// Zero-based channel of the interleaved audio.
+    pub channel_index: u16,
+    /// How many channels the provider says the audio has.
+    pub channel_count: u16,
 }
 
 /// The most channels Deepgram transcribes apart in one multichannel request
@@ -1988,7 +1997,6 @@ fn process_server_message_with_acceptance(
 
                 // Only emit if there's actual transcript text
                 if !transcript_text.is_empty() {
-                    send_channel_scope(tx, scope);
                     let _ = tx.send(DeepgramEvent::Transcript {
                         text: transcript_text.clone(),
                         confidence,
@@ -1997,11 +2005,11 @@ fn process_server_message_with_acceptance(
                         start,
                         duration,
                         words,
+                        channel_scope: scope,
                     });
                 }
 
                 if speech_final {
-                    send_channel_scope(tx, scope);
                     let _ = tx.send(DeepgramEvent::Turn {
                         kind: DeepgramTurnKind::SpeechFinal,
                         text: (!transcript_text.is_empty()).then_some(transcript_text),
@@ -2012,6 +2020,7 @@ fn process_server_message_with_acceptance(
                             .get("turn_index")
                             .and_then(|v| v.as_u64())
                             .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                        channel_scope: scope,
                     });
                 }
             }
@@ -2043,7 +2052,6 @@ fn process_server_message_with_acceptance(
                 log::debug!("Deepgram: ignoring UtteranceEnd with last_word_end=-1");
                 return None;
             }
-            send_channel_scope(tx, channel_scope(parsed.get("channel")));
             let _ = tx.send(DeepgramEvent::Turn {
                 kind: DeepgramTurnKind::UtteranceEnd,
                 text: None,
@@ -2054,6 +2062,7 @@ fn process_server_message_with_acceptance(
                     .get("turn_index")
                     .and_then(|v| v.as_u64())
                     .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                channel_scope: channel_scope(parsed.get("channel")),
             });
         }
         "SpeechStarted" => {
@@ -2061,7 +2070,6 @@ fn process_server_message_with_acceptance(
                 .get("timestamp")
                 .and_then(|v| v.as_f64())
                 .or_else(|| parsed.get("start").and_then(|v| v.as_f64()));
-            send_channel_scope(tx, channel_scope(parsed.get("channel")));
             let _ = tx.send(DeepgramEvent::Turn {
                 kind: DeepgramTurnKind::SpeechStarted,
                 text: None,
@@ -2072,6 +2080,7 @@ fn process_server_message_with_acceptance(
                     .get("turn_index")
                     .and_then(|v| v.as_u64())
                     .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                channel_scope: channel_scope(parsed.get("channel")),
             });
         }
         _ => {
@@ -2084,24 +2093,17 @@ fn process_server_message_with_acceptance(
 /// Reads Deepgram's `[index, count]` channel pair. `None` for single-channel
 /// audio (`count` 1) and for anything that is not a channel of the stream it
 /// names: a pair that does not place the message is not a channel.
-fn channel_scope(pair: Option<&Value>) -> Option<(u16, u16)> {
+fn channel_scope(pair: Option<&Value>) -> Option<ChannelScope> {
     let pair = pair?.as_array()?;
     let [index, count] = pair.as_slice() else {
         return None;
     };
-    let index = u16::try_from(index.as_u64()?).ok()?;
-    let count = u16::try_from(count.as_u64()?).ok()?;
-    (count > 1 && index < count).then_some((index, count))
-}
-
-/// Sends the [`DeepgramEvent::ChannelScope`] of the event sent next.
-fn send_channel_scope(tx: &crossbeam_channel::Sender<DeepgramEvent>, scope: Option<(u16, u16)>) {
-    if let Some((channel_index, channel_count)) = scope {
-        let _ = tx.send(DeepgramEvent::ChannelScope {
-            channel_index,
-            channel_count,
-        });
-    }
+    let channel_index = u16::try_from(index.as_u64()?).ok()?;
+    let channel_count = u16::try_from(count.as_u64()?).ok()?;
+    (channel_count > 1 && channel_index < channel_count).then_some(ChannelScope {
+        channel_index,
+        channel_count,
+    })
 }
 
 fn looks_like_deepgram_error_object(parsed: &Value) -> bool {
@@ -2183,6 +2185,8 @@ fn emit_simple_deepgram_turn(
         end,
         confidence,
         turn_index,
+        // Flux is not a multichannel endpoint: its turns name no channel.
+        channel_scope: None,
     });
 }
 
@@ -3099,7 +3103,9 @@ mod tests {
 
     #[test]
     fn a_channel_pair_scopes_only_a_channel_of_multichannel_audio() {
-        let scope = |pair: Value| channel_scope(Some(&pair));
+        let scope = |pair: Value| {
+            channel_scope(Some(&pair)).map(|scope| (scope.channel_index, scope.channel_count))
+        };
         assert_eq!(scope(serde_json::json!([0, 2])), Some((0, 2)));
         assert_eq!(scope(serde_json::json!([1, 2])), Some((1, 2)));
         assert_eq!(scope(serde_json::json!([19, 20])), Some((19, 20)));
@@ -3144,36 +3150,33 @@ mod tests {
 
         let events: Vec<DeepgramEvent> = rx.try_iter().collect();
         let mut scoped = Vec::new();
-        let mut scope = None;
+        let channel = |scope: &Option<ChannelScope>, what: &str| {
+            let scope = scope.unwrap_or_else(|| panic!("scoped {what}"));
+            assert_eq!(scope.channel_count, 2);
+            scope.channel_index
+        };
         for event in &events {
             match event {
-                DeepgramEvent::ChannelScope {
-                    channel_index,
-                    channel_count,
+                DeepgramEvent::Transcript {
+                    text,
+                    start,
+                    channel_scope,
+                    ..
                 } => {
-                    assert_eq!(scope, None, "a marker scopes one event");
-                    assert_eq!(*channel_count, 2);
-                    scope = Some(*channel_index);
+                    scoped.push((channel(channel_scope, "transcript"), text.clone(), *start));
                 }
-                DeepgramEvent::Transcript { text, start, .. } => {
-                    scoped.push((
-                        scope.take().expect("scoped transcript"),
-                        text.clone(),
-                        *start,
-                    ));
-                }
-                DeepgramEvent::Turn { kind, text, .. } => {
+                DeepgramEvent::Turn {
+                    kind,
+                    text,
+                    channel_scope,
+                    ..
+                } => {
                     assert!(matches!(kind, DeepgramTurnKind::SpeechFinal));
-                    scoped.push((
-                        scope.take().expect("scoped turn"),
-                        text.clone().unwrap(),
-                        -1.0,
-                    ));
+                    scoped.push((channel(channel_scope, "turn"), text.clone().unwrap(), -1.0));
                 }
                 other => panic!("unexpected event {other:?}"),
             }
         }
-        assert_eq!(scope, None);
         assert_eq!(
             scoped,
             vec![
@@ -3201,36 +3204,81 @@ mod tests {
             r#"{"type":"UtteranceEnd","channel":[0,2],"last_word_end":-1}"#,
             &tx,
         );
+        // One event per message: the channel is in the turn, not ahead of it.
         let events: Vec<DeepgramEvent> = rx.try_iter().collect();
-        assert_eq!(events.len(), 4, "{events:?}");
+        assert_eq!(events.len(), 2, "{events:?}");
         assert!(matches!(
             events[0],
-            DeepgramEvent::ChannelScope {
-                channel_index: 1,
-                channel_count: 2
+            DeepgramEvent::Turn {
+                kind: DeepgramTurnKind::UtteranceEnd,
+                channel_scope: Some(ChannelScope {
+                    channel_index: 1,
+                    channel_count: 2
+                }),
+                ..
             }
         ));
         assert!(matches!(
             events[1],
             DeepgramEvent::Turn {
-                kind: DeepgramTurnKind::UtteranceEnd,
-                ..
-            }
-        ));
-        assert!(matches!(
-            events[2],
-            DeepgramEvent::ChannelScope {
-                channel_index: 0,
-                channel_count: 2
-            }
-        ));
-        assert!(matches!(
-            events[3],
-            DeepgramEvent::Turn {
                 kind: DeepgramTurnKind::SpeechStarted,
+                channel_scope: Some(ChannelScope {
+                    channel_index: 0,
+                    channel_count: 2
+                }),
                 ..
             }
         ));
+    }
+
+    /// CodeRabbit speech/mod.rs:9273. The event channel has a second sender:
+    /// `disconnect()` emits its fallback `Disconnected` from the caller's
+    /// thread when the session task has not finished in time. Whatever that
+    /// sender interleaves, an answer and its channel are one message, so the
+    /// channel cannot be parted from the answer it scopes.
+    #[test]
+    fn a_lifecycle_event_from_another_sender_cannot_part_an_answer_from_its_channel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let lifecycle = tx.clone();
+        let result = serde_json::json!({
+            "type": "Results",
+            "channel_index": [1, 2],
+            "is_final": true,
+            "speech_final": true,
+            "start": 0.0,
+            "duration": 1.0,
+            "channel": {"alternatives": [{
+                "transcript": "remote", "confidence": 0.9, "words": []
+            }]}
+        })
+        .to_string();
+        // The fallback fires before, between and after the session's messages.
+        lifecycle.send(DeepgramEvent::Disconnected).unwrap();
+        handle_server_message(&result, &tx);
+        lifecycle.send(DeepgramEvent::Disconnected).unwrap();
+        handle_server_message(
+            r#"{"type":"UtteranceEnd","channel":[1,2],"last_word_end":1.0}"#,
+            &tx,
+        );
+
+        let events: Vec<DeepgramEvent> = rx.try_iter().collect();
+        // No message is only a channel: nothing but the answers and the
+        // lifecycle events is on the wire.
+        assert_eq!(events.len(), 5, "{events:?}");
+        let scopes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                DeepgramEvent::Transcript { channel_scope, .. }
+                | DeepgramEvent::Turn { channel_scope, .. } => Some(*channel_scope),
+                DeepgramEvent::Disconnected => None,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let remote = Some(ChannelScope {
+            channel_index: 1,
+            channel_count: 2,
+        });
+        assert_eq!(scopes, [remote, remote, remote]);
     }
 
     #[test]
@@ -3252,11 +3300,17 @@ mod tests {
         );
         let events: Vec<DeepgramEvent> = rx.try_iter().collect();
         assert_eq!(events.len(), 4, "{events:?}");
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event, DeepgramEvent::ChannelScope { .. }))
-        );
+        for event in &events {
+            let (DeepgramEvent::Transcript { channel_scope, .. }
+            | DeepgramEvent::Turn { channel_scope, .. }) = event
+            else {
+                panic!("unexpected event {event:?}");
+            };
+            assert_eq!(*channel_scope, None);
+        }
+        // And they serialize as they always did: no `channel_scope` key.
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(!serialized.contains("channel_scope"), "{serialized}");
     }
 
     #[test]
@@ -3928,6 +3982,7 @@ mod tests {
                     confidence: 0.95,
                     speaker: Some(0),
                 }],
+                channel_scope: None,
             },
             DeepgramEvent::Error {
                 message: websocket_diagnostic(Code::Internal),
@@ -3947,6 +4002,7 @@ mod tests {
                 end: Some(1.0),
                 confidence: Some(0.9),
                 turn_index: Some(1),
+                channel_scope: None,
             },
         ];
 

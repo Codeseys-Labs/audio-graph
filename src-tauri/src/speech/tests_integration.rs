@@ -581,6 +581,7 @@ fn deepgram_event_receiver_survives_an_idle_tick_and_exits_only_on_channel_close
             start,
             duration: 0.5,
             words: Vec::new(),
+            channel_scope: None,
         };
 
     event_tx
@@ -906,6 +907,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
                 punctuated_word("hello", "Hello", 10.0, 10.5, 0),
                 punctuated_word("world", "world.", 10.5, 11.0, 1),
             ],
+            channel_scope: None,
         })
         .expect("send punctuated multi-speaker final");
 
@@ -947,6 +949,7 @@ fn deepgram_multi_speaker_final_splits_into_per_run_segments() {
                 punctuated_word("hello", "hello", 20.0, 20.0002, 0),
                 punctuated_word("world", "world", 20.0004, 20.01, 1),
             ],
+            channel_scope: None,
         })
         .expect("send millisecond-tied multi-speaker final");
 
@@ -1817,6 +1820,7 @@ fn interim_event(
         start,
         duration,
         words: Vec::new(),
+        channel_scope: None,
     }
 }
 
@@ -1834,6 +1838,7 @@ fn final_event(
         start,
         duration,
         words: Vec::new(),
+        channel_scope: None,
     }
 }
 
@@ -2113,6 +2118,7 @@ fn deepgram_multi_speaker_interim_promotion_splits_into_per_run_segments() {
         start: 1.0,
         duration: 1.5,
         words: vec![word("hello", 1.0, 1.5, 0), word("world", 1.5, 2.5, 1)],
+        channel_scope: None,
     });
 
     harness.disconnect_and_join();
@@ -2195,6 +2201,7 @@ fn deepgram_promoted_interim_speaker_consumes_shared_speaker_cap() {
         start: 0.0,
         duration: 0.5,
         words: vec![word("hi", 0)],
+        channel_scope: None,
     });
     harness.send(crate::asr::deepgram::DeepgramEvent::Transcript {
         text: "second speaker".to_string(),
@@ -2204,6 +2211,7 @@ fn deepgram_promoted_interim_speaker_consumes_shared_speaker_cap() {
         start: 2.0,
         duration: 0.5,
         words: vec![word("yo", 1)],
+        channel_scope: None,
     });
 
     harness.disconnect_and_join();
@@ -2391,6 +2399,7 @@ fn deepgram_past_range_promotion_claims_speaker_slot_before_triggering_final() {
         start: 0.0,
         duration: 1.0,
         words: vec![word("pending", 7)],
+        channel_scope: None,
     });
     // A final for a LATER span, whose own raw speaker id (0) has never
     // appeared before in this session. Past-range promotion of the pending
@@ -2403,6 +2412,7 @@ fn deepgram_past_range_promotion_claims_speaker_slot_before_triggering_final() {
         start: 5.0,
         duration: 1.0,
         words: vec![word("triggering", 0)],
+        channel_scope: None,
     });
 
     harness.wait_for_buffer_len("promotion of the pending span plus the triggering final", 2);
@@ -2469,6 +2479,7 @@ fn deepgram_final_clears_pending_before_it_can_corrupt_speaker_cap() {
         start: 0.0,
         duration: 1.0,
         words: vec![word("a", 7)],
+        channel_scope: None,
     });
     harness.send(crate::asr::deepgram::DeepgramEvent::Transcript {
         text: "a final".to_string(),
@@ -2478,6 +2489,7 @@ fn deepgram_final_clears_pending_before_it_can_corrupt_speaker_cap() {
         start: 0.0,
         duration: 1.0,
         words: vec![word("a", 0)],
+        channel_scope: None,
     });
     harness.wait_for_buffer_len("A's own final lands", 1);
 
@@ -2491,6 +2503,7 @@ fn deepgram_final_clears_pending_before_it_can_corrupt_speaker_cap() {
         start: 3.0,
         duration: 1.0,
         words: vec![word("c", 9)],
+        channel_scope: None,
     });
 
     harness.disconnect_and_join();
@@ -2561,6 +2574,7 @@ fn deepgram_final_after_writer_cleared_reaches_ledger_but_is_counted_as_display_
         start: 0.0,
         duration: 1.0,
         words: vec![word("first", 0)],
+        channel_scope: None,
     });
     harness.wait_for_buffer_len("first final lands", 1);
 
@@ -2590,6 +2604,7 @@ fn deepgram_final_after_writer_cleared_reaches_ledger_but_is_counted_as_display_
         start: 2.0,
         duration: 1.0,
         words: vec![word("second", 0)],
+        channel_scope: None,
     });
     harness.wait_for_buffer_len("second final lands", 2);
 

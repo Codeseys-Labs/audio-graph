@@ -407,9 +407,14 @@ source (`diarization/bus.rs`):
   id `source_topology:{source}:{start_ms}-{end_ms}:{asr_span_id}`: the
   transcript's own ASR span id is part of it, so two transcripts of one source
   that round to the same millisecond are two spans, and attributing the same
-  transcript again is the same span. A Deepgram interim carries the same lane
-  attribution in place of its `deepgram-N` speaker, but emits no span and
-  counts towards no speaking total. A microphone is the local
+  transcript again is the same span. Soniox's revisions are committed in
+  groups (`ProviderReceipts::submit`) and never reach the shared tail; they
+  are attributed on that path, ahead of the commit, the same way. A Deepgram
+  or Soniox interim carries the same lane attribution in place of the
+  provider's speaker, but emits no span and counts towards no speaking total.
+  A lane's speaking total counts each ASR span once: a final that supersedes
+  an earlier final of its span (Deepgram's own final after its interim was
+  promoted) replaces what that one counted. A microphone is the local
   input; app audio and meeting lanes are remote; a `Mixed` or `Unknown` source
   is labelled as mixed or unverified audio and never as one person.
 - **Admitted with ASR.** When a session will run lanes, `start_transcribe`

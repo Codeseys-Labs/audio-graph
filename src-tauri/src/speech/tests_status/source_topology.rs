@@ -4,10 +4,11 @@
 use super::super::{
     AsrRevisionMeta, ChannelSpeakerScope, DeepgramSourceRouting, SourceAttribution,
     SourceChannelRefusal, diarize_utterance, emit_transcript_and_extract_with_meta,
-    run_deepgram_event_receiver_routed, shared_to_transcript_context, source_mapped_channel_map,
+    run_deepgram_event_receiver_routed, run_soniox_event_receiver, shared_to_transcript_context,
+    source_mapped_channel_map,
 };
 use super::*;
-use crate::asr::deepgram::{DeepgramEvent, DeepgramWord};
+use crate::asr::deepgram::{ChannelScope, DeepgramEvent, DeepgramWord};
 use crate::audio::multichannel_mux::{ChannelMap, ChannelMapError, SourceLane};
 use crate::diarization::source_topology::SOURCE_TOPOLOGY_PROVIDER;
 use crate::diarization::{DiarizationConfig, DiarizationInput, DiarizationWorker};
@@ -657,14 +658,23 @@ fn result(
             confidence: 0.9,
             speaker,
         }],
+        channel_scope: None,
     }
 }
 
-fn channel_scope(channel_index: u16, channel_count: u16) -> DeepgramEvent {
-    DeepgramEvent::ChannelScope {
+/// `event` as the provider answers it for one channel of a multichannel
+/// stream: the channel travels inside the transcript or turn.
+fn on_channel(channel_index: u16, channel_count: u16, mut event: DeepgramEvent) -> DeepgramEvent {
+    let (DeepgramEvent::Transcript { channel_scope, .. }
+    | DeepgramEvent::Turn { channel_scope, .. }) = &mut event
+    else {
+        panic!("only a transcript or a turn names a channel: {event:?}");
+    };
+    *channel_scope = Some(ChannelScope {
         channel_index,
         channel_count,
-    }
+    });
+    event
 }
 
 fn assert_finals_reached_their_sources(
@@ -937,8 +947,356 @@ fn source_only_deepgram_interims_are_attributed_to_their_source_on_both_publish_
             confidence: 0.9,
         };
         let speaker = attribution.attribute(&mut probe).unwrap();
-        let lane = attribution.record(&speaker, &probe).unwrap();
+        let lane = attribution.record(&speaker, &probe, "probe", 1).unwrap();
         assert_eq!((lane.segment_count, lane.total_speaking_time), (2, 2.0));
+    });
+}
+
+/// CodeRabbit speech/mod.rs:2974. Deepgram's interim of a span is promoted to
+/// a final when a later final shows its own has not come, and its own final
+/// can still come afterwards on the same socket. Both are finals of one ASR
+/// span, the second superseding the first: the transcript keeps one row for
+/// the span, and the lane counts it once, at the length of the final that
+/// stands.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn a_final_superseding_a_promoted_deepgram_interim_is_counted_once_on_its_lane() {
+    with_session("deepgram-promoted-superseded", |app, dir| {
+        let attribution = SourceAttribution::with_sources([("mic", Physical)]);
+        let events = [
+            // An interim covering one second, and no final for it yet.
+            result("hello", 0.0, 1.0, false, false, Some(0)),
+            // A final well past it: the interim is promoted in its place.
+            result("later", 5.0, 0.5, true, false, Some(0)),
+            // The first span's own final after all, half a second longer.
+            result("hello there", 0.0, 1.5, true, false, Some(0)),
+        ];
+        let mono = DeepgramSourceRouting::Mono(Arc::new(RwLock::new(Some("mic".into()))));
+        receive_events(app, dir, mono, events, attribution.clone(), false);
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let first_span = events[0].span_id.clone();
+        let revisions: Vec<_> = events
+            .iter()
+            .map(|event| {
+                (
+                    event.span_id == first_span,
+                    event.revision_number,
+                    event.is_final,
+                    event.raw_event_ref.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            revisions,
+            [
+                (true, 1, false, "deepgram.results.interim"),
+                (true, 2, true, "deepgram.results.interim-promoted"),
+                (false, 1, true, "deepgram.results.final"),
+                (true, 3, true, "deepgram.results.final"),
+            ]
+        );
+        // One winning final per span in the transcript.
+        let ledger = app.transcript_ledger.lock().unwrap();
+        assert_eq!(ledger.latest_spans.len(), 2);
+        drop(ledger);
+
+        // And so two segments on the lane, 1.5 s + 0.5 s: not three segments
+        // and 3 s, with the promoted second counted beside its own final. The
+        // next one recorded is the lane's third.
+        let mut probe = TranscriptSegment {
+            id: "probe".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "probe".into(),
+            start_time: 6.0,
+            end_time: 6.5,
+            confidence: 0.9,
+        };
+        let speaker = attribution.attribute(&mut probe).unwrap();
+        let lane = attribution.record(&speaker, &probe, "probe", 1).unwrap();
+        assert_eq!((lane.segment_count, lane.total_speaking_time), (3, 2.5));
+    });
+}
+
+/// CodeRabbit speech/mod.rs:9273. `disconnect()` sends its fallback
+/// `Disconnected` from the caller's thread when the session task has not
+/// finished in time, so it can land anywhere among the session's own events.
+/// The channel is part of each answer, so wherever it lands every answer still
+/// reaches the source on its channel.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn a_disconnected_event_among_multichannel_answers_strips_none_of_its_channel() {
+    let message = |channel: u16, text: &str, start: f64| {
+        serde_json::json!({
+            "type": "Results",
+            "channel_index": [channel, 2],
+            "is_final": true,
+            "speech_final": true,
+            "start": start,
+            "duration": 1.0,
+            "channel": {"alternatives": [{
+                "transcript": text,
+                "confidence": 0.9,
+                "words": [{"word": text, "start": start, "end": start + 1.0, "confidence": 0.9}]
+            }]}
+        })
+        .to_string()
+    };
+    // The adapter's own events, with the fallback sender cutting in ahead of
+    // each answer and between an answer's transcript and its turn.
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let fallback = tx.clone();
+    fallback.send(DeepgramEvent::Disconnected).unwrap();
+    crate::asr::deepgram::handle_server_message(&message(1, "remote", 0.0), &tx);
+    fallback.send(DeepgramEvent::Disconnected).unwrap();
+    crate::asr::deepgram::handle_server_message(&message(0, "local", 2.0), &tx);
+    drop((tx, fallback));
+    let mut events: Vec<DeepgramEvent> = rx.iter().collect();
+    // [Disconnected, transcript, turn, Disconnected, transcript, turn]: once
+    // more between the first answer's transcript and its turn.
+    assert_eq!(events.len(), 6, "{events:?}");
+    events.insert(2, DeepgramEvent::Disconnected);
+
+    with_session("deepgram-multichannel-disconnected", |app, dir| {
+        receive_events(
+            app,
+            dir,
+            DeepgramSourceRouting::Multichannel(two_channel_map()),
+            events,
+            SourceAttribution::default(),
+            false,
+        );
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_final)
+            .map(|event| {
+                (
+                    event.source_id.as_str(),
+                    event.text.as_str(),
+                    event.channel.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            finals,
+            [
+                ("zoom", "remote", Some("ch1/2:app_process_derived")),
+                ("mic", "local", Some("ch0/2:physical")),
+            ]
+        );
+    });
+}
+
+// ── SourceOnly on the grouped receipt path (Soniox, #786) ───────────────
+
+/// A Soniox token group as its adapter hands it over: a revision of `span`
+/// that the provider's own diarization gave to `speaker`.
+fn soniox_revision(
+    span: &str,
+    revision_number: u64,
+    text: &str,
+    (start_time, end_time): (f64, f64),
+    is_final: bool,
+    speaker: &str,
+) -> crate::asr::soniox::SonioxEvent {
+    crate::asr::soniox::SonioxEvent::Revision(crate::asr::soniox::SonioxParsedRevision {
+        payload: events::AsrSpanRevisionPayload {
+            span_id: span.to_string(),
+            provider: "soniox".to_string(),
+            source_id: "mic".to_string(),
+            provider_item_id: Some(span.to_string()),
+            transcript_segment_id: None,
+            speaker_id: Some(speaker.to_string()),
+            speaker_label: None,
+            channel: None,
+            text: text.to_string(),
+            start_time,
+            end_time,
+            confidence: 0.9,
+            is_final,
+            stability: if is_final {
+                events::AsrSpanStability::Final
+            } else {
+                events::AsrSpanStability::Partial
+            },
+            revision_number,
+            supersedes: (revision_number > 1).then(|| format!("{span}@rev{}", revision_number - 1)),
+            turn_id: None,
+            end_of_turn: is_final,
+            raw_event_ref: Some(format!("soniox.tokens[{revision_number}]")),
+            capture_latency_ms: None,
+            asr_latency_ms: None,
+            received_at_ms: 1_000 + revision_number,
+        },
+        language: None,
+        source_language: None,
+        final_audio_proc_ms: None,
+        total_audio_proc_ms: None,
+    })
+}
+
+/// Feeds a Soniox session's revisions to its event receiver, then closes its
+/// channel: an interim and the final of one span, and the final of another
+/// that the provider gave to a second speaker.
+fn receive_soniox_revisions(app: &AppState, dir: &Path, attribution: SourceAttribution) {
+    let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
+    shared.source_attribution = attribution;
+    let config = moonshine_speech_config(dir.to_path_buf());
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for event in [
+        soniox_revision("soniox:mic:1", 1, "hello", (0.0, 0.5), false, "1"),
+        soniox_revision("soniox:mic:1", 2, "hello there", (0.0, 1.0), true, "1"),
+        soniox_revision("soniox:mic:2", 1, "general kenobi", (1.5, 3.0), true, "2"),
+    ] {
+        tx.send(event).unwrap();
+    }
+    drop(tx);
+    run_soniox_event_receiver(rx, Arc::new(AtomicBool::new(true)), shared, config, 4);
+}
+
+/// CodeRabbit speech/mod.rs:5021, #786. Soniox's revisions are committed and
+/// published by `ProviderReceipts::submit`, which never reaches the shared
+/// transcript tail where every other final is attributed. In `SourceOnly` the
+/// interim and the finals leave with their capture source's lane and nothing
+/// of Soniox's speaker, and the speaker spans are the capture topology's.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn source_only_soniox_interims_and_finals_are_attributed_to_their_source() {
+    with_session("soniox-source-only", |app, dir| {
+        let attribution = SourceAttribution::with_sources([("mic", Physical)]);
+        receive_soniox_revisions(app, dir, attribution.clone());
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (
+                    event.span_id.as_str(),
+                    event.revision_number,
+                    event.is_final
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("soniox:mic:1", 1, false),
+                ("soniox:mic:1", 2, true),
+                ("soniox:mic:2", 1, true),
+            ]
+        );
+        // The interim and both finals: the lane, and nothing of the provider.
+        for event in &events {
+            let revision = event.raw_event_ref.as_deref().unwrap_or_default();
+            assert_eq!(event.provider, "soniox", "{revision}");
+            assert_eq!(
+                event.speaker_id.as_deref(),
+                Some("source-topology:6d6963"),
+                "{revision}"
+            );
+            assert_eq!(
+                event.speaker_label.as_deref(),
+                Some("Local input [6d6963]"),
+                "{revision}"
+            );
+            // The provenance the attribution rests on travels with it.
+            assert_eq!(event.channel.as_deref(), Some("physical"), "{revision}");
+        }
+
+        // The transcript rows read the same as the saved revisions.
+        let rows = crate::commands::live_transcript_segments(app, |_| true).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.speaker_id.as_deref(), Some("source-topology:6d6963"));
+            assert_eq!(row.speaker_label.as_deref(), Some("Local input [6d6963]"));
+        }
+
+        // One speaker span per final, on the lane's timeline, from the capture
+        // topology: Soniox's two speakers attributed nothing.
+        let timeline = app.speaker_timeline.lock().unwrap();
+        assert_eq!(timeline.latest_spans.len(), 2);
+        for (span, asr_span_id) in timeline
+            .latest_spans
+            .iter()
+            .zip(["soniox:mic:1", "soniox:mic:2"])
+        {
+            assert_eq!(span.provider, SOURCE_TOPOLOGY_PROVIDER);
+            assert_eq!(span.timeline_id, "mic");
+            assert_eq!(span.speaker_id.as_deref(), Some("source-topology:6d6963"));
+            assert_eq!(span.speaker_label.as_deref(), Some("Local input [6d6963]"));
+            assert_eq!(span.channel.as_deref(), Some("physical"));
+            assert_eq!(span.basis_asr_span_ids, [asr_span_id]);
+        }
+        drop(timeline);
+
+        // The interim finalized nothing: the lane counts the two finals,
+        // 1 s + 1.5 s, and the next one recorded is its third.
+        let mut probe = TranscriptSegment {
+            id: "probe".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "probe".into(),
+            start_time: 4.0,
+            end_time: 4.5,
+            confidence: 0.9,
+        };
+        let speaker = attribution.attribute(&mut probe).unwrap();
+        let lane = attribution.record(&speaker, &probe, "probe", 1).unwrap();
+        assert_eq!((lane.segment_count, lane.total_speaking_time), (3, 3.0));
+    });
+}
+
+/// The control for the test above: in every other mode the grouped path is
+/// what it was. Soniox's own speakers stand, on Soniox's speaker spans, and
+/// no channel label is invented.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn outside_source_only_soniox_revisions_keep_the_providers_speakers() {
+    with_session("soniox-provider-speakers", |app, dir| {
+        receive_soniox_revisions(app, dir, SourceAttribution::default());
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| {
+                    (
+                        event.is_final,
+                        event.speaker_id.as_deref(),
+                        event.speaker_label.as_deref(),
+                        event.channel.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (false, Some("1"), Some("Speaker 1"), None),
+                (true, Some("1"), Some("Speaker 1"), None),
+                (true, Some("2"), Some("Speaker 2"), None),
+            ]
+        );
+
+        let timeline = app.speaker_timeline.lock().unwrap();
+        assert_eq!(
+            timeline
+                .latest_spans
+                .iter()
+                .map(|span| (span.provider.as_str(), span.speaker_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [("soniox", Some("1")), ("soniox", Some("2"))]
+        );
     });
 }
 
@@ -963,24 +1321,21 @@ fn an_unmapped_deepgram_event_does_not_move_the_reconnect_offset() {
             end: Some(end),
             confidence: None,
             turn_index: None,
+            channel_scope: None,
         };
         let events = [
-            channel_scope(0, 2),
-            result("before", 0.0, 1.0, true, false, None),
+            on_channel(0, 2, result("before", 0.0, 1.0, true, false, None)),
             // No channel at all, a result and then a turn event.
             result("stray", 50.0, 10.0, true, false, None),
             turn_ending_at(90.0),
             // A channel of a stream of another width.
-            channel_scope(0, 3),
-            result("wide", 70.0, 5.0, true, false, None),
-            channel_scope(0, 3),
-            turn_ending_at(95.0),
+            on_channel(0, 3, result("wide", 70.0, 5.0, true, false, None)),
+            on_channel(0, 3, turn_ending_at(95.0)),
             // The replacement connection begins two seconds into the capture.
             DeepgramEvent::Reconnected {
                 audio_frames: 32_000,
             },
-            channel_scope(0, 2),
-            result("after", 0.5, 1.0, true, false, None),
+            on_channel(0, 2, result("after", 0.5, 1.0, true, false, None)),
         ];
         receive_events(
             app,
