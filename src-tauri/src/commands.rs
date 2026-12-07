@@ -10,6 +10,9 @@ use crate::note_speakers::{
     NoteDisplay, NoteSpeakerLabels, NoteSpeakerResolveStats, display_note, note_anchors,
     render_note_text, resolve_note_speaker_labels,
 };
+mod local_compute;
+pub use local_compute::LocalComputeStatus;
+pub(crate) use local_compute::hardware_inventory;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -8734,6 +8737,14 @@ pub fn get_model_status(app: tauri::AppHandle) -> AppResult<crate::models::Model
     Ok(crate::models::get_model_status(&app)?)
 }
 
+/// Project local placements and sample memory without starting an inference engine.
+#[tauri::command]
+pub async fn get_local_compute_status(app: tauri::AppHandle) -> AppResult<LocalComputeStatus> {
+    tauri::async_runtime::spawn_blocking(move || local_compute::collect(&app))
+        .await
+        .map_err(|e| format!("Local compute probe task failed: {e}"))?
+}
+
 #[cfg(any(feature = "llm-llama", test))]
 fn begin_explicit_llm_load<T>(slot: &Mutex<Option<T>>, generation: &AtomicU64) -> AppResult<u64> {
     let _guard = slot.lock().map_err(|e| e.to_string())?;
@@ -14487,10 +14498,8 @@ fn local_runtime_probe_outcome(
         "diarization.clustering" => {
             #[cfg(feature = "diarization-clustering")]
             {
-                let segmentation_model = models_dir
-                    .join(crate::models::DIAR_SEG_PYANNOTE_DIR)
-                    .join(crate::models::DIAR_SEG_PYANNOTE_FILE);
-                let embedding_model = models_dir.join(crate::models::DIAR_EMB_TITANET_FILENAME);
+                let (segmentation_model, embedding_model) =
+                    crate::diarization::clustering::managed_model_paths(models_dir);
                 let model_id = diarization_clustering_runtime_model_id();
 
                 if diarization_clustering_runtime_file_preflight(

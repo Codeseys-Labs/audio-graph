@@ -15,8 +15,11 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub fn open(index: u32) -> Option<Self> {
+    pub fn open(index: u32, id: Option<&str>) -> Option<Self> {
         let metal = metal::Device::all().into_iter().nth(index as usize)?;
+        if id.is_some_and(|id| id != format!("{:016x}", metal.registry_id())) {
+            return None;
+        }
         // SAFETY: vm_kernel_page_size is initialized by libSystem before main and matches
         // the kernel page unit used by host_statistics64 even under Rosetta translation.
         let page_size = u64::try_from(unsafe { vm_kernel_page_size }).ok()?;

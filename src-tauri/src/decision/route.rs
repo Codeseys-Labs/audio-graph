@@ -237,21 +237,32 @@ pub struct ModelPin {
     pub precision: String,
 }
 impl DecisionRoute {
+    pub(crate) fn compiled_backends(
+        &self,
+    ) -> &'static [audio_graph_local_compute::BackendCapability<'static>] {
+        use crate::settings::compute;
+        match self.engine {
+            EngineKind::NativeLaya if cfg!(feature = "decision-laya") => compute::ORT,
+            EngineKind::NativeD3 if cfg!(feature = "decision-d3") => compute::CANDLE,
+            _ => &[],
+        }
+    }
+
     fn compute_profile(
         &self,
         settings: &crate::settings::LocalComputeSettings,
     ) -> audio_graph_local_compute::ExecutionProfile {
         use crate::settings::compute;
-        let backends = match self.engine {
-            EngineKind::NativeLaya if cfg!(feature = "decision-laya") => compute::ORT,
-            EngineKind::NativeD3 if cfg!(feature = "decision-d3") => compute::CANDLE,
-            _ => &[],
-        };
         let mut profile = compute::profile(
             settings,
             audio_graph_local_compute::WorkloadKind::Decision,
-            backends,
+            self.compiled_backends(),
         );
+        self.set_precision(&mut profile);
+        profile
+    }
+
+    pub(crate) fn set_precision(&self, profile: &mut audio_graph_local_compute::ExecutionProfile) {
         use audio_graph_local_compute::ComputePrecision;
         profile.precision = ComputePrecision::Fp32;
         #[cfg(feature = "decision-d3")]
@@ -264,7 +275,6 @@ impl DecisionRoute {
         {
             profile.precision = ComputePrecision::Bf16;
         }
-        profile
     }
     fn pin(
         &self,

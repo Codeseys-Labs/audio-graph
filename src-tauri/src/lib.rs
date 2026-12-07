@@ -648,6 +648,10 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
             }
         })
         .setup(move |app| {
+            let app_version = app.package_info().version.to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                commands::hardware_inventory(&app_version)
+            });
             if let Some(profile) = profile {
                 for window in &profile_windows {
                     let builder = tauri::WebviewWindowBuilder::from_config(app, window)?;
@@ -821,6 +825,7 @@ pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) ->
         commands::list_available_models,
         commands::download_model_cmd,
         commands::get_model_status,
+        commands::get_local_compute_status,
         commands::load_llm_model,
         commands::configure_api_endpoint,
         commands::load_settings_cmd,

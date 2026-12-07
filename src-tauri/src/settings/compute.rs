@@ -47,8 +47,31 @@ pub(crate) const CANDLE: &[BackendCapability<'static>] = &[
     BackendCapability::default_adapter(audio_graph_local_compute::ComputeBackend::Metal),
 ];
 
+pub(crate) const GGML: &[BackendCapability<'static>] = &[
+    #[cfg(target_os = "macos")]
+    BackendCapability::default_adapter(audio_graph_local_compute::ComputeBackend::Metal),
+    #[cfg(feature = "gpu-vulkan")]
+    BackendCapability::default_adapter(audio_graph_local_compute::ComputeBackend::Vulkan),
+    #[cfg(feature = "gpu-cuda")]
+    BackendCapability::default_adapter(audio_graph_local_compute::ComputeBackend::Cuda),
+];
+
+/// Shared preference order for ggml backends so runtime selection agrees with the doctor
+/// even when native ggml device enumeration lists CUDA before Vulkan.
+#[cfg(any(feature = "llm-llama", feature = "asr-whisper", test))]
+fn ggml_backend_rank(backend: audio_graph_local_compute::ComputeBackend) -> usize {
+    use audio_graph_local_compute::ComputeBackend;
+    match backend {
+        ComputeBackend::Metal => 0,
+        ComputeBackend::Vulkan => 1,
+        ComputeBackend::Cuda => 2,
+        _ => usize::MAX,
+    }
+}
+
 /// Native ggml indices differ between Whisper (GPU-only ordinals) and llama
-/// (all registered devices). Keep the index from the binding that will use it.
+/// (all registered devices). Keep the index from the binding that will use it,
+/// and order candidates by [`ggml_backend_rank`] so runtime and doctor agree.
 #[cfg(any(feature = "llm-llama", feature = "asr-whisper"))]
 pub(crate) fn ggml_profile(
     settings: &LocalComputeSettings,
@@ -56,8 +79,7 @@ pub(crate) fn ggml_profile(
     devices: impl IntoIterator<Item = (usize, String)>,
 ) -> (ExecutionProfile, Option<usize>) {
     use audio_graph_local_compute::ComputeBackend;
-    let mut capabilities: Vec<BackendCapability> = Vec::new();
-    let mut indices = Vec::new();
+    let mut entries: Vec<(BackendCapability<'static>, usize)> = Vec::new();
     for (index, name) in devices {
         let backend = if cfg!(feature = "gpu-cuda") && name.eq_ignore_ascii_case("cuda") {
             ComputeBackend::Cuda
@@ -68,23 +90,28 @@ pub(crate) fn ggml_profile(
         } else {
             continue;
         };
-        let adapter_index = capabilities.iter().filter(|c| c.backend == backend).count() as u32;
-        capabilities.push(BackendCapability {
-            backend,
-            adapter_index,
-            adapter_id: None,
-            memory_bytes: None,
-        });
-        indices.push(index);
+        let adapter_index = entries.iter().filter(|(c, _)| c.backend == backend).count() as u32;
+        entries.push((
+            BackendCapability {
+                backend,
+                adapter_index,
+                adapter_id: None,
+                memory_bytes: None,
+            },
+            index,
+        ));
     }
+    entries.sort_by_key(|(cap, _)| ggml_backend_rank(cap.backend));
+    let capabilities: Vec<BackendCapability<'static>> =
+        entries.iter().map(|(cap, _)| *cap).collect();
     let profile = profile(settings, workload, &capabilities);
-    let index = capabilities
+    let index = entries
         .iter()
-        .position(|c| {
+        .find(|(c, _)| {
             c.backend == profile.resolved_backend
                 && settings.adapter_index.is_none_or(|i| i == c.adapter_index)
         })
-        .map(|i| indices[i]);
+        .map(|(_, idx)| *idx);
     log_placement(&profile);
     (profile, index)
 }
@@ -118,5 +145,18 @@ mod tests {
                 .unwrap()
                 .contains("configured VRAM limit is zero")
         );
+    }
+
+    #[test]
+    fn ggml_backend_rank_matches_doctor_order() {
+        assert!(
+            ggml_backend_rank(ComputeBackend::Metal) < ggml_backend_rank(ComputeBackend::Vulkan)
+        );
+        assert!(
+            ggml_backend_rank(ComputeBackend::Vulkan) < ggml_backend_rank(ComputeBackend::Cuda)
+        );
+        for pair in GGML.windows(2) {
+            assert!(ggml_backend_rank(pair[0].backend) < ggml_backend_rank(pair[1].backend));
+        }
     }
 }
