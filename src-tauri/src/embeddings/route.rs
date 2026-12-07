@@ -52,10 +52,24 @@ pub enum EmbeddingScope {
 
 /// Internal opt-in route admission. No product caller or IPC surface exists;
 /// product enablement must additionally pass ADR-0033 before wiring one.
+///
+/// A resolved route is a name that passed admission once. It holds no privacy
+/// mode and no scope: both are checked again on every dispatch, in
+/// [`ResolvedEmbeddingRoute::authorize`].
 #[derive(Debug)]
 pub struct ResolvedEmbeddingRoute {
     route: &'static EmbeddingRoute,
-    privacy: PrivacyMode,
+}
+
+/// Whether `route` may carry content of `scope` while the session is in
+/// `privacy` mode. User World content never leaves the process, a network
+/// route needs a mode that sends content at all, and a cloud route needs
+/// BYOK cloud.
+fn admits(route: &EmbeddingRoute, scope: EmbeddingScope, privacy: PrivacyMode) -> bool {
+    let egress = route.kind.egress();
+    !(scope == EmbeddingScope::UserWorld && egress != EgressBoundary::LocalInProcess)
+        && matches!(privacy, PrivacyMode::ByokCloud | PrivacyMode::LocalOnly)
+        && !(egress == EgressBoundary::Cloud && privacy != PrivacyMode::ByokCloud)
 }
 
 pub fn resolve_route(
@@ -68,18 +82,13 @@ pub fn resolve_route(
         .iter()
         .find(|route| route.id.0 == id)
         .ok_or_else(|| diagnostic(RuntimeErrorCode::Unsupported, RuntimeTransport::Http))?;
-    let egress = route.kind.egress();
-    if !endpoint_opt_in
-        || (scope == EmbeddingScope::UserWorld && egress != EgressBoundary::LocalInProcess)
-        || !matches!(privacy, PrivacyMode::ByokCloud | PrivacyMode::LocalOnly)
-        || (egress == EgressBoundary::Cloud && privacy != PrivacyMode::ByokCloud)
-    {
+    if !endpoint_opt_in || !admits(route, scope, privacy) {
         return Err(diagnostic(
             RuntimeErrorCode::PolicyBlocked,
             RuntimeTransport::Http,
         ));
     }
-    Ok(ResolvedEmbeddingRoute { route, privacy })
+    Ok(ResolvedEmbeddingRoute { route })
 }
 
 impl ResolvedEmbeddingRoute {
@@ -87,17 +96,32 @@ impl ResolvedEmbeddingRoute {
         self.route
     }
 
+    /// Mint the proof for one dispatch of `scope` content under `policy`.
+    ///
+    /// A provider outlives the moment its route was resolved: the session can
+    /// switch to Local-Only afterwards, and the same provider can be handed
+    /// User World content. So nothing is remembered from resolution. The mode
+    /// is the one behind the policy of this dispatch, read the way the LLM
+    /// mint reads it, and the scope rule is applied again.
     pub fn authorize(
         &self,
+        scope: EmbeddingScope,
         policy: ProviderContentEgressPolicy,
         data_classes: Vec<DataClass>,
     ) -> Result<AuthorizedDispatch, RuntimeDiagnostic> {
+        let privacy = crate::llm::provider::contract_privacy_mode(policy);
+        if !admits(self.route, scope, privacy) {
+            return Err(diagnostic(
+                RuntimeErrorCode::PolicyBlocked,
+                RuntimeTransport::Http,
+            ));
+        }
         authorize_dispatch(DispatchAdmission {
             route_id: self.route.id,
             provider_id: self.route.provider_id,
             egress: self.route.kind.egress(),
             route_enabled: true,
-            privacy_mode: self.privacy,
+            privacy_mode: privacy,
             egress_policy: policy,
             operation: RuntimeOperation::EmbeddingGeneration,
             transport: RuntimeTransport::Http,
@@ -190,6 +214,79 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_dispatch_is_admitted_on_the_mode_and_scope_it_has_now() {
+        let classes = || vec![DataClass::TranscriptText];
+        for route in EMBEDDING_ROUTES {
+            // Resolved while the session was BYOK cloud, for session content.
+            let resolved = resolve_route(
+                route.id.0,
+                EmbeddingScope::Session,
+                PrivacyMode::ByokCloud,
+                true,
+            )
+            .unwrap();
+            let cloud = route.kind.egress() == EgressBoundary::Cloud;
+            assert!(
+                resolved
+                    .authorize(
+                        EmbeddingScope::Session,
+                        ProviderContentEgressPolicy::allow("byok_cloud"),
+                        classes(),
+                    )
+                    .is_ok()
+            );
+            // The session has since switched to Local-Only: a loopback route
+            // still carries content, a cloud route no longer does.
+            assert_eq!(
+                resolved
+                    .authorize(
+                        EmbeddingScope::Session,
+                        ProviderContentEgressPolicy::allow("local_only"),
+                        classes(),
+                    )
+                    .is_ok(),
+                !cloud,
+                "{}",
+                route.id.0
+            );
+            // A mode that sends no content, and one this stage does not serve.
+            for mode in ["cloud_disabled_readiness_only", "org_sync"] {
+                assert!(
+                    resolved
+                        .authorize(
+                            EmbeddingScope::Session,
+                            ProviderContentEgressPolicy::allow(mode),
+                            classes(),
+                        )
+                        .is_err(),
+                    "{} under {mode}",
+                    route.id.0
+                );
+            }
+            // User World content is refused on every network route, whatever
+            // scope the route was resolved for.
+            assert!(
+                resolved
+                    .authorize(
+                        EmbeddingScope::UserWorld,
+                        ProviderContentEgressPolicy::allow("byok_cloud"),
+                        classes(),
+                    )
+                    .is_err()
+            );
+            assert!(
+                resolved
+                    .authorize(
+                        EmbeddingScope::Session,
+                        ProviderContentEgressPolicy::block("byok_cloud"),
+                        classes(),
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[test]

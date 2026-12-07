@@ -51,6 +51,17 @@ fn failure(code: RuntimeErrorCode) -> RuntimeDiagnostic {
     diagnostic(code, RuntimeTransport::Http)
 }
 
+/// Ollama serves some models from its own cloud through the local server. Their
+/// tag is `cloud` or ends in `-cloud` (`gpt-oss:120b-cloud`). A loopback route
+/// must not become a relay for one.
+fn names_a_cloud_model(model_id: &str) -> bool {
+    let model_id = model_id.to_ascii_lowercase();
+    model_id.contains(":cloud")
+        || model_id
+            .rsplit_once(':')
+            .is_some_and(|(_, tag)| tag.ends_with("-cloud"))
+}
+
 fn endpoints(
     base: &str,
     kind: EmbeddingRouteKind,
@@ -75,7 +86,7 @@ fn endpoints(
             };
             if !loopback
                 || !matches!(url.scheme(), "http" | "https")
-                || spec.model_id.to_ascii_lowercase().contains(":cloud")
+                || names_a_cloud_model(&spec.model_id)
             {
                 return Err(invalid());
             }

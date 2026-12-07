@@ -10,14 +10,17 @@ fn make_provider(
     base_url: String,
     policy: ProviderContentEgressPolicy,
 ) -> EmbeddingHttpProvider {
+    make_provider_in(PrivacyMode::ByokCloud, kind, base_url, policy)
+}
+
+fn make_provider_in(
+    privacy: PrivacyMode,
+    kind: EmbeddingRouteKind,
+    base_url: String,
+    policy: ProviderContentEgressPolicy,
+) -> EmbeddingHttpProvider {
     let route = EMBEDDING_ROUTES.iter().find(|r| r.kind == kind).unwrap();
-    let resolved = resolve_route(
-        route.id.0,
-        EmbeddingScope::Session,
-        PrivacyMode::ByokCloud,
-        true,
-    )
-    .unwrap();
+    let resolved = resolve_route(route.id.0, EmbeddingScope::Session, privacy, true).unwrap();
     EmbeddingHttpProvider::new(
         resolved,
         EmbeddingHttpConfig {
@@ -45,12 +48,18 @@ fn make_provider(
 }
 
 fn request(provider: &EmbeddingHttpProvider) -> EmbeddingRequest {
+    request_under("byok_cloud", provider)
+}
+
+/// A session-content request minted while the session is in `privacy_mode`.
+fn request_under(privacy_mode: &'static str, provider: &EmbeddingHttpProvider) -> EmbeddingRequest {
     let classes = vec![DataClass::TranscriptText];
     EmbeddingRequest {
         auth: provider
             .route
             .authorize(
-                ProviderContentEgressPolicy::allow("byok_cloud"),
+                EmbeddingScope::Session,
+                ProviderContentEgressPolicy::allow(privacy_mode),
                 classes.clone(),
             )
             .unwrap(),
@@ -100,10 +109,14 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
 }
 
 async fn serve(listener: TcpListener, body: &'static str) -> String {
+    serve_status(listener, "200 OK", body).await
+}
+
+async fn serve_status(listener: TcpListener, status: &'static str, body: &'static str) -> String {
     let (mut socket, _) = listener.accept().await.unwrap();
     let request = read_request(&mut socket).await;
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     socket.write_all(response.as_bytes()).await.unwrap();
@@ -179,6 +192,102 @@ async fn loopback_positive_control_sends_ordered_inputs_and_reorders_vectors() {
             serde_json::json!(["document: fixture document", "query: fixture query"])
         );
     }
+}
+
+#[tokio::test]
+async fn a_local_only_session_still_embeds_on_a_loopback_route() {
+    for kind in [
+        EmbeddingRouteKind::OllamaLoopback,
+        EmbeddingRouteKind::VllmLoopback,
+    ] {
+        let (listener, base) = fixture().await;
+        let provider = make_provider_in(
+            PrivacyMode::LocalOnly,
+            kind,
+            base,
+            ProviderContentEgressPolicy::allow("local_only"),
+        );
+        let server = tokio::spawn(serve(
+            listener,
+            r#"{"data":[{"index":0,"embedding":[1,2]},{"index":1,"embedding":[3,4]}]}"#,
+        ));
+        let response = provider
+            .embed(
+                request_under("local_only", &provider),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.vectors(), &[vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(response.receipt().egress, EgressBoundary::LoopbackEndpoint);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_answer_records_what_was_sent_and_why_it_failed() {
+    for (status, code) in [
+        ("401 Unauthorized", RuntimeErrorCode::CredentialRejected),
+        ("429 Too Many Requests", RuntimeErrorCode::RateLimited),
+        (
+            "422 Unprocessable Entity",
+            RuntimeErrorCode::RequestRejected,
+        ),
+        (
+            "500 Internal Server Error",
+            RuntimeErrorCode::ProviderUnavailable,
+        ),
+    ] {
+        let (listener, base) = fixture().await;
+        let provider = make_provider(
+            EmbeddingRouteKind::VllmLoopback,
+            base,
+            ProviderContentEgressPolicy::allow("byok_cloud"),
+        );
+        let server = tokio::spawn(serve_status(listener, status, "{}"));
+        let error = provider
+            .embed(request(&provider), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.receipt.terminal_diagnostic,
+            Some(failure(code)),
+            "{status}"
+        );
+        // The request reached the endpoint, so its content counts as sent.
+        assert_eq!(error.receipt.data_classes, vec![DataClass::TranscriptText]);
+        assert_eq!(error.invalid_response, None);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_cancelled_before_it_starts_sends_nothing() {
+    let (listener, base) = fixture().await;
+    let provider = make_provider(
+        EmbeddingRouteKind::VllmLoopback,
+        base,
+        ProviderContentEgressPolicy::allow("byok_cloud"),
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let error = provider
+        .embed(request(&provider), cancel)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.receipt.terminal_diagnostic,
+        Some(failure(RuntimeErrorCode::Cancelled))
+    );
+    assert!(error.receipt.data_classes.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err(),
+        "a cancelled dispatch connected"
+    );
 }
 
 #[tokio::test]
@@ -298,16 +407,31 @@ fn endpoint_admission_rejects_non_loopback_names_cloud_tags_and_insecure_cloud()
             assert!(endpoints(url, kind, &spec).is_err());
         }
         assert!(endpoints("http://[::1]:11434/v1/", kind, &spec).is_ok());
+        for model_id in ["model:cloud", "gpt-oss:120b-cloud", "Model:120B-Cloud"] {
+            assert!(
+                endpoints(
+                    "http://127.0.0.1/v1",
+                    kind,
+                    &EmbeddingModelSpec {
+                        model_id: model_id.into(),
+                        ..spec.clone()
+                    }
+                )
+                .is_err(),
+                "{model_id}"
+            );
+        }
+        // A name that only contains the word is a local model.
         assert!(
             endpoints(
                 "http://127.0.0.1/v1",
                 kind,
                 &EmbeddingModelSpec {
-                    model_id: "model:cloud".into(),
+                    model_id: "cloud-embed:latest".into(),
                     ..spec.clone()
                 }
             )
-            .is_err()
+            .is_ok()
         );
     }
     assert!(
