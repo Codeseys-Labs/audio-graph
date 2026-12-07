@@ -3525,6 +3525,22 @@ mod tests {
     }
 
     #[test]
+    fn vad_settings_default_and_roundtrip_through_yaml() {
+        let defaults = config_codec().parse_config_yaml("{}").unwrap();
+        assert_eq!(defaults.vad_min_silence_ms, 300);
+        assert_eq!(defaults.vad_max_utterance_secs, 15);
+        let settings = AppSettings {
+            vad_min_silence_ms: 500,
+            vad_max_utterance_secs: 24,
+            ..defaults
+        };
+        let yaml = config_codec().serialize_config_yaml(&settings).unwrap();
+        let loaded = config_codec().parse_config_yaml(&yaml).unwrap();
+        assert_eq!(loaded.vad_min_silence_ms, 500);
+        assert_eq!(loaded.vad_max_utterance_secs, 24);
+    }
+
+    #[test]
     fn demo_credentials_empty_treats_missing_and_whitespace_as_empty() {
         let mut store = crate::credentials::CredentialStore::default();
         assert!(all_demo_credentials_empty(&store));

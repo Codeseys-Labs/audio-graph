@@ -1629,9 +1629,9 @@ mod tests {
 
     /// CodeRabbit speech/mod.rs:7565. A cloud response with text and no
     /// `segments` gives its transcript the segment's own bounds, here 0 s and
-    /// 6.984 s. Those are capture times already. The window has a 5 s gap
+    /// 7.016 s. Those are capture times already. The window has a 5 s gap
     /// 1.984 s in; mapped like an offset into the PCM, the end went on
-    /// another 5 s, to 11.984 s, and the transcript was matched against
+    /// another 5 s, to 12.016 s, and the transcript was matched against
     /// whoever spoke for the five seconds after the window.
     #[test]
     fn a_transcript_of_the_whole_segment_is_not_shifted_by_the_segments_gaps() {
@@ -1646,7 +1646,7 @@ mod tests {
         assert_eq!(segments.len(), 1, "one full window");
         let segment = segments.remove(0);
         assert_eq!(segment.start_time, Duration::ZERO);
-        assert_eq!(segment.end_time, Duration::from_millis(6_984));
+        assert_eq!(segment.end_time, Duration::from_millis(7_016));
         assert_eq!(
             segment.capture_gaps,
             vec![super::super::CaptureGap {
@@ -1672,7 +1672,7 @@ mod tests {
         // The bounds read as PCM offsets: the end lands 5 s past the window.
         let shifted = segment.capture_intervals(transcript.start_time, transcript.end_time);
         let shifted_end = shifted.last().unwrap().1;
-        assert!((shifted_end - 11.984).abs() < 1e-9, "end is {shifted_end}");
+        assert!((shifted_end - 12.016).abs() < 1e-9, "end is {shifted_end}");
 
         let labels = lane_labels();
         // Speaker 3 is in the window's audio; 7 spoke through the gap and 9

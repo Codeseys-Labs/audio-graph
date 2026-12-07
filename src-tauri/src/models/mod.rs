@@ -1594,6 +1594,18 @@ mod tests {
     }
 
     #[test]
+    fn silero_model_hash_rejects_same_size_wrong_bytes() {
+        let path = crate::storage_roots::test_root::process_root().join("wrong-silero-vad.onnx");
+        fs::write(&path, vec![0; SILERO_VAD_SIZE as usize]).unwrap();
+        assert!(verify_model_file(&path, Some(SILERO_VAD_SIZE)));
+        assert!(!silero_vad_valid(&path));
+        fs::remove_file(&path).unwrap();
+        if let Some(pinned) = std::env::var_os("AG_SILERO_VAD_MODEL") {
+            assert!(silero_vad_valid(Path::new(&pinned)));
+        }
+    }
+
+    #[test]
     fn sortformer_readiness_distinguishes_missing_from_corrupt_from_ready() {
         // audio-graph-586b: `speech::make_diarization_config` must consult
         // this (size-verified) readiness, not a bare `.exists()` — a
