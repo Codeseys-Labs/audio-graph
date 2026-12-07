@@ -282,6 +282,10 @@ pub(crate) struct LlmLoadSpec {
     pub scheduler: audio_graph_local_compute::LocalResourceScheduler,
 }
 
+/// A load a test puts in place of the native one.
+#[cfg(all(test, feature = "llm-llama"))]
+type TestLoader = fn(&LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic>;
+
 /// The resident handle and the desired model share a lock so concurrent callers
 /// serialize eviction recovery and installation.
 #[derive(Default)]
@@ -290,7 +294,7 @@ pub struct LlmSlot {
     #[cfg(feature = "llm-llama")]
     desired: Option<LlmLoadSpec>,
     #[cfg(all(test, feature = "llm-llama"))]
-    test_loader: Option<fn(&LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnostic>>,
+    test_loader: Option<TestLoader>,
 }
 
 impl LlmSlot {
