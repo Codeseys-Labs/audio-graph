@@ -556,22 +556,33 @@ impl SonioxClient {
 
         let (writer, reader) = open_ws(&config).await?;
         connected.store(true, Ordering::SeqCst);
-        let _ = event_tx.send(SonioxEvent::Connected);
+        crate::session_events::send(&event_tx, SonioxEvent::Connected, || {
+            stop_signal.reason().is_some()
+        })
+        .await;
         let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel::<AudioCmd>();
-        let session_handle = runtime.spawn(session_task(SonioxSessionCtx {
-            writer,
-            reader,
-            audio_rx,
-            config,
+        let session_handle = super::spawn_session(
+            runtime,
             event_tx,
-            connected,
-            stop_signal,
-            pending_chunks,
-            #[cfg(test)]
-            reconnect_opener: None,
-            #[cfg(test)]
-            run_io_entries: None,
-        }));
+            Arc::clone(&stop_signal),
+            "SonioxClient",
+            move |event_tx| {
+                session_task(SonioxSessionCtx {
+                    writer,
+                    reader,
+                    audio_rx,
+                    config,
+                    event_tx,
+                    connected,
+                    stop_signal,
+                    pending_chunks,
+                    #[cfg(test)]
+                    reconnect_opener: None,
+                    #[cfg(test)]
+                    run_io_entries: None,
+                })
+            },
+        );
 
         self.audio_tx = Some(audio_tx);
         self.session_handle = Some(session_handle);
@@ -637,17 +648,19 @@ impl SonioxClient {
     /// Finish the stream and wait for the session task to end.
     ///
     /// Bounded by [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a session
-    /// task that has not ended by then is cancelled.
-    pub async fn close(&mut self) {
+    /// task that has not ended by then is cancelled, and the return value
+    /// says so. The client owns the task until this returns, so a `close`
+    /// that is itself cancelled part-way can be called again.
+    pub async fn close(&mut self) -> crate::shared_runtime::TaskEnd {
         log::info!("SonioxClient: disconnecting");
         self.request_stop();
-        if let Some(session) = self.session_handle.take() {
-            crate::shared_runtime::join_or_cancel(
-                session,
-                crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
-            )
-            .await;
-        }
+        crate::shared_runtime::close_task(
+            &mut self.session_handle,
+            crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+            "SonioxClient",
+        )
+        .await
+        .unwrap_or(crate::shared_runtime::TaskEnd::Finished)
     }
 
     /// Ask the session task to stop, without waiting for it.
@@ -3607,5 +3620,105 @@ mod tests {
         let mut parser = SonioxRealtimeParser::new("mic-1");
         let error = parser.parse_message("{", 1).unwrap_err();
         assert_eq!(error, SonioxParseError::InvalidJson);
+    }
+
+    // ---- #717: delivery without a blocking call on a runtime worker ----
+
+    /// On a runtime with one worker, with the consumer's queue full and
+    /// nobody reading it: the session task must not be inside a blocking
+    /// send when the stop comes. The stop has to reach it, and `close` has
+    /// to return within its budget with the task gone.
+    #[test]
+    fn a_stalled_consumer_does_not_keep_close_from_ending_the_session() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), false, || async {
+            // Soniox ends a stream with an empty text frame; the server
+            // hangs up when it sees it.
+            let (url, server) = ws_fixture::spawn_server(|mut socket| async move {
+                let mut finalized = false;
+                while let Some(Ok(message)) = socket.next().await {
+                    if matches!(&message, Message::Text(text) if text.is_empty()) {
+                        finalized = true;
+                        break;
+                    }
+                }
+                finalized
+            })
+            .await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
+
+            let mut client = SonioxClient::new(test_config());
+            client.connected.store(true, Ordering::SeqCst);
+            // The consumer has stalled: its queue is full and nobody reads.
+            while client.event_tx.try_send(SonioxEvent::Connected).is_ok() {}
+            let handle = crate::asr::spawn_session(
+                &tokio::runtime::Handle::current(),
+                client.event_tx.clone(),
+                Arc::clone(&client.stop_signal),
+                "SonioxClient",
+                {
+                    let connected = Arc::clone(&client.connected);
+                    let stop_signal = Arc::clone(&client.stop_signal);
+                    let pending_chunks = Arc::clone(&client.pending_chunks);
+                    move |event_tx| {
+                        session_task(SonioxSessionCtx {
+                            writer,
+                            reader,
+                            audio_rx,
+                            config: test_config(),
+                            event_tx,
+                            connected,
+                            stop_signal,
+                            pending_chunks,
+                            reconnect_opener: None,
+                            run_io_entries: None,
+                        })
+                    }
+                },
+            );
+            client.audio_tx = Some(audio_tx);
+            client.session_handle = Some(handle);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let started = std::time::Instant::now();
+            let end = client.close().await;
+            assert_eq!(end, crate::shared_runtime::TaskEnd::Finished);
+            assert!(
+                started.elapsed() < crate::shared_runtime::SESSION_CLOSE_TIMEOUT,
+                "close took {:?}",
+                started.elapsed()
+            );
+            assert!(client.session_handle.is_none(), "the session task is gone");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), server)
+                    .await
+                    .expect("the server saw the session end")
+                    .expect("the server did not panic"),
+                "the stop went out on the wire as the end-of-audio frame"
+            );
+        });
+    }
+
+    /// A `close` whose future is dropped part-way (an outer timeout, a
+    /// cancelled command) must leave the session task owned, so the next
+    /// `close` still ends it. Before the fix the first `close` took the
+    /// handle out of the client, the task was detached, and the second
+    /// `close` returned at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cancelled_part_way_can_be_called_again() {
+        let mut client = SonioxClient::new(test_config());
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        client.session_handle = Some(task);
+
+        let first = tokio::time::timeout(Duration::from_millis(10), client.close()).await;
+        assert!(first.is_err(), "the first close is cancelled part-way");
+        assert!(client.session_handle.is_some(), "the task is still owned");
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Cancelled
+        );
+        assert!(client.session_handle.is_none());
+        dropped.await.expect("the second close ended the task");
     }
 }

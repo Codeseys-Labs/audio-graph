@@ -513,7 +513,10 @@ impl DeepgramStreamingClient {
         log::info!("Deepgram: WebSocket connected");
         if !uses_flux_endpoint(&config.model) {
             connected.store(true, Ordering::SeqCst);
-            let _ = event_tx.send(DeepgramEvent::Connected);
+            crate::session_events::send(&event_tx, DeepgramEvent::Connected, || {
+                stop_signal.reason().is_some()
+            })
+            .await;
         }
 
         // Build the audio command channel the caller will push into.
@@ -675,16 +678,30 @@ impl DeepgramStreamingClient {
     /// the drain, before this function's own trailing call -- which is a
     /// no-op in the common case -- so `Disconnected` reaches `event_rx`
     /// AFTER any drained `Transcript`/`Turn` events, not before.
-    pub async fn close(&mut self) {
+    ///
+    /// # Bounds
+    ///
+    /// Every wait in here has its own deadline: `DEEPGRAM_STOP_BUDGET` for
+    /// the drain, then the short settle of a cancelled task, then
+    /// [`crate::session_events::STOP_DELIVERY_GRACE`] for a trailing
+    /// `Disconnected` when the session task did not report one. The return
+    /// value says whether the task was seen to end. The client owns the
+    /// task until this returns, so a `close` that is itself cancelled
+    /// part-way can be called again.
+    pub async fn close(&mut self) -> crate::shared_runtime::TaskEnd {
+        use crate::shared_runtime::TaskEnd;
         log::info!("DeepgramStreamingClient: disconnecting");
 
         self.request_stop();
 
         // Wait until the session task (and its close-drain) actually
-        // finishes, or the bounded deadline elapses.
-        if let Some(done_rx) = self.session_done_rx.take() {
+        // finishes, or the bounded deadline elapses. The receiver stays in
+        // its slot while this waits.
+        let mut drained = false;
+        if let Some(done_rx) = self.session_done_rx.as_mut() {
             match tokio::time::timeout(DEEPGRAM_STOP_BUDGET, done_rx).await {
                 Ok(_) => {
+                    drained = true;
                     log::debug!("DeepgramStreamingClient: session task finished draining");
                 }
                 Err(_) => {
@@ -694,21 +711,43 @@ impl DeepgramStreamingClient {
                     );
                 }
             }
+            self.session_done_rx = None;
         }
 
         // The session task has signalled that it is done, or it has run out
         // of time. Either way it is cancelled if it is still there, so the
         // socket and the task's event sender are released before this
         // returns.
-        if let Some(session) = self._reader_handle.take() {
-            crate::shared_runtime::cancel_and_settle(session).await;
+        let mut end = TaskEnd::Finished;
+        if let Some(session) = self._reader_handle.as_mut() {
+            end = match crate::shared_runtime::cancel_and_settle(session).await {
+                true if drained => TaskEnd::Finished,
+                true => TaskEnd::Cancelled,
+                false => TaskEnd::Abandoned,
+            };
+            self._reader_handle = None;
+            crate::shared_runtime::report("DeepgramStreamingClient", end);
         }
 
         // Guarded by `disconnected_emitted`: in the common case the session
         // task already emitted `Disconnected` (after the drain) while we
         // were waiting above, so this is a no-op. It only actually fires
-        // here if the session task never ran or the wait above timed out.
-        emit_disconnected_once(&self.event_tx, &self.disconnected_emitted);
+        // here if the session task never ran or the wait above timed out,
+        // and then it waits for room no longer than the grace.
+        if !self.disconnected_emitted.swap(true, Ordering::SeqCst)
+            && !crate::session_events::send_within(
+                &self.event_tx,
+                DeepgramEvent::Disconnected,
+                crate::session_events::STOP_DELIVERY_GRACE,
+            )
+            .await
+        {
+            log::warn!(
+                "DeepgramStreamingClient: close could not deliver the terminal event \
+                 code=event_delivery_abandoned"
+            );
+        }
+        end
     }
 
     /// Ask the session task to stop, without waiting for it.
@@ -1252,16 +1291,31 @@ fn emit_disconnected_once(
 /// real WebSocket handshake (audio-graph-653a: this wiring is what lets
 /// `close()` wait until the close-drain has actually run instead of
 /// racing `Drop`'s cancellation).
+///
+/// The task's events go to `ctx.event_tx` through an outbox
+/// ([`crate::session_events::run_session`]), so a consumer that has stopped
+/// reading cannot hold a runtime worker. The receiver fires after the last
+/// event has been handed over.
 fn spawn_session_task(
     runtime: &tokio::runtime::Handle,
-    ctx: DeepgramSessionCtx,
+    mut ctx: DeepgramSessionCtx,
 ) -> (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
     let (session_done_tx, session_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (events, outbox) = crate::session_events::outbox();
+    let out = std::mem::replace(&mut ctx.event_tx, events);
+    let stop = Arc::clone(&ctx.stop_signal);
     let handle = runtime.spawn(async move {
-        session_task(ctx).await;
+        crate::session_events::run_session(
+            session_task(ctx),
+            outbox,
+            out,
+            move || stop.stopping(),
+            "DeepgramStreamingClient",
+        )
+        .await;
         let _ = session_done_tx.send(());
     });
     (handle, session_done_rx)
@@ -6723,5 +6777,137 @@ mod tests {
             report.keyword_hits,
             report.keyword_total
         );
+    }
+
+    // ---- #717: delivery without a blocking call on a runtime worker ----
+
+    /// The reviewer's interleaving, on a runtime with one worker: the
+    /// consumer has stopped reading, the queue is full, and the provider
+    /// sends a result. The task must not be inside a blocking send: the stop
+    /// has to reach it, its stop sequence has to go out on the wire, and
+    /// `close` has to return within its budget with the task gone.
+    #[test]
+    fn a_stalled_consumer_does_not_keep_close_from_ending_the_session() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), false, || async {
+            let (url, server) = ws_fixture::spawn_scripted_server(vec![
+                ws_fixture::ServerStep::send_text(
+                    r#"{"type":"Results","is_final":true,"speech_final":true,"start":1.0,"duration":0.2,"channel":{"alternatives":[{"transcript":"no room for this","confidence":0.9,"words":[]}]}}"#,
+                ),
+                ws_fixture::ServerStep::expect_binary(Vec::new()), // Terminal
+                ws_fixture::ServerStep::send_close(),
+                ws_fixture::ServerStep::expect_close(),
+            ])
+            .await;
+            let (writer, reader) = ws_fixture::connect_client(&url).await.split();
+            let (audio_tx, audio_rx) = tokio_mpsc::unbounded_channel();
+
+            let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+            client.connected.store(true, Ordering::SeqCst);
+            // The consumer has stalled: its queue is full and nobody reads.
+            while client.event_tx.try_send(DeepgramEvent::Connected).is_ok() {}
+            let (handle, done_rx) = spawn_session_task(
+                &tokio::runtime::Handle::current(),
+                DeepgramSessionCtx {
+                    writer,
+                    reader,
+                    audio_rx,
+                    config: test_config("nova-3"),
+                    event_tx: client.event_tx.clone(),
+                    connected: Arc::clone(&client.connected),
+                    stop_signal: Arc::clone(&client.stop_signal),
+                    disconnected_emitted: Arc::clone(&client.disconnected_emitted),
+                    pending_chunks: Arc::clone(&client.pending_chunks),
+                    reconnect_opener: None,
+                    run_io_entries: None,
+                },
+            );
+            client.audio_tx = Some(audio_tx);
+            client._reader_handle = Some(handle);
+            client.session_done_rx = Some(done_rx);
+
+            // Long enough for the task to read the result and find no room.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let started = std::time::Instant::now();
+            let end = client.close().await;
+            assert_eq!(end, crate::shared_runtime::TaskEnd::Finished);
+            assert!(
+                started.elapsed() < DEEPGRAM_STOP_BUDGET,
+                "close took {:?}",
+                started.elapsed()
+            );
+            assert!(client._reader_handle.is_none(), "the session task is gone");
+
+            // The stop sequence went out: the scripted server saw the
+            // terminal frame and the close.
+            tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .expect("the server saw the stop sequence")
+                .expect("the scripted server did not panic");
+            // What the consumer already had is untouched.
+            assert!(
+                client
+                    .event_rx
+                    .try_iter()
+                    .all(|event| matches!(event, DeepgramEvent::Connected))
+            );
+        });
+    }
+
+    /// The terminal event `close` sends when the session task could not is
+    /// inside the budget: with the queue full it gives up after the grace
+    /// instead of waiting in a blocking send.
+    #[test]
+    fn close_does_not_wait_without_bound_to_report_the_terminal_event() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(10), true, || async {
+            let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+            while client.event_tx.try_send(DeepgramEvent::Connected).is_ok() {}
+            let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+            let (_never_done, done_rx) = tokio::sync::oneshot::channel();
+            client._reader_handle = Some(task);
+            client.session_done_rx = Some(done_rx);
+
+            let started = tokio::time::Instant::now();
+            let end = client.close().await;
+            assert_eq!(end, crate::shared_runtime::TaskEnd::Cancelled);
+            assert!(
+                started.elapsed()
+                    <= DEEPGRAM_STOP_BUDGET
+                        + crate::session_events::STOP_DELIVERY_GRACE
+                        + Duration::from_millis(200),
+                "close took {:?}",
+                started.elapsed()
+            );
+            dropped.await.expect("the session task was cancelled");
+        });
+    }
+
+    /// A `close` whose future is dropped part-way (an outer timeout, a
+    /// cancelled command) must leave the session task owned, so the next
+    /// `close` still ends it. Before the fix the first `close` took the
+    /// handle out of the client, the task was detached, and the second
+    /// `close` returned at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cancelled_part_way_can_be_called_again() {
+        let mut client = DeepgramStreamingClient::new(test_config("nova-3"));
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        let (_never_done, done_rx) = tokio::sync::oneshot::channel();
+        client._reader_handle = Some(task);
+        client.session_done_rx = Some(done_rx);
+
+        let first = tokio::time::timeout(Duration::from_millis(10), client.close()).await;
+        assert!(first.is_err(), "the first close is cancelled part-way");
+        assert!(client._reader_handle.is_some(), "the task is still owned");
+        assert!(
+            client.session_done_rx.is_some(),
+            "and so is its completion signal: the next close waits for the drain again"
+        );
+
+        assert_eq!(
+            client.close().await,
+            crate::shared_runtime::TaskEnd::Cancelled
+        );
+        assert!(client._reader_handle.is_none());
+        dropped.await.expect("the second close ended the task");
     }
 }

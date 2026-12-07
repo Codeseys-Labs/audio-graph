@@ -73,6 +73,7 @@ pub mod projections;
 pub mod promotion;
 pub mod provider_registry;
 pub mod reconnect;
+pub(crate) mod session_events;
 pub mod sessions;
 pub mod settings;
 pub(crate) mod shared_runtime;

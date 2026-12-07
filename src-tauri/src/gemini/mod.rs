@@ -920,7 +920,10 @@ impl GeminiLiveClient {
         log::info!("Gemini Live: setup complete");
         connected.store(true, Ordering::SeqCst);
 
-        let _ = event_tx.send(GeminiEvent::Connected);
+        crate::session_events::send(&event_tx, GeminiEvent::Connected, || {
+            session_cancel.is_cancelled()
+        })
+        .await;
 
         // Build the audio command channel the caller will push into.
         let (audio_tx, audio_rx) = tokio_mpsc::channel::<AudioCmd>(GEMINI_AUDIO_QUEUE_CAP);
@@ -928,14 +931,44 @@ impl GeminiLiveClient {
         // Spawn the session task, which owns both halves of the socket
         // and handles reconnects (including full setup-handshake replay).
         let session_handle = runtime.spawn(async move {
-            let events = RealtimeEventSender::new(event_tx.clone(), session_cancel.clone());
-            tokio::select! {
-                biased;
-                _ = session_cancel.cancelled() => {},
-                _ = session_task(writer, reader, audio_rx, config, events,
-                    connected.clone(), user_disconnected.clone(), resumption_handle,
-                    Some(&task_accounting), open_ws, backoff_for_attempt) => {},
-            }
+            // The task reports through an outbox, so a consumer that has
+            // stopped reading cannot hold this runtime worker (#717).
+            let (staged, outbox) = crate::session_events::outbox();
+            let events = RealtimeEventSender::for_session(
+                event_tx.clone(),
+                staged,
+                &outbox,
+                session_cancel.clone(),
+            );
+            let stopping = {
+                let cancel = session_cancel.clone();
+                let user_disconnected = user_disconnected.clone();
+                move || {
+                    if cancel.is_cancelled() {
+                        crate::session_events::Stopping::Cancelled
+                    } else if user_disconnected.load(Ordering::SeqCst) {
+                        crate::session_events::Stopping::Graceful
+                    } else {
+                        crate::session_events::Stopping::No
+                    }
+                }
+            };
+            crate::session_events::run_session(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = session_cancel.cancelled() => {},
+                        _ = session_task(writer, reader, audio_rx, config, events,
+                            connected.clone(), user_disconnected.clone(), resumption_handle,
+                            Some(&task_accounting), open_ws, backoff_for_attempt) => {},
+                    }
+                },
+                outbox,
+                event_tx.clone(),
+                stopping,
+                "GeminiLiveClient",
+            )
+            .await;
             if session_cancel.is_cancelled() {
                 connected.store(false, Ordering::SeqCst);
                 user_disconnected.store(true, Ordering::SeqCst);
@@ -1094,21 +1127,26 @@ impl GeminiLiveClient {
     /// Stop the session and wait for its worker to end.
     ///
     /// Bounded by [`crate::shared_runtime::SESSION_CLOSE_TIMEOUT`]: a worker
-    /// that has not ended by then is cancelled. Never blocks the calling
-    /// thread, so an async command awaits it directly (#516).
+    /// that has not ended by then is cancelled, and the receipt carries the
+    /// cancellation. Never blocks the calling thread, so an async command
+    /// awaits it directly (#516). The client owns the worker until this
+    /// returns, so a `close` that is itself cancelled part-way can be called
+    /// again.
     pub async fn close(&mut self) -> Result<DataMovementReceipt, RuntimeDiagnostic> {
         if !self.cancel.is_cancelled() {
             self.disconnect();
         }
-        if let Some(handle) = self._session_handle.take() {
+        if let Some(handle) = self._session_handle.as_mut() {
             let result = event_sender::finish_worker(
                 handle,
                 &self.event_tx,
                 &self.event_rx,
                 self.cancel.clone(),
                 |event| matches!(event, GeminiEvent::Disconnected),
+                "GeminiLiveClient",
             )
             .await;
+            self._session_handle = None;
             if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
                 accounting.record_terminal(diagnostic);
             }
@@ -2662,35 +2700,40 @@ mod tests {
         assert_eq!(opened, Err(realtime::cancelled()));
     }
 
-    // Two workers: with a full event queue the session worker waits in a
-    // blocking channel send, and `finish` has to run beside it to relieve it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn realtime_cancelled_session_returns_content_free_receipt() {
-        realtime_backpressured_session(true).await;
+    // One worker on purpose: with a full event queue and no consumer, the
+    // session worker must not be inside a blocking call, or `finish` could
+    // never run beside it (#717). A blocked worker fails these tests at the
+    // limit instead of hanging them.
+    #[test]
+    fn realtime_cancelled_session_returns_content_free_receipt() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(20), false, || {
+            realtime_backpressured_session(true)
+        });
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn realtime_finish_reaches_stop_with_full_event_queue() {
-        realtime_backpressured_session(false).await;
+    #[test]
+    fn realtime_finish_reaches_stop_with_full_event_queue() {
+        crate::shared_runtime::run_on_one_worker(Duration::from_secs(20), false, || {
+            realtime_backpressured_session(false)
+        });
     }
 
     async fn realtime_backpressured_session(cancelled: bool) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        // The server reads on its own thread: the client stops with most of
+        // these frames unread, and the stop frame must not be lost to the
+        // reset that follows (see `spawn_blocking_ws_server`).
+        let (url, server) = crate::shared_runtime::spawn_blocking_ws_server(move |socket| {
             socket.send(Message::Text(json!({
                 "serverContent": {"turnComplete": true, "modelTurn": {"parts": [{"text":"private-transcript"}]}},
                 "usageMetadata": {"promptTokenCount": 5, "responseTokenCount": 3, "totalTokenCount": 8}
-            }).to_string().into())).await.unwrap();
+            }).to_string().into())).unwrap();
             let frame = Message::Text(
                 json!({"serverContent":{"modelTurn":{"parts":[{"text":"queued"}]}}})
                     .to_string()
                     .into(),
             );
             for _ in 0..300 {
-                if socket.send(frame.clone()).await.is_err() {
+                if socket.send(frame.clone()).is_err() {
                     if cancelled {
                         return;
                     }
@@ -2699,7 +2742,7 @@ mod tests {
             }
             if !cancelled {
                 let mut ended = false;
-                while let Some(Ok(message)) = socket.next().await {
+                while let Ok(message) = socket.read() {
                     match message {
                         Message::Text(text) => ended |= text.contains("audioStreamEnd"),
                         Message::Close(_) => break,
@@ -2708,7 +2751,7 @@ mod tests {
                 }
                 assert!(ended, "graceful stop must send audioStreamEnd");
             } else {
-                let _ = socket.next().await;
+                let _ = socket.read();
             }
         });
         let cancel = CancellationToken::new();
@@ -2719,7 +2762,7 @@ mod tests {
                 authorized_request(),
                 cancel.clone(),
                 async |_| {
-                    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                    let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
                         .await
                         .unwrap();
                     Ok(socket.split())
@@ -2761,10 +2804,7 @@ mod tests {
         let wire = serde_json::to_string(&receipt).unwrap();
         assert!(!wire.contains("private-transcript"));
         assert!(!wire.contains("api_key"));
-        tokio::time::timeout(Duration::from_secs(1), server)
-            .await
-            .unwrap()
-            .unwrap();
+        crate::shared_runtime::join_thread_within(server, Duration::from_secs(1)).await;
     }
 
     /// Regression for audio-graph-7086 / review B2: drive the PRODUCTION
@@ -4746,5 +4786,32 @@ mod tests {
         })
         .await
         .expect("replacing a live session completes inside a runtime");
+    }
+
+    // ---- #717: a close that is cancelled part-way ----
+
+    /// A `close` whose future is dropped part-way (an outer timeout, a
+    /// cancelled command) must leave the session task owned, so the next
+    /// `close` still ends it. Before the fix the first `close` took the
+    /// handle out of the client, the task was detached, and the second
+    /// `close` returned at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_cancelled_part_way_can_be_called_again() {
+        let mut client = GeminiLiveClient::new(allowed_gemini_config());
+        let (task, dropped) = crate::shared_runtime::task_that_never_ends();
+        client._session_handle = Some(task);
+
+        let first = tokio::time::timeout(Duration::from_millis(10), client.close()).await;
+        assert!(first.is_err(), "the first close is cancelled part-way");
+        assert!(
+            client._session_handle.is_some(),
+            "the worker is still owned"
+        );
+
+        // No session was opened, so there is no receipt; what matters is
+        // that the worker is ended.
+        let _ = client.close().await;
+        assert!(client._session_handle.is_none());
+        dropped.await.expect("the second close ended the worker");
     }
 }

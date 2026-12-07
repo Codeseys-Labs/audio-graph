@@ -122,6 +122,43 @@ impl AsrSessionStop {
             result = operation => Some(result),
         }
     }
+
+    /// What event delivery does with a full consumer queue: once a stop is
+    /// requested the session task is no longer held back by it.
+    fn stopping(&self) -> crate::session_events::Stopping {
+        match self.reason() {
+            Some(_) => crate::session_events::Stopping::Graceful,
+            None => crate::session_events::Stopping::No,
+        }
+    }
+}
+
+/// Spawn a streaming session task on `runtime`.
+///
+/// `session` is given the sender its code reports events through. That
+/// sender never blocks: [`crate::session_events::run_session`] moves the
+/// events on to `out`, the consumer's bounded queue, so a consumer that has
+/// stopped reading cannot hold a runtime worker or keep the task from seeing
+/// a stop.
+fn spawn_session<T, F>(
+    runtime: &tokio::runtime::Handle,
+    out: crossbeam_channel::Sender<T>,
+    stop: std::sync::Arc<AsrSessionStop>,
+    label: &'static str,
+    session: impl FnOnce(crossbeam_channel::Sender<T>) -> F,
+) -> tokio::task::JoinHandle<()>
+where
+    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (events, outbox) = crate::session_events::outbox();
+    runtime.spawn(crate::session_events::run_session(
+        session(events),
+        outbox,
+        out,
+        move || stop.stopping(),
+        label,
+    ))
 }
 
 /// Convert a structural ASR failure before it can reach an event or log.
