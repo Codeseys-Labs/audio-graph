@@ -47,3 +47,16 @@ The credential directory holds `credentials.yaml` for legacy import or explicit 
 At startup AudioGraph reads `<session data root>/layout.json` before starting writers. An absent marker means layout 1. An explicit layout-1 marker is a regular JSON file such as `{"version":1}`, at most 4096 bytes. The reader never creates or rewrites it. An unsupported version (including a newer one), malformed or unreadable content, or a linked marker refuses startup with **`storage_root/layout_marker_refused`**. Builds predating the reader, including `v0.1.0-rc.1`, do not enforce this guard. [Marker reader](../src-tauri/src/layout_marker.rs)
 
 Layout 1 freezes the identifiers **`.audiograph`**, **`audio-graph`** and **`com.rsac.audiograph`** in their roles above. ADR-0055 calls for a migrate-or-freeze decision before the first non-rc release. Preparing that release, a second installation with real data, resumed credential v2 work, or a maintainer request to move or sync a profile reopens the question. If none occurs by **2027-03-01**, the decision closes as **“frozen at layout 1.”** Any migration requires a separate ADR with the target tree and a procedure that preserves existing data. [ADR-0055](adr/0055-decide-the-on-disk-layout-before-the-first-release.md)
+
+**2026-12-06 — speaker-resolved graph reads (#735):** A materialized node with
+`speaker_origin` displays the current user-confirmed group name only when
+all spans of that origin agree on a group; otherwise it displays its
+anonymous label. Linked active nodes in one confirmed group display as the
+canonical origin's node (the earliest graph-order node if absent); edges
+follow the representative, newly collapsed self-edges disappear, existing
+self-edges remain, and duplicate folded relations keep the first edge id.
+The live saved-graph view refreshes on speaker revisions independent of
+Graph patches, as do reads after Stop, historical review, and session
+export. Resolution is a view: materialized files, patch logs, and reducer
+state retain stored names and bytes. Untied nodes and origin-free older
+graphs are unchanged. See [panel Question A](reviews/2026-12-06-panel-goal-6-designs.md#question-a-how-does-a-speaker-rename-reach-the-saved-graph-735).

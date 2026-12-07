@@ -51,6 +51,7 @@ pub mod events;
 pub mod fs_util;
 pub mod gemini;
 pub mod graph;
+mod graph_speakers;
 pub mod identity;
 mod layout_marker;
 pub mod llm;
@@ -849,6 +850,7 @@ pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) ->
         commands::load_session_transcript,
         commands::load_session_notes_artifacts_cmd,
         commands::load_session_graph_artifact_cmd,
+        commands::read_live_graph_view,
         commands::export_session_bundle,
         commands::build_session_timeline_cmd,
         commands::load_session_data_movement_cmd,
