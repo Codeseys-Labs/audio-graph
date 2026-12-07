@@ -138,6 +138,14 @@ pub enum AwsCredentialSource {
     },
 }
 
+impl AwsCredentialSource {
+    /// Whether the credentials come from the machine (the environment, the
+    /// shared AWS files, a single sign-on cache) and not from the app's store.
+    pub(crate) fn reads_the_machine(&self) -> bool {
+        !matches!(self, Self::AccessKeys { .. })
+    }
+}
+
 impl std::fmt::Debug for AwsCredentialSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2290,7 +2298,33 @@ fn check_install_settings_at(path: &Path) -> Result<(), crate::storage_roots::St
     if has_inline_credentials(&settings) {
         return Err(StorageRootError::InstallSettingsInlineCredentials);
     }
+    if selects_machine_credentials(&settings) {
+        return Err(StorageRootError::InstallSettingsMachineCredentials);
+    }
     Ok(())
+}
+
+/// Whether the selected speech-to-text or language-model provider takes its
+/// credentials from the machine (the AWS default chain or a named AWS
+/// profile) instead of the app's store. The read-only install mode reads keys
+/// through its own reader only, so it refuses such a selection.
+fn selects_machine_credentials(settings: &AppSettings) -> bool {
+    let asr = match &settings.asr_provider {
+        AsrProvider::AwsTranscribe {
+            credential_source, ..
+        } => Some(credential_source),
+        _ => None,
+    };
+    let llm = match &settings.llm_provider {
+        LlmProvider::AwsBedrock {
+            credential_source, ..
+        } => Some(credential_source),
+        _ => None,
+    };
+    [asr, llm]
+        .into_iter()
+        .flatten()
+        .any(AwsCredentialSource::reads_the_machine)
 }
 
 /// The profile's `config.yaml` when it exists, else the install's, read-only:
@@ -5414,6 +5448,32 @@ mod tests {
         assert!(!has_inline_credentials(&loaded.settings));
         assert!(!format!("{:?}", loaded.settings).contains(canary));
         assert_eq!(read_install_listing(&dir), before);
+
+        // A selected provider whose credentials come from the machine.
+        for (selection, expected) in [
+            (
+                "asr_provider:\n  type: aws_transcribe\n  region: us-east-1\n  \
+                 credential_source:\n    type: default_chain\n",
+                Err(E::InstallSettingsMachineCredentials),
+            ),
+            (
+                "llm_provider:\n  type: aws_bedrock\n  region: us-east-1\n  model_id: m\n  \
+                 credential_source:\n    type: profile\n    name: canary-profile\n",
+                Err(E::InstallSettingsMachineCredentials),
+            ),
+            (
+                "llm_provider:\n  type: aws_bedrock\n  region: us-east-1\n  model_id: m\n  \
+                 credential_source:\n    type: access_keys\n",
+                Ok(()),
+            ),
+        ] {
+            fs::write(&path, selection).unwrap();
+            assert_eq!(check_install_settings_at(&path), expected, "{selection}");
+        }
+        assert_eq!(
+            E::InstallSettingsMachineCredentials.to_string(),
+            "storage_root/install_settings_machine_credentials"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

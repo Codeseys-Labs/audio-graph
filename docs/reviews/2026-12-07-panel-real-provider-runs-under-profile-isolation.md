@@ -128,7 +128,7 @@ hook and the logger:
 | Set with a value other than `read-only` | Startup fails with a closed code |
 | Set without a valid profile | Startup fails (the profile check already does this) |
 | Set while `CI` or `GITHUB_ACTIONS` is set | Startup fails with a closed code |
-| Set, valid, but the install has no canonical `config.yaml`, or it does not parse, or it carries inline credentials | Startup fails with a closed code |
+| Set, valid, but the install has no canonical `config.yaml`, or it does not parse, or it carries inline credentials, or it selects AWS with credentials that belong to the machine | Startup fails with a closed code |
 
 **Keys.** A separate read-only reader in the credential module:
 
@@ -154,7 +154,32 @@ log the refusal and carry on with the settings in memory.
 URL from its caller does not fall back to a saved key: the seven connection-test
 and catalog commands of that kind share one helper that refuses with
 `audience_not_allowed` before a key is loaded. A key typed in the same request
-still works.
+still works. A command that calls a provider's own fixed URL is not of that
+kind and keeps its saved key.
+
+**Credentials that belong to the machine.** Added after an independent
+read-only review of the pull request by Kimi K3.1 Pro, which found two routes
+around the reader. Some provider settings do not use the app's store at all:
+
+- AWS with the default credential chain or a named profile lets the AWS SDK
+  take credentials from the environment, the shared AWS files or a single
+  sign-on cache, which the SDK also rewrites when it refreshes a token.
+- Gemini through Vertex AI signs in with application default credentials or a
+  service-account file.
+
+The decision is that keys go only through the app's reader, so the mode refuses
+both, each with a closed code:
+
+- Startup fails when the install's settings select AWS that way for
+  speech-to-text or for the language model.
+- The one function that builds an AWS configuration refuses those two sources
+  before the SDK is asked for anything, and the AWS profile list opens no file.
+- The Vertex route refuses when a Gemini session starts. It is refused at use
+  and not at startup because the Gemini settings are stored whether or not a
+  run uses them.
+
+With AWS access keys the SDK may still read the machine's shared AWS
+configuration for settings other than credentials, as it does in every build.
 
 **The kit.** A fresh profile per run inside the run's folder; the data root and
 the logs move under it. The kit sets the profile and the switch, clears the
@@ -207,6 +232,9 @@ it with closed codes.
 - The smoke step reports a needed key as missing or rejected for a legacy-file
   reason. Then the owner saves that key once in Settings; the reader stays as
   it is.
+- The smoke step stops because the install selects AWS with credentials that
+  belong to the machine. Then the owner chooses access keys, or another
+  provider, in Settings; the mode does not widen to the machine's credentials.
 - A keychain read from the differently identified end-to-end binary prompts or
   is denied.
 - The work does not fit one reviewable pull request. Then Goal 6 closes at the

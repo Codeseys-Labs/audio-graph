@@ -124,7 +124,14 @@ function runStandInApp(env) {
       process.stderr.write("storage_root/profile_dir_empty\\n");
       process.exit(1);
     }
-    if (readInstall !== undefined && readInstall !== ${JSON.stringify(READ_INSTALL_VALUE)}) {
+    if (readInstall === undefined) {
+      // The real app starts without the switch, but on an empty profile: no
+      // provider settings and no key. For a real-provider launch that is a
+      // failed launch, so the stand-in says so.
+      process.stderr.write("stand_in/read_install_not_set\\n");
+      process.exit(1);
+    }
+    if (readInstall !== ${JSON.stringify(READ_INSTALL_VALUE)}) {
       process.stderr.write("storage_root/read_install_invalid\\n");
       process.exit(1);
     }
@@ -141,6 +148,12 @@ test("stand-in app enforces the startup contract", () => {
   const missing = runStandInApp({});
   assert.equal(missing.status, 1);
   assert.equal(missing.stderr.trim(), "storage_root/profile_dir_required");
+
+  const noSwitch = runStandInApp({
+    [PROFILE_DIR_ENV]: "C:\\Temp\\run\\profile",
+  });
+  assert.equal(noSwitch.status, 1);
+  assert.equal(noSwitch.stderr.trim(), "stand_in/read_install_not_set");
 
   for (const bad of ["", "write", "READ-ONLY", "1", "read_only"]) {
     const invalid = runStandInApp({
@@ -292,16 +305,16 @@ test("wdio.conf.ts sets profile and read-only switch, deletes planted vars, and 
   );
 
   // Merged environment passed to the stand-in app succeeds cleanly.
-  const merged = {
-    ...(live.processEnv[PROFILE_DIR_ENV] !== undefined
-      ? { [PROFILE_DIR_ENV]: live.processEnv[PROFILE_DIR_ENV] }
+  const launchEnv = (parsed) => ({
+    ...(parsed.processEnv[PROFILE_DIR_ENV] !== undefined
+      ? { [PROFILE_DIR_ENV]: parsed.processEnv[PROFILE_DIR_ENV] }
       : {}),
-    ...(live.processEnv[READ_INSTALL_ENV] !== undefined
-      ? { [READ_INSTALL_ENV]: live.processEnv[READ_INSTALL_ENV] }
+    ...(parsed.processEnv[READ_INSTALL_ENV] !== undefined
+      ? { [READ_INSTALL_ENV]: parsed.processEnv[READ_INSTALL_ENV] }
       : {}),
-    ...live.serviceOptions.env,
-  };
-  const launch = runStandInApp(merged);
+    ...parsed.serviceOptions.env,
+  });
+  const launch = runStandInApp(launchEnv(live));
   assert.equal(launch.status, 0, launch.stderr);
 
   // Removing either assignment from wdio.conf.ts must make the contract assertion fail.
@@ -330,6 +343,18 @@ test("wdio.conf.ts sets profile and read-only switch, deletes planted vars, and 
       ),
     /onPrepare must set AUDIOGRAPH_E2E_READ_INSTALL=read-only/,
   );
+
+  // And the launch itself fails against the stand-in, each for its own reason.
+  for (const [source, code] of [
+    [withoutProfile, "storage_root/profile_dir_required"],
+    [withoutSwitch, "stand_in/read_install_not_set"],
+  ]) {
+    const evaluated = evaluateWdioConf(t, { source, env });
+    assert.equal(evaluated.status, 0, evaluated.stderr);
+    const failed = runStandInApp(launchEnv(JSON.parse(evaluated.stdout)));
+    assert.equal(failed.status, 1, code);
+    assert.equal(failed.stderr.trim(), code);
+  }
 });
 
 test("wdio.conf.ts refuses invalid profile or data paths", (t) => {
@@ -572,6 +597,7 @@ test("startup_code records closed storage_root/* codes, none when started, and u
     "storage_root/install_settings_missing",
     "storage_root/install_settings_unreadable",
     "storage_root/install_settings_inline_credentials",
+    "storage_root/install_settings_machine_credentials",
   ]) {
     const res = reduceRun(t, {
       runJson: { failure_reason: "none", wdio_live: 1, wdio_relaunch: null },

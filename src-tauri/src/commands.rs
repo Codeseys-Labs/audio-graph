@@ -15702,9 +15702,24 @@ fn list_aws_profiles_from_paths(
 /// existence check; it never resolves the credential chain or contacts AWS.
 #[tauri::command]
 pub fn list_aws_profiles() -> Vec<String> {
-    let config_path = aws_profile_path("AWS_CONFIG_FILE", "config");
-    let credentials_path = aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials");
+    let (config_path, credentials_path) =
+        aws_profile_files(crate::storage_roots::read_install_mode());
     list_aws_profiles_from_paths(config_path.as_deref(), credentials_path.as_deref())
+}
+
+/// The two shared AWS files the profile list is read from. None in the
+/// read-only install mode: it refuses AWS profiles, so it does not open the
+/// machine's AWS files to list them either.
+fn aws_profile_files(
+    read_install: bool,
+) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    if read_install {
+        return (None, None);
+    }
+    (
+        aws_profile_path("AWS_CONFIG_FILE", "config"),
+        aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -15970,6 +15985,21 @@ fn endpoint_api_key_from_draft_or_store_in(
 
     let store = saved_keys_for_caller_endpoint(read_install)?;
     Ok(endpoint_api_key_from_store(endpoint, &store))
+}
+
+/// The key for a command that calls a provider's own compile-time URL. Its
+/// caller chooses no destination, so the saved key is used in the read-only
+/// install mode too.
+fn provider_api_key_from_draft_or_store(
+    provider_url: &'static str,
+    api_key: Option<String>,
+) -> AppResult<Option<String>> {
+    if let Some(api_key) = api_key.as_deref().and_then(non_empty_trimmed) {
+        return Ok(Some(api_key));
+    }
+
+    let store = crate::credentials::try_load_credentials()?;
+    Ok(endpoint_api_key_from_store(provider_url, &store))
 }
 
 /// The saved keys, for a command whose endpoint comes from its caller. In the
@@ -16284,7 +16314,7 @@ pub async fn list_soniox_models_cmd(
 #[tauri::command]
 pub async fn test_cerebras_connection_cmd(api_key: Option<String>) -> AppResult<String> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
     let model_catalog = fetch_openai_compatible_model_catalog_with_default(
         crate::settings::CEREBRAS_BASE_URL,
         api_key.as_deref(),
@@ -16303,7 +16333,7 @@ pub async fn list_cerebras_models_cmd(
     api_key: Option<String>,
 ) -> AppResult<Vec<ProviderModelCatalogItem>> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, api_key)?;
     fetch_openai_compatible_model_catalog_with_default(
         crate::settings::CEREBRAS_BASE_URL,
         api_key.as_deref(),
@@ -16316,7 +16346,7 @@ pub async fn list_cerebras_models_cmd(
 #[tauri::command]
 pub async fn test_sambanova_connection_cmd(api_key: Option<String>) -> AppResult<String> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
     let model_catalog = fetch_openai_compatible_model_catalog_with_default(
         crate::settings::SAMBANOVA_BASE_URL,
         api_key.as_deref(),
@@ -16335,7 +16365,7 @@ pub async fn list_sambanova_models_cmd(
     api_key: Option<String>,
 ) -> AppResult<Vec<ProviderModelCatalogItem>> {
     let api_key =
-        endpoint_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
+        provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, api_key)?;
     fetch_openai_compatible_model_catalog_with_default(
         crate::settings::SAMBANOVA_BASE_URL,
         api_key.as_deref(),
@@ -39865,6 +39895,7 @@ mod tests {
         let saved = [
             ("openai_api_key", "canary-larch-openai"),
             ("openrouter_api_key", "canary-larch-openrouter"),
+            ("cerebras_api_key", "canary-larch-cerebras"),
         ];
         crate::credentials::with_command_test_backend(
             crate::credentials::install_read::stand_in_backend(
@@ -39914,7 +39945,34 @@ mod tests {
                     openrouter_api_key_from_draft_or_store_in(None, false).unwrap(),
                     "canary-larch-openrouter"
                 );
+                // A provider's own compile-time URL is not a caller's choice:
+                // the read-only reader serves its saved key, and only its own.
+                assert_eq!(
+                    provider_api_key_from_draft_or_store(crate::settings::CEREBRAS_BASE_URL, None)
+                        .unwrap()
+                        .as_deref(),
+                    Some("canary-larch-cerebras")
+                );
+                assert_eq!(
+                    provider_api_key_from_draft_or_store(crate::settings::SAMBANOVA_BASE_URL, None)
+                        .unwrap(),
+                    None
+                );
             },
+        );
+    }
+
+    /// The profile list opens no shared AWS file in the read-only install mode.
+    #[test]
+    fn the_aws_profile_list_reads_nothing_in_the_read_install_mode() {
+        assert_eq!(aws_profile_files(true), (None, None));
+        // Outside the mode: the same two paths as before (built, not opened).
+        assert_eq!(
+            aws_profile_files(false),
+            (
+                aws_profile_path("AWS_CONFIG_FILE", "config"),
+                aws_profile_path("AWS_SHARED_CREDENTIALS_FILE", "credentials"),
+            )
         );
     }
 

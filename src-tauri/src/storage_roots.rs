@@ -54,6 +54,9 @@ pub enum StorageRootError {
     InstallSettingsUnreadable,
     /// The install's `config.yaml` carries a credential inline.
     InstallSettingsInlineCredentials,
+    /// The install's `config.yaml` selects a provider whose credentials come
+    /// from the machine, not from the app's store.
+    InstallSettingsMachineCredentials,
     /// A settings write while the read-only install mode is on.
     ReadInstallWriteRefused,
     #[cfg(windows)]
@@ -84,6 +87,7 @@ impl StorageRootError {
             Self::InstallSettingsMissing => "install_settings_missing",
             Self::InstallSettingsUnreadable => "install_settings_unreadable",
             Self::InstallSettingsInlineCredentials => "install_settings_inline_credentials",
+            Self::InstallSettingsMachineCredentials => "install_settings_machine_credentials",
             Self::ReadInstallWriteRefused => "read_install_write_refused",
             #[cfg(windows)]
             Self::WebviewProfileConflict => "webview_profile_conflict",
@@ -1069,6 +1073,10 @@ mod tests {
             (
                 E::InstallSettingsInlineCredentials,
                 "storage_root/install_settings_inline_credentials",
+            ),
+            (
+                E::InstallSettingsMachineCredentials,
+                "storage_root/install_settings_machine_credentials",
             ),
         ] {
             assert_eq!(error.to_string(), code);
