@@ -47,8 +47,11 @@ During implicit discovery, validate each existing file in order and take
 the first compatible image. Use absolute system directories for the final
 Linux and macOS lookups (see README). A bare name delegates the choice to
 ELF runpaths or dyld before validation can run. Exclude the working
-directory, including directory aliases, and reject relative mapped-image
-names. Unsafe dyld search entries disable implicit discovery on macOS.
+directory, including directory aliases, from the search-environment and
+system entries, and reject relative mapped-image names. The executable's
+directory is exempt, because an app started from its own folder has it as
+the working directory. Unsafe dyld search entries disable implicit
+discovery on macOS.
 An exhausted search reports the count, first failure if present, and
 the `ORT_DYLIB_PATH` remedy. `ORT_DYLIB_PATH` must be absolute: a
 relative value is refused, because it would be resolved against the working

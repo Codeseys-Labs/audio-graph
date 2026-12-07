@@ -138,6 +138,8 @@ executable directory, then absolute entries of `PATH` on Windows,
 or lack the required C API.
 Implicit discovery uses absolute paths and skips the working directory itself,
 even when a search entry names it by an absolute path or alias.
+The executable directory is the exception: the copy beside the executable is
+tried first even when the app is started from its own folder.
 The last locations are `/usr/local/lib` and `/usr/lib` on macOS.
 Linux also checks the GNU x86-64 or arm64 multiarch directory where applicable,
 `/usr/lib64` on 64-bit builds, and `/lib`. Use the override for custom loader-cache

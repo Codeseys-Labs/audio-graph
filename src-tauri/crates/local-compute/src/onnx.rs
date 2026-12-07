@@ -272,12 +272,14 @@ fn resolve_with<T>(
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
+    // The executable's own directory is where a packaged copy lives. It stays
+    // a candidate when it is also the working directory, which is how an app
+    // started from its own folder runs.
+    let beside_executable = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.join(&name).canonicalize().ok())
+        .filter(|path| path.is_file());
     let mut locations = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        locations.push(dir.join(&name));
-    }
     #[cfg(windows)]
     let path_vars = ["PATH"];
     #[cfg(target_os = "linux")]
@@ -329,10 +331,11 @@ fn resolve_with<T>(
     }
     // Compare directory identity so an absolute alias of the working
     // directory cannot reintroduce it. Skip on identity lookup failure.
-    let candidates = locations.into_iter().filter_map(|p| {
+    let searched = locations.into_iter().filter_map(|p| {
         let path = p.canonicalize().ok()?;
         (path.is_file() && !same_file::is_same_file(path.parent()?, ".").ok()?).then_some(path)
     });
+    let candidates = beside_executable.into_iter().chain(searched);
     first_valid(candidates, validate).map(|library| (library, false))
 }
 
@@ -514,6 +517,55 @@ mod tests {
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn copy_beside_the_executable_is_tried_when_started_from_its_own_directory() {
+        const MARKER: &str = "AG_TEST_EXE_DIR_IS_CWD";
+        const TEST: &str =
+            "onnx::tests::copy_beside_the_executable_is_tried_when_started_from_its_own_directory";
+        let name = format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        if std::env::var_os(MARKER).is_some() {
+            // The fixture file is plain text. No native initializer runs.
+            let error = resolve_with::<()>(|_| Err("fixture rejected")).unwrap_err();
+            let executable = std::env::current_exe().unwrap();
+            let beside = executable.parent().unwrap().join(&name);
+            assert_eq!(
+                error.searched().first(),
+                Some(&beside.canonicalize().unwrap()),
+                "{error:?}"
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join(&name), b"candidate marker").unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let child = temp.path().join(executable.file_name().unwrap());
+        std::fs::copy(executable, &child).unwrap();
+        let mut command = std::process::Command::new(child);
+        command
+            .current_dir(temp.path())
+            .args(["--exact", TEST])
+            .env_remove("ORT_DYLIB_PATH")
+            .env(MARKER, "1");
+        #[cfg(target_os = "macos")]
+        command
+            .env_remove("DYLD_LIBRARY_PATH")
+            .env_remove("DYLD_FALLBACK_LIBRARY_PATH");
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 
     #[test]
