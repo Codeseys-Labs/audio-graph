@@ -316,7 +316,9 @@ pub enum LaneOpenError {
     TransientBusy(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode),
     #[error("{0}")]
     Permanent(&'static str),
-    #[cfg(feature = "diarization")]
+    /// The shared ONNX Runtime could not be loaded. The remedy is the
+    /// library, not a model download, and it holds for the whole process.
+    #[cfg(any(feature = "diarization", feature = "diarization-clustering"))]
     #[error("{0}")]
     RuntimeUnavailable(&'static audio_graph_local_compute::OnnxRuntimeError),
 }
@@ -402,10 +404,12 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
                     self.retry_at.remove(&chunk.source_id);
                     None
                 }
-                #[cfg(feature = "diarization")]
+                #[cfg(any(feature = "diarization", feature = "diarization-clustering"))]
                 Err(LaneOpenError::RuntimeUnavailable(error)) => {
+                    // The error's text names no path.
                     log::warn!(
-                        "Local diarization unavailable: {} (check ORT_DYLIB_PATH or installed library)",
+                        "Local diarization unavailable: {error} ({}). Check ORT_DYLIB_PATH or \
+                         the installed library, then restart.",
                         error.diagnostic()
                     );
                     self.retry_at.remove(&chunk.source_id);

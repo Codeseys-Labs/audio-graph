@@ -42,11 +42,14 @@ arm64/x64. The same release supplies the older C API 24 required by
 `LocalComputeRuntime::onnx()` adopts the existing native image if linked
 sherpa already caused the OS to map it. Otherwise it resolves an explicit
 `ORT_DYLIB_PATH`, the executable's directory or absolute entries of the
-platform library search environment. It commits the Rust ORT environment
-with telemetry disabled, once per process, caching success or a typed
-failure. A conflicting explicit path is refused rather than loading a
-second image. The diagnostic's private evidence retains searched paths;
-the public IPC diagnostic does not expose paths or native error prose.
+platform library search environment. `ORT_DYLIB_PATH` must be absolute: a
+relative value is refused, because it would be resolved against the working
+directory, and an empty value counts as unset. It commits the Rust ORT
+environment with telemetry disabled, once per process, caching success or a
+typed failure. A conflicting explicit path is refused rather than loading a
+second image. The error keeps the searched paths as private evidence;
+neither the public IPC diagnostic nor the error's text exposes paths or
+native error prose.
 Sherpa constructors also pass through the guard before their first model
 call; any build with sherpa requires the native C API 27, even if Laya and
 Sortformer are not compiled.
@@ -62,12 +65,18 @@ which can deadlock on a failed dynamic-library initialization.
   running. Sherpa's native import is eager: absent/unloadable sherpa or ORT
   libraries can prevent process startup before Rust can emit diagnostics.
   A typed missing-library error is available for lazy Rust-only consumers,
-  not for failures in the OS executable loader.
+  not for failures in the OS executable loader. Laya reports it to the
+  frontend; diarization lanes and the clustering readiness probe write it
+  to the log. Showing it in the UI for those, and a library search that
+  continues past an incompatible copy (an old `onnxruntime.dll` in
+  `System32` is found first on Windows), are tracked in #799.
 - **Negative:** Runtime provisioning, signing, accelerator library profiles,
   and clean-machine distribution remain #324; no app-side downloader is
   introduced and these feature builds remain opt-in.
-- **Neutral:** This is not a change to model selection, clustering, streaming
-  behavior, or product selectability.
+- **Neutral:** This is not a change to models, clustering, streaming
+  behavior, or product selectability. A build with both diarization
+  engines chooses clustering when its models are on disk and otherwise a
+  ready Sortformer; builds with one engine choose as before.
 
 ## More Information
 

@@ -123,6 +123,9 @@ cargo check --locked --no-default-features --features cloud,diarization,diarizat
 
 For Laya or Sortformer without sherpa, set `ORT_DYLIB_PATH` to the absolute
 path of `onnxruntime.dll`, `libonnxruntime.so` or `libonnxruntime.dylib`.
+A relative path is refused, and an empty value counts as unset. Set it
+explicitly on Windows: without it the search can find the older
+`onnxruntime.dll` in `System32` first and stop there (#799).
 The Rust loader requires C API 24 or newer. A combined sherpa build needs
 1.27.0 (API 27); the older 1.24.4 Laya-only distribution is not sufficient.
 When sherpa has already linked the image, leave `ORT_DYLIB_PATH` unset

@@ -11,7 +11,11 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// Private loader evidence; the public diagnostic intentionally excludes local paths.
+/// Why the shared ONNX Runtime is not available to this process.
+///
+/// The public diagnostic and the error's text hold no local path, so both can
+/// go to a log or the frontend. The files that were looked at are private
+/// evidence ([`Self::searched`], and `Debug`).
 #[derive(Debug)]
 pub struct OnnxRuntimeError {
     searched: Vec<PathBuf>,
@@ -26,15 +30,22 @@ impl OnnxRuntimeError {
         )
         .into()
     }
+
+    /// What was wrong, as one of a fixed set of texts. Names no path.
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+
+    /// The files that were looked at. Local paths: for a developer at a
+    /// debugger or in a test, never for a log or the frontend.
+    pub fn searched(&self) -> &[PathBuf] {
+        &self.searched
+    }
 }
 
 impl fmt::Display for OnnxRuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ONNX Runtime: {}; searched {:?}",
-            self.reason, self.searched
-        )
+        write!(f, "ONNX Runtime: {}", self.reason)
     }
 }
 
@@ -73,7 +84,8 @@ static ONNX: OnceLock<Result<SharedOnnxRuntime, OnnxRuntimeError>> = OnceLock::n
 impl LocalComputeRuntime {
     /// Resolve the already-linked sherpa image first, otherwise an explicit
     /// ORT_DYLIB_PATH, then the executable directory and platform library-path
-    /// directories. Never search the current working directory implicitly.
+    /// directories. The current working directory is never searched: a
+    /// relative ORT_DYLIB_PATH is refused, and an empty one counts as unset.
     /// An explicit override must agree with an already loaded image.
     ///
     /// Both success and failure are process-lifetime decisions: changing the
@@ -144,8 +156,29 @@ fn validate_library(path: &Path) -> Result<libloading::Library, &'static str> {
     }
 }
 
+/// The library `ORT_DYLIB_PATH` names, when it names one.
+///
+/// An empty value is the same as none, as it is to `ort`. A relative one is
+/// refused: it would be resolved against the working directory, which is
+/// chosen by whatever started the app (a shortcut, a file association), so a
+/// library left in that directory would be loaded in place of the intended
+/// one.
+fn explicit_library() -> Result<Option<PathBuf>, OnnxRuntimeError> {
+    let Some(value) = std::env::var_os("ORT_DYLIB_PATH").filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(OnnxRuntimeError {
+            searched: vec![path],
+            reason: "ORT_DYLIB_PATH is not an absolute path",
+        });
+    }
+    Ok(Some(path))
+}
+
 fn resolve() -> Result<(PathBuf, bool), OnnxRuntimeError> {
-    let override_path = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
+    let override_path = explicit_library()?;
     if let Some(loaded) = loaded_path()? {
         let resolved = loaded.canonicalize().map_err(|_| OnnxRuntimeError {
             searched: vec![loaded.clone()],
