@@ -8,6 +8,7 @@ mod transfer;
 #[cfg(test)]
 mod transfer_tests;
 
+use audio_graph_decision_engine::{LAYA_BUNDLE_FILES, LAYA_MULTILINGUAL_FILES, LayaLayout};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -143,16 +144,11 @@ const MOONSHINE_MEDIUM_STREAMING_EN_URL: &str =
 
 pub const LAYA_ENGLISH: &str = audio_graph_decision_engine::LAYA_ENGLISH;
 pub const LAYA_MULTILINGUAL: &str = audio_graph_decision_engine::LAYA_MULTILINGUAL;
-const LAYA_BUNDLE_FILES: &[&str] = audio_graph_decision_engine::LAYA_BUNDLE_FILES;
+// Written with the files in import staging so provenance follows the atomic rename.
+const LAYA_IMPORT_MARKER: &str = ".audiograph-laya-imported";
 const LAYA_ENGLISH_URL: &str =
     "https://huggingface.co/receptron/laya-onnx/resolve/d42786bdff8a7550316339c5fbf8f46caa83ea1b";
 const LAYA_MULTILINGUAL_URL: &str = "https://huggingface.co/soyelmismo/laya-multilingual-onnx/resolve/0966c4fa58da6878b39e7e14cb5e93313b82d828";
-const LAYA_MULTILINGUAL_FILES: &[&str] = &[
-    "model-fp32.onnx",
-    "rl_agent_config.json",
-    "tokenizer/tokenizer.json",
-    "tokenizer/tokenizer_config.json",
-];
 // Decision 3.0 (vllm-sr/d3-*): component directories named after the d3 engine ids, pinned to the
 // revisions the d3 parity fixtures were generated from.
 const D3_COMMON_FILES: [&str; 4] = [
@@ -617,25 +613,8 @@ pub(crate) fn decision_model_cached(models_dir: &Path, id: &str) -> bool {
         })
 }
 
-/// Directory layouts `Model::load` reads for a Laya checkpoint: the `export/` bundle (`laya.onnx` with
-/// external data and `laya_config.json`, what `multilingual.py` writes) and, for multilingual, the hosted
-/// repository layout its model-manager entry downloads.
-fn laya_layouts(checkpoint: &str) -> Option<&'static [&'static [&'static str]]> {
-    match checkpoint {
-        LAYA_ENGLISH => Some(&[LAYA_BUNDLE_FILES]),
-        LAYA_MULTILINGUAL => Some(&[LAYA_MULTILINGUAL_FILES, LAYA_BUNDLE_FILES]),
-        _ => None,
-    }
-}
-
-/// Whether `path` holds a Laya bundle in a layout other than the one the model manager downloads (an
-/// imported multilingual `export/` bundle). It is valid as is, so a download must not replace it.
-fn is_imported_laya_layout(path: &Path, filename: &str, hosted: Option<&[&str]>) -> bool {
-    laya_layouts(filename).is_some_and(|layouts| {
-        layouts
-            .iter()
-            .any(|files| Some(*files) != hosted && verify_archive_dir(path, files))
-    })
+fn is_laya_checkpoint(checkpoint: &str) -> bool {
+    matches!(checkpoint, LAYA_ENGLISH | LAYA_MULTILINGUAL)
 }
 
 /// Serializes Laya imports: the single-instance app then owns every `.importing` directory it finds.
@@ -655,11 +634,10 @@ fn install_laya_bundle_into(
     checkpoint: &str,
     source: &Path,
 ) -> Result<PathBuf, String> {
-    let layouts = laya_layouts(checkpoint).ok_or("Unknown Laya checkpoint")?;
-    let files = layouts
-        .iter()
-        .copied()
-        .find(|files| verify_archive_dir(source, files))
+    if !is_laya_checkpoint(checkpoint) {
+        return Err("Unknown Laya checkpoint".into());
+    }
+    let layout = LayaLayout::detect(checkpoint, source)
         .ok_or("Laya export is missing required non-empty bundle files")?;
     // Held from the target check to the final rename so no import removes another's staging directory.
     let _import = LAYA_IMPORT_LOCK
@@ -679,7 +657,7 @@ fn install_laya_bundle_into(
     }
     fs::create_dir(&staging).map_err(|e| format!("Failed to create import directory: {e}"))?;
     let result = (|| {
-        for component in files {
+        for component in layout.required_files() {
             let destination = staging.join(component);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)
@@ -688,6 +666,11 @@ fn install_laya_bundle_into(
             fs::copy(source.join(component), destination)
                 .map_err(|e| format!("Failed to copy bundle component: {e}"))?;
         }
+        if LayaLayout::detect(checkpoint, &staging) != Some(layout) {
+            return Err("Copied Laya export is incomplete".into());
+        }
+        fs::write(staging.join(LAYA_IMPORT_MARKER), [])
+            .map_err(|e| format!("Failed to record Laya import: {e}"))?;
         fs::rename(&staging, &target).map_err(|e| format!("Failed to install Laya bundle: {e}"))?;
         Ok(target)
     })();
@@ -790,9 +773,11 @@ fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
     }
     if let Some(required) = def.component_required_files {
         let exists = path.exists();
-        // An imported Laya export is installed even though it is not the downloaded layout.
-        let valid = verify_archive_dir(path, required)
-            || is_imported_laya_layout(path, def.filename, def.component_required_files);
+        let valid = if is_laya_checkpoint(def.filename) {
+            LayaLayout::detect(def.filename, path).is_some()
+        } else {
+            verify_archive_dir(path, required)
+        };
         return (exists, exists && valid);
     }
 
@@ -1025,7 +1010,7 @@ pub fn delete_model<R: tauri::Runtime>(
     let normalized = filename.to_ascii_lowercase();
     let import_staging = normalized
         .strip_suffix(".importing")
-        .is_some_and(|checkpoint| laya_layouts(checkpoint).is_some());
+        .is_some_and(is_laya_checkpoint);
     if filename.is_empty()
         || filename == "."
         || filename.starts_with('.') && normalized.ends_with(".transfer")
@@ -1613,6 +1598,8 @@ mod tests {
         };
         let export = bundle("export", LAYA_BUNDLE_FILES);
         let hosted = bundle("hosted", LAYA_MULTILINGUAL_FILES);
+        fs::write(export.join("model-fp32.onnx"), b"stray hosted graph").unwrap();
+        fs::write(hosted.join("laya.onnx"), b"stray export graph").unwrap();
         let multilingual = MODELS
             .iter()
             .find(|m| m.filename == LAYA_MULTILINGUAL)
@@ -1623,6 +1610,7 @@ mod tests {
         fs::create_dir_all(root.join(format!("{LAYA_MULTILINGUAL}.importing"))).unwrap();
         let installed = install_laya_bundle_into(&root, LAYA_MULTILINGUAL, &export).unwrap();
         assert!(verify_archive_dir(&installed, LAYA_BUNDLE_FILES));
+        assert!(!installed.join("model-fp32.onnx").exists());
         assert_eq!(
             model_exists_and_is_valid(&installed, multilingual),
             (true, true)
@@ -1632,6 +1620,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let installed = install_laya_bundle_into(&root, LAYA_MULTILINGUAL, &hosted).unwrap();
         assert!(verify_archive_dir(&installed, LAYA_MULTILINGUAL_FILES));
+        assert!(!installed.join("laya.onnx").exists());
         assert_eq!(
             model_exists_and_is_valid(&installed, multilingual),
             (true, true)

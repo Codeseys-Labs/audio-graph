@@ -85,16 +85,15 @@ fn reply(range: Option<u64>, headers: &'static str, body: &[u8]) -> Reply {
 }
 
 fn laya_download<'a>(checkpoint: &str, url: &'a str) -> (ModelDef<'a>, Manifest) {
-    let mut def = bare(url);
-    let (name, files) = match checkpoint {
-        LAYA_ENGLISH => (LAYA_ENGLISH, LAYA_BUNDLE_FILES),
-        LAYA_MULTILINGUAL => (LAYA_MULTILINGUAL, LAYA_MULTILINGUAL_FILES),
-        _ => panic!("unknown fixture checkpoint"),
-    };
-    def.filename = name;
-    def.component_required_files = Some(files);
+    let catalog = MODELS
+        .iter()
+        .find(|model| model.filename == checkpoint)
+        .unwrap();
+    let def = ModelDef { url, ..*catalog };
     let pins = Manifest {
-        files: files
+        files: def
+            .component_required_files
+            .unwrap()
             .iter()
             .map(|file| (file.to_string(), pin(DATA)))
             .collect(),
@@ -158,17 +157,24 @@ async fn laya_legacy_english_import_requires_explicit_deletion_before_pinned_dow
     context.config_mut().identifier = format!("com.audiograph.laya-test-{}", uuid::Uuid::new_v4());
     let app = tauri::test::mock_builder().build(context).unwrap();
     let root = get_models_dir(app.handle()).unwrap();
-    let target = root.join(LAYA_ENGLISH);
-    write_laya_files(&target, LAYA_BUNDLE_FILES, b"local-bytes");
+    let imported = crate::storage_roots::legacy_models_root(&root)
+        .unwrap_or_else(|| root.clone())
+        .join(LAYA_ENGLISH);
+    write_laya_files(&imported, LAYA_BUNDLE_FILES, b"local-bytes");
     assert!(decision_model_cached(&root, LAYA_ENGLISH));
     let error = laya_install_without_http(&root, LAYA_ENGLISH)
         .await
         .unwrap_err();
     assert!(error.contains("delete"), "{error}");
-    assert_eq!(fs::read(target.join("laya.onnx")).unwrap(), b"local-bytes");
+    assert_eq!(
+        fs::read(imported.join("laya.onnx")).unwrap(),
+        b"local-bytes"
+    );
     assert!(decision_model_cached(&root, LAYA_ENGLISH));
 
     delete_model(app.handle(), LAYA_ENGLISH).unwrap();
+    assert!(!imported.exists());
+    let target = root.join(LAYA_ENGLISH);
     let replies = LAYA_BUNDLE_FILES
         .iter()
         .map(|_| reply(None, FULL, DATA))
@@ -198,6 +204,10 @@ async fn laya_mixed_multilingual_verifies_the_files_selected_for_loading() {
     let target = store.0.join(LAYA_MULTILINGUAL);
     write_laya_files(&target, LAYA_BUNDLE_FILES, b"local export");
     fs::write(target.join("model-fp32.onnx"), b"stray").unwrap();
+    assert_eq!(
+        LayaLayout::detect(LAYA_MULTILINGUAL, &target),
+        Some(LayaLayout::Export)
+    );
     assert!(decision_model_cached(&store.0, LAYA_MULTILINGUAL));
     laya_install_without_http(&store.0, LAYA_MULTILINGUAL)
         .await
@@ -205,6 +215,14 @@ async fn laya_mixed_multilingual_verifies_the_files_selected_for_loading() {
 
     // With both layouts complete, the preferred hosted graph needs its own valid pins.
     write_laya_files(&target, LAYA_MULTILINGUAL_FILES, DATA);
+    assert_eq!(
+        LayaLayout::detect(LAYA_MULTILINGUAL, &target),
+        Some(LayaLayout::HostedMultilingual)
+    );
+    assert_eq!(
+        LayaLayout::detect(LAYA_ENGLISH, &target),
+        Some(LayaLayout::Export)
+    );
     laya_install_without_http(&store.0, LAYA_MULTILINGUAL)
         .await
         .unwrap();

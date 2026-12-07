@@ -2,8 +2,8 @@ mod sequence;
 
 use crate::{
     DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, DecisionState, Egress,
-    EngineConfig, EngineLimits, ExecutionProvider, LAYA_ENGLISH, LAYA_MULTILINGUAL, OrderedMap,
-    Question, Usage,
+    EngineConfig, EngineLimits, ExecutionProvider, LAYA_ENGLISH, LAYA_MULTILINGUAL, LayaLayout,
+    OrderedMap, Question, Usage,
 };
 use async_trait::async_trait;
 use ort::{
@@ -152,16 +152,13 @@ fn provider_builder(
 impl Model {
     fn load(
         directory: &Path,
+        checkpoint: &str,
         provider: ExecutionProvider,
         threads: Option<usize>,
     ) -> Result<Self, DecisionError> {
-        let (graph_file, config_file) = if directory.join("model-fp32.onnx").is_file() {
-            ("model-fp32.onnx", "rl_agent_config.json")
-        } else {
-            ("laya.onnx", "laya_config.json")
-        };
+        let layout = LayaLayout::detect(checkpoint, directory).ok_or(DecisionError::Internal)?;
         let config: Config = serde_json::from_slice(
-            &std::fs::read(directory.join(config_file)).map_err(|_| DecisionError::Internal)?,
+            &std::fs::read(directory.join(layout.config())).map_err(|_| DecisionError::Internal)?,
         )
         .map_err(|_| DecisionError::Internal)?;
         if config.max_len < 16 || config.max_len > 1024 || config.head_max_len < 16 {
@@ -199,7 +196,7 @@ impl Model {
             mask_text,
         };
         let session = internal(
-            provider_builder(provider, threads)?.commit_from_file(directory.join(graph_file)),
+            provider_builder(provider, threads)?.commit_from_file(directory.join(layout.graph())),
         )?;
         let required_inputs = [
             "input_ids",
@@ -430,7 +427,7 @@ impl DecisionEngine for LayaEngine {
             };
             let mut slot = slot.lock().map_err(|_| DecisionError::Internal)?;
             if slot.is_none() {
-                *slot = Some(Model::load(&directory, provider, threads)?);
+                *slot = Some(Model::load(&directory, folder, provider, threads)?);
             }
             slot.as_mut()
                 .ok_or(DecisionError::Internal)?

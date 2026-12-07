@@ -58,20 +58,39 @@ impl Manifest {
         name: &str,
         components: Option<&[&str]>,
         archive: Option<&[&str]>,
-    ) -> bool {
+    ) -> Result<bool, String> {
+        let files_verified = || {
+            self.files
+                .iter()
+                .all(|(name, pin)| pin.verifies(&target.join(name)))
+        };
+        if is_laya_checkpoint(name) {
+            if entry(target)?.is_none() {
+                return Ok(false);
+            }
+            let Some(layout) = LayaLayout::detect(name, target) else {
+                return Err("Existing Laya checkpoint is incomplete. To download a replacement, delete it first.".into());
+            };
+            // Older multilingual exports have a distinct layout. Older imports with hosted
+            // filenames are indistinguishable from damaged managed bytes on a pin mismatch.
+            if (name == LAYA_MULTILINGUAL && layout == LayaLayout::Export)
+                || entry(&target.join(LAYA_IMPORT_MARKER))?.is_some_and(|m| m.is_file())
+                || files_verified()
+            {
+                return Ok(true);
+            }
+            return Err("Existing Laya checkpoint differs from the pinned download. To download a replacement, delete it first.".into());
+        }
         if !target.exists() {
-            return false;
+            return Ok(false);
         }
         if components.is_some() || archive.is_some() {
-            return is_imported_laya_layout(target, name, components)
-                || self
-                    .files
-                    .iter()
-                    .all(|(name, pin)| pin.verifies(&target.join(name)));
+            return Ok(files_verified());
         }
-        self.payload
+        Ok(self
+            .payload
             .as_ref()
-            .is_some_and(|pin| pin.verifies(target))
+            .is_some_and(|pin| pin.verifies(target)))
     }
 }
 
@@ -405,7 +424,7 @@ pub(super) async fn install(
             let workspace = Workspace::claim(&root, name)?;
             let existing = crate::storage_roots::model_path(&root, name);
             let cached = pins
-                .installed(&existing, name, components, archive)
+                .installed(&existing, name, components, archive)?
                 .then_some(existing);
             Ok((workspace, cached))
         })
