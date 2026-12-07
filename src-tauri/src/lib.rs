@@ -822,6 +822,8 @@ pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) ->
         commands::get_model_status,
         commands::get_local_compute_status,
         commands::load_llm_model,
+        commands::unload_llm_model,
+        commands::unload_local_model,
         commands::configure_api_endpoint,
         commands::load_settings_cmd,
         commands::save_settings_cmd,

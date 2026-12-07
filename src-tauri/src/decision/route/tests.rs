@@ -119,6 +119,28 @@ async fn native_guard_parks_only_successful_loads_and_releases_evicted_residents
             cache: cache.cached.clone(),
         }
     };
+    // Hold a separate scheduler reservation through unloading the decision.
+    let unrelated = scheduler
+        .admit(Request {
+            threads: ThreadPartition::default(),
+            priority: Priority::P0PinnedVad,
+            ..request_resources
+        })
+        .unwrap();
+    let active = guard(false);
+    assert!(active.system_one(&request()).await.is_ok());
+    assert_eq!(
+        cache.unload(),
+        Err(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode::LocalResourceBusy)
+    );
+    drop(active);
+    assert_eq!(cache.unload(), Ok(true));
+    assert_eq!(cache.unload(), Ok(false));
+    assert_eq!(
+        scheduler.try_snapshot().unwrap().reserved_ram_bytes,
+        unrelated.allocation().ram
+    );
+    drop(unrelated);
     let failed = guard(true);
     assert!(failed.system_one(&request()).await.is_err());
     drop(failed);

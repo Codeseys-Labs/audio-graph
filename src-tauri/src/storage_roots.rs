@@ -6,7 +6,8 @@
 //! | credentials | `<config>/audio-graph` | credential files |
 //! | logs | `$AUDIOGRAPH_DATA_DIR/logs`, else `<config>/audio-graph/logs` | `audio-graph.log`, archived logs |
 //! | settings | `<config>/<app identifier>` | `config.yaml` |
-//! | app data | `<data>/<app identifier>` | `models/`, legacy `settings.json` |
+//! | models | per-user local data/<app identifier>/models | managed model downloads |
+//! | app data | `<data>/<app identifier>` | legacy `settings.json` |
 //!
 //! In production callers that write create what they need.
 //! An explicit profile redirects every root, including recovery and webview data.
@@ -129,6 +130,11 @@ mod os_base {
 
     pub(super) fn config() -> Option<PathBuf> {
         dirs::config_dir()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn local_data() -> Option<PathBuf> {
+        dirs::data_local_dir()
     }
 
     pub(super) fn data() -> Option<PathBuf> {
@@ -375,7 +381,7 @@ pub(crate) fn settings_root<R: tauri::Runtime>(
     Ok(path)
 }
 
-/// Managed models and the legacy `settings.json`.
+/// The per-user app data folder containing the legacy `settings.json`.
 pub(crate) fn app_data_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
@@ -388,11 +394,62 @@ pub(crate) fn app_data_root<R: tauri::Runtime>(
     Ok(path)
 }
 
-/// The managed model folder under the per-user app data root.
+/// Managed model writes use LocalAppData on Windows and follow an explicit profile.
 pub(crate) fn models_root<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<PathBuf, StorageRootError> {
+    #[cfg(windows)]
+    if profile_root()?.is_none() {
+        let primary = models_root_in(app_data_root_in(base::local_data(), identifier(app)))?;
+        #[cfg(test)]
+        test_root::assert_owned(&primary);
+        if legacy_models_root(&primary).is_some_and(|legacy| legacy.is_dir()) {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| log::warn!("Existing models in Roaming AppData are still available. New model downloads use LocalAppData."));
+        }
+        return Ok(primary);
+    }
     models_root_in(app_data_root(app))
+}
+
+/// Only the default Windows models store has a roaming predecessor.
+#[cfg(windows)]
+fn legacy_models_root(primary: &std::path::Path) -> Option<PathBuf> {
+    if !matches!(profile_root(), Ok(None)) {
+        return None;
+    }
+    let local = base::local_data()?;
+    let relative = primary.strip_prefix(local).ok()?;
+    if relative.file_name()? != "models" || relative.components().count() > 2 {
+        return None;
+    }
+    let legacy = base::data()?.join(relative);
+    (primary != legacy).then_some(legacy)
+}
+
+/// Select the store independently for each model, including on mixed installs.
+/// A present local entry (even a dangling link) owns the name.
+pub(crate) fn model_read_root<'a>(
+    primary: &'a std::path::Path,
+    name: &std::path::Path,
+) -> std::borrow::Cow<'a, std::path::Path> {
+    #[cfg(windows)]
+    if name
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && matches!(std::fs::symlink_metadata(primary.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && let Some(legacy) = legacy_models_root(primary)
+        && std::fs::symlink_metadata(legacy.join(name)).is_ok()
+    {
+        return std::borrow::Cow::Owned(legacy);
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    std::borrow::Cow::Borrowed(primary)
+}
+
+pub(crate) fn model_path(primary: &std::path::Path, name: impl AsRef<std::path::Path>) -> PathBuf {
+    model_read_root(primary, name.as_ref()).join(name)
 }
 
 fn identifier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> &str {
@@ -422,6 +479,11 @@ pub(crate) mod test_root {
 
         pub(in crate::storage_roots) fn config() -> Option<PathBuf> {
             Some(process_root().join("config"))
+        }
+
+        #[cfg(windows)]
+        pub(in crate::storage_roots) fn local_data() -> Option<PathBuf> {
+            Some(process_root().join("local-data"))
         }
 
         pub(in crate::storage_roots) fn data() -> Option<PathBuf> {
@@ -834,9 +896,16 @@ mod tests {
             );
             let app_data = app_data_root_in(os_base::data(), name);
             assert_eq!(app_data.clone().ok(), app.path().app_data_dir().ok());
+            #[cfg(windows)]
+            let models_base = app_data_root_in(os_base::local_data(), name);
+            #[cfg(not(windows))]
+            let models_base = app_data;
             assert_eq!(
-                models_root_in(app_data).ok(),
-                app.path().app_data_dir().ok().map(|dir| dir.join("models"))
+                models_root_in(models_base).ok(),
+                app.path()
+                    .app_local_data_dir()
+                    .ok()
+                    .map(|dir| dir.join("models"))
             );
         }
     }

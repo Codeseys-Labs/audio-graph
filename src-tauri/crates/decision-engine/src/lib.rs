@@ -61,6 +61,8 @@ impl ExecutionProvider {
 pub struct EngineConfig {
     /// The existing model manager's get_models_dir(app), never a second cache.
     pub models_dir: PathBuf,
+    /// The desktop host resolves each checkpoint separately on mixed-store installs.
+    pub resolve_model: fn(&std::path::Path, &str) -> PathBuf,
     pub execution_provider: ExecutionProvider,
     pub cpu_threads: Option<usize>,
     pub allow_large_choice_sets: bool,
@@ -70,6 +72,7 @@ impl EngineConfig {
     pub fn new(models_dir: PathBuf) -> Self {
         Self {
             models_dir,
+            resolve_model: |root, name| root.join(name),
             execution_provider: ExecutionProvider::Cpu,
             cpu_threads: None,
             allow_large_choice_sets: false,

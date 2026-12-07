@@ -338,7 +338,8 @@ struct LoadedModels {
 }
 
 pub struct LayaEngine {
-    directory: PathBuf,
+    english_directory: PathBuf,
+    multilingual_directory: PathBuf,
     provider: ExecutionProvider,
     threads: Option<usize>,
     allow_large: bool,
@@ -358,7 +359,8 @@ impl LayaEngine {
             });
         }
         Ok(Self {
-            directory: config.models_dir.clone(),
+            english_directory: (config.resolve_model)(&config.models_dir, LAYA_ENGLISH),
+            multilingual_directory: (config.resolve_model)(&config.models_dir, LAYA_MULTILINGUAL),
             provider: config.execution_provider,
             threads: config.cpu_threads,
             allow_large: config.allow_large_choice_sets,
@@ -413,7 +415,10 @@ impl DecisionEngine for LayaEngine {
         let checkpoint = checkpoint_for_request(request);
         let request = request.clone();
         let models = Arc::clone(&self.models);
-        let directory = self.directory.clone();
+        let directory = match checkpoint {
+            Checkpoint::English => self.english_directory.clone(),
+            Checkpoint::Multilingual => self.multilingual_directory.clone(),
+        };
         let provider = self.provider;
         let threads = self.threads;
         let allow_large = self.allow_large;
@@ -425,7 +430,7 @@ impl DecisionEngine for LayaEngine {
             };
             let mut slot = slot.lock().map_err(|_| DecisionError::Internal)?;
             if slot.is_none() {
-                *slot = Some(Model::load(&directory.join(folder), provider, threads)?);
+                *slot = Some(Model::load(&directory, provider, threads)?);
             }
             slot.as_mut()
                 .ok_or(DecisionError::Internal)?

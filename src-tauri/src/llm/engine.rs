@@ -235,7 +235,13 @@ impl ResidentClaim {
         let mut slot = residency.lock().unwrap();
         *slot = Some(match slot.take()? {
             ActorResident::Idle(idle) => {
-                let (mut token, lease) = idle.resume()?;
+                let (mut token, lease) = match idle.resume_or_return() {
+                    Ok(active) => active,
+                    Err(idle) => {
+                        *slot = Some(ActorResident::Idle(idle));
+                        return None;
+                    }
+                };
                 token.armed = false;
                 ActorResident::Active {
                     lease,
@@ -330,6 +336,35 @@ impl From<LlmEngine> for LlmSlot {
 
 #[cfg(feature = "llm-llama")]
 impl LlmSlot {
+    pub(crate) fn unload(&mut self) -> Result<bool, Code> {
+        let mut removed = false;
+        if let Some(engine) = &self.resident {
+            let residency = engine.tx.residency.as_ref().ok_or(Code::Unsupported)?;
+            let idle = {
+                let mut resident = residency.lock().unwrap();
+                if matches!(*resident, Some(ActorResident::Active { .. })) {
+                    return Err(Code::LocalResourceBusy);
+                }
+                resident.take()
+            };
+            // The actor locks residency after dropping its native resources.
+            // Never wait for its acknowledgement while holding that lock.
+            if let Some(ActorResident::Idle(token)) = idle {
+                match token.unload() {
+                    Ok(was_resident) => removed = was_resident,
+                    Err(code) => {
+                        *residency.lock().unwrap() = Some(ActorResident::Idle(token));
+                        return Err(code);
+                    }
+                }
+            }
+            engine.tx.lifetime.wait();
+        }
+        self.resident = None;
+        self.desired = None;
+        Ok(removed)
+    }
+
     pub(super) fn load(
         &mut self,
         spec: Option<LlmLoadSpec>,
@@ -554,8 +589,12 @@ impl LlmEngine {
                     },
                     &residency,
                 );
-                // Native objects have been dropped. Release any remaining reservation.
-                residency.lock().unwrap().take();
+                // Eviction owns an idle reservation until the actor acknowledges
+                // teardown. Keep its lookup handle for a racing explicit unload.
+                let mut resident = residency.lock().unwrap();
+                if matches!(*resident, Some(ActorResident::Active { .. })) {
+                    resident.take();
+                }
             })
             .map_err(|_| engine_failure(Code::Internal))?;
 
@@ -916,6 +955,10 @@ fn engine_loop(
             .with_n_gpu_layers(layers)
             .with_devices(device.as_slice())
             .ok()?;
+        // ggml opens a UTF-16 path with the Windows CRT. Rust's verbatim
+        // absolute path also works when the managed profile exceeds MAX_PATH.
+        #[cfg(windows)]
+        let model_path = std::fs::canonicalize(model_path).ok()?;
         LlamaModel::load_from_file(backend, model_path, &params).ok()
     }) {
         Ok(m) => m,
@@ -1556,6 +1599,57 @@ mod model_backed_tests {
         let _live = scheduler.admit(live).unwrap();
         assert_eq!(send().unwrap_err(), engine_not_loaded());
         actor.join().unwrap();
+    }
+
+    #[test]
+    fn unload_keeps_in_flight_work_and_its_lease_then_clears_the_reload_target() {
+        let (slot, spec) = scheduled_test_slot();
+        let scheduler = spec.scheduler.clone();
+        let handle = LlmEngine::load_slot(&slot, Some(spec), false).unwrap();
+        let (reply, receive) = sync_channel(0);
+        handle
+            .tx
+            .send(EngineReq::Chat {
+                messages: vec![],
+                graph_context: String::new(),
+                params: Default::default(),
+                reply,
+            })
+            .unwrap();
+        drop(handle);
+        // The queue's claim survives dropping the requesting handle. The actor
+        // cannot finish dispatch until we receive its synchronous reply.
+        assert_eq!(slot.lock().unwrap().unload(), Err(Code::LocalResourceBusy));
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
+        assert_eq!(receive.recv().unwrap().unwrap().text, "reloaded");
+        let old = slot.lock().unwrap().resident.clone().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match slot.lock().unwrap().unload() {
+                Ok(true) => break,
+                Err(Code::LocalResourceBusy) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                result => panic!("unload failed: {result:?}"),
+            }
+        }
+        assert!(!old.is_loaded());
+        assert_eq!(old.pinned().err(), Some(engine_not_loaded()));
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+        assert_eq!(slot.lock().unwrap().unload(), Ok(false));
+        assert_eq!(
+            LlmEngine::load_slot(&slot, None, false).err(),
+            Some(engine_not_loaded())
+        );
+        assert!(
+            scheduler
+                .admit(crate::settings::compute::model_request(
+                    audio_graph_local_compute::WorkloadKind::SttLive,
+                    100,
+                    false
+                ))
+                .is_ok()
+        );
     }
 
     #[test]

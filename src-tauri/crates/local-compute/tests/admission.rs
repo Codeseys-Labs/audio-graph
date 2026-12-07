@@ -75,6 +75,12 @@ fn ledger_counts_loaded_pending_and_parked_reservations() {
                 idle_residents: 1,
             })
         );
+        assert_eq!(parked.unload(), Ok(true));
+        assert_eq!(parked.unload(), Ok(false));
+        let remaining = reader.try_snapshot().unwrap();
+        assert_eq!(remaining.reserved_vram_bytes, 3 * GIB);
+        assert_eq!(remaining.pending_vram_bytes, 2 * GIB);
+        assert_eq!(remaining.reserved_threads, 2);
         drop((active, pending, parked));
         assert_eq!(reader.try_snapshot().unwrap().reserved_vram_bytes, 0);
     }
@@ -345,6 +351,46 @@ fn refresh_lru_and_unload_only_the_oldest_eligible_payload() {
     drop(first);
     assert!(a.load(Ordering::SeqCst));
     drop(urgent);
+}
+
+#[test]
+fn explicit_unload_reports_busy_until_the_competing_destructor_releases_the_lease() {
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    struct Model(SyncSender<()>, Receiver<()>);
+    impl Drop for Model {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            let _ = self.1.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+    let scheduler = LocalResourceScheduler::new(
+        Probe::new(MemoryKind::Discrete, 8 * GIB, 8 * GIB),
+        8 * GIB,
+        3,
+    );
+    let (entered, dropping) = sync_channel(1);
+    let (release, resume) = sync_channel(1);
+    let parked = scheduler
+        .admit(request(Priority::P4Elastic))
+        .unwrap()
+        .park(Model(entered, resume));
+    std::thread::scope(|scope| {
+        let high = scope.spawn(|| scheduler.admit(request(Priority::P1LiveStt)).unwrap());
+        dropping
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let result = parked.unload();
+        let during = scheduler.try_snapshot().unwrap();
+        release.send(()).unwrap();
+        let active = high.join().unwrap();
+        assert_eq!(result, Err(LocalResourceBusy));
+        assert_eq!(during.reserved_vram_bytes, GIB);
+        assert_eq!(parked.unload(), Ok(false));
+        assert_eq!(
+            scheduler.try_snapshot().unwrap().reserved_vram_bytes,
+            active.allocation().vram
+        );
+    });
 }
 
 #[test]
