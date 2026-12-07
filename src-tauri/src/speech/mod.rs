@@ -12812,6 +12812,200 @@ mod tests_status {
         );
     }
 
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_late_canonical_final_refreshes_persisted_graph_and_index() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let session = app.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            let (resume, count) = held_canonical_final(&app);
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            let service_stopped = Arc::new(AtomicBool::new(false));
+            let stopped = service_stopped.clone();
+            let final_state = app.clone();
+            let (observed, at_service_stop) = std::sync::mpsc::channel();
+            let (stop, wait) = std::sync::mpsc::channel();
+            crate::worker_group::finalization_workers()
+                .spawn_service(
+                    "final-inference-fixture",
+                    move || {
+                        let _ = wait.recv();
+                    },
+                    move || {
+                        stopped.store(true, Ordering::SeqCst);
+                        let _ = observed.send((
+                            committed_question(&final_state).is_some(),
+                            final_state
+                                .knowledge_graph
+                                .lock()
+                                .unwrap()
+                                .snapshot()
+                                .nodes
+                                .iter()
+                                .any(|node| node.name == "orchard" && node.mention_count == 1),
+                        ));
+                        let _ = stop.send(());
+                    },
+                )
+                .unwrap();
+            let prior_session = session.clone();
+            let release = std::thread::spawn(move || {
+                let limit = std::time::Instant::now() + Duration::from_secs(16);
+                while !crate::test_log_capture::process_logs_contain("shutdown.graph_save.done") {
+                    assert!(
+                        std::time::Instant::now() < limit,
+                        "missing original graph save"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let live = !service_stopped.load(Ordering::SeqCst);
+                assert_eq!(
+                    crate::sessions::find_session(&prior_session)
+                        .unwrap()
+                        .status,
+                    "active"
+                );
+                resume.send(()).unwrap();
+                live
+            });
+            let handles = Arc::new(crate::ShutdownHandles::new(&app));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            let service_was_live = release.join().unwrap();
+            let records = crate::test_log_capture::render(&logs.finish());
+            assert!(
+                records.contains("shutdown.transcript_event_writer.late_done"),
+                "{records}"
+            );
+            assert!(
+                records.contains("shutdown.transcript_writer.late_done"),
+                "{records}"
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+            assert_final_work_once(&app);
+            let display =
+                std::fs::read_to_string(crate::user_data::transcript_path(&session).unwrap())
+                    .unwrap();
+            let mut rows = display.lines();
+            let row: crate::state::TranscriptSegment =
+                serde_json::from_str(rows.next().unwrap()).unwrap();
+            assert_eq!(row.text, FINAL_QUESTION);
+            assert!(rows.next().is_none());
+            let path = crate::user_data::graph_path(&session).unwrap();
+            let saved = crate::graph::temporal::TemporalKnowledgeGraph::load_from_file(&path)
+                .unwrap()
+                .snapshot();
+            assert_eq!(
+                saved
+                    .nodes
+                    .iter()
+                    .find(|node| node.name == "orchard")
+                    .map(|node| node.mention_count),
+                Some(1)
+            );
+            let stats = crate::sessions::find_session(&session).unwrap();
+            assert_eq!(
+                (
+                    stats.status.as_str(),
+                    stats.segment_count,
+                    stats.entity_count
+                ),
+                ("complete", 1, saved.nodes.len() as u64)
+            );
+            assert!(
+                service_was_live,
+                "inference service closed before the recovered final"
+            );
+            assert_eq!(at_service_stop.try_recv().unwrap(), (true, true));
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_joins_native_receiver_retired_after_first_sweep() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let shared = moonshine_shared_for_app(&app, super::shared_test_app_handle());
+            let workers = shared.workers.clone();
+            let retired = app.retired_session_workers.clone();
+            let (release, held) = std::sync::mpsc::channel();
+            let child = workers
+                .spawn_child("deepgram-rx-review", move || {
+                    drop(shared);
+                    held.recv_timeout(Duration::from_secs(15)).unwrap();
+                })
+                .unwrap();
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            *app.speech_processor_thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                wait_until("first session join timed out", || {
+                    crate::test_log_capture::process_logs_contain(
+                        "shutdown.session_workers.timeout",
+                    )
+                });
+                assert!(!super::join_worker_with_bounded_wait(
+                    child.into_handle(),
+                    Duration::ZERO,
+                    "deepgram-rx-review",
+                    &retired
+                ));
+            }));
+            let release_thread = std::thread::spawn(move || {
+                wait_until("app worker outcome", || {
+                    crate::test_log_capture::process_logs_contain("shutdown.app_workers.timeout")
+                        || crate::test_log_capture::process_logs_contain(
+                            "shutdown.app_workers.done",
+                        )
+                });
+                release.send(()).unwrap();
+            });
+            let shutdown = Arc::new(crate::ShutdownHandles::new(&app));
+            shutdown.exit_deadline.arm();
+            crate::graceful_shutdown(&shutdown);
+            let lines = crate::test_log_capture::render(&logs.finish());
+            release_thread.join().unwrap();
+            assert!(lines.contains("shutdown.app_workers.timeout"), "{lines}");
+            assert!(lines.contains("shutdown.app_workers.late_done"), "{lines}");
+            assert!(
+                app.retired_session_workers.lock().unwrap().is_empty(),
+                "late receiver was never joined"
+            );
+            assert_eq!(app.app_workers.pending(), 0);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_exhausted_canonical_recovery_keeps_the_index_incomplete() {
+        crate::user_data::in_private_test_process(|| {
+            let app = AppState::new();
+            let session = app.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            // A previous Stop may already have published a complete row.
+            crate::sessions::finalize_session(&session).unwrap();
+            let (_hold_recovery, count) = held_canonical_final(&app);
+            let log = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&app));
+            handles.exit_deadline.arm();
+            let cutoff = handles.exit_deadline.deadline() - crate::FRAMEWORK_RESERVE;
+            crate::graceful_shutdown(&handles);
+            assert!(std::time::Instant::now() >= cutoff);
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            let row = crate::sessions::find_session(&session).unwrap();
+            assert_eq!(row.status, "active");
+            assert!(row.ended_at.is_none() && row.duration_seconds.is_none());
+            crate::sessions::register_session(&uuid::Uuid::new_v4().to_string()).unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&session).unwrap().status,
+                "crashed"
+            );
+            assert!(
+                crate::test_log_capture::render(&log.finish())
+                    .contains("shutdown.transcript_event_writer.abandoned")
+            );
+        });
+    }
+
     fn held_canonical_final(app: &AppState) -> (std::sync::mpsc::Sender<()>, Arc<AtomicU64>) {
         let ctx = super::shared_to_transcript_context(
             moonshine_shared_for_app(app, super::shared_test_app_handle()),

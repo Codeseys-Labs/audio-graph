@@ -28880,6 +28880,72 @@ mod tests {
         (started, sequence.len() - started)
     }
 
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_drains_full_pipeline_after_dispatcher_backpressure_clears() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            ensure_audio_pipeline_workers(&state, &crate::speech::shared_test_app_handle())
+                .unwrap();
+
+            // A rendezvous reply holds the real dispatcher. Fill its queue, then
+            // park the real pipeline forwarding one more barrier into it.
+            let (hold, release) = crossbeam_channel::bounded(0);
+            state
+                .processed_tx
+                .send(ProcessedPipelineMessage::ResetSession { completion: hold })
+                .unwrap();
+            let (ack, replies) = crossbeam_channel::unbounded();
+            let output_size = state.processed_tx.capacity().unwrap();
+            for _ in 0..output_size {
+                state
+                    .processed_tx
+                    .send_timeout(
+                        ProcessedPipelineMessage::ResetSession {
+                            completion: ack.clone(),
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+            }
+            let barrier = || AudioPipelineInput::ResetSession {
+                completion: ack.clone(),
+            };
+            state.pipeline_tx.send(barrier()).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.pipeline_tx.is_empty() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            let input_size = state.pipeline_tx.capacity().unwrap();
+            for _ in 0..input_size {
+                state.pipeline_tx.try_send(barrier()).unwrap();
+            }
+
+            let outcome = join_workers_on_exit(
+                &state,
+                std::time::Instant::now() + Duration::from_millis(80),
+            );
+            assert_eq!(outcome, crate::shutdown::Outcome::Timeout);
+            release
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            for _ in 0..(output_size + 1 + input_size) {
+                replies
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                state
+                    .app_workers
+                    .drain_on_exit(std::time::Instant::now() + Duration::from_secs(1)),
+                "all barriers drained but the original shutdown request was lost"
+            );
+        });
+    }
+
     fn assert_capture_idle(state: &AppState) {
         assert!(!state.is_capturing.load(Ordering::SeqCst));
         assert!(!state.is_transcribing.load(Ordering::SeqCst));
