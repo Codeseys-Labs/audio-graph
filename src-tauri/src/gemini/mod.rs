@@ -1545,6 +1545,18 @@ async fn connect_gemini_ws(
     Ok(ws_stream.split())
 }
 
+/// Vertex credentials come from the machine (application default credentials
+/// or a service-account file), not from the app's store. The read-only install
+/// mode takes credentials through its own reader only, so it refuses the
+/// Vertex route before any credential is looked for.
+fn vertex_allowed(read_install: bool) -> Result<(), GeminiConnectError> {
+    if read_install {
+        Err(GeminiConnectError::auth_configuration())
+    } else {
+        Ok(())
+    }
+}
+
 async fn open_ws(
     config: &GeminiConfig,
     resumption_handle: Option<&str>,
@@ -1581,6 +1593,7 @@ async fn open_ws(
             location,
             service_account_path,
         } => {
+            vertex_allowed(crate::storage_roots::read_install_mode())?;
             let scopes = &["https://www.googleapis.com/auth/cloud-platform"];
             let token = if let Some(sa_path) = service_account_path.as_deref().map(str::trim)
                 && !sa_path.is_empty()
@@ -3399,6 +3412,25 @@ mod tests {
             api_key: "key".into()
         }));
         assert!(validate_auth_configuration(&vertex("project", "us-central1")).is_ok());
+    }
+
+    /// The Vertex route is refused in the read-only install mode with the
+    /// closed `invalid_configuration`, and is unchanged outside it.
+    #[test]
+    fn the_vertex_route_is_refused_only_in_the_read_install_mode() {
+        use audio_graph_ipc_contract::runtime_diagnostic::{
+            RuntimeDiagnostic, RuntimeErrorCode, RuntimeErrorDiagnostic,
+        };
+        let refused = vertex_allowed(true).unwrap_err();
+        assert_eq!(refused.category, GeminiErrorCategory::Auth);
+        assert!(matches!(
+            refused.diagnostic,
+            RuntimeDiagnostic::Runtime(RuntimeErrorDiagnostic {
+                code: RuntimeErrorCode::InvalidConfiguration,
+                ..
+            })
+        ));
+        assert!(vertex_allowed(false).is_ok());
     }
 
     /// Sibling of the OpenAI Realtime

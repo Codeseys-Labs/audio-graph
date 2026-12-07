@@ -349,7 +349,7 @@ jobs:
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           # Kit tests read only 4 frontend files plus Rust backend sources and
           # the runtime diagnostic contract crate (#740).
-          kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
+          kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-folder-fingerprint\.py|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
           cargo_manifest_re='^src-tauri/(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$'
           default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming)\.rs))|\.github/workflows/ci\.yml)$'
           opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
