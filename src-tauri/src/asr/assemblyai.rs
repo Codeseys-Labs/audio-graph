@@ -231,9 +231,20 @@ pub use super::AsrParseError as AssemblyAiV3ParseError;
 
 #[derive(Debug)]
 pub struct AssemblyAiV3Parser {
-    source_id: String,
+    /// The source a turn first seen now is attributed to.
+    source_id: Arc<str>,
     response_sequence: u64,
-    revision_numbers_by_turn: HashMap<u64, u64>,
+    turns: HashMap<u64, AssemblyAiV3Turn>,
+}
+
+/// What the parser keeps of a turn it has emitted.
+#[derive(Debug)]
+struct AssemblyAiV3Turn {
+    revision_number: u64,
+    /// The source the turn was first emitted under. It names the turn's span
+    /// for the turn's whole life, so later revisions and speaker revisions of
+    /// the turn stay on that span whatever the stream carries by then.
+    source_id: Arc<str>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -287,15 +298,23 @@ struct AssemblyAiV3SpeakerRevisionResponse {
 impl AssemblyAiV3Parser {
     pub fn new(source_id: impl Into<String>) -> Self {
         Self {
-            source_id: source_id.into(),
+            source_id: Arc::from(source_id.into()),
             response_sequence: 0,
-            revision_numbers_by_turn: HashMap::new(),
+            turns: HashMap::new(),
         }
     }
 
-    pub fn set_source_id_if_no_turns(&mut self, source_id: impl Into<String>) {
-        if self.revision_numbers_by_turn.is_empty() {
-            self.source_id = source_id.into();
+    /// Attribute turns first seen from now on to `source_id`.
+    ///
+    /// The audio one stream carries can change source mid-session: a single
+    /// capture source is sent as itself until a second one appears, and the
+    /// mix of both from then on. Turns already emitted keep the source — and
+    /// so the span id — they were emitted under, including a turn still in
+    /// progress; only turns the provider has not reported yet take the new
+    /// one.
+    pub fn set_source_id_for_new_turns(&mut self, source_id: &str) {
+        if self.source_id.as_ref() != source_id {
+            self.source_id = Arc::from(source_id);
         }
     }
 
@@ -377,14 +396,18 @@ impl AssemblyAiV3Parser {
 
         let turn_order = response.turn_order.unwrap_or(self.response_sequence - 1);
         let provider_item_id = assemblyai_v3_provider_item_id(turn_order);
-        let span_id = assemblyai_v3_span_id(&self.source_id, turn_order);
-        let revision_number = self
-            .revision_numbers_by_turn
+        let turn = self
+            .turns
             .entry(turn_order)
-            .and_modify(|revision| *revision += 1)
-            .or_insert(1);
-        let supersedes =
-            (*revision_number > 1).then(|| revision_ref(&span_id, *revision_number - 1));
+            .or_insert_with(|| AssemblyAiV3Turn {
+                revision_number: 0,
+                source_id: Arc::clone(&self.source_id),
+            });
+        turn.revision_number += 1;
+        let revision_number = turn.revision_number;
+        let source_id = Arc::clone(&turn.source_id);
+        let span_id = assemblyai_v3_span_id(&source_id, turn_order);
+        let supersedes = (revision_number > 1).then(|| revision_ref(&span_id, revision_number - 1));
         let is_final = response.end_of_turn.unwrap_or(false);
         let speaker_id = response.speaker_label.clone();
 
@@ -392,7 +415,7 @@ impl AssemblyAiV3Parser {
             payload: crate::events::AsrSpanRevisionPayload {
                 span_id,
                 provider: ASSEMBLYAI_PROVIDER.to_string(),
-                source_id: self.source_id.clone(),
+                source_id: source_id.to_string(),
                 provider_item_id: Some(provider_item_id.clone()),
                 transcript_segment_id: is_final.then(|| format!("{provider_item_id}@final")),
                 speaker_id: speaker_id.clone(),
@@ -412,7 +435,7 @@ impl AssemblyAiV3Parser {
                 } else {
                     crate::events::AsrSpanStability::Partial
                 },
-                revision_number: *revision_number,
+                revision_number,
                 supersedes,
                 turn_id: Some(provider_item_id),
                 end_of_turn: is_final,
@@ -426,6 +449,14 @@ impl AssemblyAiV3Parser {
         })
     }
 
+    /// The source `turn_order`'s span is named for: the one the turn was
+    /// emitted under, or the current one for a turn not emitted yet.
+    fn turn_source_id(&self, turn_order: u64) -> &str {
+        self.turns
+            .get(&turn_order)
+            .map_or(&self.source_id, |turn| &turn.source_id)
+    }
+
     fn parse_speaker_revisions(
         &self,
         revisions: Vec<AssemblyAiV3SpeakerRevisionResponse>,
@@ -437,7 +468,10 @@ impl AssemblyAiV3Parser {
                 let speaker_id = revision.speaker_label.clone();
                 AssemblyAiV3SpeakerRevision {
                     turn_order: revision.turn_order,
-                    span_id: assemblyai_v3_span_id(&self.source_id, revision.turn_order),
+                    span_id: assemblyai_v3_span_id(
+                        self.turn_source_id(revision.turn_order),
+                        revision.turn_order,
+                    ),
                     provider_item_id,
                     speaker_id: speaker_id.clone(),
                     speaker_label: speaker_id
@@ -1918,6 +1952,75 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// The single-session guard sends one capture source as itself until a
+    /// second one appears, then the mix of both (#702).
+    #[test]
+    fn turns_after_a_switch_to_mixed_audio_are_attributed_to_the_mix() {
+        fn turn(order: u64, text: &str, end_of_turn: bool) -> String {
+            json!({
+                "type": "Turn",
+                "turn_order": order,
+                "transcript": text,
+                "end_of_turn": end_of_turn,
+                "words": [{"text": text, "start": 0, "end": 500, "confidence": 0.9}],
+            })
+            .to_string()
+        }
+        fn speaker_revision(order: u64) -> String {
+            json!({
+                "type": "SpeakerRevision",
+                "revisions": [{"turn_order": order, "speaker_label": "B", "words": []}],
+            })
+            .to_string()
+        }
+        let revision = |parser: &mut AssemblyAiV3Parser, frame: String| {
+            let mut parsed = parser.parse_message(&frame, 1).unwrap();
+            assert_eq!(parsed.revisions.len(), 1);
+            parsed.revisions.remove(0).payload
+        };
+
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        // Before any turn the source is whatever the stream carries now.
+        parser.set_source_id_for_new_turns("mic");
+        let finished = revision(&mut parser, turn(0, "hello", true));
+        let open = revision(&mut parser, turn(1, "how are", false));
+        assert_eq!(finished.source_id, "mic");
+        assert_eq!(open.source_id, "mic");
+
+        // A second source appears: the guard now sends the mix.
+        parser.set_source_id_for_new_turns("mixed");
+
+        // The turn in progress keeps its source and its span.
+        let continued = revision(&mut parser, turn(1, "how are you", true));
+        assert_eq!(continued.source_id, "mic");
+        assert_eq!(continued.span_id, open.span_id);
+        assert_eq!(continued.revision_number, 2);
+        assert_eq!(
+            continued.supersedes.as_deref(),
+            Some(format!("{}@rev1", open.span_id).as_str())
+        );
+
+        // A turn first reported after the switch is the mix's.
+        let mixed = revision(&mut parser, turn(2, "fine thanks", true));
+        assert_eq!(mixed.source_id, "mixed");
+        assert_eq!(mixed.revision_number, 1);
+        assert_ne!(mixed.span_id, assemblyai_v3_span_id("mic", 2));
+        assert_eq!(mixed.span_id, assemblyai_v3_span_id("mixed", 2));
+
+        // Speaker revisions land on each turn's own span.
+        let spans = |parser: &mut AssemblyAiV3Parser, order| {
+            parser
+                .parse_message(&speaker_revision(order), 2)
+                .unwrap()
+                .speaker_revisions
+                .remove(0)
+                .span_id
+        };
+        assert_eq!(spans(&mut parser, 0), finished.span_id);
+        assert_eq!(spans(&mut parser, 1), open.span_id);
+        assert_eq!(spans(&mut parser, 2), mixed.span_id);
     }
 
     #[test]

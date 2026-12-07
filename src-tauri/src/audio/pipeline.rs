@@ -76,12 +76,17 @@ pub enum AudioDiscontinuity {
         current: CaptureTimestampOrigin,
     },
     TimestampEstablished,
+    /// Mixed stream only: its clock reference went quiet and a source with no
+    /// capture timestamps took its place. Later timestamps continue the same
+    /// clock, counted from the audio already emitted.
+    ClockReferenceReplaced,
 }
 
 impl AudioDiscontinuity {
     /// `true` when the source's clock itself changed, so timestamps on either
     /// side of the boundary are not comparable. A [`Self::Gap`] keeps the
-    /// clock: it only skips ahead on it.
+    /// clock: it only skips ahead on it. So does
+    /// [`Self::ClockReferenceReplaced`]: the clock is carried on by counting.
     pub fn changes_clock(&self) -> bool {
         matches!(
             self,
@@ -101,6 +106,10 @@ pub struct AudioSegmentBoundary {
     pub previous_input_rate_hz: Option<u32>,
     /// Native input frames from the previous segment that produced no PCM.
     pub discarded_input_frames: usize,
+    /// `true` only on a mixed chunk, for the boundary of a contributing source
+    /// that is not the mix's clock reference. It records what happened to that
+    /// source; the clock the chunk is stamped on did not change with it.
+    pub contributor_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,10 +128,25 @@ pub struct ProcessedAudioMetadata {
 }
 
 impl ProcessedAudioMetadata {
-    /// `true` when a boundary preceding this PCM changed the source's clock.
+    /// `true` when a boundary preceding this PCM changed the clock this chunk
+    /// is stamped on: the source's own clock, or the mixed clock of a mixed
+    /// chunk. A clock change of a mixed chunk's other contributors is not one
+    /// (see [`Self::has_contributor_clock_change`]).
     pub fn has_clock_change(&self) -> bool {
         self.boundaries
             .iter()
+            .filter(|boundary| !boundary.contributor_only)
+            .flat_map(|boundary| &boundary.discontinuities)
+            .any(AudioDiscontinuity::changes_clock)
+    }
+
+    /// `true` when a contributing source of a mixed chunk changed its own
+    /// clock while the mixed clock carried on. Always `false` on a per-source
+    /// chunk.
+    pub fn has_contributor_clock_change(&self) -> bool {
+        self.boundaries
+            .iter()
+            .filter(|boundary| boundary.contributor_only)
             .flat_map(|boundary| &boundary.discontinuities)
             .any(AudioDiscontinuity::changes_clock)
     }
@@ -468,6 +492,7 @@ impl AudioPipeline {
                     discontinuities: boundaries,
                     previous_input_rate_hz,
                     discarded_input_frames,
+                    contributor_only: false,
                 });
             }
         }
@@ -840,6 +865,7 @@ mod tests {
                 }],
                 previous_input_rate_hz: Some(48_000),
                 discarded_input_frames: 1,
+                contributor_only: false,
             }]
         );
         let chunk = &chunks[2];
@@ -857,6 +883,7 @@ mod tests {
                 }],
                 previous_input_rate_hz: Some(44_100),
                 discarded_input_frames: 1,
+                contributor_only: false,
             }]
         );
     }

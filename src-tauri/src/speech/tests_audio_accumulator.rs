@@ -397,6 +397,7 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
         }],
         previous_input_rate_hz: Some(16_000),
         discarded_input_frames: 0,
+        contributor_only: false,
     });
 
     let flushed = acc
@@ -407,6 +408,10 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert_eq!(flushed.end_time, Duration::from_millis(1_064));
     assert!(flushed.end_time >= flushed.start_time);
     assert!(flushed.audio.iter().all(|s| (*s - 0.25).abs() < 1e-6));
+    assert_eq!(
+        flushed.clock_generation, 0,
+        "the flushed window is labelled with the clock it was captured on"
+    );
 
     // New generation starts cleanly with zero retained overlap from generation 0.
     let next = acc
@@ -416,6 +421,9 @@ fn clock_reset_flushes_pending_window_without_overlap_or_reversed_timestamps() {
     assert_eq!(next.start_time, Duration::from_millis(5));
     assert_eq!(next.end_time, Duration::from_millis(5));
     assert!(next.audio.iter().all(|s| (*s - 0.75).abs() < 1e-6));
+    // Local diarization spans are looked up by this generation, so a span of
+    // the old clock at the same seconds cannot label this segment (#702).
+    assert_eq!(next.clock_generation, 1);
 }
 
 #[test]

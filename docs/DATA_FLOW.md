@@ -148,7 +148,7 @@ flagged explicitly.
 | `audio-pipeline` | 1 | `commands.rs:981` (body `pipeline.rs:132`) | Resample/downmix to 16 kHz mono | Sequential |
 | `audio-dispatcher` | 1 | `commands.rs:1006` | **Fan-out** via `consumers.dispatch` (`:1014`) | Sequential loop, registry fan-out |
 | `speech-processor` (accumulator) | 1 | `commands.rs:1557` (body `speech/mod.rs:2631`) | Accumulate ~2 s segments (batch path) | Sequential |
-| `asr-worker` | 1 | `speech/mod.rs:3041` | Whisper inference + diarization + emit | Sequential per segment |
+| `asr-worker` | 1 | `speech/mod.rs:3041` | Whisper inference + Simple speaker fallback + emit | Sequential per segment |
 | `audio-mixer` | 1 (streaming ASR only) | `audio/mixer.rs` (`spawn_mixer`) | Sum per-source streams into one "mixed" stream | Sequential |
 | `audio-session-guard` | 1 (AssemblyAI / AWS / Sherpa) | `audio/mixer.rs` (`spawn_single_session_guard`) | Pass one source through untouched; mix once a second source appears | Sequential |
 | `diarization-bus` | 1 (sessions with local diarization lanes) | `speech/local_diarization.rs` | Route bus chunks to per-source diarization lanes | Sequential |
@@ -156,7 +156,7 @@ flagged explicitly.
 | `deepgram-event-rx` (deepgram/assemblyai) | 1 | `speech/mod.rs:4200` | Consume provider events → finals/partials | Sequential |
 | `extraction-*` pool | 4 | `speech/mod.rs:26` | Background entity extraction | **rayon**, parallel |
 | `agent-react-*` pool | 2 | `speech/mod.rs:42` | Heuristic agent proposals | **rayon**, parallel |
-| `diarization-clustering` | 1 (live clustering only) | `diarization/worker.rs:380` | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
+| `diarization-clustering` | 1 per source lane (live clustering only) | `diarization/worker.rs` (`LiveDiarizationWorker::spawn`) | Rolling-window clustering diarization | Sequential, SPSC ringbuf in |
 | `llm-executor` | 1 | `llm/executor.rs:172` | Priority queue: chat preempts extraction | Sequential, 1 job at a time |
 | `gemini-ws-rt` | 1 runtime | `gemini/mod.rs:513` | Gemini Live WebSocket | **tokio**, 1 worker |
 | `gemini-audio-sender` | 1 | `commands.rs:3572` | Pump PCM to Gemini | Sequential |
@@ -164,19 +164,25 @@ flagged explicitly.
 | `audio-player` | 1 | `playback/mod.rs:190` | cpal output stream (`!Send`) | Sequential + lock-free ringbuf |
 | `graph-autosave` | 1 | spawned at capture start | Persist graph + transcript every 30 s | Sequential |
 
-> **Note on diarization:** the **batch/streaming ASR** paths have no dedicated
-> diarization thread. `DiarizationWorker::run()` exists
-> (`diarization/mod.rs:350`) but the pipeline calls `process_input(...)`
-> **inline** on the ASR worker/event-receiver thread (e.g. `speech/mod.rs:3454`,
-> `:3729`, `:4076`, `:4464`). For those backends (`Simple`, `Sortformer`)
-> diarization is therefore **sequential, immediately after ASR**.
+> **Note on diarization:** the ASR workers run only the **Simple** speaker
+> heuristic inline. `DiarizationWorker::process_input(...)` is called on the ASR
+> worker/event-receiver thread, immediately after ASR, and always with the
+> Simple backend (`per_utterance_diarization_config`); its label is the fallback
+> a local lane's label replaces.
 >
-> The **live clustering** backend (`DiarizationBackend::Clustering`, ADR-0017 /
-> B16, gated on `diarization-clustering`) is the exception: it runs on its own
-> dedicated `diarization-clustering` thread fed by a lock-free `ringbuf` SPSC tap
-> off the 16 kHz stream (`diarization/worker.rs:1-34`, spawn `:380`). It
-> re-diarizes a rolling window on a fixed cadence and emits only the
-> freshly-covered trailing hop, so it is parallel to the ASR critical path.
+> The **neural** backends never run inline. Both are fed by the `diarization-bus`
+> thread, one lane per capture source (section 6.2), in builds that compile
+> them:
+>
+> - **Sortformer** (`diarization` feature) runs one streaming engine per source
+>   on the `diarization-bus` thread itself, as that source's chunks arrive.
+> - **Live clustering** (`DiarizationBackend::Clustering`, ADR-0017 / B16,
+>   `diarization-clustering` feature) runs each lane on its own
+>   `diarization-clustering` thread, fed by a lock-free `ringbuf` SPSC ring
+>   (`diarization/worker.rs`). It re-diarizes a rolling window on a fixed
+>   cadence and emits only the freshly covered trailing hop.
+>
+> Neither is on the ASR critical path.
 
 ---
 
@@ -344,7 +350,12 @@ capacity matches, non-empty labels, no duplicate id, free conflict group);
 - **Never blocks:** `dispatch` delivers a clone under each consumer's drop
   policy (`DropOldest` evicts a queued chunk and retries; `DropNewest` discards
   the incoming chunk) — a slow consumer (e.g. Gemini reconnecting) can't stall
-  the speech track. Per-chunk delivered/dropped counts come back in a
+  the speech track. The capture-drop counters of a chunk a consumer loses this
+  way ride on the next chunk of the same source that consumer is sent, so the
+  capture loss it can add up stays whole. A lost chunk's boundaries are not
+  re-attached (they describe one point in a stream the queue no longer holds);
+  a consumer finds that point from the clock generation and timestamp every
+  chunk carries. Per-chunk delivered/dropped counts come back in a
   `ProcessedAudioDispatchSummary`; the dispatcher logs every ~50 drops
   (`commands.rs:1017`) and emits an `audio-consumer-health` event with
   per-consumer queue depth + sent/dropped counters (`commands.rs:1030`,
@@ -362,13 +373,31 @@ wants local lanes runs one `diarization-bus` thread
 (`speech/local_diarization.rs`), which routes each chunk to a lane per capture
 source (`diarization/bus.rs`):
 
+- **Prerequisites: a neural engine and its model.** Lanes exist only in a
+  build that compiles a neural engine, with that engine's model files ready:
+  the `diarization` feature (Sortformer, one ONNX model) or the
+  `diarization-clustering` feature (pyannote segmentation plus a speaker
+  embedding model). The two features are mutually exclusive, and neither is in
+  the default build. `make_diarization_config` returns the `Simple` backend
+  when the feature is missing or the model is not ready, and then no lane
+  starts and the consumer's queue stays closed, whatever the diarization mode.
+  **A default build in `Local` mode runs no neural lane**: speakers come from
+  the Simple heuristic, and the diarization stage reports itself degraded with
+  the reason. The mode rules below apply only once these prerequisites hold.
 - **Every provider, one feed.** The lanes are fed the same way whichever ASR
   provider transcribes. They run next to every provider when the diarization
   mode is `Local` or `Hybrid`; under `Provider` they run only on the paths with
   no provider speakers (Local Whisper, cloud batch, the diarization-only
   fallback); never under `Off`. The consumer is gated by
-  `diarization_bus_active`, which a session sets only while its consumer is
-  reading, so a session with no local lane queues nothing.
+  `diarization_bus_active`, so a session with no local lane queues nothing.
+- **Admitted with ASR.** When a session will run lanes, `start_transcribe`
+  drains the consumer's queue and opens its gate *before* it publishes the
+  transcription. The dispatcher queues diarization audio only while
+  transcription runs and the gate is open, so the publish opens the ASR queue
+  and the diarization queue on the same chunk; the `diarization-bus` thread,
+  which starts later, finds its first audio already queued. The speech session
+  then owns the gate: its consumer closes it on the way out, and a session
+  that starts no consumer closes it at once.
 - **Continuous, non-overlapping audio.** A lane gets each 16 kHz chunk of its
   source once, in order. The ASR accumulation windows (2.0 s, each repeating
   the previous 0.5 s) are never fed to a diarization engine: a clock counting
@@ -379,6 +408,30 @@ source (`diarization/bus.rs`):
   queue) moves the clock forward without being fed; a source clock reset
   restarts it. Diarization spans and transcript segments of one source are
   therefore on one timeline, and a transcript is labelled by time overlap.
+- **A clock restart starts a new interval.** Times before and after a restart
+  are not comparable, so each stretch of a lane's clock is a `ClockInterval`:
+  the source's capture `clock_generation` plus a per-lane restart count. A
+  generation change is followed even when the chunk that reported it was
+  dropped or carries no timestamp (the lane restarts at once and re-anchors on
+  the first timestamp). Spans are kept and looked up by interval: a transcript
+  segment carries its own clock generation and is matched only against spans
+  of that generation, so a span from before a restart never labels speech
+  after it, and until the lane has covered the new clock the transcript keeps
+  its fallback label. A span id includes the interval after the first one, so
+  the same speaker over the same seconds of a new clock is a new span, not a
+  conflicting revision of the old one.
+- **Spans are placed from the audio they cover.** An engine counts the samples
+  it was fed and knows nothing of gaps or restarts. Each clock move is recorded
+  against the sample it precedes, and a span is cut at every move it crosses:
+  one piece per contiguous stretch, each at its own capture time and interval.
+  The clustering worker receives each move with the PCM it precedes (through
+  the ring), so a window is stamped from the samples it contains and not from
+  wherever the feed's clock has moved to since. A part of a span whose position
+  is no longer known is not published; a position is never guessed.
+- **A failing engine stops its own lane.** A streaming engine buffers audio
+  until a run succeeds. After a few failed runs in a row the Sortformer lane
+  stops (its source keeps the fallback labels) instead of buffering the rest of
+  the session; a failure that clears on the next feed costs nothing.
 - **Never the mixed stream.** The router refuses the synthetic `"mixed"` source
   and anything that is not 16 kHz finite PCM. At most 8 lanes open per session.
 - **Counts only in logs.** The consumer logs lane and chunk counters at session
@@ -489,17 +542,44 @@ sequenceDiagram
   reference clock) and never moving backwards within a clock generation. Every
   contributing source's discontinuities (gaps, rate changes, clock resets) and
   capture-drop counters are carried onto the mixed chunk that contains the
-  audio after them; a frame ends at a discontinuity so the boundary lands on a
-  chunk edge. A reference clock reset, or a new reference after the old one is
-  evicted, starts a new mixed clock generation. Samples the mixer itself drops
-  from an overfull source buffer are reported as a gap.
+  audio after them. A reference clock reset, or a new reference after the old
+  one is evicted, starts a new mixed clock generation. Samples the mixer itself
+  drops from an overfull source buffer are reported as a gap.
+- **A mixed chunk ends at a discontinuity, for every source.** When any source
+  has a discontinuity inside the next frame, the frame is cut there for all of
+  them, so the boundary lands on a chunk edge and every source contributes the
+  same span of time. Such a chunk is shorter than 512 frames; its length is its
+  own `num_frames`, and the mixed clock advances by that length. Nothing is
+  padded with silence to fill it out. What is left after the last boundary is
+  flushed when the sources go quiet.
+- **Only the reference moves the mixed clock.** A boundary of a source that is
+  not the clock reference is carried with `contributor_only: true`: it reports
+  what happened to that source without restarting the mixed timeline
+  (`has_clock_change()` ignores it; `has_contributor_clock_change()` reads it).
+  When the reference itself is replaced by a source with no timestamp, the
+  mixed clock carries on by sample count and the chunk reports
+  `ClockReferenceReplaced`. When no clock has been established yet, a timed
+  source establishes it even if an untimed reference is still registered.
+- **Discontinuities are detected, not only read.** The mixer compares each
+  chunk's clock generation, stream generation, timestamp origin and timestamp
+  with the previous chunk of the same source. A clock change or gap whose
+  boundary chunk never arrived (dropped from a full queue on the way to the
+  mixer) is reported from that comparison, so a lost chunk cannot hide a reset.
+- **The mix runs at audio rate.** When one source stops delivering while others
+  have a full frame, the mixer waits once (80 ms) for it, then emits every
+  frame that is ready and keeps up from there, silence-filling the laggard,
+  until the sources line up again.
 - **Single-session providers never get interleaved sources.** Deepgram, Soniox
   and OpenAI Realtime always read the mixer. **AssemblyAI, AWS Transcribe and
   Sherpa-ONNX streaming** read through `spawn_single_session_guard`: with one
   source every chunk is forwarded untouched (no added buffering, original
   source id), and when a second source appears the guard switches, for the
-  rest of the session, to the same `"mixed"` mix. Local Whisper and cloud-batch
-  ASR handle N sources independently and are unaffected.
+  rest of the session, to the same `"mixed"` mix; the first source stays a
+  contributor from the first mixed frame on. Transcript attribution follows the
+  audio: an AssemblyAI turn reported before the switch keeps the source (and
+  span id) it was reported under, including a turn still in progress, and a
+  turn first reported after it is attributed to `mixed`. Local Whisper and
+  cloud-batch ASR handle N sources independently and are unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**
   downstream work; only finals build a `TranscriptSegment` and run extraction
   (Deepgram `speech/mod.rs:2025-2112`, AssemblyAI `:2379-2445`).
@@ -508,8 +588,8 @@ sequenceDiagram
   speaker is normalized into a provider-neutral `DiarizationSpanRevision`
   (`diarization_span_revision_for_transcript`, `speech/mod.rs:233`) keyed by a
   provider-neutral `span_id`; the raw provider speaker id is provenance-only. The
-  `Clustering` backend instead emits its own spans from the
-  `diarization-clustering` thread and maps them onto transcript times by overlap
+  local lanes (section 6.2) instead emit their own spans and a transcript is
+  mapped onto them by time overlap within its capture clock generation
   (`overlap_speaker_for_segment`). All of these feed the session `SpeakerTimeline`
   ledger (`projections.rs`); see
   [`ARCHITECTURE.md`](ARCHITECTURE.md#speaker-timeline-and-diarization-normalization).

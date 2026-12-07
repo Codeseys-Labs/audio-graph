@@ -297,6 +297,14 @@ impl SortformerStream {
             .map(|segments| Self::spans(&segments))
     }
 
+    /// Samples of audio one inference run covers (`chunk_len + right_context`
+    /// frames). The engine buffers that much before it runs, and the spans it
+    /// returns lie within the window it ran over.
+    pub fn window_samples(&self) -> u64 {
+        (f64::from(self.engine.engine.latency()) * f64::from(bus::DIARIZATION_BUS_SAMPLE_RATE))
+            .ceil() as u64
+    }
+
     /// Finalize the audio the engine still buffers (end of stream).
     pub fn flush(&mut self) -> Result<Vec<bus::StreamSpeakerSpan>, String> {
         self.engine.flush().map(|segments| Self::spans(&segments))

@@ -16,11 +16,11 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 mod context;
 pub(crate) use context::{ExtractionDeps, SpeechChannels, SpeechConfig, SpeechShared};
 mod local_diarization;
-pub(crate) use local_diarization::LocalDiarizationShared;
 use local_diarization::{
     LocalDiarizationHost, LocalDiarizationSession, LocalLaneLabels,
     per_utterance_diarization_config,
 };
+pub(crate) use local_diarization::{LocalDiarizationShared, admit_local_diarization};
 
 /// Bounded thread pool for fire-and-forget entity extraction tasks.
 ///
@@ -1864,6 +1864,10 @@ pub(crate) struct AccumulatedSegment {
     pub end_time: Duration,
     /// Number of audio frames (equal to `audio.len()`).
     pub num_frames: usize,
+    /// The source's capture clock generation the segment was captured in
+    /// (`ProcessedAudioMetadata::clock_generation`). A segment never spans
+    /// two; `start_time`/`end_time` are comparable only within one.
+    pub clock_generation: u64,
 }
 
 /// Target number of frames per accumulated segment (~2 seconds at 16kHz).
@@ -5813,6 +5817,7 @@ impl AudioAccumulator {
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
+            clock_generation: self.clock_generation.unwrap_or(0),
         }
     }
 
@@ -5888,6 +5893,7 @@ impl AudioAccumulator {
             start_time: seg_start,
             end_time: seg_end,
             num_frames,
+            clock_generation: self.clock_generation.unwrap_or(0),
         }
     }
 
@@ -6766,6 +6772,7 @@ fn run_asr_worker(
                     // not covered this time yet, the Simple label stands.
                     let speaker_info_to_emit = match local_labels.label(
                         &final_segment.source_id,
+                        segment.clock_generation,
                         final_segment.start_time,
                         final_segment.end_time,
                     ) {
@@ -7023,6 +7030,7 @@ pub(crate) fn run_speech_processor_diarization_only(
             // so suppress the Simple one then.
             let emit_simple_speaker = match local_labels.label(
                 &final_segment.source_id,
+                segment.clock_generation,
                 final_segment.start_time,
                 final_segment.end_time,
             ) {
@@ -7422,6 +7430,7 @@ fn run_cloud_asr_worker(
                     let mut final_segment = diarized.segment;
                     let speaker_info_to_emit = match local_labels.label(
                         &final_segment.source_id,
+                        segment.clock_generation,
                         final_segment.start_time,
                         final_segment.end_time,
                     ) {
@@ -9206,7 +9215,10 @@ fn run_assemblyai_event_receiver(
                 let parser = v3_parser.get_or_insert_with(|| {
                     crate::asr::assemblyai::AssemblyAiV3Parser::new(source_id.clone())
                 });
-                parser.set_source_id_if_no_turns(source_id);
+                // A session's audio starts as one capture source and
+                // becomes the mix when a second one appears. Turns already
+                // reported keep the source they were reported under.
+                parser.set_source_id_for_new_turns(&source_id);
 
                 let parsed = match parser.parse_message(frame.as_str(), received_at_ms) {
                     Ok(parsed) => parsed,
@@ -15947,6 +15959,7 @@ mod tests_status {
                 start_time: Duration::from_secs(start),
                 end_time: Duration::from_secs(start + 1),
                 num_frames: 512,
+                clock_generation: 0,
             })
             .unwrap();
         }

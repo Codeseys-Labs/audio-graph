@@ -4,12 +4,13 @@
 //! Downstream stages should subscribe through this registry instead of adding
 //! another hardcoded channel field and another branch in the dispatcher loop.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
+use super::capture::CaptureBufferDrops;
 use super::mixer::MIXED_SOURCE_ID;
 use super::pipeline::ProcessedAudioChunk;
 
@@ -341,6 +342,55 @@ struct ProcessedAudioConsumer {
     is_active: ConsumerActiveFn,
     sent_chunks: AtomicU64,
     dropped_chunks: AtomicU64,
+    /// Capture-drop counters of chunks this consumer lost to its own full
+    /// queue, by source. They ride on the next chunk of that source the
+    /// consumer is sent, so the capture loss it can add up stays whole.
+    ///
+    /// Only the counters move. A lost chunk's boundaries describe one point
+    /// in the stream and cannot be put back in order (the queue can only be
+    /// popped from the front); a consumer finds that point again from the
+    /// clock generation and timestamp every later chunk carries.
+    lost_drops: Mutex<HashMap<Arc<str>, CaptureBufferDrops>>,
+    /// `true` while `lost_drops` holds something, so the hot path takes the
+    /// lock only then.
+    has_lost_drops: AtomicBool,
+}
+
+impl ProcessedAudioConsumer {
+    /// Keep the capture-drop counters of a chunk the queue lost.
+    fn remember_lost_drops(&self, lost: &ProcessedAudioChunk) {
+        if lost.metadata.drops.is_empty() {
+            return;
+        }
+        let mut pending = self
+            .lost_drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .entry(Arc::clone(&lost.source_id))
+            .or_default()
+            .saturating_accumulate(lost.metadata.drops);
+        self.has_lost_drops.store(true, Ordering::Relaxed);
+    }
+
+    /// Move the counters kept for `chunk`'s source onto it.
+    fn attach_lost_drops(&self, chunk: &mut ProcessedAudioChunk) {
+        if !self.has_lost_drops.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pending = self
+            .lost_drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(lost) = pending.remove(&chunk.source_id) {
+            let mut drops = lost;
+            drops.saturating_accumulate(chunk.metadata.drops);
+            chunk.metadata.drops = drops;
+        }
+        if pending.is_empty() {
+            self.has_lost_drops.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -419,21 +469,35 @@ fn validate_channel_capacity(
     }
 }
 
+/// What one delivery attempt did.
+struct Delivery {
+    sent: bool,
+    /// A chunk the consumer's full queue lost: the oldest queued one under
+    /// `DropOldest`, the incoming one under `DropNewest`.
+    lost: Option<ProcessedAudioChunk>,
+}
+
 fn try_send_dropping_oldest(
     tx: &Sender<ProcessedAudioChunk>,
     drain_rx: &Receiver<ProcessedAudioChunk>,
     chunk: ProcessedAudioChunk,
-) -> (bool, bool) {
+) -> Delivery {
     match tx.try_send(chunk) {
-        Ok(()) => (true, false),
+        Ok(()) => Delivery {
+            sent: true,
+            lost: None,
+        },
         Err(TrySendError::Full(returned)) => {
-            let dropped = drain_rx.try_recv().is_ok();
-            match tx.try_send(returned) {
-                Ok(()) => (true, dropped),
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => (false, dropped),
+            let lost = drain_rx.try_recv().ok();
+            Delivery {
+                sent: tx.try_send(returned).is_ok(),
+                lost,
             }
         }
-        Err(TrySendError::Disconnected(_)) => (false, false),
+        Err(TrySendError::Disconnected(_)) => Delivery {
+            sent: false,
+            lost: None,
+        },
     }
 }
 
@@ -492,6 +556,8 @@ impl ProcessedAudioConsumerRegistry {
             is_active: registration.is_active,
             sent_chunks: AtomicU64::new(0),
             dropped_chunks: AtomicU64::new(0),
+            lost_drops: Mutex::default(),
+            has_lost_drops: AtomicBool::new(false),
         }));
         Ok(())
     }
@@ -574,7 +640,9 @@ impl ProcessedAudioConsumerRegistry {
     ///    [`ProcessedAudioMixingMode`]);
     /// 3. delivers a `clone` of the chunk under the consumer's
     ///    [`ProcessedAudioDropPolicy`] — `DropOldest` evicts a queued chunk and
-    ///    retries, `DropNewest` discards the incoming chunk.
+    ///    retries, `DropNewest` discards the incoming chunk. The capture-drop
+    ///    counters of a chunk lost this way ride on the next chunk of the same
+    ///    source the consumer is sent.
     ///
     /// Delivery is per-consumer independent: a slow consumer drops its own audio
     /// without starving the others, and the call never blocks the capture spine.
@@ -596,22 +664,34 @@ impl ProcessedAudioConsumerRegistry {
                 continue;
             }
 
-            let (sent, dropped) = match consumer.descriptor.drop_policy {
+            let mut outgoing = chunk.clone();
+            consumer.attach_lost_drops(&mut outgoing);
+            let delivery = match consumer.descriptor.drop_policy {
                 ProcessedAudioDropPolicy::DropOldest => {
-                    try_send_dropping_oldest(&consumer.tx, &consumer.drain_rx, chunk.clone())
+                    try_send_dropping_oldest(&consumer.tx, &consumer.drain_rx, outgoing)
                 }
-                ProcessedAudioDropPolicy::DropNewest => match consumer.tx.try_send(chunk.clone()) {
-                    Ok(()) => (true, false),
-                    Err(TrySendError::Full(_)) => (false, true),
-                    Err(TrySendError::Disconnected(_)) => (false, false),
+                ProcessedAudioDropPolicy::DropNewest => match consumer.tx.try_send(outgoing) {
+                    Ok(()) => Delivery {
+                        sent: true,
+                        lost: None,
+                    },
+                    Err(TrySendError::Full(refused)) => Delivery {
+                        sent: false,
+                        lost: Some(refused),
+                    },
+                    Err(TrySendError::Disconnected(_)) => Delivery {
+                        sent: false,
+                        lost: None,
+                    },
                 },
             };
 
-            if sent {
+            if delivery.sent {
                 consumer.sent_chunks.fetch_add(1, Ordering::Relaxed);
                 summary.delivered_chunks += 1;
             }
-            if dropped {
+            if let Some(lost) = &delivery.lost {
+                consumer.remember_lost_drops(lost);
                 consumer.dropped_chunks.fetch_add(1, Ordering::Relaxed);
                 summary.dropped_chunks += 1;
             }
@@ -786,6 +866,7 @@ mod tests {
             }],
             previous_input_rate_hz: Some(16_000),
             discarded_input_frames: 0,
+            contributor_only: false,
         });
         let expected_metadata = input.metadata.clone();
         let summary = registry.dispatch(input);
@@ -1399,5 +1480,80 @@ mod tests {
         assert_eq!(speech.data, diarization.data);
         assert_eq!(speech.timestamp, diarization.timestamp);
         assert_eq!(speech.metadata, diarization.metadata);
+    }
+
+    #[test]
+    fn capture_drop_counters_of_a_lost_chunk_ride_on_the_next_chunk_of_its_source() {
+        use crate::audio::capture::CaptureBufferDrops;
+
+        let registry = ProcessedAudioConsumerRegistry::new();
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        registry
+            .register(ProcessedAudioConsumerRegistration {
+                descriptor: descriptor("speech"),
+                tx,
+                drain_rx: rx.clone(),
+                is_active: Arc::new(|| true),
+            })
+            .unwrap();
+
+        let mut first = chunk("mic", 1.0);
+        first.metadata.drops.ring_buffers = 3;
+        first.metadata.drops.pipeline_input_frames = 960;
+        registry.dispatch(first);
+        registry.dispatch(chunk("system", 2.0));
+        // The queue is full: the mic's first chunk, with its counters, is
+        // evicted. A chunk of another source does not take them.
+        assert_eq!(registry.dispatch(chunk("system", 3.0)).dropped_chunks, 1);
+        let mut next = chunk("mic", 4.0);
+        next.metadata.drops.ring_buffers = 1;
+        registry.dispatch(next);
+        registry.dispatch(chunk("mic", 5.0));
+
+        let delivered: Vec<ProcessedAudioChunk> = rx.try_iter().collect();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0].data[0], 4.0);
+        assert_eq!(
+            delivered[0].metadata.drops,
+            CaptureBufferDrops {
+                ring_buffers: 4,
+                pipeline_input_frames: 960,
+                ..Default::default()
+            },
+            "the evicted chunk's counters are added to the next mic chunk's own"
+        );
+        assert!(
+            delivered[1].metadata.drops.is_empty(),
+            "and are delivered once"
+        );
+    }
+
+    #[test]
+    fn capture_drop_counters_of_a_refused_chunk_are_kept_under_drop_newest() {
+        let registry = ProcessedAudioConsumerRegistry::new();
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        registry
+            .register(ProcessedAudioConsumerRegistration {
+                descriptor: ProcessedAudioConsumerDescriptor {
+                    drop_policy: ProcessedAudioDropPolicy::DropNewest,
+                    ..descriptor("notes")
+                },
+                tx,
+                drain_rx: rx.clone(),
+                is_active: Arc::new(|| true),
+            })
+            .unwrap();
+
+        registry.dispatch(chunk("mic", 1.0));
+        registry.dispatch(chunk("mic", 2.0));
+        let mut refused = chunk("mic", 3.0);
+        refused.metadata.drops.subscriber_buffers = 7;
+        assert_eq!(registry.dispatch(refused).dropped_chunks, 1);
+
+        assert_eq!(rx.try_iter().count(), 2);
+        registry.dispatch(chunk("mic", 4.0));
+        let delivered = rx.try_recv().unwrap();
+        assert_eq!(delivered.data[0], 4.0);
+        assert_eq!(delivered.metadata.drops.subscriber_buffers, 7);
     }
 }

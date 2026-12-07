@@ -13,7 +13,15 @@ pub const FRAME: usize = 512;
 /// scale by `1/sqrt(active)` to preserve loudness without letting a dominant
 /// source vanish, then hard-clamp to `[-1, 1]`.
 pub fn mix_frame(frames: &[Vec<f32>]) -> Vec<f32> {
-    let mut out = vec![0.0f32; FRAME];
+    mix_frame_of(frames, FRAME)
+}
+
+/// [`mix_frame`] for a frame of `len` samples. The mixer uses a `len` below
+/// `FRAME` to end a mixed frame at a source discontinuity: every source is cut
+/// at the same length, so none of them is silence-padded behind the others.
+/// A slice shorter than `len` is silence-padded; one longer is cut.
+pub fn mix_frame_of(frames: &[Vec<f32>], len: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; len];
     if frames.is_empty() {
         return out;
     }
@@ -32,22 +40,19 @@ pub fn mix_frame(frames: &[Vec<f32>]) -> Vec<f32> {
 /// Pull up to `FRAME` samples from a buffer, silence-padding the tail when the
 /// source is short (jitter / just-stopped). Returns `None` when fully empty.
 pub fn take_frame(buf: &mut VecDeque<f32>) -> Option<Vec<f32>> {
-    take_frame_up_to(buf, FRAME)
+    let mut frame = take_up_to(buf, FRAME)?;
+    frame.resize(FRAME, 0.0);
+    Some(frame)
 }
 
-/// Pull at most `limit` samples (capped at `FRAME`) into one `FRAME`-long
-/// frame, silence-padding the rest. The mixer uses a `limit` below `FRAME` to
-/// end a frame at a source discontinuity, so audio from either side of it never
-/// shares a frame. Returns `None` when the buffer is empty or `limit` is zero.
-pub fn take_frame_up_to(buf: &mut VecDeque<f32>, limit: usize) -> Option<Vec<f32>> {
-    let take = limit.min(FRAME).min(buf.len());
+/// Pull at most `limit` samples, with no padding: the result is as long as
+/// what was taken. Returns `None` when the buffer is empty or `limit` is zero.
+pub fn take_up_to(buf: &mut VecDeque<f32>, limit: usize) -> Option<Vec<f32>> {
+    let take = limit.min(buf.len());
     if take == 0 {
         return None;
     }
-    let mut frame = Vec::with_capacity(FRAME);
-    frame.extend(buf.drain(..take));
-    frame.resize(FRAME, 0.0);
-    Some(frame)
+    Some(buf.drain(..take).collect())
 }
 
 #[cfg(test)]
@@ -99,15 +104,33 @@ mod tests {
     }
 
     #[test]
-    fn take_frame_up_to_stops_at_the_limit_and_pads() {
+    fn take_up_to_stops_at_the_limit_and_does_not_pad() {
         let mut buf: VecDeque<f32> = VecDeque::from(vec![0.4f32; FRAME]);
-        let f = take_frame_up_to(&mut buf, 100).unwrap();
-        assert_eq!(f.len(), FRAME);
-        assert_eq!(f[99], 0.4);
-        assert_eq!(f[100], 0.0);
+        let f = take_up_to(&mut buf, 100).unwrap();
+        assert_eq!(f, vec![0.4f32; 100]);
         assert_eq!(buf.len(), FRAME - 100);
-        assert!(take_frame_up_to(&mut buf, 0).is_none());
+        assert!(take_up_to(&mut buf, 0).is_none());
         assert_eq!(buf.len(), FRAME - 100);
+        assert_eq!(take_up_to(&mut buf, FRAME).unwrap().len(), FRAME - 100);
+        assert!(take_up_to(&mut buf, FRAME).is_none());
+    }
+
+    #[test]
+    fn a_short_mixed_frame_pads_and_cuts_its_sources_to_one_length() {
+        let out = mix_frame_of(
+            &[vec![0.5f32; 100], vec![0.5f32; 40], vec![0.5f32; 300]],
+            100,
+        );
+        assert_eq!(out.len(), 100);
+        let three = 1.5 / 3.0_f32.sqrt();
+        let two = 1.0 / 3.0_f32.sqrt();
+        assert!((out[0] - three).abs() < 1e-4);
+        assert!((out[39] - three).abs() < 1e-4);
+        assert!(
+            (out[40] - two).abs() < 1e-4,
+            "the short source is silence there"
+        );
+        assert!((out[99] - two).abs() < 1e-4);
     }
 
     #[test]

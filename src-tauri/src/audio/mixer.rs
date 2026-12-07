@@ -14,6 +14,12 @@
 //! letting a dominant source vanish, then hard-clamp to [-1, 1]. Sources that
 //! go quiet for `SILENCE_EVICT` are dropped so they stop contributing.
 //!
+//! Pacing: a frame is due as soon as every active source has one. When a
+//! source has none, the others wait `FLUSH_AFTER` for it once and are then
+//! mixed without it at the rate they arrive, until it has a frame again. Less
+//! than a frame left over when every source goes quiet is flushed as a short
+//! chunk.
+//!
 //! Provenance (#702): a mixed chunk keeps the capture timestamp and the
 //! discontinuity/drop provenance of the audio it was made from.
 //!
@@ -21,16 +27,30 @@
 //!   source: the longest-lived contributing source that carries timestamps. A
 //!   mixed frame is stamped with the capture position of the reference's first
 //!   sample in it. While the reference lags, the stamp is extrapolated from the
-//!   frames already emitted. Within one mixed clock generation the stamp never
-//!   moves backwards.
+//!   frames already emitted. The clock advances by the samples a frame
+//!   actually holds. Within one mixed clock generation the stamp never moves
+//!   backwards.
 //! - **Clock generation.** It advances when the reference's own clock changes
-//!   or when the reference is replaced (it went quiet and was evicted). A
-//!   replacement is reported as a `ClockReset` boundary.
+//!   or when a source with timestamps takes over as the reference (the old one
+//!   went quiet and was evicted); that takeover is reported as a `ClockReset`
+//!   boundary. A takeover by a source with no timestamps keeps the clock,
+//!   counted on from the frames emitted, and is reported as a
+//!   `ClockReferenceReplaced` boundary.
 //! - **Discontinuities and drops.** Each source's boundaries and capture-drop
 //!   counts are delivered once, on the mixed frame that holds the first sample
-//!   after them. A frame ends at a source discontinuity (silence-padded), so
-//!   audio from either side of one never shares a frame. Samples the mixer
-//!   itself discards from an overfull source buffer are reported as a `Gap`.
+//!   after them. A frame ends at a source discontinuity: every source is cut
+//!   at that length and the frame is emitted short, so audio from either side
+//!   of one never shares a frame and no source falls behind the others there.
+//!   A boundary of a source other than the reference is marked
+//!   `contributor_only`: it is provenance, not a change of the mixed clock.
+//!   Samples the mixer itself discards from an overfull source buffer are
+//!   reported as a `Gap`.
+//! - **Boundaries that never arrived.** The mixer reads a bounded queue that
+//!   drops its oldest chunk when full, and that chunk may be the one carrying
+//!   a boundary. Every chunk carries its source's clock generation, stream
+//!   generation, timestamp origin and timestamp, so a clock change or a gap
+//!   with no boundary on the first chunk after it is noticed from those and
+//!   reported the same way.
 //!
 //! [`spawn_single_session_guard`] is the adaptive form for single-session
 //! providers that used to read the per-source bus directly: one source passes
@@ -46,7 +66,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 use super::capture::{CaptureBufferDrops, CaptureTimestampOrigin};
-use super::mix_math::{FRAME, mix_frame, take_frame_up_to};
+use super::mix_math::{FRAME, mix_frame_of, take_up_to};
 use super::pipeline::{
     AudioDiscontinuity, AudioSegmentBoundary, ProcessedAudioChunk, ProcessedAudioMetadata,
     processed_audio_duration,
@@ -60,11 +80,15 @@ const TARGET_SAMPLE_RATE: u32 = 16000;
 const SILENCE_EVICT: Duration = Duration::from_secs(2);
 /// Cap per-source buffering so a runaway source can't grow unbounded (~2 s).
 const MAX_BUFFERED: usize = TARGET_SAMPLE_RATE as usize * 2;
-/// Anti-stall: if one source backs up while another lags, flush a
-/// (silence-padded) mixed frame rather than waiting forever.
+/// Anti-stall: how long a ready frame waits for a source that has none, and
+/// how long the mixer waits with no input before it flushes a short remainder.
 const FLUSH_AFTER: Duration = Duration::from_millis(80);
 /// Capacity of the mixed (or guarded) output channel, in chunks.
 const OUTPUT_CAPACITY: usize = 1024;
+/// Timestamp slack within which a chunk still directly follows the previous
+/// one. Matches the pipeline's own jitter allowance, so a gap the pipeline
+/// would not report is not invented here.
+const TIMESTAMP_JITTER: Duration = Duration::from_millis(2);
 
 /// Provenance of one ingested chunk, kept beside the buffered samples until the
 /// frame that holds its first sample is pulled.
@@ -77,6 +101,27 @@ struct ChunkMark {
     timestamp_origin: CaptureTimestampOrigin,
     drops: CaptureBufferDrops,
     boundaries: Vec<AudioSegmentBoundary>,
+    /// The source's clock changed before this chunk: a boundary on it says so,
+    /// or its clock generation is not the previous chunk's.
+    clock_changed: bool,
+}
+
+impl ChunkMark {
+    /// A frame must end before this chunk's first sample.
+    fn starts_after_discontinuity(&self) -> bool {
+        self.clock_changed || !self.boundaries.is_empty()
+    }
+}
+
+/// What the last ingested chunk says the next one looks like when nothing
+/// happened in between.
+#[derive(Clone, Copy)]
+struct IngestedTail {
+    clock_generation: u64,
+    stream_generation: u64,
+    timestamp_origin: CaptureTimestampOrigin,
+    /// Capture position right after the chunk's last sample.
+    end: Option<Duration>,
 }
 
 struct SourceBuffer {
@@ -92,12 +137,16 @@ struct SourceBuffer {
     consumed: u64,
     /// Samples discarded from an overfull buffer and not yet reported.
     overflow_dropped: u64,
+    /// The last ingested chunk, to notice a discontinuity whose boundary never
+    /// arrived.
+    previous: Option<IngestedTail>,
     last_seen: Instant,
 }
 
 /// One source's contribution to a mixed frame.
 struct SourceFrame {
     order: u64,
+    /// As many samples as the source had for the frame, unpadded.
     samples: Vec<f32>,
     /// Capture position of the frame's first sample.
     timestamp: Option<Duration>,
@@ -105,6 +154,8 @@ struct SourceFrame {
     timestamp_origin: CaptureTimestampOrigin,
     drops: CaptureBufferDrops,
     boundaries: Vec<AudioSegmentBoundary>,
+    /// The source's clock changed before the frame's first sample.
+    clock_changed: bool,
 }
 
 impl SourceBuffer {
@@ -116,19 +167,57 @@ impl SourceBuffer {
             ingested: 0,
             consumed: 0,
             overflow_dropped: 0,
+            previous: None,
             last_seen: Instant::now(),
         }
     }
 
     fn ingest(&mut self, chunk: ProcessedAudioChunk) {
         self.last_seen = Instant::now();
+        let mut clock_changed = chunk.metadata.has_clock_change();
+        let metadata = chunk.metadata;
+        let mut boundaries = metadata.boundaries;
+        let tail = IngestedTail {
+            clock_generation: metadata.clock_generation,
+            stream_generation: metadata.stream_generation,
+            timestamp_origin: metadata.timestamp_origin,
+            end: chunk
+                .timestamp
+                .map(|at| at.saturating_add(processed_audio_duration(chunk.data.len()))),
+        };
+        if let Some(previous) = self.previous.replace(tail) {
+            let lost = Self::unreported_discontinuities(
+                previous,
+                tail,
+                chunk.timestamp,
+                clock_changed,
+                boundaries.is_empty(),
+            );
+            if previous.clock_generation != tail.clock_generation {
+                clock_changed = true;
+            }
+            if !lost.is_empty() {
+                boundaries.insert(
+                    0,
+                    AudioSegmentBoundary {
+                        clock_generation: tail.clock_generation,
+                        timestamp: chunk.timestamp,
+                        discontinuities: lost,
+                        previous_input_rate_hz: None,
+                        discarded_input_frames: 0,
+                        contributor_only: false,
+                    },
+                );
+            }
+        }
         self.marks.push_back(ChunkMark {
             start: self.ingested,
             timestamp: chunk.timestamp,
-            stream_generation: chunk.metadata.stream_generation,
-            timestamp_origin: chunk.metadata.timestamp_origin,
-            drops: chunk.metadata.drops,
-            boundaries: chunk.metadata.boundaries,
+            stream_generation: metadata.stream_generation,
+            timestamp_origin: metadata.timestamp_origin,
+            drops: metadata.drops,
+            boundaries,
+            clock_changed,
         });
         self.ingested += chunk.data.len() as u64;
         self.samples.extend(chunk.data);
@@ -141,6 +230,54 @@ impl SourceBuffer {
             self.overflow_dropped += excess as u64;
         }
         self.prune_marks();
+    }
+
+    /// What must have happened between `previous` and a chunk that says
+    /// `current` at `timestamp`, when the chunk's own boundaries do not say it.
+    ///
+    /// The chunk that carried the boundary was dropped from the full queue the
+    /// mixer reads, so the boundary is rebuilt from what every chunk carries.
+    fn unreported_discontinuities(
+        previous: IngestedTail,
+        current: IngestedTail,
+        timestamp: Option<Duration>,
+        clock_change_reported: bool,
+        no_boundary: bool,
+    ) -> Vec<AudioDiscontinuity> {
+        let mut lost = Vec::new();
+        if previous.clock_generation != current.clock_generation {
+            if clock_change_reported {
+                return lost;
+            }
+            if previous.stream_generation != current.stream_generation {
+                lost.push(AudioDiscontinuity::StreamGenerationChange {
+                    previous: previous.stream_generation,
+                    current: current.stream_generation,
+                });
+            }
+            if previous.timestamp_origin != current.timestamp_origin {
+                lost.push(AudioDiscontinuity::TimestampOriginChange {
+                    previous: previous.timestamp_origin,
+                    current: current.timestamp_origin,
+                });
+            }
+            if lost.is_empty()
+                && let (Some(previous_expected), Some(observed)) = (previous.end, timestamp)
+            {
+                lost.push(AudioDiscontinuity::ClockReset {
+                    previous_expected,
+                    observed,
+                });
+            }
+        } else if no_boundary
+            && let (Some(expected), Some(observed)) = (previous.end, timestamp)
+            && observed.saturating_sub(expected) > TIMESTAMP_JITTER
+        {
+            lost.push(AudioDiscontinuity::Gap {
+                missing_duration: observed - expected,
+            });
+        }
+        lost
     }
 
     /// Fold every mark that no longer covers a buffered sample into its
@@ -158,42 +295,46 @@ impl SourceBuffer {
             front.drops = passed.drops;
             passed.boundaries.append(&mut front.boundaries);
             front.boundaries = passed.boundaries;
+            front.clock_changed |= passed.clock_changed;
         }
     }
 
-    /// Pull one frame, with the provenance of everything it covers.
-    fn take(&mut self) -> Option<SourceFrame> {
-        self.prune_marks();
-        if self.samples.is_empty() {
-            return None;
-        }
-        let frame_start = self.consumed;
-        // End the frame at the next discontinuity, so the audio after it
-        // starts a frame of its own and carries its boundary and timestamp.
-        let limit = self
-            .marks
+    /// Buffered samples that come before the next discontinuity, when one is
+    /// buffered: the frame holding them ends there, so the audio after it
+    /// starts a frame of its own and carries its boundary and timestamp.
+    fn samples_before_discontinuity(&self) -> Option<usize> {
+        self.marks
             .iter()
             .skip(1)
-            .find(|mark| !mark.boundaries.is_empty())
-            .map_or(FRAME, |mark| {
-                usize::try_from(mark.start - frame_start).unwrap_or(FRAME)
-            })
-            .min(FRAME)
-            .min(self.samples.len());
-        let samples = take_frame_up_to(&mut self.samples, limit)?;
-        let frame_end = frame_start + limit as u64;
+            .find(|mark| mark.starts_after_discontinuity())
+            .map(|mark| usize::try_from(mark.start.saturating_sub(self.consumed)).unwrap_or(FRAME))
+            .filter(|samples| *samples > 0)
+    }
+
+    /// Pull up to `len` samples, with the provenance of everything they cover.
+    /// `len` never reaches past the source's next discontinuity
+    /// ([`AudioMixer::next_frame_len`]).
+    fn take(&mut self, len: usize) -> Option<SourceFrame> {
+        let frame_start = self.consumed;
+        let samples = take_up_to(&mut self.samples, len)?;
+        let frame_end = frame_start + samples.len() as u64;
         self.consumed = frame_end;
 
-        let front = self.marks.front()?;
-        let timestamp = front.timestamp.map(|at| {
-            let offset = usize::try_from(frame_start.saturating_sub(front.start)).unwrap_or(0);
-            at.saturating_add(processed_audio_duration(offset))
-        });
-        let stream_generation = front.stream_generation;
-        let timestamp_origin = front.timestamp_origin;
+        let (timestamp, stream_generation, timestamp_origin) =
+            self.marks.front().map_or_else(Default::default, |front| {
+                let offset = usize::try_from(frame_start.saturating_sub(front.start)).unwrap_or(0);
+                (
+                    front
+                        .timestamp
+                        .map(|at| at.saturating_add(processed_audio_duration(offset))),
+                    front.stream_generation,
+                    front.timestamp_origin,
+                )
+            });
 
         let mut drops = CaptureBufferDrops::default();
         let mut boundaries = Vec::new();
+        let mut clock_changed = false;
         if self.overflow_dropped > 0 {
             let dropped = usize::try_from(self.overflow_dropped).unwrap_or(usize::MAX);
             self.overflow_dropped = 0;
@@ -205,6 +346,7 @@ impl SourceBuffer {
                 }],
                 previous_input_rate_hz: Some(TARGET_SAMPLE_RATE),
                 discarded_input_frames: dropped,
+                contributor_only: false,
             });
         }
         for mark in self
@@ -214,7 +356,9 @@ impl SourceBuffer {
         {
             drops.saturating_accumulate(std::mem::take(&mut mark.drops));
             boundaries.append(&mut mark.boundaries);
+            clock_changed |= std::mem::take(&mut mark.clock_changed);
         }
+        self.prune_marks();
 
         Some(SourceFrame {
             order: self.order,
@@ -224,6 +368,7 @@ impl SourceBuffer {
             timestamp_origin,
             drops,
             boundaries,
+            clock_changed,
         })
     }
 }
@@ -237,16 +382,22 @@ struct MixedTimeline {
     clock_generation: u64,
     stream_generation: u64,
     timestamp_origin: CaptureTimestampOrigin,
+    /// The clock is carried on from a reference that is gone: the source that
+    /// took its place has no timestamps, so the stamps are counted from the
+    /// frames emitted and still belong to the old reference's clock.
+    carried: bool,
 }
 
 impl MixedTimeline {
-    /// Stamp one mixed frame and collect its provenance. `frames` are the
-    /// contributing sources in first-seen order; `reference_alive` says whether
-    /// the current reference is still buffered by the mixer.
+    /// Stamp one mixed frame of `len` samples and collect its provenance.
+    /// `frames` are the contributing sources in first-seen order;
+    /// `reference_alive` says whether the current reference is still buffered
+    /// by the mixer.
     fn advance(
         &mut self,
         frames: &mut [(Arc<str>, SourceFrame)],
         reference_alive: bool,
+        len: usize,
     ) -> (Option<Duration>, ProcessedAudioMetadata) {
         let any_timed = frames.iter().any(|(_, frame)| frame.timestamp.is_some());
         let contributing = self
@@ -255,8 +406,13 @@ impl MixedTimeline {
             .and_then(|id| frames.iter().find(|(source, _)| source == id));
         let keep = match contributing {
             Some((_, frame)) => frame.timestamp.is_some() || !any_timed,
-            // A lagging reference keeps the clock; the stamp is extrapolated.
-            None => reference_alive && self.reference.is_some(),
+            // A lagging reference keeps the clock while there is one to
+            // extrapolate. With none, a timed contributor establishes it.
+            None => {
+                reference_alive
+                    && self.reference.is_some()
+                    && (self.next_timestamp.is_some() || !any_timed)
+            }
         };
         let mut replaced = false;
         if !keep {
@@ -274,21 +430,12 @@ impl MixedTimeline {
             .and_then(|id| frames.iter().find(|(source, _)| source == id))
             .map(|(_, frame)| frame);
         let observed = reference.and_then(|frame| frame.timestamp);
-        let reference_clock_changed = reference.is_some_and(|frame| {
-            frame
-                .boundaries
-                .iter()
-                .flat_map(|boundary| &boundary.discontinuities)
-                .any(AudioDiscontinuity::changes_clock)
-        });
-        if let Some(frame) = reference {
-            self.stream_generation = frame.stream_generation;
-            self.timestamp_origin = frame.timestamp_origin;
-        }
+        // The stand-in for a carried clock started carrying timestamps: its
+        // clock takes over, as a timed replacement's would have.
+        let adopted = self.carried && !replaced && observed.is_some();
 
-        let reanchor = (replaced && observed.is_some()) || reference_clock_changed;
         let mut synthesized = Vec::new();
-        if replaced {
+        if replaced || adopted {
             match (self.next_timestamp, observed) {
                 (Some(previous_expected), Some(observed)) => {
                     synthesized.push(AudioDiscontinuity::ClockReset {
@@ -297,9 +444,24 @@ impl MixedTimeline {
                     });
                 }
                 (None, Some(_)) => synthesized.push(AudioDiscontinuity::TimestampEstablished),
-                _ => {}
+                // No timestamp is invented for the newcomer: the old clock is
+                // counted on, and the handoff is reported as what it is.
+                (Some(_), None) => synthesized.push(AudioDiscontinuity::ClockReferenceReplaced),
+                (None, None) => {}
             }
+            self.carried = observed.is_none() && self.next_timestamp.is_some();
         }
+        // While the clock is carried it has no live source: the reference's
+        // own events are a contributor's, and the published stream generation
+        // and timestamp origin stay those of the clock the stamps come from.
+        let clock_source = if self.carried { None } else { reference };
+        let reference_clock_changed = clock_source.is_some_and(|frame| frame.clock_changed);
+        if let Some(frame) = clock_source {
+            self.stream_generation = frame.stream_generation;
+            self.timestamp_origin = frame.timestamp_origin;
+        }
+
+        let reanchor = ((replaced || adopted) && observed.is_some()) || reference_clock_changed;
         let timestamp = match (observed, self.next_timestamp) {
             // Same clock: follow the reference, but never step backwards over
             // audio the mixed stream has already emitted.
@@ -320,22 +482,31 @@ impl MixedTimeline {
                 discontinuities: synthesized,
                 previous_input_rate_hz: None,
                 discarded_input_frames: 0,
+                contributor_only: false,
             });
         }
-        for (_, frame) in frames.iter_mut() {
+        let clock_source_id = if self.carried {
+            None
+        } else {
+            self.reference.clone()
+        };
+        for (source, frame) in frames.iter_mut() {
             drops.saturating_accumulate(frame.drops);
+            let contributor_only = clock_source_id.as_ref() != Some(&*source);
             // A source boundary keeps what happened (its discontinuities and
             // discarded frames) and is re-keyed onto the mixed clock.
             for boundary in frame.boundaries.drain(..) {
                 boundaries.push(AudioSegmentBoundary {
                     clock_generation: self.clock_generation,
                     timestamp,
+                    contributor_only,
                     ..boundary
                 });
             }
         }
-        self.next_timestamp =
-            timestamp.map(|at| at.saturating_add(processed_audio_duration(FRAME)));
+        // The clock advances by the audio emitted: a frame cut short at a
+        // discontinuity does not push the next stamp a full frame ahead.
+        self.next_timestamp = timestamp.map(|at| at.saturating_add(processed_audio_duration(len)));
 
         (
             timestamp,
@@ -367,16 +538,19 @@ impl AudioMixer {
         }
     }
 
-    fn ingest(&mut self, chunk: ProcessedAudioChunk) {
+    /// Make `source` an active source, with nothing buffered if it is new.
+    fn register(&mut self, source: &Arc<str>) -> &mut SourceBuffer {
         let next_order = &mut self.next_order;
-        self.sources
-            .entry(Arc::clone(&chunk.source_id))
-            .or_insert_with(|| {
-                let order = *next_order;
-                *next_order += 1;
-                SourceBuffer::new(order)
-            })
-            .ingest(chunk);
+        self.sources.entry(Arc::clone(source)).or_insert_with(|| {
+            let order = *next_order;
+            *next_order += 1;
+            SourceBuffer::new(order)
+        })
+    }
+
+    fn ingest(&mut self, chunk: ProcessedAudioChunk) {
+        let source = Arc::clone(&chunk.source_id);
+        self.register(&source).ingest(chunk);
     }
 
     fn evict_stale(&mut self) {
@@ -395,20 +569,53 @@ impl AudioMixer {
             .unwrap_or(0)
     }
 
-    /// True when every active source has at least a full frame buffered, so we
-    /// can pull one frame from each and actually SUM them (rather than emitting
-    /// a single source's frame alone, which would just re-interleave sources).
-    fn aligned_for_mix(&self) -> bool {
-        !self.sources.is_empty() && self.sources.values().all(|b| b.samples.len() >= FRAME)
+    /// How long ago the newest chunk of any active source arrived.
+    fn idle_for(&self) -> Option<Duration> {
+        let newest = self.sources.values().map(|b| b.last_seen).max()?;
+        Some(Instant::now().duration_since(newest))
     }
 
-    /// Emit one mixed `FRAME` by taking a frame from each source that has data.
-    /// Returns `None` if no source had any samples.
+    /// Length of the next mixed frame: `FRAME`, or the samples left before the
+    /// nearest source discontinuity when that is sooner. Every source is cut
+    /// at this one length, so a boundary on one source never leaves it a
+    /// partial frame behind the others.
+    fn next_frame_len(&self) -> usize {
+        self.sources
+            .values()
+            .filter_map(SourceBuffer::samples_before_discontinuity)
+            .min()
+            .map_or(FRAME, |samples| samples.min(FRAME))
+    }
+
+    /// True when every active source has the next frame buffered, so we can
+    /// pull one frame from each and actually SUM them (rather than emitting
+    /// a single source's frame alone, which would just re-interleave sources).
+    fn aligned_for_mix(&self) -> bool {
+        let len = self.next_frame_len();
+        !self.sources.is_empty() && self.sources.values().all(|b| b.samples.len() >= len)
+    }
+
+    /// Emit the next mixed frame by taking it from each source that has data
+    /// (a source with less is silence-padded). Returns `None` if no source had
+    /// any samples.
     fn pull_mixed_frame(&mut self) -> Option<ProcessedAudioChunk> {
+        self.pull(self.next_frame_len())
+    }
+
+    /// Emit what is buffered when no source has a whole frame: one chunk as
+    /// long as the longest remainder, ending at a discontinuity if there is
+    /// one in it.
+    fn pull_remainder(&mut self) -> Option<ProcessedAudioChunk> {
+        self.pull(self.next_frame_len().min(self.max_buffered()))
+    }
+
+    fn pull(&mut self, len: usize) -> Option<ProcessedAudioChunk> {
         let mut frames: Vec<(Arc<str>, SourceFrame)> = self
             .sources
             .iter_mut()
-            .filter_map(|(source, buffer)| buffer.take().map(|frame| (Arc::clone(source), frame)))
+            .filter_map(|(source, buffer)| {
+                buffer.take(len).map(|frame| (Arc::clone(source), frame))
+            })
             .collect();
         if frames.is_empty() {
             return None;
@@ -419,9 +626,9 @@ impl AudioMixer {
             .reference
             .as_ref()
             .is_some_and(|source| self.sources.contains_key(source));
-        let (timestamp, metadata) = self.timeline.advance(&mut frames, reference_alive);
+        let (timestamp, metadata) = self.timeline.advance(&mut frames, reference_alive, len);
         let pcm: Vec<Vec<f32>> = frames.into_iter().map(|(_, frame)| frame.samples).collect();
-        let data = mix_frame(&pcm);
+        let data = mix_frame_of(&pcm, len);
         Some(ProcessedAudioChunk {
             source_id: Arc::clone(&self.mixed_source_id),
             num_frames: data.len(),
@@ -436,14 +643,17 @@ impl AudioMixer {
 /// A mixer plus the pacing state that decides when a frame is due.
 struct MixPump {
     mixer: AudioMixer,
-    last_emit: Instant,
+    /// When a full frame first sat ready while another source had none. It is
+    /// kept while that source stays behind, so the wait is paid once and the
+    /// frames after it leave as they arrive.
+    blocked_since: Option<Instant>,
 }
 
 impl MixPump {
     fn new() -> Self {
         Self {
             mixer: AudioMixer::new(),
-            last_emit: Instant::now(),
+            blocked_since: None,
         }
     }
 
@@ -451,26 +661,47 @@ impl MixPump {
     /// the output is closed.
     fn pump(&mut self, emit: &mut impl FnMut(ProcessedAudioChunk) -> bool) -> bool {
         self.mixer.evict_stale();
-        // Normal path: every source has a full frame → sum aligned frames.
+        // Normal path: every source has the next frame → sum aligned frames.
+        let mut aligned = false;
         while self.mixer.aligned_for_mix() {
             let Some(chunk) = self.mixer.pull_mixed_frame() else {
                 break;
             };
+            aligned = true;
             if !emit(chunk) {
                 return false;
             }
-            self.last_emit = Instant::now();
         }
-        // Anti-stall path: a source is backing up but others lag — flush with
-        // silence-fill so we don't fall behind real time.
-        if self.mixer.max_buffered() >= FRAME
-            && self.last_emit.elapsed() > FLUSH_AFTER
-            && let Some(chunk) = self.mixer.pull_mixed_frame()
-        {
-            if !emit(chunk) {
-                return false;
+        if aligned {
+            // Whoever was behind has caught up.
+            self.blocked_since = None;
+        }
+        if self.mixer.max_buffered() >= FRAME {
+            // Anti-stall path: a source has a frame ready but another has
+            // none. Wait for the laggard once, then drain every ready frame
+            // (silence-filling the laggard) and keep doing so at the rate the
+            // audio arrives. Emitting one frame per wait would run slower
+            // than real time and overflow the ready source's buffer.
+            let blocked_since = *self.blocked_since.get_or_insert_with(Instant::now);
+            if blocked_since.elapsed() > FLUSH_AFTER {
+                while self.mixer.max_buffered() >= FRAME {
+                    let Some(chunk) = self.mixer.pull_mixed_frame() else {
+                        break;
+                    };
+                    if !emit(chunk) {
+                        return false;
+                    }
+                }
             }
-            self.last_emit = Instant::now();
+        } else if self.mixer.idle_for().is_some_and(|idle| idle > FLUSH_AFTER) {
+            // Every source went quiet with less than a frame buffered (the
+            // audio after a discontinuity, cut from the frame before it).
+            // Nothing more may come to fill the frame, so flush it short.
+            while let Some(chunk) = self.mixer.pull_remainder() {
+                if !emit(chunk) {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -555,11 +786,8 @@ impl SingleSessionGuard {
         emit: &mut impl FnMut(ProcessedAudioChunk) -> bool,
     ) -> bool {
         if let GuardMode::PassThrough { source } = &mut self.mode {
-            let same_source = source
-                .get_or_insert_with(|| Arc::clone(&chunk.source_id))
-                .as_ref()
-                == chunk.source_id.as_ref();
-            if same_source {
+            let first = source.get_or_insert_with(|| Arc::clone(&chunk.source_id));
+            if first.as_ref() == chunk.source_id.as_ref() {
                 return emit(chunk);
             }
             // No source ids here: they are the user's device and app names.
@@ -567,7 +795,13 @@ impl SingleSessionGuard {
                 "Audio session guard: a second capture source joined a single-session ASR \
                  stream; its sources are mixed into one mono stream from here on"
             );
-            self.mode = GuardMode::Mixed(Box::new(MixPump::new()));
+            // The first source stays an active source of the mix, with nothing
+            // buffered: what it delivered was already forwarded. The second
+            // source's first frame then waits for it like any other frame,
+            // instead of going out alone under the mixed id.
+            let mut pump = Box::new(MixPump::new());
+            pump.mixer.register(first);
+            self.mode = GuardMode::Mixed(pump);
         }
         if let GuardMode::Mixed(pump) = &mut self.mode {
             pump.mixer.ingest(chunk);
@@ -660,6 +894,7 @@ mod tests {
             discontinuities: vec![discontinuity],
             previous_input_rate_hz: Some(48_000),
             discarded_input_frames: 3,
+            contributor_only: false,
         }
     }
 
@@ -802,6 +1037,7 @@ mod tests {
                 discontinuities: vec![gap],
                 previous_input_rate_hz: Some(48_000),
                 discarded_input_frames: 3,
+                contributor_only: false,
             }]
         );
         assert!((mixed.data[0] - 0.2).abs() < 1e-6);
@@ -819,7 +1055,9 @@ mod tests {
         after.metadata.clock_generation = 1;
         after.metadata.boundaries.push(boundary(reset, 200));
         mixer.ingest(after);
-        mixer.ingest(chunk("mic", 0.2, 232));
+        let mut later = chunk("mic", 0.2, 232);
+        later.metadata.clock_generation = 1;
+        mixer.ingest(later);
 
         assert_eq!(pull(&mut mixer).metadata.clock_generation, 0);
         let mixed = pull(&mut mixer);
@@ -865,8 +1103,12 @@ mod tests {
         let tail = pull(&mut mixer);
         assert_eq!(tail.timestamp, Some(Duration::from_millis(1_032)));
         assert!(tail.metadata.boundaries.is_empty());
-        assert!((tail.data[99] - 0.3).abs() < 1e-6);
-        assert_eq!(tail.data[100], 0.0, "the rest of the frame is silence");
+        assert_eq!(
+            tail.num_frames, 100,
+            "cut at the gap, not padded to a frame"
+        );
+        assert!(tail.matches_processed_audio_contract());
+        assert!(tail.data.iter().all(|sample| (sample - 0.3).abs() < 1e-6));
 
         let after = pull(&mut mixer);
         assert_eq!(after.timestamp, Some(Duration::from_millis(5_000)));
@@ -899,6 +1141,10 @@ mod tests {
         assert_eq!(mixed.metadata.clock_generation, 0);
         assert_eq!(mixed.metadata.boundaries.len(), 1);
         assert_eq!(mixed.metadata.boundaries[0].discontinuities, vec![gap]);
+        assert!(
+            mixed.metadata.boundaries[0].contributor_only,
+            "the system source is not the clock reference"
+        );
         assert_eq!(
             mixed.metadata.boundaries[0].timestamp,
             Some(Duration::from_millis(10_000)),
@@ -932,6 +1178,15 @@ mod tests {
         assert_eq!(mixed.timestamp, Some(Duration::from_millis(10_032)));
         assert_eq!(mixed.metadata.clock_generation, 0);
         assert_eq!(mixed.metadata.boundaries[0].discontinuities, vec![reset]);
+        assert!(mixed.metadata.boundaries[0].contributor_only);
+        assert!(
+            !mixed.metadata.has_clock_change(),
+            "the mixed clock did not change"
+        );
+        assert!(
+            mixed.metadata.has_contributor_clock_change(),
+            "the contributor's event is still there to read"
+        );
     }
 
     #[test]
@@ -994,6 +1249,7 @@ mod tests {
                 }],
                 previous_input_rate_hz: None,
                 discarded_input_frames: 0,
+                contributor_only: false,
             }]
         );
 
@@ -1072,7 +1328,13 @@ mod tests {
 
         is_transcribing.store(false, Ordering::Relaxed);
         drop(tx);
-        assert!(mixed_rx.recv_timeout(Duration::from_secs(5)).is_err());
+        assert!(
+            matches!(
+                mixed_rx.recv_timeout(Duration::from_secs(5)),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "the worker exits and drops its sender"
+        );
     }
 
     #[test]
@@ -1122,11 +1384,10 @@ mod tests {
             assert!(mixed.matches_processed_audio_contract());
             assert!(mixed.timestamp.is_some());
         }
-        // Ten chunks from two live sources: the second source's first chunk
-        // has no partner yet, then each pair is summed into one frame. Ten raw
-        // chunks interleaved onto one stream would be ten frames.
+        // Ten chunks from two live sources: each pair is summed into one frame.
+        // Ten raw chunks interleaved onto one stream would be ten frames.
         assert_eq!(out.len() - 1, 5);
-        for mixed in &out[2..] {
+        for mixed in &out[1..] {
             assert!(
                 (mixed.data[0] - (1.0 / 2.0_f32.sqrt())).abs() < 1e-4,
                 "both sources are summed into the frame"
@@ -1176,6 +1437,421 @@ mod tests {
 
         is_transcribing.store(false, Ordering::Relaxed);
         drop(tx);
-        assert!(guarded_rx.recv_timeout(Duration::from_secs(5)).is_err());
+        assert!(
+            matches!(
+                guarded_rx.recv_timeout(Duration::from_secs(5)),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "the worker exits and drops its sender"
+        );
+    }
+
+    fn pump_all(pump: &mut MixPump) -> Vec<ProcessedAudioChunk> {
+        let mut out = Vec::new();
+        assert!(pump.pump(&mut |chunk| {
+            out.push(chunk);
+            true
+        }));
+        out
+    }
+
+    fn buffered(mixer: &AudioMixer, source: &str) -> usize {
+        mixer.sources[source].samples.len()
+    }
+
+    #[test]
+    fn a_boundary_on_one_source_cuts_every_source_at_the_same_length() {
+        let mut mixer = AudioMixer::new();
+        // The mic has 100 samples before a gap; the system source has full
+        // frames throughout.
+        mixer.ingest(chunk_of(
+            "mic",
+            100,
+            0.5,
+            Some(Duration::from_millis(1_000)),
+        ));
+        let gap = AudioDiscontinuity::Gap {
+            missing_duration: Duration::from_secs(1),
+        };
+        let mut after = chunk("mic", 0.5, 2_000);
+        after.metadata.boundaries.push(boundary(gap, 2_000));
+        mixer.ingest(after);
+        mixer.ingest(chunk("system", 0.5, 70_000));
+        mixer.ingest(chunk("system", 0.5, 70_032));
+
+        let cut = pull(&mut mixer);
+        assert_eq!(cut.num_frames, 100, "one short frame, not a padded one");
+        assert!(cut.matches_processed_audio_contract());
+        assert!(
+            cut.data
+                .iter()
+                .all(|sample| (sample - (1.0 / 2.0_f32.sqrt())).abs() < 1e-4),
+            "both sources are in every sample of it"
+        );
+        assert_eq!(buffered(&mixer, "mic"), FRAME);
+        assert_eq!(
+            buffered(&mixer, "system"),
+            2 * FRAME - 100,
+            "the other source gave 100 samples too, so neither is behind"
+        );
+
+        let next = pull(&mut mixer);
+        assert_eq!(next.num_frames, FRAME);
+        assert_eq!(next.timestamp, Some(Duration::from_millis(2_000)));
+        assert_eq!(next.metadata.boundaries.len(), 1);
+        assert_eq!(buffered(&mixer, "mic"), 0);
+        assert_eq!(buffered(&mixer, "system"), FRAME - 100);
+    }
+
+    #[test]
+    fn a_short_frame_advances_the_clock_by_its_own_length() {
+        let mut mixer = AudioMixer::new();
+        // A 100-sample tail at 1.032 s ends at 1.03825 s. After a 4 ms gap the
+        // next audio starts at 1.04225 s.
+        mixer.ingest(chunk_of(
+            "mic",
+            100,
+            0.1,
+            Some(Duration::from_millis(1_032)),
+        ));
+        let resume = Duration::from_micros(1_042_250);
+        let gap = AudioDiscontinuity::Gap {
+            missing_duration: Duration::from_millis(4),
+        };
+        let mut after = chunk_of("mic", FRAME, 0.2, Some(resume));
+        after.metadata.boundaries.push(AudioSegmentBoundary {
+            timestamp: Some(resume),
+            ..boundary(gap, 0)
+        });
+        mixer.ingest(after);
+        mixer.ingest(chunk_of("mic", FRAME, 0.2, Some(resume + FRAME_DURATION)));
+
+        let tail = pull(&mut mixer);
+        assert_eq!(tail.timestamp, Some(Duration::from_millis(1_032)));
+        assert_eq!(tail.num_frames, 100);
+        assert_eq!(
+            pull(&mut mixer).timestamp,
+            Some(resume),
+            "not pushed a padded frame late"
+        );
+        assert_eq!(pull(&mut mixer).timestamp, Some(resume + FRAME_DURATION));
+    }
+
+    #[test]
+    fn a_short_remainder_after_a_boundary_is_flushed_when_the_source_goes_quiet() {
+        let mut pump = MixPump::new();
+        pump.mixer.ingest(chunk_of(
+            "mic",
+            100,
+            0.3,
+            Some(Duration::from_millis(1_000)),
+        ));
+        let gap = AudioDiscontinuity::Gap {
+            missing_duration: Duration::from_secs(4),
+        };
+        let mut after = chunk_of("mic", FRAME - 100, 0.5, Some(Duration::from_millis(5_000)));
+        after.metadata.boundaries.push(boundary(gap, 5_000));
+        pump.mixer.ingest(after);
+
+        let out = pump_all(&mut pump);
+        assert_eq!(out.len(), 1, "the audio before the gap leaves at once");
+        assert_eq!(out[0].num_frames, 100);
+        assert_eq!(
+            buffered(&pump.mixer, "mic"),
+            FRAME - 100,
+            "less than a frame waits for more audio"
+        );
+
+        // The source stops: nothing arrives to complete the frame.
+        if let Some(buffer) = pump.mixer.sources.get_mut("mic") {
+            buffer.last_seen = Instant::now() - 3 * FLUSH_AFTER;
+        }
+        let out = pump_all(&mut pump);
+        assert_eq!(out.len(), 1);
+        let rest = &out[0];
+        assert_eq!(rest.num_frames, FRAME - 100);
+        assert_eq!(rest.timestamp, Some(Duration::from_millis(5_000)));
+        assert_eq!(rest.metadata.boundaries.len(), 1);
+        assert!(rest.data.iter().all(|sample| (sample - 0.5).abs() < 1e-6));
+        assert_eq!(buffered(&pump.mixer, "mic"), 0);
+        assert!(pump_all(&mut pump).is_empty());
+    }
+
+    #[test]
+    fn a_lagging_source_is_waited_for_once_then_the_rest_drain_at_audio_rate() {
+        let mut pump = MixPump::new();
+        pump.mixer.ingest(chunk("mic", 0.5, 0));
+        pump.mixer.ingest(chunk("system", 0.5, 90_000));
+        assert_eq!(pump_all(&mut pump).len(), 1);
+
+        // The system source goes quiet without being evicted. The mic's next
+        // frames wait for it.
+        pump.mixer.ingest(chunk("mic", 0.5, 32));
+        assert!(pump_all(&mut pump).is_empty(), "still inside the wait");
+        pump.mixer.ingest(chunk("mic", 0.5, 64));
+
+        // The wait is over: everything ready leaves.
+        pump.blocked_since = Some(Instant::now() - 3 * FLUSH_AFTER);
+        assert_eq!(pump_all(&mut pump).len(), 2);
+
+        // From here the mic is mixed alone as fast as it arrives: one frame
+        // in, one frame out, with no second wait and nothing piling up.
+        for index in 3..40u64 {
+            pump.mixer.ingest(chunk("mic", 0.5, index * 32));
+            let out = pump_all(&mut pump);
+            assert_eq!(out.len(), 1, "frame {index} left as it arrived");
+            assert!((out[0].data[0] - 0.5).abs() < 1e-6);
+            assert_eq!(buffered(&pump.mixer, "mic"), 0);
+        }
+
+        // The system source has a frame again: both are summed, and the next
+        // stall gets its own wait.
+        pump.mixer.ingest(chunk("mic", 0.5, 40 * 32));
+        pump.mixer.ingest(chunk("system", 0.5, 90_032));
+        let out = pump_all(&mut pump);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].data[0] - (1.0 / 2.0_f32.sqrt())).abs() < 1e-4);
+        assert!(pump.blocked_since.is_none());
+    }
+
+    #[test]
+    fn guard_keeps_the_first_source_active_at_the_switch_to_mixing() {
+        let mut guard = SingleSessionGuard::new();
+        assert_eq!(collect(&mut guard, vec![chunk("mic", 0.5, 1_000)]).len(), 1);
+
+        // The second source's first frame arrives before the mic's next one.
+        // It must not go out alone under the mixed id.
+        let out = collect(&mut guard, vec![chunk("system", 0.5, 90_000)]);
+        assert!(guard.is_mixing());
+        assert!(out.is_empty(), "the frame waits for the first source");
+
+        let out = collect(&mut guard, vec![chunk("mic", 0.5, 1_032)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].source_id.as_ref(), MIXED_SOURCE_ID);
+        assert_eq!(out[0].timestamp, Some(Duration::from_millis(1_032)));
+        assert!(
+            (out[0].data[0] - (1.0 / 2.0_f32.sqrt())).abs() < 1e-4,
+            "both sources are summed into the first mixed frame"
+        );
+
+        // If the first source goes quiet instead, the wait still ends.
+        let out = collect(&mut guard, vec![chunk("system", 0.5, 90_032)]);
+        assert!(out.is_empty());
+        if let GuardMode::Mixed(pump) = &mut guard.mode {
+            pump.blocked_since = Some(Instant::now() - 3 * FLUSH_AFTER);
+        }
+        let mut out = Vec::new();
+        assert!(guard.pump(&mut |chunk| {
+            out.push(chunk);
+            true
+        }));
+        assert_eq!(out.len(), 1);
+        assert!((out[0].data[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_timed_source_establishes_the_clock_when_the_untimed_reference_lags() {
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk_of("mic", FRAME, 0.1, None));
+        assert_eq!(pull(&mut mixer).timestamp, None);
+
+        // The untimed mic is still registered but has nothing buffered. There
+        // is no clock to extrapolate, so the timed source's stamp is used.
+        mixer.ingest(chunk("system", 0.2, 700_000));
+        let mixed = pull(&mut mixer);
+        assert_eq!(mixed.timestamp, Some(Duration::from_millis(700_000)));
+        assert_eq!(mixed.metadata.clock_generation, 1);
+        assert_eq!(
+            mixed.metadata.boundaries,
+            vec![AudioSegmentBoundary {
+                clock_generation: 1,
+                timestamp: Some(Duration::from_millis(700_000)),
+                discontinuities: vec![AudioDiscontinuity::TimestampEstablished],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            }]
+        );
+
+        mixer.ingest(chunk("system", 0.2, 700_032));
+        let next = pull(&mut mixer);
+        assert_eq!(next.timestamp, Some(Duration::from_millis(700_032)));
+        assert_eq!(next.metadata.clock_generation, 1);
+        assert!(next.metadata.boundaries.is_empty());
+    }
+
+    #[test]
+    fn an_untimed_replacement_is_reported_and_keeps_the_carried_clock() {
+        let mut mixer = AudioMixer::new();
+        let mut mic = chunk("mic", 0.5, 10_000);
+        mic.metadata.stream_generation = 3;
+        mixer.ingest(mic);
+        let untimed = || {
+            let mut system = chunk_of("system", FRAME, 0.5, None);
+            system.metadata.stream_generation = 9;
+            system.metadata.timestamp_origin = CaptureTimestampOrigin::ElapsedFallback;
+            system
+        };
+        mixer.ingest(untimed());
+        assert_eq!(
+            pull(&mut mixer).timestamp,
+            Some(Duration::from_millis(10_000))
+        );
+
+        if let Some(buffer) = mixer.sources.get_mut("mic") {
+            buffer.last_seen = Instant::now() - Duration::from_secs(5);
+        }
+        mixer.evict_stale();
+        assert!(!mixer.sources.contains_key("mic"));
+
+        // The only source left has no timestamps. The handoff is reported, no
+        // timestamp is invented for it, and the stamps stay on the mic's
+        // clock with the mic's provenance.
+        mixer.ingest(untimed());
+        let mixed = pull(&mut mixer);
+        assert_eq!(mixed.timestamp, Some(Duration::from_millis(10_032)));
+        assert_eq!(mixed.metadata.clock_generation, 0);
+        assert_eq!(mixed.metadata.stream_generation, 3);
+        assert_eq!(
+            mixed.metadata.timestamp_origin,
+            CaptureTimestampOrigin::Rsac
+        );
+        assert_eq!(
+            mixed.metadata.boundaries,
+            vec![AudioSegmentBoundary {
+                clock_generation: 0,
+                timestamp: Some(Duration::from_millis(10_032)),
+                discontinuities: vec![AudioDiscontinuity::ClockReferenceReplaced],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            }]
+        );
+        assert!(!mixed.metadata.has_clock_change());
+
+        mixer.ingest(untimed());
+        let next = pull(&mut mixer);
+        assert_eq!(next.timestamp, Some(Duration::from_millis(10_064)));
+        assert_eq!(next.metadata.stream_generation, 3);
+        assert!(next.metadata.boundaries.is_empty(), "reported once");
+
+        // A timed source coming back takes the clock over, as a reset.
+        mixer.ingest(untimed());
+        mixer.ingest(chunk("mic", 0.5, 50_000));
+        let back = pull(&mut mixer);
+        assert_eq!(back.timestamp, Some(Duration::from_millis(50_000)));
+        assert_eq!(back.metadata.clock_generation, 1);
+        assert_eq!(back.metadata.stream_generation, 0);
+        assert_eq!(
+            back.metadata.boundaries[0].discontinuities,
+            vec![AudioDiscontinuity::ClockReset {
+                previous_expected: Duration::from_millis(10_096),
+                observed: Duration::from_millis(50_000),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_clock_reset_whose_boundary_chunk_was_dropped_is_still_followed() {
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk("mic", 0.1, 90_000));
+        // The chunk that carried the reset boundary was dropped from the full
+        // queue the mixer reads. The next one only shows the new generation.
+        for at_ms in [200, 232] {
+            let mut after = chunk("mic", 0.2, at_ms);
+            after.metadata.clock_generation = 1;
+            mixer.ingest(after);
+        }
+
+        assert_eq!(pull(&mut mixer).metadata.clock_generation, 0);
+        let mixed = pull(&mut mixer);
+        assert_eq!(
+            mixed.timestamp,
+            Some(Duration::from_millis(200)),
+            "the new clock is followed backwards"
+        );
+        assert_eq!(mixed.metadata.clock_generation, 1);
+        assert_eq!(
+            mixed.metadata.boundaries,
+            vec![AudioSegmentBoundary {
+                clock_generation: 1,
+                timestamp: Some(Duration::from_millis(200)),
+                discontinuities: vec![AudioDiscontinuity::ClockReset {
+                    previous_expected: Duration::from_millis(90_032),
+                    observed: Duration::from_millis(200),
+                }],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            }]
+        );
+        assert!(mixed.metadata.has_clock_change());
+
+        let next = pull(&mut mixer);
+        assert_eq!(next.timestamp, Some(Duration::from_millis(232)));
+        assert_eq!(next.metadata.clock_generation, 1);
+        assert!(next.metadata.boundaries.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_reset_inside_a_frame_still_ends_the_frame_there() {
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk_of(
+            "mic",
+            100,
+            0.1,
+            Some(Duration::from_millis(90_000)),
+        ));
+        let mut after = chunk("mic", 0.2, 200);
+        after.metadata.clock_generation = 1;
+        after.metadata.stream_generation = 4;
+        mixer.ingest(after);
+
+        let before = pull(&mut mixer);
+        assert_eq!(before.num_frames, 100, "old-clock audio stays on its own");
+        let mixed = pull(&mut mixer);
+        assert_eq!(mixed.timestamp, Some(Duration::from_millis(200)));
+        assert_eq!(mixed.metadata.clock_generation, 1);
+        assert_eq!(
+            mixed.metadata.boundaries[0].discontinuities,
+            vec![AudioDiscontinuity::StreamGenerationChange {
+                previous: 0,
+                current: 4,
+            }]
+        );
+    }
+
+    #[test]
+    fn chunks_missing_with_no_boundary_are_reported_as_a_gap() {
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk("mic", 0.1, 1_000));
+        // Nine chunks were dropped from the queue; this one has no boundary.
+        mixer.ingest(chunk("mic", 0.2, 1_320));
+        // Jitter inside the pipeline's own allowance is not a gap.
+        mixer.ingest(chunk_of(
+            "mic",
+            FRAME,
+            0.2,
+            Some(Duration::from_micros(1_353_500)),
+        ));
+
+        assert!(pull(&mut mixer).metadata.boundaries.is_empty());
+        let mixed = pull(&mut mixer);
+        assert_eq!(mixed.timestamp, Some(Duration::from_millis(1_320)));
+        assert_eq!(mixed.metadata.clock_generation, 0, "a gap keeps the clock");
+        assert_eq!(
+            mixed.metadata.boundaries,
+            vec![AudioSegmentBoundary {
+                clock_generation: 0,
+                timestamp: Some(Duration::from_millis(1_320)),
+                discontinuities: vec![AudioDiscontinuity::Gap {
+                    missing_duration: Duration::from_millis(288),
+                }],
+                previous_input_rate_hz: None,
+                discarded_input_frames: 0,
+                contributor_only: false,
+            }]
+        );
+        assert!(pull(&mut mixer).metadata.boundaries.is_empty());
     }
 }

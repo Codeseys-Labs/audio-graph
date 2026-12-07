@@ -27,9 +27,10 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 
 use crate::audio::pipeline::ProcessedAudioChunk;
 use crate::diarization::bus::{
-    DiarizationBusStats, DiarizationLane, LocalDiarizationSpans, PerSourceDiarizationRouter,
+    ClockInterval, DiarizationBusStats, DiarizationLane, LocalDiarizationSpans,
+    PerSourceDiarizationRouter,
 };
-use crate::diarization::{DiarizationBackend, DiarizationConfig};
+use crate::diarization::{DiarizationBackend, DiarizationConfig, SessionSpeakerSpan};
 use crate::projections::SpeakerTimeline;
 use crate::settings::{AsrProvider, DiarizationMode};
 
@@ -42,6 +43,14 @@ const BUS_POLL: Duration = Duration::from_millis(100);
 /// of audio). Bounds how long a stop waits on a consumer that fell behind.
 const STOP_DRAIN_CHUNKS: usize = 128;
 
+/// Provider tag of every local lane's span revisions. The local-lane identity
+/// scheme (`identity::local_cluster_key`) is keyed to it.
+#[cfg_attr(
+    not(any(feature = "diarization", feature = "diarization-clustering")),
+    allow(dead_code)
+)]
+const LOCAL_LANE_PROVIDER: &str = "local_clustering";
+
 /// The diarization consumer's end of the processed-audio bus.
 #[derive(Clone)]
 pub(crate) struct DiarizationBusTap {
@@ -49,6 +58,72 @@ pub(crate) struct DiarizationBusTap {
     pub rx: Receiver<ProcessedAudioChunk>,
     /// The dispatcher queues diarization audio only while this is set.
     pub active: Arc<AtomicBool>,
+}
+
+impl DiarizationBusTap {
+    /// Open the queue for a transcription that is about to be admitted.
+    ///
+    /// Call it before the transcription is published. The dispatcher queues
+    /// diarization audio only while transcription runs *and* this gate is
+    /// open, so with the gate already open the publish opens the ASR queue
+    /// and this one on the same chunk. Opened only later, by the consumer
+    /// thread once it runs, the audio dispatched in between reaches ASR and
+    /// never the lanes.
+    fn admit(&self) -> DiarizationAdmission {
+        // Audio left over from an earlier session is not this session's.
+        while self.rx.try_recv().is_ok() {}
+        self.active.store(true, Ordering::Release);
+        DiarizationAdmission {
+            active: self.active.clone(),
+            armed: true,
+        }
+    }
+}
+
+/// The diarization queue, held open between a transcription's admission and
+/// its speech session taking over ([`DiarizationBusTap::admit`]).
+///
+/// Dropped before the speech session exists (the start failed, or was undone),
+/// it closes the queue again. Once the session runs it is handed over, and the
+/// session closes the queue: when its consumer leaves, or at once if it starts
+/// no consumer.
+pub(crate) struct DiarizationAdmission {
+    active: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl DiarizationAdmission {
+    /// The speech session is running and owns the queue from here.
+    pub(crate) fn hand_over(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DiarizationAdmission {
+    fn drop(&mut self) {
+        if self.armed {
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Open the diarization queue for a transcription about to be admitted, if
+/// its session will run local lanes: the diarization policy asks for them next
+/// to `provider`, and a neural engine is compiled in with its model ready.
+/// `None` leaves the queue closed, as it stays for every session without a
+/// local lane.
+pub(crate) fn admit_local_diarization(
+    app: &crate::state::AppState,
+    provider: &AsrProvider,
+    mode: DiarizationMode,
+    models_dir: &std::path::Path,
+) -> Option<DiarizationAdmission> {
+    if !local_lanes_wanted(mode, LocalDiarizationHost::for_provider(provider)) {
+        return None;
+    }
+    let tap = LocalDiarizationShared::for_app(app).bus?;
+    let (config, _) = super::make_diarization_config(models_dir, mode);
+    is_neural(&config.backend).then(|| tap.admit())
 }
 
 /// What a speech session shares with its local diarization lanes.
@@ -61,10 +136,6 @@ pub(crate) struct LocalDiarizationShared {
     pub spans: LocalDiarizationSpans,
     /// Set while this speech session has a consumer running, so a fallback
     /// path entered later in the same session does not start a second one.
-    #[cfg_attr(
-        not(any(feature = "diarization", feature = "diarization-clustering")),
-        allow(dead_code)
-    )]
     claimed: Arc<AtomicBool>,
 }
 
@@ -161,11 +232,21 @@ impl LocalLaneLabels {
     }
 
     /// `(speaker_id, speaker_label)` of the lane speaker that overlaps the
-    /// transcript `[start, end]` (seconds on `source_id`'s capture clock) the
-    /// most. `None` when the source has no lane or the lane has not covered
-    /// that time yet (an engine lags live audio by up to its window).
-    pub(crate) fn label(&self, source_id: &str, start: f64, end: f64) -> Option<(String, String)> {
-        let speaker = self.spans.overlap_speaker(source_id, start, end)?;
+    /// transcript `[start, end]` (seconds on `source_id`'s capture clock, in
+    /// its clock generation `clock_generation`) the most. `None` when the
+    /// source has no lane or the lane has not covered that time of that
+    /// generation yet (an engine lags live audio by up to its window; after
+    /// the source's clock restarts, spans of the old clock do not count).
+    pub(crate) fn label(
+        &self,
+        source_id: &str,
+        clock_generation: u64,
+        start: f64,
+        end: f64,
+    ) -> Option<(String, String)> {
+        let speaker = self
+            .spans
+            .overlap_speaker(source_id, clock_generation, start, end)?;
         let (id, mut label) = crate::identity::local_cluster_key(source_id, speaker);
         let timeline = self
             .timeline
@@ -175,6 +256,37 @@ impl LocalLaneLabels {
             label = current.to_owned();
         }
         Some((id, label))
+    }
+}
+
+/// The id of a local lane's span revision.
+///
+/// A lane's first clock interval keeps the plain id. A later one — the source's
+/// capture clock restarted — adds the interval, so the same speaker over the
+/// same time range of the new clock is a new span and not a conflicting
+/// revision of the old one. Within one interval the id depends on the span
+/// alone, so a span published again keeps its id.
+#[cfg_attr(
+    not(any(feature = "diarization", feature = "diarization-clustering")),
+    allow(dead_code)
+)]
+fn local_lane_span_id(
+    timeline_id: &str,
+    span: &SessionSpeakerSpan,
+    speaker_id: Option<&str>,
+    interval: ClockInterval,
+) -> String {
+    let id = super::diarization_span_revision_id(
+        LOCAL_LANE_PROVIDER,
+        timeline_id,
+        span.start,
+        span.end,
+        speaker_id,
+    );
+    if interval.epoch == 0 {
+        id
+    } else {
+        format!("{id}:clock-{}", interval.epoch)
     }
 }
 
@@ -200,9 +312,13 @@ fn run_bus_consumer<L: DiarizationLane>(
         }
     }
 
-    // Audio left over from an earlier session is not this session's.
-    while tap.rx.try_recv().is_ok() {}
-    tap.active.store(true, Ordering::Relaxed);
+    // Audio left over from an earlier session is not this session's. When the
+    // queue was opened at admission (`DiarizationBusTap::admit`) that was
+    // dealt with there, and what is queued now is this session's first audio.
+    if !tap.active.load(Ordering::Acquire) {
+        while tap.rx.try_recv().is_ok() {}
+        tap.active.store(true, Ordering::Release);
+    }
     let _gate = Gate(&tap.active);
 
     let mut router = PerSourceDiarizationRouter::new();
@@ -246,6 +362,24 @@ impl LocalDiarizationSession {
     /// them next to `host`, a neural engine is compiled in with its model
     /// ready, and this speech session has not started them already.
     pub(crate) fn start(
+        shared: &SpeechShared,
+        config: &SpeechConfig,
+        host: LocalDiarizationHost,
+        is_transcribing: &Arc<AtomicBool>,
+    ) -> Option<Self> {
+        let session = Self::start_wanted(shared, config, host, is_transcribing);
+        if session.is_none()
+            && let Some(tap) = &shared.local_diarization.bus
+            && !shared.local_diarization.claimed.load(Ordering::Acquire)
+        {
+            // No consumer reads the queue in this session. One opened at
+            // admission must not leave the dispatcher filling it.
+            tap.active.store(false, Ordering::Release);
+        }
+        session
+    }
+
+    fn start_wanted(
         shared: &SpeechShared,
         config: &SpeechConfig,
         host: LocalDiarizationHost,
@@ -353,7 +487,7 @@ mod engine {
 
     use tauri::{AppHandle, Emitter};
 
-    use crate::diarization::bus::{DiarizationLane, LocalDiarizationSpans};
+    use crate::diarization::bus::{ClockInterval, DiarizationLane, LocalDiarizationSpans};
     use crate::diarization::{ClusteringSpeakerStats, DiarizationBackend, SessionSpeakerSpan};
     use crate::events;
     use crate::graph::entities::GraphSnapshot;
@@ -362,37 +496,44 @@ mod engine {
 
     use super::super::{
         DiarizationDispatchContext, SpeechShared, TauriDiarizationEventSink, current_unix_millis,
-        diarization_span_revision_id, emit_and_dispatch_diarization_span_revision,
+        emit_and_dispatch_diarization_span_revision,
     };
+    use super::{LOCAL_LANE_PROVIDER, local_lane_span_id};
 
-    /// Provider tag of every local lane's span revisions. The local-lane
-    /// identity scheme (`identity::local_cluster_key`) is keyed to it.
-    const LOCAL_LANE_PROVIDER: &str = "local_clustering";
-
-    /// One source's lane: the engine that diarizes it.
-    pub(super) enum LocalLane {
+    /// The engine that diarizes one source.
+    enum LaneEngine {
         #[cfg(feature = "diarization-clustering")]
         Clustering(clustering::ClusteringLane),
         #[cfg(feature = "diarization")]
         Sortformer(sortformer::SortformerLane),
     }
 
+    /// One source's lane.
+    pub(super) struct LocalLane {
+        engine: LaneEngine,
+        spans: LocalDiarizationSpans,
+        source_id: String,
+    }
+
     impl DiarizationLane for LocalLane {
-        fn set_clock(&mut self, position: u64) {
-            match self {
+        fn set_clock(&mut self, position: u64, interval: ClockInterval) {
+            // Spans of an earlier stretch of this clock generation stop
+            // labelling transcripts now, not when the engine next reports.
+            self.spans.begin_interval(&self.source_id, interval);
+            match &mut self.engine {
                 #[cfg(feature = "diarization-clustering")]
-                Self::Clustering(lane) => lane.set_clock(position),
+                LaneEngine::Clustering(lane) => lane.set_clock(position, interval),
                 #[cfg(feature = "diarization")]
-                Self::Sortformer(lane) => lane.set_clock(position),
+                LaneEngine::Sortformer(lane) => lane.set_clock(position, interval),
             }
         }
 
         fn push(&mut self, samples: &[f32]) {
-            match self {
+            match &mut self.engine {
                 #[cfg(feature = "diarization-clustering")]
-                Self::Clustering(lane) => lane.push(samples),
+                LaneEngine::Clustering(lane) => lane.push(samples),
                 #[cfg(feature = "diarization")]
-                Self::Sortformer(lane) => lane.push(samples),
+                LaneEngine::Sortformer(lane) => lane.push(samples),
             }
         }
     }
@@ -400,11 +541,11 @@ mod engine {
     impl LocalLane {
         /// End of session: let the engine emit what it still holds and stop.
         pub(super) fn finish(self) {
-            match self {
+            match self.engine {
                 #[cfg(feature = "diarization-clustering")]
-                Self::Clustering(lane) => lane.finish(),
+                LaneEngine::Clustering(lane) => lane.finish(),
                 #[cfg(feature = "diarization")]
-                Self::Sortformer(lane) => lane.finish(),
+                LaneEngine::Sortformer(lane) => lane.finish(),
             }
         }
     }
@@ -418,7 +559,7 @@ mod engine {
         source_id: &str,
     ) -> Option<LocalLane> {
         let emitter = LocalSpanEmitter::new(shared, session_id, source_id);
-        match backend {
+        let engine = match backend {
             #[cfg(feature = "diarization-clustering")]
             DiarizationBackend::Clustering {
                 segmentation_model,
@@ -430,13 +571,18 @@ mod engine {
                 *threshold,
                 emitter,
             )
-            .map(LocalLane::Clustering),
+            .map(LaneEngine::Clustering),
             #[cfg(feature = "diarization")]
             DiarizationBackend::Sortformer { model_path } => {
-                sortformer::SortformerLane::open(model_path, emitter).map(LocalLane::Sortformer)
+                sortformer::SortformerLane::open(model_path, emitter).map(LaneEngine::Sortformer)
             }
             _ => None,
-        }
+        }?;
+        Some(LocalLane {
+            engine,
+            spans: shared.local_diarization.spans.clone(),
+            source_id: source_id.to_owned(),
+        })
     }
 
     /// Publishes one lane's spans: a `local_clustering` diarization span
@@ -474,9 +620,15 @@ mod engine {
             self.stats.len()
         }
 
-        /// Publish one span (seconds on the source's capture clock).
-        /// `raw_event_ref` names where in the engine's output it came from.
-        pub(super) fn emit(&mut self, span: SessionSpeakerSpan, raw_event_ref: String) {
+        /// Publish one span (seconds on the source's capture clock, in clock
+        /// interval `interval`). `raw_event_ref` names where in the engine's
+        /// output it came from.
+        pub(super) fn emit(
+            &mut self,
+            span: SessionSpeakerSpan,
+            interval: ClockInterval,
+            raw_event_ref: String,
+        ) {
             let source_id = self.source_id.as_str();
             let timeline_id = if source_id.is_empty() {
                 "session"
@@ -507,12 +659,11 @@ mod engine {
                 &dispatch,
                 events::DiarizationSpanRevisionPayload {
                     identity: None,
-                    span_id: diarization_span_revision_id(
-                        LOCAL_LANE_PROVIDER,
+                    span_id: local_lane_span_id(
                         timeline_id,
-                        span.start,
-                        span.end,
+                        &span,
                         speaker_id.as_deref(),
+                        interval,
                     ),
                     provider: LOCAL_LANE_PROVIDER.to_string(),
                     timeline_id: timeline_id.to_owned(),
@@ -538,7 +689,7 @@ mod engine {
             if !admission.accepted {
                 return;
             }
-            self.spans.record(source_id, span);
+            self.spans.record(source_id, interval, span);
 
             let duration = (span.end - span.start).max(0.0);
             if let Some(mut info) = self.stats.record(span.global_speaker, duration)
@@ -575,7 +726,8 @@ mod engine {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use super::LocalSpanEmitter;
-        use crate::diarization::bus::samples_to_seconds;
+        use crate::diarization::SessionSpeakerSpan;
+        use crate::diarization::bus::{ClockInterval, samples_to_seconds};
         use crate::diarization::worker::{
             DEFAULT_HOP_SECS, DEFAULT_MIN_START_SECS, DEFAULT_WINDOW_SECS, DiarizationFeed,
             LiveDiarizationWorker, StableSegment,
@@ -640,12 +792,12 @@ mod engine {
                 })
             }
 
-            pub(super) fn set_clock(&mut self, position: u64) {
-                self.feed.set_clock(position);
+            pub(super) fn set_clock(&mut self, position: u64, interval: ClockInterval) {
+                self.feed.set_clock(position, interval);
             }
 
             /// Never blocks: a full ring drops samples and counts them, and
-            /// the fed clock still advances over them.
+            /// the lane clock still advances over them.
             pub(super) fn push(&mut self, samples: &[f32]) {
                 self.feed.push(samples);
             }
@@ -659,24 +811,24 @@ mod engine {
             }
         }
 
-        /// Lift each window-local span to the source's capture clock and
-        /// publish it. A span carries its window's first sample on the fed
-        /// clock (`window_start_sample`), which the bus consumer keeps on the
-        /// capture clock, so `window start + local time` is capture time.
+        /// Publish each span the worker emits. The worker has already placed
+        /// it on the source's capture clock, from the positions of the PCM its
+        /// window held, and cut it wherever that clock moved.
         fn run_emit_loop(
             seg_rx: crossbeam_channel::Receiver<StableSegment>,
             mut emitter: LocalSpanEmitter,
         ) {
             while let Ok(seg) = seg_rx.recv() {
-                let window_start = samples_to_seconds(seg.window_start_sample);
-                let span = crate::diarization::window_local_to_session_span(
-                    seg.start,
-                    seg.end,
-                    window_start,
-                    seg.global_speaker,
-                );
+                if seg.end_sample <= seg.start_sample {
+                    continue;
+                }
                 emitter.emit(
-                    span,
+                    SessionSpeakerSpan {
+                        start: samples_to_seconds(seg.start_sample),
+                        end: samples_to_seconds(seg.end_sample),
+                        global_speaker: seg.global_speaker,
+                    },
+                    seg.interval,
                     format!("window_start_sample:{}", seg.window_start_sample),
                 );
             }
@@ -694,14 +846,18 @@ mod engine {
         use std::path::Path;
 
         use super::LocalSpanEmitter;
-        use crate::diarization::bus::{StreamClockMap, StreamSpeakerSpan, samples_to_seconds};
+        use crate::diarization::bus::{
+            ClockInterval, DIARIZATION_BUS_SAMPLE_RATE, FeedFailureBudget, StreamClockMap,
+            StreamSpeakerSpan, samples_to_seconds,
+        };
         use crate::diarization::{SessionSpeakerSpan, SortformerStream};
 
         pub(in super::super) struct SortformerLane {
-            stream: SortformerStream,
+            /// `None` once the lane has stopped after inference kept failing.
+            stream: Option<SortformerStream>,
             clock: StreamClockMap,
             emitter: LocalSpanEmitter,
-            failed_feeds: u64,
+            failures: FeedFailureBudget,
         }
 
         impl SortformerLane {
@@ -709,11 +865,17 @@ mod engine {
                 match SortformerStream::new(model_path) {
                     Ok(stream) => {
                         log::info!("Sortformer diarization lane opened");
+                        // The engine reports spans of the window it holds: one
+                        // inference window, plus what was fed while a failed
+                        // run was retried. A second covers the latter.
+                        let retain = stream
+                            .window_samples()
+                            .saturating_add(u64::from(DIARIZATION_BUS_SAMPLE_RATE));
                         Some(Self {
-                            stream,
-                            clock: StreamClockMap::default(),
+                            stream: Some(stream),
+                            clock: StreamClockMap::new(retain),
                             emitter,
-                            failed_feeds: 0,
+                            failures: FeedFailureBudget::default(),
                         })
                     }
                     Err(_) => {
@@ -723,48 +885,70 @@ mod engine {
                 }
             }
 
-            pub(super) fn set_clock(&mut self, position: u64) {
-                self.clock.set_clock(position);
+            pub(super) fn set_clock(&mut self, position: u64, interval: ClockInterval) {
+                self.clock.set_clock(position, interval);
             }
 
             pub(super) fn push(&mut self, samples: &[f32]) {
-                self.clock.advance(samples.len());
-                match self.stream.feed(samples) {
-                    Ok(spans) => self.emit(&spans),
+                let Some(stream) = self.stream.as_mut() else {
+                    return;
+                };
+                self.clock.advance(samples.len() as u64);
+                match stream.feed(samples) {
+                    Ok(spans) => {
+                        self.failures.succeeded();
+                        self.emit(&spans);
+                    }
+                    // The engine buffered the samples before it failed, and
+                    // the next feed runs over them again: nothing is resent.
+                    // It lets go of a window only after a run succeeds, so an
+                    // engine that keeps failing would buffer the rest of the
+                    // session. After a few failures in a row the lane stops.
                     Err(_) => {
-                        if self.failed_feeds == 0 {
+                        if self.failures.failed() {
+                            log::warn!(
+                                "Sortformer diarization lane: inference keeps failing; the lane \
+                                 is stopped and its source keeps the fallback labels"
+                            );
+                            self.stream = None;
+                        } else if self.failures.total() == 1 {
                             log::warn!("Sortformer diarization lane: inference failed");
                         }
-                        self.failed_feeds += 1;
                     }
                 }
             }
 
             pub(super) fn finish(mut self) {
-                if let Ok(spans) = self.stream.flush() {
+                if let Some(Ok(spans)) = self.stream.as_mut().map(SortformerStream::flush) {
                     self.emit(&spans);
                 }
                 log::info!(
-                    "Sortformer diarization lane closed ({} speaker(s) seen, {} failed feed(s))",
+                    "Sortformer diarization lane closed ({} speaker(s) seen, {} failed feed(s){})",
                     self.emitter.speaker_count(),
-                    self.failed_feeds
+                    self.failures.total(),
+                    if self.stream.is_none() {
+                        ", stopped early"
+                    } else {
+                        ""
+                    }
                 );
             }
 
             fn emit(&mut self, spans: &[StreamSpeakerSpan]) {
                 for span in spans {
-                    let (start, end) = self.clock.span_to_clock(span.start_sample, span.end_sample);
-                    if end <= start {
-                        continue;
+                    // One piece per stretch of contiguous audio the span
+                    // covers; a part whose anchor is gone is not published.
+                    for piece in self.clock.span_to_clock(span.start_sample, span.end_sample) {
+                        self.emitter.emit(
+                            SessionSpeakerSpan {
+                                start: samples_to_seconds(piece.start),
+                                end: samples_to_seconds(piece.end),
+                                global_speaker: span.speaker,
+                            },
+                            piece.interval,
+                            format!("sortformer_stream_sample:{}", span.start_sample),
+                        );
                     }
-                    self.emitter.emit(
-                        SessionSpeakerSpan {
-                            start: samples_to_seconds(start),
-                            end: samples_to_seconds(end),
-                            global_speaker: span.speaker,
-                        },
-                        format!("sortformer_stream_sample:{}", span.start_sample),
-                    );
                 }
             }
         }
@@ -776,30 +960,38 @@ mod tests {
     use super::*;
     use crate::audio::consumer::ProcessedAudioConsumerRegistry;
     use crate::audio::pipeline::{PROCESSED_AUDIO_CHUNK_FRAMES, PROCESSED_AUDIO_SAMPLE_RATE_HZ};
-    use crate::diarization::SessionSpeakerSpan;
-    use crate::diarization::worker::FedClock;
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
 
     const CHUNK: usize = PROCESSED_AUDIO_CHUNK_FRAMES;
     const SR: usize = PROCESSED_AUDIO_SAMPLE_RATE_HZ as usize;
 
-    /// A lane that keeps the live worker's clock and counts what it was fed.
+    /// A lane that keeps its clock the way an engine does — moved when told,
+    /// advanced by what it is fed — and counts what it was fed. Clones share
+    /// one lane.
     #[derive(Clone, Default)]
     struct CountingLane {
-        clock: FedClock,
+        clock: Arc<AtomicU64>,
         first_position: Arc<Mutex<Option<u64>>>,
         fed: Arc<Mutex<Vec<f32>>>,
     }
 
+    impl CountingLane {
+        fn clock(&self) -> u64 {
+            self.clock.load(Ordering::Relaxed)
+        }
+    }
+
     impl DiarizationLane for CountingLane {
-        fn set_clock(&mut self, position: u64) {
+        fn set_clock(&mut self, position: u64, _interval: ClockInterval) {
             self.first_position.lock().unwrap().get_or_insert(position);
-            self.clock.set(position);
+            self.clock.store(position, Ordering::Relaxed);
         }
 
         fn push(&mut self, samples: &[f32]) {
-            self.clock.advance(samples.len());
+            self.clock
+                .fetch_add(samples.len() as u64, Ordering::Relaxed);
             self.fed.lock().unwrap().extend_from_slice(samples);
         }
     }
@@ -910,7 +1102,7 @@ mod tests {
         let lane = &lanes["mic"];
         assert_eq!(lane.fed.lock().unwrap().len(), audio_samples);
         assert_eq!(
-            lane.clock.get(),
+            lane.clock(),
             audio_samples as u64,
             "N seconds of audio is N seconds of diarization clock"
         );
@@ -939,7 +1131,7 @@ mod tests {
              this comparison is out of date"
         );
         // The bus feed has none of it.
-        assert_eq!(lane.clock.get() as usize, audio_samples);
+        assert_eq!(lane.clock() as usize, audio_samples);
     }
 
     #[test]
@@ -964,8 +1156,8 @@ mod tests {
                 .iter()
                 .all(|sample| *sample == -0.5)
         );
-        assert_eq!(mic.clock.get(), 100 * CHUNK as u64);
-        assert_eq!(system.clock.get(), 5_100 * CHUNK as u64);
+        assert_eq!(mic.clock(), 100 * CHUNK as u64);
+        assert_eq!(system.clock(), 5_100 * CHUNK as u64);
         assert_eq!(stats.fed_chunks, 200);
         assert_eq!(stats.gap_events, 0);
     }
@@ -1003,7 +1195,7 @@ mod tests {
             "only the audio that survived the queue is fed"
         );
         assert_eq!(
-            lane.clock.get(),
+            lane.clock(),
             (1 + total) as u64 * CHUNK as u64,
             "the clock still covers the dropped audio"
         );
@@ -1051,6 +1243,120 @@ mod tests {
         assert_eq!(fed.len(), CHUNK);
         assert!(fed.iter().all(|sample| *sample == 0.1));
         assert_eq!(stats.fed_chunks, 1);
+    }
+
+    /// CodeRabbit state.rs:1087. Transcription is published before the speech
+    /// session's consumer thread runs; a chunk dispatched in between reached
+    /// ASR and was skipped for diarization.
+    #[test]
+    fn audio_dispatched_between_admission_and_the_consumers_start_is_fed() {
+        let bus = bus();
+        // An earlier session left audio in the queue.
+        bus.tap.active.store(true, Ordering::Relaxed);
+        for index in 0..3 {
+            bus.registry.dispatch(chunk("mic", index, 0.9));
+        }
+        bus.tap.active.store(false, Ordering::Relaxed);
+        bus.is_transcribing.store(false, Ordering::Relaxed);
+        assert_eq!(bus.tap.rx.len(), 3);
+
+        // The start command: open the queue, then publish the transcription.
+        let admission = bus.tap.admit();
+        assert!(
+            bus.tap.rx.is_empty(),
+            "stale audio is gone before admission"
+        );
+        assert_eq!(
+            bus.registry
+                .dispatch(chunk("mic", 99, 0.9))
+                .delivered_chunks,
+            0,
+            "nothing is queued before the transcription is published"
+        );
+        bus.is_transcribing.store(true, Ordering::Relaxed);
+
+        // The first chunk after the publish: ASR gets it, and so do the lanes,
+        // though no consumer thread exists yet.
+        assert_eq!(
+            bus.registry
+                .dispatch(chunk("mic", 100, 0.1))
+                .delivered_chunks,
+            1
+        );
+
+        // The speech session starts and takes the queue over.
+        admission.hand_over();
+        assert!(bus.tap.active.load(Ordering::Relaxed));
+        let (lanes, stats) = run_session(&bus, |registry| {
+            registry.dispatch(chunk("mic", 101, 0.1));
+        });
+
+        let lane = &lanes["mic"];
+        let fed = lane.fed.lock().unwrap().clone();
+        assert_eq!(fed.len(), 2 * CHUNK, "the first chunk was not skipped");
+        assert!(fed.iter().all(|sample| *sample == 0.1));
+        assert_eq!(
+            *lane.first_position.lock().unwrap(),
+            Some(100 * CHUNK as u64),
+            "the lane starts at the capture position ASR starts at"
+        );
+        assert_eq!((stats.fed_chunks, stats.gap_events), (2, 0));
+        assert!(!bus.tap.active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_admission_no_session_takes_over_closes_the_queue_again() {
+        let bus = bus();
+        let admission = bus.tap.admit();
+        assert!(bus.tap.active.load(Ordering::Relaxed));
+        // The start failed before its speech thread ran.
+        drop(admission);
+        assert!(!bus.tap.active.load(Ordering::Relaxed));
+        assert_eq!(
+            bus.registry.dispatch(chunk("mic", 0, 0.1)).delivered_chunks,
+            0
+        );
+    }
+
+    #[test]
+    fn a_new_clock_interval_gives_the_same_span_a_new_id() {
+        let span = SessionSpeakerSpan {
+            start: 5.0,
+            end: 7.0,
+            global_speaker: 2,
+        };
+        let id = |interval| local_lane_span_id("mic", &span, Some("speaker"), interval);
+        let first = id(ClockInterval::default());
+        assert_eq!(
+            first,
+            super::super::diarization_span_revision_id(
+                LOCAL_LANE_PROVIDER,
+                "mic",
+                5.0,
+                7.0,
+                Some("speaker")
+            ),
+            "a lane whose clock never restarted keeps the plain id"
+        );
+        assert_eq!(
+            first,
+            id(ClockInterval::default()),
+            "a span published again in the same interval keeps its id"
+        );
+
+        // The mic's clock restarts and the same speaker covers 5–7 s again.
+        let restarted = id(ClockInterval {
+            generation: 1,
+            epoch: 1,
+        });
+        assert_ne!(restarted, first);
+        // A second restart under the same generation is a third interval.
+        let again = id(ClockInterval {
+            generation: 1,
+            epoch: 2,
+        });
+        assert_ne!(again, restarted);
+        assert_ne!(again, first);
     }
 
     #[test]
@@ -1147,27 +1453,53 @@ mod tests {
             spans: LocalDiarizationSpans::default(),
             timeline: Arc::new(Mutex::new(SpeakerTimeline::new("session"))),
         };
-        assert_eq!(labels.label("mic", 10.0, 12.0), None, "no lane yet");
+        assert_eq!(labels.label("mic", 0, 10.0, 12.0), None, "no lane yet");
 
-        labels.spans.record(
-            "mic",
-            SessionSpeakerSpan {
-                start: 10.0,
-                end: 12.0,
-                global_speaker: 2,
-            },
-        );
-        let (id, label) = labels.label("mic", 10.5, 11.5).unwrap();
+        let span = SessionSpeakerSpan {
+            start: 10.0,
+            end: 12.0,
+            global_speaker: 2,
+        };
+        labels.spans.record("mic", ClockInterval::default(), span);
+        let (id, label) = labels.label("mic", 0, 10.5, 11.5).unwrap();
         assert_eq!(
             (id.clone(), label),
             crate::identity::local_cluster_key("mic", 2)
         );
         assert!(id.starts_with("local-cluster:"));
-        assert_eq!(labels.label("mic", 30.0, 31.0), None, "not covered yet");
+        assert_eq!(labels.label("mic", 0, 30.0, 31.0), None, "not covered yet");
         assert_eq!(
-            labels.label("system", 10.5, 11.5),
+            labels.label("system", 0, 10.5, 11.5),
             None,
             "another source's lane does not label this one"
+        );
+
+        // The mic's capture clock restarts. A transcript of the new clock at
+        // the same seconds is not this speaker's until the lane says so.
+        assert_eq!(
+            labels.label("mic", 1, 10.5, 11.5),
+            None,
+            "a span of the old clock does not label the new one"
+        );
+        labels.spans.record(
+            "mic",
+            ClockInterval {
+                generation: 1,
+                epoch: 1,
+            },
+            SessionSpeakerSpan {
+                global_speaker: 5,
+                ..span
+            },
+        );
+        assert_eq!(
+            labels.label("mic", 1, 10.5, 11.5).unwrap(),
+            crate::identity::local_cluster_key("mic", 5)
+        );
+        assert_eq!(
+            labels.label("mic", 0, 10.5, 11.5).unwrap(),
+            crate::identity::local_cluster_key("mic", 2),
+            "a late transcript of the old clock keeps the old clock's speaker"
         );
     }
 }
