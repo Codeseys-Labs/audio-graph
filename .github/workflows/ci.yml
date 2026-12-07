@@ -1120,7 +1120,21 @@ jobs:
           # the app's provisioning guard can produce the expected failure.
           cache="${CARGO_TARGET_DIR:-target}/sherpa-onnx-prebuilt/sherpa-onnx-v1.13.4-linux-x64-shared-lib"
           mkdir -p "$cache"
-          if [[ ! -d "$cache/lib" ]]; then ln -s "$SHERPA_ONNX_LIB_DIR" "$cache/lib"; fi
+          # Earlier runs cached links into runner temp directories. Drop those
+          # links and set any real entry aside while testing this job's bundle.
+          saved=$(mktemp -d "$cache/.guard-XXXXXX")
+          if [[ -L "$cache/lib" ]]; then
+            unlink "$cache/lib"
+          elif [[ -e "$cache/lib" ]]; then
+            mv -- "$cache/lib" "$saved/lib"
+          fi
+          restore_cache() {
+            if [[ -L "$cache/lib" ]]; then unlink "$cache/lib"; fi
+            if [[ -e "$saved/lib" ]]; then mv -- "$saved/lib" "$cache/lib"; fi
+            rmdir "$saved"
+          }
+          trap restore_cache EXIT
+          ln -s -- "$SHERPA_ONNX_LIB_DIR" "$cache/lib"
           unset SHERPA_ONNX_LIB_DIR SHERPA_ONNX_ARCHIVE_DIR
           for mode in unset empty; do
             if [[ "$mode" == empty ]]; then export SHERPA_ONNX_ARCHIVE_DIR=''; fi
