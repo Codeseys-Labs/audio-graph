@@ -3476,6 +3476,10 @@ export function useSettingsController() {
   // inline, humanized error region instead of failing silently (seed 9289 /
   // ADR-0011). A prior error is cleared on entry so a retry starts clean.
   const handleSave = async () => {
+    if (!settings) {
+      setSaveError(t("errors.providerSettingsLoading"));
+      return;
+    }
     setSaveError(null);
     fenceProviderReadiness();
     try {

@@ -4,7 +4,8 @@ use audio_graph_local_compute::{
 };
 
 /// Resolve against this loader's supported backends. Features for a different
-/// inference library must never make a backend appear available here.
+/// inference library must never make a backend appear available here. Positive
+/// memory limits are evaluated once the scheduler supplies an allocation.
 pub(crate) fn profile(
     settings: &LocalComputeSettings,
     workload: WorkloadKind,
@@ -86,4 +87,36 @@ pub(crate) fn ggml_profile(
         .map(|i| indices[i]);
     log_placement(&profile);
     (profile, index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_graph_local_compute::ComputeBackend;
+
+    #[test]
+    fn settings_profile_keeps_gpu_eligible_with_positive_vram_limits() {
+        let backend = if cfg!(target_os = "macos") {
+            ComputeBackend::Metal
+        } else {
+            ComputeBackend::Vulkan
+        };
+        let backends = [BackendCapability::default_adapter(backend)];
+        let mut settings = LocalComputeSettings {
+            vram_budget_mib: Some(512),
+            max_vram_fraction: 0.25,
+            ..Default::default()
+        };
+        let selected = profile(&settings, WorkloadKind::Llm, &backends);
+        assert_eq!(selected.resolved_backend, backend);
+        assert_eq!(selected.fallback_reason, None);
+        settings.vram_budget_mib = Some(0);
+        let zero = profile(&settings, WorkloadKind::Llm, &backends);
+        assert_eq!(zero.resolved_backend, ComputeBackend::Cpu);
+        assert!(
+            zero.fallback_reason
+                .unwrap()
+                .contains("configured VRAM limit is zero")
+        );
+    }
 }

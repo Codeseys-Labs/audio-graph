@@ -141,7 +141,11 @@ fn table_egress_and_registry_boundaries_are_pinned() {
             route.engine.native()
         );
         if route.engine.native() {
-            let pin = route.pin(&DecisionRouteSettings::default(), &Default::default());
+            let compute = crate::settings::LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::Cpu,
+                ..Default::default()
+            };
+            let pin = route.pin(&DecisionRouteSettings::default(), &compute);
             assert_eq!(pin.revision.as_ref().unwrap().len(), 40);
             assert_eq!(pin.precision, "fp32");
             assert!(
@@ -150,6 +154,29 @@ fn table_egress_and_registry_boundaries_are_pinned() {
                     .all(|component| component.sha256.is_none())
             );
         }
+    }
+}
+#[cfg(all(
+    feature = "decision-d3",
+    feature = "gpu-cuda",
+    any(windows, target_os = "linux")
+))]
+#[test]
+fn cuda_pins_use_the_checkpoint_precision() {
+    let compute = crate::settings::LocalComputeSettings {
+        backend: audio_graph_local_compute::ComputeBackend::Cuda,
+        ..Default::default()
+    };
+    for (route, precision) in [
+        ("route.decision.d3_edge", "fp32"),
+        ("route.decision.d3_lite", "fp32"),
+        ("route.decision.d3_nano", "bf16"),
+        ("route.decision.d3_mini", "bf16"),
+    ] {
+        let pin = route_by_id(route)
+            .unwrap()
+            .pin(&DecisionRouteSettings::default(), &compute);
+        assert_eq!(pin.precision, precision, "{route}");
     }
 }
 #[test]

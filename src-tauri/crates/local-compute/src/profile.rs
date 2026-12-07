@@ -71,19 +71,36 @@ pub struct LocalComputeSettings {
 }
 
 impl LocalComputeSettings {
-    fn memory_allows(&self, capacity: Option<u64>, allocation: Option<&Allocation>) -> bool {
-        if let Some(limit) = self.vram_budget_mib
-            && allocation.is_none_or(|a| a.vram > limit.saturating_mul(MIB))
+    fn memory_fallback(
+        &self,
+        capacity: Option<u64>,
+        allocation: Option<&Allocation>,
+    ) -> Option<&'static str> {
+        if self.vram_budget_mib == Some(0) || self.max_vram_fraction == 0.0 {
+            return Some("configured VRAM limit is zero");
+        }
+        if !(0.0..=1.0).contains(&self.max_vram_fraction) {
+            return Some("configured VRAM fraction must be between zero and one");
+        }
+        // Settings-only profiles have no model allocation to compare yet.
+        let allocation = allocation?;
+        if self
+            .vram_budget_mib
+            .is_some_and(|mib| allocation.vram > mib.saturating_mul(MIB))
         {
-            return false;
+            return Some("scheduler allocation exceeds the configured VRAM budget");
         }
-        if self.max_vram_fraction == DEFAULT_VRAM_FRACTION {
-            return true;
+        match capacity {
+            Some(total)
+                if allocation.vram as f64 > total as f64 * f64::from(self.max_vram_fraction) =>
+            {
+                Some("scheduler allocation exceeds the configured VRAM fraction")
+            }
+            None if self.max_vram_fraction != DEFAULT_VRAM_FRACTION => {
+                Some("adapter capacity is unknown for the configured VRAM fraction")
+            }
+            _ => None,
         }
-        capacity.zip(allocation).is_some_and(|(total, a)| {
-            (0.0..=1.0).contains(&self.max_vram_fraction)
-                && a.vram as f64 <= total as f64 * f64::from(self.max_vram_fraction)
-        })
     }
 }
 
@@ -220,10 +237,8 @@ pub fn resolve_execution_profile(
         Some("loader cannot verify the requested adapter")
     } else if allocation.is_some_and(|a| a.n_gpu_layers == 0) {
         Some("scheduler allocated CPU only")
-    } else if !settings.memory_allows(candidate.and_then(|c| c.memory_bytes), allocation) {
-        Some("requested memory limit cannot be satisfied by this allocation")
     } else {
-        None
+        settings.memory_fallback(candidate.and_then(|c| c.memory_bytes), allocation)
     };
     let backend = if reason.is_some() { Cpu } else { selected };
     let max_threads = settings.max_cpu_threads.unwrap_or(8).max(1);

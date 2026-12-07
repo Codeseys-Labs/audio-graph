@@ -784,6 +784,24 @@ describe("useSettingsController — analytics_enabled persistence", () => {
     expect(saved.analytics_enabled).toBe(true);
   });
 
+  it("does not write credentials or settings before preferences load", async () => {
+    useAudioGraphStore.setState({ settings: null });
+    const view = renderHook(() => useSettingsController());
+    act(() =>
+      view.result.current.dispatch(setField("openrouterApiKey", "draft-key")),
+    );
+    await act(async () => {
+      await view.result.current.handleSave();
+    });
+    expect(useAudioGraphStore.getState().saveSettings).not.toHaveBeenCalled();
+    expect(mockedInvoke.mock.calls.map(([cmd]) => cmd)).not.toContain(
+      "save_credential_cmd",
+    );
+    expect(view.result.current.saveError).toBe(
+      i18n.t("errors.providerSettingsLoading"),
+    );
+  });
+
   // The Logging-panel toggle writes its live value to the dedicated
   // `analyticsEnabled` store slice (NOT `settings.analytics_enabled`). The
   // footer Save must PREFER that slice so a toggle made this session is

@@ -2230,7 +2230,7 @@ where
 // Load / Save
 // ---------------------------------------------------------------------------
 
-pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
+pub fn load_settings_with_status<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> LoadedSettings {
     let config_path = match get_settings_path(app) {
         Ok(path) => path,
         Err(_) => {
@@ -2261,6 +2261,36 @@ pub fn load_settings_with_status(app: &tauri::AppHandle) -> LoadedSettings {
 
 pub fn load_settings(app: &tauri::AppHandle) -> AppSettings {
     load_settings_with_status(app).settings
+}
+
+/// Older clients and early setup screens may omit compute preferences.
+#[derive(serde::Deserialize)]
+pub struct SettingsSaveRequest {
+    local_compute: Option<LocalComputeSettings>,
+    #[serde(flatten)]
+    settings: AppSettings,
+}
+
+impl SettingsSaveRequest {
+    pub(crate) fn save<R: tauri::Runtime>(
+        self,
+        app: &tauri::AppHandle<R>,
+    ) -> Result<AppSettings, String> {
+        let _guard = lock_settings_io();
+        let mut settings = self.settings;
+        settings.local_compute = match self.local_compute {
+            Some(compute) => compute,
+            None => {
+                let stored = load_settings_with_status(app);
+                if !stored.status.allows_automatic_writeback() {
+                    return Err("Could not read the stored compute preferences".into());
+                }
+                stored.settings.local_compute
+            }
+        };
+        save_settings_locked(app, &settings)?;
+        Ok(settings)
+    }
 }
 
 /// Canonical cloud-provider credential keys checked for first-launch demo
@@ -2410,6 +2440,32 @@ pub fn save_settings_locked<R: tauri::Runtime>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn omitted_compute_preferences_survive_a_settings_save() {
+        crate::user_data::in_private_test_process(|| {
+            let app = tauri::test::mock_app();
+            let handle = app.handle();
+            let mut payload = serde_json::to_value(AppSettings::default()).unwrap();
+            let compute = LocalComputeSettings {
+                backend: audio_graph_local_compute::ComputeBackend::DirectMl,
+                max_cpu_threads: Some(3),
+                ..Default::default()
+            };
+            payload["local_compute"] = serde_json::to_value(&compute).unwrap();
+            let request: SettingsSaveRequest = serde_json::from_value(payload.clone()).unwrap();
+            request.save(handle).unwrap();
+
+            payload.as_object_mut().unwrap().remove("local_compute");
+            payload["speak_aloud"] = serde_json::json!(true);
+            let request: SettingsSaveRequest = serde_json::from_value(payload).unwrap();
+            request.save(handle).unwrap();
+            let loaded = load_settings_with_status(handle);
+            assert_eq!(loaded.status, SettingsLoadStatus::CanonicalOk);
+            assert_eq!(loaded.settings.local_compute, compute);
+            assert!(loaded.settings.speak_aloud);
+        });
+    }
 
     fn unique_tempdir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

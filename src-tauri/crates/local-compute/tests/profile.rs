@@ -98,6 +98,28 @@ fn auto_respects_os_adapter_order_workload_override_and_pinned_vad() {
 }
 
 #[test]
+fn static_profiles_defer_positive_memory_limits_until_admission() {
+    let caps = [BackendCapability::default_adapter(Vulkan)];
+    for (budget, fraction, expected) in [
+        (Some(16), 0.5, Vulkan),
+        (Some(0), 0.5, Cpu),
+        (None, 0.0, Cpu),
+    ] {
+        let settings = LocalComputeSettings {
+            vram_budget_mib: budget,
+            max_vram_fraction: fraction,
+            ..Default::default()
+        };
+        let profile = resolve_execution_profile(&settings, &caps, "linux", 8, Llm, None);
+        assert_eq!(profile.resolved_backend, expected);
+        assert_eq!(
+            profile.fallback_reason.as_deref(),
+            (expected == Cpu).then_some("Vulkan: configured VRAM limit is zero")
+        );
+    }
+}
+
+#[test]
 fn allocation_bounds_layers_and_selects_the_native_thread_partition() {
     let caps = [BackendCapability {
         memory_bytes: Some(64 << 20),
@@ -133,6 +155,12 @@ fn allocation_bounds_layers_and_selects_the_native_thread_partition() {
         ..settings.clone()
     };
     assert_eq!(resolve(&allocation, &limited, Llm).resolved_backend, Cpu);
+    assert_eq!(
+        resolve(&allocation, &limited, Llm)
+            .fallback_reason
+            .as_deref(),
+        Some("Vulkan: scheduler allocation exceeds the configured VRAM budget")
+    );
     for (fraction, expected) in [(0.5, Vulkan), (0.49, Cpu), (f32::NAN, Cpu)] {
         let limited = LocalComputeSettings {
             max_vram_fraction: fraction,
