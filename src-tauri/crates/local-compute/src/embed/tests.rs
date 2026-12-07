@@ -91,7 +91,7 @@ fn rejects_over_byte_limit_without_echo() {
     let req = request(["secret".repeat(MAX_INPUT_BYTES / 6 + 1)]);
     let d = admit(&req, &model_spec(), &CancellationToken::new()).unwrap_err();
     assert_eq!(code(d.clone()), RuntimeErrorCode::RequestRejected);
-    assert!(!format!("{:?}", error(&req, d, None)).contains("secret"));
+    assert!(!format!("{:?}", error(&req, d, None, false)).contains("secret"));
 }
 
 #[test]
@@ -133,6 +133,41 @@ fn cancelling_after_first_batch_stops_before_second() {
         code(failure(RuntimeErrorCode::Cancelled)),
         RuntimeErrorCode::Cancelled
     );
+}
+#[test]
+fn a_dropped_caller_stops_before_the_second_batch() {
+    let req = request((0..BATCH + 1).map(|_| String::from("fixture")));
+    let cancel = CancellationToken::new();
+    let (answer, waiting) = oneshot::channel::<()>();
+    let waiting = Cell::new(Some(waiting));
+    let calls = Cell::new(0);
+    let result = run_batches(
+        &req.inputs,
+        || abandoned(&cancel, &answer),
+        |inputs| {
+            calls.set(calls.get() + 1);
+            // The caller drops its future while the first batch runs.
+            drop(waiting.take());
+            Ok((vec![vec![0.0; DIM]; inputs.len()], 1))
+        },
+    );
+    assert_eq!(result, Err(RuntimeErrorCode::Cancelled));
+    assert_eq!(calls.get(), 1);
+    assert!(!cancel.is_cancelled());
+}
+#[test]
+fn a_receipt_names_the_content_only_when_the_model_was_given_it() {
+    let req = request([String::from("fixture")]);
+    let served = receipt(&req, Some(3), None, true);
+    assert_eq!(served.endpoint_class, "in_process");
+    assert_eq!(served.data_classes, vec![DataClass::Prompts]);
+    // Refused at admission: the model saw nothing.
+    let refused = error(&req, failure(RuntimeErrorCode::PolicyBlocked), None, false);
+    assert_eq!(refused.receipt.endpoint_class, "in_process");
+    assert!(refused.receipt.data_classes.is_empty());
+    // Failed or cancelled after a batch ran: the content was processed.
+    let failed = error(&req, failure(RuntimeErrorCode::Cancelled), None, true);
+    assert_eq!(failed.receipt.data_classes, vec![DataClass::Prompts]);
 }
 #[derive(serde::Deserialize)]
 struct Fixture {
@@ -210,7 +245,8 @@ fn provider_uses_scheduler_and_returns_local_receipt() {
         assert_eq!(response.vectors().len(), 2);
         assert_eq!(response.dimensions(), DIM);
         assert_eq!(response.receipt().egress, EgressBoundary::LocalInProcess);
-        assert!(response.receipt().data_classes.is_empty());
+        assert_eq!(response.receipt().endpoint_class, "in_process");
+        assert_eq!(response.receipt().data_classes, vec![DataClass::Prompts]);
         assert_eq!(response.usage().embedding_inputs, Some(2));
         assert_eq!(
             provider.spec().model_pin_digest.as_deref(),

@@ -302,26 +302,33 @@ impl LocalEmbeddingProvider {
                     answer,
                 }) = receiver.blocking_recv()
                 {
+                    // Whether the model was handed any of the content. A request
+                    // that stops before its first batch processed nothing.
+                    let mut processed = false;
                     let result = run_batches(
                         &request.inputs,
-                        || cancel.is_cancelled() || answer.is_closed(),
-                        |inputs| model.batch(inputs),
+                        || abandoned(&cancel, &answer),
+                        |inputs| {
+                            processed = true;
+                            model.batch(inputs)
+                        },
                     );
                     let response = match result {
                         Ok((vectors, tokens)) => EmbeddingResponse::try_new(
                             &request,
                             &spec,
                             vectors,
-                            receipt(&request, Some(tokens), None),
+                            receipt(&request, Some(tokens), None, processed),
                         )
                         .map_err(|invalid| {
                             error(
                                 &request,
                                 failure(RuntimeErrorCode::InvalidResponse),
                                 Some(invalid),
+                                processed,
                             )
                         }),
-                        Err(code) => Err(error(&request, failure(code), None)),
+                        Err(code) => Err(error(&request, failure(code), None, processed)),
                     };
                     let _ = answer.send(response);
                 }
@@ -338,15 +345,28 @@ impl LocalEmbeddingProvider {
 fn failure(code: RuntimeErrorCode) -> RuntimeDiagnostic {
     diagnostic(code, RuntimeTransport::Native)
 }
+/// Whether a request should stop between batches: it was cancelled, or its
+/// caller dropped the future and nobody is waiting for the answer.
+fn abandoned<T>(cancel: &CancellationToken, answer: &oneshot::Sender<T>) -> bool {
+    cancel.is_cancelled() || answer.is_closed()
+}
+/// The same endpoint class the in-process LLM route records.
+const ENDPOINT_CLASS: &str = "in_process";
+/// The receipt of one request. `processed` says whether the model was handed
+/// any of the content: then the receipt names the request's data classes, as
+/// the in-process LLM route and the HTTP routes do. A receipt with no data
+/// classes reads as a lifecycle event that touched no content (ADR-0034), so
+/// only a request refused or stopped before its first batch has none.
 fn receipt(
     req: &EmbeddingRequest,
     tokens: Option<u64>,
     terminal_diagnostic: Option<RuntimeDiagnostic>,
+    processed: bool,
 ) -> DataMovementReceipt {
     DataMovementReceipt {
         route_id: ROUTE_ID.0.into(),
         provider_id: PROVIDER_ID.0.into(),
-        endpoint_class: "local_in_process".into(),
+        endpoint_class: ENDPOINT_CLASS.into(),
         egress: EgressBoundary::LocalInProcess,
         requested_model: Some(MODEL_ID.into()),
         served_model: tokens.map(|_| MODEL_ID.into()),
@@ -356,7 +376,11 @@ fn receipt(
             ModelIdentitySource::Requested
         },
         model_placement: ModelPlacement::Local,
-        data_classes: Vec::new(),
+        data_classes: if processed {
+            req.source_data_classes.clone()
+        } else {
+            Vec::new()
+        },
         usage: UsageReport {
             input_tokens: tokens,
             embedding_inputs: tokens.map(|_| req.inputs.len() as u64),
@@ -369,9 +393,10 @@ fn error(
     req: &EmbeddingRequest,
     d: RuntimeDiagnostic,
     invalid_response: Option<EmbeddingResponseError>,
+    processed: bool,
 ) -> EmbeddingCallError {
     EmbeddingCallError {
-        receipt: Box::new(receipt(req, None, Some(d))),
+        receipt: Box::new(receipt(req, None, Some(d), processed)),
         invalid_response,
     }
 }
@@ -417,12 +442,15 @@ impl EmbeddingProvider for LocalEmbeddingProvider {
         request: EmbeddingRequest,
         cancel: CancellationToken,
     ) -> Result<EmbeddingResponse, EmbeddingCallError> {
-        admit(&request, &self.spec, &cancel).map_err(|d| error(&request, d, None))?;
+        // Neither a refused request nor one the worker never took was handed
+        // to the model.
+        admit(&request, &self.spec, &cancel).map_err(|d| error(&request, d, None, false))?;
         let (answer, result) = oneshot::channel();
         let unavailable = error(
             &request,
             failure(RuntimeErrorCode::ProviderUnavailable),
             None,
+            false,
         );
         self.jobs
             .send(Job {

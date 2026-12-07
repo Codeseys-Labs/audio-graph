@@ -90,6 +90,12 @@ fn admits(route: &EmbeddingRoute, scope: EmbeddingScope, privacy: PrivacyMode) -
         && (egress != EgressBoundary::Cloud || privacy == PrivacyMode::ByokCloud)
 }
 
+/// Admit the named route for `scope` content in `privacy` mode.
+///
+/// `endpoint_opt_in` is the caller's explicit choice of this route. Every
+/// route needs it, the in-process one included: that route has no endpoint,
+/// but it is not a default either, and nothing embeds content until a caller
+/// has asked for it by name.
 pub fn resolve_route(
     id: &str,
     scope: EmbeddingScope,
@@ -245,6 +251,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_in_process_route_also_needs_the_explicit_opt_in() {
+        let resolve = |opt_in| {
+            resolve_route(
+                "route.embedding.local_onnx",
+                EmbeddingScope::UserWorld,
+                PrivacyMode::LocalOnly,
+                opt_in,
+            )
+        };
+        let RuntimeDiagnostic::Runtime(refused) = resolve(false).unwrap_err() else {
+            panic!("expected a runtime diagnostic")
+        };
+        assert_eq!(refused.code, RuntimeErrorCode::PolicyBlocked);
+        assert!(resolve(true).is_ok());
     }
 
     #[test]

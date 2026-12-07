@@ -297,6 +297,16 @@ pub const DIAR_EMB_TITANET_MIN_BYTES: u64 = 8 * 1024 * 1024;
 pub fn min_model_size_bytes(filename: &str) -> Option<u64> {
     match filename {
         DIAR_EMB_TITANET_FILENAME => Some(DIAR_EMB_TITANET_MIN_BYTES),
+        // Pinned files: the exact size is the floor. Their digest is checked
+        // on download and again on load, not on every readiness poll.
+        #[cfg(feature = "embed-onnx")]
+        audio_graph_local_compute::embed::WEIGHTS_FILE => {
+            Some(audio_graph_local_compute::embed::WEIGHTS_SIZE)
+        }
+        #[cfg(feature = "embed-onnx")]
+        audio_graph_local_compute::embed::TOKENIZER_FILE => {
+            Some(audio_graph_local_compute::embed::TOKENIZER_SIZE)
+        }
         _ => None,
     }
 }

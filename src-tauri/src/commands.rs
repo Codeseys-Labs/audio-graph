@@ -26323,6 +26323,45 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "embed-onnx")]
+    fn truncated_local_embeddings_files_are_not_ready() {
+        use audio_graph_local_compute::embed::{TOKENIZER_FILE, TOKENIZER_SIZE, WEIGHTS_FILE};
+        let models_dir = std::env::temp_dir().join(format!(
+            "audio-graph-truncated-minilm-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+        // One byte each: present and non-empty, far below the pinned sizes.
+        std::fs::write(models_dir.join(WEIGHTS_FILE), b"x").expect("write weights");
+        std::fs::write(models_dir.join(TOKENIZER_FILE), b"x").expect("write tokenizer");
+
+        let descriptor = crate::provider_registry::descriptor_by_id("embedding.local_onnx");
+        let summary =
+            local_model_readiness_summary(descriptor, &models_dir).expect("embedding summary");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.ready, 0);
+        assert_eq!(
+            summary.invalid,
+            vec![WEIGHTS_FILE.to_string(), TOKENIZER_FILE.to_string()]
+        );
+        assert!(summary.missing.is_empty());
+
+        // A file of the pinned size passes the floor. Its digest is checked
+        // when the provider loads it.
+        std::fs::write(
+            models_dir.join(TOKENIZER_FILE),
+            vec![0; TOKENIZER_SIZE as usize],
+        )
+        .expect("write tokenizer");
+        let summary =
+            local_model_readiness_summary(descriptor, &models_dir).expect("embedding summary");
+        assert_eq!(summary.ready_model_ids, vec![TOKENIZER_FILE.to_string()]);
+        assert_eq!(summary.invalid, vec![WEIGHTS_FILE.to_string()]);
+
+        std::fs::remove_dir_all(&models_dir).ok();
+    }
+
+    #[test]
     fn min_model_size_floor_only_applies_to_titanet_embedding() {
         // Guards the descriptor floor's scope: only the TitaNet embedding has a
         // published minimum; other bare-file models keep the non-empty rule.
