@@ -99,7 +99,10 @@ takes what every seat accepts and adds only what safety needs.
   the keychain's value is used and the provider may reject it. Both show at the
   smoke step, before a graded run. The remedy is to save that key once in the
   desktop app's Settings, which moves it into the keychain; it is not to widen
-  the reader.
+  the reader. The remedy needs a desktop app that saves to the keychain: its
+  default, or `keychain_with_file_fallback` while the keychain accepts the
+  save. With the file backend a save goes to the legacy file and the key still
+  reads as missing (CodeRabbit's third pass on #775).
 
 ### Settings: why the install's file and not a pinned one
 
@@ -233,6 +236,15 @@ moves transcript text, not a key, and belongs to #774.
 Not checked by anyone, because no one may look: which keys on the test machine
 are in the keychain and which only in the legacy file. The smoke step answers
 it with closed codes.
+
+**Answered by the run of 2026-12-07.** The dry run and the graded run both
+started at the first attempt
+([report](../ops/real-session-run-2026-12-07-goal6-podcast.md)). The keys the
+route needs were read from the keychain, the app's startup probe settled, and
+a real session streamed for 25 minutes. The real folders were unchanged
+afterwards. None of the conditions below occurred. No operating-system prompt
+was seen; the operator could not watch the screen, and a denied read would not
+have let the route settle.
 
 ## What would reopen this
 
