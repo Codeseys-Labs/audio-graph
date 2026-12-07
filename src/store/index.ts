@@ -1509,9 +1509,14 @@ function applyProjectionGraphPatch(
         // audio-graph-e700), mirroring `MaterializedGraph::split_node`'s
         // Rust implementation, which delegates its replacement inserts to
         // `upsert_node` rather than a raw id-keyed insert.
-        // A replacement never lands on a node tied to a speaker (#735).
+        // A replacement never lands on a node tied to a speaker (#735). One
+        // that reuses a tied node's id gets an id of its own, and in the rest
+        // of this patch the model's id means the replacement.
         for (const replacement of operation.replacement_nodes) {
-          upsertMaterializedGraphNodeByName(
+          const reusesTiedId = graph.nodes.some(
+            (node) => node.id === replacement.id && node.speaker_origin != null,
+          );
+          const finalId = upsertMaterializedGraphNodeByName(
             graph,
             patch,
             replacement.id,
@@ -1521,6 +1526,9 @@ function applyProjectionGraphPatch(
             null,
             true,
           );
+          if (reusesTiedId && finalId !== replacement.id) {
+            idOverrides.set(replacement.id, finalId);
+          }
         }
         break;
       }

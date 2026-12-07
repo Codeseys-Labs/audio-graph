@@ -3514,7 +3514,9 @@ impl MaterializedGraph {
                     replacement_nodes,
                 } => {
                     let id = resolve_graph_node_id(&next, &id_overrides, id);
-                    next.split_node(&id, replacement_nodes, &basis, patch)?;
+                    // For this patch only: nothing is added to `id_aliases`,
+                    // so in a later patch the id is the speaker's node again.
+                    id_overrides.extend(next.split_node(&id, replacement_nodes, &basis, patch)?);
                 }
                 ProjectionOperation::UpsertNote { .. }
                 | ProjectionOperation::DeleteNote { .. }
@@ -3888,7 +3890,7 @@ impl MaterializedGraph {
         replacement_nodes: &[GraphNodeDraft],
         basis: &Arc<ProjectionBasis>,
         patch: &ProjectionPatch,
-    ) -> Result<(), ProjectionApplyError> {
+    ) -> Result<Vec<(String, String)>, ProjectionApplyError> {
         if replacement_nodes.len() < 2 {
             return Err(ProjectionApplyError::InvalidGraphSplit {
                 node_id: id.to_string(),
@@ -3928,8 +3930,19 @@ impl MaterializedGraph {
         // no speaker origin (#735): which of them is the speaker is not known.
         // They also never land on a tied node by its id or its name, which
         // would put one speaker's split into another speaker's node.
+        //
+        // A replacement that reuses the id of a tied node therefore gets an id
+        // of its own. That pair is returned: in the rest of this patch the
+        // model's id means the replacement, not the speaker's node. Any other
+        // replacement is left as it was before nodes could be tied, so a log
+        // without origins replays to the same graph.
+        let mut moved = Vec::new();
         for replacement in replacement_nodes {
-            self.upsert_node(
+            let reuses_tied_id = self
+                .nodes
+                .iter()
+                .any(|node| node.id == replacement.id && node.speaker_origin.is_some());
+            let final_id = self.upsert_node(
                 &replacement.id,
                 &replacement.name,
                 &replacement.entity_type,
@@ -3940,8 +3953,11 @@ impl MaterializedGraph {
                 basis,
                 patch,
             );
+            if reuses_tied_id && final_id != replacement.id {
+                moved.push((replacement.id.clone(), final_id));
+            }
         }
-        Ok(())
+        Ok(moved)
     }
 
     fn active_node_index(&self, id: &str) -> Option<usize> {

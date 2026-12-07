@@ -258,6 +258,40 @@
           ]
         }
       ]
+    },
+    {
+      "name": "an edge after a split whose replacement reused a tied node's id reaches the replacement",
+      "sequence": 10,
+      "refusedTiedMerges": 0,
+      "operations": [
+        {
+          "type": "split_graph_node",
+          "id": "n-part-b",
+          "replacement_nodes": [
+            {
+              "id": "n-s1",
+              "name": "Moderator",
+              "entity_type": "Person",
+              "description": null
+            },
+            {
+              "id": "n-part-c",
+              "name": "Audience",
+              "entity_type": "Person",
+              "description": null
+            }
+          ]
+        },
+        {
+          "type": "upsert_graph_edge",
+          "id": "e6",
+          "source": "n-s1",
+          "target": "n-topic",
+          "relation_type": "MODERATES",
+          "label": null,
+          "weight": 0.5
+        }
+      ]
     }
   ],
   "expected": {
@@ -330,6 +364,20 @@
         "id": "n-part-b",
         "name": "Panel",
         "entity_type": "Person",
+        "active": false,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-s1~2",
+        "name": "Moderator",
+        "entity_type": "Person",
+        "active": true,
+        "speaker_origin": null
+      },
+      {
+        "id": "n-part-c",
+        "name": "Audience",
+        "entity_type": "Person",
         "active": true,
         "speaker_origin": null
       }
@@ -369,6 +417,13 @@
         "target": "n-budget",
         "relation_type": "OWNS",
         "active": false
+      },
+      {
+        "id": "e6",
+        "source": "n-s1~2",
+        "target": "n-topic",
+        "relation_type": "MODERATES",
+        "active": true
       }
     ],
     "idAliases": {
