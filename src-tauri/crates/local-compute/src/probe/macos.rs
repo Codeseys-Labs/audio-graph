@@ -1,6 +1,7 @@
 use crate::{MemoryKind, VramBudget};
 
 unsafe extern "C" {
+    static vm_kernel_page_size: libc::vm_size_t;
     fn mach_port_deallocate(
         task: libc::mach_port_t,
         name: libc::mach_port_t,
@@ -16,8 +17,9 @@ pub(super) struct Device {
 impl Device {
     pub fn open(index: u32) -> Option<Self> {
         let metal = metal::Device::all().into_iter().nth(index as usize)?;
-        // SAFETY: sysconf(_SC_PAGESIZE) takes a constant and returns the page size or -1.
-        let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        // SAFETY: vm_kernel_page_size is initialized by libSystem before main and matches
+        // the kernel page unit used by host_statistics64 even under Rosetta translation.
+        let page_size = u64::try_from(unsafe { vm_kernel_page_size }).ok()?;
         if page_size == 0 {
             return None;
         }
