@@ -28,4 +28,42 @@ impl<T> RealtimeEventSender<T> {
         }
         false
     }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.sender.is_full()
+    }
+
+    pub(crate) fn try_send(&self, event: T) -> Result<(), crossbeam_channel::TrySendError<T>> {
+        self.sender.try_send(event)
+    }
+}
+
+/// Once finish begins, no consumer is required to keep polling events.
+/// Free space only under backpressure so the worker can complete its Stop.
+pub(crate) fn finish_worker<T>(
+    rt: &tokio::runtime::Runtime,
+    handle: tokio::task::JoinHandle<()>,
+    rx: &crossbeam_channel::Receiver<T>,
+    cancel: CancellationToken,
+) -> Result<(), audio_graph_provider_contract::RuntimeDiagnostic> {
+    use audio_graph_provider_contract::realtime;
+    // The runtime's only worker may be blocked in a synchronous channel send.
+    // Drive the bounded wait on the calling thread, not its timer driver.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            cancel.cancel();
+            handle.abort();
+            let _ = rt.block_on(handle);
+            return Err(realtime::cancelled());
+        }
+        if rx.is_full() {
+            for _ in 0..rx.len() / 2 + 1 {
+                let _ = rx.try_recv();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.block_on(handle)
+        .map_err(|_| realtime::operation_failed())
 }

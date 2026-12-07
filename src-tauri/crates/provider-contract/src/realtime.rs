@@ -4,9 +4,16 @@ use crate::core::*;
 
 /// A native realtime session admits both setup prompts and microphone audio.
 /// It cannot reuse a proof minted for a different route or modality.
+///
+/// ```compile_fail
+/// use audio_graph_provider_contract::{AuthorizedDispatch, realtime::RealtimeSessionRequest};
+/// fn unchecked(auth: AuthorizedDispatch) -> RealtimeSessionRequest {
+///     RealtimeSessionRequest { auth }
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct RealtimeSessionRequest {
-    pub auth: AuthorizedDispatch,
+    auth: AuthorizedDispatch,
 }
 
 impl RealtimeSessionRequest {

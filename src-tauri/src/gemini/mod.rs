@@ -502,6 +502,25 @@ impl From<&UsageMetadata> for UsageReport {
     }
 }
 
+/// Usage metadata reports cumulative socket totals. Omitted counters do not
+/// reset their baseline; repeated or regressed snapshots add no usage.
+fn usage_delta(previous: &mut UsageReport, current: UsageReport) -> UsageReport {
+    fn delta(previous: &mut Option<u64>, current: Option<u64>) -> Option<u64> {
+        current.map(|value| {
+            let old = previous.unwrap_or_default();
+            *previous = Some(old.max(value));
+            value.saturating_sub(old)
+        })
+    }
+    UsageReport {
+        input_tokens: delta(&mut previous.input_tokens, current.input_tokens),
+        output_tokens: delta(&mut previous.output_tokens, current.output_tokens),
+        total_tokens: delta(&mut previous.total_tokens, current.total_tokens),
+        cache_read_tokens: delta(&mut previous.cache_read_tokens, current.cache_read_tokens),
+        ..UsageReport::default()
+    }
+}
+
 /// Token usage metadata parsed from a Gemini Live server message.
 ///
 /// Mirrors the `usageMetadata` block documented at
@@ -881,7 +900,7 @@ impl GeminiLiveClient {
                     _ = session_cancel.cancelled() => {},
                     _ = session_task(writer, reader, arx, config, events,
                         connected.clone(), user_disconnected.clone(), resumption_handle,
-                        Some(&task_accounting)) => {},
+                        Some(&task_accounting), open_ws, backoff_for_attempt) => {},
                 }
                 if session_cancel.is_cancelled() {
                     connected.store(false, Ordering::SeqCst);
@@ -1024,7 +1043,9 @@ impl GeminiLiveClient {
 
         // Mark this teardown as user-initiated so the session task does not
         // try to reconnect after the close frame is observed.
-        self.user_disconnected.store(true, Ordering::SeqCst);
+        if self.user_disconnected.swap(true, Ordering::SeqCst) {
+            return;
+        }
 
         // Signal not connected first (stops send_audio calls).
         self.connected.store(false, Ordering::SeqCst);
@@ -1062,19 +1083,8 @@ impl RealtimeAgentSession for GeminiLiveClient {
             self.disconnect();
         }
         if let (Some(rt), Some(handle)) = (self.rt.as_ref(), self._session_handle.take()) {
-            let cancel = self.cancel.clone();
-            let result = rt.block_on(async move {
-                let mut handle = handle;
-                match tokio::time::timeout(Duration::from_secs(3), &mut handle).await {
-                    Ok(result) => result.map_err(|_| realtime::operation_failed()),
-                    Err(_) => {
-                        cancel.cancel();
-                        handle.abort();
-                        let _ = handle.await;
-                        Err(realtime::cancelled())
-                    }
-                }
-            });
+            let result =
+                event_sender::finish_worker(rt, handle, &self.event_rx, self.cancel.clone());
             if let (Err(diagnostic), Some(accounting)) = (result, &self.accounting) {
                 accounting.record_terminal(diagnostic);
             }
@@ -1731,6 +1741,11 @@ async fn session_task(
     user_disconnected: Arc<AtomicBool>,
     resumption_handle: Arc<std::sync::Mutex<Option<String>>>,
     accounting: Option<&RealtimeSessionAccounting>,
+    reconnect_open: impl AsyncFn(
+        &GeminiConfig,
+        Option<&str>,
+    ) -> Result<(WsWriter, WsReader), GeminiConnectError>,
+    retry_backoff: impl Fn(u32) -> Option<u64>,
 ) {
     let mut writer = initial_writer;
     let mut reader = initial_reader;
@@ -1759,6 +1774,15 @@ async fn session_task(
         // the app knows we're recovering. `send_audio` tolerates this.
         connected.store(false, Ordering::SeqCst);
 
+        let mut pending_auth = match &disconnect {
+            DisconnectKind::ServerClose {
+                category:
+                    Some(category @ (GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired)),
+                diagnostic,
+            } => Some((category.clone(), diagnostic.clone())),
+            _ => None,
+        };
+
         match disconnect {
             DisconnectKind::UserRequested | DisconnectKind::WriterEnded => {
                 // Clean end — the user asked to stop, or we ran out of audio
@@ -1779,107 +1803,116 @@ async fn session_task(
                 log::warn!("Gemini session: disconnected — {disconnect:?}");
                 let _ = event_tx.send(GeminiEvent::Disconnected);
 
-                reconnect_attempts += 1;
-                let Some(backoff) = backoff_for_attempt(reconnect_attempts) else {
-                    // Budget exhausted — surface a closed fatal error and stop.
-                    // Issue #145: the event `message` is a stable site token,
-                    // and the diagnostic envelope carries the closed
-                    // classification; no reconnect prose crosses.
-                    log::warn!(
-                        "Gemini session: reconnect budget exhausted ({reconnect_attempts} attempts)"
-                    );
-                    if let Some(accounting) = accounting {
-                        accounting
-                            .record_terminal(GeminiErrorCategory::Network.runtime_diagnostic());
-                    }
-                    let _ = event_tx.send(GeminiEvent::error(
-                        GeminiErrorSite::ReconnectExhausted,
-                        GeminiErrorCategory::Network,
-                        GeminiErrorCategory::Network.runtime_diagnostic(),
-                    ));
-                    break;
-                };
-
-                log::info!(
-                    "Gemini session: reconnecting (attempt {reconnect_attempts}, backoff {backoff}s)"
-                );
-                let _ = event_tx.send(GeminiEvent::Reconnecting {
-                    attempt: reconnect_attempts,
-                    backoff_secs: backoff,
-                });
-
-                // Sleep for the backoff window, but bail out early if the
-                // user cancels during the wait.
-                let sleep = tokio::time::sleep(Duration::from_secs(backoff));
-                tokio::pin!(sleep);
                 loop {
-                    tokio::select! {
-                        _ = &mut sleep => break,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            if user_disconnected.load(Ordering::SeqCst) {
-                                log::info!("Gemini session: user cancelled during backoff");
-                                let _ = event_tx.send(GeminiEvent::Disconnected);
-                                return;
+                    reconnect_attempts += 1;
+                    let Some(backoff) = retry_backoff(reconnect_attempts) else {
+                        // Budget exhausted — surface a closed fatal error and stop.
+                        // Issue #145: the event `message` is a stable site token,
+                        // and the diagnostic envelope carries the closed
+                        // classification; no reconnect prose crosses.
+                        log::warn!(
+                            "Gemini session: reconnect budget exhausted ({reconnect_attempts} attempts)"
+                        );
+                        let (category, diagnostic) = pending_auth.take().unwrap_or_else(|| {
+                            (
+                                GeminiErrorCategory::Network,
+                                GeminiErrorCategory::Network.runtime_diagnostic(),
+                            )
+                        });
+                        if let Some(accounting) = accounting {
+                            accounting.record_terminal(diagnostic.clone());
+                        }
+                        let _ = event_tx.send(GeminiEvent::error(
+                            GeminiErrorSite::ReconnectExhausted,
+                            category,
+                            diagnostic,
+                        ));
+                        return;
+                    };
+
+                    log::info!(
+                        "Gemini session: reconnecting (attempt {reconnect_attempts}, backoff {backoff}s)"
+                    );
+                    let _ = event_tx.send(GeminiEvent::Reconnecting {
+                        attempt: reconnect_attempts,
+                        backoff_secs: backoff,
+                    });
+
+                    // Sleep for the backoff window, but bail out early if the
+                    // user cancels during the wait.
+                    let sleep = tokio::time::sleep(Duration::from_secs(backoff));
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                                if user_disconnected.load(Ordering::SeqCst) {
+                                    log::info!("Gemini session: user cancelled during backoff");
+                                    let _ = event_tx.send(GeminiEvent::Disconnected);
+                                    return;
+                                }
                             }
                         }
                     }
-                }
 
-                // Snapshot the latest resumption handle under lock, then
-                // drop the guard before awaiting the (potentially slow)
-                // reconnect — the reader side may need to grab the same
-                // mutex if a `sessionResumptionUpdate` arrives mid-flight
-                // on a future socket.
-                let handle_snapshot = resumption_handle.lock().ok().and_then(|g| g.clone());
-                if handle_snapshot.is_some() {
-                    log::info!("Gemini session: reconnecting with resumption handle");
-                } else {
-                    log::info!(
-                        "Gemini session: reconnecting without resumption handle (new session)"
-                    );
-                }
-
-                // Attempt the reconnect. Unlike Deepgram, this also replays
-                // the `BidiGenerateContentSetup` frame and waits for a fresh
-                // `setupComplete` — all hidden inside `open_ws`. If a
-                // resumption handle is available, it is sent in the setup
-                // payload so the server restores the prior session state.
-                let resumed = handle_snapshot.is_some();
-                match open_ws(&config, handle_snapshot.as_deref()).await {
-                    Ok((new_writer, new_reader)) => {
-                        writer = new_writer;
-                        reader = new_reader;
-                        connected.store(true, Ordering::SeqCst);
+                    // Snapshot the latest resumption handle under lock, then
+                    // drop the guard before awaiting the (potentially slow)
+                    // reconnect — the reader side may need to grab the same
+                    // mutex if a `sessionResumptionUpdate` arrives mid-flight
+                    // on a future socket.
+                    let handle_snapshot = resumption_handle.lock().ok().and_then(|g| g.clone());
+                    if handle_snapshot.is_some() {
+                        log::info!("Gemini session: reconnecting with resumption handle");
+                    } else {
                         log::info!(
-                            "Gemini session: reconnected on attempt {reconnect_attempts} (resumed={resumed})"
+                            "Gemini session: reconnecting without resumption handle (new session)"
                         );
-                        let _ = event_tx.send(GeminiEvent::Reconnected { resumed });
-                        reconnect_attempts = 0;
-                        // Loop around to resume run_io with the new halves.
                     }
-                    Err(e) => {
-                        // Issue #145: log + emit only the closed category and
-                        // diagnostic envelope; the event `message` is a
-                        // stable site token, never the connect error text.
-                        log::warn!(
-                            "Gemini session: reconnect attempt {reconnect_attempts} failed ({:?})",
-                            e.category,
-                        );
-                        if matches!(
-                            e.category,
-                            GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired
-                        ) && let Some(accounting) = accounting
-                        {
-                            accounting.record_terminal(e.diagnostic.clone());
+
+                    // Attempt the reconnect. Unlike Deepgram, this also replays
+                    // the `BidiGenerateContentSetup` frame and waits for a fresh
+                    // `setupComplete` — all hidden inside `open_ws`. If a
+                    // resumption handle is available, it is sent in the setup
+                    // payload so the server restores the prior session state.
+                    let resumed = handle_snapshot.is_some();
+                    if user_disconnected.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match reconnect_open(&config, handle_snapshot.as_deref()).await {
+                        Ok((new_writer, new_reader)) => {
+                            writer = new_writer;
+                            reader = new_reader;
+                            connected.store(true, Ordering::SeqCst);
+                            log::info!(
+                                "Gemini session: reconnected on attempt {reconnect_attempts} (resumed={resumed})"
+                            );
+                            let _ = event_tx.send(GeminiEvent::Reconnected { resumed });
+                            reconnect_attempts = 0;
+                            break;
                         }
-                        let _ = event_tx.send(GeminiEvent::error(
-                            GeminiErrorSite::ReconnectFailed,
-                            e.category.clone(),
-                            e.diagnostic.clone(),
-                        ));
-                        // Skip run_io next iteration — just try the next
-                        // backoff step directly.
-                        continue;
+                        Err(e) => {
+                            // Issue #145: log + emit only the closed category and
+                            // diagnostic envelope; the event `message` is a
+                            // stable site token, never the connect error text.
+                            log::warn!(
+                                "Gemini session: reconnect attempt {reconnect_attempts} failed ({:?})",
+                                e.category,
+                            );
+                            if matches!(
+                                e.category,
+                                GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired
+                            ) {
+                                pending_auth = Some((e.category.clone(), e.diagnostic.clone()));
+                            }
+                            let _ = event_tx.send(GeminiEvent::error(
+                                GeminiErrorSite::ReconnectFailed,
+                                e.category.clone(),
+                                e.diagnostic.clone(),
+                            ));
+                            // Skip run_io next iteration — just try the next
+                            // backoff step directly.
+                            continue;
+                        }
                     }
                 }
             }
@@ -1906,6 +1939,7 @@ async fn run_io(
     content_egress_policy: ProviderContentEgressPolicy,
     accounting: Option<&RealtimeSessionAccounting>,
 ) -> DisconnectKind {
+    let mut usage_baseline = UsageReport::default();
     loop {
         if event_tx.is_cancelled() {
             return DisconnectKind::UserRequested;
@@ -1995,7 +2029,7 @@ async fn run_io(
 
                 match result {
                     Ok(Message::Text(text)) => {
-                        handle_server_message_accounted(&text, event_tx, resumption_handle, accounting);
+                        handle_server_message_accounted(&text, event_tx, resumption_handle, accounting, &mut usage_baseline);
                     }
                     Ok(Message::Close(frame)) => {
                         if user_disconnected.load(Ordering::SeqCst) {
@@ -2020,19 +2054,14 @@ async fn run_io(
                             Some(category) => {
                                 log::warn!("Gemini: server closed connection ({category:?})");
                                 let diagnostic = close_frame_diagnostic(&category);
-                                if matches!(category, GeminiErrorCategory::Auth | GeminiErrorCategory::AuthExpired)
-                                    && let Some(accounting) = accounting
-                                {
-                                    accounting.record_terminal(diagnostic.clone());
-                                }
                                 let _ = event_tx.send(GeminiEvent::error(
                                     GeminiErrorSite::ServerClose,
                                     category.clone(),
-                                    diagnostic,
+                                    diagnostic.clone(),
                                 ));
                                 return DisconnectKind::ServerClose {
                                     category: Some(category),
-                                    diagnostic: GeminiErrorCategory::Network.runtime_diagnostic(),
+                                    diagnostic,
                                 };
                             }
                             None => {
@@ -2087,6 +2116,7 @@ fn handle_server_message(
         &RealtimeEventSender::new(tx.clone(), CancellationToken::new()),
         resumption_handle,
         None,
+        &mut UsageReport::default(),
     );
 }
 
@@ -2095,6 +2125,7 @@ fn handle_server_message_accounted(
     tx: &RealtimeEventSender<GeminiEvent>,
     resumption_handle: &Arc<std::sync::Mutex<Option<String>>>,
     accounting: Option<&RealtimeSessionAccounting>,
+    usage_baseline: &mut UsageReport,
 ) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -2202,7 +2233,7 @@ fn handle_server_message_accounted(
         // --- turnComplete ──────────────────────────────────────────────
         if server_content.get("turnComplete").is_some() {
             if let (Some(accounting), Some(usage)) = (accounting, usage.as_ref()) {
-                accounting.record_usage(&usage.into());
+                accounting.record_usage(&usage_delta(usage_baseline, usage.into()));
             }
             // Issue #145: no token counts in diagnostic logs; usage rides the
             // `TurnComplete` data event below.
@@ -2221,7 +2252,7 @@ fn handle_server_message_accounted(
     // listens on for per-turn accounting.
     if let Some(u) = usage {
         if let Some(accounting) = accounting {
-            accounting.record_usage(&(&u).into());
+            accounting.record_usage(&usage_delta(usage_baseline, (&u).into()));
         }
         // Issue #145: no token counts in diagnostic logs; usage rides the
         // `TurnComplete` data event below.
@@ -2368,6 +2399,160 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn realtime_cumulative_usage_counts_each_counter_once_per_socket() {
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let tx = RealtimeEventSender::new(tx, CancellationToken::new());
+        let resumption = Arc::new(std::sync::Mutex::new(None));
+        let mut baseline = UsageReport::default();
+        for frame in [
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":5,"responseTokenCount":3,"totalTokenCount":8,"cachedContentTokenCount":2}}"#,
+            r#"{"usageMetadata":{"promptTokenCount":5,"responseTokenCount":3,"totalTokenCount":8,"cachedContentTokenCount":2}}"#,
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":9,"totalTokenCount":15}}"#,
+            r#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":7,"totalTokenCount":17,"cachedContentTokenCount":4}}"#,
+        ] {
+            handle_server_message_accounted(
+                frame,
+                &tx,
+                &resumption,
+                Some(&accounting),
+                &mut baseline,
+            );
+        }
+        assert_eq!(
+            accounting.receipt().usage,
+            UsageReport {
+                input_tokens: Some(10),
+                output_tokens: Some(7),
+                total_tokens: Some(17),
+                cache_read_tokens: Some(4),
+                ..Default::default()
+            }
+        );
+        // A new socket has its own cumulative counting session.
+        handle_server_message_accounted(
+            r#"{"usageMetadata":{"promptTokenCount":2,"responseTokenCount":1,"totalTokenCount":3,"cachedContentTokenCount":1}}"#,
+            &tx,
+            &resumption,
+            Some(&accounting),
+            &mut UsageReport::default(),
+        );
+        assert_eq!(
+            accounting.receipt().usage,
+            UsageReport {
+                input_tokens: Some(12),
+                output_tokens: Some(8),
+                total_tokens: Some(20),
+                cache_read_tokens: Some(5),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn realtime_reconnect_auth_failures_are_pending_until_recovery() {
+        realtime_reconnect_auth_failures(true).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_reconnect_exhaustion_preserves_auth_cause() {
+        realtime_reconnect_auth_failures(false).await;
+    }
+
+    async fn realtime_reconnect_auth_failures(recovers: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket
+                .send(Message::Close(Some(tungstenite::protocol::CloseFrame {
+                    code: tungstenite::protocol::frame::coding::CloseCode::Policy,
+                    reason: "invalid api key".into(),
+                })))
+                .await
+                .unwrap();
+            if !recovers {
+                return;
+            }
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (writer, reader) = socket.split();
+        let (audio_tx, audio_rx) = tokio_mpsc::channel(8);
+        let (event_tx, event_rx) = crossbeam_channel::bounded(16);
+        let accounting = RealtimeSessionAccounting::new(&authorized_request());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let reconnect = async |_: &GeminiConfig, _: Option<&str>| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(GeminiConnectError::new(GeminiErrorCategory::Auth));
+            }
+            if !recovers {
+                return Err(GeminiConnectError::new(GeminiErrorCategory::Network));
+            }
+            let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            Ok(socket.split())
+        };
+        let task = session_task(
+            writer,
+            reader,
+            audio_rx,
+            allowed_gemini_config(),
+            RealtimeEventSender::new(event_tx, CancellationToken::new()),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(std::sync::Mutex::new(None)),
+            Some(&accounting),
+            reconnect,
+            |attempt| (attempt <= 2).then_some(1),
+        );
+        let observe = async {
+            let mut auth_errors = 0;
+            loop {
+                match recv_event(&event_rx, Duration::from_secs(4)).await {
+                    GeminiEvent::Error {
+                        category: GeminiErrorCategory::Auth,
+                        message,
+                        diagnostic,
+                    } => {
+                        if message == "reconnect_exhausted" {
+                            assert!(!recovers);
+                            assert_eq!(diagnostic, GeminiErrorCategory::Auth.runtime_diagnostic());
+                            break;
+                        }
+                        auth_errors += 1;
+                        assert_eq!(accounting.receipt().terminal_diagnostic, None);
+                    }
+                    GeminiEvent::Reconnected { .. } => {
+                        assert!(recovers);
+                        audio_tx.send(AudioCmd::Stop).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(auth_errors, 2);
+        };
+        tokio::join!(task, observe);
+        assert_eq!(
+            accounting.receipt().terminal_diagnostic,
+            (!recovers).then(|| GeminiErrorCategory::Auth.runtime_diagnostic())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn realtime_blocked_policy_precedes_auth_and_socket() {
         let mut config = blocked_gemini_config();
@@ -2405,6 +2590,15 @@ mod tests {
 
     #[tokio::test]
     async fn realtime_cancelled_session_returns_content_free_receipt() {
+        realtime_backpressured_session(true).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_finish_reaches_stop_with_full_event_queue() {
+        realtime_backpressured_session(false).await;
+    }
+
+    async fn realtime_backpressured_session(cancelled: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2424,7 +2618,19 @@ mod tests {
                     return;
                 }
             }
-            let _ = socket.next().await;
+            if !cancelled {
+                let mut ended = false;
+                while let Some(Ok(message)) = socket.next().await {
+                    match message {
+                        Message::Text(text) => ended |= text.contains("audioStreamEnd"),
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+                assert!(ended, "graceful stop must send audioStreamEnd");
+            } else {
+                let _ = socket.next().await;
+            }
         });
         let receipt = tokio::task::spawn_blocking(move || {
             let cancel = CancellationToken::new();
@@ -2452,8 +2658,10 @@ mod tests {
             }
             assert!(rx.is_full(), "fixture must saturate the event queue");
             let started = std::time::Instant::now();
-            cancel.cancel();
-            assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
+            if cancelled {
+                cancel.cancel();
+                assert_eq!(client.push_audio(&[0.5]), Err(realtime::cancelled()));
+            }
             let receipt = client.finish().unwrap();
             assert!(
                 started.elapsed() < Duration::from_secs(1),
@@ -2465,7 +2673,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(receipt.usage.total_tokens, Some(8));
-        assert_eq!(receipt.terminal_diagnostic, Some(realtime::cancelled()));
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            cancelled.then(realtime::cancelled)
+        );
         assert_eq!(receipt.provider_id, PROVIDER.0);
         let wire = serde_json::to_string(&receipt).unwrap();
         assert!(!wire.contains("private-transcript"));
@@ -2947,6 +3158,8 @@ mod tests {
             task_user_disconnected,
             task_resumption_handle,
             None,
+            open_ws,
+            backoff_for_attempt,
         ));
 
         match recv_event(&event_rx, Duration::from_secs(1)).await {
@@ -3307,6 +3520,8 @@ mod tests {
             user_disconnected.clone(),
             resumption_handle.clone(),
             None,
+            open_ws,
+            backoff_for_attempt,
         ));
 
         // Require the full error event before cancelling.
