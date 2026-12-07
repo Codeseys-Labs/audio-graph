@@ -1242,6 +1242,9 @@ pub(crate) fn join_workers_on_exit(
     let gemini;
     {
         let _visit = state.session_lifecycle.blocking_lock();
+        state
+            .app_workers
+            .adopt_retired_threads(&state.retired_session_workers);
         state.app_workers.close();
         // A start already holding the lifecycle lock may have published its
         // running status after the first shutdown status snapshot.
@@ -1336,16 +1339,7 @@ pub(crate) fn join_workers_on_exit(
     }
     let finished = speech.drain_session_on_exit(deadline) & gemini.drain_session_on_exit(deadline);
     let app_done = state.app_workers.drain_on_exit(deadline);
-    for handle in state
-        .retired_session_workers
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .drain(..)
-    {
-        state.app_workers.retain_thread(handle);
-    }
-    let retired_done = state.app_workers.drain_on_exit(deadline);
-    if finished && app_done && retired_done {
+    if finished && app_done {
         crate::shutdown::Outcome::Done
     } else {
         crate::shutdown::Outcome::Timeout

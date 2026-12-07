@@ -107,6 +107,9 @@ struct Members {
     closed: bool,
     publishers: Vec<std::sync::Weak<dyn Send + Sync>>,
     handles: Vec<Worker>,
+    // A native parent can retire its receiver immediately before it exits.
+    // The app group adopts this registry under the lifecycle lock at exit.
+    retired_threads: Option<RetiredThreads>,
 }
 
 impl Members {
@@ -125,6 +128,18 @@ impl Members {
                 index += 1;
             }
         }
+        // Inspect the registry AFTER reaping parents: a joined parent's last
+        // transfer must be visible before this group can report zero.
+        if let Some(retired) = &self.retired_threads {
+            for handle in retired.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+                let retired = Worker::Thread(handle, None);
+                if retired.finished() {
+                    retired.join();
+                } else {
+                    self.handles.push(retired);
+                }
+            }
+        }
         if self.draining_session
             && !self
                 .handles
@@ -137,6 +152,7 @@ impl Members {
 }
 
 pub(crate) type ThreadSlot = Arc<Mutex<Option<std::thread::JoinHandle<()>>>>;
+type RetiredThreads = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
 
 #[derive(Default)]
 pub(crate) struct SessionWorkerGroup {
@@ -147,6 +163,10 @@ pub(crate) struct SessionWorkerGroup {
 }
 
 impl SessionWorkerGroup {
+    pub(crate) fn adopt_retired_threads(&self, retired: &RetiredThreads) {
+        self.members().retired_threads = Some(retired.clone());
+    }
+
     /// Register at capture admission under the lifecycle lock. While capture
     /// is live the writer owns its normal rotation/recovery protocol. Stop
     /// also waits for this exact generation's remaining publishers.
