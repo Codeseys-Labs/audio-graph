@@ -36,6 +36,8 @@ pub mod speaker_clusterer;
 /// every build regardless of the `diarization-clustering` feature.
 pub mod stabilize;
 
+#[cfg(any(feature = "diarization-clustering", test))]
+mod vad_gate;
 /// Live (rolling-window) clustering-diarization worker (ADR-0017 / B16): drives
 /// the `clustering` + `stabilize` core over a live 16 kHz stream via a
 /// `ringbuf` SPSC handoff + a dedicated thread. The runtime engine is gated on

@@ -14,6 +14,7 @@ use audio_graph_ipc_contract::runtime_diagnostic::{
 };
 
 mod context;
+mod vad_endpoint;
 pub(crate) use context::{ExtractionDeps, SpeechChannels, SpeechConfig, SpeechShared};
 mod local_diarization;
 mod source_attribution;
@@ -6157,10 +6158,11 @@ impl IntoIterator for AccumulatorFeedOutput {
     }
 }
 
-/// Accumulator that collects `ProcessedAudioChunk`s into `AccumulatedSegment`s
-/// of approximately `TARGET_FRAMES` length within a single source clock generation.
+/// Accumulates each source independently, with optional local-ASR endpointing.
 struct AudioAccumulator {
-    audio: Vec<f32>,
+    audio: VecDeque<f32>,
+    endpoint: Option<vad_endpoint::VadEndpoint>,
+    last_timestamp: Option<Duration>,
     source_id: String,
     segment_start: Option<Duration>,
     segment_end: Duration,
@@ -6181,8 +6183,17 @@ struct AudioAccumulator {
 
 impl AudioAccumulator {
     fn new() -> Self {
+        Self::with_endpoint(None)
+    }
+
+    fn with_endpoint(endpoint: Option<vad_endpoint::VadEndpoint>) -> Self {
+        let capacity = endpoint
+            .as_ref()
+            .map_or(TARGET_FRAMES, |vad| vad.capacity());
         Self {
-            audio: Vec::with_capacity(TARGET_FRAMES),
+            audio: VecDeque::with_capacity(capacity),
+            endpoint,
+            last_timestamp: None,
             source_id: String::new(),
             segment_start: None,
             segment_end: Duration::ZERO,
@@ -6206,15 +6217,10 @@ impl AudioAccumulator {
             .clock_generation
             .is_some_and(|prev| prev != chunk.metadata.clock_generation);
         let boundary_reset = chunk.metadata.has_clock_change();
-        let timestamp_regressed = !self.audio.is_empty()
-            && chunk.timestamp.is_some_and(|observed| {
-                let reference = if self.has_unemitted_audio {
-                    self.segment_end
-                } else {
-                    self.segment_start.unwrap_or(Duration::ZERO)
-                };
-                observed < reference
-            });
+        let timestamp_regressed = chunk
+            .timestamp
+            .zip(self.last_timestamp)
+            .is_some_and(|(observed, previous)| observed < previous);
         generation_changed || boundary_reset || timestamp_regressed
     }
 
@@ -6225,10 +6231,19 @@ impl AudioAccumulator {
         self.has_unemitted_audio = false;
         self.stretch_start = 0;
         self.gaps.clear();
+        self.last_timestamp = None;
+        if let Some(endpoint) = &mut self.endpoint {
+            endpoint.reset();
+        }
     }
 
     fn take_without_overlap(&mut self) -> AccumulatedSegment {
-        let full_audio = std::mem::replace(&mut self.audio, Vec::with_capacity(TARGET_FRAMES));
+        let capacity = self
+            .endpoint
+            .as_ref()
+            .map_or(TARGET_FRAMES, |vad| vad.capacity());
+        let full_audio: Vec<f32> =
+            std::mem::replace(&mut self.audio, VecDeque::with_capacity(capacity)).into();
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
@@ -6259,7 +6274,9 @@ impl AudioAccumulator {
         }
         let first = if self.chunk_crosses_clock_boundary(chunk) {
             if self.has_unemitted_audio {
-                Some(self.take_without_overlap())
+                let segment = self.take_without_overlap();
+                self.reset_clock_window();
+                Some(segment)
             } else {
                 // Only retained overlap from an already-emitted segment is
                 // buffered; discard it rather than re-emitting or mixing clocks.
@@ -6276,9 +6293,10 @@ impl AudioAccumulator {
                 self.segment_start = chunk.timestamp;
             }
             if let Some(ts) = chunk.timestamp {
-                self.segment_end = ts;
-            } else if self.segment_start.is_none() {
-                self.segment_end = Duration::ZERO;
+                self.segment_end = ts + Duration::from_secs_f64(chunk.data.len() as f64 / 16_000.0);
+                self.last_timestamp = Some(ts);
+            } else if self.segment_start.is_some() {
+                self.segment_end += Duration::from_secs_f64(chunk.data.len() as f64 / 16_000.0);
             }
             // The chunk says which stretch of its source's clock it is on:
             // its producer named it, so this reader and the source's lane
@@ -6314,11 +6332,25 @@ impl AudioAccumulator {
                 self.stretch = Some(stretch);
                 self.stretch_start = self.audio.len();
             }
-            self.audio.extend_from_slice(&chunk.data);
+            self.audio.extend(chunk.data.iter().copied());
             self.has_unemitted_audio = true;
         }
 
-        let second = if self.audio.len() >= TARGET_FRAMES {
+        let second = if let Some(endpoint) = &mut self.endpoint {
+            if let Err(error) = endpoint.observe(&chunk.data) {
+                log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
+                self.endpoint = None;
+                (self.audio.len() >= TARGET_FRAMES).then(|| self.take())
+            } else if endpoint.should_end(self.audio.len()) {
+                endpoint.finish();
+                Some(self.take_without_overlap())
+            } else if !endpoint.active() {
+                self.retain_preroll();
+                None
+            } else {
+                None
+            }
+        } else if self.audio.len() >= TARGET_FRAMES {
             Some(self.take())
         } else {
             None
@@ -6327,11 +6359,35 @@ impl AudioAccumulator {
         AccumulatorFeedOutput { first, second }
     }
 
+    fn retain_preroll(&mut self) {
+        let capacity = self.endpoint.as_ref().unwrap().preroll_capacity();
+        let trim = self.audio.len().saturating_sub(capacity);
+        if trim > 0 {
+            self.audio.drain(..trim);
+            let mut removed = trim as u64;
+            self.gaps.retain_mut(|gap| {
+                if gap.at <= trim {
+                    removed += gap.missing;
+                    false
+                } else {
+                    gap.at -= trim;
+                    true
+                }
+            });
+            self.stretch_start = self.stretch_start.saturating_sub(trim);
+            self.segment_start = self
+                .segment_start
+                .map(|ts| ts + Duration::from_secs_f64(removed as f64 / 16_000.0));
+        }
+        self.has_unemitted_audio = false;
+    }
+
     /// Take the current accumulated audio as a segment, retaining the last
     /// `OVERLAP_FRAMES` samples for continuity with the next segment in the
     /// same clock generation.
     fn take(&mut self) -> AccumulatedSegment {
-        let full_audio = std::mem::replace(&mut self.audio, Vec::with_capacity(TARGET_FRAMES));
+        let full_audio: Vec<f32> =
+            std::mem::replace(&mut self.audio, VecDeque::with_capacity(TARGET_FRAMES)).into();
         let num_frames = full_audio.len();
         let seg_start = self.segment_start.unwrap_or(Duration::ZERO);
         let seg_end = self.segment_end.max(seg_start);
@@ -6339,7 +6395,8 @@ impl AudioAccumulator {
 
         // Retain the last OVERLAP_FRAMES samples for the next segment
         let overlap_start = num_frames.saturating_sub(OVERLAP_FRAMES);
-        self.audio.extend_from_slice(&full_audio[overlap_start..]);
+        self.audio
+            .extend(full_audio[overlap_start..].iter().copied());
         self.has_unemitted_audio = false;
         // A restart that falls inside the retained overlap is in the next
         // segment too.
@@ -6381,8 +6438,10 @@ impl AudioAccumulator {
 
     /// Flush any remaining audio as a final segment. Returns `None` if empty.
     fn flush(mut self) -> Option<AccumulatedSegment> {
-        if self.audio.is_empty() {
+        if self.audio.is_empty() || (self.endpoint.is_some() && !self.has_unemitted_audio) {
             None
+        } else if self.endpoint.is_some() {
+            Some(self.take_without_overlap())
         } else {
             Some(self.take())
         }
@@ -6397,6 +6456,24 @@ fn feed_source_accumulator(
         .entry(chunk.source_id.to_string())
         .or_insert_with(AudioAccumulator::new)
         .feed(chunk)
+}
+
+fn feed_local_source_accumulator(
+    accumulators: &mut HashMap<String, AudioAccumulator>,
+    chunk: &ProcessedAudioChunk,
+    config: &SpeechConfig,
+) -> AccumulatorFeedOutput {
+    if let Some(accumulator) = accumulators.get_mut(chunk.source_id.as_ref()) {
+        return accumulator.feed(chunk);
+    }
+    let mut accumulator = AudioAccumulator::with_endpoint(vad_endpoint::VadEndpoint::load(
+        &config.models_dir,
+        config.vad_min_silence_ms,
+        config.vad_max_utterance_secs,
+    ));
+    let output = accumulator.feed(chunk);
+    accumulators.insert(chunk.source_id.to_string(), accumulator);
+    output
 }
 
 fn flush_source_accumulators(
@@ -7016,8 +7093,7 @@ pub(crate) fn run_speech_processor(
             break;
         }
 
-        // Accumulate chunks into ~2s segments (0..=2 across clock resets)
-        for segment in feed_source_accumulator(&mut accumulators, &chunk) {
+        for segment in feed_local_source_accumulator(&mut accumulators, &chunk, &config) {
             // Send to ASR worker; if channel full, log and drop (ASR can't keep up)
             if let Err(crossbeam_channel::TrySendError::Full(seg)) = asr_seg_tx.try_send(segment) {
                 log::warn!(
@@ -13745,6 +13821,8 @@ mod tests_status {
         SpeechConfig {
             local_compute: Default::default(),
             models_dir,
+            vad_min_silence_ms: 300,
+            vad_max_utterance_secs: 15,
             llm_provider: LlmProvider::default(),
             llm_allow_cloud_fallbacks: true,
             provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
@@ -18900,6 +18978,8 @@ mod tests_status {
                 SpeechConfig {
                     local_compute: Default::default(),
                     models_dir: crate::storage_roots::test_root::process_root().join("models"),
+                    vad_min_silence_ms: 300,
+                    vad_max_utterance_secs: 15,
                     llm_provider: LlmProvider::default(),
                     llm_allow_cloud_fallbacks: false,
                     provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::block(
@@ -19013,6 +19093,8 @@ mod tests_status {
             SpeechConfig {
                 local_compute: Default::default(),
                 models_dir: dir.clone(),
+                vad_min_silence_ms: 300,
+                vad_max_utterance_secs: 15,
                 llm_provider: LlmProvider::default(),
                 llm_allow_cloud_fallbacks: false,
                 provider_content_egress_policy: crate::asr::ProviderContentEgressPolicy::block(

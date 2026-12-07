@@ -5,6 +5,7 @@ mod hardware;
 mod probe;
 mod profile;
 mod scheduler;
+pub mod vad;
 
 pub use budget::{MIB, MemoryKind, VramBudget, VramProbe};
 pub use hardware::{

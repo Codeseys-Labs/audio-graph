@@ -78,6 +78,10 @@ pub const WHISPER_MODEL_SMALL_EN: &str = "ggml-small.en.bin";
 pub const WHISPER_MODEL_MEDIUM_EN: &str = "ggml-medium.en.bin";
 pub const WHISPER_MODEL_LARGE_V3: &str = "ggml-large-v3.bin";
 
+pub const SILERO_VAD_FILENAME: &str = "silero-vad-v6.3-16k.onnx";
+const SILERO_VAD_SHA256: &str = "59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b";
+const SILERO_VAD_SIZE: u64 = 1_250_932;
+
 /// Public so that commands can reference the canonical LLM model filename.
 pub const LLM_MODEL_FILENAME: &str = "lfm2-350m-extract-q4_k_m.gguf";
 // NOTE: HuggingFace paths are case-sensitive — the published asset is
@@ -298,6 +302,16 @@ pub fn min_model_size_bytes(filename: &str) -> Option<u64> {
 }
 
 const MODELS: &[ModelDef] = &[
+    #[cfg(feature = "vad-silero")]
+    ModelDef {
+        name: "Silero VAD v6.3 (16 kHz)",
+        filename: SILERO_VAD_FILENAME,
+        url: "https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad_16k_op15.onnx",
+        expected_size: Some(SILERO_VAD_SIZE),
+        description: "Local voice activity detection for pause-based ASR and diarization (MIT).",
+        archive_required_files: None,
+        component_required_files: None,
+    },
     ModelDef {
         name: "Whisper Tiny (English)",
         filename: WHISPER_MODEL_TINY_EN,
@@ -751,6 +765,19 @@ fn component_digest_matches(path: &Path, expected: &str) -> bool {
     digest.finalize()[..] == expected_bytes
 }
 
+pub fn silero_vad_valid(path: &Path) -> bool {
+    verify_model_file(path, Some(SILERO_VAD_SIZE))
+        && component_digest_matches(path, SILERO_VAD_SHA256)
+}
+
+fn verify_bare_model(path: &Path, def: &ModelDef) -> bool {
+    if def.filename == SILERO_VAD_FILENAME {
+        silero_vad_valid(path)
+    } else {
+        verify_model_file(path, def.expected_size)
+    }
+}
+
 fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
     if let Some(required) = def.archive_required_files {
         let exists = path.exists();
@@ -764,7 +791,7 @@ fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
     }
 
     let exists = path.exists();
-    (exists, exists && verify_model_file(path, def.expected_size))
+    (exists, exists && verify_bare_model(path, def))
 }
 
 /// Check readiness of a single model file.
@@ -955,7 +982,7 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
         return download_archive_model(app, def, required, &models_dir, &target_path);
     }
 
-    if target_path.exists() && verify_model_file(&target_path, def.expected_size) {
+    if target_path.exists() && verify_bare_model(&target_path, def) {
         return Ok(target_path.to_string_lossy().to_string());
     }
 
@@ -1029,7 +1056,7 @@ pub fn download_model(app: &AppHandle, filename: &str) -> Result<String, String>
     // Ensure all buffered bytes hit disk before we verify size.
     drop(file);
 
-    if !verify_model_file(&download_path, def.expected_size) {
+    if !verify_bare_model(&download_path, def) {
         let actual_size = fs::metadata(&download_path).map(|m| m.len()).unwrap_or(0);
         let _ = fs::remove_file(&download_path);
         let err_msg = format!(

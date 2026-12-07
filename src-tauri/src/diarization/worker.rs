@@ -380,6 +380,7 @@ mod imp {
     use super::super::clustering::{CLUSTERING_SAMPLE_RATE, ClusterSegment, ClusteringDiarizer};
     use super::super::speaker_clusterer::ClustererConfig;
     use super::super::stabilize::{LocalCluster, SpeakerRegistry, WindowSchedule};
+    use super::super::vad_gate::WindowVad;
 
     /// A relabeled, stabilized diarization span emitted by the live worker, on
     /// the source's capture clock, carrying the *global* speaker id from the
@@ -470,6 +471,7 @@ mod imp {
     pub struct LiveDiarizationWorker {
         diarizer: ClusteringDiarizer,
         registry: SpeakerRegistry,
+        vad: WindowVad,
         schedule: WindowSchedule,
         cons: HeapCons<f32>,
         dropped: Arc<AtomicU64>,
@@ -552,6 +554,7 @@ mod imp {
             let worker = Self {
                 diarizer,
                 registry: SpeakerRegistry::with_defaults(),
+                vad: WindowVad::load(embedding_model.parent().unwrap_or_else(|| Path::new("."))),
                 schedule,
                 cons,
                 dropped: dropped.clone(),
@@ -676,7 +679,13 @@ mod imp {
             let window_start = window_start_sample(self.clock.consumed(), window_len);
             let sample_rate = f64::from(self.sample_rate);
 
-            let segments: Vec<ClusterSegment> = match self.diarizer.diarize(window) {
+            let Some(result) = self
+                .vad
+                .run_if_speech(window, || self.diarizer.diarize(window))
+            else {
+                return Ok(Vec::new());
+            };
+            let segments: Vec<ClusterSegment> = match result {
                 Ok(s) => s,
                 Err(e) => {
                     log::warn!("diarization-clustering: diarize failed: {e}");

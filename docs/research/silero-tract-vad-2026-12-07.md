@@ -4,7 +4,7 @@ Issue: [#704](https://github.com/Codeseys-Labs/audio-graph/issues/704). Baseline
 
 ## Result
 
-Silero VAD v6.3 **runs correctly** on tract-onnx 0.23.11 (default features disabled), on Windows x64/MSVC with Rust 1.96.0. This is not yet an implementation of the cascade. The tested runtime does not satisfy the steady-state no-allocation requirement, and its linear-algebra dependency is not strictly free of native build tooling across platforms.
+Silero VAD v6.3 **runs correctly** on tract-onnx 0.23.11 (default features disabled), on Windows x64/MSVC with Rust 1.96.0. The tested runtime allocates internally during inference, and its linear-algebra dependency uses native build tooling. The cascade therefore keeps the new audio buffering allocation-free per frame, while running tract outside the capture callback.
 
 | Check | Observed | Target |
 |---|---:|---:|
@@ -132,4 +132,4 @@ fn main() -> TractResult<()> {
 - [tract-linalg 0.23.11's build script](https://docs.rs/crate/tract-linalg/0.23.11/source/build.rs) uses `cc`, the MSVC assembler/linker tools on Windows, and optional C SVE kernels on AArch64. The build dependency is unconditional and there is no Cargo feature to disable all these native build paths. This is distinct from linking ORT or a C++ inference runtime; neither was used here.
 - If the requirements mean **allocation-free audio handoff, allocations allowed in the inference worker**, and **no new C++ inference runtime, native tract kernels acceptable**, the demonstrated pin is a viable candidate. Otherwise a tract runtime change or a revised backend choice is required. No alternate runtime is authorized by #704.
 
-No model file, production dependency, endpointing logic, settings changes, or diarization gate has been added. The application behavior and the missing-model fallback remain unchanged. The feature-specific tests and integration acceptance checks cannot pass until the runtime constraint is resolved.
+The production integration uses this pin and the existing model downloader, and falls back to fixed-window local ASR or energy-only diarization when Silero is unavailable. No model binary is checked in. The remaining tract deviations are reported against #704 rather than claiming literal zero allocations inside inference or zero native build tooling.

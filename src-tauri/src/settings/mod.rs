@@ -1352,6 +1352,10 @@ pub struct AppSettings {
     pub asr_provider: AsrProvider,
     #[serde(default = "default_whisper_model")]
     pub whisper_model: String,
+    #[serde(default = "default_vad_min_silence_ms")]
+    pub vad_min_silence_ms: u32,
+    #[serde(default = "default_vad_max_utterance_secs")]
+    pub vad_max_utterance_secs: u32,
     #[serde(default)]
     pub llm_provider: LlmProvider,
     /// Rich OpenRouter provider-routing policy. This is separate from the
@@ -1462,6 +1466,14 @@ fn default_whisper_model() -> String {
     configured_whisper_model().unwrap_or_else(|| FALLBACK_WHISPER_MODEL.to_string())
 }
 
+fn default_vad_min_silence_ms() -> u32 {
+    300
+}
+
+fn default_vad_max_utterance_secs() -> u32 {
+    15
+}
+
 pub(crate) mod compute;
 pub use audio_graph_local_compute::LocalComputeSettings;
 
@@ -1472,6 +1484,8 @@ impl Default for AppSettings {
             self_display_name: None,
             asr_provider: AsrProvider::default(),
             whisper_model: default_whisper_model(),
+            vad_min_silence_ms: default_vad_min_silence_ms(),
+            vad_max_utterance_secs: default_vad_max_utterance_secs(),
             llm_provider: LlmProvider::default(),
             openrouter_routing_policy: None,
             llm_api_config: None,
