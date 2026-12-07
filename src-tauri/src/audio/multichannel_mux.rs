@@ -863,6 +863,14 @@ impl SourceMappedMultichannelMux {
     pub fn drain(&mut self) -> Vec<MultichannelAudioChunk> {
         std::iter::from_fn(|| self.pop_frame(Pop::Flush)).collect()
     }
+
+    fn max_buffered_frames(&self) -> usize {
+        self.lanes
+            .iter()
+            .map(|lane| lane.samples.len())
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 fn frames_duration(frames: u64) -> Duration {
@@ -894,17 +902,26 @@ impl MuxPump {
         }
     }
 
+    /// Emit every frame ready across all lanes without waiting for a flush
+    /// timeout. `false` when the output closed or the session stopped.
+    fn emit_aligned(&mut self, emit: &mut impl FnMut(MultichannelAudioChunk) -> bool) -> bool {
+        while let Some(chunk) = self.mux.pop_frame(Pop::Aligned) {
+            self.waiting_since = None;
+            if !emit(chunk) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Emit every frame due at `now`. `false` when the output closed.
     fn pump(
         &mut self,
         now: Instant,
         emit: &mut impl FnMut(MultichannelAudioChunk) -> bool,
     ) -> bool {
-        while let Some(chunk) = self.mux.pop_frame(Pop::Aligned) {
-            self.waiting_since = None;
-            if !emit(chunk) {
-                return false;
-            }
+        if !self.emit_aligned(emit) {
+            return false;
         }
         if !self.mux.has_buffered() {
             self.waiting_since = None;
@@ -969,12 +986,14 @@ impl Drop for MultichannelMuxHandle {
 /// Spawn the mux thread: reads the per-source bus and returns the interleaved
 /// stream of `map`'s channels. The thread exits when transcription stops, when
 /// the input closes, or when the returned handle is dropped, which also waits
-/// for it.
+/// for it. Returns the original `input_rx` in `Err` if the OS refuses to spawn
+/// the worker thread so the caller can fall back cleanly.
 pub fn spawn_source_mapped_multichannel_mux(
     input_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
     map: ChannelMap,
-) -> (Receiver<MultichannelAudioChunk>, MultichannelMuxHandle) {
+) -> Result<(Receiver<MultichannelAudioChunk>, MultichannelMuxHandle), Receiver<ProcessedAudioChunk>>
+{
     spawn_mux_with_output_capacity(input_rx, is_transcribing, map, OUTPUT_CAPACITY)
 }
 
@@ -983,25 +1002,30 @@ fn spawn_mux_with_output_capacity(
     is_transcribing: Arc<AtomicBool>,
     map: ChannelMap,
     output_capacity: usize,
-) -> (Receiver<MultichannelAudioChunk>, MultichannelMuxHandle) {
+) -> Result<(Receiver<MultichannelAudioChunk>, MultichannelMuxHandle), Receiver<ProcessedAudioChunk>>
+{
     let (out_tx, out_rx) = crossbeam_channel::bounded::<MultichannelAudioChunk>(output_capacity);
     let stop = Arc::new(AtomicBool::new(false));
+    let worker_input = input_rx.clone();
     let spawned = std::thread::Builder::new()
         .name("audio-multichannel-mux".to_string())
         .spawn({
             let stop = stop.clone();
-            move || run_multichannel_mux(&input_rx, &out_tx, &is_transcribing, &stop, map)
+            move || run_multichannel_mux(&worker_input, &out_tx, &is_transcribing, &stop, map)
         });
-    let thread = match spawned {
-        Ok(thread) => Some(thread),
+    match spawned {
+        Ok(thread) => Ok((
+            out_rx,
+            MultichannelMuxHandle {
+                stop,
+                thread: Some(thread),
+            },
+        )),
         Err(error) => {
-            // The output's sender went with the closure: the provider sees a
-            // closed stream and ends.
             log::error!("Multichannel mux: failed to start the mux thread: {error}");
-            None
+            Err(input_rx)
         }
-    };
-    (out_rx, MultichannelMuxHandle { stop, thread })
+    }
 }
 
 fn run_multichannel_mux(
@@ -1067,13 +1091,21 @@ fn run_multichannel_mux(
             }
         }
         // Take everything already queued, so the lanes are aligned on what
-        // has arrived and not on the order it is read in.
+        // has arrived and not on the order it is read in. Emit ready aligned
+        // frames during large bursts before the per-lane cap discards audio.
+        let mut closed = false;
         while !stopped()
             && let Ok(chunk) = input_rx.try_recv()
         {
             ingest(&mut pump.mux, &chunk);
+            if (!out_tx.is_full() || pump.mux.max_buffered_frames() >= MAX_BUFFERED_FRAMES / 2)
+                && !pump.emit_aligned(&mut emit)
+            {
+                closed = true;
+                break;
+            }
         }
-        if !pump.pump(Instant::now(), &mut emit) {
+        if closed || !pump.pump(Instant::now(), &mut emit) {
             log::info!("Multichannel mux: stopped or output closed while emitting");
             break;
         }

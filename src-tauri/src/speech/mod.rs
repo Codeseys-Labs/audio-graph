@@ -5393,7 +5393,7 @@ fn moonshine_revision_meta(revision: &MoonshineSpanRevision) -> AsrRevisionMeta 
 }
 
 fn emit_provider_span_revision_payload(
-    payload: events::AsrSpanRevisionPayload,
+    mut payload: events::AsrSpanRevisionPayload,
     recovery_turn: Option<TurnEventInput>,
     initial_speaker: Option<InitialTurnSpeaker>,
     ctx: &TranscriptProcessingContext,
@@ -5421,6 +5421,10 @@ fn emit_provider_span_revision_payload(
         );
     }
 
+    // #703: normalize every immediate partial (Deepgram Nova, Flux
+    // EagerEndOfTurn, AssemblyAI, etc.) in `SourceOnly` before commit/publish,
+    // without calling `record` on non-final spans.
+    apply_source_attribution_to_partial(&ctx.source_attribution, &mut payload);
     ctx.commit_and_publish(payload, move |ctx, payload, recovered| {
         publish_accepted_partial(ctx, payload);
         if recovered && let Some(turn) = recovery_turn.clone() {
@@ -6578,48 +6582,58 @@ pub(crate) fn run_speech_processor(
             == crate::settings::AudioRoutingPolicy::SourceMappedMultichannel)
             .then(|| source_attribution::capture_source_kinds(&shared.capture_manager))
             .flatten();
-        match source_mapped_channel_map(
+        let processed_rx = match source_mapped_channel_map(
             config.audio_routing,
             "asr.deepgram",
             !crate::asr::deepgram::uses_flux_endpoint(&deepgram_config.model),
             lanes,
         ) {
             Ok(map) => {
-                log::info!(
-                    "Deepgram streaming: source-mapped multichannel ({} channels)",
-                    map.channel_count()
-                );
-                deepgram_config.channels = map.channel_count();
                 // The mux reads the speech queue the next session reads too,
                 // so it is stopped and joined (the handle's drop) before this
                 // session returns: after the session below has let go of the
                 // mux's output, and before a later start can find the old mux
                 // still taking audio off the queue.
-                let (audio, _mux) =
-                    crate::audio::multichannel_mux::spawn_source_mapped_multichannel_mux(
-                        processed_rx,
-                        is_transcribing.clone(),
-                        map.clone(),
-                    );
-                run_deepgram_session(
-                    DeepgramAudioInput::Multichannel { audio, map },
-                    is_transcribing,
-                    shared,
-                    config,
-                    deepgram_config,
-                    max_speakers,
-                );
-                return;
+                match crate::audio::multichannel_mux::spawn_source_mapped_multichannel_mux(
+                    processed_rx,
+                    is_transcribing.clone(),
+                    map.clone(),
+                ) {
+                    Ok((audio, _mux)) => {
+                        log::info!(
+                            "Deepgram streaming: source-mapped multichannel ({} channels)",
+                            map.channel_count()
+                        );
+                        deepgram_config.channels = map.channel_count();
+                        run_deepgram_session(
+                            DeepgramAudioInput::Multichannel { audio, map },
+                            is_transcribing,
+                            shared,
+                            config,
+                            deepgram_config,
+                            max_speakers,
+                        );
+                        return;
+                    }
+                    Err(returned_rx) => {
+                        log::warn!(
+                            "Deepgram streaming: failed to start multichannel mux thread; \
+                             falling back to mixed mono stream"
+                        );
+                        returned_rx
+                    }
+                }
             }
-            Err(SourceChannelRefusal::NotRequested) => {}
+            Err(SourceChannelRefusal::NotRequested) => processed_rx,
             Err(refusal) => {
                 // No source id is in a refusal's text.
                 log::warn!(
                     "Deepgram streaming: source-mapped multichannel was requested but is not \
                      used ({refusal}); sending the mixed mono stream"
                 );
+                processed_rx
             }
-        }
+        };
         run_deepgram_speech_processor(
             SpeechChannels {
                 // Mix all selected sources into one stream so Deepgram's single
@@ -9421,7 +9435,7 @@ fn run_deepgram_event_receiver_routed(
                             retained_at: std::time::Instant::now(),
                         },
                     );
-                    if let Some(mut payload) = asr_partial_payload(
+                    if let Some(payload) = asr_partial_payload(
                         "deepgram",
                         source_id,
                         text,
@@ -9438,12 +9452,6 @@ fn run_deepgram_event_receiver_routed(
                             ..AsrRevisionMeta::default()
                         },
                     ) {
-                        // #703: in `SourceOnly` the interim leaves with its
-                        // lane's attribution and no `deepgram-N`, as its final
-                        // will. Here, ahead of both ways an interim is
-                        // published: at once with its own SpeechFinal, and
-                        // grouped with the receipts.
-                        apply_source_attribution_to_partial(&ctx.source_attribution, &mut payload);
                         if let Some(pair) = paired_turn {
                             if emit_provider_span_revision_payload(
                                 payload,

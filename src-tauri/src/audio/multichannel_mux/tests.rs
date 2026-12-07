@@ -868,7 +868,8 @@ fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
     drop(tx);
 
     let (out, _mux) =
-        spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom());
+        spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom())
+            .expect("spawn mux");
     let chunks: Vec<_> = out.iter().collect();
     let mic: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(0)).collect();
     let zoom: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(1)).collect();
@@ -889,10 +890,11 @@ fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
 fn a_dropped_mux_handle_joins_the_mux_before_the_queue_is_read_again() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let is_transcribing = Arc::new(AtomicBool::new(true));
-    let (out, handle) =
-        spawn_source_mapped_multichannel_mux(rx.clone(), is_transcribing.clone(), mic_and_zoom());
     tx.send(chunk("mic", 0.5, 1_000)).unwrap();
     tx.send(chunk("zoom", 0.25, 2_000)).unwrap();
+    let (out, handle) =
+        spawn_source_mapped_multichannel_mux(rx.clone(), is_transcribing.clone(), mic_and_zoom())
+            .expect("spawn mux");
     let first = out.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first.channel(0), vec![0.5; FRAME]);
     assert_eq!(first.channel(1), vec![0.25; FRAME]);
@@ -914,7 +916,8 @@ fn a_dropped_mux_handle_joins_the_mux_before_the_queue_is_read_again() {
         2,
     )
     .unwrap();
-    let (next_out, _next) = spawn_source_mapped_multichannel_mux(rx, is_transcribing, next_map);
+    let (next_out, _next) =
+        spawn_source_mapped_multichannel_mux(rx, is_transcribing, next_map).expect("spawn mux");
     let first = next_out.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(first.channel(0), vec![0.75; FRAME]);
     assert_eq!(first.channel(1), vec![-0.25; FRAME]);
@@ -941,7 +944,8 @@ impl BlockedMux {
             tx.send(chunk("zoom", 0.25, index * 32)).unwrap();
         }
         let (out, handle) =
-            spawn_mux_with_output_capacity(rx.clone(), is_transcribing.clone(), mic_and_zoom(), 1);
+            spawn_mux_with_output_capacity(rx.clone(), is_transcribing.clone(), mic_and_zoom(), 1)
+                .expect("spawn mux");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !(rx.is_empty() && out.is_full()) {
             assert!(Instant::now() < deadline, "the mux never filled its output");
@@ -1126,4 +1130,27 @@ fn replay_simultaneous_mic_and_remote_stay_on_their_own_channels() {
     let stats = pump.mux.stats();
     assert_eq!(stats.rejected_unmapped_chunks, 0);
     assert_eq!(stats.lanes[usize::from(mic_channel)].skew_frames, 0);
+}
+
+#[test]
+fn large_queued_burst_emits_ready_frames_without_hitting_lane_cap() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let is_transcribing = Arc::new(AtomicBool::new(true));
+    // 94 pairs * 512 frames = 48,128 frames > MAX_BUFFERED_FRAMES (32,000).
+    // Emitting ready aligned frames while draining the burst preserves every
+    // frame instead of discarding the first ~16,128 frames per lane.
+    for index in 0..94u64 {
+        tx.send(chunk("mic", 0.5, index * 32)).unwrap();
+        tx.send(chunk("zoom", -0.25, index * 32)).unwrap();
+    }
+    drop(tx);
+
+    let (out, _mux) =
+        spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom())
+            .expect("spawn mux");
+    let chunks: Vec<_> = out.iter().collect();
+    let total_frames: usize = chunks.iter().map(|c| c.num_frames).sum();
+    assert_eq!(total_frames, 94 * FRAME);
+    assert!(chunks.iter().all(|c| c.discontinuities.is_empty()));
+    is_transcribing.store(false, Ordering::Relaxed);
 }
