@@ -10,6 +10,9 @@ members = [".", "crates/ipc-contract", "crates/provider-registry", "crates/decis
 default-members = ["."]
 resolver = "3"
 
+[workspace.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"] }
+
 [[bin]]
 name = "audio-graph"
 path = "src/main.rs"
@@ -67,9 +70,9 @@ cuda = ["gpu-cuda"]
 vulkan = ["gpu-vulkan"]
 metal = ["gpu-metal"]
 # Streaming speaker diarization (Sortformer ONNX via parakeet-rs).
-diarization = ["dep:parakeet-rs"]
+diarization = ["dep:parakeet-rs", "audio-graph-local-compute/onnx-runtime"]
 # Streaming ASR via sherpa-onnx (Zipformer transducer).
-# Optional to avoid ONNX Runtime linker conflicts with parakeet-rs.
+# Optional native shared libraries (see ADR-0058).
 sherpa-streaming = ["dep:sherpa-onnx"]
 # Moonshine Voice native C API streaming ASR. Off by default until the native
 # library packaging and cross-platform smokes are proven.
@@ -82,8 +85,8 @@ asr-moonshine = []
 live-audio-smoke = []
 # Unbounded speaker diarization via sherpa-onnx pyannote segmentation and
 # speaker embedding extraction, with Rust-native clustering. Uses sherpa's
-# ONNX Runtime, mutually exclusive with parakeet-rs `diarization`, and
-# composes with `sherpa-streaming`. ADR-0017.
+# shared ONNX Runtime, and composes with `diarization` and
+# `sherpa-streaming`. ADR-0017 as amended by ADR-0058.
 diarization-clustering = ["dep:sherpa-onnx", "dep:prost"]
 
 # Portable desktop shell E2E (seed audio-graph-f9e0, Wave 3): registers the
@@ -358,12 +361,12 @@ schemars = "1"
 
 # Streaming speaker diarization (Sortformer ONNX via parakeet-rs)
 parakeet-rs = { version = "0.3", features = [
-    "sortformer",
+    "sortformer", "cpu", "load-dynamic",
 ], default-features = false, optional = true }
 
 # Streaming ASR via sherpa-onnx (Zipformer transducer)
 # Pin the single-window segmentation behavior used by the diarization adapter.
-sherpa-onnx = { version = "=1.13.4", optional = true }
+sherpa-onnx = { version = "=1.13.4", default-features = false, features = ["shared"], optional = true }
 # Read only the ONNX model metadata to enforce the segmentation window contract.
 prost = { version = "0.14", optional = true }
 

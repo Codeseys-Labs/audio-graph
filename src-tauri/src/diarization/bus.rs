@@ -316,6 +316,9 @@ pub enum LaneOpenError {
     TransientBusy(audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode),
     #[error("{0}")]
     Permanent(&'static str),
+    #[cfg(feature = "diarization")]
+    #[error("{0}")]
+    RuntimeUnavailable(&'static audio_graph_local_compute::OnnxRuntimeError),
 }
 
 struct LaneSlot<L> {
@@ -396,6 +399,15 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
                 }
                 Err(LaneOpenError::Permanent(reason)) => {
                     log::warn!("Local diarization unavailable: {reason}");
+                    self.retry_at.remove(&chunk.source_id);
+                    None
+                }
+                #[cfg(feature = "diarization")]
+                Err(LaneOpenError::RuntimeUnavailable(error)) => {
+                    log::warn!(
+                        "Local diarization unavailable: {} (check ORT_DYLIB_PATH or installed library)",
+                        error.diagnostic()
+                    );
                     self.retry_at.remove(&chunk.source_id);
                     None
                 }

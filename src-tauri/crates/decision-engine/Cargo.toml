@@ -8,7 +8,7 @@ publish = false
 default = []
 laya = ["decision-laya"]
 d3 = ["decision-d3"]
-decision-laya = ["dep:ort", "dep:tokenizers", "dep:unicode-script"]
+decision-laya = ["dep:ort", "dep:tokenizers", "dep:unicode-script", "dep:audio-graph-local-compute", "audio-graph-local-compute/onnx-runtime"]
 # Decision 3.0 on candle (docs/designs/d3-native-runtime-2026-10-18.md). candle-core/candle-nn are the
 # versions pinned in Cargo.lock (mistralrs, which used to share them, was retired in #695).
 decision-d3 = ["audio-graph-gpu-apple?/candle", "audio-graph-gpu-pc/candle", "dep:candle-core", "dep:candle-nn", "dep:half", "dep:rayon", "dep:tokenizers"]
@@ -32,7 +32,8 @@ async-trait = "0.1"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
 tokio = { version = "1.50.0", features = ["rt"] }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-24"], optional = true }
+ort = { workspace = true, optional = true }
+audio-graph-local-compute = { path = "../local-compute", optional = true }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
 unicode-script = { version = "0.5", optional = true }
 candle-core = { version = "=0.10.2", optional = true }
