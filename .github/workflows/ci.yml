@@ -196,9 +196,9 @@ jobs:
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"linux",   runner:$linux},
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"macos",   runner:$macos},
               {profile:"sherpa-streaming",       features:"cloud,sherpa-streaming",       test_filter:"sherpa_streaming",   os:"windows", runner:$windows},
-              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"linux", runner:$linux},
-              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"macos", runner:$macos},
-              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"windows", runner:$windows},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya,sherpa-streaming", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"linux", runner:$linux},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya,sherpa-streaming", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"macos", runner:$macos},
+              {profile:"shared-onnx", features:"cloud,diarization,diarization-clustering,decision-laya,sherpa-streaming", test_filter:"shared_onnx_runtime_adopts_sherpa_image", os:"windows", runner:$windows},
               {profile:"embed-onnx", features:"cloud,embed-onnx", test_filter:"embeddings", os:"linux", runner:$linux},
               {profile:"embed-onnx", features:"cloud,embed-onnx", test_filter:"embeddings", os:"macos", runner:$macos},
               {profile:"embed-onnx", features:"cloud,embed-onnx", test_filter:"embeddings", os:"windows", runner:$windows},
@@ -351,14 +351,14 @@ jobs:
           # by Vite), Rust files imported directly by Vitest via `?raw`, and the
           # contract crates generating `src/generated/*`.
           frontend_re='^(src/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|[^/]+\.ts$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
-          rust_re='^(src-tauri/|scripts/(check-zbus6-features|check-credential-error-types|real-folder-fingerprint)\.py$)'
+          rust_re='^(src-tauri/|\.cargo/config\.toml$|scripts/(check-zbus6-features|check-credential-error-types|real-folder-fingerprint)\.py$)'
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           # Kit tests read only 4 frontend files plus Rust backend sources and
           # the runtime diagnostic contract crate (#740).
           kit_re='^(docs/ops/real-session-runbook\.md$|scripts/(run-kit-tests\.mjs|real-folder-fingerprint\.py|real-session-.*\.test\.mjs|test-notes-fixture\.py|notes-fixture.*|fixtures/real-session-.*)|src/(App\.tsx|components/(LiveTranscript|SpeakerIdentityPanel)\.tsx|i18n/locales/en\.json)$|src-tauri/src/|src-tauri/crates/ipc-contract/src/runtime_diagnostic\.rs$|package\.json$|bun\.lock$)'
           cargo_manifest_re='^src-tauri/(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$'
           default_tauri_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs|tauri\.conf\.json$|windows-app-manifest\.xml$|src/(main\.rs|lib\.rs|asr/whisper\.rs|llm/(engine|streaming)\.rs))|\.github/workflows/ci\.yml)$'
-          opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.github/workflows/ci\.yml)$'
+          opt_fail_safe_re='^(src-tauri/(Cargo\.(toml|lock)|build\.rs)|\.cargo/config\.toml|\.github/workflows/ci\.yml)$'
 
           declare -A opt_pattern=(
             [asr-moonshine]='^src-tauri/src/asr/moonshine\.rs$'
@@ -617,7 +617,22 @@ jobs:
         working-directory: audio-graph/src-tauri
         # Hard gate: the full default-feature tree (incl. local-ml) is
         # clippy-clean, verified on Linux. Keep it that way.
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Clippy (workspace crates with all features)
+        working-directory: audio-graph/src-tauri
+        run: >-
+          cargo clippy --locked --workspace --exclude audio-graph
+          --exclude audio-graph-decision-engine --exclude audio-graph-gpu-pc
+          --all-targets --all-features -- -D warnings
+
+      - name: Clippy (decision-engine and gpu-pc)
+        working-directory: audio-graph/src-tauri
+        # CUDA and Vulkan native builds require their SDKs on the runner.
+        run: >-
+          cargo clippy --locked -p audio-graph-decision-engine -p audio-graph-gpu-pc
+          --all-targets --features decision-laya,decision-d3,decision-clef,gpu-directml,gpu-coreml,gpu-metal,whisper,llama
+          -- -D warnings
 
       # NOTE (#236 cross-target coverage): the Windows `#[cfg]` fixture gate
       # lives in the `rust-windows` job below (native MSVC clippy), NOT here.
@@ -1078,22 +1093,13 @@ jobs:
           echo "SHERPA_ONNX_LIB_DIR=$dir" >> "$GITHUB_ENV"
           echo "AG_TEST_ORT_LIBRARY=$dir/$lib" >> "$GITHUB_ENV"
 
-      - name: Test shared ONNX Runtime initialization (Unix)
-        if: matrix.profile == 'shared-onnx' && matrix.os != 'windows'
+      - name: Test shared ONNX Runtime search and initialization
+        if: matrix.profile == 'shared-onnx'
         working-directory: audio-graph/src-tauri
-        shell: bash
-        run: |
-          ORT_DYLIB_PATH="$AG_TEST_ORT_LIBRARY" cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
-
-      - name: Test shared ONNX Runtime initialization (Windows)
-        if: matrix.profile == 'shared-onnx' && matrix.os == 'windows'
-        working-directory: audio-graph/src-tauri
-        shell: pwsh
         env:
-          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: "1"
-        run: |
-          $env:ORT_DYLIB_PATH = $env:AG_TEST_ORT_LIBRARY
-          cargo test --locked -p audio-graph-local-compute --features onnx-runtime --test onnx_runtime
+          AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
+          ORT_DYLIB_PATH: ${{ env.AG_TEST_ORT_LIBRARY }}
+        run: cargo test --locked -p audio-graph-local-compute --features onnx-runtime --lib --test onnx_runtime -- --include-ignored
 
       - name: Cargo check (${{ matrix.profile }}, Linux)
         if: matrix.os == 'linux'
@@ -1105,6 +1111,19 @@ jobs:
         if: matrix.os != 'linux'
         working-directory: audio-graph/src-tauri
         run: cargo check --locked --no-default-features --features "${{ matrix.features }}"
+
+      - name: Check sherpa build refuses missing provisioning
+        if: matrix.profile == 'shared-onnx' && matrix.os == 'linux'
+        working-directory: audio-graph/src-tauri
+        run: |
+          unset SHERPA_ONNX_LIB_DIR SHERPA_ONNX_ARCHIVE_DIR
+          if cargo check --locked --no-default-features --features "${{ matrix.features }}" >"$RUNNER_TEMP/sherpa-check.log" 2>&1; then
+            echo "::error::unprovisioned sherpa build succeeded"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/sherpa-check.log"
+          grep -Fq 'README.md#optional-onnx-engines' "$RUNNER_TEMP/sherpa-check.log"
+          if grep -Fq 'Downloading sherpa-onnx libs' "$RUNNER_TEMP/sherpa-check.log"; then exit 1; fi
 
       - name: Stage verified native DLLs beside Windows test executables
         if: matrix.os == 'windows' && (matrix.profile == 'shared-onnx' || matrix.profile == 'diarization-clustering' || matrix.profile == 'sherpa-streaming')

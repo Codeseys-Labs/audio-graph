@@ -42,7 +42,11 @@ arm64/x64. The same release supplies the older C API 24 required by
 `LocalComputeRuntime::onnx()` adopts the existing native image if linked
 sherpa already caused the OS to map it. Otherwise it resolves an explicit
 `ORT_DYLIB_PATH`, the executable's directory or absolute entries of the
-platform library search environment. `ORT_DYLIB_PATH` must be absolute: a
+platform library search environment. An explicit override is authoritative.
+During implicit discovery, validate each existing file in order and take
+the first compatible image. On Linux and macOS, finally try the bare
+library name through the system loader. If every candidate fails, report
+the number tried and the first validation failure. `ORT_DYLIB_PATH` must be absolute: a
 relative value is refused, because it would be resolved against the working
 directory, and an empty value counts as unset. It commits the Rust ORT
 environment with telemetry disabled, once per process, caching success or a
@@ -67,9 +71,7 @@ which can deadlock on a failed dynamic-library initialization.
   A typed missing-library error is available for lazy Rust-only consumers,
   not for failures in the OS executable loader. Laya reports it to the
   frontend; diarization lanes and the clustering readiness probe write it
-  to the log. Showing it in the UI for those, and a library search that
-  continues past an incompatible copy (an old `onnxruntime.dll` in
-  `System32` is found first on Windows), are tracked in #799.
+  to the log. Showing these failures in the UI is tracked in #799.
 - **Negative:** Runtime provisioning, signing, accelerator library profiles,
   and clean-machine distribution remain #324; no app-side downloader is
   introduced and these feature builds remain opt-in.

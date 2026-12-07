@@ -5,10 +5,8 @@ use audio_graph_local_compute::LocalComputeRuntime;
 
 // Run in separate test processes; the initialization result is process-lifetime.
 #[test]
+#[ignore = "requires a provisioned ONNX Runtime; CI runs this with --include-ignored"]
 fn runtime_is_shared_by_two_callers() {
-    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
-        return;
-    }
     let first = LocalComputeRuntime::onnx().unwrap();
     let second = std::thread::spawn(|| LocalComputeRuntime::onnx().unwrap())
         .join()
