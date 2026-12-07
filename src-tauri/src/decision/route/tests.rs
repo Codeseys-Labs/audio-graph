@@ -310,6 +310,8 @@ fn local_http_routes_cannot_construct_non_loopback_or_cloud_relays() {
             for (model, allowed) in [
                 ("jev", true),
                 ("cloud-embed:latest", true),
+                ("localhost:5000/library/my-cloud", true),
+                ("localhost:5000/library/my-cloud:120B-Cloud", false),
                 ("jev:cloud", false),
                 ("jev:cloud-preview", false),
                 ("gpt-oss:120b-cloud", false),

@@ -460,7 +460,8 @@ pub(crate) fn names_a_cloud_model(model_id: &str) -> bool {
     model_id.contains(":cloud")
         || model_id
             .rsplit_once(':')
-            .is_some_and(|(_, tag)| tag.ends_with("-cloud"))
+            // A slash after the last colon puts that colon in the registry prefix.
+            .is_some_and(|(_, tag)| tag.ends_with("-cloud") && !tag.contains('/'))
 }
 
 impl AsrProvider {
