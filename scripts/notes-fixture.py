@@ -168,10 +168,20 @@ def is_final_event(event):
     return bool(event.get("is_final") or event.get("end_of_turn") or event.get("stability") == "final")
 
 
+def run_data_root(run):
+    """The run's data root: <run>/profile/data when present, else legacy <run>/data; refused if both exist."""
+    profile_data = run / "profile" / "data"
+    legacy_data = run / "data"
+    has_profile = profile_data.exists() or profile_data.is_symlink()
+    has_legacy = legacy_data.exists() or legacy_data.is_symlink()
+    require(not (has_profile and has_legacy), "ambiguous_run_data_root")
+    return profile_data if has_profile else legacy_data
+
+
 def read_events(run, state):
     sid = state["sessionId"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid), "invalid_session_identity")
-    stream = run / "data" / "transcripts" / (sid + ".events.jsonl")
+    stream = run_data_root(run) / "transcripts" / (sid + ".events.jsonl")
     latest = {}
     with stream.open("rb") as f:
         for seq, line in enumerate(f, 1):
@@ -188,10 +198,11 @@ def read_events(run, state):
 
 def live_launch_logs(run, log):
     """The log files the live launch may have left: only those in the run's own data root."""
-    folder = run / "data" / "logs"
+    data_root = run_data_root(run)
+    folder = data_root / "logs"
     require(folder.is_dir(), "no_run_logs_folder")
-    # Neither the folder nor a log in it may be a link that leads somewhere else.
-    require(folder.resolve() == run.resolve() / "data" / "logs", "log_outside_run_data_root")
+    # Neither the profile/data root nor the logs folder nor a log in it may link elsewhere.
+    require(folder.resolve() == run.resolve() / data_root.relative_to(run) / "logs", "log_outside_run_data_root")
     folder = folder.resolve()
     # A run archives one log, the live launch's. More means another copy used this
     # A second archive made in the same second carries a counter suffix.
@@ -254,7 +265,8 @@ def inspect_saved(run, log=None, read_only=False, out=None):
     state = json.loads((run / "private" / "state.json").read_text(encoding="utf-8"))
     sid = state["sessionId"]
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid), "invalid_session_identity")
-    stream = run / "data" / "transcripts" / (sid + ".events.jsonl")
+    data_root = run_data_root(run)
+    stream = data_root / "transcripts" / (sid + ".events.jsonl")
     latest = {}
     first_finals = {}
     with stream.open("rb") as f:
@@ -268,7 +280,7 @@ def inspect_saved(run, log=None, read_only=False, out=None):
             if is_final_event(event):
                 first_finals.setdefault(span, event["start_time"])
     starts = list(first_finals.values())
-    flat = run / "data" / "transcripts" / (sid + ".jsonl")
+    flat = data_root / "transcripts" / (sid + ".jsonl")
     with flat.open("rb") as f:
         flat_rows = sum(bool(line.strip()) for line in f)
     expected = json.loads((run / "evidence" / "log-live.json").read_text(encoding="utf-8"))
@@ -465,7 +477,7 @@ def main():
     parser.add_argument("mode", choices=("schedule", "build", "verify", "coverage", "instrument", "inspect"))
     parser.add_argument("--kit", type=Path)
     parser.add_argument("--run", type=Path)
-    parser.add_argument("--log", type=Path, help="inspect: the live launch's log, which must be in the run's data/logs folder (default: found there)")
+    parser.add_argument("--log", type=Path, help="inspect: the live launch's log, which must be in the run's profile/data/logs (or legacy data/logs) folder (default: found there)")
     parser.add_argument("--read-only", action="store_true",
         help="coverage: compare retained counts without writing evidence; inspect: write nothing anywhere, print the counts only; refused with --out")
     parser.add_argument("--out", type=Path,

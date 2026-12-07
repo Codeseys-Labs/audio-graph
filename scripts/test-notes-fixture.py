@@ -217,10 +217,11 @@ RELAUNCH_LOG = [log_line("synthetic heartbeat")]
 COUNTS = {"flat_rows": 2, "canonical_spans": 2, "first_final_spans": 2, "first_final_arrival_backward_starts": 1}
 
 
-def saved_run(tmp, logs=None, scan=LIVE_SCAN):
+def saved_run(tmp, logs=None, scan=LIVE_SCAN, layout="profile"):
     """A retained run folder as `inspect` reads it, with synthetic content."""
     run = Path(tmp) / "run"
-    transcripts = run / "data" / "transcripts"
+    data_root = run / "profile" / "data" if layout == "profile" else run / "data"
+    transcripts = data_root / "transcripts"
     for directory in (transcripts, run / "private", run / "evidence"):
         directory.mkdir(parents=True)
     (run / "private" / "state.json").write_text(json.dumps({"sessionId": "fixture"}), encoding="utf-8")
@@ -234,9 +235,9 @@ def saved_run(tmp, logs=None, scan=LIVE_SCAN):
     # The relaunch archives the live launch's log and starts a new one.
     logs = {"audio-graph-20260101-000000.log": LIVE_LOG, "audio-graph.log": RELAUNCH_LOG} if logs is None else logs
     if logs is not False:
-        (run / "data" / "logs").mkdir()
+        (data_root / "logs").mkdir()
         for name, lines in logs.items():
-            (run / "data" / "logs" / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            (data_root / "logs" / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return run
 
 
@@ -327,12 +328,12 @@ class InspectTests(unittest.TestCase):
     def test_only_a_log_in_the_run_data_root_is_read(self):
         with TemporaryDirectory() as tmp:
             run = saved_run(tmp)
-            archived = run / "data" / "logs" / "audio-graph-20260101-000000.log"
+            archived = run / "profile" / "data" / "logs" / "audio-graph-20260101-000000.log"
             self.assertEqual(fixture.inspect_saved(run, archived, read_only=True), COUNTS)
             with self.assertRaisesRegex(ValueError, "^live_log_identity_mismatch$"):
-                fixture.inspect_saved(run, run / "data" / "logs" / "audio-graph.log", read_only=True)
+                fixture.inspect_saved(run, run / "profile" / "data" / "logs" / "audio-graph.log", read_only=True)
             # The same bytes outside the run's own logs folder are refused unread.
-            for elsewhere in (Path(tmp) / "audio-graph.log", run / "data" / "audio-graph.log"):
+            for elsewhere in (Path(tmp) / "audio-graph.log", run / "profile" / "data" / "audio-graph.log"):
                 elsewhere.write_bytes(archived.read_bytes())
                 with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
                     fixture.inspect_saved(run, elsewhere, read_only=True)
@@ -345,7 +346,7 @@ class InspectTests(unittest.TestCase):
             outside_log.write_text("\n".join(LIVE_LOG) + "\n", encoding="utf-8")
             # The only log that matches the live scan is the one outside.
             run = saved_run(tmp, {"audio-graph.log": RELAUNCH_LOG})
-            link_file(outside_log, run / "data" / "logs" / "audio-graph-20260101-000000.log")
+            link_file(outside_log, run / "profile" / "data" / "logs" / "audio-graph-20260101-000000.log")
             with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
                 fixture.inspect_saved(run, read_only=True)
 
@@ -355,7 +356,7 @@ class InspectTests(unittest.TestCase):
             elsewhere.mkdir()
             (elsewhere / "audio-graph.log").write_text("\n".join(LIVE_LOG) + "\n", encoding="utf-8")
             run = saved_run(tmp, False)
-            link_folder(elsewhere, run / "data" / "logs")
+            link_folder(elsewhere, run / "profile" / "data" / "logs")
             with self.assertRaisesRegex(ValueError, "^log_outside_run_data_root$"):
                 fixture.inspect_saved(run, read_only=True)
 
@@ -400,11 +401,11 @@ class InspectTests(unittest.TestCase):
     def test_a_named_log_that_is_not_a_file_has_a_closed_reason(self):
         with TemporaryDirectory() as tmp:
             run = saved_run(tmp)
-            (run / "data" / "logs" / "audio-graph-folder").mkdir()
+            (run / "profile" / "data" / "logs" / "audio-graph-folder").mkdir()
             for name in ("audio-graph-missing.log", "audio-graph-folder"):
                 with self.subTest(name=name):
                     done = subprocess.run([sys.executable, "-B", str(SCRIPT), "inspect", "--run", str(run), "--read-only",
-                                           "--log", str(run / "data" / "logs" / name)], capture_output=True, text=True, timeout=60)
+                                           "--log", str(run / "profile" / "data" / "logs" / name)], capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 1)
                     self.assertEqual(json.loads(done.stdout), {"ok": False, "reason": "no_run_log_file"})
 
@@ -441,6 +442,32 @@ class InspectTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 1)
             self.assertEqual(json.loads(done.stdout), {"ok": False, "reason": reason})
+
+    def test_run_data_root_handles_profile_legacy_and_both(self):
+        # 1. Profile layout (<run>/profile/data)
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp, layout="profile")
+            self.assertEqual(fixture.run_data_root(run), run / "profile" / "data")
+            self.assertEqual(fixture.inspect_saved(run, read_only=True), COUNTS)
+            self.assertEqual(len(fixture.read_events(run, {"sessionId": "fixture"})), 2)
+        # 2. Legacy layout (<run>/data) from runs recorded before profile isolation
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp, layout="legacy")
+            self.assertEqual(fixture.run_data_root(run), run / "data")
+            self.assertEqual(fixture.inspect_saved(run, read_only=True), COUNTS)
+            self.assertEqual(len(fixture.read_events(run, {"sessionId": "fixture"})), 2)
+        # 3. Both present -> refused with closed code, writes nothing
+        with TemporaryDirectory() as tmp:
+            run = saved_run(tmp, layout="profile")
+            (run / "data").mkdir()
+            before = snapshot(run)
+            with self.assertRaisesRegex(ValueError, "^ambiguous_run_data_root$"):
+                fixture.run_data_root(run)
+            with self.assertRaisesRegex(ValueError, "^ambiguous_run_data_root$"):
+                fixture.inspect_saved(run)
+            with self.assertRaisesRegex(ValueError, "^ambiguous_run_data_root$"):
+                fixture.read_events(run, {"sessionId": "fixture"})
+            self.assertEqual(snapshot(run), before)
 
 
 if __name__ == "__main__":

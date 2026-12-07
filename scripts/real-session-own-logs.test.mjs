@@ -257,10 +257,9 @@ test("no kit script names the real logs folder", () => {
     for (const name of ["run.sh", "audio.py", "wdio.conf.ts", "session.e2e.ts", "logscan.ts", "summarize.ts"]) {
         assert.doesNotMatch(block(name), /audio-graph[\\/]+logs|[\\/]logs[\\/]+audio-graph|^LOG=/m, name);
     }
-    // What the run still reads beside the settings is names, sizes and times of the
-    // files directly in those two folders, which leaves their logs folder out.
-    assert.equal((runSh.match(/\$APPDATAU/g) ?? []).length, 2);
-    assert.match(runSh, /find "\$APPDATAU\/com\.rsac\.audiograph" "\$APPDATAU\/audio-graph" -maxdepth 1 -type f -printf '%f %s %T@\\n'/);
+    // Real per-user folder comparisons go through scripts/real-folder-fingerprint.py, never $APPDATAU.
+    assert.equal((runSh.match(/\$APPDATAU/g) ?? []).length, 0);
+    assert.match(runSh, /scripts\/real-folder-fingerprint\.py/);
 });
 
 // Git's own bash, which runs run.sh. A bare "bash" can be another system's.
@@ -355,7 +354,7 @@ test("the log's folder and name in the source are the ones the scan reads", () =
     assert.ok(logging.includes('format!("audio-graph-{stamp}.log")'));
     assert.ok(logging.includes('format!("audio-graph-{stamp}_{sequence:010}.log")'));
     // The inspection looks for the same names, archived ones included.
-    assert.match(text("./notes-fixture.py"), /folder = run \/ "data" \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
+    assert.match(text("./notes-fixture.py"), /data_root = run_data_root\(run\)\n\s+folder = data_root \/ "logs"\n[\s\S]*?folder\.glob\("audio-graph\*\.log"\)/);
 });
 
 // ── Holdback and Stop codes ────────────────────────────────────────────────
@@ -463,7 +462,7 @@ test("run.sh hands both times to the driver, empty when unset", (t) => {
     const runPhase = runSh.match(/^run_phase\(\) \{\n[\s\S]*?^\}\n/m)[0];
     const passed = (setup) => {
         const result = bash(`env() { printf '%s\\n' "$@"; }\ncygpath() { echo "\${!#}"; }\n` +
-            `RUNW=r DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
+            `RUNW=r PROFILEW=p DATAW=d APPW=a CHECKOUT=c AUDIO=u CAPTURE_MIN=1 NAME_AT_MIN=1 SAMPLE_S=1 PY=p KITW=k PLAYER_STOP=s ` +
             `FORCE_RECONNECT_AT_MIN=0 DRV=v\n${setup}\n${runPhase}run_phase live`, [], { EV: ev });
         assert.equal(result.status, 0, result.stderr);
         return readFileSync(join(ev, "wdio-live.log"), "utf8").split("\n").filter((l) => l.startsWith("RS_RELINK_"));

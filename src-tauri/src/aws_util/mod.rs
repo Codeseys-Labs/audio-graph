@@ -212,6 +212,7 @@ pub async fn build_aws_sdk_config(
     region: &str,
     source: AwsCredentialSource,
 ) -> Result<SdkConfig, AppError> {
+    refuse_machine_credentials(&source, crate::storage_roots::read_install_mode())?;
     let region = aws_config::Region::new(region.to_string());
     match source {
         AwsCredentialSource::DefaultChain => Ok(aws_config::defaults(BehaviorVersion::latest())
@@ -277,6 +278,19 @@ pub async fn build_aws_sdk_config(
                 .await)
         }
     }
+}
+
+/// The read-only install mode takes credentials through the app's own reader
+/// only. The default chain and a named profile let the SDK take them from the
+/// machine, so both are refused there before the SDK is asked for anything.
+fn refuse_machine_credentials(
+    source: &AwsCredentialSource,
+    read_install: bool,
+) -> Result<(), AppError> {
+    if read_install && source.reads_the_machine() {
+        return Err(crate::credentials::install_read::MACHINE_SOURCE_REFUSED.into());
+    }
+    Ok(())
 }
 
 /// Build an `SdkConfig` for a one-shot Settings probe using unsaved draft AWS
@@ -521,6 +535,27 @@ mod tests {
             yaml.push_str(&format!("aws_session_token: {}\n", tok));
         }
         fs::write(path, yaml).expect("write credentials.yaml");
+    }
+
+    #[test]
+    fn machine_credentials_are_refused_only_in_the_read_install_mode() {
+        let access_keys = AwsCredentialSource::AccessKeys {
+            access_key: String::new(),
+            secret_key: None,
+            session_token: None,
+        };
+        let profile = AwsCredentialSource::Profile {
+            name: "canary-profile".into(),
+        };
+        for source in [&AwsCredentialSource::DefaultChain, &profile] {
+            let error = refuse_machine_credentials(source, true).unwrap_err();
+            let wire = serde_json::to_value(&error).unwrap();
+            assert_eq!(wire["diagnostic"]["detail"]["code"], "store_unsupported");
+            assert!(!wire.to_string().contains("canary-profile"));
+            assert!(refuse_machine_credentials(source, false).is_ok());
+        }
+        assert!(refuse_machine_credentials(&access_keys, true).is_ok());
+        assert!(refuse_machine_credentials(&access_keys, false).is_ok());
     }
 
     #[test]

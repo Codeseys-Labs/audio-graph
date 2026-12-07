@@ -101,7 +101,7 @@ const browser = {
             if (found && button === "Save name") { names.set(found.id, panel.typed); panel.saves++; }
             return Boolean(found);
         }
-        if (source.includes("planned: ")) return { configured: true, route: "A → B" };
+        if (source.includes("planned: ")) return scenario.route ?? { configured: true, route: "A → B" };
         if (source.includes("controlIdle")) {
             return { liveState: app.stopClicks || app.startedAt === null ? "ready" : "live", mountedSegments: rows(), controlIdle: true };
         }
@@ -142,7 +142,7 @@ function it(_, body) { live = body; }
 function after(body) { cleanup = body; }
 `;
 const harnessRun = `
-shellReady = async () => {};
+shellReady = async () => scenario.probeSettled ?? true;
 probe = async () => ({ transcript: { segments: rows() } });
 nameSpeakers = async () => {};
 notesEvidence = async () => ({ complete: false });
@@ -189,16 +189,16 @@ function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = tr
     const dir = dirFor(t);
     mkdirSync(join(dir, "evidence"));
     mkdirSync(join(dir, "private"));
-    // The app's scheduler snapshot in the run's data root, as the Stop pass left it.
-    mkdirSync(join(dir, "data", "projections"), { recursive: true });
-    if (snapshot !== undefined) writeFileSync(join(dir, "data", "projections", "fixture.scheduler_queue.json"), snapshot);
+    // The app's scheduler snapshot in the run's profile data root, as the Stop pass left it.
+    mkdirSync(join(dir, "profile", "data", "projections"), { recursive: true });
+    if (snapshot !== undefined) writeFileSync(join(dir, "profile", "data", "projections", "fixture.scheduler_queue.json"), snapshot);
     writeFileSync(join(dir, "private", "endpoint.json"), JSON.stringify({ id: "fixture", specific }));
     // A count left behind by an earlier player.
     writeFileSync(join(dir, "private", "player-progress.json"), JSON.stringify({ frames: 999_999_999, playing_s: 1 }));
     const file = join(dir, "live.ts");
     writeFileSync(file, `${harness}\n${driver.replace(imports, "")}\n${harnessRun}`);
     const result = bun([file, JSON.stringify({ players, firstRowAfterMs, reconnectAccepted, ...extra })], {
-        RS_RUN: dir, RS_DATA: join(dir, "data"), RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
+        RS_RUN: dir, RS_PROFILE: join(dir, "profile"), RS_DATA: join(dir, "profile", "data"), RS_PHASE: "live", RS_APP: "app", RS_PYTHON: "python", RS_AUDIO_PY: "audio.py", RS_AUDIO: "audio",
         RS_PLAYER_STOP: join(dir, "private", "player-stop"), RS_CAPTURE_MIN: String(captureMin),
         RS_NAME_AT_MIN: "1.5", RS_SAMPLE_S: captureMin > 3 ? "20" : "15", RS_FORCE_RECONNECT_AT_MIN: String(forceAtMin),
     });
@@ -206,7 +206,7 @@ function runLive(t, { players = [healthy], firstRowAfterMs = 2000, specific = tr
     const all = (kind) => metrics.filter((row) => row.kind === kind);
     // run.sh's reducer and the summary, over the records the driver wrote.
     const summary = () => {
-        writeFileSync(join(dir, "evidence", "run.json"), JSON.stringify({ wdio_live: result.failure ? 1 : 0, wdio_relaunch: null }));
+        writeFileSync(join(dir, "evidence", "run.json"), JSON.stringify({ failure_reason: "none", wdio_live: result.failure ? 1 : 0, wdio_relaunch: null }));
         const reduced = spawnSync("bun", ["-e", runReducer, join(dir, "evidence")], { encoding: "utf8" });
         assert.equal(reduced.status, 0, reduced.stderr);
         const script = join(dir, "summarize.ts");
@@ -226,6 +226,47 @@ function failedBeforeStart(run, ended) {
     assert.equal(run.all("live").length + run.all("sample").length + run.all("done").length, 0);
     assert.equal(run.all("appClose")[0].captureStoppedBeforeClose, null);
 }
+
+test("an unconfigured provider route stops before the player starts with providers_not_ready", (t) => {
+    const run = runLive(t, { route: { configured: false } });
+    assert.equal(run.failure, "providers_not_ready");
+    assert.equal(run.spawns.length, 0);
+    assert.equal(run.startClicks, 0);
+    assert.equal(run.stopClicks, 0);
+    assert.deepEqual(conditions(run), ["providers_not_ready"]);
+    assert.equal(run.all("route")[0].configured, false);
+    assert.equal(run.all("sources").length, 0);
+    assert.equal(run.all("done").length, 0);
+    assert.equal(run.all("playerStop")[0].result, "none");
+    assert.equal(run.all("appClose")[0].captureStoppedBeforeClose, null);
+    const summary = run.summary();
+    assert.equal(summary.run.failure_reason, "providers_not_ready");
+    assert.equal(summary.run.live_failure, "providers_not_ready");
+    assert.equal(summary.run.startup_code, "none");
+    assert.equal(summary.checks.a.liveFailure, "providers_not_ready");
+    assert.equal(summary.checks.a.result, "not_testable");
+    assert.equal(summary.checks.b.result, "not_testable");
+    assert.equal(summary.checks.d.result, "not_testable");
+    assert.equal(summary.redactedStrings, 0);
+});
+
+test("a startup probe that never settles stops before the route is read, and is not a missing provider", (t) => {
+    // The chip would read "not configured" while the probe is still running.
+    const run = runLive(t, { probeSettled: false, route: { configured: false } });
+    assert.equal(run.failure, "provider_probe_timeout");
+    assert.equal(run.spawns.length, 0);
+    assert.equal(run.startClicks, 0);
+    assert.deepEqual(conditions(run), ["provider_probe_timeout"]);
+    assert.equal(run.all("route").length, 0);
+    assert.equal(run.all("sources").length, 0);
+    assert.equal(run.all("done").length, 0);
+    const summary = run.summary();
+    assert.equal(summary.run.failure_reason, "provider_probe_timeout");
+    assert.equal(summary.run.live_failure, "provider_probe_timeout");
+    assert.equal(summary.checks.a.liveFailure, "provider_probe_timeout");
+    assert.equal(summary.checks.a.result, "not_testable");
+    assert.equal(summary.redactedStrings, 0);
+});
 
 test("a player that never advances is restarted once, then fails before Start", (t) => {
     const run = runLive(t, { players: [{}] });
@@ -536,7 +577,7 @@ test("with one speaker at the reconnect and one more later, the ordinary naming 
 
 // The relaunch phase's own block, with its reads stubbed: only the wiring is under test.
 const relaunchRun = `
-shellReady = async () => {};
+shellReady = async () => true;
 probe = async () => ({});
 notesEvidence = async () => ({ complete: false });
 reviewLenses = async (_, onTranscript) => { if (onTranscript) await onTranscript(); };
