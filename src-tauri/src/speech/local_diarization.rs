@@ -1146,24 +1146,22 @@ mod tests {
         let tap = bus.tap.clone();
         let transcribing = bus.is_transcribing.clone();
         let (release, held) = std::sync::mpsc::channel();
-        let (failing, failed) = std::sync::mpsc::channel();
-        let (stopping, stopped) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         workers
             .spawn_thread("diarization-bus-fixture", move || {
                 let mut held = Some(held);
-                let mut stopping = Some(stopping);
+                let mut stop_tx = Some(stop_tx);
                 run_bus_consumer(&tap, &AtomicBool::new(false), &transcribing, |source| {
                     let (done, draining) = std::sync::mpsc::channel::<()>();
                     if source == "second" {
-                        failing.send(()).unwrap();
                         panic!("second source failed to initialize");
                     }
                     let held = held.take().unwrap();
-                    let stopping = stopping.take().unwrap();
+                    let stop_tx = stop_tx.take().unwrap();
                     ClusteringThreads::start(
                         move |stop| {
                             std::thread::Builder::new().spawn(move || {
-                                stopping.send(stop.clone()).unwrap();
+                                stop_tx.send(stop).unwrap();
                                 let _ = held.recv();
                                 drop(done);
                             })
@@ -1181,21 +1179,21 @@ mod tests {
             .unwrap();
         wait_until("bus admission", || bus.tap.active.load(Ordering::Acquire));
         bus.registry.dispatch(chunk("first", 0, 0.1));
-        let stop = stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stop = stop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         bus.registry.dispatch(chunk("second", 0, 0.2));
-        failed.recv_timeout(Duration::from_secs(5)).unwrap();
-        let joined =
-            crate::shared_runtime::block_on(workers.drain_session(Duration::from_millis(100)));
-        let fenced = generation.begin().is_err();
-        let signalled = stop.load(Ordering::Relaxed);
+        // The panic hook runs before unwinding. Wait until the lane destructor
+        // signals its worker, which stays alive until the test releases it.
+        wait_until("first lane to be stopped during unwind", || {
+            stop.load(Ordering::Relaxed)
+        });
+        assert!(!crate::shared_runtime::block_on(
+            workers.drain_session(Duration::from_millis(100))
+        ));
+        assert!(generation.begin().is_err());
         release.send(()).unwrap();
         assert!(crate::shared_runtime::block_on(
             workers.drain_session(Duration::from_secs(5))
         ));
-        assert!(
-            signalled && fenced && !joined,
-            "stop={signalled} fenced={fenced} joined={joined}"
-        );
         generation.begin().unwrap();
     }
 
