@@ -28,6 +28,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -567,13 +568,31 @@ fn metered_handing_off<T>(
     let before = requests_sent();
     let (result, observed) =
         crate::llm::http_diag::wire_attempts::observe_with(handoff.cloned(), call);
+    finish_metering(
+        template,
+        result,
+        observed,
+        requests_sent() > before,
+        handoff,
+        evidence,
+    )
+}
+
+fn finish_metering<T>(
+    template: &LlmReceiptTemplate,
+    result: Result<T, HttpFailure>,
+    observed: crate::llm::http_diag::wire_attempts::Observed,
+    counter_advanced: bool,
+    handoff: Option<&Arc<AttemptHandoff>>,
+    evidence: impl Fn(&T) -> (Option<String>, UsageReport),
+) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let single_attempt = observed.earlier.is_empty();
     for (diagnostic, usage) in observed.earlier {
         record_receipt(&template.sent(None, usage_from_wire(usage), diagnostic));
     }
     // The client's own counter still backs a single-attempt call, so a send
     // reported only there is never lost.
-    let sent = observed.final_sent || (single_attempt && requests_sent() > before);
+    let sent = observed.final_sent || (single_attempt && counter_advanced);
     let receipt = match &result {
         Ok(value) => {
             let (served_model, usage) = evidence(value);
@@ -768,6 +787,56 @@ const WORK_STARTED: u8 = 1;
 /// The work was abandoned before it began; it never will.
 const WORK_ABANDONED: u8 = 2;
 
+/// Settle whether work started before the caller stopped waiting, for both a
+/// blocking inference worker and an independently running HTTP task.
+#[derive(Clone)]
+struct WorkPermit {
+    cancel: CancellationToken,
+    state: Arc<AtomicU8>,
+}
+
+impl WorkPermit {
+    fn new(cancel: &CancellationToken) -> Self {
+        Self {
+            cancel: cancel.clone(),
+            state: Arc::new(AtomicU8::new(WORK_QUEUED)),
+        }
+    }
+
+    fn begin(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && self
+                .state
+                .compare_exchange(
+                    WORK_QUEUED,
+                    WORK_STARTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+    }
+
+    async fn wait<T>(
+        &self,
+        task: tokio::task::JoinHandle<Option<T>>,
+    ) -> Result<T, BlockingAbandoned> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                let started = self.state
+                    .compare_exchange(WORK_QUEUED, WORK_ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err_and(|now| now == WORK_STARTED);
+                Err(BlockingAbandoned::Cancelled { started })
+            }
+            joined = task => match joined {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => Err(BlockingAbandoned::Cancelled { started: false }),
+                Err(_) => Err(BlockingAbandoned::Panicked),
+            },
+        }
+    }
+}
+
 /// Run blocking work for an async caller.
 ///
 /// Inside a tokio runtime the work moves to the blocking pool and the caller
@@ -784,53 +853,48 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
     cancel: &CancellationToken,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BlockingAbandoned> {
-    use std::sync::atomic::{AtomicU8, Ordering};
-
     let not_started = BlockingAbandoned::Cancelled { started: false };
     if cancel.is_cancelled() {
         return Err(not_started);
     }
-    let state = Arc::new(AtomicU8::new(WORK_QUEUED));
-    let checked = cancel.clone();
-    let worker_state = state.clone();
-    let guarded = move || {
-        let begin = if checked.is_cancelled() {
-            WORK_ABANDONED
-        } else {
-            WORK_STARTED
-        };
-        // Whichever of the worker and the cancelling caller moves the state
-        // first decides it.
-        match worker_state.compare_exchange(WORK_QUEUED, begin, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) if begin == WORK_STARTED => Some(work()),
-            _ => None,
-        }
-    };
+    let permit = WorkPermit::new(cancel);
+    let worker = permit.clone();
+    let guarded = move || worker.begin().then(work);
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => permit.wait(handle.spawn_blocking(guarded)).await,
+        Err(_) => guarded().ok_or(not_started),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HttpCaller {
+    Executor,
+    Task,
+}
+
+/// Keep in-flight HTTP independent of caller cancellation. Only the synchronous
+/// executor waits on its OS thread. Tokio callers leave its blocking pool
+/// available for DNS while the HTTP task awaits the network.
+async fn run_http<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+    cancel: &CancellationToken,
+    work: impl FnOnce(HttpCaller) -> F + Send + 'static,
+) -> Result<T, BlockingAbandoned> {
+    let permit = WorkPermit::new(cancel);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            let task = handle.spawn_blocking(guarded);
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let started = state
-                        .compare_exchange(
-                            WORK_QUEUED,
-                            WORK_ABANDONED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_err_and(|now| now == WORK_STARTED);
-                    Err(BlockingAbandoned::Cancelled { started })
-                }
-                joined = task => match joined {
-                    Ok(Some(value)) => Ok(value),
-                    Ok(None) => Err(not_started),
-                    Err(_) => Err(BlockingAbandoned::Panicked),
-                },
-            }
+            let worker = permit.clone();
+            permit
+                .wait(handle.spawn(async move {
+                    if worker.begin() {
+                        Some(work(HttpCaller::Task).await)
+                    } else {
+                        None
+                    }
+                }))
+                .await
         }
-        Err(_) => guarded().ok_or(not_started),
+        Err(_) if permit.begin() => Ok(crate::shared_runtime::block_on(work(HttpCaller::Executor))),
+        Err(_) => Err(BlockingAbandoned::Cancelled { started: false }),
     }
 }
 
@@ -864,6 +928,36 @@ type MeteredWireCall = Result<
     ),
     BlockingAbandoned,
 >;
+
+async fn metered_http(
+    caller: HttpCaller,
+    template: &LlmReceiptTemplate,
+    handoff: &Arc<AttemptHandoff>,
+    call: impl Future<Output = Result<(String, u32, WireOutcome), HttpFailure>>,
+) -> (
+    Result<(String, u32, WireOutcome), HttpFailure>,
+    DataMovementReceipt,
+) {
+    let (result, observed) =
+        crate::llm::http_diag::wire_attempts::observe_async(handoff.clone(), call).await;
+    let result = match (result, caller) {
+        (Ok(result), _) => result,
+        (Err(payload), HttpCaller::Executor) => {
+            crate::llm::http_diag::wire_attempts::resume_unwind(observed, payload)
+        }
+        (Err(_), HttpCaller::Task) => Err(HttpFailure::new(Code::Internal, INFERENCE)),
+    };
+    // Each send and retry reports into this task's observation. A shared
+    // client's counter can advance for a concurrent call on the same client.
+    finish_metering(
+        template,
+        result,
+        observed,
+        false,
+        Some(handoff),
+        wire_evidence,
+    )
+}
 
 /// Finish a blocking call's result into the contract's shape. `handoff` is
 /// the one the call's worker metered its attempts through.
@@ -1616,25 +1710,18 @@ impl LlmProvider for OpenAiCompatLlm {
         let call_template = template.clone();
         let handoff = Arc::new(AttemptHandoff::default());
         let call_handoff = handoff.clone();
-        // The call runs on a blocking thread, which waits for the request on
-        // the shared runtime: a cancel stops the wait, not the request, as
-        // it always has, and the call's attempts are reported on that thread.
-        let outcome = run_blocking(&cancel, move || {
+        let outcome = run_http(&cancel, move |caller| async move {
             let client = client.unwrap_or_else(|| {
                 let (config, policy) = built.expect("a request target carries its config");
                 ApiClient::new(config).with_content_egress_policy(policy)
             });
-            metered_handing_off(
+            metered_http(
+                caller,
                 &call_template,
-                &|| client.requests_sent(),
-                Some(&call_handoff),
-                || {
-                    crate::shared_runtime::block_on(
-                        client.chat_completion_with_wire_outcome(tuples, form),
-                    )
-                },
-                wire_evidence,
+                &call_handoff,
+                client.chat_completion_with_wire_outcome(tuples, form),
             )
+            .await
         })
         .await;
         finish_blocking(&template, &request.auth, &handoff, outcome)
@@ -1824,30 +1911,25 @@ impl LlmProvider for OpenRouterLlm {
             HttpTarget::Admitted(_) => None,
         };
         let call_template = template.clone();
-        // The retry loop reads the token too: `run_blocking` stops waiting
+        // The retry loop reads the token too: `run_http` stops waiting
         // on a cancel, but only the loop can stop a retry being sent.
         let call_cancel = cancel.clone();
         let handoff = Arc::new(AttemptHandoff::default());
         let call_handoff = handoff.clone();
-        let outcome = run_blocking(&cancel, move || {
+        let outcome = run_http(&cancel, move |caller| async move {
             let client = client
                 .unwrap_or_else(|| {
                     let (config, policy) = built.expect("a request target carries its config");
                     OpenRouterClient::new(config).with_content_egress_policy(policy)
                 })
                 .with_cancel(call_cancel);
-            metered_handing_off(
+            metered_http(
+                caller,
                 &call_template,
-                &|| client.requests_sent(),
-                Some(&call_handoff),
-                // Waited for on this blocking thread, as in the adapter above.
-                || {
-                    crate::shared_runtime::block_on(
-                        client.chat_completion_diagnostic(tuples, &form, hint),
-                    )
-                },
-                wire_evidence,
+                &call_handoff,
+                client.chat_completion_diagnostic(tuples, &form, hint),
             )
+            .await
         })
         .await;
         finish_blocking(&template, &request.auth, &handoff, outcome)
@@ -2632,6 +2714,62 @@ mod tests {
     }
 
     // ----- receipts and usage ---------------------------------------------------
+
+    #[test]
+    fn http_completions_leave_the_blocking_slot_available_for_dns() {
+        const CHILD: &str = "AG_TEST_HTTP_COMPLETION_RUNTIME";
+        if std::env::var_os(CHILD).is_none() {
+            // Tauri's process-wide handle and the test client's proxy environment
+            // must stay private to this one-slot runtime.
+            let test = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.name().unwrap()])
+                .env(CHILD, "1")
+                .env("NO_PROXY", "localhost")
+                .env("no_proxy", "localhost")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        tauri::async_runtime::set(rt.handle().clone());
+        let result = rt.block_on(async {
+            let body = serde_json::json!({
+                "model": "fixture",
+                "choices": [{ "message": { "content": "fixture reply" }, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3 }
+            });
+            let endpoint = json_server(body.to_string())
+                .await
+                .replace("127.0.0.1", "localhost");
+            let api = api_request_adapter(&endpoint, AppPolicy::allow());
+            let router = openrouter_request_adapter(&endpoint, AppPolicy::allow());
+            for adapter in [&api as &dyn RoutedLlm, &router] {
+                let request = adapter
+                    .chat_request(&history(), "graph", LlmSamplingParams::default())
+                    .unwrap();
+                let completion = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    dispatch_completion(adapter, request, CancellationToken::new()),
+                )
+                .await?;
+                assert_eq!(completion.unwrap().text, "fixture reply");
+            }
+            Ok::<(), tokio::time::error::Elapsed>(())
+        });
+        rt.shutdown_background();
+        result.expect("hostname resolution must run with just one blocking slot");
+    }
 
     #[test]
     fn a_blocking_completion_reports_its_usage_and_cache_reads_on_its_receipt() {

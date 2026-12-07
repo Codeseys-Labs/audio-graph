@@ -255,10 +255,8 @@ pub(super) async fn send_admitted_with(
 /// as having reached the transport, and reporting it closes it, so the final
 /// attempt is classified by its own send and never by an earlier one's.
 ///
-/// Thread-local: an observed call's future is driven to completion on the
-/// thread that observes it ([`crate::shared_runtime::block_on`]), so its retry
-/// loop reports on that thread; only a call under [`observe`] records
-/// anything. A call awaited from async code is not observed.
+/// A scoped observation follows the call across async polls. Synchronous
+/// executor calls enter the same scope for the duration of their work.
 pub(crate) mod wire_attempts {
     use std::cell::RefCell;
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -277,8 +275,10 @@ pub(crate) mod wire_attempts {
         attempts: Vec<RetriedAttempt>,
         /// Whether the attempt under way has reached the transport.
         current_sent: bool,
-        /// The caller's side of a call run for it on another thread.
+        /// The caller's side of a call that can continue after cancellation.
         handoff: Option<Arc<AttemptHandoff>>,
+        /// Evidence a nested synchronous observer returned on its way out.
+        nested_unwind: Option<Observed>,
     }
 
     /// One observed call's earlier attempts, and whether its final attempt
@@ -288,9 +288,8 @@ pub(crate) mod wire_attempts {
         pub(crate) final_sent: bool,
     }
 
-    /// The one owner of each attempt's receipt, when a blocking call runs on
-    /// a worker thread for an async caller that may stop waiting (#773
-    /// review).
+    /// The one owner of each attempt's receipt when an async caller stops
+    /// waiting for a completion that is still running.
     ///
     /// The worker marks each attempt in flight from just before its send
     /// until the attempt closes (a retry, a followed redirect), and its final
@@ -359,52 +358,32 @@ pub(crate) mod wire_attempts {
         }
     }
 
+    tokio::task_local! {
+        static OBSERVED: RefCell<Observation>;
+    }
     thread_local! {
-        static OBSERVED: RefCell<Option<Observation>> = const { RefCell::new(None) };
         /// What an observed call that unwound had reported, kept for the
         /// unwind guard that records its receipts (#773 review).
         static UNWOUND: RefCell<Option<Observed>> = const { RefCell::new(None) };
     }
 
-    /// Stops observing however the call ends, an unwind included. A call
-    /// that unwinds never reaches the line in [`observe`] that hands its
-    /// attempts back, so they are set aside here before the outer state is
-    /// restored: a followed redirect sent before the unwind is not lost.
-    struct Observing(Option<Observation>);
-
-    impl Drop for Observing {
-        fn drop(&mut self) {
-            let inner =
-                OBSERVED.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.0.take()));
-            if std::thread::panicking()
-                && let Some(inner) = inner
-            {
-                UNWOUND.with(|slot| {
-                    let mut slot = slot.borrow_mut();
-                    match slot.as_mut() {
-                        // A nested call unwound first: this call's own
-                        // attempts were all sent before it.
-                        Some(nested) => {
-                            let mut earlier = inner.attempts;
-                            earlier.append(&mut nested.earlier);
-                            nested.earlier = earlier;
-                        }
-                        None => {
-                            *slot = Some(Observed {
-                                earlier: inner.attempts,
-                                final_sent: inner.current_sent,
-                            });
-                        }
-                    }
-                });
-            }
+    /// Return panic evidence to the enclosing observation, or to the
+    /// synchronous executor's unwind guard on this thread.
+    pub(crate) fn resume_unwind(report: Observed, payload: Box<dyn std::any::Any + Send>) -> ! {
+        let mut report = Some(report);
+        if OBSERVED
+            .try_with(|outer| outer.borrow_mut().nested_unwind = report.take())
+            .is_err()
+        {
+            UNWOUND.with(|slot| slot.replace(report));
         }
+        std::panic::resume_unwind(payload)
     }
 
-    /// Take what the last observed call that unwound on this thread had
-    /// reported, if one did since the last take.
     pub(crate) fn take_unwound() -> Option<Observed> {
-        UNWOUND.with(|slot| slot.borrow_mut().take())
+        OBSERVED
+            .try_with(|outer| outer.borrow_mut().nested_unwind.take())
+            .unwrap_or_else(|_| UNWOUND.with(RefCell::take))
     }
 
     /// Run `call`, collecting the attempts it reports. If `call` unwinds,
@@ -421,33 +400,60 @@ pub(crate) mod wire_attempts {
         call: impl FnOnce() -> T,
     ) -> (T, Observed) {
         // An earlier unwind that no guard consumed is not this call's.
-        UNWOUND.with(|slot| slot.borrow_mut().take());
+        let _ = take_unwound();
         let observation = Observation {
             handoff,
             ..Observation::default()
         };
-        let outer = OBSERVED.with(|slot| slot.borrow_mut().replace(observation));
-        let guard = Observing(outer);
-        let value = call();
-        let observation = OBSERVED
-            .with(|slot| slot.borrow_mut().replace(Observation::default()))
-            .unwrap_or_default();
-        drop(guard);
-        (
-            value,
-            Observed {
+        let (result, report) = OBSERVED.sync_scope(RefCell::new(observation), || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+            let report = observed(result.is_err());
+            (result, report)
+        });
+        match result {
+            Ok(value) => (value, report),
+            Err(payload) => resume_unwind(report, payload),
+        }
+    }
+
+    pub(crate) async fn observe_async<T>(
+        handoff: Arc<AttemptHandoff>,
+        call: impl Future<Output = T>,
+    ) -> (std::thread::Result<T>, Observed) {
+        use futures_util::FutureExt;
+        let observation = Observation {
+            handoff: Some(handoff),
+            ..Observation::default()
+        };
+        OBSERVED
+            .scope(RefCell::new(observation), async {
+                let value = std::panic::AssertUnwindSafe(call).catch_unwind().await;
+                let report = observed(value.is_err());
+                (value, report)
+            })
+            .await
+    }
+
+    fn observed(unwound: bool) -> Observed {
+        let mut observation = OBSERVED.with(|slot| slot.take());
+        if unwound && let Some(mut nested) = observation.nested_unwind {
+            observation.attempts.append(&mut nested.earlier);
+            return Observed {
                 earlier: observation.attempts,
-                final_sent: observation.current_sent,
-            },
-        )
+                final_sent: nested.final_sent,
+            };
+        }
+        // A panic after handoff to the transport gives us no response that
+        // could disprove movement, just like cancellation during a send.
+        let in_flight = unwound && observation.handoff.is_some_and(|h| h.state().in_flight);
+        Observed {
+            earlier: observation.attempts,
+            final_sent: observation.current_sent || in_flight,
+        }
     }
 
     fn with_observation(update: impl FnOnce(&mut Observation)) {
-        OBSERVED.with(|slot| {
-            if let Some(observation) = slot.borrow_mut().as_mut() {
-                update(observation);
-            }
-        });
+        let _ = OBSERVED.try_with(|slot| update(&mut slot.borrow_mut()));
     }
 
     /// The attempt under way is about to hand a request to the transport.
@@ -778,6 +784,39 @@ pub(crate) mod client_build {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interleaved_http_observers_own_their_attempts_and_nested_panics() {
+        use wire_attempts::{observe, observe_async, redirected, sent, take_unwound};
+
+        // This synchronous caller's pending unwind evidence must survive a
+        // task that later panics while being polled on the same OS thread.
+        let _ = std::panic::catch_unwind(|| {
+            observe(|| {
+                sent();
+                panic!("synchronous caller");
+            })
+        });
+        let both_started = tokio::sync::Barrier::new(2);
+        let ok = observe_async(Default::default(), async {
+            sent();
+            both_started.wait().await;
+        });
+        let failed = observe_async(Default::default(), async {
+            redirected();
+            both_started.wait().await;
+            observe(|| {
+                redirected();
+                panic!("nested call before its final send");
+            });
+        });
+        let ((ok, sent_report), (failed, failed_report)) = tokio::join!(ok, failed);
+        assert!(ok.is_ok() && sent_report.final_sent && sent_report.earlier.is_empty());
+        assert!(failed.is_err() && !failed_report.final_sent);
+        assert_eq!(failed_report.earlier.len(), 2);
+        let synchronous = take_unwound().expect("synchronous caller's own report");
+        assert!(synchronous.final_sent && synchronous.earlier.is_empty());
+    }
 
     #[test]
     fn a_401_is_a_credential_failure_only_for_a_credential_that_was_sent() {
