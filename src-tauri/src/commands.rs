@@ -5953,6 +5953,7 @@ fn approved_agent_projection_patch(
                     entity_type: "Question".to_string(),
                     description: Some(proposal.body.clone()),
                     evidence: evidence.clone(),
+                    speaker_origin: None,
                 }],
                 "live-assist-question-approval",
             )
@@ -5965,6 +5966,7 @@ fn approved_agent_projection_patch(
                 entity_type: "LiveAssistSuggestion".to_string(),
                 description: Some(proposal.body.clone()),
                 evidence,
+                speaker_origin: None,
             }],
             "live-assist-graph-suggestion-approval",
         ),
@@ -18283,6 +18285,7 @@ mod tests {
                 entity_type: "PrivateEntity".to_string(),
                 description: Some("Private graph description".to_string()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
             confidence: 0.86,
             provenance: crate::projections::ProjectionProvenance {
@@ -18902,6 +18905,7 @@ mod tests {
                 model_placement: None,
             },
             evidence: None,
+            speaker_origin: None,
         });
         graph
     }
@@ -18963,6 +18967,7 @@ mod tests {
                 basis,
                 provenance,
                 evidence: None,
+                speaker_origin: None,
             });
         state
     }
@@ -22315,6 +22320,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphNode {
                     id: "person:alicia".to_string(),
@@ -22322,6 +22328,7 @@ mod tests {
                     entity_type: "person".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphNode {
                     id: "project:audio-graph".to_string(),
@@ -22329,6 +22336,7 @@ mod tests {
                     entity_type: "project".to_string(),
                     description: None,
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 crate::projections::ProjectionOperation::UpsertGraphEdge {
                     id: "edge:alice:owns".to_string(),

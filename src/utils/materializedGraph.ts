@@ -1,4 +1,5 @@
 import type {
+  ClusterRef,
   GraphLink,
   GraphNode,
   GraphSnapshot,
@@ -132,6 +133,23 @@ export function fuzzyEntityNameMatch(a: string, b: string): boolean {
     lenA <= lenB ? [coreA, coreB, lenA, lenB] : [coreB, coreA, lenB, lenA];
   if (!longer.startsWith(shorter)) return false;
   return lenShorter / lenLonger >= FUZZY_ENTITY_NAME_MIN_PREFIX_RATIO;
+}
+
+/**
+ * True when two speaker origins (#735) are the same provider, timeline and
+ * speaker. Mirrors the `ClusterRef` equality the Rust backend's
+ * `MaterializedGraph::upsert_node` uses to find a tied node.
+ */
+export function sameSpeakerOrigin(
+  a: ClusterRef | null | undefined,
+  b: ClusterRef | null | undefined,
+): boolean {
+  if (a == null || b == null) return false;
+  return (
+    a.provider === b.provider &&
+    a.timeline_id === b.timeline_id &&
+    a.speaker_id === b.speaker_id
+  );
 }
 
 function isActiveMaterializedEdge(edge: MaterializedGraphEdge): boolean {

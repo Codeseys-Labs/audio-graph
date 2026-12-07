@@ -90,6 +90,8 @@ mod aec_vad_fixtures;
 #[cfg(test)]
 mod audio_signal_fixtures;
 #[cfg(test)]
+mod graph_speaker_origin_contract_tests;
+#[cfg(test)]
 mod note_speaker_reader_contract_tests;
 #[cfg(test)]
 mod note_speaker_resolver_timing;

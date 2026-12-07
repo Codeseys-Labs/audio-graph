@@ -2292,6 +2292,8 @@ export type ProjectionOperation =
       name: string;
       entity_type: string;
       description?: string | null;
+      /** The speaker this node stands for, set by trusted code (#735). */
+      speaker_origin?: ClusterRef | null;
     }
   | {
       type: "remove_graph_node";
@@ -2486,6 +2488,8 @@ export interface MaterializedGraphNode {
   updated_at_ms: number;
   basis: unknown;
   provenance: unknown;
+  /** The speaker this node stands for (#735); absent when untied. */
+  speaker_origin?: ClusterRef | null;
 }
 
 export interface MaterializedGraphEdge {

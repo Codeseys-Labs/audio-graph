@@ -908,6 +908,7 @@ mod tests {
                 entity_type: "topic".to_string(),
                 description: Some(format!("{} span basis", job.basis.span_revisions.len())),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         };
         ProjectionPatch {

@@ -215,6 +215,7 @@ impl ProjectionApplyCommand {
                             last_sequence: last,
                             node_count: candidate.graph.nodes.len(),
                             edge_count: candidate.graph.edges.len(),
+                            refused_tied_merges: 0,
                         },
                     };
                     Ok(ProjectionRuntimeApplyResult {

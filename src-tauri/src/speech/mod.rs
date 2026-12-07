@@ -4685,6 +4685,22 @@ fn run_projection_job(dispatch: ProjectionDispatchContext, job: ProjectionJob) {
                         }
                     }
                     tokens.finish(ProjectionJobOutcome::Accepted);
+                    if let crate::projections::MaterializedProjectionApplyOutcome::Graph {
+                        refused_tied_merges,
+                        ..
+                    } = result.outcome
+                    {
+                        log::info!(
+                            "{}",
+                            crate::llm::projection_job_log::graph_speaker_origins_line(
+                                &crate::llm::projection_job_log::GraphSpeakerOriginCounts {
+                                    tied: speakers.graph_origins_tied,
+                                    shared_label_untied: speakers.graph_shared_labels_untied,
+                                    tied_merges_refused: refused_tied_merges,
+                                }
+                            )
+                        );
+                    }
                     finish_projection_scheduler_job(
                         dispatch,
                         &job,
@@ -11847,6 +11863,7 @@ mod tests_status {
                     job.basis.span_revisions.len()
                 )),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
         };
         ProjectionPatch {

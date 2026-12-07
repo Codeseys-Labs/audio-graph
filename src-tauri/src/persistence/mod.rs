@@ -4706,6 +4706,7 @@ mod local_memory_repository_tests {
                 entity_type: "architecture_component".into(),
                 description: Some("Backend-owned local memory boundary".into()),
                 evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                speaker_origin: None,
             }],
             confidence: 0.88,
             provenance: crate::projections::ProjectionProvenance {
@@ -4858,6 +4859,7 @@ mod local_memory_repository_tests {
                     entity_type: "Person".into(),
                     description: Some("Launch owner".into()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "project-launch".into(),
@@ -4865,6 +4867,7 @@ mod local_memory_repository_tests {
                     entity_type: "Project".into(),
                     description: Some("Revised launch plan".into()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-owns".into(),
@@ -5578,6 +5581,7 @@ mod local_memory_repository_tests {
                     entity_type: "Person".into(),
                     description: Some("Confirmed the repository boundary".into()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphNode {
                     id: "task-restore".into(),
@@ -5585,6 +5589,7 @@ mod local_memory_repository_tests {
                     entity_type: "Task".into(),
                     description: Some("Verify restore after materialized artifact loss".into()),
                     evidence: crate::claim_evidence::EvidenceAnchor::default(),
+                    speaker_origin: None,
                 },
                 ProjectionOperation::UpsertGraphEdge {
                     id: "edge-alice-restore".into(),
