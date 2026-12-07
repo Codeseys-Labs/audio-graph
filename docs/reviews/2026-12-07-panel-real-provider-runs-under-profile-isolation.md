@@ -112,7 +112,8 @@ takes what every seat accepts and adds only what safety needs.
   route display, as before.
 - **Reading is safe to make read-only.** A canonical `config.yaml` that loads
   causes no write. The legacy `settings.json` import does write, so it is left
-  out. Every later save goes to the profile.
+  out. Every settings write is refused while the mode is on, so the profile
+  never holds a settings file and both launches of a run read the same one.
 
 ## The decision, as built
 
@@ -143,11 +144,17 @@ hook and the logger:
 **Settings.** When the profile has no `config.yaml` and the mode is on, the app
 reads the install's canonical `config.yaml`, under the desktop identifier, with
 the existing parser. It does not read the legacy `settings.json` and never
-writes to the install. Usage reporting is off in the copy it uses. Saving
-settings is refused while the mode is on.
+writes to the install. Inline secrets are dropped from the copy it uses and
+usage reporting is off in it. Every settings write is refused while the mode is
+on, with the closed code `storage_root/read_install_write_refused`: the save
+command, the usage-reporting switch, and the app's own writes at startup, which
+log the refusal and carry on with the settings in memory.
 
 **Commands.** While the mode is on, a command that takes an endpoint or a base
-URL from its caller does not fall back to a saved key.
+URL from its caller does not fall back to a saved key: the seven connection-test
+and catalog commands of that kind share one helper that refuses with
+`audience_not_allowed` before a key is loaded. A key typed in the same request
+still works.
 
 **The kit.** A fresh profile per run inside the run's folder; the data root and
 the logs move under it. The kit sets the profile and the switch, clears the
@@ -169,7 +176,9 @@ An offline test fails when the kit does not set a variable the build requires.
 The embedded WebDriver listens on the local machine without authentication.
 During a run any local process can invoke commands. With the refusals above it
 can start and stop sessions with the owner's providers; it cannot obtain a key
-or redirect one.
+or redirect one. It can still point the session's language-model requests at
+an endpoint of its own with a key of its own (`configure_api_endpoint`): that
+moves transcript text, not a key, and belongs to #774.
 
 ## What the orchestrator checked
 
@@ -185,8 +194,9 @@ or redirect one.
 - Neither `classify_endpoint_audience` nor `saved_credential_key_for_endpoint`
   has a call site under `src-tauri/src/`; the OpenRouter commands take a
   caller's `base_url` and only trim it.
-- The front end calls `save_settings_cmd` from the store, the Settings
-  controller and Express Setup.
+- The front end reaches `save_settings_cmd` from the Settings controller
+  (through the store) and from Express Setup, in both only on a Save click. A
+  session that opens neither never saves settings.
 
 Not checked by anyone, because no one may look: which keys on the test machine
 are in the keychain and which only in the legacy file. The smoke step answers

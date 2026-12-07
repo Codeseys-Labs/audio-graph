@@ -10,7 +10,7 @@
 use super::{
     ALLOWED_CREDENTIAL_KEYS, Code, CredentialBackend, CredentialMigrationState, CredentialSnapshot,
     CredentialStore, KeychainStore, LegacyCredentialError, OsKeychainStore, checked_file_path,
-    is_allowed_key, parse_yaml, read_yaml_bytes, set_field, validate_key,
+    parse_yaml, read_yaml_bytes, set_field, validate_key,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -59,15 +59,15 @@ impl<S: KeychainStore> CredentialBackend for InstallReadBackend<S> {
     }
 
     fn load(&self) -> Result<CredentialStore, LegacyCredentialError> {
+        // The marks come first: a deleted key is not even read.
+        let deleted = self.deleted_keys()?;
         let mut store = CredentialStore::default();
         for &key in ALLOWED_CREDENTIAL_KEYS {
+            if deleted.contains(key) {
+                continue;
+            }
             if let Some(value) = self.store.get_key(key)? {
                 set_field(&mut store, key, Some(value))?;
-            }
-        }
-        for key in self.deleted_keys()? {
-            if is_allowed_key(&key) {
-                set_field(&mut store, &key, None)?;
             }
         }
         Ok(store)
@@ -79,11 +79,10 @@ impl<S: KeychainStore> CredentialBackend for InstallReadBackend<S> {
 
     fn get(&self, key: &str) -> Result<Option<String>, LegacyCredentialError> {
         validate_key(key)?;
-        let value = self.store.get_key(key)?;
         if self.deleted_keys()?.contains(key) {
             return Ok(None);
         }
-        Ok(value)
+        self.store.get_key(key)
     }
 
     fn set(&self, _key: &str, _value: &str) -> Result<(), LegacyCredentialError> {
