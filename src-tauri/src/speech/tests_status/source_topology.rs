@@ -169,7 +169,12 @@ fn source_only_attributes_overlapping_mic_and_remote_to_their_sources_on_every_a
                     .find(|span| span.source_id.as_deref() == Some(source_id.as_str()))
                     .unwrap_or_else(|| panic!("{provider}: speaker span of {source_id}"));
                 assert_eq!(span.provider, text(speaker, "provider"));
-                assert_eq!(span.span_id, text(speaker, "span_id"), "{provider}");
+                // The lane's stretch, then the transcript it attributes.
+                assert_eq!(
+                    span.span_id,
+                    format!("{}:{}", text(speaker, "span_id_stretch"), event.span_id),
+                    "{provider}"
+                );
                 assert_eq!(span.timeline_id, source_id);
                 assert_eq!(span.speaker_id, event.speaker_id);
                 assert_eq!(span.speaker_label, event.speaker_label);
@@ -598,16 +603,68 @@ fn receive(
     attribution: SourceAttribution,
     provider_diarization: bool,
 ) {
+    receive_events(
+        app,
+        dir,
+        DeepgramSourceRouting::Multichannel(replay.map.clone()),
+        replay.events.iter().cloned(),
+        attribution,
+        provider_diarization,
+    );
+}
+
+/// Feeds `events` to a session's event receiver, then closes its channel.
+fn receive_events(
+    app: &AppState,
+    dir: &Path,
+    routing: DeepgramSourceRouting,
+    events: impl IntoIterator<Item = DeepgramEvent>,
+    attribution: SourceAttribution,
+    provider_diarization: bool,
+) {
     let mut shared = moonshine_shared_for_app(app, super::super::shared_test_app_handle());
     shared.source_attribution = attribution;
     let config = moonshine_speech_config(dir.to_path_buf());
-    let routing = DeepgramSourceRouting::Multichannel(replay.map.clone());
     let (tx, rx) = crossbeam_channel::unbounded();
-    for event in &replay.events {
-        tx.send(event.clone()).unwrap();
+    for event in events {
+        tx.send(event).unwrap();
     }
     drop(tx);
     run_deepgram_event_receiver_routed(rx, shared, config, routing, 0, provider_diarization);
+}
+
+/// A one-word Deepgram result on the provider's clock.
+fn result(
+    text: &str,
+    start: f64,
+    duration: f64,
+    is_final: bool,
+    speech_final: bool,
+    speaker: Option<u32>,
+) -> DeepgramEvent {
+    DeepgramEvent::Transcript {
+        text: text.into(),
+        confidence: 0.9,
+        is_final,
+        speech_final,
+        start,
+        duration,
+        words: vec![DeepgramWord {
+            word: text.into(),
+            punctuated_word: None,
+            start,
+            end: start + duration,
+            confidence: 0.9,
+            speaker,
+        }],
+    }
+}
+
+fn channel_scope(channel_index: u16, channel_count: u16) -> DeepgramEvent {
+    DeepgramEvent::ChannelScope {
+        channel_index,
+        channel_count,
+    }
 }
 
 fn assert_finals_reached_their_sources(
@@ -723,6 +780,24 @@ fn source_only_over_multichannel_attributes_each_channel_to_its_source() {
         let events = load_transcript_events(&app.current_session_id()).unwrap();
         let finals: Vec<_> = events.iter().filter(|event| event.is_final).collect();
         assert_finals_reached_their_sources(&replay, &finals);
+        // Zoom's interim came with a provider speaker on its words. It left
+        // with its lane's attribution, and kept its channel label.
+        let interim = events
+            .iter()
+            .find(|event| !event.is_final)
+            .expect("zoom's interim");
+        assert_eq!(
+            interim.speaker_id.as_deref(),
+            Some("source-topology:7a6f6f6d")
+        );
+        assert_eq!(
+            interim.speaker_label.as_deref(),
+            Some("Remote app audio [7a6f6f6d]")
+        );
+        assert_eq!(
+            interim.channel.as_deref(),
+            Some("ch1/2:app_process_derived")
+        );
 
         let timeline = app.speaker_timeline.lock().unwrap();
         assert_eq!(timeline.latest_spans.len(), 2);
@@ -747,8 +822,184 @@ fn source_only_over_multichannel_attributes_each_channel_to_its_source() {
         // The channel label, which names the provenance too, is kept.
         assert_eq!(mic.channel.as_deref(), Some("ch0/2:physical"));
         assert_eq!(zoom.channel.as_deref(), Some("ch1/2:app_process_derived"));
-        assert_eq!(mic.span_id, "source_topology:mic:400-1800");
-        assert_eq!(zoom.span_id, "source_topology:zoom:0-2000");
+        // The lane's stretch, then the one transcript the span attributes.
+        for (span, stretch) in [
+            (mic, "source_topology:mic:400-1800"),
+            (zoom, "source_topology:zoom:0-2000"),
+        ] {
+            let [asr_span_id] = span.basis_asr_span_ids.as_slice() else {
+                panic!("one transcript behind each span");
+            };
+            assert_eq!(span.span_id, format!("{stretch}:{asr_span_id}"));
+        }
         assert!(mic.start_time < zoom.end_time && zoom.start_time < mic.end_time);
+    });
+}
+
+// ── Review regressions ──────────────────────────────────────────────────
+
+/// CodeRabbit speech/mod.rs:9354. A Deepgram interim whose words carry a
+/// provider speaker is published two ways: grouped with the receipts, and at
+/// once when it carries its own SpeechFinal. In `SourceOnly` both leave with
+/// the lane's attribution, as the final does, and neither counts as a
+/// finalized stretch of speech.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn source_only_deepgram_interims_are_attributed_to_their_source_on_both_publish_paths() {
+    let events = || {
+        [
+            // Grouped: an ordinary interim.
+            result("hello", 0.0, 0.5, false, false, Some(0)),
+            // Immediate: an interim that is its own SpeechFinal.
+            result("hello there", 0.0, 1.0, false, true, Some(1)),
+            result("hello there friend", 0.0, 1.5, true, false, Some(0)),
+        ]
+    };
+    let mono = || DeepgramSourceRouting::Mono(Arc::new(RwLock::new(Some("mic".into()))));
+    let revisions = |app: &AppState| {
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.revision_number, event.is_final))
+                .collect::<Vec<_>>(),
+            [(1, false), (2, false), (3, true)]
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.span_id == events[0].span_id)
+        );
+        events
+    };
+
+    // Any other mode, as a control: the interims carry the provider's speaker.
+    with_session("deepgram-interim-provider", |app, dir| {
+        receive_events(
+            app,
+            dir,
+            mono(),
+            events(),
+            SourceAttribution::default(),
+            true,
+        );
+        let events = revisions(app);
+        assert_eq!(events[0].speaker_id.as_deref(), Some("deepgram-0"));
+        assert_eq!(events[1].speaker_id.as_deref(), Some("deepgram-1"));
+    });
+
+    with_session("deepgram-interim-source-only", |app, dir| {
+        let attribution = SourceAttribution::with_sources([("mic", Physical)]);
+        receive_events(app, dir, mono(), events(), attribution.clone(), false);
+
+        // Both interims and the final: the lane, and nothing of the provider.
+        for event in revisions(app) {
+            let path = event.raw_event_ref.as_deref().unwrap_or_default();
+            assert_eq!(
+                event.speaker_id.as_deref(),
+                Some("source-topology:6d6963"),
+                "{path}"
+            );
+            assert_eq!(
+                event.speaker_label.as_deref(),
+                Some("Local input [6d6963]"),
+                "{path}"
+            );
+            // A mono session has no channel label: the provenance stands there.
+            assert_eq!(event.channel.as_deref(), Some("physical"), "{path}");
+        }
+
+        // The interims finalized nothing. One speaker span, the final's.
+        let timeline = app.speaker_timeline.lock().unwrap();
+        assert_eq!(timeline.latest_spans.len(), 1);
+        assert_eq!(timeline.latest_spans[0].provider, SOURCE_TOPOLOGY_PROVIDER);
+        assert_eq!(
+            (
+                timeline.latest_spans[0].start_time,
+                timeline.latest_spans[0].end_time
+            ),
+            (0.0, 1.5)
+        );
+        drop(timeline);
+        // And one segment of speaking time, the final's 1.5 s: the next one
+        // recorded on the lane is its second.
+        let mut probe = TranscriptSegment {
+            id: "probe".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "probe".into(),
+            start_time: 2.0,
+            end_time: 2.5,
+            confidence: 0.9,
+        };
+        let speaker = attribution.attribute(&mut probe).unwrap();
+        let lane = attribution.record(&speaker, &probe).unwrap();
+        assert_eq!((lane.segment_count, lane.total_speaking_time), (2, 2.0));
+    });
+}
+
+/// CodeRabbit speech/mod.rs:9271 and :9657. An answer that names no channel
+/// of the session's map is dropped. Its times are not the session's either:
+/// had they moved the receiver's clock, the offset of the next connection
+/// would start after them, and everything transcribed from then on would be
+/// late by as much.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Tauri/Tao AppHandle construction must run on the macOS main thread"
+)]
+fn an_unmapped_deepgram_event_does_not_move_the_reconnect_offset() {
+    use crate::asr::deepgram::DeepgramTurnKind;
+
+    with_session("deepgram-unmapped-reconnect", |app, dir| {
+        let turn_ending_at = |end: f64| DeepgramEvent::Turn {
+            kind: DeepgramTurnKind::UtteranceEnd,
+            text: None,
+            start: None,
+            end: Some(end),
+            confidence: None,
+            turn_index: None,
+        };
+        let events = [
+            channel_scope(0, 2),
+            result("before", 0.0, 1.0, true, false, None),
+            // No channel at all, a result and then a turn event.
+            result("stray", 50.0, 10.0, true, false, None),
+            turn_ending_at(90.0),
+            // A channel of a stream of another width.
+            channel_scope(0, 3),
+            result("wide", 70.0, 5.0, true, false, None),
+            channel_scope(0, 3),
+            turn_ending_at(95.0),
+            // The replacement connection begins two seconds into the capture.
+            DeepgramEvent::Reconnected {
+                audio_frames: 32_000,
+            },
+            channel_scope(0, 2),
+            result("after", 0.5, 1.0, true, false, None),
+        ];
+        receive_events(
+            app,
+            dir,
+            DeepgramSourceRouting::Multichannel(two_channel_map()),
+            events,
+            SourceAttribution::default(),
+            false,
+        );
+
+        let events = load_transcript_events(&app.current_session_id()).unwrap();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_final)
+            .map(|event| (event.text.as_str(), event.start_time, event.end_time))
+            .collect();
+        // Half a second into a connection that began at 2 s: not at 60.5 s or
+        // 95.5 s, after the dropped events.
+        assert_eq!(finals, [("before", 0.0, 1.0), ("after", 2.5, 3.5)]);
+        assert!(events.iter().all(|event| event.source_id == "mic"));
     });
 }

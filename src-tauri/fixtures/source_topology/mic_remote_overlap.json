@@ -132,7 +132,7 @@
       "speaker_id": "source-topology:7a6f6f6d",
       "speaker_label": "Remote app audio [7a6f6f6d]",
       "channel": "app_process_derived",
-      "span_id": "source_topology:zoom:0-192"
+      "span_id_stretch": "source_topology:zoom:0-192"
     },
     {
       "source_id": "mic",
@@ -140,7 +140,7 @@
       "speaker_id": "source-topology:6d6963",
       "speaker_label": "Local input [6d6963]",
       "channel": "physical",
-      "span_id": "source_topology:mic:64-320"
+      "span_id_stretch": "source_topology:mic:64-320"
     }
   ]
 }

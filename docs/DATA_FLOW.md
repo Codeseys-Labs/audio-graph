@@ -404,7 +404,12 @@ source (`diarization/bus.rs`):
   shared transcript tail attributes each transcript from its `source_id` and
   that source's `AudioChannelProvenanceKind`, and emits a
   `provider: "source_topology"` span on a per-source timeline, with the span
-  id `source_topology:{source}:{start_ms}-{end_ms}`. A microphone is the local
+  id `source_topology:{source}:{start_ms}-{end_ms}:{asr_span_id}`: the
+  transcript's own ASR span id is part of it, so two transcripts of one source
+  that round to the same millisecond are two spans, and attributing the same
+  transcript again is the same span. A Deepgram interim carries the same lane
+  attribution in place of its `deepgram-N` speaker, but emits no span and
+  counts towards no speaking total. A microphone is the local
   input; app audio and meeting lanes are remote; a `Mixed` or `Unknown` source
   is labelled as mixed or unverified audio and never as one person.
 - **Admitted with ASR.** When a session will run lanes, `start_transcribe`

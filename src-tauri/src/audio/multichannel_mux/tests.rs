@@ -813,28 +813,38 @@ fn draining_flushes_every_lane_padded_to_the_longest() {
 fn the_pump_waits_once_for_a_missing_lane_and_flushes_a_quiet_remainder() {
     let mut pump = MuxPump::new(mic_and_zoom(), ms(80));
     let start = Instant::now();
-    let mut out = Vec::new();
+    let out = std::cell::RefCell::new(Vec::new());
     let mut emit = |chunk: MultichannelAudioChunk| {
-        out.push(chunk);
+        out.borrow_mut().push(chunk);
         true
+    };
+    let emitted = || {
+        out.borrow()
+            .iter()
+            .map(|chunk| chunk.num_frames)
+            .collect::<Vec<_>>()
     };
 
     pump.mux.ingest(&chunk("mic", 0.5, 0));
     assert!(pump.pump(start, &mut emit));
     pump.mux.ingest(&chunk("mic", 0.5, 32));
     assert!(pump.pump(start + ms(79), &mut emit));
+    // One millisecond short of the wait: zoom is still waited for, and
+    // nothing has left.
+    assert_eq!(emitted(), Vec::<usize>::new());
     pump.mux.ingest(&chunk_of("mic", 100, 0.5, Some(ms(64))));
     assert!(pump.pump(start + ms(80), &mut emit));
-    // Both full frames left; the 100-sample remainder stays for more audio.
+    // The wait is over at 80 ms, not before: both full frames left, and the
+    // 100-sample remainder stays for more audio.
+    assert_eq!(emitted(), vec![FRAME, FRAME]);
     assert!(pump.pump(start + ms(81), &mut emit));
+    assert_eq!(emitted(), vec![FRAME, FRAME]);
     assert!(pump.pump(start + ms(161), &mut emit));
 
-    assert_eq!(
-        out.iter().map(|chunk| chunk.num_frames).collect::<Vec<_>>(),
-        vec![FRAME, FRAME, 100]
-    );
+    assert_eq!(emitted(), vec![FRAME, FRAME, 100]);
     assert!(
-        out.iter()
+        out.borrow()
+            .iter()
             .all(|chunk| chunk.channel(1).iter().all(|sample| *sample == 0.0))
     );
 }
@@ -843,8 +853,11 @@ fn the_pump_waits_once_for_a_missing_lane_and_flushes_a_quiet_remainder() {
 fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let is_transcribing = Arc::new(AtomicBool::new(true));
-    let out = spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom());
 
+    // Everything is queued, and the input closed, before the mux starts. It
+    // then reads the whole bus in one pass and drains on the closed input: no
+    // pause of the test thread between two sends can outlast `FLUSH_AFTER`
+    // and put a timed flush's silence into the middle of the audio.
     for index in 0..4u64 {
         tx.send(chunk("zoom", 0.25, index * 32)).unwrap();
         tx.send(chunk("mic", -0.5, 9_000 + index * 32)).unwrap();
@@ -854,6 +867,8 @@ fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
         .unwrap();
     drop(tx);
 
+    let (out, _mux) =
+        spawn_source_mapped_multichannel_mux(rx, is_transcribing.clone(), mic_and_zoom());
     let chunks: Vec<_> = out.iter().collect();
     let mic: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(0)).collect();
     let zoom: Vec<f32> = chunks.iter().flat_map(|chunk| chunk.channel(1)).collect();
@@ -862,6 +877,153 @@ fn the_mux_thread_interleaves_the_bus_and_drains_when_it_closes() {
     assert_eq!(zoom[4 * FRAME..], vec![0.0; 100]);
     assert!(chunks.iter().all(|chunk| chunk.channels == 2));
     is_transcribing.store(false, Ordering::Relaxed);
+}
+
+/// CodeRabbit multichannel_mux.rs:948. A session's mux reads the speech queue
+/// the next session reads too, and `is_transcribing` is shared between them:
+/// it is still set here, as it is when a stop is followed at once by a start.
+/// The next session's sources are not in the old map, so the old mux would
+/// refuse their audio without a send and never learn that its output is gone.
+/// Dropping the handle, which the session does when it ends, is what stops it.
+#[test]
+fn a_dropped_mux_handle_joins_the_mux_before_the_queue_is_read_again() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let is_transcribing = Arc::new(AtomicBool::new(true));
+    let (out, handle) =
+        spawn_source_mapped_multichannel_mux(rx.clone(), is_transcribing.clone(), mic_and_zoom());
+    tx.send(chunk("mic", 0.5, 1_000)).unwrap();
+    tx.send(chunk("zoom", 0.25, 2_000)).unwrap();
+    let first = out.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first.channel(0), vec![0.5; FRAME]);
+    assert_eq!(first.channel(1), vec![0.25; FRAME]);
+
+    // The session ends: its provider stops reading, then the mux goes.
+    drop(out);
+    drop(handle);
+
+    // The join is over, so the old mux is not reading the queue: the next
+    // session's first audio stays where that session will find it.
+    tx.send(chunk("headset", 0.75, 0)).unwrap();
+    tx.send(chunk("teams", -0.25, 0)).unwrap();
+    assert_eq!(rx.len(), 2);
+    let next_map = ChannelMap::from_lanes(
+        [
+            SourceLane::per_source("teams", AppProcessDerived),
+            SourceLane::per_source("headset", Physical),
+        ],
+        2,
+    )
+    .unwrap();
+    let (next_out, _next) = spawn_source_mapped_multichannel_mux(rx, is_transcribing, next_map);
+    let first = next_out.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first.channel(0), vec![0.75; FRAME]);
+    assert_eq!(first.channel(1), vec![-0.25; FRAME]);
+}
+
+/// A mux whose one-chunk output is full, with a second frame it has no room
+/// for: the provider stopped reading and still holds its receiver. Three
+/// frames of both lanes are queued before the mux starts, so it reads them in
+/// one pass, emits the first and waits for room with the second.
+struct BlockedMux {
+    tx: crossbeam_channel::Sender<ProcessedAudioChunk>,
+    rx: Receiver<ProcessedAudioChunk>,
+    out: Receiver<MultichannelAudioChunk>,
+    handle: MultichannelMuxHandle,
+    is_transcribing: Arc<AtomicBool>,
+}
+
+impl BlockedMux {
+    fn start() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let is_transcribing = Arc::new(AtomicBool::new(true));
+        for index in 0..3u64 {
+            tx.send(chunk("mic", 0.5, index * 32)).unwrap();
+            tx.send(chunk("zoom", 0.25, index * 32)).unwrap();
+        }
+        let (out, handle) =
+            spawn_mux_with_output_capacity(rx.clone(), is_transcribing.clone(), mic_and_zoom(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(rx.is_empty() && out.is_full()) {
+            assert!(Instant::now() < deadline, "the mux never filled its output");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Several polls later the session is still running, so the mux is
+        // still there with the frame that did not fit: it is kept, not
+        // dropped for want of room.
+        std::thread::sleep(MUX_POLL * 3);
+        let blocked = Self {
+            tx,
+            rx,
+            out,
+            handle,
+            is_transcribing,
+        };
+        assert!(!blocked.finished());
+        assert_eq!(blocked.out.len(), 1);
+        // Audio that arrives while the mux waits for room stays on the queue.
+        blocked.tx.send(chunk("mic", 0.5, 96)).unwrap();
+        blocked
+    }
+
+    fn finished(&self) -> bool {
+        self.handle
+            .thread
+            .as_ref()
+            .expect("the mux thread started")
+            .is_finished()
+    }
+
+    /// The mux thread ends by itself, promptly, having taken nothing more off
+    /// the queue and with its queued output where it was.
+    fn assert_exits(&self, why: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.finished() {
+            assert!(Instant::now() < deadline, "{why}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            self.rx.len(),
+            1,
+            "nothing was taken off the queue after the stop"
+        );
+        assert_eq!(self.out.len(), 1);
+    }
+}
+
+/// CodeRabbit multichannel_mux.rs:950. The mux is waiting for room in a full
+/// output whose receiver is still held: a blocking send would never return.
+/// The session's stop reaches it all the same.
+#[test]
+fn a_mux_blocked_on_a_full_output_exits_when_its_session_stops_it() {
+    let blocked = BlockedMux::start();
+    blocked.handle.stop.store(true, Ordering::Release);
+    blocked.assert_exits("the mux kept waiting for room after its session stopped it");
+    // The handle's drop finds the thread already gone.
+    drop(blocked.handle);
+}
+
+/// The same full output, but the session keeps its handle: transcription is
+/// turned off instead.
+#[test]
+fn a_mux_blocked_on_a_full_output_exits_when_transcription_stops() {
+    let blocked = BlockedMux::start();
+    blocked.is_transcribing.store(false, Ordering::Relaxed);
+    blocked.assert_exits("the mux kept waiting for room with transcription off");
+}
+
+/// With the session still running a full output loses nothing: once the
+/// provider reads again every frame arrives, in order.
+#[test]
+fn a_mux_blocked_on_a_full_output_resumes_when_the_provider_reads_again() {
+    let blocked = BlockedMux::start();
+    blocked.tx.send(chunk("zoom", 0.25, 96)).unwrap();
+    for frame in 0..4u64 {
+        let chunk = blocked.out.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(chunk.frame_index, frame * FRAME as u64);
+        assert_eq!(chunk.channel(0), vec![0.5; FRAME]);
+        assert_eq!(chunk.channel(1), vec![0.25; FRAME]);
+    }
+    assert!(!blocked.finished());
 }
 
 // ── Replay fixture ──────────────────────────────────────────────────────

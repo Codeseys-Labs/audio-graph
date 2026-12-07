@@ -478,10 +478,14 @@ fn diarization_span_revision_for_transcript(
         use crate::diarization::source_topology as topology;
         return Some(events::DiarizationSpanRevisionPayload {
             identity: None,
+            // The transcript's own ASR span id is in the id: two transcripts
+            // of one lane that round to the same millisecond are two spans,
+            // each on its own basis.
             span_id: topology::source_topology_span_id(
                 &segment.source_id,
                 segment.start_time,
                 segment.end_time,
+                Some(basis_asr_span_id),
             ),
             provider: topology::SOURCE_TOPOLOGY_PROVIDER.to_string(),
             timeline_id: topology::source_topology_timeline_id(&segment.source_id).to_owned(),
@@ -2968,6 +2972,34 @@ fn apply_source_attribution(
         asr_meta.channel = Some(speaker.channel_label());
     }
     *speaker_info = attribution.record(&speaker, segment);
+}
+
+/// [`apply_source_attribution`] for a partial revision, before it is
+/// published. In `DiarizationMode::SourceOnly` (#703) a partial is attributed
+/// as its final will be: whatever speaker the provider put on it (Deepgram's
+/// `deepgram-N` on an interim) is replaced by the capture source's lane, and
+/// the revision's `channel` carries the provenance unless the path already
+/// put a channel label there.
+///
+/// Nothing is recorded: a partial is not a finalized stretch of speech, so it
+/// counts towards no lane's speaking total and emits no speaker span. That is
+/// the final's alone ([`SourceAttribution::record`]). A no-op for a final,
+/// which the shared tail attributes, and in every other mode.
+fn apply_source_attribution_to_partial(
+    attribution: &SourceAttribution,
+    payload: &mut events::AsrSpanRevisionPayload,
+) {
+    if payload.is_final {
+        return;
+    }
+    let Some(speaker) = attribution.speaker(&payload.source_id) else {
+        return;
+    };
+    if payload.channel.is_none() {
+        payload.channel = Some(speaker.channel_label());
+    }
+    payload.speaker_id = Some(speaker.speaker_id);
+    payload.speaker_label = Some(speaker.speaker_label);
 }
 
 /// True means the caller should publish this revision's live side effects once.
@@ -6517,11 +6549,17 @@ pub(crate) fn run_speech_processor(
                     map.channel_count()
                 );
                 deepgram_config.channels = map.channel_count();
-                let audio = crate::audio::multichannel_mux::spawn_source_mapped_multichannel_mux(
-                    processed_rx,
-                    is_transcribing.clone(),
-                    map.clone(),
-                );
+                // The mux reads the speech queue the next session reads too,
+                // so it is stopped and joined (the handle's drop) before this
+                // session returns: after the session below has let go of the
+                // mux's output, and before a later start can find the old mux
+                // still taking audio off the queue.
+                let (audio, _mux) =
+                    crate::audio::multichannel_mux::spawn_source_mapped_multichannel_mux(
+                        processed_rx,
+                        is_transcribing.clone(),
+                        map.clone(),
+                    );
                 run_deepgram_session(
                     DeepgramAudioInput::Multichannel { audio, map },
                     is_transcribing,
@@ -9255,15 +9293,8 @@ fn run_deepgram_event_receiver_routed(
                 duration,
                 mut words,
             } => {
-                // Match the paired SpeechFinal event's addition order exactly.
-                let end_time = offset + (start + duration);
-                let start = offset + start;
-                previous_end = previous_end.max(end_time);
-                for word in &mut words {
-                    word.start += offset;
-                    word.end += offset;
-                    previous_end = previous_end.max(word.end);
-                }
+                // The source first: an answer that has none is dropped before
+                // it can touch the session's clock.
                 let Some(DeepgramEventSource {
                     source_id,
                     channel,
@@ -9272,7 +9303,10 @@ fn run_deepgram_event_receiver_routed(
                 else {
                     // A multichannel answer that names no channel of this
                     // session's map belongs to no source. It is dropped, never
-                    // given to another lane. Counted; logged once.
+                    // given to another lane, and its times are not this
+                    // session's: `previous_end` is left alone, so the next
+                    // reconnect's offset is not moved by it. Counted; logged
+                    // once.
                     unrouted_events += 1;
                     if unrouted_events == 1 {
                         log::warn!(
@@ -9282,6 +9316,15 @@ fn run_deepgram_event_receiver_routed(
                     }
                     continue;
                 };
+                // Match the paired SpeechFinal event's addition order exactly.
+                let end_time = offset + (start + duration);
+                let start = offset + start;
+                previous_end = previous_end.max(end_time);
+                for word in &mut words {
+                    word.start += offset;
+                    word.end += offset;
+                    previous_end = previous_end.max(word.end);
+                }
                 channel_speakers.scope_words(channel_index, &mut words);
                 let span_id = deepgram_span_id(&source_id, connection, start);
 
@@ -9340,7 +9383,7 @@ fn run_deepgram_event_receiver_routed(
                             retained_at: std::time::Instant::now(),
                         },
                     );
-                    if let Some(payload) = asr_partial_payload(
+                    if let Some(mut payload) = asr_partial_payload(
                         "deepgram",
                         source_id,
                         text,
@@ -9357,6 +9400,12 @@ fn run_deepgram_event_receiver_routed(
                             ..AsrRevisionMeta::default()
                         },
                     ) {
+                        // #703: in `SourceOnly` the interim leaves with its
+                        // lane's attribution and no `deepgram-N`, as its final
+                        // will. Here, ahead of both ways an interim is
+                        // published: at once with its own SpeechFinal, and
+                        // grouped with the receipts.
+                        apply_source_attribution_to_partial(&ctx.source_attribution, &mut payload);
                         if let Some(pair) = paired_turn {
                             if emit_provider_span_revision_payload(
                                 payload,
@@ -9638,6 +9687,12 @@ fn run_deepgram_event_receiver_routed(
                 confidence,
                 turn_index,
             } => {
+                // As for a transcript: a turn event with no source is dropped
+                // before it can move the reconnect clock.
+                let Some(DeepgramEventSource { source_id, .. }) = routing.source(scope) else {
+                    unrouted_events += 1;
+                    continue;
+                };
                 let start = start.map(|t| offset + t);
                 let end = end.map(|t| offset + t);
                 previous_end = previous_end.max(end.or(start).unwrap_or_default());
@@ -9650,10 +9705,6 @@ fn run_deepgram_event_receiver_routed(
                     DeepgramTurnKind::EagerEndOfTurn => events::TurnEventKind::EagerEndOfTurn,
                     DeepgramTurnKind::EndOfTurn => events::TurnEventKind::EndOfTurn,
                     DeepgramTurnKind::TurnResumed => events::TurnEventKind::TurnResumed,
-                };
-                let Some(DeepgramEventSource { source_id, .. }) = routing.source(scope) else {
-                    unrouted_events += 1;
-                    continue;
                 };
                 let mut turn = TurnEventInput {
                     provider: "deepgram",

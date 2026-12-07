@@ -165,19 +165,39 @@ pub fn source_topology_color(lane_index: usize) -> &'static str {
 }
 
 /// The id of the speaker revision that attributes `[start_time, end_time]`
-/// (seconds) of `source_id`'s lane.
+/// (seconds) of `source_id`'s lane to the transcript `asr_span_id`.
 ///
-/// A lane has one speaker entry, so the id needs no speaker and no ASR
-/// provider in it: the same stretch of the same source has the same id
-/// whichever provider transcribed it, and attributing it again is the same
-/// revision, not a second span.
-pub fn source_topology_span_id(source_id: &str, start_time: f64, end_time: f64) -> String {
-    format!(
+/// A lane has one speaker entry, so the id needs no speaker in it. It does
+/// need the transcript it attributes: the times are rounded to a millisecond,
+/// and two transcripts of one source can round to the same stretch (two
+/// OpenAI Realtime items finalized within a millisecond). They are two
+/// transcripts with two ASR span ids, and each revision's basis is its own
+/// transcript, so they must be two speaker spans: with one id the second
+/// would be the first span's revision 1 again on another basis, and the
+/// speaker timeline refuses that. With its ASR span id in it, the id is the
+/// same when the same transcript is attributed again (the same revision, not
+/// a second span) and different for any other transcript.
+///
+/// `asr_span_id` is `None` only for a stretch that no transcript stands
+/// behind; such a stretch is identified by its source and times alone.
+pub fn source_topology_span_id(
+    source_id: &str,
+    start_time: f64,
+    end_time: f64,
+    asr_span_id: Option<&str>,
+) -> String {
+    let stretch = format!(
         "{SOURCE_TOPOLOGY_PROVIDER}:{}:{}-{}",
         source_topology_timeline_id(source_id),
         millis(start_time),
         millis(end_time)
-    )
+    );
+    match asr_span_id.filter(|asr_span_id| !asr_span_id.is_empty()) {
+        // Last, and after the fixed-shape times: an ASR span id has colons of
+        // its own, and nothing after it has to be told apart from it.
+        Some(asr_span_id) => format!("{stretch}:{asr_span_id}"),
+        None => stretch,
+    }
 }
 
 fn millis(seconds: f64) -> i64 {
@@ -291,17 +311,55 @@ mod tests {
     }
 
     #[test]
-    fn the_span_id_is_provider_neutral_and_deterministic() {
-        let id = source_topology_span_id("mic", 0.0, 2.0004);
+    fn the_span_id_of_a_stretch_is_deterministic() {
+        let id = source_topology_span_id("mic", 0.0, 2.0004, None);
         assert_eq!(id, "source_topology:mic:0-2000");
-        assert_eq!(id, source_topology_span_id("mic", 0.0, 2.0));
+        assert_eq!(id, source_topology_span_id("mic", 0.0, 2.0, None));
+        // An empty ASR span id names no transcript.
+        assert_eq!(id, source_topology_span_id("mic", 0.0, 2.0, Some("")));
         // The same stretch of another lane is another span: simultaneous
         // speech on two sources never shares an id.
-        assert_ne!(id, source_topology_span_id("zoom", 0.0, 2.0));
-        assert_ne!(id, source_topology_span_id("mic", 0.0, 2.5));
+        assert_ne!(id, source_topology_span_id("zoom", 0.0, 2.0, None));
+        assert_ne!(id, source_topology_span_id("mic", 0.0, 2.5, None));
         assert_eq!(
-            source_topology_span_id("", f64::NAN, 1.0),
+            source_topology_span_id("", f64::NAN, 1.0, None),
             "source_topology:session:0-1000"
+        );
+    }
+
+    /// CodeRabbit source_topology.rs:179. Two OpenAI Realtime items finalized
+    /// within the same rounded millisecond are two transcripts.
+    #[test]
+    fn transcripts_of_the_same_millisecond_get_span_ids_of_their_own() {
+        let first = "openai_realtime:mic:item_001";
+        let second = "openai_realtime:mic:item_002";
+        // Both round to [1.000 s, 1.000 s] of the same lane.
+        let first_id = source_topology_span_id("mic", 1.0001, 1.0003, Some(first));
+        let second_id = source_topology_span_id("mic", 1.0002, 1.0004, Some(second));
+        assert_eq!(
+            first_id,
+            "source_topology:mic:1000-1000:openai_realtime:mic:item_001"
+        );
+        assert_ne!(first_id, second_id);
+
+        // Attributing the same transcript again is the same span, not a
+        // second one.
+        assert_eq!(
+            first_id,
+            source_topology_span_id("mic", 1.0001, 1.0003, Some(first))
+        );
+        assert_eq!(
+            first_id,
+            source_topology_span_id("mic", 1.0, 1.0, Some(first))
+        );
+        // The lane and the stretch still tell spans apart.
+        assert_ne!(
+            first_id,
+            source_topology_span_id("zoom", 1.0, 1.0, Some(first))
+        );
+        assert_ne!(
+            first_id,
+            source_topology_span_id("mic", 1.0, 2.0, Some(first))
         );
     }
 }
