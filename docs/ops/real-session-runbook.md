@@ -4253,7 +4253,8 @@ const questionsAt = (r: Rec | undefined) => r?.dom?.observedToasts == null ? nul
   .filter(([k]) => k.includes(":question_")).reduce((s, [, v]) => s + v, 0);
 const questionToastsAfterRename = runLabels.map((label) => {
   const at = count(names.find((n) => n.label === label)?.questionToastsAtRename);
-  const end = questionsAt(last);
+  // The 120 s sample itself: an earlier sample may be from before the rename.
+  const end = questionsAt(post(120));
   return at === null || end === null ? null : Math.max(0, end - at);
 });
 const c = {

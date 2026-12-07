@@ -790,4 +790,11 @@ test("question notifications after each rename are reported beside the graded ze
     ]);
     assert.deepEqual(checks.c.questionToastsAfterRename, [3, 2]);
     assert.equal(checks.c.questionToastsWithRenamedAnonLabel, 0);
+    // A run that ended before the 120 s sample has no count: its last sample may be from before the rename.
+    const cut = summarize(t, [
+        { phase: "live", kind: "sample", stage: "live", t: 90, dom: { observedToasts: { "info:question_anon": 1 } } },
+        { phase: "live", kind: "nameResult", t: 100, label: "E1 Host", outcome: "renamed", verified: true, questionToastsAtRename: 2 },
+        { phase: "live", kind: "nameResult", t: 101, label: "E1 Guest", outcome: "renamed", verified: true, questionToastsAtRename: 3 },
+    ]);
+    assert.deepEqual(cut.checks.c.questionToastsAfterRename, [null, null]);
 });
