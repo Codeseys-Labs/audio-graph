@@ -18,6 +18,12 @@
 //! stretch of a lane's clock carries a [`ClockInterval`]: spans are published,
 //! kept and looked up by it, and a span never labels speech of another one.
 //!
+//! Which stretch of its source's clock a chunk is on ([`ClockStretch`]) is
+//! decided once, where the chunk is produced, and travels on the chunk. Every
+//! reader of the bus has a bounded queue of its own and may lose chunks the
+//! others got, so a count each kept for itself could differ; the name on the
+//! chunk cannot.
+//!
 //! Std-only and compiled in every build; the engines behind a lane are
 //! feature-gated elsewhere.
 
@@ -68,11 +74,26 @@ pub struct ClockInterval {
     /// (`ProcessedAudioMetadata::clock_generation`), which transcript segments
     /// of the source carry too.
     pub generation: u64,
-    /// How many times the lane's clock has restarted. It tells apart two
-    /// stretches the source reported under one generation (an unexplained step
-    /// back), and a stretch counted without timestamps from the timed one
-    /// that follows it.
+    /// Times the source's clock restarted within `generation` before this
+    /// interval, as the chunks fed in it say
+    /// (`ProcessedAudioMetadata::clock_restart`). With `generation` it is the
+    /// [`ClockStretch`] of the transcripts the interval's spans may label.
+    pub restart: u64,
+    /// How many times the lane's clock has restarted. It tells apart every
+    /// interval of one lane, including two of one stretch: a lane that
+    /// started on audio with no timestamp restarts at the first one it is
+    /// given, wherever in the stretch that is.
     pub epoch: u64,
+}
+
+impl ClockInterval {
+    /// The stretch of the source's clock the interval lies in.
+    pub fn stretch(&self) -> ClockStretch {
+        ClockStretch {
+            generation: self.generation,
+            restart: self.restart,
+        }
+    }
 }
 
 /// How a chunk relates to the audio already fed to its lane.
@@ -116,19 +137,21 @@ impl DiarizationFeedClock {
     /// Place a chunk of `num_samples` on the clock and advance past it.
     ///
     /// `timestamp` is the capture position of the chunk's first sample,
-    /// `clock_generation` its source clock generation, and `clock_changed`
-    /// whether a boundary before it changed the source's clock.
+    /// `stretch` the stretch of the source's clock the chunk is on
+    /// ([`ClockStretch::of`]), and `clock_changed` whether a boundary before
+    /// it changed the source's clock.
     pub fn advance(
         &mut self,
         timestamp: Option<Duration>,
-        clock_generation: u64,
+        stretch: ClockStretch,
         clock_changed: bool,
         num_samples: usize,
     ) -> FeedAdvance {
         let observed = timestamp.map(timestamp_to_samples);
         let restarted =
-            self.next.is_some() && (self.interval.generation != clock_generation || clock_changed);
-        self.interval.generation = clock_generation;
+            self.next.is_some() && (self.interval.stretch() != stretch || clock_changed);
+        self.interval.generation = stretch.generation;
+        self.interval.restart = stretch.restart;
 
         let (step, start, reposition) = match (self.next, observed) {
             (None, observed) => (FeedStep::Anchored, observed.unwrap_or(0), true),
@@ -178,14 +201,13 @@ impl DiarizationFeedClock {
     }
 }
 
-/// The stretch of a source's capture clock that a transcript's audio came
-/// from, as the transcript's own reader of the bus counted it.
+/// One stretch of a source's capture clock: the audio a transcript came from,
+/// or the audio a lane's spans cover.
 ///
-/// A lane's [`ClockInterval`] counts every restart the lane has seen since it
-/// opened, so it cannot be compared with a count kept by another reader of the
-/// bus: the two have queues of their own and may each miss a chunk the other
-/// got. Within one clock generation both agree on how many times the clock
-/// has restarted, and that is what a stretch is named by.
+/// A lane's [`ClockInterval::epoch`] counts every restart the lane has seen
+/// since it opened, so it means nothing to another reader of the bus. A
+/// stretch is named the same for all of them: the source's clock generation
+/// and the restarts within it, both read off the chunk.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ClockStretch {
     /// The source's capture clock generation.
@@ -194,38 +216,59 @@ pub struct ClockStretch {
     pub restart: u64,
 }
 
-/// Names the [`ClockStretch`] of each chunk of one source, for a reader of the
-/// bus other than the source's lane (an ASR worker accumulating audio for a
-/// transcript). It follows the chunks with the lane's own clock rules, so
-/// both name a stretch the same way.
+impl ClockStretch {
+    /// The stretch `chunk` is on, as its producer named it.
+    pub fn of(chunk: &ProcessedAudioChunk) -> Self {
+        Self {
+            generation: chunk.metadata.clock_generation,
+            restart: chunk.metadata.clock_restart,
+        }
+    }
+}
+
+/// Counts the restarts of one source's clock within each clock generation,
+/// for the producer of the source's chunks, which writes the count on every
+/// chunk (`ProcessedAudioMetadata::clock_restart`).
+///
+/// It sees every chunk of the source, in order, before any reader's queue.
+/// It follows them with a lane's own clock rules, so a restart is counted
+/// exactly where a lane fed the same chunks restarts its clock.
 #[derive(Debug, Default, Clone)]
 pub struct ClockStretchTracker {
     clock: DiarizationFeedClock,
-    restart: u64,
 }
 
 impl ClockStretchTracker {
     /// The stretch `chunk` belongs to. A chunk a lane would not be fed (no
-    /// samples, or not processed-audio PCM) does not move the clock.
+    /// samples, or not processed-audio PCM) does not move the clock. What the
+    /// chunk itself says of its restarts is not read: this is where that is
+    /// decided.
     pub fn observe(&mut self, chunk: &ProcessedAudioChunk) -> ClockStretch {
         if !chunk.data.is_empty() && chunk.matches_processed_audio_contract() {
-            let previous = self.clock.next.map(|_| self.clock.interval.generation);
+            let generation = chunk.metadata.clock_generation;
+            let continues =
+                self.clock.next.is_some() && self.clock.interval.generation == generation;
+            // The clock is told the stretch it is already in, so the only
+            // restart it can report within a generation is one it finds.
+            let current = ClockStretch {
+                generation,
+                restart: if continues {
+                    self.clock.interval.restart
+                } else {
+                    0
+                },
+            };
             let advance = self.clock.advance(
                 chunk.timestamp,
-                chunk.metadata.clock_generation,
+                current,
                 chunk.metadata.has_clock_change(),
                 chunk.data.len(),
             );
-            if previous.is_some_and(|generation| generation != advance.interval.generation) {
-                self.restart = 0;
-            } else if advance.step == FeedStep::ClockReset {
-                self.restart += 1;
+            if continues && advance.step == FeedStep::ClockReset {
+                self.clock.interval.restart += 1;
             }
         }
-        ClockStretch {
-            generation: self.clock.interval.generation,
-            restart: self.restart,
-        }
+        self.clock.interval.stretch()
     }
 }
 
@@ -334,7 +377,7 @@ impl<L: DiarizationLane> PerSourceDiarizationRouter<L> {
 
         let advance = slot.clock.advance(
             chunk.timestamp,
-            chunk.metadata.clock_generation,
+            ClockStretch::of(chunk),
             chunk.metadata.has_clock_change(),
             chunk.data.len(),
         );
@@ -546,19 +589,10 @@ impl FeedFailureBudget {
 /// rarely sees more than one or two.
 const GENERATION_HISTORY: usize = 8;
 
-/// The live interval of one clock generation of a lane.
-#[derive(Debug, Clone, Copy)]
-struct LiveInterval {
-    interval: ClockInterval,
-    /// Times the lane's clock restarted within the generation before this
-    /// interval: the [`ClockStretch::restart`] of the transcripts it labels.
-    restart: u64,
-}
-
 #[derive(Debug, Default)]
 struct LaneSpans {
     /// The live interval of each recent generation, oldest first.
-    live: VecDeque<LiveInterval>,
+    live: VecDeque<ClockInterval>,
     /// Spans of the live intervals only, oldest first.
     spans: VecDeque<(ClockInterval, SessionSpeakerSpan)>,
 }
@@ -570,39 +604,35 @@ impl LaneSpans {
         match self
             .live
             .iter_mut()
-            .find(|live| live.interval.generation == interval.generation)
+            .find(|live| live.generation == interval.generation)
         {
-            Some(live) if live.interval.epoch > interval.epoch => return false,
-            Some(live) if live.interval.epoch == interval.epoch => return true,
+            Some(live) if live.epoch > interval.epoch => return false,
+            Some(live) if live.epoch == interval.epoch => return true,
             Some(live) => {
-                live.interval.epoch = interval.epoch;
-                live.restart += 1;
+                *live = interval;
                 self.spans.retain(|(kept, _)| {
                     kept.generation != interval.generation || kept.epoch == interval.epoch
                 });
             }
-            None => self.live.push_back(LiveInterval {
-                interval,
-                restart: 0,
-            }),
+            None => self.live.push_back(interval),
         }
         while self.live.len() > GENERATION_HISTORY {
             if let Some(dropped) = self.live.pop_front() {
                 self.spans
-                    .retain(|(kept, _)| kept.generation != dropped.interval.generation);
+                    .retain(|(kept, _)| kept.generation != dropped.generation);
             }
         }
         true
     }
 
     /// The interval whose spans may label a transcript of `stretch`: the live
-    /// one of its generation, if it is that same stretch.
+    /// one of its generation, if it lies in that same stretch.
     fn interval_of(&self, stretch: ClockStretch) -> Option<ClockInterval> {
         self.live
             .iter()
-            .find(|live| live.interval.generation == stretch.generation)
-            .filter(|live| live.restart == stretch.restart)
-            .map(|live| live.interval)
+            .find(|live| live.generation == stretch.generation)
+            .filter(|live| live.stretch() == stretch)
+            .copied()
     }
 }
 
@@ -613,7 +643,9 @@ impl LaneSpans {
 /// Spans are kept by source and [`ClockInterval`]. A transcript is matched
 /// only against spans of the stretch of the clock its own audio came from
 /// ([`ClockStretch`]): the same capture clock generation and the same restart
-/// within it. A span from before a clock restart never labels speech from
+/// within it, each as the chunks themselves say, so the lane and the
+/// transcript's reader agree on it whatever either one's queue lost. A span
+/// from before a clock restart never labels speech from
 /// after it, and a span from after one never labels a transcript, still on
 /// its way, of the speech before it.
 #[derive(Debug, Clone, Default)]
@@ -726,8 +758,33 @@ mod tests {
         }
     }
 
+    /// An interval of the first stretch of `generation`.
     fn interval(generation: u64, epoch: u64) -> ClockInterval {
-        ClockInterval { generation, epoch }
+        interval_in(stretch(generation, 0), epoch)
+    }
+
+    fn interval_in(stretch: ClockStretch, epoch: u64) -> ClockInterval {
+        ClockInterval {
+            generation: stretch.generation,
+            restart: stretch.restart,
+            epoch,
+        }
+    }
+
+    /// Stamps chunks the way their producer does.
+    #[derive(Default)]
+    struct Producer(ClockStretchTracker);
+
+    impl Producer {
+        fn stamp(
+            &mut self,
+            mut chunk: ProcessedAudioChunk,
+            generation: u64,
+        ) -> ProcessedAudioChunk {
+            chunk.metadata.clock_generation = generation;
+            chunk.metadata.clock_restart = self.0.observe(&chunk).restart;
+            chunk
+        }
     }
 
     fn stretch(generation: u64, restart: u64) -> ClockStretch {
@@ -852,9 +909,9 @@ mod tests {
     #[test]
     fn timestamp_jitter_is_not_a_gap() {
         let mut clock = DiarizationFeedClock::default();
-        clock.advance(Some(Duration::ZERO), 0, false, CHUNK);
+        clock.advance(Some(Duration::ZERO), stretch(0, 0), false, CHUNK);
         let late = Duration::from_millis(32) + Duration::from_micros(1_500);
-        let advance = clock.advance(Some(late), 0, false, CHUNK);
+        let advance = clock.advance(Some(late), stretch(0, 0), false, CHUNK);
         assert_eq!(advance.step, FeedStep::Contiguous);
         assert_eq!(advance.start, CHUNK as u64);
         assert!(!advance.reposition);
@@ -927,32 +984,37 @@ mod tests {
     #[test]
     fn a_clock_change_on_an_untimed_chunk_is_not_lost() {
         let mut clock = DiarizationFeedClock::default();
-        clock.advance(Some(Duration::ZERO), 7, false, CHUNK);
+        clock.advance(Some(Duration::ZERO), stretch(7, 0), false, CHUNK);
 
         // Generation 8 starts with a chunk that carries no timestamp. The lane
         // is told at once; the position counts on until a timestamp arrives.
-        let untimed = clock.advance(None, 8, false, CHUNK);
+        let untimed = clock.advance(None, stretch(8, 0), false, CHUNK);
         assert_eq!(untimed.step, FeedStep::ClockReset);
         assert_eq!(untimed.start, CHUNK as u64);
         assert!(untimed.reposition);
         assert_eq!(untimed.interval, interval(8, 1));
 
         // More untimed audio of the same generation advances by its length.
-        let counted = clock.advance(None, 8, false, CHUNK);
+        let counted = clock.advance(None, stretch(8, 0), false, CHUNK);
         assert_eq!(counted.step, FeedStep::Contiguous);
         assert_eq!(counted.start, 2 * CHUNK as u64);
         assert_eq!(counted.interval, interval(8, 1));
 
         // The first timestamp re-anchors, even one that happens to sit exactly
         // where the count predicted.
-        let timed = clock.advance(Some(Duration::from_millis(96)), 8, false, CHUNK);
+        let timed = clock.advance(Some(Duration::from_millis(96)), stretch(8, 0), false, CHUNK);
         assert_eq!(timed.step, FeedStep::ClockReset);
         assert_eq!(timed.start, 3 * CHUNK as u64);
         assert!(timed.reposition);
         assert_eq!(timed.interval, interval(8, 2));
 
         // And only the first.
-        let next = clock.advance(Some(Duration::from_millis(128)), 8, false, CHUNK);
+        let next = clock.advance(
+            Some(Duration::from_millis(128)),
+            stretch(8, 0),
+            false,
+            CHUNK,
+        );
         assert_eq!(next.step, FeedStep::Contiguous);
         assert_eq!(next.interval, interval(8, 2));
     }
@@ -961,16 +1023,16 @@ mod tests {
     fn a_lane_that_started_untimed_is_anchored_by_its_first_timestamp() {
         let mut clock = DiarizationFeedClock::default();
         assert_eq!(
-            clock.advance(None, 0, false, CHUNK).step,
+            clock.advance(None, stretch(0, 0), false, CHUNK).step,
             FeedStep::Anchored
         );
         assert_eq!(
-            clock.advance(None, 0, false, CHUNK).step,
+            clock.advance(None, stretch(0, 0), false, CHUNK).step,
             FeedStep::Contiguous
         );
 
         // Not a gap of 12 s: the count from zero was never a capture time.
-        let timed = clock.advance(Some(Duration::from_secs(12)), 0, false, CHUNK);
+        let timed = clock.advance(Some(Duration::from_secs(12)), stretch(0, 0), false, CHUNK);
         assert_eq!(timed.step, FeedStep::ClockReset);
         assert_eq!(timed.start, 12 * SR);
         assert_eq!(timed.interval, interval(0, 1));
@@ -1329,7 +1391,8 @@ mod tests {
         // The source stepped back without changing its generation.
         spans.record("mic", interval(3, 0), span(5.0, 4));
         spans.record("system", interval(3, 0), span(5.0, 6));
-        spans.begin_interval("mic", interval(3, 1));
+        let restarted = interval_in(stretch(3, 1), 1);
+        spans.begin_interval("mic", restarted);
 
         assert_eq!(spans.overlap_speaker("mic", stretch(3, 0), 5.2, 5.8), None);
         assert_eq!(spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8), None);
@@ -1345,7 +1408,7 @@ mod tests {
         assert_eq!(spans.overlap_speaker("mic", stretch(3, 0), 5.2, 5.8), None);
         assert_eq!(spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8), None);
 
-        spans.record("mic", interval(3, 1), span(5.0, 8));
+        spans.record("mic", restarted, span(5.0, 8));
         assert_eq!(
             spans.overlap_speaker("mic", stretch(3, 1), 5.2, 5.8),
             Some(8),
@@ -1365,17 +1428,17 @@ mod tests {
     #[test]
     fn a_transcript_is_matched_by_the_stretch_its_audio_came_from() {
         let spans = LocalDiarizationSpans::default();
+        let mut producer = Producer::default();
         let mut lane = DiarizationFeedClock::default();
-        let mut transcript_side = ClockStretchTracker::default();
-        // Both read the same chunks off the bus, each from a queue of its own.
+        // Both read the same chunks off the bus, each from a queue of its
+        // own. The transcript's reader names a chunk's stretch by its stamp.
         let mut feed = |index: u64| {
-            let mut chunk = chunk("mic", index, 0.1);
-            chunk.metadata.clock_generation = 3;
-            let advance = lane.advance(chunk.timestamp, 3, false, CHUNK);
+            let chunk = producer.stamp(chunk("mic", index, 0.1), 3);
+            let advance = lane.advance(chunk.timestamp, ClockStretch::of(&chunk), false, CHUNK);
             if advance.reposition {
                 spans.begin_interval("mic", advance.interval);
             }
-            (advance.interval, transcript_side.observe(&chunk))
+            (advance.interval, ClockStretch::of(&chunk))
         };
 
         // 5.2 s into the capture, in the lane's first stretch.
@@ -1384,7 +1447,7 @@ mod tests {
         feed(163);
         // The source steps back to 1 s without changing its generation.
         let (second, _) = feed(31);
-        assert_eq!(second, interval(3, 1));
+        assert_eq!(second, interval_in(stretch(3, 1), 1));
         // It runs on to 5.2 s again: later speech, at the same clock times.
         let mut current = stretch(3, 0);
         for index in 32..=163 {
@@ -1405,10 +1468,67 @@ mod tests {
         );
     }
 
+    /// CodeRabbit bus.rs:222. Generation 8 of `mic` starts with a chunk that
+    /// has no timestamp. The diarization lane is fed it; the ASR reader's
+    /// queue dropped it, so the first chunk of generation 8 that reader gets
+    /// is the timed one. Counting restarts each for itself, the lane would be
+    /// one restart into the generation and the ASR reader none, and no
+    /// transcript of the generation would find the lane's spans.
     #[test]
-    fn a_stretch_is_named_the_same_whatever_was_missed_before_its_generation() {
-        // The lane saw generations 1 and 2 come and go; the transcript's
-        // reader lost the chunks of generation 2 from its queue.
+    fn readers_agree_on_a_stretch_when_one_missed_the_start_of_its_generation() {
+        let spans = LocalDiarizationSpans::default();
+        let mut producer = Producer::default();
+        let before = producer.stamp(chunk("mic", 0, 0.1), 7);
+        let untimed = producer.stamp(chunk_at("mic", None, CHUNK, 0.1), 8);
+        let timed = producer.stamp(chunk("mic", 3, 0.1), 8);
+        let next = producer.stamp(chunk("mic", 4, 0.1), 8);
+        assert_eq!(ClockStretch::of(&untimed), stretch(8, 0));
+        assert_eq!(ClockStretch::of(&timed), stretch(8, 1));
+        assert_eq!(ClockStretch::of(&next), stretch(8, 1));
+
+        // The lane gets every chunk.
+        let mut router = PerSourceDiarizationRouter::new();
+        let mut live = ClockInterval::default();
+        for chunk in [&before, &untimed, &timed, &next] {
+            let RouteOutcome::Fed(advance) = route(&mut router, chunk) else {
+                panic!("the lane was not fed");
+            };
+            if advance.reposition {
+                spans.begin_interval("mic", advance.interval);
+            }
+            live = advance.interval;
+        }
+        assert_eq!(live.stretch(), stretch(8, 1));
+        spans.record("mic", live, span(0.0, 4));
+
+        // The ASR reader gets `before`, loses `untimed`, and names the audio
+        // of `timed` by what the chunk says.
+        let asr = ClockStretch::of(&timed);
+        assert_eq!(asr, live.stretch(), "one name for the stretch in both");
+        assert_eq!(spans.overlap_speaker("mic", asr, 0.2, 0.8), Some(4));
+
+        // A count of its own over the chunks it did get comes out one short.
+        let mut own_count = ClockStretchTracker::default();
+        own_count.observe(&before);
+        let diverged = own_count.observe(&timed);
+        assert_eq!(diverged, stretch(8, 0));
+        assert_eq!(spans.overlap_speaker("mic", diverged, 0.2, 0.8), None);
+
+        // The same holds the other way round: a lane that lost `untimed`
+        // still files its spans under the stretch the ASR reader asks for.
+        let late_spans = LocalDiarizationSpans::default();
+        let mut late_router = PerSourceDiarizationRouter::new();
+        for chunk in [&before, &timed, &next] {
+            if let RouteOutcome::Fed(advance) = route(&mut late_router, chunk) {
+                late_spans.record("mic", advance.interval, span(0.0, 6));
+            }
+        }
+        assert_eq!(late_spans.overlap_speaker("mic", asr, 0.2, 0.8), Some(6));
+    }
+
+    #[test]
+    fn the_producer_counts_restarts_within_a_generation_only() {
+        // A generation's count starts at 0 whatever the ones before it saw.
         let generations = |seen: &[u64]| {
             let mut tracker = ClockStretchTracker::default();
             let mut last = ClockStretch::default();
@@ -1423,7 +1543,7 @@ mod tests {
         assert_eq!(generations(&[0, 1, 3]), stretch(3, 0));
 
         // Untimed audio at the start of a generation, then its first
-        // timestamp: the lane re-anchors there, and so does the tracker.
+        // timestamp: a lane re-anchors there, so that is a restart.
         let mut tracker = ClockStretchTracker::default();
         tracker.observe(&chunk("mic", 0, 0.1));
         let mut untimed = chunk_at("mic", None, CHUNK, 0.1);

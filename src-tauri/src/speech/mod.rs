@@ -1871,6 +1871,58 @@ pub(crate) struct AccumulatedSegment {
     /// segment never spans two generations; `None` when its audio spans a
     /// restart within one, and so has no time on any one stretch.
     pub clock_stretch: Option<crate::diarization::bus::ClockStretch>,
+    /// Capture time `audio` has no samples for: where in `audio` the source
+    /// skipped ahead on its clock (a capture gap, or chunks this reader's
+    /// queue dropped), and how far. Empty for contiguous audio. See
+    /// [`Self::capture_span`].
+    pub capture_gaps: Vec<CaptureGap>,
+}
+
+/// A forward gap inside an [`AccumulatedSegment`]'s audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureGap {
+    /// Samples of the segment's audio that come before the gap.
+    pub at: usize,
+    /// Samples of capture time, at 16 kHz, that the audio skips there.
+    pub missing: u64,
+}
+
+impl AccumulatedSegment {
+    /// Where `[start, end]` lies on the source's capture clock.
+    ///
+    /// `start` and `end` are transcript times of this segment: `start_time`
+    /// plus the offset an ASR reported into the segment's PCM. The PCM is the
+    /// audio that survived, joined end to end, so past a gap such an offset
+    /// is short of the capture clock by the gap's length. Local diarization
+    /// spans are on the capture clock, gaps included, and are looked up with
+    /// what this returns. A time on a gap's edge stays on the side of the
+    /// speech it bounds: a start goes after the gap, an end before it.
+    pub(crate) fn capture_span(&self, start: f64, end: f64) -> (f64, f64) {
+        if self.capture_gaps.is_empty() {
+            return (start, end);
+        }
+        let rate = f64::from(crate::diarization::bus::DIARIZATION_BUS_SAMPLE_RATE);
+        let segment_start = self.start_time.as_secs_f64();
+        let skipped_before = |time: f64, inclusive: bool| -> f64 {
+            // To the nearest sample: a time worked out from a sample count
+            // must land on that sample, not a rounding error to one side.
+            let offset = ((time - segment_start) * rate).round();
+            let missing: u64 = self
+                .capture_gaps
+                .iter()
+                .filter(|gap| {
+                    let at = gap.at as f64;
+                    at < offset || (inclusive && at <= offset)
+                })
+                .map(|gap| gap.missing)
+                .sum();
+            missing as f64 / rate
+        };
+        (
+            start + skipped_before(start, true),
+            end + skipped_before(end, false),
+        )
+    }
 }
 
 /// Target number of frames per accumulated segment (~2 seconds at 16kHz).
@@ -5768,14 +5820,17 @@ struct AudioAccumulator {
     segment_end: Duration,
     clock_generation: Option<u64>,
     has_unemitted_audio: bool,
-    /// Names the stretch of the source's clock each chunk belongs to, the way
-    /// the source's diarization lane counts it.
-    stretches: crate::diarization::bus::ClockStretchTracker,
-    /// The stretch of the newest buffered audio.
+    /// Follows the source's capture clock through the chunks fed, with a
+    /// diarization lane's own rules, so a gap or a restart is found exactly
+    /// where the source's lane finds it.
+    clock: crate::diarization::bus::DiarizationFeedClock,
+    /// The stretch of the newest buffered audio, as its chunks name it.
     stretch: Option<crate::diarization::bus::ClockStretch>,
     /// Where in `audio` that stretch begins. Everything buffered is of one
     /// stretch when this is 0.
     stretch_start: usize,
+    /// Forward gaps inside `audio`, oldest first.
+    gaps: Vec<CaptureGap>,
 }
 
 impl AudioAccumulator {
@@ -5787,9 +5842,10 @@ impl AudioAccumulator {
             segment_end: Duration::ZERO,
             clock_generation: None,
             has_unemitted_audio: false,
-            stretches: Default::default(),
+            clock: Default::default(),
             stretch: None,
             stretch_start: 0,
+            gaps: Vec::new(),
         }
     }
 
@@ -5822,6 +5878,7 @@ impl AudioAccumulator {
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
         self.stretch_start = 0;
+        self.gaps.clear();
     }
 
     fn take_without_overlap(&mut self) -> AccumulatedSegment {
@@ -5841,6 +5898,7 @@ impl AudioAccumulator {
             end_time: seg_end,
             num_frames,
             clock_stretch,
+            capture_gaps: std::mem::take(&mut self.gaps),
         }
     }
 
@@ -5876,7 +5934,36 @@ impl AudioAccumulator {
             } else if self.segment_start.is_none() {
                 self.segment_end = Duration::ZERO;
             }
-            let stretch = self.stretches.observe(chunk);
+            // The chunk says which stretch of its source's clock it is on:
+            // its producer named it, so this reader and the source's lane
+            // agree whatever either one's queue dropped.
+            let stretch = crate::diarization::bus::ClockStretch::of(chunk);
+            let advance = self.clock.advance(
+                chunk.timestamp,
+                stretch,
+                chunk.metadata.has_clock_change(),
+                chunk.data.len(),
+            );
+            match advance.step {
+                // The audio already buffered and this chunk are apart on the
+                // capture clock by more than the samples between them.
+                crate::diarization::bus::FeedStep::Gap { missing_samples }
+                    if !self.audio.is_empty() =>
+                {
+                    self.gaps.push(CaptureGap {
+                        at: self.audio.len(),
+                        missing: missing_samples,
+                    });
+                }
+                // A lane fed these chunks restarts its clock here, even
+                // within one named stretch (the first timestamp after audio
+                // this reader began on without one). Times on either side
+                // are not comparable.
+                crate::diarization::bus::FeedStep::ClockReset => {
+                    self.stretch_start = self.audio.len();
+                }
+                _ => {}
+            }
             if self.stretch != Some(stretch) {
                 self.stretch = Some(stretch);
                 self.stretch_start = self.audio.len();
@@ -5912,9 +5999,25 @@ impl AudioAccumulator {
         // segment too.
         self.stretch_start = self.stretch_start.saturating_sub(overlap_start);
 
+        // A gap inside the retained overlap is in the next segment too, and
+        // the capture time it skips lies between that segment's start and
+        // its end.
+        let capture_gaps = std::mem::take(&mut self.gaps);
+        self.gaps.extend(
+            capture_gaps
+                .iter()
+                .filter(|gap| gap.at > overlap_start)
+                .map(|gap| CaptureGap {
+                    at: gap.at - overlap_start,
+                    missing: gap.missing,
+                }),
+        );
+        let retained_gap_samples: u64 = self.gaps.iter().map(|gap| gap.missing).sum();
+
         // Compute overlap duration so the next segment's start time is set correctly
-        let overlap_duration =
-            Duration::from_secs_f64((num_frames - overlap_start) as f64 / 16_000.0);
+        let overlap_duration = Duration::from_secs_f64(
+            ((num_frames - overlap_start) as u64 + retained_gap_samples) as f64 / 16_000.0,
+        );
         // The next segment starts at (end_time - overlap_duration)
         self.segment_start = Some(seg_end.saturating_sub(overlap_duration));
         self.segment_end = seg_end;
@@ -5926,6 +6029,7 @@ impl AudioAccumulator {
             end_time: seg_end,
             num_frames,
             clock_stretch,
+            capture_gaps,
         }
     }
 
@@ -6184,15 +6288,16 @@ pub(crate) fn run_speech_processor(
             enable_diarization,
             content_egress_policy: config.provider_content_egress_policy,
         };
+        // One session carries one audio stream: a second selected source is
+        // mixed in rather than interleaved raw. A single source passes
+        // through untouched. The guard reads the speech queue the next
+        // session reads too, so it is stopped and joined (the handle's drop)
+        // before this session returns.
+        let (processed_rx, _session_guard) =
+            crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
         run_assemblyai_speech_processor(
             SpeechChannels {
-                // One session carries one audio stream: a second selected
-                // source is mixed in rather than interleaved raw. A single
-                // source passes through untouched.
-                processed_rx: crate::audio::mixer::spawn_single_session_guard(
-                    processed_rx,
-                    is_transcribing.clone(),
-                ),
+                processed_rx,
                 is_transcribing,
             },
             shared,
@@ -6288,13 +6393,13 @@ pub(crate) fn run_speech_processor(
             credential_source: credential_source.clone(),
             enable_diarization,
         };
+        // One stream per session, and a guard joined before the session
+        // returns: see the AssemblyAI branch above.
+        let (processed_rx, _session_guard) =
+            crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
         run_aws_transcribe_speech_processor(
             SpeechChannels {
-                // One stream per session: see the AssemblyAI branch above.
-                processed_rx: crate::audio::mixer::spawn_single_session_guard(
-                    processed_rx,
-                    is_transcribing.clone(),
-                ),
+                processed_rx,
                 is_transcribing,
             },
             shared,
@@ -6802,19 +6907,15 @@ fn run_asr_worker(
                     // `speaker_info` is suppressed then to keep the UI's speaker
                     // stats from being clobbered. With no lane, or one that has
                     // not covered this time yet, the Simple label stands.
-                    let speaker_info_to_emit = match local_labels.label(
-                        &final_segment.source_id,
-                        segment.clock_stretch,
-                        final_segment.start_time,
-                        final_segment.end_time,
-                    ) {
-                        Some((id, label)) => {
-                            final_segment.speaker_id = Some(id);
-                            final_segment.speaker_label = Some(label);
-                            None
-                        }
-                        None => diarized.speaker_info,
-                    };
+                    let speaker_info_to_emit =
+                        match local_labels.label_transcript(&segment, &final_segment) {
+                            Some((id, label)) => {
+                                final_segment.speaker_id = Some(id);
+                                final_segment.speaker_label = Some(label);
+                                None
+                            }
+                            None => diarized.speaker_info,
+                        };
 
                     let final_meta = final_only_revision_meta(
                         "local_whisper",
@@ -7460,19 +7561,15 @@ fn run_cloud_asr_worker(
                     diarization_count += 1;
 
                     let mut final_segment = diarized.segment;
-                    let speaker_info_to_emit = match local_labels.label(
-                        &final_segment.source_id,
-                        segment.clock_stretch,
-                        final_segment.start_time,
-                        final_segment.end_time,
-                    ) {
-                        Some((id, label)) => {
-                            final_segment.speaker_id = Some(id);
-                            final_segment.speaker_label = Some(label);
-                            None
-                        }
-                        None => diarized.speaker_info,
-                    };
+                    let speaker_info_to_emit =
+                        match local_labels.label_transcript(&segment, &final_segment) {
+                            Some((id, label)) => {
+                                final_segment.speaker_id = Some(id);
+                                final_segment.speaker_label = Some(label);
+                                None
+                            }
+                            None => diarized.speaker_info,
+                        };
                     let final_meta = final_only_revision_meta(
                         "cloud_api",
                         &final_segment.source_id,
@@ -10214,7 +10311,9 @@ pub(crate) fn run_sherpa_onnx_speech_processor(
     } = channels;
     // The recognizer holds one stream: a second selected source is mixed in
     // rather than interleaved raw. A single source passes through untouched.
-    let processed_rx =
+    // The guard reads the speech queue the next session reads too, so it is
+    // stopped and joined (the handle's drop) before this session returns.
+    let (processed_rx, _session_guard) =
         crate::audio::mixer::spawn_single_session_guard(processed_rx, is_transcribing.clone());
 
     let (_, diarization_degradation) =
@@ -16020,6 +16119,7 @@ mod tests_status {
                 end_time: Duration::from_secs(start + 1),
                 num_frames: 512,
                 clock_stretch: None,
+                capture_gaps: Vec::new(),
             })
             .unwrap();
         }

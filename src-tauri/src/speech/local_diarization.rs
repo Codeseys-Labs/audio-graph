@@ -33,8 +33,9 @@ use crate::diarization::bus::{
 use crate::diarization::{DiarizationBackend, DiarizationConfig, SessionSpeakerSpan};
 use crate::projections::SpeakerTimeline;
 use crate::settings::{AsrProvider, DiarizationMode};
+use crate::state::TranscriptSegment;
 
-use super::{SpeechConfig, SpeechShared};
+use super::{AccumulatedSegment, SpeechConfig, SpeechShared};
 
 /// How long the consumer waits for a chunk before re-checking its stop flags.
 const BUS_POLL: Duration = Duration::from_millis(100);
@@ -259,6 +260,22 @@ impl LocalLaneLabels {
             label = current.to_owned();
         }
         Some((id, label))
+    }
+
+    /// [`Self::label`] for a transcript an ASR placed inside `segment`, the
+    /// accumulated audio it was given.
+    ///
+    /// The ASR counts time through the segment's PCM, which has no samples
+    /// for capture time the source skipped. The lane's spans are on the
+    /// capture clock, so the transcript's times are put on it first
+    /// ([`AccumulatedSegment::capture_span`]).
+    pub(crate) fn label_transcript(
+        &self,
+        segment: &AccumulatedSegment,
+        transcript: &TranscriptSegment,
+    ) -> Option<(String, String)> {
+        let (start, end) = segment.capture_span(transcript.start_time, transcript.end_time);
+        self.label(&transcript.source_id, segment.clock_stretch, start, end)
     }
 }
 
@@ -1350,12 +1367,14 @@ mod tests {
         // The mic's clock restarts and the same speaker covers 5–7 s again.
         let restarted = id(ClockInterval {
             generation: 1,
+            restart: 0,
             epoch: 1,
         });
         assert_ne!(restarted, first);
         // A second restart under the same generation is a third interval.
         let again = id(ClockInterval {
             generation: 1,
+            restart: 1,
             epoch: 2,
         });
         assert_ne!(again, restarted);
@@ -1450,6 +1469,79 @@ mod tests {
         );
     }
 
+    /// CodeRabbit speech/mod.rs:7465. The window an ASR is given holds the
+    /// audio of 0-0.512 s and of 1.024-2.528 s, joined end to end: half a
+    /// second of capture time is missing from the PCM. The ASR places its
+    /// words 1.2-1.4 s into that PCM, which is 1.712-1.912 s on the capture
+    /// clock the lane's spans are on.
+    #[test]
+    fn a_transcript_after_a_capture_gap_is_labelled_at_its_capture_time() {
+        let labels = LocalLaneLabels {
+            spans: LocalDiarizationSpans::default(),
+            timeline: Arc::new(Mutex::new(SpeakerTimeline::new("session"))),
+        };
+        let lane_span = |start, end, global_speaker| SessionSpeakerSpan {
+            start,
+            end,
+            global_speaker,
+        };
+        let live = ClockInterval::default();
+        labels.spans.record("mic", live, lane_span(1.15, 1.45, 3));
+        labels.spans.record("mic", live, lane_span(1.65, 1.95, 7));
+
+        let mut accumulator = super::super::AudioAccumulator::new();
+        let mut segments = Vec::new();
+        for index in (0..16).chain(32..79) {
+            segments.extend(accumulator.feed(&chunk("mic", index, 0.1)));
+        }
+        assert_eq!(segments.len(), 1, "one full window");
+        let segment = segments.remove(0);
+        assert_eq!(segment.start_time, Duration::ZERO);
+        assert_eq!(
+            segment.capture_gaps,
+            vec![super::super::CaptureGap {
+                at: 8_192,
+                missing: 8_192
+            }]
+        );
+
+        let (start, end) = segment.capture_span(1.2, 1.4);
+        assert!((start - 1.712).abs() < 1e-9, "start is {start}");
+        assert!((end - 1.912).abs() < 1e-9, "end is {end}");
+
+        let transcript = TranscriptSegment {
+            id: "after-the-gap".into(),
+            source_id: "mic".into(),
+            speaker_id: None,
+            speaker_label: None,
+            text: "after the gap".into(),
+            start_time: 1.2,
+            end_time: 1.4,
+            confidence: 1.0,
+        };
+        assert_eq!(
+            labels.label_transcript(&segment, &transcript).unwrap(),
+            crate::identity::local_cluster_key("mic", 7),
+            "the speaker of 1.712-1.912 s of capture time"
+        );
+        assert_eq!(
+            labels
+                .label("mic", segment.clock_stretch, 1.2, 1.4)
+                .unwrap(),
+            crate::identity::local_cluster_key("mic", 3),
+            "the PCM offsets as they are would find whoever spoke at 1.2-1.4 s"
+        );
+
+        // A transcript from before the gap is where the ASR put it.
+        let early = TranscriptSegment {
+            start_time: 0.1,
+            end_time: 0.4,
+            ..transcript
+        };
+        assert_eq!(segment.capture_span(0.1, 0.4), (0.1, 0.4));
+        assert_eq!(labels.label_transcript(&segment, &early), None);
+    }
+
     #[test]
     fn transcripts_are_labelled_from_their_own_sources_lane() {
         let labels = LocalLaneLabels {
@@ -1502,6 +1594,7 @@ mod tests {
             "mic",
             ClockInterval {
                 generation: 1,
+                restart: 0,
                 epoch: 1,
             },
             SessionSpeakerSpan {

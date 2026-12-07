@@ -38,7 +38,10 @@
 //!   went quiet and was evicted); that takeover is reported as a `ClockReset`
 //!   boundary. When the reference's clock changes on audio with no timestamp,
 //!   the new generation is unstamped until the reference's first timestamp:
-//!   the old clock is not counted on into it. A takeover by a source with no
+//!   the old clock is not counted on into it. The frame that holds the change
+//!   is unstamped even when another source in it has a timestamp; that source
+//!   takes over as the reference from the next frame, if the reference still
+//!   has none. A takeover by a source with no
 //!   timestamps keeps the clock, counted on from the frames emitted, and is
 //!   reported as a `ClockReferenceReplaced` boundary.
 //! - **Discontinuities and drops.** Each source's boundaries and capture-drop
@@ -427,7 +430,16 @@ impl MixedTimeline {
             .as_ref()
             .and_then(|id| frames.iter().find(|(source, _)| source == id));
         let keep = match contributing {
-            Some((_, frame)) => frame.timestamp.is_some() || !any_timed,
+            // The reference's own clock changed on audio with no timestamp.
+            // That frame belongs to the reference's new generation and stays
+            // unstamped: stamping it from a timed peer would put the peer's
+            // clock on it. The peer takes over on a later frame, if the
+            // reference is still untimed then. A stand-in for a carried clock
+            // is not the clock's source, so its reset is not one of the
+            // mixed clock.
+            Some((_, frame)) => {
+                frame.timestamp.is_some() || !any_timed || (frame.clock_changed && !self.carried)
+            }
             // A lagging reference keeps the clock while there is one to
             // extrapolate. With none, a timed contributor establishes it.
             None => {
@@ -539,6 +551,9 @@ impl MixedTimeline {
             timestamp,
             ProcessedAudioMetadata {
                 clock_generation: self.clock_generation,
+                // No diarization lane reads the mix, so restarts within one
+                // of its generations are not counted.
+                clock_restart: 0,
                 stream_generation: self.stream_generation,
                 timestamp_origin: self.timestamp_origin,
                 drops,
@@ -687,13 +702,23 @@ struct MixPump {
     /// wait shared by all of them, once run out, would let each arrival leave
     /// alone the moment it came.
     lagging: HashMap<Arc<str>, Lag>,
+    /// How long a ready frame waits for a source that has none, and how long
+    /// the mixer waits with no input before it flushes a short remainder:
+    /// [`FLUSH_AFTER`], except in a test that must not depend on the time
+    /// its threads are given.
+    flush_after: Duration,
 }
 
 impl MixPump {
     fn new() -> Self {
+        Self::with_flush_after(FLUSH_AFTER)
+    }
+
+    fn with_flush_after(flush_after: Duration) -> Self {
         Self {
             mixer: AudioMixer::new(),
             lagging: HashMap::new(),
+            flush_after,
         }
     }
 
@@ -724,7 +749,10 @@ impl MixPump {
             }
         }
         if self.mixer.max_buffered() < FRAME
-            && self.mixer.idle_for().is_some_and(|idle| idle > FLUSH_AFTER)
+            && self
+                .mixer
+                .idle_for()
+                .is_some_and(|idle| idle > self.flush_after)
         {
             // Every source went quiet with less than a frame buffered (the
             // audio after a discontinuity, cut from the frame before it).
@@ -763,7 +791,7 @@ impl MixPump {
     }
 
     /// Whether the next frame may leave without the sources that do not have
-    /// it: each of them has been waited for, for `FLUSH_AFTER`. A source seen
+    /// it: each of them has been waited for, for `flush_after`. A source seen
     /// behind for the first time starts its own wait here.
     fn laggards_waited_out(&mut self) -> bool {
         let len = self.mixer.next_frame_len();
@@ -779,7 +807,7 @@ impl MixPump {
                 .entry(Arc::clone(source))
                 .or_insert(Lag::Waiting(now));
             if let Lag::Waiting(since) = *lag {
-                if now.duration_since(since) > FLUSH_AFTER {
+                if now.duration_since(since) > self.flush_after {
                     *lag = Lag::Absent;
                 } else {
                     waited_out = false;
@@ -797,11 +825,20 @@ pub fn spawn_mixer(
     input_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
 ) -> Receiver<ProcessedAudioChunk> {
+    spawn_mixer_flushing_after(input_rx, is_transcribing, FLUSH_AFTER)
+}
+
+/// [`spawn_mixer`] with the pump's wait given: [`FLUSH_AFTER`] outside tests.
+fn spawn_mixer_flushing_after(
+    input_rx: Receiver<ProcessedAudioChunk>,
+    is_transcribing: Arc<AtomicBool>,
+    flush_after: Duration,
+) -> Receiver<ProcessedAudioChunk> {
     let (out_tx, out_rx) = crossbeam_channel::bounded::<ProcessedAudioChunk>(OUTPUT_CAPACITY);
     let _ = std::thread::Builder::new()
         .name("audio-mixer".to_string())
         .spawn(move || {
-            let mut pump = MixPump::new();
+            let mut pump = MixPump::with_flush_after(flush_after);
             let mut emit = |chunk: ProcessedAudioChunk| out_tx.send(chunk).is_ok();
             log::info!("Audio mixer: started");
             loop {
@@ -920,54 +957,123 @@ impl SingleSessionGuard {
     }
 }
 
+/// How often the guard thread looks at its stop flags while it waits, for
+/// input or for room in its output.
+const GUARD_POLL: Duration = Duration::from_millis(20);
+
+/// The thread behind one session's single-session guard.
+///
+/// The guard reads the speech queue, which outlives the session: the next
+/// session reads the same one. `is_transcribing` is shared across sessions
+/// too, so a guard that only watched it could miss a stop that is followed at
+/// once by a start, and take the new session's first chunk before it noticed
+/// its own output was gone. The session that started the guard holds this
+/// handle and drops it when it ends. Dropping stops the thread and waits for
+/// it, so the guard has let go of the queue before the session is over.
+#[must_use = "dropping the handle stops the guard"]
+pub struct SingleSessionGuardHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SingleSessionGuardHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            log::error!("Audio session guard: the guard thread panicked");
+        }
+    }
+}
+
 /// Spawn the single-session guard thread (see [`SingleSessionGuard`]).
 ///
 /// Consumes the per-source `input_rx` and returns the stream a single-session
 /// ASR provider may read in arrival order: one source's chunks untouched, or
-/// the [`MIXED_SOURCE_ID`] mix once more than one source is live. Exits when
-/// transcription stops or the input closes.
+/// the [`MIXED_SOURCE_ID`] mix once more than one source is live. The thread
+/// exits when transcription stops, when the input closes, or when the returned
+/// handle is dropped, which also waits for it.
 pub fn spawn_single_session_guard(
     input_rx: Receiver<ProcessedAudioChunk>,
     is_transcribing: Arc<AtomicBool>,
-) -> Receiver<ProcessedAudioChunk> {
+) -> (Receiver<ProcessedAudioChunk>, SingleSessionGuardHandle) {
     let (out_tx, out_rx) = crossbeam_channel::bounded::<ProcessedAudioChunk>(OUTPUT_CAPACITY);
-    let _ = std::thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawned = std::thread::Builder::new()
         .name("audio-session-guard".to_string())
-        .spawn(move || {
-            let mut guard = SingleSessionGuard::new();
-            let mut emit = |chunk: ProcessedAudioChunk| out_tx.send(chunk).is_ok();
-            loop {
-                match input_rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(chunk) => {
-                        if !guard.route(chunk, &mut emit) {
-                            return;
-                        }
+        .spawn({
+            let stop = stop.clone();
+            move || run_single_session_guard(&input_rx, &out_tx, &is_transcribing, &stop)
+        });
+    let thread = match spawned {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            // The output's sender went with the closure: the provider sees a
+            // closed stream and ends.
+            log::error!("Audio session guard: failed to start the guard thread: {error}");
+            None
+        }
+    };
+    (out_rx, SingleSessionGuardHandle { stop, thread })
+}
+
+fn run_single_session_guard(
+    input_rx: &Receiver<ProcessedAudioChunk>,
+    out_tx: &crossbeam_channel::Sender<ProcessedAudioChunk>,
+    is_transcribing: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    let mut guard = SingleSessionGuard::new();
+    // A full output is waited on in steps, so a stop is noticed even when the
+    // provider has stopped reading and its receiver is still held.
+    let mut emit = |mut chunk: ProcessedAudioChunk| {
+        loop {
+            match out_tx.send_timeout(chunk, GUARD_POLL) {
+                Ok(()) => return true,
+                Err(crossbeam_channel::SendTimeoutError::Timeout(refused)) => {
+                    if stop.load(Ordering::Acquire) {
+                        return false;
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        if !is_transcribing.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        // As in the mixer: a closed input with transcription
-                        // still on flushes what the mix has buffered.
-                        if is_transcribing.load(Ordering::Relaxed) {
-                            guard.drain(&mut emit);
-                        }
-                        break;
-                    }
+                    chunk = refused;
                 }
-                while let Ok(chunk) = input_rx.try_recv() {
-                    if !guard.route(chunk, &mut emit) {
-                        return;
-                    }
-                }
-                if !guard.pump(&mut emit) {
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+            }
+        }
+    };
+    // Nothing is taken off the queue once the session has asked for a stop.
+    while !stop.load(Ordering::Acquire) {
+        match input_rx.recv_timeout(GUARD_POLL) {
+            Ok(chunk) => {
+                if !guard.route(chunk, &mut emit) {
                     return;
                 }
             }
-        });
-    out_rx
+            Err(RecvTimeoutError::Timeout) => {
+                if !is_transcribing.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // As in the mixer: a closed input with transcription
+                // still on flushes what the mix has buffered.
+                if is_transcribing.load(Ordering::Relaxed) {
+                    guard.drain(&mut emit);
+                }
+                break;
+            }
+        }
+        while !stop.load(Ordering::Acquire)
+            && let Ok(chunk) = input_rx.try_recv()
+        {
+            if !guard.route(chunk, &mut emit) {
+                return;
+            }
+        }
+        if !guard.pump(&mut emit) {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1537,7 +1643,7 @@ mod tests {
     fn spawned_guard_passes_one_source_through_and_stops() {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let is_transcribing = Arc::new(AtomicBool::new(true));
-        let guarded_rx = spawn_single_session_guard(rx, is_transcribing.clone());
+        let (guarded_rx, _guard) = spawn_single_session_guard(rx, is_transcribing.clone());
         tx.send(chunk("mic", 0.25, 7_000)).unwrap();
 
         let forwarded = guarded_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2227,11 +2333,16 @@ mod tests {
         );
     }
 
+    /// The 100 samples can only leave on the idle flush or on the flush at
+    /// input close. The idle flush is on a wall clock: a mixer thread held up
+    /// past it between reading the samples and pumping would flush them
+    /// whatever the cancellation did. It is turned off here, so the only
+    /// flush left is the one this test is about.
     #[test]
     fn a_stopped_transcription_does_not_flush_on_input_close() {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let is_transcribing = Arc::new(AtomicBool::new(true));
-        let mixed_rx = spawn_mixer(rx, is_transcribing.clone());
+        let mixed_rx = spawn_mixer_flushing_after(rx, is_transcribing.clone(), Duration::MAX);
         tx.send(chunk("mic", 0.25, 4_000)).unwrap();
         assert_eq!(
             mixed_rx
@@ -2261,7 +2372,7 @@ mod tests {
     fn spawned_guard_flushes_the_mix_when_the_input_closes() {
         let (tx, rx) = crossbeam_channel::bounded(8);
         let is_transcribing = Arc::new(AtomicBool::new(true));
-        let guarded_rx = spawn_single_session_guard(rx, is_transcribing);
+        let (guarded_rx, _guard) = spawn_single_session_guard(rx, is_transcribing);
         tx.send(chunk("mic", 0.5, 1_000)).unwrap();
         // The second source's frame waits for the first, which never comes.
         tx.send(chunk("system", 0.5, 90_000)).unwrap();
@@ -2274,5 +2385,173 @@ mod tests {
         assert_eq!(out[1].num_frames, FRAME);
         assert_eq!(out[1].timestamp, Some(Duration::from_millis(90_000)));
         assert!((out[1].data[0] - 0.5).abs() < 1e-6);
+    }
+
+    /// CodeRabbit speech/mod.rs:6192. A session's guard reads the speech
+    /// queue the next session reads too, and `is_transcribing` is shared
+    /// between them: it is still set here, as it is when a stop is followed at
+    /// once by a start. Dropping the handle, which the session does when it
+    /// ends, is what stops the guard.
+    #[test]
+    fn a_dropped_guard_handle_joins_the_guard_before_the_queue_is_read_again() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let is_transcribing = Arc::new(AtomicBool::new(true));
+        let (guarded_rx, handle) = spawn_single_session_guard(rx.clone(), is_transcribing.clone());
+        tx.send(chunk("mic", 0.5, 1_000)).unwrap();
+        assert_eq!(
+            guarded_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .timestamp,
+            Some(Duration::from_millis(1_000))
+        );
+
+        // The session ends: its provider stops reading, then the guard goes.
+        drop(guarded_rx);
+        drop(handle);
+
+        // The join is over, so the old guard is not reading the queue: the
+        // next session's first chunk stays where that session will find it.
+        tx.send(chunk("mic", 0.75, 0)).unwrap();
+        let (next_rx, _next) = spawn_single_session_guard(rx, is_transcribing);
+        let first = next_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first.timestamp, Some(Duration::ZERO));
+        assert!((first.data[0] - 0.75).abs() < 1e-6);
+    }
+
+    /// The provider stopped reading with the guard's output full and its
+    /// receiver still held. The guard is waiting for room; the stop reaches it
+    /// all the same, and it takes nothing more off the queue.
+    #[test]
+    fn a_guard_blocked_on_a_full_output_still_stops_and_joins() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let is_transcribing = Arc::new(AtomicBool::new(true));
+        let (guarded_rx, handle) = spawn_single_session_guard(rx.clone(), is_transcribing);
+        let sent = OUTPUT_CAPACITY + 8;
+        for index in 0..sent as u64 {
+            tx.send(chunk("mic", 0.5, index * 32)).unwrap();
+        }
+        // The output fills and the guard holds the chunk that did not fit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx.len() > sent - OUTPUT_CAPACITY - 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the guard never filled its output"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(guarded_rx.len(), OUTPUT_CAPACITY);
+
+        drop(handle);
+
+        assert_eq!(
+            rx.len(),
+            sent - OUTPUT_CAPACITY - 1,
+            "nothing was taken off the queue after the stop"
+        );
+        assert_eq!(guarded_rx.len(), OUTPUT_CAPACITY);
+    }
+
+    /// CodeRabbit mixer.rs:41. The mic is the clock reference. Its stream
+    /// generation changes on a chunk with no timestamp while the system source
+    /// contributes a timed one. The frame of the reset is the mic's new
+    /// generation and is unstamped: it does not take the system source's
+    /// clock. The system source takes over on the frame after it.
+    #[test]
+    fn an_untimed_reference_reset_is_unstamped_even_beside_a_timed_peer() {
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk("mic", 0.1, 1_000));
+        mixer.ingest(chunk("system", 0.1, 90_000));
+        let before = pull(&mut mixer);
+        assert_eq!(before.timestamp, Some(Duration::from_millis(1_000)));
+        assert_eq!(before.metadata.clock_generation, 0);
+
+        let reset = AudioDiscontinuity::StreamGenerationChange {
+            previous: 0,
+            current: 1,
+        };
+        let mut untimed = chunk_of("mic", FRAME, 0.2, None);
+        untimed.metadata.clock_generation = 1;
+        untimed.metadata.stream_generation = 1;
+        untimed.metadata.boundaries.push(AudioSegmentBoundary {
+            timestamp: None,
+            ..boundary(reset, 0)
+        });
+        mixer.ingest(untimed);
+        mixer.ingest(chunk("system", 0.1, 90_032));
+
+        let unstamped = pull(&mut mixer);
+        assert_eq!(
+            unstamped.timestamp, None,
+            "the reset frame is not stamped on the system source's clock"
+        );
+        assert_eq!(unstamped.metadata.clock_generation, 1);
+        assert_eq!(unstamped.metadata.stream_generation, 1);
+        assert_eq!(unstamped.metadata.boundaries.len(), 1);
+        assert_eq!(
+            unstamped.metadata.boundaries[0].discontinuities,
+            vec![reset]
+        );
+        assert!(!unstamped.metadata.boundaries[0].contributor_only);
+        assert!(unstamped.metadata.has_clock_change());
+
+        // The mic is still untimed on the next frame: now the timed source
+        // takes over, as a clock of its own.
+        let mut still_untimed = chunk_of("mic", FRAME, 0.2, None);
+        still_untimed.metadata.clock_generation = 1;
+        still_untimed.metadata.stream_generation = 1;
+        mixer.ingest(still_untimed);
+        mixer.ingest(chunk("system", 0.1, 90_064));
+        let taken_over = pull(&mut mixer);
+        assert_eq!(taken_over.timestamp, Some(Duration::from_millis(90_064)));
+        assert_eq!(taken_over.metadata.clock_generation, 2);
+        assert_eq!(
+            taken_over.metadata.boundaries[0].discontinuities,
+            vec![AudioDiscontinuity::TimestampEstablished]
+        );
+    }
+
+    /// The two cases the change above leaves alone.
+    #[test]
+    fn a_timed_reference_reset_and_an_untimed_reference_without_one_are_as_before() {
+        // A reset the reference reports with a timestamp is followed at once.
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk("mic", 0.1, 1_000));
+        mixer.ingest(chunk("system", 0.1, 90_000));
+        let _ = pull(&mut mixer);
+        let mut timed = chunk("mic", 0.2, 200);
+        timed.metadata.clock_generation = 1;
+        timed.metadata.stream_generation = 1;
+        timed.metadata.boundaries.push(boundary(
+            AudioDiscontinuity::StreamGenerationChange {
+                previous: 0,
+                current: 1,
+            },
+            200,
+        ));
+        mixer.ingest(timed);
+        mixer.ingest(chunk("system", 0.1, 90_032));
+        let reset = pull(&mut mixer);
+        assert_eq!(reset.timestamp, Some(Duration::from_millis(200)));
+        assert_eq!(reset.metadata.clock_generation, 1);
+
+        // A reference that merely has no timestamp, with no clock change, is
+        // replaced by the timed source on that same frame.
+        let mut mixer = AudioMixer::new();
+        mixer.ingest(chunk("mic", 0.1, 1_000));
+        mixer.ingest(chunk("system", 0.1, 90_000));
+        let _ = pull(&mut mixer);
+        mixer.ingest(chunk_of("mic", FRAME, 0.2, None));
+        mixer.ingest(chunk("system", 0.1, 90_032));
+        let replaced = pull(&mut mixer);
+        assert_eq!(replaced.timestamp, Some(Duration::from_millis(90_032)));
+        assert_eq!(replaced.metadata.clock_generation, 1);
+        assert_eq!(
+            replaced.metadata.boundaries[0].discontinuities,
+            vec![AudioDiscontinuity::ClockReset {
+                previous_expected: Duration::from_millis(1_032),
+                observed: Duration::from_millis(90_032),
+            }]
+        );
     }
 }

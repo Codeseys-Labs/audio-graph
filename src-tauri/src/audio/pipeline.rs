@@ -16,6 +16,7 @@ use rubato::{
 };
 
 use super::capture::{AudioChunk, CaptureBufferDrops, CaptureTimestampOrigin};
+use crate::diarization::bus::ClockStretchTracker;
 
 /// Ordered input to the process-lifetime audio pipeline. Reset travels on the
 /// same channel as raw audio, so its acknowledgement proves every older chunk
@@ -117,6 +118,14 @@ pub struct ProcessedAudioMetadata {
     /// Local to a source and reset with the session. Advances when its clock,
     /// timestamp domain, capture generation, or sample rate changes.
     pub clock_generation: u64,
+    /// Times the source's clock restarted within `clock_generation` before
+    /// this PCM without the generation advancing: the first timestamp after
+    /// audio that had none is one. Counted where the chunk is produced, so
+    /// every reader of the bus is told the same count whatever its own queue
+    /// lost. With `clock_generation` it names the stretch of the clock the
+    /// chunk is on (`diarization::bus::ClockStretch`). Always 0 on a mixed
+    /// chunk.
+    pub clock_restart: u64,
     pub stream_generation: u64,
     /// Timestamp domain for chunks that carry a timestamp.
     pub timestamp_origin: CaptureTimestampOrigin,
@@ -222,6 +231,8 @@ struct SourcePipelineState {
     current_timestamp: Option<Duration>,
     expected_input_timestamp: Option<Duration>,
     metadata: ProcessedAudioMetadata,
+    /// Names the stretch of the source's clock each emitted chunk is on.
+    stretches: ClockStretchTracker,
     /// Set once this source has logged a scrubbed non-finite sample, so a
     /// broken device cannot flood the log at chunk rate.
     non_finite_reported: bool,
@@ -242,6 +253,7 @@ impl SourcePipelineState {
             current_timestamp: None,
             expected_input_timestamp: None,
             metadata: ProcessedAudioMetadata::default(),
+            stretches: ClockStretchTracker::default(),
             non_finite_reported: false,
         }
     }
@@ -601,7 +613,7 @@ impl AudioPipeline {
             let scrubbed = scrub_non_finite(&mut chunk_data);
             state.report_non_finite(scrubbed, "resampled");
 
-            let processed = ProcessedAudioChunk {
+            let mut processed = ProcessedAudioChunk {
                 source_id: Arc::clone(source_id),
                 num_frames: chunk_data.len(),
                 data: chunk_data,
@@ -613,6 +625,10 @@ impl AudioPipeline {
                     ..state.metadata
                 },
             };
+            // The one place the chunk's stretch of the clock is named. Every
+            // consumer reads it off the chunk instead of counting restarts
+            // over whatever its own queue delivered.
+            processed.metadata.clock_restart = state.stretches.observe(&processed).restart;
 
             if let Err(e) = output_tx.send(ProcessedPipelineMessage::Chunk(processed)) {
                 log::warn!("AudioPipeline: downstream channel closed: {}", e);
@@ -751,6 +767,59 @@ mod tests {
             timestamp: Some(timestamp),
             metadata: Default::default(),
         }
+    }
+
+    /// CodeRabbit bus.rs:222. The pipeline is the one producer of a source's
+    /// chunks, so it names the stretch of the clock each is on. A source's
+    /// first timestamp after audio that had none restarts a diarization
+    /// lane's clock without a new clock generation: the chunks say so.
+    #[test]
+    fn pipeline_stamps_each_chunk_with_the_restarts_within_its_clock_generation() {
+        let frames = TARGET_CHUNK_FRAMES * 2;
+        let untimed = AudioChunk {
+            timestamp: None,
+            ..timed_input("mic", TARGET_SAMPLE_RATE, frames, Duration::ZERO, 0.25)
+        };
+        let established_at = Duration::from_secs(3);
+        let chunks = process_inputs([
+            untimed,
+            timed_input("mic", TARGET_SAMPLE_RATE, frames, established_at, 0.5),
+            // A step back is a clock change: a new generation, counted from 0.
+            timed_input(
+                "mic",
+                TARGET_SAMPLE_RATE,
+                frames,
+                Duration::from_secs(1),
+                0.75,
+            ),
+        ]);
+        let stretches: Vec<(Option<Duration>, u64, u64)> = chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.timestamp,
+                    chunk.metadata.clock_generation,
+                    chunk.metadata.clock_restart,
+                )
+            })
+            .collect();
+        let chunk_duration = processed_audio_duration(TARGET_CHUNK_FRAMES);
+        assert_eq!(
+            stretches,
+            vec![
+                (None, 0, 0),
+                (None, 0, 0),
+                (Some(established_at), 0, 1),
+                (Some(established_at + chunk_duration), 0, 1),
+                (Some(Duration::from_secs(1)), 1, 0),
+                (Some(Duration::from_secs(1) + chunk_duration), 1, 0),
+            ]
+        );
+        assert_eq!(
+            chunks[2].metadata.boundaries[0].discontinuities,
+            vec![AudioDiscontinuity::TimestampEstablished]
+        );
+        assert!(!chunks[2].metadata.has_clock_change());
     }
 
     fn process_inputs(inputs: impl IntoIterator<Item = AudioChunk>) -> Vec<ProcessedAudioChunk> {

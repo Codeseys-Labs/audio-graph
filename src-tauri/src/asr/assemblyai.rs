@@ -277,9 +277,10 @@ pub struct AssemblyAiV3Parser {
     sources: StreamSourceTimeline,
     /// Provider sessions begun on this stream. A reconnect begins a new one,
     /// whose word offsets count from its own first audio and no longer line
-    /// up with `sources`.
+    /// up with `sources`, and whose turns are numbered from 0 again.
     sessions_begun: u64,
     response_sequence: u64,
+    /// The turns of the provider session in progress, by `turn_order`.
     turns: HashMap<u64, AssemblyAiV3Turn>,
 }
 
@@ -371,6 +372,13 @@ impl AssemblyAiV3Parser {
         }
     }
 
+    /// Which provider session of this stream is in progress: 0 for the first,
+    /// one more for each reconnect. A `turn_order` names a turn only within
+    /// one of them, so every id made from it carries this too.
+    fn session_epoch(&self) -> u64 {
+        self.sessions_begun.saturating_sub(1)
+    }
+
     /// The source a turn first seen now, starting at `start_ms` of the
     /// stream's audio, is attributed to.
     fn source_for_new_turn(&self, start_ms: Option<u64>) -> Arc<str> {
@@ -396,6 +404,12 @@ impl AssemblyAiV3Parser {
         match response.message_type.as_str() {
             "Begin" => {
                 self.sessions_begun += 1;
+                if self.sessions_begun > 1 {
+                    // A reconnect. The new session numbers its turns from 0
+                    // again: its turn 0 is not a revision of the turn 0
+                    // before it, and does not take that turn's source.
+                    self.turns.clear();
+                }
                 Ok(AssemblyAiV3ParsedMessage {
                     session_id: response.id,
                     revisions: Vec::new(),
@@ -461,7 +475,7 @@ impl AssemblyAiV3Parser {
         }
 
         let turn_order = response.turn_order.unwrap_or(self.response_sequence - 1);
-        let provider_item_id = assemblyai_v3_provider_item_id(turn_order);
+        let provider_item_id = assemblyai_v3_provider_item_id(self.session_epoch(), turn_order);
         let new_turn_source = (!self.turns.contains_key(&turn_order))
             .then(|| self.source_for_new_turn(min_start_ms(&response.words)));
         let turn = self
@@ -474,7 +488,7 @@ impl AssemblyAiV3Parser {
         turn.revision_number += 1;
         let revision_number = turn.revision_number;
         let source_id = Arc::clone(&turn.source_id);
-        let span_id = assemblyai_v3_span_id(&source_id, turn_order);
+        let span_id = assemblyai_v3_span_id(&source_id, &provider_item_id);
         let supersedes = (revision_number > 1).then(|| revision_ref(&span_id, revision_number - 1));
         let is_final = response.end_of_turn.unwrap_or(false);
         let speaker_id = response.speaker_label.clone();
@@ -517,8 +531,9 @@ impl AssemblyAiV3Parser {
         })
     }
 
-    /// The source `turn_order`'s span is named for: the one the turn was
-    /// emitted under, or the current one for a turn not emitted yet.
+    /// The source `turn_order`'s span is named for: the one the turn of the
+    /// session in progress was emitted under, or the current one for a turn
+    /// not emitted yet.
     fn turn_source_id(&self, turn_order: u64) -> &str {
         self.turns.get(&turn_order).map_or_else(
             || self.sources.latest().unwrap_or(&self.source_id),
@@ -533,13 +548,14 @@ impl AssemblyAiV3Parser {
         revisions
             .into_iter()
             .map(|revision| {
-                let provider_item_id = assemblyai_v3_provider_item_id(revision.turn_order);
+                let provider_item_id =
+                    assemblyai_v3_provider_item_id(self.session_epoch(), revision.turn_order);
                 let speaker_id = revision.speaker_label.clone();
                 AssemblyAiV3SpeakerRevision {
                     turn_order: revision.turn_order,
                     span_id: assemblyai_v3_span_id(
                         self.turn_source_id(revision.turn_order),
-                        revision.turn_order,
+                        &provider_item_id,
                     ),
                     provider_item_id,
                     speaker_id: speaker_id.clone(),
@@ -562,12 +578,19 @@ impl AssemblyAiV3Parser {
     }
 }
 
-fn assemblyai_v3_provider_item_id(turn_order: u64) -> String {
-    format!("turn-{turn_order}")
+/// The provider's name for a turn of provider session `session_epoch` of a
+/// stream. The first session keeps the plain id; a session begun by a
+/// reconnect adds its number, so its turn 0 is not the first session's.
+fn assemblyai_v3_provider_item_id(session_epoch: u64, turn_order: u64) -> String {
+    if session_epoch == 0 {
+        format!("turn-{turn_order}")
+    } else {
+        format!("session-{session_epoch}:turn-{turn_order}")
+    }
 }
 
-fn assemblyai_v3_span_id(source_id: &str, turn_order: u64) -> String {
-    format!("{ASSEMBLYAI_PROVIDER}:{source_id}:turn-{turn_order}")
+fn assemblyai_v3_span_id(source_id: &str, provider_item_id: &str) -> String {
+    format!("{ASSEMBLYAI_PROVIDER}:{source_id}:{provider_item_id}")
 }
 
 fn revision_ref(span_id: &str, revision_number: u64) -> String {
@@ -2082,8 +2105,11 @@ mod tests {
         // A second source appears 6 s in: the guard now sends the mix.
         parser.set_source_timeline(&mic_then_mixed(Some(6_000)));
 
-        // The turn in progress keeps its source and its span.
-        let continued = turn_revision(&mut parser, turn_at(1, "how are you", true, Some(4_000)));
+        // The turn in progress keeps its source and its span. This revision
+        // carries no word offsets: a turn first seen now without them would
+        // be the mix's, so the source is the one stored, not one worked out
+        // again.
+        let continued = turn_revision(&mut parser, turn_at(1, "how are you", true, None));
         assert_eq!(continued.source_id, "mic");
         assert_eq!(continued.span_id, open.span_id);
         assert_eq!(continued.revision_number, 2);
@@ -2096,8 +2122,8 @@ mod tests {
         let mixed = turn_revision(&mut parser, turn_at(2, "fine thanks", true, Some(6_200)));
         assert_eq!(mixed.source_id, "mixed");
         assert_eq!(mixed.revision_number, 1);
-        assert_ne!(mixed.span_id, assemblyai_v3_span_id("mic", 2));
-        assert_eq!(mixed.span_id, assemblyai_v3_span_id("mixed", 2));
+        assert_ne!(mixed.span_id, assemblyai_v3_span_id("mic", "turn-2"));
+        assert_eq!(mixed.span_id, assemblyai_v3_span_id("mixed", "turn-2"));
 
         // Speaker revisions land on each turn's own span.
         let spans = |parser: &mut AssemblyAiV3Parser, order| {
@@ -2132,13 +2158,12 @@ mod tests {
             turn_at(0, "one more thing", false, Some(28_000)),
         );
         assert_eq!(late.source_id, "mic", "its audio was the mic's alone");
-        assert_eq!(late.span_id, assemblyai_v3_span_id("mic", 0));
+        assert_eq!(late.span_id, assemblyai_v3_span_id("mic", "turn-0"));
 
         // Its later revisions stay on that source, whatever the stream sends.
-        let revised = turn_revision(
-            &mut parser,
-            turn_at(0, "one more thing to add", true, Some(28_000)),
-        );
+        // This one has no word offsets, which would place a new turn in the
+        // mix: the turn's stored source is what counts.
+        let revised = turn_revision(&mut parser, turn_at(0, "one more thing to add", true, None));
         assert_eq!(revised.source_id, "mic");
         assert_eq!(revised.span_id, late.span_id);
         assert_eq!(revised.revision_number, 2);
@@ -2167,6 +2192,71 @@ mod tests {
             turn_at(0, "after reconnect", true, Some(2_000)),
         );
         assert_eq!(turn.source_id, "mixed");
+    }
+
+    /// CodeRabbit assemblyai.rs:466. The stream switches from the mic to the
+    /// mix and the socket then reconnects. The new provider session numbers
+    /// its turns from 0 again; its turn 0 is a new turn of mixed audio, not a
+    /// revision of the mic turn 0 of the session before.
+    #[test]
+    fn a_reconnected_session_does_not_reuse_the_turns_of_the_one_before() {
+        fn speaker_span(parser: &mut AssemblyAiV3Parser, order: u64) -> String {
+            let frame = json!({
+                "type": "SpeakerRevision",
+                "revisions": [{"turn_order": order, "speaker_label": "B", "words": []}],
+            })
+            .to_string();
+            let mut parsed = parser.parse_message(&frame, 3).unwrap();
+            parsed.speaker_revisions.remove(0).span_id
+        }
+
+        let begin = r#"{"type":"Begin","id":"session"}"#;
+        let mut parser = AssemblyAiV3Parser::new("mic");
+        parser.set_source_timeline(&mic_then_mixed(None));
+        parser.parse_message(begin, 1).unwrap();
+        let before = turn_revision(&mut parser, turn_at(0, "hello", true, Some(0)));
+        assert_eq!(before.source_id, "mic");
+        assert_eq!(before.span_id, assemblyai_v3_span_id("mic", "turn-0"));
+        assert_eq!(speaker_span(&mut parser, 0), before.span_id);
+
+        // A second source appears, then the socket reconnects.
+        parser.set_source_timeline(&mic_then_mixed(Some(6_000)));
+        parser.parse_message(begin, 2).unwrap();
+
+        let after = turn_revision(&mut parser, turn_at(0, "hello again", false, Some(0)));
+        assert_eq!(after.source_id, "mixed", "not the source of the old turn 0");
+        assert_eq!(after.revision_number, 1, "a new turn, not a revision");
+        assert_eq!(after.supersedes, None);
+        assert_eq!(
+            after.span_id,
+            assemblyai_v3_span_id("mixed", "session-1:turn-0")
+        );
+        assert_ne!(after.span_id, before.span_id);
+        // Nor does it share the old turn's name with a mic span of its own.
+        assert_ne!(after.span_id, assemblyai_v3_span_id("mixed", "turn-0"));
+        assert_ne!(after.provider_item_id, before.provider_item_id);
+        assert_ne!(after.turn_id, before.turn_id);
+
+        // The new turn is revised on its own span, and its final transcript
+        // row is not the old turn's.
+        let finished = turn_revision(&mut parser, turn_at(0, "hello again all", true, None));
+        assert_eq!(finished.span_id, after.span_id);
+        assert_eq!(finished.revision_number, 2);
+        assert_eq!(
+            finished.supersedes.as_deref(),
+            Some(format!("{}@rev1", after.span_id).as_str())
+        );
+        assert_ne!(finished.transcript_segment_id, before.transcript_segment_id);
+        assert_eq!(speaker_span(&mut parser, 0), after.span_id);
+
+        // A second reconnect is told apart from the first.
+        parser.parse_message(begin, 4).unwrap();
+        let again = turn_revision(&mut parser, turn_at(0, "and again", true, None));
+        assert_eq!(
+            again.span_id,
+            assemblyai_v3_span_id("mixed", "session-2:turn-0")
+        );
+        assert_eq!(again.revision_number, 1);
     }
 
     #[test]

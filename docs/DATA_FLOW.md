@@ -428,14 +428,18 @@ source (`diarization/bus.rs`):
   speaker, or none.
 - **A clock restart starts a new interval.** Times before and after a restart
   are not comparable, so each stretch of a lane's clock is a `ClockInterval`:
-  the source's capture `clock_generation` plus a per-lane restart count. A
+  the stretch of the source's clock it lies in plus a per-lane restart count. A
   generation change is followed even when the chunk that reported it was
   dropped or carries no timestamp (the lane restarts at once and re-anchors on
   the first timestamp). Spans are kept and looked up by interval. A
   transcript segment carries the stretch of the clock its own audio came from
-  (`ClockStretch`: the clock generation and the restart within it, counted by
-  the ASR accumulator with the lane's clock rules) and is matched only against
-  spans of that stretch. So a span from before a restart never labels speech
+  (`ClockStretch`: the clock generation and the restart within it) and is
+  matched only against spans of that stretch. The stretch is named once, by
+  the audio pipeline, which follows each source's chunks with the lane's clock
+  rules and writes the restart count on every chunk
+  (`ProcessedAudioMetadata::clock_restart`). The lane and the ASR accumulator
+  both read it off the chunk, so they agree on it whatever either one's queue
+  dropped. So a span from before a restart never labels speech
   after it; a span from after one never labels a transcript, still queued, of
   the speech before it; and until the lane has covered the new clock the
   transcript keeps its fallback label. A transcript whose audio spans a
@@ -523,7 +527,12 @@ The batch path is the clearest example of **sequential-then-parallel**:
   is the Simple heuristic. When the segment's source has a local lane (section
   6.2), the worker then looks the segment up in the lane's spans by time
   overlap, within the stretch of the capture clock the segment's audio came
-  from, and the lane's speaker replaces the Simple label. With no lane, or one
+  from, and the lane's speaker replaces the Simple label. An ASR reports times
+  into the window's PCM, which has no samples for capture time the source
+  skipped (a capture gap, or chunks the ASR queue dropped). The window records
+  where such gaps fall, and the worker puts the transcript's times on the
+  capture clock before the lookup (`AccumulatedSegment::capture_span`,
+  `LocalLaneLabels::label_transcript`). With no lane, or one
   that has not covered that time yet, the Simple label stands. The
   diarization-only fallback (`run_speech_processor_diarization_only`, entered
   when a local streaming runtime is unavailable) labels its segments the same
@@ -579,7 +588,10 @@ sequenceDiagram
   one is evicted, starts a new mixed clock generation. When the reference's
   clock resets on audio that carries no timestamp, the new generation is
   unstamped until the reference's first timestamp, which is then followed as
-  it is; the old clock is not counted on into it. Samples the mixer itself
+  it is; the old clock is not counted on into it. The frame that holds that
+  reset is unstamped even when another source in it has a timestamp; that
+  source takes over as the reference from the next frame, if the reference
+  still has none. Samples the mixer itself
   drops from an overfull source buffer are reported as a gap.
 - **A mixed chunk ends at a discontinuity, for every source.** When any source
   has a discontinuity inside the next frame, the frame is cut there for all of
@@ -619,7 +631,10 @@ sequenceDiagram
   source every chunk is forwarded untouched (no added buffering, original
   source id), and when a second source appears the guard switches, for the
   rest of the session, to the same `"mixed"` mix; the first source stays a
-  contributor from the first mixed frame on. Transcript attribution follows the
+  contributor from the first mixed frame on. The guard thread belongs to its
+  session: the session stops and joins it before it returns, so it is no
+  longer reading the speech queue when the next session starts. Transcript
+  attribution follows the
   audio: the AssemblyAI sender records the stream offset at which it starts
   sending the mix, and a turn is attributed by where its first word sits in
   the stream. A turn spoken before the switch is the first source's even when
@@ -627,7 +642,10 @@ sequenceDiagram
   it was reported under, including a turn still in progress; a turn of the
   audio sent after the switch is attributed to `mixed`. A turn with no word
   offsets, or one of a session re-established by a reconnect (its offsets
-  start over), takes the source the stream carries when it arrives. Local
+  start over), takes the source the stream carries when it arrives. A
+  reconnect also numbers the provider's turns from 0 again: turns of the new
+  provider session are new turns with ids of their own
+  (`session-<n>:turn-<k>`), never revisions of the earlier session's. Local
   Whisper and cloud-batch ASR handle N sources independently and are
   unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**

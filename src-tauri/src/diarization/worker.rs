@@ -979,7 +979,11 @@ mod tests {
     const SR: u64 = 16_000;
 
     fn interval(generation: u64, epoch: u64) -> ClockInterval {
-        ClockInterval { generation, epoch }
+        ClockInterval {
+            generation,
+            restart: 0,
+            epoch,
+        }
     }
 
     /// A feed and a worker with an unbounded "ring" between them: what the
