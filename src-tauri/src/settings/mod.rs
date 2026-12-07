@@ -1036,6 +1036,33 @@ pub enum DiarizationMode {
     Provider,
     Local,
     Hybrid,
+    /// Zero-ML topology attribution (#703): every transcript is attributed to
+    /// the capture source it came from (`provider: "source_topology"`), from
+    /// the source id and its `AudioChannelProvenanceKind` alone. No neural
+    /// lane, no provider diarization and no RMS/ZCR heuristic runs.
+    SourceOnly,
+}
+
+/// How a session's capture sources reach a single-socket streaming STT
+/// provider (#703).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[derive(Default)]
+pub enum AudioRoutingPolicy {
+    /// The sources are summed into one mono stream (`audio::mixer`).
+    #[default]
+    MixedMono,
+    /// Opt-in: each capture source keeps a channel of its own in one
+    /// interleaved stream (`audio::multichannel_mux`). Used only with a
+    /// provider whose adapter is proven to keep channels apart; every other
+    /// provider keeps [`Self::MixedMono`].
+    SourceMappedMultichannel,
+}
+
+impl AudioRoutingPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
@@ -1056,6 +1083,10 @@ pub struct DiarizationSettings {
     pub speaker_count: DiarizationSpeakerCount,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_speakers: Option<u32>,
+    /// Omitted from saved settings while it is the default, so settings files
+    /// written before #703 read and write back unchanged.
+    #[serde(default, skip_serializing_if = "AudioRoutingPolicy::is_default")]
+    pub audio_routing: AudioRoutingPolicy,
 }
 
 impl DiarizationSettings {
@@ -2962,6 +2993,7 @@ mod tests {
             mode: DiarizationMode::Hybrid,
             speaker_count: DiarizationSpeakerCount::Fixed,
             max_speakers: Some(4),
+            ..DiarizationSettings::default()
         });
         assert!(matches!(
             deepgram,
@@ -3003,6 +3035,7 @@ mod tests {
             mode: DiarizationMode::Provider,
             speaker_count: DiarizationSpeakerCount::Auto,
             max_speakers: None,
+            ..DiarizationSettings::default()
         });
         assert!(matches!(
             deepgram,
@@ -3039,6 +3072,7 @@ mod tests {
             mode: DiarizationMode::Provider,
             speaker_count: DiarizationSpeakerCount::Unbounded,
             max_speakers: None,
+            ..DiarizationSettings::default()
         });
         assert!(matches!(
             soniox,
@@ -3077,6 +3111,7 @@ mod tests {
             mode: DiarizationMode::Off,
             speaker_count: DiarizationSpeakerCount::Fixed,
             max_speakers: Some(2),
+            ..DiarizationSettings::default()
         });
         assert!(matches!(
             deepgram,
@@ -3131,6 +3166,7 @@ mod tests {
                 mode: DiarizationMode::Hybrid,
                 speaker_count: DiarizationSpeakerCount::Fixed,
                 max_speakers: Some(6),
+                ..DiarizationSettings::default()
             },
             ..AppSettings::default()
         };
@@ -3151,6 +3187,87 @@ mod tests {
 
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.diarization, DiarizationSettings::default());
+    }
+
+    /// #703: `source_only` is a mode like the others on the wire, and it
+    /// turns provider diarization off like `off` and `local` do.
+    #[test]
+    fn source_only_diarization_mode_round_trips() {
+        assert_eq!(
+            serde_json::to_string(&DiarizationMode::SourceOnly).unwrap(),
+            "\"source_only\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DiarizationMode>("\"source_only\"").unwrap(),
+            DiarizationMode::SourceOnly
+        );
+
+        let settings = AppSettings {
+            diarization: DiarizationSettings {
+                mode: DiarizationMode::SourceOnly,
+                ..DiarizationSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let yaml = config_codec().serialize_config_yaml(&settings).unwrap();
+        assert!(yaml.contains("mode: source_only"), "{yaml}");
+        let back = config_codec().parse_config_yaml(&yaml).unwrap();
+        assert_eq!(back.diarization, settings.diarization);
+
+        assert!(!settings.diarization.provider_diarization_enabled(true));
+        assert!(!settings.diarization.provider_diarization_enabled(false));
+        // The modes that were there before are spelled as they were.
+        for (mode, wire) in [
+            (DiarizationMode::Off, "off"),
+            (DiarizationMode::Local, "local"),
+            (DiarizationMode::Provider, "provider"),
+            (DiarizationMode::Hybrid, "hybrid"),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("\"{wire}\""));
+        }
+    }
+
+    /// #703: source-mapped multichannel is an opt-in. The default routing is
+    /// not written, so a settings file that never chose it is unchanged, and
+    /// one written before the field existed reads back as mixed mono.
+    #[test]
+    fn audio_routing_is_opt_in_and_absent_from_default_settings() {
+        assert_eq!(AudioRoutingPolicy::default(), AudioRoutingPolicy::MixedMono);
+        assert_eq!(
+            DiarizationSettings::default().audio_routing,
+            AudioRoutingPolicy::MixedMono
+        );
+        let default_json = serde_json::to_value(DiarizationSettings::default()).unwrap();
+        assert!(
+            default_json.get("audio_routing").is_none(),
+            "{default_json}"
+        );
+
+        let before: DiarizationSettings =
+            serde_json::from_str(r#"{"mode":"hybrid","speaker_count":"auto"}"#).unwrap();
+        assert_eq!(before.audio_routing, AudioRoutingPolicy::MixedMono);
+
+        let settings = AppSettings {
+            diarization: DiarizationSettings {
+                audio_routing: AudioRoutingPolicy::SourceMappedMultichannel,
+                ..DiarizationSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let yaml = config_codec().serialize_config_yaml(&settings).unwrap();
+        assert!(
+            yaml.contains("audio_routing: source_mapped_multichannel"),
+            "{yaml}"
+        );
+        let back = config_codec().parse_config_yaml(&yaml).unwrap();
+        assert_eq!(
+            back.diarization.audio_routing,
+            AudioRoutingPolicy::SourceMappedMultichannel
+        );
+        assert_eq!(
+            serde_json::from_str::<AudioRoutingPolicy>("\"mixed_mono\"").unwrap(),
+            AudioRoutingPolicy::MixedMono
+        );
     }
 
     /// audio-graph-83cc T3: `AgentAutoAnswerSettings` round-trips through

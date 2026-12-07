@@ -397,8 +397,26 @@ source (`diarization/bus.rs`):
   provider transcribes. They run next to every provider when the diarization
   mode is `Local` or `Hybrid`; under `Provider` they run only on the paths with
   no provider speakers (Local Whisper, cloud batch, the diarization-only
-  fallback); never under `Off`. The consumer is gated by
+  fallback); never under `Off` or `SourceOnly`. The consumer is gated by
   `diarization_bus_active`, so a session with no local lane queues nothing.
+- **`SourceOnly`: the capture source is the speaker (#703).** No lane, no
+  provider diarization and no Simple heuristic runs, on any ASR path. The
+  shared transcript tail attributes each transcript from its `source_id` and
+  that source's `AudioChannelProvenanceKind`, and emits a
+  `provider: "source_topology"` span on a per-source timeline, with the span
+  id `source_topology:{source}:{start_ms}-{end_ms}:{asr_span_id}`: the
+  transcript's own ASR span id is part of it, so two transcripts of one source
+  that round to the same millisecond are two spans, and attributing the same
+  transcript again is the same span. Soniox's revisions are committed in
+  groups (`ProviderReceipts::submit`) and never reach the shared tail; they
+  are attributed on that path, ahead of the commit, the same way. A Deepgram
+  or Soniox interim carries the same lane attribution in place of the
+  provider's speaker, but emits no span and counts towards no speaking total.
+  A lane's speaking total counts each ASR span once: a final that supersedes
+  an earlier final of its span (Deepgram's own final after its interim was
+  promoted) replaces what that one counted. A microphone is the local
+  input; app audio and meeting lanes are remote; a `Mixed` or `Unknown` source
+  is labelled as mixed or unverified audio and never as one person.
 - **Admitted with ASR.** When a session will run lanes, `start_transcribe`
   drains the consumer's queue and opens its gate *before* it publishes the
   transcription. The dispatcher queues diarization audio only while

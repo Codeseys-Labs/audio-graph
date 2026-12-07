@@ -71,6 +71,9 @@ pub enum DeepgramEvent {
         start: f64,
         duration: f64,
         words: Vec<DeepgramWord>,
+        /// The channel this result is about; `None` for single-channel audio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_scope: Option<ChannelScope>,
     },
     /// The session ended with a terminal diagnostic.
     #[serde(rename = "error")]
@@ -113,8 +116,35 @@ pub enum DeepgramEvent {
         end: Option<f64>,
         confidence: Option<f32>,
         turn_index: Option<u64>,
+        /// The channel this turn signal is about; `None` for single-channel
+        /// audio.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_scope: Option<ChannelScope>,
     },
 }
+
+/// The channel a [`DeepgramEvent::Transcript`] or [`DeepgramEvent::Turn`] is
+/// about (#703).
+///
+/// A multichannel session (`multichannel=true`) answers each channel in
+/// messages of its own, and says which in `channel_index: [index, count]`
+/// (`channel: [index, count]` on `UtteranceEnd` and `SpeechStarted`). The
+/// scope travels inside the event it scopes, never as a message of its own:
+/// the event channel has other senders (`disconnect()`'s fallback
+/// `Disconnected`), and nothing they send can come between an answer and its
+/// channel. An event of single-channel audio (`count` 1) carries none, so a
+/// mono session's events are what they always were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelScope {
+    /// Zero-based channel of the interleaved audio.
+    pub channel_index: u16,
+    /// How many channels the provider says the audio has.
+    pub channel_count: u16,
+}
+
+/// The most channels Deepgram transcribes apart in one multichannel request
+/// (developers.deepgram.com/docs/multichannel, read 2026-12-06).
+pub const DEEPGRAM_MAX_CHANNELS: u16 = 20;
 
 /// Deepgram-specific turn signals before they are normalized by the speech
 /// processor into the app-wide `turn-event` IPC payload.
@@ -198,6 +228,27 @@ pub struct DeepgramConfig {
     pub keyterms: Vec<String>,
     /// Runtime privacy guard for session audio egress.
     pub content_egress_policy: crate::asr::ProviderContentEgressPolicy,
+    /// Channels of the interleaved PCM passed to `send_audio` (#703). `1` is
+    /// the mono stream every session sent before; more than one asks Deepgram
+    /// to transcribe the channels apart (`multichannel=true`), on the Nova
+    /// (v1) endpoint only. See [`DeepgramConfig::wire_channels`].
+    pub channels: u16,
+}
+
+impl DeepgramConfig {
+    /// The channel count the socket is opened with: [`Self::channels`], held
+    /// to what the endpoint is proven to take. Flux (v2) stays mono (nothing
+    /// in this adapter reads a channel from a Flux turn event), and a count
+    /// outside `1..=`[`DEEPGRAM_MAX_CHANNELS`] is mono as well.
+    pub fn wire_channels(&self) -> u16 {
+        if uses_flux_endpoint(&sanitize_deepgram_model(&self.model))
+            || !(1..=DEEPGRAM_MAX_CHANNELS).contains(&self.channels)
+        {
+            1
+        } else {
+            self.channels
+        }
+    }
 }
 
 impl std::fmt::Debug for DeepgramConfig {
@@ -219,6 +270,7 @@ impl std::fmt::Debug for DeepgramConfig {
             // must never be logged — only the count (audio-graph-6470).
             .field("keyterms_count", &self.keyterms.len())
             .field("content_egress_policy", &self.content_egress_policy)
+            .field("channels", &self.channels)
             .finish()
     }
 }
@@ -1030,7 +1082,7 @@ fn encode_deepgram_keyterm(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, DEEPGRAM_KEYTERM_ENCODE_SET).to_string()
 }
 
-fn uses_flux_endpoint(model: &str) -> bool {
+pub(crate) fn uses_flux_endpoint(model: &str) -> bool {
     DEEPGRAM_FLUX_MODELS.contains(&upgrade_deepgram_model_alias(model).unwrap_or(model))
 }
 
@@ -1061,10 +1113,19 @@ fn deepgram_listen_url(config: &DeepgramConfig) -> String {
         // and the audio-graph-4aed multi-speaker-split tests pass unmodified
         // with these params added, so canned transcript payloads parse the
         // same either way (parser tolerance, not a live-API guarantee).
-        format!(
-            "wss://api.deepgram.com/v1/listen?encoding=linear16&sample_rate=16000&channels=1&model={}&interim_results=true&diarize={}&punctuate=true&smart_format=true&numerals=true",
-            model, config.enable_diarization
-        )
+        // #703: `channels` is the number of interleaved channels in the raw
+        // PCM, and `multichannel=true` asks for a transcript per channel
+        // (developers.deepgram.com/docs/multichannel). A mono session sends
+        // exactly the query it always sent.
+        let channels = config.wire_channels();
+        let mut url = format!(
+            "wss://api.deepgram.com/v1/listen?encoding=linear16&sample_rate=16000&channels={}&model={}&interim_results=true&diarize={}&punctuate=true&smart_format=true&numerals=true",
+            channels, model, config.enable_diarization
+        );
+        if channels > 1 {
+            url.push_str("&multichannel=true");
+        }
+        url
     };
 
     if is_flux {
@@ -1254,6 +1315,10 @@ async fn session_task_with_backoff(
     let mut socket = Some((initial_writer, initial_reader));
     let mut reconnect_attempts: u32 = 0;
     let flux = uses_flux_endpoint(&config.model);
+    // `run_io` counts the PCM samples it retires. A frame is one sample of
+    // every channel, so the frames a connection starts after are that count
+    // over the channel count (#703); mono divides by one.
+    let wire_channels = u64::from(config.wire_channels());
     let mut audio_frames = 0_u64;
     let mut reopened = false;
     let mut answers_pings = false;
@@ -1266,7 +1331,7 @@ async fn session_task_with_backoff(
         }
 
         let mut ready_at = (!flux).then(&now);
-        let connection_start = audio_frames;
+        let connection_start = audio_frames / wire_channels;
         let on_flux_connected = flux.then_some(|| {
             if stop_signal.reason().is_some() {
                 return;
@@ -1438,7 +1503,9 @@ async fn session_task_with_backoff(
                             if !flux {
                                 connected.store(true, Ordering::SeqCst);
                                 disconnected_emitted.store(false, Ordering::SeqCst);
-                                let _ = event_tx.send(DeepgramEvent::Reconnected { audio_frames });
+                                let _ = event_tx.send(DeepgramEvent::Reconnected {
+                                    audio_frames: audio_frames / wire_channels,
+                                });
                             }
                             break true;
                         }
@@ -1860,6 +1927,7 @@ fn process_server_message_with_acceptance(
             }
         }
         "Results" => {
+            let scope = channel_scope(parsed.get("channel_index"));
             // Extract transcript data from the Deepgram response.
             let is_final = parsed
                 .get("is_final")
@@ -1937,6 +2005,7 @@ fn process_server_message_with_acceptance(
                         start,
                         duration,
                         words,
+                        channel_scope: scope,
                     });
                 }
 
@@ -1951,6 +2020,7 @@ fn process_server_message_with_acceptance(
                             .get("turn_index")
                             .and_then(|v| v.as_u64())
                             .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                        channel_scope: scope,
                     });
                 }
             }
@@ -1992,6 +2062,7 @@ fn process_server_message_with_acceptance(
                     .get("turn_index")
                     .and_then(|v| v.as_u64())
                     .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                channel_scope: channel_scope(parsed.get("channel")),
             });
         }
         "SpeechStarted" => {
@@ -2009,6 +2080,7 @@ fn process_server_message_with_acceptance(
                     .get("turn_index")
                     .and_then(|v| v.as_u64())
                     .or_else(|| parsed.get("turnIndex").and_then(|v| v.as_u64())),
+                channel_scope: channel_scope(parsed.get("channel")),
             });
         }
         _ => {
@@ -2016,6 +2088,22 @@ fn process_server_message_with_acceptance(
         }
     }
     None
+}
+
+/// Reads Deepgram's `[index, count]` channel pair. `None` for single-channel
+/// audio (`count` 1) and for anything that is not a channel of the stream it
+/// names: a pair that does not place the message is not a channel.
+fn channel_scope(pair: Option<&Value>) -> Option<ChannelScope> {
+    let pair = pair?.as_array()?;
+    let [index, count] = pair.as_slice() else {
+        return None;
+    };
+    let channel_index = u16::try_from(index.as_u64()?).ok()?;
+    let channel_count = u16::try_from(count.as_u64()?).ok()?;
+    (channel_count > 1 && channel_index < channel_count).then_some(ChannelScope {
+        channel_index,
+        channel_count,
+    })
 }
 
 fn looks_like_deepgram_error_object(parsed: &Value) -> bool {
@@ -2097,6 +2185,8 @@ fn emit_simple_deepgram_turn(
         end,
         confidence,
         turn_index,
+        // Flux is not a multichannel endpoint: its turns name no channel.
+        channel_scope: None,
     });
 }
 
@@ -2675,6 +2765,7 @@ mod tests {
             eot_timeout_ms: None,
             keyterms: Vec::new(),
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
+            channels: 1,
         }
     }
 
@@ -2941,6 +3032,285 @@ mod tests {
                 "permissive flux partial must now be rejected: {invalid:?}"
             );
         }
+    }
+
+    // ── #703: source-mapped multichannel ────────────────────────────────
+
+    fn multichannel_config(model: &str, channels: u16) -> DeepgramConfig {
+        DeepgramConfig {
+            channels,
+            ..test_config(model)
+        }
+    }
+
+    #[test]
+    fn listen_url_asks_for_a_transcript_per_channel_of_interleaved_audio() {
+        let url = deepgram_listen_url(&multichannel_config("nova-3", 2));
+        assert!(
+            url.starts_with("wss://api.deepgram.com/v1/listen?"),
+            "{url}"
+        );
+        assert!(url.contains("&channels=2&"), "{url}");
+        assert!(url.contains("&multichannel=true"), "{url}");
+        assert!(!url.contains("channels=1"), "{url}");
+        // The raw-audio contract is otherwise the mono one.
+        assert!(url.contains("encoding=linear16&sample_rate=16000"), "{url}");
+
+        let max = deepgram_listen_url(&multichannel_config("nova-3", DEEPGRAM_MAX_CHANNELS));
+        assert!(max.contains("&channels=20&"), "{max}");
+        assert!(max.contains("&multichannel=true"), "{max}");
+    }
+
+    #[test]
+    fn a_mono_session_sends_the_query_it_always_sent() {
+        let url = deepgram_listen_url(&test_config("nova-3"));
+        assert!(url.contains("&channels=1&"), "{url}");
+        assert!(!url.contains("multichannel"), "{url}");
+        assert_eq!(test_config("nova-3").wire_channels(), 1);
+    }
+
+    #[test]
+    fn a_channel_count_the_endpoint_is_not_proven_to_take_is_mono() {
+        // Flux (v2) stays mono whatever the config says.
+        for model in [
+            "flux-general-en",
+            "flux-general-multi",
+            "flux-general",
+            "flux",
+        ] {
+            let config = multichannel_config(model, 2);
+            assert_eq!(config.wire_channels(), 1, "{model}");
+            let url = deepgram_listen_url(&config);
+            assert!(url.contains("/v2/listen?"), "{url}");
+            assert!(url.contains("&channels=1&"), "{url}");
+            assert!(!url.contains("multichannel"), "{url}");
+        }
+        // So is a count outside what Deepgram documents.
+        for channels in [0, DEEPGRAM_MAX_CHANNELS + 1, u16::MAX] {
+            let config = multichannel_config("nova-3", channels);
+            assert_eq!(config.wire_channels(), 1, "{channels}");
+            let url = deepgram_listen_url(&config);
+            assert!(url.contains("&channels=1&"), "{url}");
+            assert!(!url.contains("multichannel"), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_channel_count_is_in_the_config_debug_output() {
+        let debug = format!("{:?}", multichannel_config("nova-3", 2));
+        assert!(debug.contains("channels: 2"), "{debug}");
+    }
+
+    #[test]
+    fn a_channel_pair_scopes_only_a_channel_of_multichannel_audio() {
+        let scope = |pair: Value| {
+            channel_scope(Some(&pair)).map(|scope| (scope.channel_index, scope.channel_count))
+        };
+        assert_eq!(scope(serde_json::json!([0, 2])), Some((0, 2)));
+        assert_eq!(scope(serde_json::json!([1, 2])), Some((1, 2)));
+        assert_eq!(scope(serde_json::json!([19, 20])), Some((19, 20)));
+        // Single-channel audio has no channel to tell apart.
+        assert_eq!(scope(serde_json::json!([0, 1])), None);
+        // A pair that does not place the message is not a channel.
+        assert_eq!(scope(serde_json::json!([2, 2])), None);
+        assert_eq!(scope(serde_json::json!([0])), None);
+        assert_eq!(scope(serde_json::json!([0, 2, 4])), None);
+        assert_eq!(scope(serde_json::json!([-1, 2])), None);
+        assert_eq!(scope(serde_json::json!([0.5, 2])), None);
+        assert_eq!(scope(serde_json::json!([70000, 70001])), None);
+        assert_eq!(scope(serde_json::json!({"alternatives": []})), None);
+        assert_eq!(scope(serde_json::json!("0/2")), None);
+        assert_eq!(channel_scope(None), None);
+    }
+
+    #[test]
+    fn overlapping_channels_are_answered_apart_and_each_event_names_its_channel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let result = |channel: u16, text: &str, start: f64| {
+            serde_json::json!({
+                "type": "Results",
+                "channel_index": [channel, 2],
+                "is_final": true,
+                "speech_final": true,
+                "start": start,
+                "duration": 1.5,
+                "channel": {"alternatives": [{
+                    "transcript": text,
+                    "confidence": 0.9,
+                    "words": [{"word": text, "start": start, "end": start + 1.5,
+                               "confidence": 0.9, "speaker": 0}]
+                }]}
+            })
+            .to_string()
+        };
+        // The microphone (channel 0) and the remote party (channel 1) speak
+        // over each other: 0.5 s to 2.0 s and 0.0 s to 1.5 s.
+        handle_server_message(&result(1, "remote", 0.0), &tx);
+        handle_server_message(&result(0, "local", 0.5), &tx);
+
+        let events: Vec<DeepgramEvent> = rx.try_iter().collect();
+        let mut scoped = Vec::new();
+        let channel = |scope: &Option<ChannelScope>, what: &str| {
+            let scope = scope.unwrap_or_else(|| panic!("scoped {what}"));
+            assert_eq!(scope.channel_count, 2);
+            scope.channel_index
+        };
+        for event in &events {
+            match event {
+                DeepgramEvent::Transcript {
+                    text,
+                    start,
+                    channel_scope,
+                    ..
+                } => {
+                    scoped.push((channel(channel_scope, "transcript"), text.clone(), *start));
+                }
+                DeepgramEvent::Turn {
+                    kind,
+                    text,
+                    channel_scope,
+                    ..
+                } => {
+                    assert!(matches!(kind, DeepgramTurnKind::SpeechFinal));
+                    scoped.push((channel(channel_scope, "turn"), text.clone().unwrap(), -1.0));
+                }
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(
+            scoped,
+            vec![
+                (1, "remote".to_string(), 0.0),
+                (1, "remote".to_string(), -1.0),
+                (0, "local".to_string(), 0.5),
+                (0, "local".to_string(), -1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn utterance_end_and_speech_started_name_their_channel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        handle_server_message(
+            r#"{"type":"UtteranceEnd","channel":[1,2],"last_word_end":2.0}"#,
+            &tx,
+        );
+        handle_server_message(
+            r#"{"type":"SpeechStarted","channel":[0,2],"timestamp":2.5}"#,
+            &tx,
+        );
+        // The sentinel UtteranceEnd is still ignored, marker and all.
+        handle_server_message(
+            r#"{"type":"UtteranceEnd","channel":[0,2],"last_word_end":-1}"#,
+            &tx,
+        );
+        // One event per message: the channel is in the turn, not ahead of it.
+        let events: Vec<DeepgramEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(matches!(
+            events[0],
+            DeepgramEvent::Turn {
+                kind: DeepgramTurnKind::UtteranceEnd,
+                channel_scope: Some(ChannelScope {
+                    channel_index: 1,
+                    channel_count: 2
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1],
+            DeepgramEvent::Turn {
+                kind: DeepgramTurnKind::SpeechStarted,
+                channel_scope: Some(ChannelScope {
+                    channel_index: 0,
+                    channel_count: 2
+                }),
+                ..
+            }
+        ));
+    }
+
+    /// CodeRabbit speech/mod.rs:9273. The event channel has a second sender:
+    /// `disconnect()` emits its fallback `Disconnected` from the caller's
+    /// thread when the session task has not finished in time. Whatever that
+    /// sender interleaves, an answer and its channel are one message, so the
+    /// channel cannot be parted from the answer it scopes.
+    #[test]
+    fn a_lifecycle_event_from_another_sender_cannot_part_an_answer_from_its_channel() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let lifecycle = tx.clone();
+        let result = serde_json::json!({
+            "type": "Results",
+            "channel_index": [1, 2],
+            "is_final": true,
+            "speech_final": true,
+            "start": 0.0,
+            "duration": 1.0,
+            "channel": {"alternatives": [{
+                "transcript": "remote", "confidence": 0.9, "words": []
+            }]}
+        })
+        .to_string();
+        // The fallback fires before, between and after the session's messages.
+        lifecycle.send(DeepgramEvent::Disconnected).unwrap();
+        handle_server_message(&result, &tx);
+        lifecycle.send(DeepgramEvent::Disconnected).unwrap();
+        handle_server_message(
+            r#"{"type":"UtteranceEnd","channel":[1,2],"last_word_end":1.0}"#,
+            &tx,
+        );
+
+        let events: Vec<DeepgramEvent> = rx.try_iter().collect();
+        // No message is only a channel: nothing but the answers and the
+        // lifecycle events is on the wire.
+        assert_eq!(events.len(), 5, "{events:?}");
+        let scopes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                DeepgramEvent::Transcript { channel_scope, .. }
+                | DeepgramEvent::Turn { channel_scope, .. } => Some(*channel_scope),
+                DeepgramEvent::Disconnected => None,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        let remote = Some(ChannelScope {
+            channel_index: 1,
+            channel_count: 2,
+        });
+        assert_eq!(scopes, [remote, remote, remote]);
+    }
+
+    #[test]
+    fn single_channel_messages_carry_no_channel_marker() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        handle_server_message(
+            r#"{"type":"Results","channel_index":[0,1],"is_final":true,"speech_final":true,
+                "start":0.0,"duration":1.0,
+                "channel":{"alternatives":[{"transcript":"mono","confidence":0.9,"words":[]}]}}"#,
+            &tx,
+        );
+        handle_server_message(
+            r#"{"type":"UtteranceEnd","channel":[0,1],"last_word_end":1.0}"#,
+            &tx,
+        );
+        handle_server_message(
+            r#"{"type":"SpeechStarted","channel":[0,1],"timestamp":1.5}"#,
+            &tx,
+        );
+        let events: Vec<DeepgramEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 4, "{events:?}");
+        for event in &events {
+            let (DeepgramEvent::Transcript { channel_scope, .. }
+            | DeepgramEvent::Turn { channel_scope, .. }) = event
+            else {
+                panic!("unexpected event {event:?}");
+            };
+            assert_eq!(*channel_scope, None);
+        }
+        // And they serialize as they always did: no `channel_scope` key.
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(!serialized.contains("channel_scope"), "{serialized}");
     }
 
     #[test]
@@ -3612,6 +3982,7 @@ mod tests {
                     confidence: 0.95,
                     speaker: Some(0),
                 }],
+                channel_scope: None,
             },
             DeepgramEvent::Error {
                 message: websocket_diagnostic(Code::Internal),
@@ -3631,6 +4002,7 @@ mod tests {
                 end: Some(1.0),
                 confidence: Some(0.9),
                 turn_index: Some(1),
+                channel_scope: None,
             },
         ];
 
@@ -6148,6 +6520,7 @@ mod tests {
             eot_timeout_ms: None,
             keyterms: Vec::new(),
             content_egress_policy: crate::asr::ProviderContentEgressPolicy::allow(),
+            channels: 1,
         };
 
         let client = DeepgramStreamingClient::new(config);

@@ -23,6 +23,11 @@ pub mod bus;
 /// Pyannote segmentation and speaker embedding extraction (ADR-0017).
 pub mod clustering;
 
+/// Zero-ML speaker attribution from capture topology (#703): the speaker of a
+/// transcript is the capture source it came from, qualified by the source's
+/// `AudioChannelProvenanceKind`. Std-only; compiled and tested in every build.
+pub mod source_topology;
+
 /// Pure-Rust speaker clustering over embeddings, available in every build.
 pub mod speaker_clusterer;
 

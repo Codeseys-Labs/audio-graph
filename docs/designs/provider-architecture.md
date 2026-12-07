@@ -205,10 +205,14 @@ read those for the full contract. Four distinct concepts:
 - **Physical multi-channel projection (research-gated, experimental).** AudioGraph
   does **not** synthesize one audio channel per diarized speaker. The processed
   pipeline is mono (ADR-0020) and diarization is a metadata join over it. The
-  `DiarizationSpanRevision.channel` field exists so channel-aware providers can be
-  normalized later, but `supports_multichannel` stays `false` until both a capture
-  source and a provider adapter prove real, ordered, stable channels. See
+  `supports_multichannel` stays `false` for a provider until both a capture
+  source and that provider's adapter prove real, ordered, stable channels. See
   [`docs/research/speaker-channel-routing-2026-06-26.md`](../research/speaker-channel-routing-2026-06-26.md).
+  Deepgram streaming is the one adapter that has (#703): as an opt-in
+  (`diarization.audio_routing: source_mapped_multichannel`) it sends each
+  verified, separately captured source on a channel of its own and routes each
+  answer back through the session's channel map. Mono stays its default, and
+  every other provider's.
 
 ### 2. LLM / Entity Extraction
 
