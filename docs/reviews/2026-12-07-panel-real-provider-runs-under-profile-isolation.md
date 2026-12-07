@@ -99,7 +99,10 @@ takes what every seat accepts and adds only what safety needs.
   the keychain's value is used and the provider may reject it. Both show at the
   smoke step, before a graded run. The remedy is to save that key once in the
   desktop app's Settings, which moves it into the keychain; it is not to widen
-  the reader.
+  the reader. The remedy needs a desktop app that saves to the keychain: its
+  default, or `keychain_with_file_fallback` while the keychain accepts the
+  save. With the file backend a save goes to the legacy file and the key still
+  reads as missing (CodeRabbit's third pass on #775).
 
 ### Settings: why the install's file and not a pinned one
 
