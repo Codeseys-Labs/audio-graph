@@ -542,12 +542,14 @@ dependencies = [
  "ash",
  "audio-graph-ipc-contract",
  "libc",
+ "libloading 0.8.9",
  "metal",
  "num_cpus",
  "schemars 1.2.1",
  "serde",
  "serde_json",
  "windows 0.62.2",
+ "windows-registry",
 ]
 
 [[package]]

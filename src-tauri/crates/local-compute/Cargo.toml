@@ -15,12 +15,14 @@ num_cpus = "1.17"
 [dev-dependencies]
 serde_json = "1"
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+libloading = "=0.8.9"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_SystemInformation"] }
+windows-registry = "=0.6.1"
+windows = { version = "0.62.2", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.29", default-features = false, features = ["link"] }
 libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }

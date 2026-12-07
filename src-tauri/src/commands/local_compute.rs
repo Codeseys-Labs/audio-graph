@@ -1,0 +1,232 @@
+use super::{AppResult, AppState};
+use crate::{
+    decision::route::{DecisionRoute, EngineKind, route_by_id, select_shadow_route},
+    settings::{AppSettings, AsrProvider, DiarizationMode, LlmProvider, compute},
+};
+use audio_graph_local_compute::{
+    BackendCapability, CachedHardwareProbe, ComputeBackend, ExecutionProfile, HardwareInventory,
+    LocalComputeSettings, PlatformVramProbe, VramBudget, VramProbe, WorkloadKind,
+    select_execution_profile_with_inventory,
+};
+use serde::Serialize;
+use std::sync::LazyLock;
+use tauri::Manager;
+
+static HARDWARE: LazyLock<CachedHardwareProbe> = LazyLock::new(Default::default);
+
+pub(crate) fn hardware_inventory(version: &str) -> HardwareInventory {
+    HARDWARE.inventory(version)
+}
+
+#[derive(Serialize)]
+pub struct LocalComputeStatus {
+    inventory: HardwareInventory,
+    /// Projections for the current settings, independent of model residency.
+    profiles: Vec<ExecutionProfile>,
+    vram_budget_adapter_id: Option<String>,
+    vram_budget: Option<VramBudget>,
+    host_memory: Option<HostMemory>,
+    /// Unknown when the model slot is busy.
+    llm_resident: Option<bool>,
+    degraded_notice: Option<String>,
+    settings: LocalComputeSettings,
+}
+
+#[derive(Serialize)]
+struct HostMemory {
+    total_bytes: u64,
+    available_bytes: u64,
+}
+
+const GGML: &[BackendCapability<'static>] = &[
+    #[cfg(target_os = "macos")]
+    BackendCapability::default_adapter(ComputeBackend::Metal),
+    #[cfg(feature = "gpu-vulkan")]
+    BackendCapability::default_adapter(ComputeBackend::Vulkan),
+    #[cfg(feature = "gpu-cuda")]
+    BackendCapability::default_adapter(ComputeBackend::Cuda),
+];
+
+fn build_local_compute_status(
+    app: &AppSettings,
+    inventory: HardwareInventory,
+    route: Option<&DecisionRoute>,
+) -> LocalComputeStatus {
+    use WorkloadKind::*;
+    let settings = &app.local_compute;
+    let mut profiles = Vec::with_capacity(9);
+    let mut degraded = Vec::new();
+    for workload in [
+        Vad,
+        SttLive,
+        SttBatch,
+        DiarizationLive,
+        DiarizationRefine,
+        Llm,
+        Decision,
+        Embeddings,
+        Tts,
+    ] {
+        let backends = match workload {
+            SttLive | SttBatch if cfg!(feature = "asr-whisper") => GGML,
+            Llm if cfg!(feature = "llm-llama") => GGML,
+            DiarizationLive if cfg!(feature = "diarization") => compute::ORT,
+            Decision => route.map_or(&[][..], DecisionRoute::compiled_backends),
+            _ => &[],
+        };
+        let compiled: Vec<_> = backends.iter().map(|c| c.backend).collect();
+        let mut profile =
+            select_execution_profile_with_inventory(settings, &inventory, workload, &compiled);
+        if workload == Decision
+            && let Some(r) = route
+        {
+            r.set_precision(&mut profile);
+        }
+        let requested = settings
+            .per_workload_override
+            .get(&workload)
+            .copied()
+            .unwrap_or(settings.backend);
+        let enabled = match workload {
+            SttLive | SttBatch => matches!(app.asr_provider, AsrProvider::LocalWhisper),
+            DiarizationLive | DiarizationRefine => matches!(
+                app.diarization.mode,
+                DiarizationMode::Hybrid | DiarizationMode::Local
+            ),
+            Llm => matches!(app.llm_provider, LlmProvider::LocalLlama),
+            Decision => {
+                app.decision_routes.shadow_enabled
+                    && route.is_some_and(|r| {
+                        matches!(r.engine, EngineKind::NativeD3 | EngineKind::NativeLaya)
+                    })
+            }
+            _ => false,
+        };
+        if (enabled || !matches!(requested, ComputeBackend::Auto | ComputeBackend::Cpu))
+            && profile.resolved_backend == ComputeBackend::Cpu
+            && let Some(reason) = &profile.fallback_reason
+        {
+            degraded.push(format!("{workload:?} ({reason})"));
+        }
+        profiles.push(profile);
+    }
+    LocalComputeStatus {
+        inventory,
+        profiles,
+        settings: settings.clone(),
+        degraded_notice: (!degraded.is_empty())
+            .then(|| format!("CPU fallback: {}", degraded.join(", "))),
+        host_memory: None,
+        vram_budget: None,
+        vram_budget_adapter_id: None,
+        llm_resident: None,
+    }
+}
+
+pub(super) fn collect(app: &tauri::AppHandle) -> AppResult<LocalComputeStatus> {
+    let inventory = hardware_inventory(&app.package_info().version.to_string());
+    let state = app.state::<AppState>();
+    let settings = state
+        .app_settings
+        .read()
+        .map_err(|_| "Settings unavailable".to_string())?
+        .clone();
+    let models_dir = crate::models::resolve_models_dir(app).ok();
+    let route = settings
+        .decision_routes
+        .live_assist_route_id
+        .as_deref()
+        .or_else(|| select_shadow_route(&settings.decision_routes, models_dir.as_deref()?))
+        .and_then(route_by_id);
+    let mut status = build_local_compute_status(&settings, inventory, route);
+    // A busy slot is unknown. Never queue the diagnostic behind inference.
+    status.llm_resident = state.llm_engine.try_lock().ok().map(|slot| slot.is_some());
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    if system.total_memory() != 0 {
+        status.host_memory = Some(HostMemory {
+            total_bytes: system.total_memory(),
+            available_bytes: system.available_memory(),
+        });
+    }
+    let selected = status
+        .profiles
+        .iter()
+        .find_map(|p| p.adapter_id.as_deref())
+        .or(settings.local_compute.preferred_adapter_id.as_deref());
+    let adapters = &status.inventory.adapters;
+    let adapter = match selected {
+        Some(id) => adapters.iter().find(|a| a.id == id),
+        None if settings.local_compute.adapter_index.is_none() => adapters.first(),
+        None => None,
+    };
+    if let Some(a) = adapter
+        && let Some(b) = PlatformVramProbe::for_inventory_adapter(a).sample()
+    {
+        status.vram_budget = Some(b);
+        status.vram_budget_adapter_id = Some(a.id.clone());
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn doctor_auto_notice_tracks_enabled_local_workloads() {
+        let mut app = AppSettings {
+            asr_provider: AsrProvider::LocalWhisper,
+            llm_provider: LlmProvider::LocalLlama,
+            ..Default::default()
+        };
+        let status = build_local_compute_status(&app, HardwareInventory::default(), None);
+        let notice = status.degraded_notice.unwrap();
+        assert!(notice.contains("SttLive") && notice.contains("Llm"));
+        assert!(!notice.contains("Vad") && !notice.contains("Tts"));
+        app.local_compute.performance_tier = audio_graph_local_compute::PerformanceTier::LowPower;
+        assert!(
+            build_local_compute_status(&app, HardwareInventory::default(), None)
+                .degraded_notice
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn doctor_resolves_all_workloads_and_reports_requested_cpu_fallbacks() {
+        let mut app = AppSettings::default();
+        app.local_compute.backend = ComputeBackend::Cpu;
+        app.local_compute
+            .per_workload_override
+            .insert(WorkloadKind::Llm, ComputeBackend::Cuda);
+        let status = build_local_compute_status(&app, HardwareInventory::default(), None);
+        let workloads: std::collections::BTreeSet<_> =
+            status.profiles.iter().map(|p| p.workload).collect();
+        assert_eq!(workloads.len(), 9);
+        assert_eq!(status.profiles.len(), 9);
+        assert!(
+            status
+                .profiles
+                .iter()
+                .all(|p| p.resolved_backend == ComputeBackend::Cpu)
+        );
+        let llm = status
+            .profiles
+            .iter()
+            .find(|p| p.workload == WorkloadKind::Llm)
+            .unwrap();
+        assert_eq!(
+            status.degraded_notice.unwrap(),
+            format!(
+                "CPU fallback: Llm ({})",
+                llm.fallback_reason.as_deref().unwrap()
+            )
+        );
+        assert_eq!(status.settings, app.local_compute);
+        app.local_compute.per_workload_override.clear();
+        assert!(
+            build_local_compute_status(&app, HardwareInventory::default(), None)
+                .degraded_notice
+                .is_none()
+        );
+    }
+}

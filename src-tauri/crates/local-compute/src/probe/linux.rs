@@ -10,7 +10,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub fn open(index: u32) -> Option<Self> {
+    pub fn open(index: u32, id: Option<&str>) -> Option<Self> {
         // SAFETY: the loader outlives all handles and we request Vulkan 1.1
         // for get_physical_device_memory_properties2. No logical device is needed.
         unsafe {
@@ -27,11 +27,13 @@ impl Device {
                 instance,
                 adapter: vk::PhysicalDevice::null(),
             };
-            device.adapter = *device
-                .instance
-                .enumerate_physical_devices()
-                .ok()?
-                .get(index as usize)?;
+            let devices = device.instance.enumerate_physical_devices().ok()?;
+            device.adapter = match id {
+                Some(id) => devices.into_iter().find(|&d| {
+                    crate::hardware::pci_id(&device.instance, d).as_deref() == Some(id)
+                })?,
+                None => *devices.get(index as usize)?,
+            };
             let extensions = device
                 .instance
                 .enumerate_device_extension_properties(device.adapter)

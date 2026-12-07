@@ -2,14 +2,15 @@
 pub const MIB: u64 = 1 << 20;
 pub(crate) const GIB: u64 = 1024 * MIB;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
     Discrete,
     Unified,
 }
 
 /// A fresh reading from the adapter that the inference backend will use.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct VramBudget {
     pub kind: MemoryKind,
     /// Physical VRAM or unified memory capacity (or a conservative heap limit).
