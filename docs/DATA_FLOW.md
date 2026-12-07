@@ -658,7 +658,9 @@ sequenceDiagram
   given (a mixed chunk that ends at a discontinuity can be a few
   milliseconds): a short chunk leaves at the head of the next frame, and what
   is still held at disconnect is padded with trailing silence to 20 ms. Every
-  sample is sent once and in order, so stream offsets are unchanged. Local
+  sample is sent once and in order, so stream offsets are unchanged, unless its
+  frame's socket write fails. A failed frame is not resent, so its samples never
+  reach the provider. Local
   Whisper and cloud-batch ASR handle N sources independently and are
   unaffected.
 - **Partials vs finals:** interim hypotheses emit `asr-partial` and do **no**

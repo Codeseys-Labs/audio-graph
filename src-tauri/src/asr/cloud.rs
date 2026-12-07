@@ -141,9 +141,9 @@ struct WhisperResponse {
 #[derive(Debug, serde::Deserialize)]
 struct WhisperSegment {
     #[serde(default)]
-    start: f64,
+    start: Option<f64>,
     #[serde(default)]
-    end: f64,
+    end: Option<f64>,
     text: String,
     #[serde(default)]
     no_speech_prob: Option<f64>,
@@ -345,47 +345,88 @@ fn map_whisper_response(
     segment_end_secs: f64,
 ) -> CloudTranscription {
     if let Some(segments) = whisper_resp.segments {
-        let transcripts = segments
+        let non_empty: Vec<WhisperSegment> = segments
             .into_iter()
             .filter(|s| !s.text.trim().is_empty())
-            .map(|s| {
-                let confidence = s.no_speech_prob.map(|p| (1.0 - p) as f32).unwrap_or(0.9);
-                TranscriptSegment {
-                    id: Uuid::new_v4().to_string(),
-                    source_id: source_id.to_string(),
-                    speaker_id: None,
-                    speaker_label: None,
-                    text: s.text.trim().to_string(),
-                    start_time: segment_start_secs + s.start,
-                    end_time: segment_start_secs + s.end,
-                    confidence,
-                }
-            })
             .collect();
-        CloudTranscription {
-            transcripts,
-            timing: TranscriptTiming::PcmOffsets,
+        if non_empty.is_empty() {
+            return CloudTranscription {
+                transcripts: vec![],
+                timing: TranscriptTiming::PcmOffsets,
+            };
         }
-    } else {
-        let text = whisper_resp.text.trim().to_string();
-        let transcripts = if text.is_empty() {
-            vec![]
-        } else {
-            vec![TranscriptSegment {
+        if non_empty
+            .iter()
+            .all(|s| s.start.is_some() && s.end.is_some())
+        {
+            let transcripts = non_empty
+                .into_iter()
+                .map(|s| {
+                    let confidence = s.no_speech_prob.map(|p| (1.0 - p) as f32).unwrap_or(0.9);
+                    TranscriptSegment {
+                        id: Uuid::new_v4().to_string(),
+                        source_id: source_id.to_string(),
+                        speaker_id: None,
+                        speaker_label: None,
+                        text: s.text.trim().to_string(),
+                        start_time: segment_start_secs + s.start.unwrap_or(0.0),
+                        end_time: segment_start_secs + s.end.unwrap_or(0.0),
+                        confidence,
+                    }
+                })
+                .collect();
+            return CloudTranscription {
+                transcripts,
+                timing: TranscriptTiming::PcmOffsets,
+            };
+        }
+        // Segments present but missing timestamps: fall back to whole-segment
+        // bounds so downstream speaker lookup does not treat 0..0 as PCM offsets.
+        let fallback_text = {
+            let top = whisper_resp.text.trim();
+            if !top.is_empty() {
+                top.to_string()
+            } else {
+                non_empty
+                    .iter()
+                    .map(|s| s.text.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
+        };
+        return CloudTranscription {
+            transcripts: vec![TranscriptSegment {
                 id: Uuid::new_v4().to_string(),
                 source_id: source_id.to_string(),
                 speaker_id: None,
                 speaker_label: None,
-                text,
+                text: fallback_text,
                 start_time: segment_start_secs,
                 end_time: segment_end_secs,
                 confidence: 0.9,
-            }]
-        };
-        CloudTranscription {
-            transcripts,
+            }],
             timing: TranscriptTiming::WholeSegment,
-        }
+        };
+    }
+
+    let text = whisper_resp.text.trim().to_string();
+    let transcripts = if text.is_empty() {
+        vec![]
+    } else {
+        vec![TranscriptSegment {
+            id: Uuid::new_v4().to_string(),
+            source_id: source_id.to_string(),
+            speaker_id: None,
+            speaker_label: None,
+            text,
+            start_time: segment_start_secs,
+            end_time: segment_end_secs,
+            confidence: 0.9,
+        }]
+    };
+    CloudTranscription {
+        transcripts,
+        timing: TranscriptTiming::WholeSegment,
     }
 }
 
@@ -395,11 +436,23 @@ mod tests_mapping {
 
     fn seg(start: f64, end: f64, text: &str, no_speech_prob: Option<f64>) -> WhisperSegment {
         WhisperSegment {
-            start,
-            end,
+            start: Some(start),
+            end: Some(end),
             text: text.to_string(),
             no_speech_prob,
         }
+    }
+
+    #[test]
+    fn segments_missing_timestamps_fall_back_to_whole_segment() {
+        let resp: WhisperResponse =
+            serde_json::from_str(r#"{"text":"hello","segments":[{"text":"hello"}]}"#).unwrap();
+        let mapped = map_whisper_response(resp, "mic", 10.0, 14.5);
+        assert_eq!(mapped.timing, TranscriptTiming::WholeSegment);
+        assert_eq!(mapped.transcripts.len(), 1);
+        assert_eq!(mapped.transcripts[0].text, "hello");
+        assert!((mapped.transcripts[0].start_time - 10.0).abs() < 1e-9);
+        assert!((mapped.transcripts[0].end_time - 14.5).abs() < 1e-9);
     }
 
     #[test]
@@ -887,7 +940,7 @@ mod tests {
         assert!((segs[0].no_speech_prob.unwrap() - 0.1).abs() < 1e-9);
         // Missing no_speech_prob defaults to None (→ 0.9 confidence in mapping).
         assert!(segs[1].no_speech_prob.is_none());
-        assert!((segs[1].start - 1.0).abs() < 1e-9);
+        assert!((segs[1].start.unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]

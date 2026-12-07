@@ -679,11 +679,13 @@ const PCM16_SAMPLE_BYTES: usize = 2;
 /// session.
 ///
 /// The framer changes where the frames are cut and nothing else. Every sample
-/// leaves once, in the order it was handed in, so a sample's offset in the
-/// stream — the clock a `Turn`'s word offsets and the sender's
+/// leaves the framer once, in the order it was handed in, so a sample's offset
+/// in the stream — the clock a `Turn`'s word offsets and the sender's
 /// `StreamSourceTimeline` are on — is the number of samples handed in before
-/// it, as it was without the framer. A chunk's own timestamp and boundaries
-/// are not sent to the provider and are not touched.
+/// it, as it was without the framer (unless a frame's socket write fails: a
+/// failed write removes that frame from the queue and does not resend it). A
+/// chunk's own timestamp and boundaries are not sent to the provider and are
+/// not touched.
 #[derive(Debug, Default)]
 struct AudioFramer {
     /// PCM s16le bytes handed in and not sent yet. Less than one minimum
@@ -898,8 +900,10 @@ impl AssemblyAIClient {
     /// several. What is still held when the client disconnects is sent then,
     /// padded with trailing silence to a minimum frame.
     ///
-    /// Every sample is sent once and in order, so the stream's audio clock is
-    /// the count of samples passed to this method, as the caller counts it.
+    /// Every sample is framed once and in order, so the stream's audio clock is
+    /// the count of samples passed to this method, as the caller counts it,
+    /// unless a frame's socket write fails (failed writes drop that frame
+    /// without resending).
     ///
     /// # Behaviour during auto-reconnect
     ///
