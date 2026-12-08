@@ -283,8 +283,7 @@ pub fn update_stats(
 ) -> Result<(), String> {
     update_stats_if(
         session_id,
-        segment_count,
-        speaker_count,
+        Some((segment_count, speaker_count)),
         entity_count,
         || true,
     )
@@ -295,8 +294,7 @@ pub fn update_stats(
 /// a newer final save.
 pub(crate) fn update_stats_if(
     session_id: &str,
-    segment_count: u64,
-    speaker_count: u64,
+    transcript_counts: Option<(u64, u64)>,
     entity_count: u64,
     still_wanted: impl FnOnce() -> bool,
 ) -> Result<(), String> {
@@ -314,8 +312,10 @@ pub(crate) fn update_stats_if(
     }
     let mut index = load_index_checked()?;
     if let Some(entry) = index.iter_mut().find(|e| e.id == session_id) {
-        entry.segment_count = segment_count;
-        entry.speaker_count = speaker_count;
+        if let Some((segments, speakers)) = transcript_counts {
+            entry.segment_count = segments;
+            entry.speaker_count = speakers;
+        }
         entry.entity_count = entity_count;
     }
     save_index(&index)
@@ -1288,10 +1288,26 @@ pub fn rebuild_index_from_files() -> Result<SessionRecoveryReport, String> {
     Ok(report)
 }
 
+/// Reopen a prior Stop before resuming capture or starting the final disk save.
+/// Exit restores the capture end only after the saved work has been confirmed.
+pub(crate) fn reopen_session(session_id: &str) -> Result<Option<(u64, u64)>, String> {
+    let _guard = INDEX_LOCK.lock().map_err(|_| "session_index_unavailable")?;
+    let mut index = load_index_checked()?;
+    let Some(entry) = index
+        .iter_mut()
+        .find(|entry| entry.id == session_id && entry.status == "complete")
+    else {
+        return Ok(None);
+    };
+    let previous_stop = entry.ended_at.take().zip(entry.duration_seconds.take());
+    entry.status = "active".into();
+    save_index(&index)?;
+    Ok(previous_stop)
+}
+
 pub(crate) enum SessionBoundary {
-    CaptureStarted,
     CaptureStopped,
-    RotationOrExit,
+    RotationOrExit { previous_stop: Option<(u64, u64)> },
 }
 
 pub(crate) fn update_session_boundary(
@@ -1303,32 +1319,31 @@ pub(crate) fn update_session_boundary(
     let Some(entry) = index.iter_mut().find(|entry| entry.id == session_id) else {
         return Ok(());
     };
-    match boundary {
-        SessionBoundary::CaptureStarted => {
-            if entry.status != "complete" {
-                return Ok(());
-            }
-            entry.status = "active".into();
-            entry.ended_at = None;
-            entry.duration_seconds = None;
-        }
+    let (end, duration) = match boundary {
         // An idle exit or rotation preserves the preceding Stop's timestamp.
-        SessionBoundary::RotationOrExit
+        SessionBoundary::RotationOrExit { .. }
             if entry.status == "complete"
                 && entry.ended_at.is_some()
                 && entry.duration_seconds.is_some() =>
         {
             return Ok(());
         }
-        SessionBoundary::CaptureStopped | SessionBoundary::RotationOrExit => {
+        SessionBoundary::RotationOrExit {
+            previous_stop: Some(end),
+        } => end,
+        SessionBoundary::CaptureStopped
+        | SessionBoundary::RotationOrExit {
+            previous_stop: None,
+        } => {
             // Stop records this capture even if its best-effort resume index
             // update failed, leaving the preceding capture's end on disk.
-            entry.status = "complete".into();
             let end = now_millis();
-            entry.ended_at = Some(end);
-            entry.duration_seconds = Some(end.saturating_sub(entry.created_at) / 1000);
+            (end, end.saturating_sub(entry.created_at) / 1000)
         }
-    }
+    };
+    entry.status = "complete".into();
+    entry.ended_at = Some(end);
+    entry.duration_seconds = Some(duration);
     save_index(&index)
 }
 
@@ -1337,11 +1352,21 @@ pub(crate) static FINALIZE_AFTER: Mutex<Option<std::sync::mpsc::Receiver<()>>> =
 
 /// Finalize on rotation or shutdown, retaining the last Stop time if idle.
 pub fn finalize_session(session_id: &str) -> Result<(), String> {
+    finalize_session_after_save(session_id, None)
+}
+
+pub(crate) fn finalize_session_after_save(
+    session_id: &str,
+    previous_stop: Option<(u64, u64)>,
+) -> Result<(), String> {
     #[cfg(test)]
     if let Some(release) = FINALIZE_AFTER.lock().unwrap().take() {
         release.recv().unwrap();
     }
-    update_session_boundary(session_id, SessionBoundary::RotationOrExit)
+    update_session_boundary(
+        session_id,
+        SessionBoundary::RotationOrExit { previous_stop },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,7 +1406,7 @@ mod tests {
     #[test]
     fn shutdown_periodic_stats_predicate_runs_under_the_index_lock() {
         crate::user_data::in_private_test_process(|| {
-            update_stats_if("", 0, 0, 0, || {
+            update_stats_if("", Some((0, 0)), 0, || {
                 assert!(matches!(
                     INDEX_LOCK.try_lock(),
                     Err(std::sync::TryLockError::WouldBlock)

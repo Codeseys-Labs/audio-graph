@@ -816,9 +816,9 @@ impl WorkPermit {
                 .is_ok()
     }
 
-    async fn wait<T>(
+    async fn wait<T: Send + 'static>(
         &self,
-        task: tokio::task::JoinHandle<Option<T>>,
+        task: crate::worker_group::OwnedTask<Option<T>>,
     ) -> Result<T, BlockingAbandoned> {
         tokio::select! {
             biased;
@@ -861,7 +861,11 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
     let worker = permit.clone();
     let guarded = move || worker.begin().then(work);
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => permit.wait(handle.spawn_blocking(guarded)).await,
+        Ok(_) => {
+            permit
+                .wait(crate::worker_group::OwnedTask::spawn_blocking(guarded))
+                .await
+        }
         Err(_) => guarded().ok_or(not_started),
     }
 }
@@ -881,10 +885,10 @@ async fn run_http<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
 ) -> Result<T, BlockingAbandoned> {
     let permit = WorkPermit::new(cancel);
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
+        Ok(_) => {
             let worker = permit.clone();
             permit
-                .wait(handle.spawn(async move {
+                .wait(crate::worker_group::OwnedTask::spawn(async move {
                     if worker.begin() {
                         Some(work(HttpCaller::Task).await)
                     } else {
@@ -3423,6 +3427,78 @@ mod tests {
     }
 
     // ----- #698 review: the cancel token inside run_blocking ------------------
+
+    fn abandon_load_result(completed: bool) {
+        crate::user_data::in_private_test_process(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let cancel = CancellationToken::new();
+            let (loaded, loading) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let value = Arc::new(());
+            let observer = Arc::downgrade(&value);
+            #[cfg(feature = "llm-llama")]
+            let (slot, spec) = crate::llm::engine::scheduled_test_slot();
+            #[cfg(feature = "llm-llama")]
+            let slot = Arc::new(slot);
+            #[cfg(feature = "llm-llama")]
+            let loading_slot = slot.clone();
+            rt.block_on(async {
+                let mut call = Box::pin(run_blocking(&cancel, move || {
+                    #[cfg(feature = "llm-llama")]
+                    let value = (
+                        value,
+                        LlmEngine::load_slot(&loading_slot, Some(spec), false).unwrap(),
+                    );
+                    loaded.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                    value
+                }));
+                assert!(futures_util::poll!(&mut call).is_pending());
+                loading.await.unwrap();
+                if completed {
+                    release.send(()).unwrap();
+                    // The original job finished on this one-thread pool. Its caller
+                    // has not resumed to receive the loaded engine.
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                }
+                cancel.cancel();
+                assert!(matches!(
+                    call.await,
+                    Err(BlockingAbandoned::Cancelled { started: true })
+                ));
+                if !completed {
+                    assert!(observer.upgrade().is_some(), "worker still owns its result");
+                    assert!(
+                        !crate::worker_group::process_workers()
+                            .drain_on_exit(std::time::Instant::now())
+                    );
+                    release.send(()).unwrap();
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                }
+            });
+            // No group operation after completion may be necessary to free the result.
+            #[cfg(feature = "llm-llama")]
+            assert!(LlmEngine::load_slot(&slot, None, true).unwrap().is_loaded());
+            assert!(
+                observer.upgrade().is_none(),
+                "abandoned output still retained"
+            );
+        });
+    }
+
+    #[test]
+    fn lifetime_regression_cancel_drops_completed_load() {
+        abandon_load_result(true);
+    }
+
+    #[test]
+    fn lifetime_regression_abandoned_worker_drops_load_at_completion() {
+        abandon_load_result(false);
+    }
 
     /// Work queued for a blocking thread checks the token again when it
     /// starts: a cancel that lands while it waits stops it from running.

@@ -1183,9 +1183,28 @@ fn join_worker_with_timeout(
     true
 }
 
+fn ensure_app_running(state: &AppState) -> AppResult<()> {
+    if state.app_workers.is_closed() {
+        Err(AppError::SessionInvalid {
+            reason: "Application is shutting down".into(),
+        })
+    } else {
+        Ok(())
+    }
+}
+
 /// Reap completed timed-out workers and reject a new producer/session boundary
 /// while any prior worker is still live.
 pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()> {
+    ensure_app_running(state)?;
+    if crate::worker_group::retiring_providers().pending() != 0
+        || state.speech_workers.stopping()
+        || state.gemini_workers.stopping()
+    {
+        return Err(AppError::SessionInvalid {
+            reason: "Previous session workers are still stopping".into(),
+        });
+    }
     let mut retired = state
         .retired_session_workers
         .lock()
@@ -1210,6 +1229,120 @@ pub(crate) fn ensure_session_workers_quiesced(state: &AppState) -> AppResult<()>
                 retired.len()
             ),
         })
+    }
+}
+
+/// Runs on a shutdown step thread. The lifecycle lock orders a racing Start
+/// before the final claim on its worker handles.
+pub(crate) fn join_workers_on_exit(
+    state: &AppState,
+    deadline: std::time::Instant,
+) -> crate::shutdown::Outcome {
+    let speech;
+    let gemini;
+    {
+        let _visit = state.session_lifecycle.blocking_lock();
+        state
+            .app_workers
+            .adopt_retired_threads(&state.retired_session_workers);
+        state.app_workers.close();
+        // A start already holding the lifecycle lock may have published its
+        // running status after the first shutdown status snapshot.
+        state.status.publish_if(|status| {
+            if status.transcription().is_none()
+                && status.realtime() == events::RealtimeModes::default()
+            {
+                return false;
+            }
+            status.end_transcription();
+            *status.realtime_mut() = events::RealtimeModes::default();
+            true
+        });
+        state.stream_registry.cancel_all();
+        state.chat_requests.cancel_older_generations(u64::MAX);
+        speech = state.speech_workers.current();
+        gemini = state.gemini_workers.current();
+        speech.stop_producers();
+        gemini.stop_producers();
+        state.projection_lane_stopping.store(true, Ordering::SeqCst);
+        state.converse_capture_gate.store(false, Ordering::SeqCst);
+        state
+            .openai_realtime_capture_gate
+            .store(false, Ordering::SeqCst);
+        for id in [
+            GEMINI_NOTES_AUDIO_CONSUMER_ID,
+            GEMINI_CONVERSE_AUDIO_CONSUMER_ID,
+            OPENAI_REALTIME_AUDIO_CONSUMER_ID,
+        ] {
+            unregister_runtime_processed_audio_consumer(&state.processed_audio_consumers, id);
+        }
+        let gemini_client = state
+            .gemini_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let openai_client = state
+            .openai_realtime_client
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let pipeline_running = state
+            .pipeline_thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished());
+        if pipeline_running {
+            state
+                .pipeline_rx
+                .request_exit(&state.pipeline_tx, AudioPipelineInput::Shutdown);
+        } else {
+            state
+                .processed_rx
+                .request_exit(&state.processed_tx, ProcessedPipelineMessage::Shutdown);
+        }
+        crate::shared_runtime::block_on(async move {
+            let close = async move {
+                tokio::join!(
+                    async {
+                        if let Some(mut client) = gemini_client {
+                            let _ = client.close().await;
+                        }
+                    },
+                    async {
+                        if let Some(mut client) = openai_client {
+                            let _ = client.close().await;
+                        }
+                    },
+                );
+            };
+            // Dropping a client at the shared exit deadline transfers its still-live task.
+            let _ = tokio::time::timeout_at(deadline.into(), close).await;
+        });
+        for handle in state
+            .capture_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_retired_workers_on_exit()
+        {
+            state.app_workers.retain_thread(handle);
+        }
+        state.app_workers.take_native_slots();
+        for (_, _, handle) in state
+            .projection_job_workers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+        {
+            state.app_workers.retain_thread(handle);
+        }
+    }
+    let finished = speech.drain_session_on_exit(deadline) & gemini.drain_session_on_exit(deadline);
+    let app_done = state.app_workers.drain_on_exit(deadline);
+    if finished && app_done {
+        crate::shutdown::Outcome::Done
+    } else {
+        crate::shutdown::Outcome::Timeout
     }
 }
 
@@ -1241,7 +1374,17 @@ fn give_projection_jobs_stop_grace(registry: &crate::state::ProjectionJobRegistr
     loop {
         {
             let mut jobs = registry.lock().unwrap_or_else(|p| p.into_inner());
-            jobs.retain(|(_, _, worker)| !worker.is_finished());
+            let mut i = 0;
+            while i < jobs.len() {
+                if jobs[i].2.is_finished() {
+                    let (_, _, worker) = jobs.swap_remove(i);
+                    if worker.join().is_err() {
+                        log::warn!("projection_job.worker_failed");
+                    }
+                } else {
+                    i += 1;
+                }
+            }
             if jobs.is_empty() {
                 return;
             }
@@ -1379,9 +1522,7 @@ pub(crate) fn log_abandoned_deferred_retries_after_stop(
 /// Attribution caveat: `session_id` here is the session active AT THIS
 /// STOP, not necessarily the session whose row actually went missing. A
 /// straggler that increments the counter after this read (e.g. a receiver
-/// still draining past its own bounded join, or one of the three ASR
-/// providers whose receiver handle is still fully detached — see the
-/// audio-graph-84e0 residual) has its miss reported at the NEXT stop, under
+/// still draining past its bounded join) has its miss reported at the NEXT stop, under
 /// the NEXT session's id, not the one that actually missed the row. A grep
 /// for this WARN's `session_id=` should be read as "reported at this
 /// session's stop", not "this session is missing rows".
@@ -2236,7 +2377,7 @@ fn append_capture_lifecycle_movement(
         CaptureStarted if audit.is_ok() => {
             // The inventory is rebuildable. Its availability must not add an
             // admission requirement to the canonical writers or capture.
-            if update_session_boundary(&session_id, SessionBoundary::CaptureStarted).is_err() {
+            if crate::sessions::reopen_session(&session_id).is_err() {
                 log::warn!("session_index_resume_failed");
             }
             Ok(())
@@ -2332,8 +2473,9 @@ fn ensure_audio_pipeline_workers(state: &AppState, app: &tauri::AppHandle) -> Ap
                 let mut chunks_seen: u64 = 0;
                 let mut total_dropped: u64 = 0;
                 let mut last_health_emit = std::time::Instant::now();
-                while let Ok(message) = processed_rx.recv() {
+                for message in processed_rx.messages() {
                     match message {
+                        ProcessedPipelineMessage::Shutdown => break,
                         ProcessedPipelineMessage::Chunk(chunk) => {
                             chunks_seen += 1;
                             let summary = consumers.dispatch(chunk);
@@ -2593,7 +2735,11 @@ pub async fn start_capture(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<CommandReply<StartOutcome>> {
-    start_capture_impl(id, sources, state.inner(), &app).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        start_capture_impl(id, sources, &owned, &app).await
+    })
+    .await
 }
 
 /// Why a start did not commit: a closed refusal, or another error.
@@ -3007,7 +3153,30 @@ pub async fn stop_capture(
     command: events::CaptureId,
     state: State<'_, AppState>,
 ) -> AppResult<CommandReply<StopOutcome>> {
-    stop_capture_impl(StopTarget::Command(command), state.inner()).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        stop_capture_impl(StopTarget::Command(command), &owned).await
+    })
+    .await
+}
+
+// An accepted Stop owns its lifecycle guard until it finishes, including
+// when its IPC caller disappears while workers or writers are draining.
+async fn run_owned_lifecycle<T: Send + 'static>(
+    state: &AppState,
+    operation: impl std::future::Future<Output = AppResult<T>> + Send + 'static,
+) -> AppResult<T> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    if !state.app_workers.spawn_task(async move {
+        let _ = reply.send(operation.await);
+    }) {
+        return Err(AppError::SessionInvalid {
+            reason: "Application is shutting down".into(),
+        });
+    }
+    result
+        .await
+        .map_err(|_| AppError::Unknown("Lifecycle worker ended before replying".into()))?
 }
 
 /// The tray's Stop: a backend action, so it works with no window, a hidden
@@ -3017,7 +3186,8 @@ pub async fn stop_capture(
 /// Stop waited to run has a bigger id and keeps running.
 pub(crate) fn stop_capture_from_tray(app: tauri::AppHandle) {
     let target = tray_stop_target(app.state::<AppState>().inner());
-    tauri::async_runtime::spawn(async move {
+    let workers = app.state::<AppState>().app_workers.clone();
+    workers.spawn_task(async move {
         let state = app.state::<AppState>();
         if let Err(error) = stop_capture_impl(target, state.inner()).await {
             log::warn!("The tray Stop: {error}");
@@ -3045,7 +3215,8 @@ pub(crate) fn schedule_capture_exit_reconciliation(
     source_id: String,
     expected_finished: Arc<AtomicBool>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    let workers = app.state::<AppState>().app_workers.clone();
+    workers.spawn_task(async move {
         let state = app.state::<AppState>();
         if let Err(error) =
             reconcile_lost_capture_source(&source_id, &expected_finished, state.inner()).await
@@ -3091,11 +3262,15 @@ pub(crate) async fn stop_capture_impl(
         (through, cancelled || stopping)
     };
     let _session_lifecycle = state.session_lifecycle.lock().await;
-    let stopped = state
-        .capture_manager
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .stop_committed_through(through);
+    let manager = state.capture_manager.clone();
+    let stopped = tokio::task::spawn_blocking(move || {
+        manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop_committed_through(through)
+    })
+    .await
+    .map_err(|_| AppError::Unknown("Capture worker join failed".into()))?;
     if let Some(stopped) = stopped
         && let Err(cleanup_errors) = end_capture(state, stopped, CaptureEnding::UserStop).await
     {
@@ -3123,15 +3298,15 @@ async fn reconcile_lost_capture_source(
     state: &AppState,
 ) -> AppResult<()> {
     let _session_lifecycle = state.session_lifecycle.lock().await;
-    let ended = {
-        let mut manager = state
-            .capture_manager
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
+    let manager = state.capture_manager.clone();
+    let source_id = source_id.to_owned();
+    let expected_finished = expected_finished.clone();
+    let ended = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let mut manager = manager.lock().map_err(|e| format!("Lock error: {}", e))?;
         let aggregate = manager.owned_capture_id();
-        if !manager.stop_capture_if_matches(source_id, expected_finished)? {
+        if !manager.stop_capture_if_matches(&source_id, &expected_finished)? {
             log::info!("Ignoring stale capture-exit reconciliation for a replacement source");
-            return Ok(());
+            return Ok(None);
         }
         let sibling_fatal_sources = manager.stop_finished_captures();
         if !sibling_fatal_sources.is_empty() {
@@ -3140,8 +3315,10 @@ async fn reconcile_lost_capture_source(
                 sibling_fatal_sources.len()
             );
         }
-        aggregate.filter(|_| manager.owned_capture_count() == 0)
-    };
+        Ok(aggregate.filter(|_| manager.owned_capture_count() == 0))
+    })
+    .await
+    .map_err(|_| AppError::Unknown("Lost capture worker join failed".into()))??;
     if let Some(id) = ended {
         end_capture(state, id, CaptureEnding::SourceLost)
             .await
@@ -3185,6 +3362,8 @@ async fn end_capture(
             manager.begin_ending(id);
             publish_capture_state(&state.status, &manager, |_| true);
         }
+        let speech_workers = state.speech_workers.current();
+        let gemini_workers = state.gemini_workers.current();
         #[cfg(test)]
         end_capture_test::before_drain(state);
         if let Err(error) = reset_audio_pipeline_session(state).await {
@@ -3194,6 +3373,8 @@ async fn end_capture(
         // No more audio flows, so transcription stops with the capture.
         // Capture the admission before closing it. Only a user Stop settles
         // projections.
+        speech_workers.stop_producers();
+        gemini_workers.stop_producers();
         let mut transcribing = false;
         state.status.publish(|status| {
             transcribing = status.transcription().is_some();
@@ -3253,7 +3434,7 @@ async fn end_capture(
         let stop_session_id = state.current_session_id();
         let writer_slot = state.transcript_writer.clone();
         let transcript_producers = state.transcript_producers.clone();
-        let flush_ok = tokio::task::spawn_blocking(move || {
+        let (flush_ok, tail_deadline) = tokio::task::spawn_blocking(move || {
             if let Some(handle) = sp {
                 join_worker_with_timeout(
                     handle,
@@ -3297,6 +3478,7 @@ async fn end_capture(
             );
             // The outer speech worker can finish while a nested receiver
             // or its deferred canonical receipt still owns a final row.
+            let tail_deadline = std::time::Instant::now() + Duration::from_secs(3);
             let producers_done =
                 transcript_producers.wait_for_drain(Some(id), Duration::from_secs(3));
             let reply = writer_slot
@@ -3306,10 +3488,10 @@ async fn end_capture(
                 .and_then(|writer| writer.request_flush());
             let flushed =
                 reply.is_some_and(|rx| rx.recv_timeout(Duration::from_secs(3)) == Ok(true));
-            producers_done && flushed
+            (producers_done && flushed, tail_deadline)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or_else(|_| (false, std::time::Instant::now()));
         if !flush_ok {
             cleanup_error_count += 1;
             log::error!("capture_stop.transcript_tail_unconfirmed");
@@ -3324,19 +3506,14 @@ async fn end_capture(
                 &state.processed_audio_consumers,
                 GEMINI_NOTES_AUDIO_CONSUMER_ID,
             );
-            // Disconnect the Gemini client
-            if let Ok(mut client_guard) = state.gemini_client.lock() {
-                if let Some(ref client) = *client_guard {
-                    client.disconnect();
-                }
-                *client_guard = None;
+            let client = state
+                .gemini_client
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(mut client) = client {
+                let _ = client.close().await;
             }
-            // Also TAKE + clear the Gemini worker-thread handles, then join them
-            // off-thread. Without this they stay `Some(..)` so the next
-            // `start_gemini` skips recreating the audio/event loops and comes back
-            // without a live Gemini event receiver (CodeRabbit commands.rs:543).
-            // We detach the join (no .await in this sync block) so Stop stays
-            // responsive; clearing the handles is the correctness-critical part.
             let audio_h = state
                 .gemini_audio_thread
                 .lock()
@@ -3373,6 +3550,14 @@ async fn end_capture(
         // Also stop native converse if it owns the shared Gemini client. This
         // mirrors stop_converse so a last-capture stop cannot leave playback,
         // provider client state, or the gemini-converse runtime consumer alive.
+        let (speech_done, gemini_done) = tokio::join!(
+            speech_workers
+                .drain_session(tail_deadline.saturating_duration_since(std::time::Instant::now())),
+            gemini_workers.drain_session(Duration::from_secs(3)),
+        );
+        if !speech_done || !gemini_done {
+            log::warn!("capture_stop.session_workers_pending");
+        }
         let converse_active = state.status.read(|status| status.realtime().converse);
         if converse_active && let Err(error) = stop_converse_runtime(state, "capture stop").await {
             cleanup_error_count += 1;
@@ -4079,6 +4264,7 @@ pub async fn start_transcribe(
                     asr_provider.requires_cloud_content_transfer(),
                 );
 
+            state.speech_workers.begin()?;
             let shared = speech::SpeechShared::for_capture(&state, app.clone(), capture.id);
 
             #[cfg(test)]
@@ -4205,13 +4391,17 @@ pub async fn stop_transcribe(
 ) -> AppResult<CommandReply<StopOutcome>> {
     // Addressed: however late, it stops only that transcription.
     admit(state.inner(), |manager| manager.admit_stop(command))?;
-    stop_transcribe_impl(
-        state.inner(),
-        events::Transcription {
-            capture: capture_id,
-            generation,
-        },
-    )
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        stop_transcribe_impl(
+            &owned,
+            events::Transcription {
+                capture: capture_id,
+                generation,
+            },
+        )
+        .await
+    })
     .await
 }
 
@@ -4242,6 +4432,8 @@ pub(crate) async fn stop_transcribe_impl(
         return Ok(CommandReply::new(StopOutcome::NotRunning, state));
     }
 
+    let workers = state.speech_workers.current();
+    workers.stop_producers();
     state.projection_lane_stopping.store(true, Ordering::SeqCst);
     state
         .projection_schedulers
@@ -4269,23 +4461,13 @@ pub(crate) async fn stop_transcribe_impl(
     let retired_speech_workers = state.retired_session_workers.clone();
     let display_transcript_write_misses = state.display_transcript_write_misses.clone();
     let stop_session_id = state.current_session_id();
+    for handle in [sp, asr].into_iter().flatten() {
+        workers.retain_thread(handle);
+    }
+    if !workers.drain_session(Duration::from_secs(3)).await {
+        log::warn!("transcribe_stop.session_workers_pending");
+    }
     tokio::task::spawn_blocking(move || {
-        if let Some(h) = sp {
-            join_worker_with_timeout(
-                h,
-                std::time::Duration::from_secs(3),
-                "speech processor",
-                &retired_speech_workers,
-            );
-        }
-        if let Some(h) = asr {
-            join_worker_with_timeout(
-                h,
-                std::time::Duration::from_secs(3),
-                "ASR worker",
-                &retired_speech_workers,
-            );
-        }
         drain_projection_job_workers(
             &projection_job_workers,
             PROJECTION_JOB_FLUSH_TIMEOUT,
@@ -4775,13 +4957,11 @@ fn llm_capacity_diagnostic() -> RuntimeDiagnostic {
 /// local-model generation.
 const BLOCKING_LLM_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Most blocking LLM executor calls outstanding at once, counting timed-out
-/// calls whose threads are still parked: one running behind the executor's
-/// single worker, and one waiting.
+/// At most one running command job and one queued behind the executor's
+/// single worker. A caller timing out or cancelling does not free its slot.
 const MAX_OUTSTANDING_BLOCKING_LLM_CALLS: usize = 2;
 
-/// The blocking LLM executor calls outstanding from the commands, counting
-/// timed-out calls whose threads are still parked (#550).
+/// Capacity shared by notes and non-streaming chat (#550).
 #[derive(Default)]
 pub struct BlockingLlmCalls {
     outstanding: std::sync::atomic::AtomicUsize,
@@ -4791,6 +4971,18 @@ pub struct BlockingLlmCalls {
 }
 
 impl BlockingLlmCalls {
+    fn reserve(self: &Arc<Self>) -> Result<OutstandingBlockingLlmCall, RuntimeDiagnostic> {
+        self.outstanding
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
+                (outstanding < MAX_OUTSTANDING_BLOCKING_LLM_CALLS).then_some(outstanding + 1)
+            })
+            .map(|_| OutstandingBlockingLlmCall(Arc::clone(self)))
+            .map_err(|_| {
+                log::warn!("An LLM call was refused: too many are still outstanding");
+                llm_capacity_diagnostic()
+            })
+    }
+
     /// Test-only: wait up to `bound` until no call is outstanding.
     #[cfg(test)]
     fn wait_until_idle(&self, bound: std::time::Duration) -> bool {
@@ -4811,8 +5003,7 @@ impl BlockingLlmCalls {
     }
 }
 
-/// Frees an outstanding blocking LLM call's slot when the call returns, which
-/// for a timed-out call is whenever its parked thread finally does.
+/// Releases admission when the worker receives the executor's reply.
 struct OutstandingBlockingLlmCall(Arc<BlockingLlmCalls>);
 
 impl Drop for OutstandingBlockingLlmCall {
@@ -4842,17 +5033,7 @@ async fn bounded_blocking_llm_call<T: Send + 'static>(
     limit: std::time::Duration,
     call: impl FnOnce() -> Result<T, RuntimeDiagnostic> + Send + 'static,
 ) -> Result<T, RuntimeDiagnostic> {
-    if calls
-        .outstanding
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |outstanding| {
-            (outstanding < MAX_OUTSTANDING_BLOCKING_LLM_CALLS).then_some(outstanding + 1)
-        })
-        .is_err()
-    {
-        log::warn!("A blocking LLM call was refused: too many are still outstanding");
-        return Err(llm_capacity_diagnostic());
-    }
-    let slot = OutstandingBlockingLlmCall(Arc::clone(calls));
+    let slot = calls.reserve()?;
     let job = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         call()
@@ -5118,7 +5299,7 @@ fn spawn_stream_task(
     let player_for_pipe = state.audio_player.clone();
     let request_id_for_pipe_log = request_id.clone();
 
-    tokio::spawn(async move {
+    state.app_workers.spawn_task_on(&tokio::runtime::Handle::current(), async move {
         let _registration = registration;
         let _chat_request = chat_request;
         let pipe: Option<crate::speak_aloud::SpeakAloudPipe> =
@@ -5435,6 +5616,7 @@ pub async fn start_streaming_chat(
     // module doc for why this is not attribution).
     crate::card_telemetry::log_chat_invoked(&state.current_session_id());
     let _session_lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(&state)?;
 
     let settings = read_settings_for_session_content(state.inner(), "llm_chat")?;
     enforce_chat_provider_start(&settings)?;
@@ -5540,6 +5722,7 @@ pub async fn send_chat_message(
     // module doc for why this is not attribution).
     crate::card_telemetry::log_chat_invoked(&state.current_session_id());
     let session_lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(&state)?;
 
     let settings = read_settings_for_session_content(state.inner(), "llm_chat")?;
     enforce_chat_provider_start(&settings)?;
@@ -5690,6 +5873,7 @@ pub async fn synthesize_notes(
     state: State<'_, AppState>,
 ) -> AppResult<SynthesizedNotes> {
     let session_lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(&state)?;
     // Notes synthesis sends the transcript and graph to the selected LLM. Keep
     // the product gate ahead of client synchronization or context reads just
     // like the interactive chat entry points (ADR-0033).
@@ -5766,21 +5950,39 @@ async fn synthesize_notes_admitted(
         content: prompt,
     }];
 
-    drop(session_lifecycle);
-
     let executor = state.llm_executor.clone();
     let llm_provider = settings.llm_provider.clone();
     let admitted = LlmClientTargets::from_settings(settings).admitted();
-    let outcome = bounded_blocking_llm_call(
-        &state.blocking_llm_calls,
-        BLOCKING_LLM_CALL_TIMEOUT,
-        move || executor.chat_with_history(messages, graph_context, llm_provider, admitted),
-    )
-    .await
-    .map_err(|diagnostic| {
-        log::warn!("synthesize_notes failed: {diagnostic}");
-        AppError::from(diagnostic)
-    })?;
+    let slot = state.blocking_llm_calls.reserve()?;
+    let (send, reply) = tokio::sync::oneshot::channel();
+    // Register before releasing the lifecycle. Exit owns the join and the
+    // worker keeps its capacity slot even if the waiting command goes away.
+    if !state
+        .app_workers
+        .spawn_task_on(&tokio::runtime::Handle::current(), async move {
+            let outcome = executor
+                .chat_with_history_async(messages, graph_context, llm_provider, admitted)
+                .await;
+            drop(slot);
+            let _ = send.send(outcome);
+        })
+    {
+        return Err(AppError::SessionInvalid {
+            reason: "Application is shutting down".into(),
+        });
+    }
+    drop(session_lifecycle);
+
+    let outcome = tokio::time::timeout(BLOCKING_LLM_CALL_TIMEOUT, reply)
+        .await
+        .map_err(|_| llm_timeout_diagnostic())?
+        .map_err(|_| llm_internal_diagnostic())?
+        .map_err(|diagnostic| {
+            log::warn!("synthesize_notes failed: {diagnostic}");
+            AppError::from(diagnostic)
+        })?;
+    let _lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(state)?;
     if state.current_session() != session {
         log::info!("The session rotated while notes were synthesized; they are not returned");
         return Err(llm_cancelled_diagnostic().into());
@@ -7969,7 +8171,7 @@ fn spawn_card_answer_stream_task(
     let player_for_pipe = state.audio_player.clone();
     let request_id_for_pipe_log = request_id.clone();
 
-    tokio::spawn(async move {
+    state.app_workers.spawn_task_on(&tokio::runtime::Handle::current(), async move {
         let mut pipe: Option<crate::speak_aloud::SpeakAloudPipe> =
             match crate::speak_aloud::SpeakAloudPipe::maybe_new(
                 settings_snapshot.0,
@@ -8138,6 +8340,7 @@ async fn answer_question_card_impl(
     // interleave with another answer dispatch, a chat dispatch, or a
     // session rotation.
     let _session_lifecycle = state.session_lifecycle.lock().await;
+    ensure_app_running(state)?;
 
     let session_id = state.current_session_id();
     let card = existing_live_assist_card(&session_id, &proposal_id)
@@ -9310,7 +9513,11 @@ pub async fn start_gemini(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<()> {
-    start_gemini_impl(command, state.inner(), app).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        start_gemini_impl(command, &owned, app).await
+    })
+    .await
 }
 
 /// [`start_gemini`] on borrowed state, so tests drive it without a Tauri
@@ -9442,6 +9649,8 @@ async fn start_gemini_impl(
     // Mark active before starting worker threads. `connect()` can queue an
     // initial Connected event; the event receiver checks this flag before
     // processing each buffered event.
+    state.gemini_workers.begin()?;
+    let workers = state.gemini_workers.current();
     state
         .status
         .publish(|status| status.realtime_mut().gemini = true);
@@ -9558,13 +9767,16 @@ async fn start_gemini_impl(
             let transcript_ledger = state.transcript_ledger.clone();
             let processed_audio_consumers = state.processed_audio_consumers.clone();
 
+            let publisher = Arc::new(());
+            workers.track_publisher(publisher.clone());
             let handle = match std::thread::Builder::new()
                 .name("gemini-event-receiver".to_string())
                 .spawn(move || {
+                    let _publisher = publisher;
                     log::info!("Gemini event receiver: starting");
 
                     // Extraction counters shared with fire-and-forget tasks on
-                    // the rayon pool (extraction runs OFF this event-receiver
+                    // the bounded extraction lane (extraction runs OFF this event-receiver
                     // thread so a slow LLM never stalls Gemini Live events).
                     let extraction_count =
                         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -9585,7 +9797,7 @@ async fn start_gemini_impl(
 
                                 // Feed transcription into the knowledge graph
                                 // (same extraction pipeline as local transcripts).
-                                // Run it on the shared rayon extraction pool —
+                                // Run it on the bounded extraction lane —
                                 // NOT inline here — so a slow/blocked LLM cannot
                                 // stall Gemini Live event handling (transcripts,
                                 // status, reconnects) or back up the bounded
@@ -9602,6 +9814,7 @@ async fn start_gemini_impl(
                                         .as_secs_f64();
 
                                     speech::spawn_extraction_task(
+                                        &workers,
                                         text.clone(),
                                         "Gemini".to_string(),
                                         String::new(),
@@ -9736,12 +9949,9 @@ async fn start_gemini_impl(
                         .ok()
                         .and_then(|mut handle| handle.take())
                     {
-                        join_worker_with_timeout(
-                            handle,
-                            std::time::Duration::from_secs(3),
-                            "Gemini audio worker (event spawn failure)",
-                            &state.retired_session_workers,
-                        );
+                        // The new producer never started. Retain the stopped sibling for the
+                        // existing restart fence without sleeping on the command executor.
+                        state.retired_session_workers.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
                     }
                     return Err(realtime_worker_spawn_error(&e));
                 }
@@ -9804,7 +10014,12 @@ pub async fn stop_gemini(
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
-    stop_gemini_impl(command, state.inner()).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(
+        &state,
+        async move { stop_gemini_impl(command, &owned).await },
+    )
+    .await
 }
 
 /// [`stop_gemini`] on borrowed state.
@@ -9817,6 +10032,8 @@ async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppRe
     };
 
     // 1. Set active flag to false (signals worker threads to exit)
+    let workers = state.gemini_workers.current();
+    workers.stop_producers();
     state
         .status
         .publish(|status| status.realtime_mut().gemini = false);
@@ -9844,7 +10061,7 @@ async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppRe
 
     // 3. Join the worker threads (bounded) so they fully exit before we return
     //    — prevents a fast Stop→Start race from running two Gemini workers on
-    //    the same audio channel (critique H2). Detaches on timeout.
+    //    the same audio channel (critique H2). Retains any worker that exceeds the join budget.
     let audio_h = state
         .gemini_audio_thread
         .lock()
@@ -9876,6 +10093,9 @@ async fn stop_gemini_impl(command: events::CaptureId, state: &AppState) -> AppRe
     })
     .await;
 
+    if !workers.drain_session(Duration::from_secs(3)).await {
+        log::warn!("gemini_stop.session_workers_pending");
+    }
     log::info!("Gemini Live pipeline stopped");
     Ok(())
 }
@@ -10056,7 +10276,11 @@ pub async fn start_converse(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<()> {
-    start_converse_impl(command, state.inner(), app).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        start_converse_impl(command, &owned, app).await
+    })
+    .await
 }
 
 /// [`start_converse`] on borrowed state.
@@ -10413,12 +10637,13 @@ async fn start_converse_impl(
                         .ok()
                         .and_then(|mut handle| handle.take())
                     {
-                        join_worker_with_timeout(
-                            handle,
-                            std::time::Duration::from_secs(3),
-                            "converse audio worker (driver spawn failure)",
-                            &state.retired_session_workers,
-                        );
+                        // The new producer never started. Retain the stopped sibling for the
+                        // existing restart fence without sleeping on the command executor.
+                        state
+                            .retired_session_workers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(handle);
                     }
                     return Err(realtime_worker_spawn_error(&e));
                 }
@@ -10511,7 +10736,12 @@ pub async fn stop_converse(
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
-    stop_converse_impl(command, state.inner()).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(
+        &state,
+        async move { stop_converse_impl(command, &owned).await },
+    )
+    .await
 }
 
 /// [`stop_converse`] on borrowed state.
@@ -10679,7 +10909,11 @@ pub async fn start_openai_realtime(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> AppResult<()> {
-    start_openai_realtime_impl(command, state.inner(), app).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        start_openai_realtime_impl(command, &owned, app).await
+    })
+    .await
 }
 
 /// [`start_openai_realtime`] on borrowed state.
@@ -11019,12 +11253,9 @@ async fn start_openai_realtime_impl(
                         .ok()
                         .and_then(|mut handle| handle.take())
                     {
-                        join_worker_with_timeout(
-                            handle,
-                            std::time::Duration::from_secs(3),
-                            "openai-realtime audio worker (driver spawn failure)",
-                            &state.retired_session_workers,
-                        );
+                        // The new producer never started. Retain the stopped sibling for the
+                        // existing restart fence without sleeping on the command executor.
+                        state.retired_session_workers.lock().unwrap_or_else(|p| p.into_inner()).push(handle);
                     }
                     return Err(realtime_worker_spawn_error(&e));
                 }
@@ -11118,7 +11349,11 @@ pub async fn stop_openai_realtime(
     state: State<'_, AppState>,
     _app: tauri::AppHandle,
 ) -> AppResult<()> {
-    stop_openai_realtime_impl(command, state.inner()).await
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        stop_openai_realtime_impl(command, &owned).await
+    })
+    .await
 }
 
 /// [`stop_openai_realtime`] on borrowed state.
@@ -13706,10 +13941,23 @@ pub async fn new_session_cmd(
     {
         return Ok(state.current_session_id());
     }
-    let _session_lifecycle = state.session_lifecycle.lock().await;
+    let lifecycle = state.session_lifecycle.clone().lock_owned().await;
     ensure_session_idle_for_rotation(state.inner())?;
     ensure_audio_pipeline_workers(state.inner(), &app)?;
     reset_audio_pipeline_session(state.inner()).await?;
+    let owned = state.inner().clone();
+    run_owned_lifecycle(&state, async move {
+        tokio::task::spawn_blocking(move || {
+            let _visit = lifecycle;
+            rotate_idle_session(&owned)
+        })
+        .await
+        .map_err(|_| AppError::Unknown("Session rotation worker failed".into()))?
+    })
+    .await
+}
+
+fn rotate_idle_session(state: &AppState) -> AppResult<String> {
     let previous_id = state.current_session_id();
 
     // 1. Re-save the current session's usage record. If the file is missing
@@ -17198,7 +17446,7 @@ mod tests {
         let capture = crate::test_log_capture::ThreadLogCapture::start();
         let (player, worker) = command_canary_player();
         let mut state = AppState::new();
-        state.audio_player = player;
+        state.set_test_audio_player(player);
         let app = tauri::test::mock_app();
         app.manage(state);
 
@@ -28679,6 +28927,72 @@ mod tests {
         (started, sequence.len() - started)
     }
 
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_drains_full_pipeline_after_dispatcher_backpressure_clears() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            ensure_audio_pipeline_workers(&state, &crate::speech::shared_test_app_handle())
+                .unwrap();
+
+            // A rendezvous reply holds the real dispatcher. Fill its queue, then
+            // park the real pipeline forwarding one more barrier into it.
+            let (hold, release) = crossbeam_channel::bounded(0);
+            state
+                .processed_tx
+                .send(ProcessedPipelineMessage::ResetSession { completion: hold })
+                .unwrap();
+            let (ack, replies) = crossbeam_channel::unbounded();
+            let output_size = state.processed_tx.capacity().unwrap();
+            for _ in 0..output_size {
+                state
+                    .processed_tx
+                    .send_timeout(
+                        ProcessedPipelineMessage::ResetSession {
+                            completion: ack.clone(),
+                        },
+                        Duration::from_secs(2),
+                    )
+                    .unwrap();
+            }
+            let barrier = || AudioPipelineInput::ResetSession {
+                completion: ack.clone(),
+            };
+            state.pipeline_tx.send(barrier()).unwrap();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.pipeline_tx.is_empty() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            let input_size = state.pipeline_tx.capacity().unwrap();
+            for _ in 0..input_size {
+                state.pipeline_tx.try_send(barrier()).unwrap();
+            }
+
+            let outcome = join_workers_on_exit(
+                &state,
+                std::time::Instant::now() + Duration::from_millis(80),
+            );
+            assert_eq!(outcome, crate::shutdown::Outcome::Timeout);
+            release
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+            for _ in 0..(output_size + 1 + input_size) {
+                replies
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+            }
+            assert!(
+                state
+                    .app_workers
+                    .drain_on_exit(std::time::Instant::now() + Duration::from_secs(1)),
+                "all barriers drained but the original shutdown request was lost"
+            );
+        });
+    }
+
     fn assert_capture_idle(state: &AppState) {
         assert!(!state.is_capturing.load(Ordering::SeqCst));
         assert!(!state.is_transcribing.load(Ordering::SeqCst));
@@ -28719,6 +29033,107 @@ mod tests {
             completion.send(Ok(())).unwrap();
         });
         state
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn cancelled_stop_waiter_fences_a_slow_speech_worker_through_restart() {
+        crate::user_data::in_private_test_process(|| {
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let state = manager.state::<AppState>();
+            let app = crate::speech::shared_test_app_handle();
+            prepare_projection_capture_source(&state);
+            // Start the real speech processor, then fail its HTTP header construction
+            // before the Deepgram client can open a socket.
+            if let crate::settings::AsrProvider::DeepgramStreaming { api_key, .. } =
+                &mut state.app_settings.write().unwrap().asr_provider
+            {
+                *api_key = "local\nfixture".into();
+            }
+            let capture = acknowledged_capture(&state, "fixture").unwrap().id;
+            tauri::async_runtime::block_on(async {
+                start_transcribe(capture, next_command(&state), manager.state(), app.clone())
+                    .await
+                    .unwrap();
+                let old = state.speech_workers.current();
+                let (release, wait) = std::sync::mpsc::channel();
+                old.spawn_thread("slow-worker-fixture", move || {
+                    let _ = wait.recv();
+                })
+                .unwrap();
+                let shown = state.status.read(|s| s.transcription()).unwrap();
+                let mut stop = Box::pin(stop_transcribe(
+                    shown.capture,
+                    shown.generation,
+                    next_command(&state),
+                    manager.state(),
+                ));
+                tokio::select! {
+                    result = &mut stop => panic!("Stop returned before its worker was released: {result:?}"),
+                    observed = tokio::time::timeout(Duration::from_secs(2), async {
+                        while !old.is_closed() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }) => observed.expect("Stop began draining the generation"),
+                }
+                drop(stop);
+                assert!(old.is_closed());
+                assert!(old.spawn_thread("late-worker-fixture", || {}).is_err());
+                let restart =
+                    start_transcribe(capture, next_command(&state), manager.state(), app.clone())
+                        .await;
+                assert!(matches!(restart, Err(AppError::SessionInvalid { .. })));
+                release.send(()).unwrap();
+                assert!(old.drain(Duration::from_secs(2)).await);
+                start_transcribe(capture, next_command(&state), manager.state(), app.clone())
+                    .await
+                    .unwrap();
+                assert!(!Arc::ptr_eq(&old, &state.speech_workers.current()));
+                let shown = state.status.read(|s| s.transcription()).unwrap();
+                let stopped = stop_transcribe(
+                    shown.capture,
+                    shown.generation,
+                    next_command(&state),
+                    manager.state(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(stopped.outcome, StopOutcome::Stopped);
+            });
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn graceful_exit_joins_the_audio_pipeline_dispatcher_and_service_workers() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let app = crate::speech::shared_test_app_handle();
+            ensure_audio_pipeline_workers(&state, &app).unwrap();
+            crate::shared_runtime::block_on(reset_audio_pipeline_session(&state)).unwrap();
+            let retired = state.speech_workers.current();
+            let (stop, stopped) = std::sync::mpsc::channel();
+            retired
+                .spawn_service(
+                    "exit-fixture",
+                    move || {
+                        stopped.recv().unwrap();
+                    },
+                    move || {
+                        stop.send(()).unwrap();
+                    },
+                )
+                .unwrap();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            assert!(state.pipeline_thread.lock().unwrap().is_none());
+            assert!(state.dispatcher_thread.lock().unwrap().is_none());
+            assert!(retired.is_closed());
+            assert_eq!(retired.pending(), 0);
+            assert_eq!(state.app_workers.pending(), 0);
+            assert_eq!(crate::worker_group::process_workers().pending(), 0);
+            assert!(ensure_session_workers_quiesced(&state).is_err());
+        });
     }
 
     #[test]
@@ -28847,6 +29262,50 @@ mod tests {
             assert_eq!(entry.status, "complete");
             assert!(entry.ended_at.is_some() && entry.duration_seconds.is_some());
             assert_late_codes(&logs.finish(), "finalize", "late_done");
+        });
+    }
+
+    #[test]
+    fn worker_lifecycle_armed_exit_reserves_time_with_stalled_service_and_save() {
+        crate::user_data::in_private_test_process(|| {
+            let state = AppState::new();
+            let (release, held) = std::sync::mpsc::channel();
+            let (signalled, stopped) = std::sync::mpsc::channel();
+            let writer = state.transcript_writer.clone();
+            crate::worker_group::process_workers()
+                .spawn_service(
+                    "held-service",
+                    move || {
+                        let _ = held.recv();
+                    },
+                    move || {
+                        let _ = signalled.send(writer.lock().unwrap().is_some());
+                    },
+                )
+                .unwrap();
+            let (save, held_save) = std::sync::mpsc::channel();
+            *crate::sessions::FINALIZE_AFTER.lock().unwrap() = Some(held_save);
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            let start = std::time::Instant::now();
+            handles.exit_deadline.arm();
+            // Enter Exit late enough that the individual step maxima cannot
+            // fit before the production watchdog armed by ExitRequested.
+            std::thread::sleep(crate::CLOSE_BUDGET - Duration::from_secs(4));
+            let logs = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&handles);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < crate::CLOSE_BUDGET - crate::FRAMEWORK_RESERVE / 2,
+                "{elapsed:?}"
+            );
+            assert!(
+                stopped.try_recv().unwrap(),
+                "service signalled after persistence closed"
+            );
+            assert!(crate::worker_group::process_workers().pending() > 0);
+            assert_late_codes(&logs.finish(), "finalize", "abandoned");
+            release.send(()).unwrap();
+            save.send(()).unwrap();
         });
     }
 
@@ -28993,25 +29452,18 @@ mod tests {
         });
     }
 
-    fn hold_graph_through_finalization(
+    fn hold_graph_until_late_wait(
         state: &AppState,
         extra: Duration,
     ) -> std::thread::JoinHandle<()> {
         let graph = state.knowledge_graph.clone();
-        let session = state.current_session_id();
         let (started, ready) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
             let _graph = graph.lock().unwrap();
             started.send(()).unwrap();
             let bound = std::time::Instant::now() + Duration::from_secs(15);
-            while !crate::sessions::load_index()
-                .iter()
-                .any(|s| s.id == session && s.status == "complete")
-            {
-                assert!(
-                    std::time::Instant::now() < bound,
-                    "finalization was blocked by graph save"
-                );
+            while !crate::test_log_capture::process_logs_contain("shutdown.graph_save.late") {
+                assert!(std::time::Instant::now() < bound, "missing late graph wait");
                 std::thread::sleep(Duration::from_millis(10));
             }
             std::thread::sleep(extra);
@@ -29024,16 +29476,228 @@ mod tests {
         let state = AppState::new();
         let session = state.current_session_id();
         crate::sessions::register_session(&session).unwrap();
+        add_shutdown_graph_entity(&state, "0");
+        (state, crate::user_data::graph_path(&session).unwrap())
+    }
+
+    fn add_shutdown_graph_entity(state: &AppState, name: &str) {
         state.knowledge_graph.lock().unwrap().add_entity(
             &crate::graph::entities::ExtractedEntity {
-                name: "0".into(),
+                name: name.into(),
                 entity_type: "0".into(),
                 description: None,
             },
             0.,
             "",
         );
-        (state, crate::user_data::graph_path(&session).unwrap())
+    }
+
+    #[test]
+    fn shutdown_graph_overwrite_failure_after_stop_retains_durable_counts_for_restart() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            assert!(crate::persistence::autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let previous = std::fs::read(&path).unwrap();
+            add_shutdown_graph_entity(&state, "late");
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "complete"
+            );
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(
+                logs.contains("shutdown.graph_save.failed")
+                    && logs.contains("shutdown.finalize.failed"),
+                "{logs}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), previous);
+            let disk_count = crate::graph::temporal::TemporalKnowledgeGraph::load_from_file(&path)
+                .unwrap()
+                .node_count() as u64;
+            assert_eq!(disk_count, 1);
+            let row = crate::sessions::find_session(&sid).unwrap();
+            crate::sessions::register_session(&uuid::Uuid::new_v4().to_string()).unwrap();
+            let restarted = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count,
+                    restarted.status.as_str(),
+                    restarted.entity_count
+                ),
+                ("active", None, None, disk_count, "crashed", disk_count),
+                "{logs}"
+            );
+        });
+    }
+
+    #[test]
+    fn failed_graph_replacement_reconciles_an_interrupted_previous_index_update() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            // The prior file rename landed, but its index write did not.
+            state
+                .knowledge_graph
+                .lock()
+                .unwrap()
+                .save_to_file(&path)
+                .unwrap();
+            assert_eq!(crate::sessions::find_session(&sid).unwrap().entity_count, 0);
+            add_shutdown_graph_entity(&state, "late");
+            state
+                .transcript_buffer
+                .write()
+                .unwrap()
+                .push_back(shutdown_test_row(0));
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            assert!(!crate::persistence::autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!((row.entity_count, row.segment_count), (1, 0));
+        });
+    }
+
+    #[test]
+    fn shutdown_graph_stalled_after_stop_stays_owned_and_recoverable_after_grace() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "complete"
+            );
+            let graph = state.knowledge_graph.lock().unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            let cutoff = handles.exit_deadline.deadline() - crate::FRAMEWORK_RESERVE;
+            crate::graceful_shutdown(&handles);
+            assert!(std::time::Instant::now() >= cutoff);
+            assert!(!path.is_file());
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.graph_save.abandoned"), "{logs}");
+            let row = crate::sessions::find_session(&sid).unwrap();
+            drop(handles);
+            let workers = crate::worker_group::shutdown_step_workers();
+            assert!(!workers.drain_on_exit(std::time::Instant::now() + Duration::from_millis(30)));
+            drop(graph);
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count
+                ),
+                ("active", None, None, 0),
+                "{logs}"
+            );
+            assert!(workers.drain_on_exit(cutoff + Duration::from_millis(850)));
+            let saved =
+                crate::graph::temporal::TemporalKnowledgeGraph::load_from_file(&path).unwrap();
+            assert_eq!(saved.node_count(), 1);
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!((row.status.as_str(), row.entity_count), ("active", 1));
+            crate::sessions::register_session(&uuid::Uuid::new_v4().to_string()).unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "crashed"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_successful_final_graph_after_stop_preserves_capture_end() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            let stopped = crate::sessions::find_session(&sid).unwrap();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count
+                ),
+                ("complete", stopped.ended_at, stopped.duration_seconds, 1)
+            );
+            assert!(path.is_file());
+        });
+    }
+
+    #[test]
+    fn shutdown_graph_is_saved_even_when_the_prior_stop_cannot_be_reopened() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            let index = crate::sessions::sessions_index_path().unwrap();
+            let previous = std::fs::read(&index).unwrap();
+            std::fs::create_dir(index.with_extension("json.tmp")).unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(
+                logs.contains("shutdown.graph_save.failed")
+                    && logs.contains("shutdown.finalize.failed"),
+                "{logs}"
+            );
+            assert!(path.is_file());
+            assert_eq!(std::fs::read(index).unwrap(), previous);
+        });
+    }
+
+    #[test]
+    fn shutdown_preserves_graph_when_the_pending_index_is_unreadable() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, graph) = graph_shutdown_fixture();
+            let _producer = state
+                .transcript_producers
+                .register(state.status.read(|s| s.capture_state().id));
+            std::fs::write(crate::sessions::sessions_index_path().unwrap(), b"{").unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            assert!(graph.is_file());
+            assert!(
+                crate::test_log_capture::render(&capture.finish())
+                    .contains("shutdown.graph_save.failed")
+            );
+        });
     }
 
     #[test]
@@ -29080,7 +29744,7 @@ mod tests {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
             // This save outlasts even the unarmed fallback.
-            let holder = hold_graph_through_finalization(&state, Duration::from_millis(1600));
+            let holder = hold_graph_until_late_wait(&state, Duration::from_millis(1600));
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             let handles = Arc::new(crate::ShutdownHandles::new(&state));
             crate::shutdown::main_window_close(
@@ -29109,7 +29773,7 @@ mod tests {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
             std::fs::create_dir_all(&path).unwrap();
-            let holder = hold_graph_through_finalization(&state, Duration::ZERO);
+            let holder = hold_graph_until_late_wait(&state, Duration::ZERO);
             let capture = crate::test_log_capture::ThreadLogCapture::start();
             crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
             holder.join().unwrap();
@@ -36912,6 +37576,125 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    fn notes_reply() -> String {
+        let body =
+            r#"{"choices":[{"message":{"content":"fixture notes"},"finish_reason":"stop"}]}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_resolves_a_hostname_with_one_blocking_slot() {
+        crate::user_data::in_private_test_process(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            tauri::async_runtime::set(rt.handle().clone());
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let app = crate::speech::shared_test_app_handle();
+            let result = rt.block_on(async {
+                let endpoint = spawn_raw_http_mock(notes_reply()).await;
+                point_state_at_mock_llm_provider(
+                    &manager.state(),
+                    endpoint.replace("127.0.0.1", "localhost"),
+                );
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    synthesize_notes(app, manager.state()),
+                )
+                .await
+            });
+            rt.shutdown_background();
+            assert_eq!(
+                result
+                    .expect("DNS and notes must share one blocking slot")
+                    .unwrap()
+                    .markdown,
+                "fixture notes"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_queued_behind_exit_refuses_before_client_admission() {
+        crate::user_data::in_private_test_process(|| {
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let state = manager.state::<AppState>();
+            let app = crate::speech::shared_test_app_handle();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let (endpoint, contacted) = spawn_contact_recording_http_mock(notes_reply()).await;
+                point_state_at_mock_llm_provider(&state, endpoint);
+                let exit = state.session_lifecycle.lock().await;
+                let mut notes = std::pin::pin!(synthesize_notes(app, manager.state()));
+                assert!(futures_util::poll!(&mut notes).is_pending());
+                state.app_workers.close();
+                drop(exit);
+                assert!(matches!(notes.await, Err(AppError::SessionInvalid { .. })));
+                assert!(state.api_client.lock().unwrap().is_none());
+                assert!(!contacted.load(Ordering::SeqCst));
+            });
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn notes_command_keeps_late_work_owned_after_timeout_or_cancellation() {
+        crate::user_data::in_private_test_process(|| {
+            let manager = tauri::test::mock_app();
+            manager.manage(AppState::new());
+            let state = manager.state::<AppState>();
+            let app = crate::speech::shared_test_app_handle();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let initial = state.app_workers.pending();
+                for timeout in [true, false] {
+                    let session = state.current_session_id();
+                    let (endpoint, contacted, release) = spawn_held_http_mock(notes_reply()).await;
+                    point_state_at_mock_llm_provider(&state, endpoint);
+                    let mut notes = Box::pin(synthesize_notes(app.clone(), manager.state()));
+                    tokio::select! {
+                        result = &mut notes => panic!("notes ended before provider release: {result:?}"),
+                        result = tokio::time::timeout(Duration::from_secs(10), contacted) => result.unwrap().unwrap(),
+                    }
+                    if timeout {
+                        tokio::time::pause();
+                        tokio::time::advance(BLOCKING_LLM_CALL_TIMEOUT + Duration::from_secs(1)).await;
+                        assert_eq!(notes.as_mut().await.unwrap_err().to_string(), "runtime/timeout");
+                        tokio::time::resume();
+                    }
+                    drop(notes);
+                    assert_eq!(state.app_workers.pending(), initial + 1, "exit must still own the request");
+                    assert_eq!(state.blocking_llm_calls.outstanding.load(Ordering::SeqCst), 1);
+                    let next = uuid::Uuid::new_v4().to_string();
+                    assert!(matches!(state.rotate_session(&next), crate::state::RotateOutcome::Rotated(_)));
+                    release.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while state.app_workers.pending() != initial {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }).await.unwrap();
+                    assert_eq!(state.blocking_llm_calls.outstanding.load(Ordering::SeqCst), 0);
+                    for id in [&session, &next] {
+                        assert!(FileMemoryRepository::user_data().load_materialized_notes(id).unwrap().is_none());
+                    }
+                    assert!(state.chat_history.read().unwrap().messages().is_empty());
+                }
+            });
+        });
     }
 
     #[test]

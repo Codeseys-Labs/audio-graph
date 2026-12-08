@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
@@ -22,6 +23,7 @@ use crate::diarization::bus::ClockStretchTracker;
 /// same channel as raw audio, so its acknowledgement proves every older chunk
 /// has been consumed and per-source partial buffers have been discarded.
 pub enum AudioPipelineInput {
+    Shutdown,
     Chunk(AudioChunk),
     ResetSession {
         completion: Sender<Result<(), String>>,
@@ -32,10 +34,66 @@ pub enum AudioPipelineInput {
 /// through this channel proves every older processed chunk was dispatched
 /// before the caller rotates writers or starts a new capture generation.
 pub enum ProcessedPipelineMessage {
+    Shutdown,
     Chunk(ProcessedAudioChunk),
     ResetSession {
         completion: Sender<Result<(), String>>,
     },
+}
+
+/// The terminal request belongs to the queue. Every clone of its receiving end
+/// observes the same request, including a worker that starts draining late.
+pub struct PipelineReceiver<T> {
+    channel: Receiver<T>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl<T> From<Receiver<T>> for PipelineReceiver<T> {
+    fn from(channel: Receiver<T>) -> Self {
+        Self {
+            channel,
+            stopping: Arc::default(),
+        }
+    }
+}
+
+impl<T> Clone for PipelineReceiver<T> {
+    fn clone(&self) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            stopping: self.stopping.clone(),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for PipelineReceiver<T> {
+    type Target = Receiver<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.channel
+    }
+}
+
+impl<T> PipelineReceiver<T> {
+    pub(crate) fn request_exit(&self, tx: &Sender<T>, wake: T) {
+        self.stopping.store(true, Ordering::Release);
+        // If the ordered wake cannot fit, the consumer already has input.
+        let _ = tx.try_send(wake);
+    }
+
+    pub(crate) fn messages(&self) -> impl Iterator<Item = T> {
+        let mut remaining = None;
+        std::iter::from_fn(move || {
+            if !self.stopping.load(Ordering::Acquire) {
+                return self.channel.recv().ok();
+            }
+            // A lagging capture source may still send. Drain the FIFO prefix
+            // already present when the consumer observed shutdown.
+            let left = remaining.get_or_insert_with(|| self.channel.len());
+            *left = left.checked_sub(1)?;
+            self.channel.try_recv().ok()
+        })
+    }
 }
 
 /// Resampled, mono audio chunk ready for downstream processing (ASR).
@@ -304,7 +362,7 @@ fn scrub_non_finite(samples: &mut [f32]) -> usize {
 /// Audio pipeline that resamples 48kHz stereo → 16kHz mono and emits fixed-size chunks.
 pub struct AudioPipeline {
     /// Receives raw AudioChunks from capture threads.
-    audio_rx: Receiver<AudioPipelineInput>,
+    audio_rx: PipelineReceiver<AudioPipelineInput>,
     /// Sends processed chunks downstream (ASR, Gemini, etc.).
     output_tx: Sender<ProcessedPipelineMessage>,
     /// Independent resample/accumulation state per capture source, keyed by the
@@ -316,11 +374,11 @@ pub struct AudioPipeline {
 impl AudioPipeline {
     /// Create a new audio pipeline.
     pub fn new(
-        audio_rx: Receiver<AudioPipelineInput>,
+        audio_rx: impl Into<PipelineReceiver<AudioPipelineInput>>,
         output_tx: Sender<ProcessedPipelineMessage>,
     ) -> Self {
         Self {
-            audio_rx,
+            audio_rx: audio_rx.into(),
             output_tx,
             source_states: HashMap::new(),
         }
@@ -329,8 +387,14 @@ impl AudioPipeline {
     /// Run the pipeline processing loop (blocking — spawn in a dedicated thread).
     pub fn run(&mut self) {
         log::info!("AudioPipeline: starting processing loop");
-        while let Ok(input) = self.audio_rx.recv() {
+        let input = self.audio_rx.clone();
+        for input in input.messages() {
             match input {
+                AudioPipelineInput::Shutdown => {
+                    self.flush();
+                    let _ = self.output_tx.send(ProcessedPipelineMessage::Shutdown);
+                    return;
+                }
                 AudioPipelineInput::Chunk(chunk) => self.process_chunk(chunk),
                 AudioPipelineInput::ResetSession { completion } => {
                     // Partial audio is session-scoped and must never be flushed
@@ -349,6 +413,9 @@ impl AudioPipeline {
             }
         }
         self.flush();
+        if self.audio_rx.stopping.load(Ordering::Acquire) {
+            let _ = self.output_tx.send(ProcessedPipelineMessage::Shutdown);
+        }
         log::info!("AudioPipeline: processing loop ended (channel closed)");
     }
 
@@ -730,10 +797,24 @@ impl AudioPipeline {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shutdown_drains_the_buffered_prefix_even_if_a_source_keeps_sending() {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        let input = PipelineReceiver::from(rx.clone());
+        input.request_exit(&tx, 0);
+        let mut messages = input.messages();
+        assert_eq!(messages.next(), Some(1));
+        tx.try_send(3).unwrap();
+        assert_eq!(messages.collect::<Vec<_>>(), [2]);
+        assert_eq!(rx.try_recv(), Ok(3));
+    }
+
     fn expect_chunk(message: ProcessedPipelineMessage) -> ProcessedAudioChunk {
         match message {
             ProcessedPipelineMessage::Chunk(chunk) => chunk,
-            ProcessedPipelineMessage::ResetSession { .. } => {
+            ProcessedPipelineMessage::ResetSession { .. } | ProcessedPipelineMessage::Shutdown => {
                 panic!("expected processed audio, received reset barrier")
             }
         }
@@ -746,7 +827,8 @@ mod tests {
             .try_iter()
             .filter_map(|message| match message {
                 ProcessedPipelineMessage::Chunk(chunk) => Some(chunk),
-                ProcessedPipelineMessage::ResetSession { .. } => None,
+                ProcessedPipelineMessage::ResetSession { .. }
+                | ProcessedPipelineMessage::Shutdown => None,
             })
             .collect()
     }
@@ -1430,7 +1512,8 @@ mod tests {
             .into_iter()
             .filter_map(|message| match message {
                 ProcessedPipelineMessage::Chunk(chunk) => Some(chunk),
-                ProcessedPipelineMessage::ResetSession { .. } => None,
+                ProcessedPipelineMessage::ResetSession { .. }
+                | ProcessedPipelineMessage::Shutdown => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(chunks.len(), 1);

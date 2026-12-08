@@ -215,9 +215,8 @@ impl<E: CommitPayload> PreparedStorage<E> {
         if !queue_guard.running {
             queue_guard.running = true;
             drop(queue_guard);
-            if std::thread::Builder::new()
-                .name("retired-stream-recovery".into())
-                .spawn(|| run(queue()))
+            if crate::worker_group::finalization_workers()
+                .spawn_thread("retired-stream-recovery", || run(queue()))
                 .is_err()
             {
                 // Keep the one recovery slot on the outgoing writer thread

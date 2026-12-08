@@ -355,13 +355,16 @@ pub fn stream_chat_with_request(
     cancel: CancellationToken,
 ) -> mpsc::Receiver<TokenDelta> {
     let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        #[cfg(test)]
-        let request_id = request.metadata.source.request_id.clone();
-        run_stream_request(request, tx, cancel).await;
-        #[cfg(test)]
-        producer_probe::ended(request_id);
-    });
+    crate::worker_group::process_workers().spawn_task_on(
+        &tokio::runtime::Handle::current(),
+        async move {
+            #[cfg(test)]
+            let request_id = request.metadata.source.request_id.clone();
+            run_stream_request(request, tx, cancel).await;
+            #[cfg(test)]
+            producer_probe::ended(request_id);
+        },
+    );
     rx
 }
 

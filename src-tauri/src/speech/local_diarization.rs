@@ -329,6 +329,14 @@ fn local_lane_span_id(
     }
 }
 
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Read the consumer queue into per-source lanes until the session stops.
 ///
 /// Returns the opened lanes (for shutdown) and the session's counters.
@@ -342,15 +350,6 @@ fn run_bus_consumer<L: DiarizationLane>(
     is_transcribing: &AtomicBool,
     mut open_lane: impl FnMut(&str) -> Result<L, LaneOpenError>,
 ) -> (Vec<L>, DiarizationBusStats) {
-    /// Shuts the gate when the consumer leaves, however it leaves: a lane
-    /// that panics must not leave the dispatcher queueing audio nobody reads.
-    struct Gate<'a>(&'a AtomicBool);
-    impl Drop for Gate<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Relaxed);
-        }
-    }
-
     // Audio left over from an earlier session is not this session's. When the
     // queue was opened at admission (`DiarizationBusTap::admit`) that was
     // dealt with there, and what is queued now is this session's first audio.
@@ -358,9 +357,9 @@ fn run_bus_consumer<L: DiarizationLane>(
         while tap.rx.try_recv().is_ok() {}
         tap.active.store(true, Ordering::Release);
     }
-    let _gate = Gate(&tap.active);
-
     let mut router = PerSourceDiarizationRouter::new();
+    // Close the gate before an unwinding router waits for its children.
+    let _gate = ClearOnDrop(&tap.active);
     loop {
         if stop.load(Ordering::Relaxed) || !is_transcribing.load(Ordering::Relaxed) {
             break;
@@ -463,6 +462,7 @@ impl LocalDiarizationSession {
                 let is_transcribing = is_transcribing.clone();
                 let claimed = claimed.clone();
                 move || {
+                    let _claim = ClearOnDrop(&claimed);
                     let session_id = shared.projection_runtime.current_session_id();
                     let (lanes, stats) =
                         run_bus_consumer(&tap, &stop, &is_transcribing, |source_id| {
@@ -491,7 +491,6 @@ impl LocalDiarizationSession {
                         stats.rejected_chunks,
                         stats.unserved_chunks,
                     );
-                    claimed.store(false, Ordering::Release);
                 }
             });
         match spawned {
@@ -528,6 +527,43 @@ impl Drop for LocalDiarizationSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The clustering worker owns the output sender. Stop it before joining the
+/// publisher, which finishes by draining that channel.
+#[cfg(any(feature = "diarization-clustering", test))]
+struct ClusteringThreads {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    emit: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(feature = "diarization-clustering", test))]
+impl ClusteringThreads {
+    fn start(
+        spawn_worker: impl FnOnce(Arc<AtomicBool>) -> std::io::Result<std::thread::JoinHandle<()>>,
+        spawn_emitter: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_worker(stop.clone())?;
+        let mut threads = Self {
+            stop,
+            worker: Some(worker),
+            emit: None,
+        };
+        threads.emit = Some(spawn_emitter()?);
+        Ok(threads)
+    }
+}
+
+#[cfg(any(feature = "diarization-clustering", test))]
+impl Drop for ClusteringThreads {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in [self.worker.take(), self.emit.take()].into_iter().flatten() {
             let _ = thread.join();
         }
     }
@@ -598,7 +634,7 @@ mod engine {
         pub(super) fn finish(self) {
             match self.engine {
                 #[cfg(feature = "diarization-clustering")]
-                LaneEngine::Clustering(lane) => lane.finish(),
+                LaneEngine::Clustering(lane) => drop(lane),
                 #[cfg(feature = "diarization")]
                 LaneEngine::Sortformer(lane) => lane.finish(),
             }
@@ -796,9 +832,8 @@ mod engine {
     #[cfg(feature = "diarization-clustering")]
     pub(super) mod clustering {
         use std::path::Path;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
+        use super::super::ClusteringThreads;
         use super::LocalSpanEmitter;
         use crate::diarization::SessionSpeakerSpan;
         use crate::diarization::bus::{ClockInterval, samples_to_seconds};
@@ -809,9 +844,7 @@ mod engine {
 
         pub(in super::super) struct ClusteringLane {
             feed: DiarizationFeed,
-            stop: Arc<AtomicBool>,
-            worker: std::thread::JoinHandle<()>,
-            emit: std::thread::JoinHandle<()>,
+            _threads: ClusteringThreads,
         }
 
         impl ClusteringLane {
@@ -836,22 +869,17 @@ mod engine {
                     }
                 };
 
-                let stop = Arc::new(AtomicBool::new(false));
                 let (seg_tx, seg_rx) = crossbeam_channel::unbounded::<StableSegment>();
-                let worker = worker.spawn(seg_tx, stop.clone());
-                let emit = match std::thread::Builder::new()
-                    .name("diarization-clustering-emit".to_string())
-                    .spawn(move || run_emit_loop(seg_rx, emitter))
-                {
-                    Ok(handle) => handle,
-                    Err(_) => {
-                        // The failed spawn dropped `seg_rx`; stop the worker
-                        // too so it does not run with nothing reading it.
-                        log::warn!("Clustering diarization consumer unavailable");
-                        stop.store(true, Ordering::Relaxed);
-                        let _ = worker.join();
-                        return None;
-                    }
+                let Ok(threads) = ClusteringThreads::start(
+                    |stop| worker.spawn(seg_tx, stop),
+                    || {
+                        std::thread::Builder::new()
+                            .name("diarization-clustering-emit".into())
+                            .spawn(move || run_emit_loop(seg_rx, emitter))
+                    },
+                ) else {
+                    log::warn!("Clustering diarization threads unavailable");
+                    return None;
                 };
 
                 log::info!(
@@ -860,9 +888,7 @@ mod engine {
                 );
                 Some(Self {
                     feed,
-                    stop,
-                    worker,
-                    emit,
+                    _threads: threads,
                 })
             }
 
@@ -874,14 +900,6 @@ mod engine {
             /// the lane clock still advances over them.
             pub(super) fn push(&mut self, samples: &[f32]) {
                 self.feed.push(samples);
-            }
-
-            pub(super) fn finish(self) {
-                // The worker drains its ring once more, runs any due window,
-                // and exits; that closes the segment channel and the emit loop.
-                self.stop.store(true, Ordering::Relaxed);
-                let _ = self.worker.join();
-                let _ = self.emit.join();
             }
         }
 
@@ -1113,6 +1131,88 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn worker_lifecycle_second_source_unwind_fences_restart_until_lane_children_exit() {
+        struct Lane(#[allow(dead_code)] ClusteringThreads);
+        impl DiarizationLane for Lane {
+            fn set_clock(&mut self, _: u64, _: ClockInterval) {}
+            fn push(&mut self, _: &[f32]) {}
+        }
+        let generation = crate::worker_group::WorkerGeneration::default();
+        let workers = generation.current();
+        let bus = bus();
+        let tap = bus.tap.clone();
+        let transcribing = bus.is_transcribing.clone();
+        let (release, held) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        workers
+            .spawn_thread("diarization-bus-fixture", move || {
+                let mut held = Some(held);
+                let mut stop_tx = Some(stop_tx);
+                run_bus_consumer(&tap, &AtomicBool::new(false), &transcribing, |source| {
+                    let (done, draining) = std::sync::mpsc::channel::<()>();
+                    if source == "second" {
+                        panic!("second source failed to initialize");
+                    }
+                    let held = held.take().unwrap();
+                    let stop_tx = stop_tx.take().unwrap();
+                    ClusteringThreads::start(
+                        move |stop| {
+                            std::thread::Builder::new().spawn(move || {
+                                stop_tx.send(stop).unwrap();
+                                let _ = held.recv();
+                                drop(done);
+                            })
+                        },
+                        move || {
+                            std::thread::Builder::new().spawn(move || {
+                                let _ = draining.recv();
+                            })
+                        },
+                    )
+                    .map(Lane)
+                    .map_err(|_| LaneOpenError::Permanent("spawn"))
+                });
+            })
+            .unwrap();
+        wait_until("bus admission", || bus.tap.active.load(Ordering::Acquire));
+        bus.registry.dispatch(chunk("first", 0, 0.1));
+        let stop = stop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        bus.registry.dispatch(chunk("second", 0, 0.2));
+        // The panic hook runs before unwinding. Wait until the lane destructor
+        // signals its worker, which stays alive until the test releases it.
+        wait_until("first lane to be stopped during unwind", || {
+            stop.load(Ordering::Relaxed)
+        });
+        assert!(!crate::shared_runtime::block_on(
+            workers.drain_session(Duration::from_millis(100))
+        ));
+        assert!(generation.begin().is_err());
+        release.send(()).unwrap();
+        assert!(crate::shared_runtime::block_on(
+            workers.drain_session(Duration::from_secs(5))
+        ));
+        generation.begin().unwrap();
+    }
+
+    #[test]
+    fn worker_lifecycle_emitter_start_failure_joins_the_worker() {
+        let (finished, joined) = std::sync::mpsc::channel();
+        let result = ClusteringThreads::start(
+            |stop| {
+                std::thread::Builder::new().spawn(move || {
+                    wait_until("worker stop on partial startup", || {
+                        stop.load(Ordering::Relaxed)
+                    });
+                    finished.send(()).unwrap();
+                })
+            },
+            || Err(std::io::Error::other("emitter spawn failed")),
+        );
+        assert!(result.is_err());
+        joined.try_recv().unwrap();
     }
 
     /// Run the consumer on a thread over `feed`, then stop it. Returns the

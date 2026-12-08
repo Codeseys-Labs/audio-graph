@@ -4,6 +4,7 @@ use crate::{
     events,
     persistence::FileMemoryRepository,
     settings::{DecisionRouteSettings, PrivacyMode},
+    worker_group::OwnedTask,
 };
 use audio_graph_decision_contract::{DecisionRequest, DecisionState, OrderedMap, Question};
 use std::{
@@ -93,6 +94,48 @@ pub(crate) struct ShadowWork {
     pub models_dir: PathBuf,
     pub runtime: Arc<ShadowRuntime>,
 }
+
+/// One snapshot for both receipts, including the generation's original basis.
+struct ShadowEvaluation {
+    work: ShadowWork,
+    session_id: String,
+    basis: Vec<DecisionBasis>,
+    request: DecisionRequest,
+    repository: FileMemoryRepository,
+}
+
+impl ShadowEvaluation {
+    fn context(&self) -> DispatchContext<'_> {
+        DispatchContext {
+            session_id: &self.session_id,
+            settings: &self.work.settings,
+            local_compute: &self.work.local_compute,
+            privacy: self.work.privacy,
+            models_dir: &self.work.models_dir,
+            schema_version: LIVE_ASSIST_SCHEMA_VERSION,
+            basis: &self.basis,
+            repository: &self.repository,
+            engines: &self.work.runtime.engines,
+        }
+    }
+
+    async fn dispatch(self: Arc<Self>, prepared: route::PreparedDecision) -> Vec<DecisionRecord> {
+        let starting = self.clone();
+        let start = OwnedTask::spawn_blocking(move || prepared.start(&starting.context()));
+        let (engine, attempt) = match start.await.expect("shadow decision start") {
+            Ok(started) => started,
+            Err(records) => return records,
+        };
+        let response = engine.system_one(&self.request).await;
+        OwnedTask::spawn_blocking(move || {
+            let _engine = engine;
+            attempt.finish(&self.request, &self.context(), response)
+        })
+        .await
+        .expect("shadow decision receipt")
+    }
+}
+
 impl ShadowWork {
     pub fn from_state(state: &crate::state::AppState, app: &tauri::AppHandle) -> Option<Self> {
         let settings = state.app_settings.read().ok()?;
@@ -132,20 +175,30 @@ impl ShadowWork {
             ("agent_proposal_kind", heuristic_kind),
             ("answerable_question", heuristic_signal),
         ];
-        let repository = FileMemoryRepository::user_data();
-        let context = DispatchContext {
-            session_id,
-            settings: &self.settings,
-            local_compute: &self.local_compute,
-            privacy: self.privacy,
-            models_dir: &self.models_dir,
-            schema_version: LIVE_ASSIST_SCHEMA_VERSION,
-            basis,
-            repository: &repository,
-            engines: &self.runtime.engines,
+        let evaluation = Arc::new(ShadowEvaluation {
+            work: self.clone(),
+            session_id: session_id.to_owned(),
+            basis: basis.to_vec(),
+            request,
+            repository: FileMemoryRepository::user_data(),
+        });
+        let preparing = Arc::downgrade(&evaluation);
+        let admission = OwnedTask::spawn_blocking(move || {
+            // Cancellation before the pool picks up the job skips acquisition.
+            let preparing = preparing.upgrade().ok_or_else(Vec::new)?;
+            let context = preparing.context();
+            let selected = route::select_shadow_route(context.settings, context.models_dir);
+            route::prepare_dispatch(selected, &preparing.request, &context, &heuristics)
+        });
+        let prepared = match admission.await.expect("shadow decision admission") {
+            Ok(prepared) => prepared,
+            Err(records) => return records,
         };
-        let selected = route::select_shadow_route(&self.settings, &self.models_dir);
-        route::dispatch(selected, &request, &context, &heuristics).await
+        // Once the caller accepts admission, the same worker owns the start,
+        // provider call and terminal receipt, even if the caller disappears.
+        OwnedTask::spawn(evaluation.dispatch(prepared))
+            .await
+            .expect("shadow decision dispatch")
     }
 }
 
@@ -248,3 +301,6 @@ impl audio_graph_decision_contract::DecisionEngine for DisagreeingEngine {
         })
     }
 }
+
+#[cfg(test)]
+mod lifetime_regression;

@@ -760,11 +760,7 @@ impl DeepgramStreamingClient {
         // event sender are released before this returns.
         // With no task left (an earlier `close` ended it) the answer is
         // still about the same session: what it dropped stays dropped.
-        let mut closed = None;
-        if let Some(session) = self._reader_handle.as_mut() {
-            closed = Some(crate::shared_runtime::join_until(session, deadline).await);
-            self._reader_handle = None;
-        }
+        let closed = crate::shared_runtime::close_task(&mut self._reader_handle, deadline).await;
         let end = closed.unwrap_or(TaskEnd::Finished);
         let end = self
             .delivery
@@ -821,6 +817,7 @@ impl Drop for DeepgramStreamingClient {
         // client can be dropped on a runtime thread.
         if let Some(session) = self._reader_handle.take() {
             session.abort();
+            crate::worker_group::retiring_providers().retain_task(session);
         }
 
         log::info!("DeepgramStreamingClient: dropped");

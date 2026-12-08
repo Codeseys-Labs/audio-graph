@@ -467,24 +467,34 @@ impl LlmModelLifecycle {
         Ok(removed)
     }
 
-    /// Capture the unload generation before the caller schedules this work.
-    pub(crate) fn prepare_autoload(
+    pub(crate) fn schedule_autoload(
         self: &std::sync::Arc<Self>,
+        workers: &std::sync::Arc<crate::worker_group::SessionWorkerGroup>,
+        runtime: &tokio::runtime::Handle,
         spec: LlmLoadSpec,
-    ) -> impl FnOnce() -> Result<(), RuntimeDiagnostic> + Send + use<> {
+    ) -> bool {
         use std::sync::atomic::Ordering;
         let epoch = self.unload_epoch.load(Ordering::SeqCst);
         let lifecycle = self.clone();
-        move || {
-            let mut slot = lifecycle
-                .slot
-                .lock()
-                .map_err(|_| engine_failure(Code::Internal))?;
-            if lifecycle.unload_epoch.load(Ordering::SeqCst) == epoch {
-                slot.load(Some(spec), false)?;
+        let owner = workers.clone();
+        workers.submit(runtime, &crate::worker_group::AUTOLOAD, async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let mut slot = lifecycle
+                    .slot
+                    .lock()
+                    .map_err(|_| engine_failure(Code::Internal))?;
+                if !owner.is_closed() && lifecycle.unload_epoch.load(Ordering::SeqCst) == epoch {
+                    slot.load(Some(spec), false)?;
+                }
+                Ok::<(), RuntimeDiagnostic>(())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(diagnostic)) => log::warn!("Local LLM autoload unavailable: {diagnostic}"),
+                Err(error) => log::warn!("llm.autoload_worker_failed panic={}", error.is_panic()),
             }
-            Ok(())
-        }
+        })
     }
 }
 
@@ -630,26 +640,37 @@ impl LlmEngine {
         });
         let path = model_path.to_string();
 
-        std::thread::Builder::new()
-            .name("llm-engine".to_string())
-            .spawn(move || {
-                let _done = ActorDone(actor_lifetime.clone());
-                engine_loop(
-                    &path,
-                    &settings,
-                    &scheduler,
-                    rx,
-                    ready_tx,
-                    IdleActor {
-                        tx: eviction_tx,
-                        lifetime: actor_lifetime,
-                        actor: std::thread::current().id(),
-                        armed: false,
-                    },
-                    &residency,
-                );
-                finish_actor_residency(&residency);
-            })
+        let actor = std::sync::Arc::downgrade(&sender);
+        crate::worker_group::finalization_workers()
+            .spawn_service(
+                "llm-engine",
+                move || {
+                    let _done = ActorDone(actor_lifetime.clone());
+                    engine_loop(
+                        &path,
+                        &settings,
+                        &scheduler,
+                        rx,
+                        ready_tx,
+                        IdleActor {
+                            tx: eviction_tx,
+                            lifetime: actor_lifetime,
+                            actor: std::thread::current().id(),
+                            armed: false,
+                        },
+                        &residency,
+                    );
+                    finish_actor_residency(&residency);
+                },
+                move || {
+                    if let Some(actor) = actor.upgrade() {
+                        let _ = actor.tx.send(ActorMessage {
+                            req: EngineReq::Shutdown,
+                            _claim: None,
+                        });
+                    }
+                },
+            )
             .map_err(|_| engine_failure(Code::Internal))?;
 
         // Wait for the actor to report model-load + context-creation status.
@@ -1570,6 +1591,21 @@ fn scheduled_test_load(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnosti
 mod model_backed_tests {
     use super::*;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn app_exit_fences_a_previously_scheduled_autoload() {
+        let (slot, spec) = scheduled_test_slot();
+        let slot = std::sync::Arc::new(slot);
+        let scheduler = spec.scheduler.clone();
+        let workers = std::sync::Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        let lifecycle = std::sync::Arc::new(LlmModelLifecycle::new(slot.clone()));
+        assert!(lifecycle.schedule_autoload(&workers, &tokio::runtime::Handle::current(), spec));
+        // No task can start on this runtime until the drain yields.
+        workers.close();
+        assert!(workers.drain(std::time::Duration::from_secs(3)).await);
+        assert!(!slot.lock().unwrap().has_load_target());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+    }
+
     #[test]
     fn request_acceptance_pins_resident_until_stream_terminal() {
         use audio_graph_local_compute::*;
@@ -1655,30 +1691,47 @@ mod model_backed_tests {
         actor.join().unwrap();
     }
 
-    #[test]
-    fn unload_supersedes_a_previously_scheduled_autoload() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn unload_supersedes_a_previously_scheduled_autoload() {
         let (slot, spec) = scheduled_test_slot();
         let slot = std::sync::Arc::new(slot);
         let scheduler = spec.scheduler.clone();
         let lifecycle = std::sync::Arc::new(LlmModelLifecycle::new(slot.clone()));
-        let prepare = || {
-            lifecycle.prepare_autoload(LlmLoadSpec {
+        let workers = std::sync::Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        let wait_for_autoload = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while workers.pending() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("autoload task finished");
+        };
+        let submit = || {
+            let request = LlmLoadSpec {
                 path: spec.path.clone(),
                 settings: spec.settings.clone(),
                 scheduler: scheduler.clone(),
-            })
+            };
+            assert!(lifecycle.schedule_autoload(
+                &workers,
+                &tokio::runtime::Handle::current(),
+                request
+            ));
         };
-        let stale = prepare();
+        // The current-thread runtime cannot start the submitted task until we yield.
+        submit();
         assert_eq!(lifecycle.unload(), Ok(false));
-        stale().unwrap();
+        wait_for_autoload().await;
         assert!(!slot.lock().unwrap().has_load_target());
         assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
-
-        prepare()().unwrap();
+        submit();
+        wait_for_autoload().await;
+        assert!(slot.lock().unwrap().has_load_target());
         assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
-        let stale = prepare();
+        submit();
         assert_eq!(lifecycle.unload(), Ok(true));
-        stale().unwrap();
+        wait_for_autoload().await;
         assert!(!slot.lock().unwrap().has_load_target());
         assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
     }

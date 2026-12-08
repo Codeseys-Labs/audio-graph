@@ -126,7 +126,7 @@ pub(crate) async fn finish_worker<T>(
     cancel: CancellationToken,
     is_terminal: impl Fn(&T) -> bool,
     label: &'static str,
-) -> Result<(), audio_graph_provider_contract::RuntimeDiagnostic> {
+) -> TaskEnd {
     let deadline =
         crate::shared_runtime::close_deadline(crate::shared_runtime::SESSION_CLOSE_TIMEOUT);
     let graceful = tokio::time::sleep_until(crate::shared_runtime::graceful_until(deadline));
@@ -141,7 +141,7 @@ pub(crate) async fn finish_worker<T>(
             joined = &mut *handle => {
                 let end = crate::shared_runtime::classify(joined);
                 crate::shared_runtime::report(label, end);
-                return worker_result(end);
+                return end;
             }
             () = &mut graceful => {
                 cancel.cancel();
@@ -153,7 +153,7 @@ pub(crate) async fn finish_worker<T>(
                     other => other,
                 };
                 crate::shared_runtime::report(label, end);
-                return worker_result(end);
+                return end;
             }
             _ = relieve.tick() => {
                 if rx.is_full() {
@@ -175,7 +175,9 @@ pub(crate) async fn finish_worker<T>(
 }
 
 /// What [`finish_worker`] returns for how the worker ended.
-fn worker_result(end: TaskEnd) -> Result<(), audio_graph_provider_contract::RuntimeDiagnostic> {
+pub(crate) fn worker_result(
+    end: TaskEnd,
+) -> Result<(), audio_graph_provider_contract::RuntimeDiagnostic> {
     use audio_graph_provider_contract::realtime;
     match end {
         TaskEnd::Finished | TaskEnd::Undelivered => Ok(()),
@@ -193,15 +195,17 @@ mod tests {
         handle: &mut tokio::task::JoinHandle<()>,
     ) -> Result<(), audio_graph_provider_contract::RuntimeDiagnostic> {
         let (tx, rx) = crossbeam_channel::bounded::<u32>(4);
-        finish_worker(
-            handle,
-            &tx,
-            &rx,
-            CancellationToken::new(),
-            |_| false,
-            "test",
+        worker_result(
+            finish_worker(
+                handle,
+                &tx,
+                &rx,
+                CancellationToken::new(),
+                |_| false,
+                "test",
+            )
+            .await,
         )
-        .await
     }
 
     /// Finding D for the agents: a retried finish that finds a worker the

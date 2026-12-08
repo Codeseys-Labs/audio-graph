@@ -665,8 +665,8 @@ flowchart TD
     GEMINI_EVT["Gemini Event Thread<br/>(WebSocket events)"]
     AUTOSAVE["Graph Auto-save Thread<br/>(periodic persistence,<br/>every 30s)"]
     EXEC["LLM Executor<br/>(priority queue:<br/>chat preempts extraction)"]
-    EXPOOL["Extraction Pool<br/>(bounded rayon workers)"]
-    AGENT["Agent Proposal Pool<br/>(bounded rayon workers)"]
+    EXPOOL["Extraction<br/>(4 active Tokio tasks)"]
+    AGENT["Agent proposals<br/>(2 active Tokio tasks)"]
     UI["React Frontend<br/>(Zustand + event listeners)"]
 
     MAIN -->|"start_capture cmd"| CAP
@@ -703,8 +703,8 @@ flowchart TD
 | **gemini-audio / gemini-events** | Streams PCM to Gemini and receives WebSocket events | ProcessedAudioChunk / WebSocket messages | GeminiEvent via crossbeam |
 | **graph-autosave** | Periodic persistence (every 30s, also refreshes session-index segment/speaker/entity counts) | Arc<Mutex<TemporalKnowledgeGraph>> | JSON files to disk |
 | **llm-executor** | Priority queue separating background extraction work from interactive chat (`llm/executor.rs`) | Queued LLM work items | Extraction / chat results via channels |
-| **extraction-pool** | Bounded rayon pool for background graph extraction tasks | TranscriptSegment context | Graph deltas/snapshots |
-| **agent-proposal-worker** | Bounded rayon-pool task for advisory notes / questions / graph suggestions | TranscriptSegment | `agent-proposal` Tauri event |
+| **Extraction tasks** | Shared Tokio runtime for background graph extraction tasks | TranscriptSegment context | Graph deltas/snapshots |
+| **Agent proposal tasks** | Shared Tokio runtime for advisory notes / questions / graph suggestions | TranscriptSegment | `agent-proposal` Tauri event |
 
 ### Channel Communication
 
@@ -713,8 +713,8 @@ The core capture, processed-audio, speech, and provider-input spine uses bounded
 command/event and playback command queues remain unbounded and must be treated
 as separate output-spine risks. The speech processor thread acts as the central
 orchestrator, dispatching work to ASR and diarization sub-workers, routing LLM
-work through the priority executor, and spawning agent-proposal tasks on the
-rayon pool when extraction completes.
+work through the priority executor, and scheduling extraction and agent proposals independently.
+The session owns both sets of tasks through Stop and fences a new generation until they finish.
 
 The implemented `ProcessedAudioChunk` boundary is 16 kHz mono `f32`, normally
 512 frames, with source identity and current per-source timing state. ADR-0020
@@ -748,8 +748,8 @@ for the model pin, numerical parity, latency and resource measurements.
 > (`DiarizationBackend::Clustering`, ADR-0017 / B16, feature
 > `diarization-clustering`), whose `diarization-clustering` worker thread
 > (`diarization/worker.rs`) re-diarizes a rolling window off a lock-free SPSC tap
-> and runs parallel to ASR. Extraction (4-thread rayon pool) and agent proposals
-> (2-thread rayon pool) are the other parallel work. The `llm-executor` runs
+> and runs parallel to ASR. Extraction and agent proposals can run up to four and two tasks
+> respectively, each with 32 additional waiting places. The `llm-executor` runs
 > **one job at a time**, but the streaming-chat path (`Api`/`OpenRouter`)
 > bypasses the executor and runs on its own tokio task, so it is concurrent with
 > background extraction. The processed-audio fan-out is owned by a
@@ -858,7 +858,7 @@ sequenceDiagram
     participant ASR as ASR Provider
     participant Diar as Diarization
     participant Exec as LLM Executor
-    participant Agent as Agent Proposal Pool
+    participant Agent as Agent proposal tasks
     participant Graph as Knowledge Graph
     participant Audit as Movement Ledger
 

@@ -2763,6 +2763,10 @@ impl AudioCaptureManager {
         self.active_captures().is_empty() && !self.sources.is_empty()
     }
 
+    pub(crate) fn take_retired_workers_on_exit(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.retired_threads)
+    }
+
     fn reap_retired_capture_workers(&mut self) {
         let mut still_running = Vec::new();
         for handle in self.retired_threads.drain(..) {

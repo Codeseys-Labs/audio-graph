@@ -45,7 +45,7 @@ pub(crate) fn handle() -> tokio::runtime::Handle {
 /// Wait on a plain OS thread for `future`, run on the shared runtime.
 ///
 /// For a synchronous caller of an async HTTP request (#717 part 2): a
-/// dedicated OS thread or Rayon worker. The
+/// dedicated OS thread. The
 /// future is polled on the calling thread, so what it records in a
 /// thread-local (`llm::http_diag::wire_attempts`) is seen by that thread;
 /// the tasks it spawns (a connection's driver) go to the shared runtime.
@@ -143,8 +143,16 @@ pub(crate) async fn close_task(
     deadline: Instant,
 ) -> Option<TaskEnd> {
     let end = join_until(slot.as_mut()?, deadline).await;
-    *slot = None;
+    release_closed_task(slot, end);
     Some(end)
+}
+
+pub(crate) fn release_closed_task(slot: &mut Option<JoinHandle<()>>, end: TaskEnd) {
+    if let Some(handle) = slot.take()
+        && end == TaskEnd::Abandoned
+    {
+        crate::worker_group::retiring_providers().retain_task(handle);
+    }
 }
 
 /// Log how a close ended when it was not a clean end.

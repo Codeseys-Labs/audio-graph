@@ -13,6 +13,10 @@ pub(super) fn may_dispatch(dispatch: &ProjectionDispatchContext, job: &Projectio
         .projection_schedulers
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    if dispatch.projection_runtime.workers.is_closed() {
+        lanes.abandon_in_flight(&job.kind, &job.id, &job.session_id);
+        return false;
+    }
     if !dispatch.projection_lane_stopping.load(Ordering::SeqCst) {
         // A new capture clears the Stop flag and can supersede an older job
         // between its scheduler decision and its registration with the worker.
@@ -80,7 +84,7 @@ pub(crate) fn finish_capture_projections(
     log::warn!("projection_stop.waiting_for_transcript_tail");
     set_stage_activity(&status, [StopCoverage::Pending; 2]);
     let deadline = Instant::now() + STOP_PRODUCER_DRAIN_TIMEOUT;
-    tauri::async_runtime::spawn(async move {
+    state.app_workers.spawn_timer(async move {
         loop {
             let next_poll = (Instant::now() + Duration::from_millis(100)).min(deadline);
             tokio::time::sleep_until(tokio::time::Instant::from_std(next_poll)).await;
@@ -190,7 +194,8 @@ pub(super) fn settle_stop_projection(
     if !progress.contains(&StopCoverage::Pending) {
         return;
     }
-    spawn_projection_timer(async move {
+    let workers = dispatch.projection_runtime.workers.clone();
+    spawn_projection_timer(&workers, async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             // A later Start or rotation invalidates the token before we can

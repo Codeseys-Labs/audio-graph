@@ -234,7 +234,7 @@ pub struct AuraSession {
     /// the session-task loop.
     user_closed: Arc<AtomicBool>,
     cancel: CancellationToken,
-    task: Option<tokio::task::JoinHandle<Option<RuntimeDiagnostic>>>,
+    task: Option<crate::worker_group::OwnedTask<Option<RuntimeDiagnostic>>>,
     finish_error: Option<RuntimeDiagnostic>,
     receipt: DataMovementReceipt,
     sent_chars: Arc<AtomicU64>,
@@ -398,7 +398,7 @@ impl AuraSession {
 
         let task_cancel = cancel.clone();
         let task_closed = closed.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::worker_group::OwnedTask::spawn(async move {
             let diagnostic = tokio::select! {
                 biased;
                 _ = task_cancel.cancelled() => Some(aura_error(Kind::Unknown, Code::Cancelled).into()),
@@ -1258,6 +1258,27 @@ mod tests {
             provider.with_content_egress_policy(crate::asr::ProviderContentEgressPolicy::allow());
         let error = provider.open_session(req, token).await.err().unwrap();
         assert_eq!(error.to_string(), "runtime/cancelled");
+    }
+
+    #[tokio::test]
+    async fn interrupted_finish_can_rejoin_cancelled_session() {
+        let (listener, url) = bind_keep().await;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        });
+        let mut session = start_allowed_session(url).await.unwrap();
+        let _socket = server.await.unwrap();
+        let mut finish = session.finish();
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        drop(finish);
+        session.cancel.cancel();
+        let receipt = session.finish().await.unwrap();
+        assert_eq!(
+            receipt.terminal_diagnostic,
+            Some(aura_error(Kind::Unknown, Code::Cancelled).into())
+        );
+        assert_eq!(session.finish().await.unwrap(), receipt);
     }
 
     #[tokio::test]

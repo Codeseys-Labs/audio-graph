@@ -17,7 +17,9 @@ use crate::audio::consumer::{
     ProcessedAudioConsumerRegistry, ProcessedAudioConsumerStage, ProcessedAudioDropPolicy,
     ProcessedAudioMixingMode, ProcessedAudioSourceFilter,
 };
-use crate::audio::pipeline::{AudioPipelineInput, ProcessedAudioChunk, ProcessedPipelineMessage};
+use crate::audio::pipeline::{
+    AudioPipelineInput, PipelineReceiver, ProcessedAudioChunk, ProcessedPipelineMessage,
+};
 use crate::gemini::GeminiLiveClient;
 use crate::graph::entities::GraphSnapshot;
 use crate::graph::extraction::RuleBasedExtractor;
@@ -234,7 +236,20 @@ pub type ProjectionJobRegistry =
     Arc<Mutex<Vec<(ProjectionKind, String, std::thread::JoinHandle<()>)>>>;
 
 /// Central application state, shared across Tauri commands and worker threads.
-pub struct AppState {
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct AppStateInner {
+    pub(crate) speech_workers: crate::worker_group::WorkerGeneration,
+    pub(crate) gemini_workers: crate::worker_group::WorkerGeneration,
+    pub(crate) app_workers: Arc<crate::worker_group::SessionWorkerGroup>,
     /// Unique session ID for the currently-active session (UUID v4).
     ///
     /// Wrapped in `Arc<RwLock<...>>` so `new_session_cmd` can rotate the ID
@@ -450,13 +465,13 @@ pub struct AppState {
     pub pipeline_tx: crossbeam_channel::Sender<AudioPipelineInput>,
 
     /// Receiver side — cloneable, workers call `.clone()` to get their own handle.
-    pub pipeline_rx: crossbeam_channel::Receiver<AudioPipelineInput>,
+    pub pipeline_rx: PipelineReceiver<AudioPipelineInput>,
 
     /// Sender for processed audio (pipeline → downstream ASR).
     pub processed_tx: crossbeam_channel::Sender<ProcessedPipelineMessage>,
 
     /// Receiver for processed audio — used by the dispatcher thread.
-    pub processed_rx: crossbeam_channel::Receiver<ProcessedPipelineMessage>,
+    pub processed_rx: PipelineReceiver<ProcessedPipelineMessage>,
 
     /// Registry of active processed-audio consumers fed by the dispatcher.
     pub processed_audio_consumers: Arc<ProcessedAudioConsumerRegistry>,
@@ -594,11 +609,9 @@ pub struct AppState {
     /// The autosave loop (see
     /// [`spawn_graph_autosave`](crate::persistence::spawn_graph_autosave))
     /// polls this every ~500ms and exits promptly when set. The
-    /// `RunEvent::Exit` handler flips it, joins the thread within a bounded
-    /// budget, and then performs ONE final synchronous save
-    /// ([`autosave_final_save`](crate::persistence::autosave_final_save)) —
-    /// otherwise a clean File→Quit would lose up to ~30s of derived-graph
-    /// state to the next-missed autosave tick.
+    /// `RunEvent::Exit` handler sets it, attempts a bounded join, and saves
+    /// the graph. When a late transcript or extraction settles, finalization
+    /// refreshes the snapshot before completing the session index row.
     pub autosave_stop: Arc<AtomicBool>,
 }
 
@@ -724,6 +737,7 @@ pub(crate) use projection_apply::{PendingProjectionApply, ProjectionApplyCommand
 /// materializers, event writer, and rotation guard.
 #[derive(Clone)]
 pub struct ProjectionRuntimeHandle {
+    pub(crate) workers: Arc<crate::worker_group::SessionWorkerGroup>,
     pub(crate) session_lifecycle: Arc<tokio::sync::Mutex<()>>,
     session_id: Arc<RwLock<String>>,
     app_settings: Arc<RwLock<crate::settings::AppSettings>>,
@@ -790,6 +804,7 @@ impl ProjectionRuntimeHandle {
     pub(crate) fn in_memory_for_tests(session_id: impl Into<String>) -> Self {
         let session_id = session_id.into();
         Self {
+            workers: Arc::default(),
             session_lifecycle: Arc::default(),
             session_id: Arc::new(RwLock::new(session_id.clone())),
             app_settings: Arc::default(),
@@ -1037,6 +1052,13 @@ impl ProjectionRuntimeHandle {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn set_test_audio_player(&mut self, player: crate::playback::AudioPlayer) {
+        Arc::get_mut(&mut self.0)
+            .expect("fixture has exclusive state")
+            .audio_player = player;
+    }
+
     /// Create a new `AppState` with empty defaults.
     pub fn new() -> Self {
         // Bounded channels prevent OOM if downstream consumers stall.
@@ -1164,7 +1186,8 @@ impl AppState {
             local_resource_scheduler.clone(),
         ));
 
-        Self {
+        let app_workers = Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        Self(Arc::new(AppStateInner {
             session_id: session_id_handle,
             transcript_buffer: Arc::new(RwLock::new(VecDeque::with_capacity(500))),
             transcript_producers: Arc::default(),
@@ -1184,6 +1207,9 @@ impl AppState {
             capture_projection_dispatch: Mutex::new(None),
             projection_lane_stopping: Arc::new(AtomicBool::new(false)),
             graph_snapshot: Arc::new(RwLock::new(GraphSnapshot::default())),
+            speech_workers: Default::default(),
+            gemini_workers: Default::default(),
+            app_workers: app_workers.clone(),
             graph_autosave_thread: Arc::new(Mutex::new(None)),
             status,
             is_capturing,
@@ -1213,38 +1239,38 @@ impl AppState {
             card_answer_writers: Arc::new(Mutex::new(HashSet::new())),
             capture_manager: Arc::new(Mutex::new(AudioCaptureManager::new())),
             pipeline_tx,
-            pipeline_rx,
+            pipeline_rx: pipeline_rx.into(),
             processed_tx,
-            processed_rx,
+            processed_rx: processed_rx.into(),
             processed_audio_consumers,
             speech_audio_tx,
             speech_audio_rx,
             diarization_audio_rx,
             diarization_bus_active,
-            dispatcher_thread: Arc::new(Mutex::new(None)),
-            pipeline_thread: Arc::new(Mutex::new(None)),
-            speech_processor_thread: Arc::new(Mutex::new(None)),
-            asr_worker_thread: Arc::new(Mutex::new(None)),
+            dispatcher_thread: app_workers.thread_slot(),
+            pipeline_thread: app_workers.thread_slot(),
+            speech_processor_thread: app_workers.thread_slot(),
+            asr_worker_thread: app_workers.thread_slot(),
             is_gemini_active,
             gemini_client: Arc::new(Mutex::new(None)),
-            gemini_audio_thread: Arc::new(Mutex::new(None)),
-            gemini_event_thread: Arc::new(Mutex::new(None)),
+            gemini_audio_thread: app_workers.thread_slot(),
+            gemini_event_thread: app_workers.thread_slot(),
             is_converse_active,
             converse_capture_gate: Arc::new(AtomicBool::new(false)),
-            converse_thread: Arc::new(Mutex::new(None)),
-            converse_audio_thread: Arc::new(Mutex::new(None)),
+            converse_thread: app_workers.thread_slot(),
+            converse_audio_thread: app_workers.thread_slot(),
             is_openai_realtime_active,
             openai_realtime_client: Arc::new(Mutex::new(None)),
             openai_realtime_capture_gate: Arc::new(AtomicBool::new(false)),
-            openai_realtime_audio_thread: Arc::new(Mutex::new(None)),
-            openai_realtime_event_thread: Arc::new(Mutex::new(None)),
+            openai_realtime_audio_thread: app_workers.thread_slot(),
+            openai_realtime_event_thread: app_workers.thread_slot(),
             app_settings: Arc::new(RwLock::new(crate::settings::AppSettings::default())),
             session_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             retired_session_workers: Arc::new(Mutex::new(Vec::new())),
             rotation_in_progress: Arc::new(AtomicBool::new(false)),
             downloads_in_flight: Arc::new(Mutex::new(HashSet::new())),
             autosave_stop: Arc::new(AtomicBool::new(false)),
-        }
+        }))
     }
 
     /// Read the current session ID. On lock poisoning, recovers the inner
@@ -1277,6 +1303,7 @@ impl AppState {
 
     pub fn projection_runtime_handle(&self) -> ProjectionRuntimeHandle {
         ProjectionRuntimeHandle {
+            workers: self.app_workers.clone(),
             session_lifecycle: self.session_lifecycle.clone(),
             session_id: self.session_id.clone(),
             app_settings: self.app_settings.clone(),
@@ -1349,6 +1376,15 @@ impl AppState {
         let _guard = RotationGuard {
             flag: &self.rotation_in_progress,
         };
+        let speech = self.speech_workers.current();
+        let gemini = self.gemini_workers.current();
+        let workers_busy = || RotateOutcome::Failed {
+            current_session_id: self.current_session_id(),
+            reason: "session workers still own the active generation".into(),
+        };
+        if self.app_workers.is_closed() || speech.pending() != 0 || gemini.pending() != 0 {
+            return workers_busy();
+        }
 
         // Prepare every required canonical writer before mutating active
         // ownership. A new session without one of these writers must not be
@@ -1389,6 +1425,15 @@ impl AppState {
                     };
                 }
             };
+
+        // Writer preparation can fail, or an old producer can submit during it.
+        // Only seal admission when the replacement writers are ready to install.
+        if self.app_workers.is_closed() || !speech.seal_idle_pair(&gemini) {
+            new_transcript_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            new_transcript_event_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            new_projection_event_writer.shutdown_with_timeout(TRANSCRIPT_WRITER_SHUTDOWN_TIMEOUT);
+            return workers_busy();
+        }
 
         // Keep the old id published until every session-scoped aggregate and
         // canonical writer has been reset. The graph autosave loop also sees
@@ -1564,7 +1609,7 @@ impl AppState {
 /// Current value (5s) is chosen empirically as a first-cut: long enough for a
 /// healthy BufWriter flush of any realistic transcript buffer, short enough
 /// that a wedged disk (hang, NFS stall) doesn't block `new_session_cmd` from
-/// the UI. On timeout the writer thread keeps running detached — it will
+/// the UI. On timeout the process worker group retains the writer — it will
 /// eventually exit on its own when the disk recovers; if it never does, the
 /// process is in worse shape than a leaked thread handle.
 ///
@@ -2836,13 +2881,11 @@ mod rotation_tests {
     }
 
     #[test]
-    #[ignore = "mutates AUDIOGRAPH_DATA_DIR; run with --test-threads=1"]
     fn rotate_session_writer_open_failure_preserves_current_session() {
-        let _lock = crate::sessions::TEST_HOME_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let dir = unique_tempdir("writer-open-failure");
-        let _guard = HomeGuard::set(&dir);
+        crate::user_data::in_private_test_process(check_writer_open_failure);
+    }
+
+    fn check_writer_open_failure() {
         let app = AppState::new();
         let original_session_id = app.current_session_id();
         app.transcript_buffer
@@ -2865,7 +2908,11 @@ mod rotation_tests {
         std::fs::create_dir_all(&blocked_path)
             .expect("directory-shaped target forces file open failure");
 
+        let old_workers = app.speech_workers.current();
         let outcome = app.rotate_session(target_session_id);
+        old_workers
+            .spawn_thread("old-session-after-writer-failure", || {})
+            .expect("failed rotation must preserve admission to the current session");
         assert!(
             matches!(
                 outcome,
@@ -2906,7 +2953,6 @@ mod rotation_tests {
 
         std::fs::remove_dir(&blocked_path).expect("remove blocked target");
         drain_writers(&app);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

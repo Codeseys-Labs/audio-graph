@@ -1425,6 +1425,12 @@ impl TemporalKnowledgeGraph {
         crate::persistence::save_json(&data, path)
     }
 
+    /// Inspect the persisted snapshot without rebuilding edges and lookup indexes.
+    pub(crate) fn saved_node_count(path: &Path) -> Result<usize, String> {
+        let data: SerializableGraph = crate::persistence::load_json(path)?;
+        Ok(data.nodes.len())
+    }
+
     /// Deserialize a graph from a JSON file.
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
         let data: SerializableGraph = crate::persistence::load_json(path)?;

@@ -39,6 +39,7 @@ pub(crate) struct SpeechChannels {
 /// refcount bumps regardless of how deep the worker needs to pass it.
 #[derive(Clone)]
 pub(crate) struct SpeechShared {
+    pub workers: Arc<crate::worker_group::SessionWorkerGroup>,
     /// Backend-owned active session id. Background work captures its expected
     /// value when submitted and revalidates it before committing any result,
     /// so a task queued for session A cannot mutate session B after rotation.
@@ -98,10 +99,14 @@ impl SpeechShared {
         app_handle: AppHandle,
         capture: crate::events::CaptureId,
     ) -> Self {
+        let workers = app.speech_workers.current();
+        let transcript_producer = app.transcript_producers.register(capture);
+        workers.track_publisher(transcript_producer.clone());
         SpeechShared {
+            workers,
             active_session_id: app.session_id.clone(),
             transcript_buffer: app.transcript_buffer.clone(),
-            transcript_producer: app.transcript_producers.register(capture),
+            transcript_producer,
             transcript_writer: app.transcript_writer.clone(),
             display_transcript_write_misses: app.display_transcript_write_misses.clone(),
             retired_session_workers: app.retired_session_workers.clone(),

@@ -288,7 +288,7 @@ bytes = "1"
 
 # Concurrency
 crossbeam-channel = "0.5.15"
-rayon = "1.10"
+async-channel = "2.5"
 
 # Graph data structure
 petgraph = "0.8.3"
