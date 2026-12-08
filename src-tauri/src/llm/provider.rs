@@ -2292,6 +2292,8 @@ pub(crate) fn recorded_receipts(
 
 #[cfg(test)]
 mod tests {
+    mod waiter_drop;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
