@@ -367,13 +367,13 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         &mut saves,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         move |h| {
-            // Flush the accepted prefix even if canonical recovery never finishes.
+            // Flush the prefix and each recovered row independently of other publishers.
             let flush = h
                 .transcript_writer
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
-                .and_then(|writer| writer.request_flush());
+                .and_then(|writer| writer.begin_exit_flush());
             let prefix_ok = flush.is_none_or(|reply| {
                 reply.recv_timeout(process_deadline.saturating_duration_since(Instant::now()))
                     == Ok(true)
@@ -728,8 +728,7 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
 
     let shutdown = Arc::new(ShutdownHandles::new(&app_state));
     let capturing = app_state.is_capturing.clone();
-    let exit_deadline = shutdown.exit_deadline.clone();
-    let close_deadline = exit_deadline.clone();
+    let close_deadline = shutdown.exit_deadline.clone();
 
     let builder = tauri::Builder::default()
         // BUG-3: single-instance guard MUST be the first plugin registered
@@ -773,7 +772,7 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
             }
         }
     }
-    builder
+    let app = builder
         .manage(app_state)
         // Hide-to-tray on window close while capture is running (audio-graph-a156):
         // intercept CloseRequested and, if capture is active AND the tray exists,
@@ -944,21 +943,39 @@ pub fn run() -> Result<(), storage_roots::StorageRootError> {
         })
         .invoke_handler(app_invoke_handler())
         .build(context)
-        .expect("error while building AudioGraph")
-        .run(move |_app_handle, event| match event {
-            tauri::RunEvent::ExitRequested { .. } => {
-                exit_deadline.arm();
-                let deadline = (exit_deadline.deadline() - FRAMEWORK_RESERVE - LATE_SAVE_RESERVE)
+        .expect("error while building AudioGraph");
+    std::process::exit(run_desktop(app, shutdown))
+}
+
+fn run_desktop(app: tauri::App<tauri::Wry>, shutdown: Arc<ShutdownHandles>) -> i32 {
+    let exit_deadline = shutdown.exit_deadline.clone();
+    let code = app.run_return(move |_app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } => {
+            shutdown.exit_deadline.arm();
+            let deadline =
+                (shutdown.exit_deadline.deadline() - FRAMEWORK_RESERVE - LATE_SAVE_RESERVE)
                     .min(Instant::now() + STEP_BUDGET + WAIT_MARGIN);
-                shutdown::start_step("pre_exit_analytics", deadline, || {
-                    Outcome::analytics(crate::analytics::flush(STEP_BUDGET))
-                })
-                .finish();
-            }
-            tauri::RunEvent::Exit => graceful_shutdown(&shutdown),
-            _ => {}
-        });
-    Ok(())
+            shutdown::start_step("pre_exit_analytics", deadline, || {
+                Outcome::analytics(crate::analytics::flush(STEP_BUDGET))
+            })
+            .finish();
+        }
+        tauri::RunEvent::Exit => graceful_shutdown(&shutdown),
+        _ => {}
+    });
+    // Tauri has now performed its native cleanup. A fast teardown can leave
+    // time for an accepted canonical callback and the writer it feeds.
+    let deadline = if exit_deadline.is_armed() {
+        exit_deadline.deadline()
+    } else {
+        exit_deadline
+            .deadline()
+            .min(Instant::now() + LATE_SAVE_FALLBACK)
+    };
+    if !worker_group::join_shutdown_writes(deadline) && code == 0 {
+        return 1;
+    }
+    code
 }
 
 pub(crate) fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync

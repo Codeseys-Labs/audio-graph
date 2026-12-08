@@ -462,15 +462,19 @@ impl SessionWorkerGroup {
     }
 
     fn wait_on_exit(&self, deadline: Instant) -> bool {
-        while self.pending() != 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(5)));
-        }
-        true
+        wait_until(deadline, || self.pending() == 0)
     }
+}
+
+fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+    while !done() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    true
 }
 
 /// The speech processor normally joins its own child with a provider-specific
@@ -592,6 +596,22 @@ pub(crate) fn shutdown_step_workers() -> &'static SessionWorkerGroup {
     static GROUP: std::sync::LazyLock<SessionWorkerGroup> =
         std::sync::LazyLock::new(Default::default);
     &GROUP
+}
+
+/// The last shutdown step can transfer a still-flushing writer before it exits.
+/// Join those handles in order, without waiting again for unrelated services.
+pub(crate) fn join_shutdown_writes(deadline: Instant) -> bool {
+    wait_until(deadline, || {
+        if shutdown_step_workers().pending() != 0 {
+            return false;
+        }
+        let mut process = process_workers().members();
+        process.reap();
+        !process
+            .handles
+            .iter()
+            .any(|worker| matches!(worker, Worker::Writer(_)))
+    })
 }
 
 #[cfg(test)]

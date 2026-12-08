@@ -12985,6 +12985,9 @@ mod tests_status {
             crate::sessions::register_session(&session).unwrap();
             // A previous Stop may already have published a complete row.
             crate::sessions::finalize_session(&session).unwrap();
+            let other_producer = app
+                .transcript_producers
+                .register(app.status.read(|s| s.capture_state().id));
             let (resume, count) = held_canonical_final(&app);
             let path = crate::user_data::transcript_path(&session).unwrap();
             let prefix = crate::state::TranscriptSegment {
@@ -13032,12 +13035,13 @@ mod tests_status {
             );
             resume.send(()).unwrap();
             wait_until(
-                "recovered display row flushed during framework teardown",
+                "recovered display row flushed while another producer is still registered",
                 || {
                     read_display_texts()
                         .is_ok_and(|texts| texts == [prefix.text.as_str(), FINAL_QUESTION])
                 },
             );
+            drop(other_producer);
             assert!(std::time::Instant::now() < handles.exit_deadline.deadline());
             assert_eq!(
                 app.display_transcript_write_misses.load(Ordering::Relaxed),
@@ -13056,8 +13060,15 @@ mod tests_status {
     }
 
     fn held_canonical_final(app: &AppState) -> (std::sync::mpsc::Sender<()>, Arc<AtomicU64>) {
+        held_canonical_final_with_handle(app, super::shared_test_app_handle())
+    }
+
+    fn held_canonical_final_with_handle(
+        app: &AppState,
+        handle: tauri::AppHandle,
+    ) -> (std::sync::mpsc::Sender<()>, Arc<AtomicU64>) {
         let ctx = super::shared_to_transcript_context(
-            moonshine_shared_for_app(app, super::shared_test_app_handle()),
+            moonshine_shared_for_app(app, handle),
             LlmProvider::default(),
             false,
             "soniox",
@@ -13084,6 +13095,103 @@ mod tests_status {
         group.publish();
         drop(ctx);
         (resume, count)
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_native_process_exit_preserves_final_published_after_framework_handoff() {
+        use crate::storage_roots::test_root;
+        use std::time::Instant;
+        use tauri::Manager;
+
+        const CHILD: &str = "AUDIOGRAPH_TEST_NATIVE_EXIT_FINAL";
+        if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let state = AppState::new();
+            let session = state.current_session_id();
+            crate::sessions::register_session(&session).unwrap();
+            #[cfg(not(target_os = "macos"))]
+            let builder = tauri::Builder::default().any_thread();
+            #[cfg(target_os = "macos")]
+            let builder = tauri::Builder::default();
+            let app = builder
+                .setup(|app| {
+                    app.handle().exit(0);
+                    Ok(())
+                })
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let (resume, _) = held_canonical_final_with_handle(&state, app.handle().clone());
+            // Tauri clears the resource table only after the application's Exit callback returns.
+            struct CleanupSignal {
+                marker: PathBuf,
+                session: String,
+                signal: std::sync::mpsc::Sender<()>,
+            }
+            impl tauri::Resource for CleanupSignal {}
+            impl Drop for CleanupSignal {
+                fn drop(&mut self) {
+                    std::fs::write(&self.marker, &self.session).unwrap();
+                    let _ = self.signal.send(());
+                }
+            }
+            let (signal, cleanup) = std::sync::mpsc::channel();
+            app.resources_table().add(CleanupSignal {
+                marker: root.join("framework-cleanup-session"),
+                session,
+                signal,
+            });
+            std::thread::spawn(move || {
+                cleanup.recv().unwrap();
+                // An unmodified desktop can finish teardown and exit in this interval.
+                std::thread::sleep(Duration::from_millis(200));
+                resume.send(()).unwrap();
+            });
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            std::process::exit(crate::run_desktop(app, handles));
+        }
+
+        let root = unique_tempdir("native-exit-final");
+        let _cleanup = test_root::RemoveOnDrop(root.clone());
+        let mut child = test_root::child_command(&root)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env(crate::user_data::DATA_DIR_ENV, &root)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "desktop process exited with {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("desktop process did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let session = std::fs::read_to_string(root.join("framework-cleanup-session"))
+            .expect("Tauri cleanup must run after AudioGraph's Exit callback");
+        let path = root.join("transcripts").join(format!("{session}.jsonl"));
+        let contents = match std::fs::read_to_string(path) {
+            Ok(value) => value,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("failed to read flat transcript: {e}"),
+        };
+        let rows: Vec<_> = contents
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<TranscriptSegment>(line)
+                    .unwrap()
+                    .text
+            })
+            .collect();
+        assert_eq!(rows, [FINAL_QUESTION], "flat transcript after native exit");
     }
 
     #[test]

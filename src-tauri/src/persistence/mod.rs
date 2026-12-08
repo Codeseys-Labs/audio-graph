@@ -2332,6 +2332,8 @@ pub enum TranscriptWriteMsg {
     Append(TranscriptSegment),
     /// Acknowledge all preceding rows after draining the user-space buffer.
     Flush(mpsc::Sender<bool>),
+    /// Flush the queued prefix and each subsequent row while publishers drain.
+    BeginExit(mpsc::Sender<bool>),
     /// Flush the writer and shut down.
     Shutdown,
 }
@@ -2497,6 +2499,7 @@ fn write_segment(
     writer: &mut BufWriter<fs::File>,
     segment: &TranscriptSegment,
     file_path: &Path,
+    flush_each_row: bool,
 ) -> bool {
     let Ok(json) = serde_json::to_string(segment) else {
         log::warn!("transcript_writer.serialize_failed");
@@ -2506,7 +2509,7 @@ fn write_segment(
         io::handle_write_error(app_handle(), file_path, 0, json.len() as u64 + 1, &error);
         return false;
     }
-    true
+    !flush_each_row || flush_flat_buffer(writer, file_path)
 }
 
 fn acknowledge_flush(
@@ -2515,11 +2518,15 @@ fn acknowledge_flush(
     rows_ok: &mut bool,
     reply: mpsc::Sender<bool>,
 ) {
-    let flushed = writer
+    let flushed = flush_flat_buffer(writer, path);
+    let _ = reply.send(std::mem::replace(rows_ok, true) && flushed);
+}
+
+fn flush_flat_buffer(writer: &mut BufWriter<fs::File>, path: &Path) -> bool {
+    writer
         .flush()
         .inspect_err(|error| io::handle_write_error(app_handle(), path, 0, 0, error))
-        .is_ok();
-    let _ = reply.send(std::mem::replace(rows_ok, true) && flushed);
+        .is_ok()
 }
 
 /// Drain any buffered messages after shutdown is requested, so segments that
@@ -2530,6 +2537,7 @@ fn drain_remaining(
     writer: &mut BufWriter<fs::File>,
     file_path: &Path,
     rows_ok: bool,
+    mut flush_each_row: bool,
 ) -> bool {
     let mut rows_ok = rows_ok;
     while let Ok(msg) = rx.try_recv() {
@@ -2537,8 +2545,12 @@ fn drain_remaining(
             TranscriptWriteMsg::Flush(reply) => {
                 acknowledge_flush(writer, file_path, &mut rows_ok, reply)
             }
+            TranscriptWriteMsg::BeginExit(reply) => {
+                flush_each_row = true;
+                acknowledge_flush(writer, file_path, &mut rows_ok, reply)
+            }
             TranscriptWriteMsg::Append(segment) => {
-                rows_ok &= write_segment(writer, &segment, file_path);
+                rows_ok &= write_segment(writer, &segment, file_path, flush_each_row);
             }
             TranscriptWriteMsg::Shutdown => break,
         }
@@ -2808,6 +2820,7 @@ impl TranscriptWriter {
                     release.recv().unwrap();
                 }
                 let mut rows_ok = true;
+                let mut flush_each_row = false;
 
                 // `io::handle_write_error` owns the "first ENOSPC emits, rest
                 // log" debounce via the process-wide `STORAGE_FULL_ACTIVE`
@@ -2824,15 +2837,26 @@ impl TranscriptWriter {
                 'outer: loop {
                     match rx.recv_timeout(POLL_INTERVAL) {
                         Ok(TranscriptWriteMsg::Append(segment)) => {
-                            rows_ok &= write_segment(&mut writer, &segment, &thread_path);
+                            rows_ok &=
+                                write_segment(&mut writer, &segment, &thread_path, flush_each_row);
                             // After writing, if shutdown was requested, drain
                             // anything already queued (best-effort) and exit.
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
+                                rows_ok = drain_remaining(
+                                    &rx,
+                                    &mut writer,
+                                    &thread_path,
+                                    rows_ok,
+                                    flush_each_row,
+                                );
                                 break 'outer;
                             }
                         }
                         Ok(TranscriptWriteMsg::Flush(reply)) => {
+                            acknowledge_flush(&mut writer, &thread_path, &mut rows_ok, reply);
+                        }
+                        Ok(TranscriptWriteMsg::BeginExit(reply)) => {
+                            flush_each_row = true;
                             acknowledge_flush(&mut writer, &thread_path, &mut rows_ok, reply);
                         }
                         Ok(TranscriptWriteMsg::Shutdown) => {
@@ -2840,7 +2864,13 @@ impl TranscriptWriter {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if shutdown_flag.load(Ordering::SeqCst) {
-                                rows_ok = drain_remaining(&rx, &mut writer, &thread_path, rows_ok);
+                                rows_ok = drain_remaining(
+                                    &rx,
+                                    &mut writer,
+                                    &thread_path,
+                                    rows_ok,
+                                    flush_each_row,
+                                );
                                 break 'outer;
                             }
                         }
@@ -2880,8 +2910,19 @@ impl TranscriptWriter {
 
     /// Queue a FIFO barrier without taking the session's writer out of service.
     pub(crate) fn request_flush(&self) -> Option<mpsc::Receiver<bool>> {
+        self.flush_barrier(TranscriptWriteMsg::Flush)
+    }
+
+    pub(crate) fn begin_exit_flush(&self) -> Option<mpsc::Receiver<bool>> {
+        self.flush_barrier(TranscriptWriteMsg::BeginExit)
+    }
+
+    fn flush_barrier(
+        &self,
+        message: fn(mpsc::Sender<bool>) -> TranscriptWriteMsg,
+    ) -> Option<mpsc::Receiver<bool>> {
         let (tx, rx) = mpsc::channel();
-        self.tx.send(TranscriptWriteMsg::Flush(tx)).ok()?;
+        self.tx.send(message(tx)).ok()?;
         Some(rx)
     }
 
@@ -4164,7 +4205,7 @@ mod shutdown_tests {
         let (reply, result) = mpsc::channel();
         tx.send(TranscriptWriteMsg::Flush(reply.clone())).unwrap();
         tx.send(TranscriptWriteMsg::Flush(reply)).unwrap();
-        assert!(drain_remaining(&rx, &mut writer, &path, false));
+        assert!(drain_remaining(&rx, &mut writer, &path, false, false));
         assert_eq!(result.into_iter().collect::<Vec<_>>(), [false, true]);
         drop(writer);
         fs::remove_file(path).unwrap();
@@ -4224,7 +4265,7 @@ mod shutdown_tests {
         tx.send(TranscriptWriteMsg::Append(seg("c", "after-sentinel")))
             .unwrap();
 
-        drain_remaining(&rx, &mut writer, &path, true);
+        drain_remaining(&rx, &mut writer, &path, true, false);
         writer.flush().unwrap();
 
         let contents = fs::read_to_string(&path).unwrap();
@@ -4324,13 +4365,13 @@ mod shutdown_tests {
 
         // Empty, still-open channel.
         let (tx, rx) = mpsc::channel::<TranscriptWriteMsg>();
-        drain_remaining(&rx, &mut writer, &path, true);
+        drain_remaining(&rx, &mut writer, &path, true, false);
         drop(tx);
 
         // Disconnected channel.
         let (tx2, rx2) = mpsc::channel::<TranscriptWriteMsg>();
         drop(tx2);
-        drain_remaining(&rx2, &mut writer, &path, true);
+        drain_remaining(&rx2, &mut writer, &path, true, false);
 
         writer.flush().unwrap();
         let contents = fs::read_to_string(&path).unwrap();
