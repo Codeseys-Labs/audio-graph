@@ -238,19 +238,17 @@ async fn transcribe_segment_within<C: CloudAsrRequestConfig + ?Sized>(
     }
 
     let timed_out = || super::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http);
-    let response = tokio::time::timeout(timeout, request.send())
+    use crate::http_client::{TransferError, send_transfer};
+    let response = tokio::time::timeout(timeout, send_transfer(request, credential_sent))
         .await
         .map_err(|_| timed_out())?
-        .map_err(|error| {
-            if error.is_builder() {
+        .map_err(|error| match error {
+            TransferError::Http(error) if error.is_builder() => {
                 RuntimeErrorDiagnostic::invalid_configuration(ctx).into()
-            } else {
-                let code = if error.is_timeout() {
-                    RuntimeErrorCode::Timeout
-                } else {
-                    RuntimeErrorCode::NetworkUnreachable
-                };
-                super::asr_diagnostic(code, RuntimeTransport::Http)
+            }
+            TransferError::Http(error) if error.is_timeout() => timed_out(),
+            _ => {
+                super::asr_diagnostic(RuntimeErrorCode::NetworkUnreachable, RuntimeTransport::Http)
             }
         })?;
     let status = response.status();

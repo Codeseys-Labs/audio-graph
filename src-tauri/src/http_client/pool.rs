@@ -45,7 +45,9 @@ impl Slot {
         }
 
         *slot = None;
-        let builder = builder();
+        // Each redirect re-enters reqwest through send_transfer. This also
+        // applies when reqwest has to discover its own system proxy below.
+        let builder = builder().redirect(reqwest::redirect::Policy::none());
         let Some(rules) = policy.proxies() else {
             // Only an uncached client may rediscover the system policy.
             return builder.build();
@@ -70,15 +72,16 @@ mod tests {
     use crate::http_client::{ClientSpec, build};
 
     async fn body(client: Client, url: &str) -> String {
-        client
-            .get(url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
+        tokio::time::timeout(Duration::from_secs(5), async {
+            crate::http_client::send_transfer(client.get(url), false)
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -168,9 +171,10 @@ mod tests {
             a.requests()[0].proxy_authorization.as_deref(),
             Some("Basic dTpwQHNz")
         );
-        // reqwest applies HTTP forward-proxy auth to the initial request.
-        // The redirect from the bypassed origin carries no such header.
-        assert!(a.requests()[1].proxy_authorization.is_none());
+        assert_eq!(
+            a.requests()[1].proxy_authorization.as_deref(),
+            Some("Basic dTpwQHNz")
+        );
         assert!(b.requests()[0].proxy_authorization.is_none());
     }
 
@@ -289,7 +293,13 @@ mod tests {
                     Client::builder,
                 )
                 .unwrap();
-            assert_eq!(body(fallback, &origin.url).await, "proxy");
+            let manifest = Server::start(|_| {
+                "HTTP/1.1 302 Found\r\nLocation: http://cdn.invalid/item\r\nContent-Length: 0\r\n\r\n".into()
+            }).await;
+            let manifest_url = manifest.url.replace("127.0.0.1", "localhost");
+            assert_eq!(body(fallback, &manifest_url).await, "proxy");
+            assert_eq!(manifest.requests().len(), 1);
+            assert!(manifest.requests()[0].proxy_authorization.is_none());
             assert!(slot.0.lock().unwrap().is_none());
             let captured_a = || {
                 slot.acquire(None, || policy(&a.url, ""), Client::builder)

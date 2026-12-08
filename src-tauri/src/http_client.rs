@@ -13,8 +13,8 @@
 //! | Spec | Used by | Redirects | Proxy | Connect timeout |
 //! |---|---|---|---|---|
 //! | [`ClientSpec::LlmJob`] | `ApiClient`, `OpenRouterClient` | none followed by reqwest; `send_admitted` follows a same-origin 307/308 itself | system proxy, none for a loopback endpoint | 10 s |
-//! | [`ClientSpec::CloudAsrUpload`] | `asr::cloud::transcribe_segment` | reqwest's default (10 hops); with a key, none to another origin | system proxy | none |
-//! | [`ClientSpec::ModelDownload`] | `models` | reqwest's default (10 hops) | system proxy | 10 s |
+//! | [`ClientSpec::CloudAsrUpload`] | `asr::cloud::transcribe_segment` | up to 10 hops, same-origin only with a key | system proxy | none |
+//! | [`ClientSpec::ModelDownload`] | `models` | up to 10 hops | system proxy | 10 s |
 //!
 //! Each LLM client owns its admitted configuration. For transfers the process
 //! owns three lazy pools: keyed uploads, anonymous uploads, and downloads.
@@ -34,6 +34,8 @@
 use std::time::Duration;
 
 mod pool;
+mod redirect;
+pub(crate) use redirect::{TransferError, send_transfer};
 #[cfg(test)]
 pub(crate) mod test_server;
 
@@ -83,20 +85,7 @@ pub(crate) fn build(spec: ClientSpec) -> reqwest::Result<reqwest::Client> {
         }
         ClientSpec::CloudAsrUpload { credentialed: true } => {
             static KEYED: pool::Slot = pool::Slot::new();
-            KEYED.client(None, || {
-                reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    // The first URL is the initial request of this chain.
-                    if attempt
-                        .previous()
-                        .first()
-                        .is_some_and(|initial| initial.origin() == attempt.url().origin())
-                    {
-                        reqwest::redirect::Policy::default().redirect(attempt)
-                    } else {
-                        attempt.stop()
-                    }
-                }))
-            })
+            KEYED.client(None, reqwest::Client::builder)
         }
         ClientSpec::CloudAsrUpload {
             credentialed: false,
@@ -157,7 +146,7 @@ impl DownloadClient {
         // The URL the blocking client named in its timeout error: the one
         // requested, as reqwest parsed it.
         let requested = reqwest::Url::parse(url).ok();
-        let response = tokio::time::timeout(read_timeout, request.send()).await;
+        let response = tokio::time::timeout(read_timeout, send_transfer(request, false)).await;
         match response {
             Ok(Ok(response)) => Ok(DownloadResponse {
                 content_length: response.content_length(),
@@ -166,7 +155,7 @@ impl DownloadClient {
                 pending: bytes::Bytes::new(),
                 read_timeout,
             }),
-            Ok(Err(error)) => Err(DownloadError::Http(error)),
+            Ok(Err(error)) => Err(DownloadError::Transfer(error)),
             Err(_) => Err(DownloadError::HeadersTimedOut(requested)),
         }
     }
@@ -175,7 +164,7 @@ impl DownloadClient {
 /// Why a download produced no response, or an error status.
 #[derive(Debug)]
 pub(crate) enum DownloadError {
-    Http(reqwest::Error),
+    Transfer(TransferError),
     /// No response headers within the read timeout. `None` when the URL did
     /// not parse, which reqwest reports before any timeout can run.
     HeadersTimedOut(Option<reqwest::Url>),
@@ -185,8 +174,8 @@ impl DownloadError {
     #[cfg(test)]
     pub(crate) fn status(&self) -> Option<reqwest::StatusCode> {
         match self {
-            Self::Http(error) => error.status(),
-            Self::HeadersTimedOut(_) => None,
+            Self::Transfer(TransferError::Http(error)) => error.status(),
+            _ => None,
         }
     }
 }
@@ -194,7 +183,7 @@ impl DownloadError {
 impl std::fmt::Display for DownloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(error) => std::fmt::Display::fmt(error, f),
+            Self::Transfer(error) => std::fmt::Display::fmt(error, f),
             // What the blocking client's `send` returned at its timeout.
             Self::HeadersTimedOut(Some(url)) => {
                 write!(f, "error sending request for url ({url})")
@@ -258,7 +247,7 @@ impl DownloadResponse {
                 self.response = Some(response);
                 Ok(self)
             }
-            Err(error) => Err(DownloadError::Http(error)),
+            Err(error) => Err(DownloadError::Transfer(error.into())),
         }
     }
 }
