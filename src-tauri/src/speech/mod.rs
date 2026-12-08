@@ -20167,7 +20167,7 @@ mod tests_status {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let check = crate::persistence::begin_projection_capture(&app);
-        super::capture_coverage::launch(&app, check, dispatch.clone());
+        super::capture_coverage::launch(&app, &app.app_workers, check, dispatch.clone());
         running.recv_timeout(Duration::from_secs(60)).unwrap();
         super::start_capture_projection_repairs(dispatch);
         let workers = std::mem::take(&mut *app.projection_job_workers.lock().unwrap());
@@ -20188,11 +20188,70 @@ mod tests_status {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn unavailable_capture_verifier_releases_only_its_check_and_dispatches_buffered_final() {
+        let _lock = crate::sessions::TEST_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = unique_tempdir("capture-verifier-unavailable");
+        let _guard = DataDirGuard::set(&dir);
+        let app = AppState::new();
+        let session = app.current_session_id();
+        let (generator, calls) = FnProjectionPatchGenerator::new(|job, _, _, seq, now| {
+            Ok(ProjectionPatchOutcome {
+                patch: test_projection_patch(&job, seq, now),
+                tokens_used: 1,
+                no_op_filtered_count: 0,
+                speaker_diagnostics: Default::default(),
+            })
+        });
+        let (dispatch, sink) = projection_dispatch_for_app(&app, generator);
+        let lifecycle = app.session_lifecycle.blocking_lock();
+        let old = crate::persistence::begin_projection_capture(&app);
+        let current = crate::persistence::begin_projection_capture(&app);
+        let mut row = projection_asr_payload("oak", 1, "reed", true);
+        row.received_at_ms = 1000;
+        seed_projection_source(&app, row);
+        {
+            let ledger = app.transcript_ledger.lock().unwrap();
+            let observed = app
+                .projection_schedulers
+                .lock()
+                .unwrap()
+                .observe_ledger(&ledger, super::current_unix_millis());
+            assert_eq!(observed.notes, ProjectionSchedulerDecision::Idle);
+            assert_eq!(observed.graph, ProjectionSchedulerDecision::Idle);
+        }
+
+        // Fail verifier admission while the capture can still dispatch projection jobs.
+        let verifier_workers = crate::worker_group::SessionWorkerGroup::default();
+        verifier_workers.close();
+        super::capture_coverage::launch(&app, &verifier_workers, old, dispatch.clone());
+        let owns_current = || {
+            app.projection_schedulers
+                .lock()
+                .unwrap()
+                .owns_coverage_check(&session, &current)
+        };
+        assert!(owns_current());
+        super::capture_coverage::launch(&app, &verifier_workers, current.clone(), dispatch);
+        assert!(
+            !owns_current(),
+            "failed verifier kept the current check pending"
+        );
+        drop(lifecycle);
+        wait_until("buffered final reached notes and graph", || {
+            sink.patch_count() == 2
+        });
+        drain_app_writers(&app);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
     fn attach_projection_test_capture(state: &AppState, dispatch: &ProjectionDispatchContext) {
         use super::capture_coverage::test_probe::{Control, Phase};
         let coverage = Control::arm();
         let check = crate::persistence::begin_projection_capture(state);
-        super::capture_coverage::launch(state, check, dispatch.clone());
+        super::capture_coverage::launch(state, &state.app_workers, check, dispatch.clone());
         for phase in [Phase::BeforeRead, Phase::BeforeInstall] {
             coverage.wait(phase);
             coverage.resume();
@@ -20434,7 +20493,7 @@ mod tests_status {
                 .store(false, Ordering::SeqCst);
             let coverage = Control::arm();
             let check = crate::persistence::begin_projection_capture(state);
-            super::capture_coverage::launch(state, check, dispatch.clone());
+            super::capture_coverage::launch(state, &state.app_workers, check, dispatch.clone());
             coverage.wait(Phase::BeforeRead);
             stop_synthetic_transcribing_source(state);
             coverage.resume();

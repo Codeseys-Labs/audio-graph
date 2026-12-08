@@ -32,11 +32,12 @@ pub(crate) fn spawn_capture_verification(
     };
     #[cfg(test)]
     let dispatch = test_probe::with_timing_generator(dispatch);
-    launch(state, check, dispatch);
+    launch(state, &state.app_workers, check, dispatch);
 }
 
 pub(super) fn launch(
     state: &crate::state::AppState,
+    verifier_workers: &crate::worker_group::SessionWorkerGroup,
     check: Arc<()>,
     dispatch: ProjectionDispatchContext,
 ) {
@@ -48,12 +49,14 @@ pub(super) fn launch(
     let lifecycle = state.session_lifecycle.clone();
     let view = state.materialized_projection_state.clone();
     let publication = state.transcript_publication.clone();
+    let failed_dispatch = dispatch.clone();
+    let failed_check = check.clone();
     #[cfg(test)]
     let probe = test_probe::take();
     // Both lifecycle visits and the history read can block. In particular a
     // verifier waiting on Stop must not consume the runtime's sole blocking
     // slot while Stop needs that slot to finish. Its token fences publication.
-    if let Err(error) = state.app_workers.spawn_thread("capture-coverage", move || {
+    if let Err(error) = verifier_workers.spawn_thread("capture-coverage", move || {
         // Start owns this mutex until ASR has started. Release it before
         // reading any history or acquiring any filesystem coordination guard.
         {
@@ -93,71 +96,94 @@ pub(super) fn launch(
         // session swap. A new visit to the same session gets a different token.
         let _lifecycle = lifecycle.blocking_lock();
         let _epoch = publication.read().unwrap_or_else(|p| p.into_inner());
-        let (decisions, clock) = {
-            let ledger = dispatch
-                .transcript_ledger
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut lanes = dispatch
-                .projection_schedulers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if !lanes.owns_coverage_check(&session, &check) || ledger.session_id != session {
-                return;
-            }
-            let ok = verified.is_ok();
-            let (coverage, behind, resume_basis) = match verified {
-                Ok(VerifiedCaptureCoverage {
-                    coverage,
-                    transcript_count,
-                    behind,
-                    resume_basis,
-                }) => {
-                    let same_prefix = transcript_count == ledger.accepted_event_count;
-                    // A partial can extend the live prefix without creating an
-                    // eligible scheduler observation. Keep the verified repair
-                    // for that prefix. A newer observation, if any, supersedes
-                    // its basis and normal job admission rechecks it.
-                    let basis = if transcript_count <= ledger.accepted_event_count {
-                        resume_basis
-                    } else {
-                        None
-                    };
-                    (
-                        coverage,
-                        if same_prefix { behind } else { [true, true] },
-                        basis,
-                    )
-                }
-                Err(_) => {
-                    log::warn!("projection_capture.coverage_unverified");
-                    (Default::default(), [true, true], None)
-                }
-            };
-            let (heads, gaps) = coverage;
-            {
-                let mut view = view.lock().unwrap_or_else(|p| p.into_inner());
-                view.notes.transcript_coverage = behind[0].then_some(BehindTranscript);
-                view.graph.transcript_coverage = behind[1].then_some(BehindTranscript);
-            }
-            let decisions = lanes.finish_coverage_check(
-                heads,
-                gaps.into_lanes(),
-                ok,
-                resume_basis,
-                &ledger,
-                current_unix_millis(),
-            );
-            let clock = lanes.arm_holdback_clock();
-            (decisions, clock)
-        };
-        dispatch_projection_observation(dispatch, decisions, clock);
+        finish_verification(&session, &check, &view, dispatch, verified);
     }) {
         log::warn!(
             "projection_capture.verifier_unavailable kind={:?}",
             error.kind()
         );
+        // Start already holds the lifecycle lock. Release this check under the
+        // publication guard so a buffered final can wake both projection lanes.
+        let _epoch = state
+            .transcript_publication
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        finish_verification(
+            &state.current_session_id(),
+            &failed_check,
+            &state.materialized_projection_state,
+            failed_dispatch,
+            Err(error.to_string()),
+        );
     }
+}
+
+fn finish_verification(
+    session: &str,
+    check: &Arc<()>,
+    view: &Mutex<crate::projections::MaterializedProjectionState>,
+    dispatch: ProjectionDispatchContext,
+    verified: Result<VerifiedCaptureCoverage, String>,
+) {
+    let (decisions, clock) = {
+        let ledger = dispatch
+            .transcript_ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut lanes = dispatch
+            .projection_schedulers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !lanes.owns_coverage_check(session, check) || ledger.session_id != session {
+            return;
+        }
+        let ok = verified.is_ok();
+        let (coverage, behind, resume_basis) = match verified {
+            Ok(VerifiedCaptureCoverage {
+                coverage,
+                transcript_count,
+                behind,
+                resume_basis,
+            }) => {
+                let same_prefix = transcript_count == ledger.accepted_event_count;
+                // A partial can extend the live prefix without creating an
+                // eligible scheduler observation. Keep the verified repair
+                // for that prefix. A newer observation, if any, supersedes
+                // its basis and normal job admission rechecks it.
+                let basis = if transcript_count <= ledger.accepted_event_count {
+                    resume_basis
+                } else {
+                    None
+                };
+                (
+                    coverage,
+                    if same_prefix { behind } else { [true, true] },
+                    basis,
+                )
+            }
+            Err(_) => {
+                log::warn!("projection_capture.coverage_unverified");
+                (Default::default(), [true, true], None)
+            }
+        };
+        let (heads, gaps) = coverage;
+        {
+            let mut view = view.lock().unwrap_or_else(|p| p.into_inner());
+            view.notes.transcript_coverage = behind[0].then_some(BehindTranscript);
+            view.graph.transcript_coverage = behind[1].then_some(BehindTranscript);
+        }
+        let decisions = lanes.finish_coverage_check(
+            heads,
+            gaps.into_lanes(),
+            ok,
+            resume_basis,
+            &ledger,
+            current_unix_millis(),
+        );
+        let clock = lanes.arm_holdback_clock();
+        (decisions, clock)
+    };
+    dispatch_projection_observation(dispatch, decisions, clock);
 }
 
 #[cfg(test)]
