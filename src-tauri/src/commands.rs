@@ -25608,6 +25608,18 @@ mod tests {
         assert_eq!(local_catalog[0].id, crate::models::WHISPER_MODEL_SMALL_EN);
         assert!(local_catalog[0].is_default);
 
+        let embedding = crate::provider_registry::provider_registry()
+            .iter()
+            .find(|descriptor| descriptor.id == "embedding.local_onnx")
+            .expect("local embedding descriptor");
+        let embedding_catalog = fixed_model_catalog_for_descriptor(embedding);
+        assert_eq!(embedding_catalog.len(), 1);
+        assert_eq!(
+            embedding_catalog[0].id,
+            "sentence-transformers/all-MiniLM-L6-v2"
+        );
+        assert!(embedding_catalog[0].is_default);
+
         let cerebras = crate::provider_registry::provider_registry()
             .iter()
             .find(|descriptor| descriptor.id == "llm.cerebras")

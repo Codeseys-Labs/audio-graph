@@ -415,17 +415,25 @@ voiceprints. The optional `embed-onnx` feature opens the pinned
 Apache-2.0 all-MiniLM-L6-v2 model through `local-compute::embed` and the
 process-wide ONNX Runtime (ADR-0058). The model files are explicitly downloaded
 and SHA-256 verified through the managed model downloader; the local engine
-verifies the exact loaded bytes again. A dedicated CPU worker holds a
-scheduler resident lease and batches up to eight inputs per native run.
-It returns 384-dimensional, L2-normalized cosine vectors, truncating to 256
-tokens. No input or vector leaves the process.
+verifies the exact loaded bytes again. A dedicated CPU worker batches up to
+eight inputs per native run. Its scheduler resident is parked before an idle
+wait, reclaimable by higher-priority live work; the next request resumes it
+or loads and verifies the files again, subject to scheduler admission.
+It returns 384-dimensional, L2-normalized cosine vectors. It truncates to 256
+tokens (including special tokens) and reports a flag per input; usage counts
+only the tokens actually embedded. The first product caller must split text
+into approximately 128-token chunks and handle any reported truncation before
+using vectors for retrieval. No input or vector leaves the process.
 
 `route.embedding.local_onnx` is the only named route eligible for User World
 content, because its boundary is `LocalInProcess`. The three HTTP routes
 remain explicit session-only routes; no cross-route fallback is permitted.
 All four descriptors are non-selectable; there is no product caller, IPC
-dispatch, or persistent index yet. A future index binds the verified weights
-digest, route, dimensions and metric per ADR-0029.
+dispatch, or persistent index yet. A future index binds the complete verified
+vector-space pin, route, dimensions, metric, normalization and configuration
+fingerprint per ADR-0029 and the unified provider contract. MiniLM is an
+English-only baseline; multilingual selection and evaluation, verified-readiness
+cache policy, and product enablement remain open in #803 and #700.
 
 The provider reference below is therefore an **adapter inventory**, not a list
 of routes the MVP permits. Promotion requires the provider content-egress

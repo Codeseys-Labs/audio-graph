@@ -2318,6 +2318,11 @@ pub const PROVIDER_REGISTRY: &[ProviderDescriptor] = &[
             },
         ],
         default_model: Some("sentence-transformers/all-MiniLM-L6-v2"),
+        fixed_model_catalog: Some(&[ProviderModelCatalogItem {
+            id: "sentence-transformers/all-MiniLM-L6-v2",
+            display_name: "all-MiniLM-L6-v2 (English)",
+            is_default: true,
+        }]),
         lifecycle: LOCAL_IN_PROCESS_LIFECYCLE,
         privacy: ProviderPrivacyDescriptor {
             data_classes_returned: &[
@@ -3610,6 +3615,16 @@ mod registry_tests {
         assert_eq!(descriptor.required_features, &["embed-onnx"]);
         assert_eq!(descriptor.model_catalog, ModelCatalogPolicy::LocalFiles);
         assert_eq!(descriptor.local_models.len(), 2);
+        let catalog = descriptor.fixed_model_catalog.unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(Some(catalog[0].id), descriptor.default_model);
+        assert!(catalog[0].is_default);
+        assert!(
+            descriptor
+                .local_models
+                .iter()
+                .all(|artifact| artifact.model_id != catalog[0].id)
+        );
         assert!(!descriptor.ui_selectable);
         assert!(!descriptor.privacy.data_leaves_device);
         assert_eq!(descriptor.privacy.data_classes_sent, NO_DATA_CLASSES);

@@ -29,6 +29,8 @@ pub struct EmbeddingInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingModelSpec {
     pub model_id: String,
+    /// The adapter's verified vector-space pin, or an expected weights pin for
+    /// HTTP providers that require independent served-model verification.
     pub model_pin_digest: Option<String>,
     pub dimensions: usize,
     pub max_input_tokens: u32,
@@ -110,10 +112,12 @@ pub enum EmbeddingResponseError {
     VectorCount,
     Dimensions,
     NonFinite,
+    TruncationCount,
 }
 
 pub struct EmbeddingResponse {
     vectors: Vec<Vec<f32>>,
+    truncated_inputs: Option<Vec<bool>>,
     dimensions: usize,
     metric: DistanceMetric,
     l2_normalized: bool,
@@ -125,10 +129,17 @@ impl EmbeddingResponse {
         request: &EmbeddingRequest,
         spec: &EmbeddingModelSpec,
         vectors: Vec<Vec<f32>>,
+        truncated_inputs: Option<Vec<bool>>,
         receipt: DataMovementReceipt,
     ) -> Result<Self, EmbeddingResponseError> {
         if vectors.len() != request.inputs.len() {
             return Err(EmbeddingResponseError::VectorCount);
+        }
+        if truncated_inputs
+            .as_ref()
+            .is_some_and(|flags| flags.len() != request.inputs.len())
+        {
+            return Err(EmbeddingResponseError::TruncationCount);
         }
         let dimensions = request.dimensions.unwrap_or(spec.dimensions);
         if !spec.supports_dimensions(dimensions) || vectors.iter().any(|v| v.len() != dimensions) {
@@ -139,6 +150,7 @@ impl EmbeddingResponse {
         }
         Ok(Self {
             vectors,
+            truncated_inputs,
             dimensions,
             metric: spec.metric,
             l2_normalized: spec.l2_normalized,
@@ -151,6 +163,11 @@ impl EmbeddingResponse {
     }
     pub fn into_vectors(self) -> Vec<Vec<f32>> {
         self.vectors
+    }
+    /// One flag per input, in request order. `None` means the provider has
+    /// not reported whether it truncated any inputs, not that none were cut.
+    pub fn truncated_inputs(&self) -> Option<&[bool]> {
+        self.truncated_inputs.as_deref()
     }
     pub fn dimensions(&self) -> usize {
         self.dimensions
@@ -272,18 +289,36 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                EmbeddingResponse::try_new(&request, &spec, vectors, receipt.clone()).err(),
+                EmbeddingResponse::try_new(&request, &spec, vectors, None, receipt.clone()).err(),
                 Some(error)
             );
         }
-        let response =
-            EmbeddingResponse::try_new(&request, &spec, vec![vec![1.0, 2.0]], receipt.clone())
-                .unwrap();
+        assert_eq!(
+            EmbeddingResponse::try_new(
+                &request,
+                &spec,
+                vec![vec![1.0, 2.0]],
+                Some(vec![]),
+                receipt.clone(),
+            )
+            .err(),
+            Some(EmbeddingResponseError::TruncationCount)
+        );
+        let response = EmbeddingResponse::try_new(
+            &request,
+            &spec,
+            vec![vec![1.0, 2.0]],
+            Some(vec![true]),
+            receipt.clone(),
+        )
+        .unwrap();
         assert_eq!(response.vectors(), &[vec![1.0, 2.0]]);
+        assert_eq!(response.truncated_inputs(), Some([true].as_slice()));
         request.dimensions = Some(1);
         let response =
-            EmbeddingResponse::try_new(&request, &spec, vec![vec![1.0]], receipt).unwrap();
+            EmbeddingResponse::try_new(&request, &spec, vec![vec![1.0]], None, receipt).unwrap();
         assert_eq!(response.dimensions(), 1);
+        assert_eq!(response.truncated_inputs(), None);
         request.source_data_classes.push(DataClass::Notes);
         assert!(request.check_egress().is_err());
     }

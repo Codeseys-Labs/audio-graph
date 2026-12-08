@@ -1,7 +1,8 @@
 //! CPU-only semantic text embeddings. The actor owns its model and lease;
 //! the async caller never holds a session lock or runs native inference.
 use crate::{
-    GpuPolicy, LocalComputeRuntime, LocalResourceScheduler, MIB, Priority, Request, ThreadPartition,
+    GpuPolicy, IdleResident, LocalComputeRuntime, LocalResourceScheduler, MIB, Priority, Request,
+    ResidentLease, ThreadPartition,
 };
 use async_trait::async_trait;
 use audio_graph_provider_contract::{embeddings::*, *};
@@ -11,7 +12,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use tokenizers::{Tokenizer, TruncationParams};
+use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 use tokio::sync::{mpsc, oneshot};
 
 pub const MODEL_ID: &str = "sentence-transformers/all-MiniLM-L6-v2";
@@ -26,6 +27,9 @@ pub const ROUTE_ID: RouteId = RouteId("route.embedding.local_onnx");
 pub const PROVIDER_ID: ProviderId = ProviderId("embedding.local_onnx");
 const DIM: usize = 384;
 const MAX_TOKENS: usize = 256;
+// Bump this when preprocessing, model execution or postprocessing changes the
+// semantics of the vectors. Artifact digests and token limit are hashed separately.
+const VECTOR_PIPELINE: &str = "trim,symmetric-empty-prefix,add-special-tokens,right-longest-first,zero-stride,mask-mean-pool,l2:v1";
 const MAX_INPUT_BYTES: usize = 64 * 1024;
 const MAX_REQUEST: usize = 32;
 const BATCH: usize = 8;
@@ -85,10 +89,26 @@ fn check_runtime() -> Result<(), OpenError> {
         .map_err(|_| OpenError::RuntimeUnavailable)
 }
 
+fn vector_space_pin(weights: &str, tokenizer: &str, max_tokens: usize, pipeline: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"audio-graph.embedding.local-onnx.v1\0");
+    for field in [weights, tokenizer, pipeline] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.update((max_tokens as u64).to_be_bytes());
+    format!("{:x}", hash.finalize())
+}
+
 fn model_spec() -> EmbeddingModelSpec {
     EmbeddingModelSpec {
         model_id: MODEL_ID.into(),
-        model_pin_digest: Some(WEIGHTS_SHA256.into()),
+        model_pin_digest: Some(vector_space_pin(
+            WEIGHTS_SHA256,
+            TOKENIZER_SHA256,
+            MAX_TOKENS,
+            VECTOR_PIPELINE,
+        )),
         dimensions: DIM,
         max_input_tokens: MAX_TOKENS as u32,
         max_batch_size: MAX_REQUEST,
@@ -96,6 +116,13 @@ fn model_spec() -> EmbeddingModelSpec {
         l2_normalized: true,
         supported_matryoshka_dims: None,
     }
+}
+
+#[derive(Debug, PartialEq)]
+struct BatchOutput {
+    vectors: Vec<Vec<f32>>,
+    tokens: u64,
+    truncated_inputs: Vec<bool>,
 }
 
 struct Model {
@@ -114,7 +141,9 @@ impl Model {
             .with_padding(None)
             .with_truncation(Some(TruncationParams {
                 max_length: MAX_TOKENS,
-                ..Default::default()
+                direction: TruncationDirection::Right,
+                strategy: TruncationStrategy::LongestFirst,
+                stride: 0,
             }))
             .map_err(|_| OpenError::InvalidModel)?;
         let session = (|| {
@@ -143,10 +172,7 @@ impl Model {
             .map_err(|_| RuntimeErrorCode::RequestRejected)
     }
 
-    fn batch(
-        &mut self,
-        inputs: &[EmbeddingInput],
-    ) -> Result<(Vec<Vec<f32>>, u64), RuntimeErrorCode> {
+    fn batch(&mut self, inputs: &[EmbeddingInput]) -> Result<BatchOutput, RuntimeErrorCode> {
         let encodings = inputs
             .iter()
             .map(|input| self.encode(input))
@@ -216,29 +242,100 @@ impl Model {
             }
             vectors.push(pooled);
         }
-        Ok((vectors, tokens))
+        Ok(BatchOutput {
+            vectors,
+            tokens,
+            truncated_inputs: encodings
+                .iter()
+                .map(|encoding| !encoding.get_overflowing().is_empty())
+                .collect(),
+        })
     }
 }
 
 fn run_batches(
     inputs: &[EmbeddingInput],
     cancelled: impl Fn() -> bool,
-    mut batch: impl FnMut(&[EmbeddingInput]) -> Result<(Vec<Vec<f32>>, u64), RuntimeErrorCode>,
-) -> Result<(Vec<Vec<f32>>, u64), RuntimeErrorCode> {
-    let mut vectors = Vec::with_capacity(inputs.len());
-    let mut tokens = 0;
+    mut batch: impl FnMut(&[EmbeddingInput]) -> Result<BatchOutput, RuntimeErrorCode>,
+) -> Result<BatchOutput, RuntimeErrorCode> {
+    let mut output = BatchOutput {
+        vectors: Vec::with_capacity(inputs.len()),
+        tokens: 0,
+        truncated_inputs: Vec::with_capacity(inputs.len()),
+    };
     for chunk in inputs.chunks(BATCH) {
         if cancelled() {
             return Err(RuntimeErrorCode::Cancelled);
         }
-        let (mut output, count) = batch(chunk)?;
-        vectors.append(&mut output);
-        tokens += count;
+        let mut result = batch(chunk)?;
+        output.vectors.append(&mut result.vectors);
+        output.tokens += result.tokens;
+        output.truncated_inputs.append(&mut result.truncated_inputs);
     }
     if cancelled() {
         return Err(RuntimeErrorCode::Cancelled);
     }
-    Ok((vectors, tokens))
+    Ok(output)
+}
+
+// Field order keeps the scheduler charge alive until native teardown, even
+// if the worker unwinds while processing a request.
+struct ActiveModel {
+    model: Model,
+    lease: ResidentLease,
+}
+
+impl ActiveModel {
+    fn load(
+        directory: &Path,
+        scheduler: &LocalResourceScheduler,
+        threads: u16,
+    ) -> Result<Self, OpenError> {
+        let mut lease = scheduler
+            .admit(Request {
+                priority: Priority::P5PostSession,
+                gpu: GpuPolicy::CpuOnly,
+                host_bytes: HOST_BYTES,
+                gpu_overhead: 0,
+                layers: 0,
+                bytes_per_layer: 0,
+                host_includes_weights: true,
+                threads: ThreadPartition {
+                    ort: threads,
+                    ..Default::default()
+                },
+            })
+            .map_err(OpenError::Resource)?;
+        let model = Model::load(directory, threads)?;
+        lease.mark_loaded();
+        Ok(Self { model, lease })
+    }
+
+    fn park(self) -> IdleResident<Model> {
+        self.lease.park(self.model)
+    }
+
+    fn resume_or_load(
+        idle: &mut Option<IdleResident<Model>>,
+        directory: &Path,
+        scheduler: &LocalResourceScheduler,
+        threads: u16,
+    ) -> Result<Self, OpenError> {
+        if let Some(resident) = idle.take() {
+            match resident.resume_or_return() {
+                Ok((model, lease)) => return Ok(Self { model, lease }),
+                Err(resident) => {
+                    // A concurrent admission may still own native teardown.
+                    // Keep the handle and refuse until the old reservation is gone.
+                    if let Err(code) = resident.unload() {
+                        *idle = Some(resident);
+                        return Err(OpenError::Resource(code));
+                    }
+                }
+            }
+        }
+        Self::load(directory, scheduler, threads)
+    }
 }
 
 struct Job {
@@ -264,34 +361,13 @@ impl LocalEmbeddingProvider {
         std::thread::Builder::new()
             .name("local-embeddings".into())
             .spawn(move || {
-                let mut lease = match scheduler.admit(Request {
-                    priority: Priority::P5PostSession,
-                    gpu: GpuPolicy::CpuOnly,
-                    host_bytes: HOST_BYTES,
-                    gpu_overhead: 0,
-                    layers: 0,
-                    bytes_per_layer: 0,
-                    host_includes_weights: true,
-                    threads: ThreadPartition {
-                        ort: threads,
-                        ..Default::default()
-                    },
-                }) {
-                    Ok(lease) => lease,
-                    Err(code) => {
-                        let _ = ready.send(Err(OpenError::Resource(code)));
-                        return;
-                    }
-                };
-                let mut model = match Model::load(&directory, threads) {
-                    Ok(model) => model,
+                let mut idle = match ActiveModel::load(&directory, &scheduler, threads) {
+                    Ok(active) => Some(active.park()),
                     Err(error) => {
-                        drop(lease);
                         let _ = ready.send(Err(error));
                         return;
                     }
                 };
-                lease.mark_loaded();
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
@@ -302,6 +378,29 @@ impl LocalEmbeddingProvider {
                     answer,
                 }) = receiver.blocking_recv()
                 {
+                    if abandoned(&cancel, &answer) {
+                        let _ = answer.send(Err(error(
+                            &request,
+                            failure(RuntimeErrorCode::Cancelled),
+                            None,
+                            false,
+                        )));
+                        continue;
+                    }
+                    let mut active = match ActiveModel::resume_or_load(
+                        &mut idle, &directory, &scheduler, threads,
+                    ) {
+                        Ok(active) => active,
+                        Err(open_error) => {
+                            let _ = answer.send(Err(error(
+                                &request,
+                                open_error.diagnostic(),
+                                None,
+                                false,
+                            )));
+                            continue;
+                        }
+                    };
                     // Whether the model was handed any of the content. A request
                     // that stops before its first batch processed nothing.
                     let mut processed = false;
@@ -310,15 +409,16 @@ impl LocalEmbeddingProvider {
                         || abandoned(&cancel, &answer),
                         |inputs| {
                             processed = true;
-                            model.batch(inputs)
+                            active.model.batch(inputs)
                         },
                     );
                     let response = match result {
-                        Ok((vectors, tokens)) => EmbeddingResponse::try_new(
+                        Ok(output) => EmbeddingResponse::try_new(
                             &request,
                             &spec,
-                            vectors,
-                            receipt(&request, Some(tokens), None, processed),
+                            output.vectors,
+                            Some(output.truncated_inputs),
+                            receipt(&request, Some(output.tokens), None, processed),
                         )
                         .map_err(|invalid| {
                             error(
@@ -330,9 +430,11 @@ impl LocalEmbeddingProvider {
                         }),
                         Err(code) => Err(error(&request, failure(code), None, processed)),
                     };
+                    // The scheduler can reclaim the session before the next
+                    // job. Publish the response only once the model is idle.
+                    idle = Some(active.park());
                     let _ = answer.send(response);
                 }
-                // Model drops before its lease, so accounting covers native teardown.
             })
             .map_err(|_| OpenError::WorkerUnavailable)?;
         loaded.await.map_err(|_| OpenError::WorkerUnavailable)??;

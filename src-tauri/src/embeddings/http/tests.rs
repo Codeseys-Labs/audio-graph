@@ -177,6 +177,7 @@ async fn loopback_positive_control_sends_ordered_inputs_and_reorders_vectors() {
             .await
             .unwrap();
         assert_eq!(response.vectors(), &[vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(response.truncated_inputs(), None);
         assert_eq!(response.usage().input_tokens, Some(5));
         assert_eq!(
             response.receipt().data_classes,
@@ -222,6 +223,7 @@ async fn a_local_only_session_still_embeds_on_a_loopback_route() {
             .await
             .unwrap();
         assert_eq!(response.vectors(), &[vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(response.truncated_inputs(), None);
         assert_eq!(response.receipt().egress, EgressBoundary::LoopbackEndpoint);
         server.await.unwrap();
     }
