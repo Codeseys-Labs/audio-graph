@@ -17,6 +17,35 @@ reports, using `sentry-cli`. Pairs with [ADR-0023](../adr/0023-anonymous-analyti
   secrets, transcript text, user, IP, server name, tags, and stack-frame source.
   No transcript/audio/credential data leaves the machine.
 
+## Check the desktop transport
+
+Run the local receiver tests from the repository root. On Windows MSVC, set
+`AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST=1` in the test environment.
+
+```sh
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p audio-graph --no-default-features --features cloud --lib analytics::transport_tests
+```
+
+The fixtures install the application's panic hook in a child process. A direct
+loopback receiver and an explicit HTTP proxy each receive one scrubbed fatal
+event while telemetry is enabled. The receiver holds its reply across the
+exit-flush deadline, then acknowledges it for the next flush. Panics before
+opt-in and after disabling telemetry produce no requests.
+
+For a dependency update, inspect the resolved reqwest features for each
+release target with the command below. Run it once with defaults and once
+with `--no-default-features --features cloud`. The targets are
+`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`,
+`x86_64-apple-darwin` and `aarch64-apple-darwin`. Check for `rustls`
+and `system-proxy` and verify that `blocking` is absent.
+
+```sh
+cargo tree --locked --manifest-path src-tauri/Cargo.toml -p audio-graph --target "$target" -e features -i reqwest --depth 0 --format '{p} [{f}]'
+```
+
+The [Sentry patch record](../../src-tauri/vendor/sentry/VENDORED.md) lists the
+SDK version, upstream checksum and removal procedure.
+
 ## Verify the pipeline (no app run needed) — SEND side
 
 `sentry-cli send-event` uses only the DSN (send-only), so you can prove the

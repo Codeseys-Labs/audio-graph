@@ -913,6 +913,9 @@ pub fn analytics_info(enabled: bool) -> AnalyticsInfo {
 }
 
 #[cfg(test)]
+mod transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sentry::protocol::{
