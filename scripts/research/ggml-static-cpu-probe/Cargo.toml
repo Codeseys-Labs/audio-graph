@@ -1,0 +1,34 @@
+[package]
+name = "ggml-static-cpu-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Research probe for #826/#825: two statically linked ggml consumers in one Windows process. Not part of the app."
+
+# Detached from every other workspace: nothing here builds in app CI.
+[workspace]
+
+# Same crates, versions and default features as src-tauri (pinned by Cargo.lock,
+# which was derived from src-tauri/Cargo.lock at f23fac8d). `raw-api` mirrors the
+# app's whisper-rs feature set; no GPU/Metal/CUDA/Vulkan feature is enabled.
+[dependencies]
+llama-cpp-2 = "0.1.139"
+whisper-rs = { version = "0.16.0", features = ["raw-api"] }
+strsim = "0.11.1" # only for the ontology prompt module compiled from src-tauri
+
+[features]
+# Both-linked binary only: let rustc/cargo pick the natural link order instead
+# of the app-matching explicit order. Expected to fail at link time (LNK2005).
+natural-order = []
+
+[[bin]]
+name = "llama"
+path = "src/bin/llama.rs"
+
+[[bin]]
+name = "whisper"
+path = "src/bin/whisper.rs"
+
+[[bin]]
+name = "both"
+path = "src/bin/both.rs"
