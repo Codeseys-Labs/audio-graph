@@ -11,7 +11,8 @@
 //! input channel, POSTs the PCM payload to `endpoint` with the API key,
 //! and emits a [`TranscriptSegment`] downstream. Unlike the WebSocket
 //! providers this worker is request/response per utterance; there is no
-//! long-lived connection and no reconnect state machine.
+//! session protocol or reconnect state machine. Eligible uploads share the
+//! underlying HTTP connection.
 //!
 //! See also: [`crate::asr::deepgram`], [`crate::asr::assemblyai`],
 //! [`crate::asr::aws_transcribe`].
@@ -222,25 +223,18 @@ async fn transcribe_segment_within<C: CloudAsrRequestConfig + ?Sized>(
         .text("response_format", "verbose_json")
         .text("language", config.language().to_string());
 
-    let credential_sent = !config.api_key().is_empty();
-    // With a key, a redirect to another origin is not followed.
-    let credential_origin = if credential_sent {
-        Some(
-            reqwest::Url::parse(&url)
-                .map_err(|_| RuntimeErrorDiagnostic::invalid_configuration(ctx))?
-                .origin(),
-        )
-    } else {
-        None
-    };
+    let api_key = config.api_key();
+    let credential_sent = !api_key.is_empty();
+    let url = reqwest::Url::parse(&url)
+        .map_err(|_| RuntimeErrorDiagnostic::invalid_configuration(ctx))?;
     let client = crate::http_client::build(crate::http_client::ClientSpec::CloudAsrUpload {
-        credential_origin,
+        credentialed: credential_sent,
     })
     .map_err(|_| RuntimeDiagnostic::internal(ctx))?;
 
-    let mut request = client.post(&url).multipart(form);
+    let mut request = client.post(url).multipart(form);
     if credential_sent {
-        request = request.bearer_auth(config.api_key());
+        request = request.bearer_auth(api_key);
     }
 
     let timed_out = || super::asr_diagnostic(RuntimeErrorCode::Timeout, RuntimeTransport::Http);
@@ -927,6 +921,78 @@ mod tests {
         assert!(debug.contains("whisper-1"));
     }
 
+    #[tokio::test]
+    async fn pooled_uploads_bind_redirects_and_credentials_to_each_request() {
+        use crate::http_client::test_server::{Server, ok};
+        let other = Server::start(|r| {
+            if r.target.starts_with("/same/") {
+                "HTTP/1.1 302 Found\r\nLocation: /same-final\r\nContent-Length: 0\r\n\r\n".into()
+            } else {
+                ok(r#"{"text":"other"}"#)
+            }
+        })
+        .await;
+        let location = other.url.clone();
+        let original = Server::start(move |r| {
+            if r.target.starts_with("/redirect/") {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}/final\r\nContent-Length: 0\r\n\r\n"
+                )
+            } else {
+                ok(r#"{"text":"first"}"#)
+            }
+        })
+        .await;
+        let upload = async |endpoint: String, key: &str| {
+            let config = CloudAsrConfig {
+                endpoint,
+                api_key: key.into(),
+                ..test_config()
+            }
+            .with_content_egress_policy(ProviderContentEgressPolicy::allow());
+            transcribe_segment(&config, &speech_segment(vec![0.5])).await
+        };
+        let redirect = format!("{}/redirect", original.url);
+        upload(original.url.clone(), "first").await.unwrap();
+        let blocked = CloudAsrConfig {
+            endpoint: original.url.clone(),
+            ..test_config()
+        };
+        assert_eq!(
+            transcribe_segment(&blocked, &speech_segment(vec![0.5]))
+                .await
+                .unwrap_err(),
+            super::super::asr_diagnostic(RuntimeErrorCode::PolicyBlocked, RuntimeTransport::Http)
+        );
+        upload(original.url.clone(), "second").await.unwrap();
+        upload(format!("{}/same", other.url), "third")
+            .await
+            .unwrap();
+        // An anonymous chain can follow the cross-origin 302. A later keyed
+        // request to the very same endpoint must stop before that hop.
+        upload(redirect.clone(), "").await.unwrap();
+        upload(redirect, "fourth").await.unwrap_err();
+        let a = original.requests();
+        let b = other.requests();
+        assert_eq!((a.len(), b.len()), (4, 3));
+        assert_eq!(
+            a[0].peer, a[1].peer,
+            "two uploads on one accepted TCP socket"
+        );
+        assert_eq!(a[0].authorization.as_deref(), Some("Bearer first"));
+        assert_eq!(a[1].authorization.as_deref(), Some("Bearer second"));
+        assert!(a[2].authorization.is_none());
+        assert_eq!(a[3].authorization.as_deref(), Some("Bearer fourth"));
+        assert!(a.iter().all(|r| r.body.windows(4).any(|w| w == b"RIFF")));
+        assert_eq!(b[0].authorization.as_deref(), Some("Bearer third"));
+        assert!(b[0].body.windows(4).any(|w| w == b"RIFF"));
+        assert_eq!(b[1].target, "/same-final");
+        assert_eq!(b[1].authorization.as_deref(), Some("Bearer third"));
+        assert!(b[1].body.is_empty());
+        assert_eq!(b[2].target, "/final");
+        assert!(b[2].authorization.is_none() && b[2].body.is_empty());
+    }
+
     #[test]
     fn whisper_response_deserializes_verbose_json_segments() {
         // Confirms the serde shape used by transcribe_segment: a verbose_json
@@ -958,37 +1024,44 @@ mod tests {
         assert!(resp.segments.is_none());
     }
 
-    /// Upload one segment to a server that reads the whole request, writes
-    /// `prefix` and then sends nothing more; return what the upload ended
-    /// with and how long it took, failing instead of hanging after 20 s.
+    /// Warm the socket with the normal timeout, then stall the next upload
+    /// after `prefix`. Guard the test independently of the request deadline.
     fn upload_to_a_stalling_server(
         prefix: &'static str,
         timeout: Duration,
     ) -> (Result<CloudTranscription, RuntimeDiagnostic>, Duration) {
-        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let mut config = test_config();
-        config.endpoint = format!("http://{}", server.local_addr().unwrap());
-        let config = config.with_content_egress_policy(ProviderContentEgressPolicy::allow());
-        std::thread::spawn(move || {
-            let (mut stream, _) = server.accept().unwrap();
-            receive_request(&mut stream);
-            stream.write_all(prefix.as_bytes()).unwrap();
-            // Held until the client gives up and closes.
-            let _ = stream.read(&mut [0u8; 1]);
-        });
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        use crate::http_client::test_server::{Server, ok};
+        crate::shared_runtime::block_on(async {
+            let server = Server::start(move |r| {
+                if r.target.starts_with("/warm/") {
+                    ok(r#"{"text":"warm"}"#)
+                } else {
+                    prefix.into()
+                }
+            })
+            .await;
+            let config = |path| {
+                CloudAsrConfig {
+                    endpoint: format!("{}/{path}", server.url),
+                    ..test_config()
+                }
+                .with_content_egress_policy(ProviderContentEgressPolicy::allow())
+            };
+            let segment = speech_segment(vec![0.5]);
+            transcribe_segment(&config("warm"), &segment).await.unwrap();
             let started = std::time::Instant::now();
-            let outcome = crate::shared_runtime::block_on(transcribe_segment_within(
-                &config,
-                &speech_segment(vec![0.5]),
-                timeout,
-            ));
-            let _ = done.send((outcome, started.elapsed()));
-        });
-        finished
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the upload ends at its timeout")
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                transcribe_segment_within(&config("stall"), &segment, timeout),
+            )
+            .await
+            .expect("the upload ends at its timeout");
+            let elapsed = started.elapsed();
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].peer, requests[1].peer);
+            (outcome, elapsed)
+        })
     }
 
     /// #717 part 2: no reply at all fails at the timeout, as the blocking

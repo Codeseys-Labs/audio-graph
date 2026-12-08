@@ -590,7 +590,7 @@ pub(super) async fn install(
         if needed > 0 {
             check_space(&workspace.dir, needed)?;
         }
-        let client = std::cell::LazyCell::new(build_download_client);
+        let client = std::cell::LazyCell::new(download_client);
         for (name, pin, path) in &parts {
             let url = if name.is_empty() {
                 def.url.to_string()

@@ -127,6 +127,15 @@ segments and starting/cancelling voice-agent LLM/TTS work.
 Cost figures in this design note are illustrative snapshots; check provider
 pricing pages before using them for operational estimates.
 
+The Rust backend owns separate HTTP pools for keyed batch ASR uploads, anonymous
+uploads, and model downloads. Requests to the same scheme, host, and port can
+reuse a connection. Each upload checks audio egress. A keyed upload attaches
+the current bearer key to its request and follows redirects only within its
+initial origin. Downloads can follow CDN redirects and verify the streamed bytes against
+the model manifest. The next upload or install checks the proxy environment and
+native proxy settings before borrowing its client. A change replaces the cached
+client for that policy. An in-flight transfer keeps its client and deadlines.
+
 **Settings enum (implemented in `settings/mod.rs`):**
 ```rust
 #[derive(Serialize, Deserialize)]

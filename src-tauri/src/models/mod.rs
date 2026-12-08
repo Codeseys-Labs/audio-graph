@@ -37,7 +37,7 @@ const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// download thread forever (P4).
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Build the HTTP client used for every model download.
+/// Acquire the process's download pool for this install's transport settings.
 ///
 /// A client with **no** timeouts would let a host that accepts the TCP
 /// connection and then never sends bytes hang the download thread
@@ -48,7 +48,7 @@ const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// unreachable in practice but keeps the call sites infallible.
 ///
 /// The download task awaits each bounded read on the shared runtime ([`crate::http_client::DownloadClient`]).
-fn build_download_client() -> crate::http_client::DownloadClient {
+fn download_client() -> crate::http_client::DownloadClient {
     let client = crate::http_client::build(crate::http_client::ClientSpec::ModelDownload {
         connect_timeout: DOWNLOAD_CONNECT_TIMEOUT,
     })
@@ -1420,7 +1420,7 @@ mod tests {
             "<!DOCTYPE html><html><body>404: model not found</body></html>",
         );
 
-        let client = build_download_client();
+        let client = download_client();
         let result = client.get(&url).await.and_then(|r| r.error_for_status());
 
         let err = result.expect_err("a 404 HTML page must be rejected, not accepted as a model");
@@ -1435,7 +1435,7 @@ mod tests {
         // Complement: a normal 200 must NOT be turned into an error so real
         // downloads still proceed.
         let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
-        let client = build_download_client();
+        let client = download_client();
         let resp = client
             .get(&url)
             .await
@@ -1451,7 +1451,7 @@ mod tests {
         // back off a built Client, so this is a construction smoke test that the
         // builder path is wired and doesn't panic; the constants are asserted
         // directly to document the chosen values.
-        let _client = build_download_client();
+        let _client = download_client();
         assert_eq!(DOWNLOAD_CONNECT_TIMEOUT, Duration::from_secs(10));
         assert_eq!(DOWNLOAD_READ_TIMEOUT, Duration::from_secs(300));
     }
@@ -1749,10 +1749,8 @@ mod tests {
     // A lost production deadline must terminate the fixture independently.
     const STALL_FIXTURE_DEADLINE: Duration = Duration::from_secs(5);
 
-    /// Accepts one connection, reads the request head, writes `reply` and
-    /// then either closes (`hold == false`) or keeps the connection open
-    /// until the client closes it or the fixture deadline expires.
-    fn spawn_raw_http(reply: String, hold: bool) -> String {
+    /// Accept one connection, read the request head, write `reply` and close.
+    fn spawn_raw_http(reply: String) -> String {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -1773,9 +1771,6 @@ mod tests {
                 }
                 let _ = stream.write_all(reply.as_bytes());
                 let _ = stream.flush();
-                if hold {
-                    let _ = stream.read(&mut buf);
-                }
             }
         });
         format!("http://{addr}")
@@ -1880,12 +1875,9 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_to_another_host_is_followed() {
         let cdn = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
-        let host = spawn_raw_http(
-            format!(
-                "HTTP/1.1 302 Found\r\nLocation: {cdn}/blob/tokenizer.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            ),
-            false,
-        );
+        let host = spawn_raw_http(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn}/blob/tokenizer.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
         let def = hashed_component_fixture(&host);
         let root = fresh_root("component-redirect");
         let target = root.join(def.filename);
@@ -1914,7 +1906,6 @@ mod tests {
         let host = spawn_raw_http(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 11\r\nConnection: close\r\n\r\nmodel-by"
                 .to_string(),
-            false,
         );
         let def = hashed_component_fixture(&host);
         let root = fresh_root("component-cut-off");
@@ -1963,6 +1954,36 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    async fn warm_download_before_stall(
+        prefix: &'static str,
+    ) -> crate::http_client::test_server::Server {
+        use crate::http_client::test_server::{Server, ok};
+        let server = Server::start(move |r| {
+            if r.target == "/warm" {
+                ok("x")
+            } else {
+                prefix.into()
+            }
+        })
+        .await;
+        let mut warm = download_client()
+            .get(&format!("{}/warm", server.url))
+            .await
+            .unwrap();
+        let mut byte = [0];
+        assert_eq!(warm.read(&mut byte).await.unwrap(), 1);
+        assert_eq!(warm.read(&mut byte).await.unwrap(), 0);
+        server
+    }
+
+    fn short_download_client(timeout: Duration) -> crate::http_client::DownloadClient {
+        let client = crate::http_client::build(crate::http_client::ClientSpec::ModelDownload {
+            connect_timeout: DOWNLOAD_CONNECT_TIMEOUT,
+        })
+        .unwrap();
+        crate::http_client::DownloadClient::new(client, timeout)
+    }
+
     /// #717 part 2: no response headers within the read timeout fails the
     /// request with the blocking client's error text.
     ///
@@ -1970,12 +1991,18 @@ mod tests {
     /// answers within the timeout.
     #[tokio::test]
     async fn a_host_that_never_answers_fails_at_the_read_timeout() {
-        let host = spawn_raw_http(String::new(), true);
-        let url = format!("{host}/model.bin");
+        let server = warm_download_before_stall("").await;
+        let url = format!("{}/model.bin", server.url);
         let timeout = Duration::from_millis(300);
         let started = Instant::now();
-        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
-        let error = client.get(&url).await.unwrap_err();
+        let client = short_download_client(timeout);
+        let error = tokio::time::timeout(STALL_FIXTURE_DEADLINE, client.get(&url))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].peer, requests[1].peer);
         assert!(matches!(
             error,
             crate::http_client::DownloadError::HeadersTimedOut(_)
@@ -1996,14 +2023,13 @@ mod tests {
     /// Control: the bytes before the stall are read.
     #[tokio::test]
     async fn a_body_that_stalls_fails_the_read_at_the_read_timeout() {
-        let host = spawn_raw_http(
-            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmodel-by".to_string(),
-            true,
-        );
+        let server =
+            warm_download_before_stall("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmodel-by")
+                .await;
         let timeout = Duration::from_millis(300);
-        let client = crate::http_client::DownloadClient::new(reqwest::Client::new(), timeout);
+        let client = short_download_client(timeout);
         let mut response = client
-            .get(&format!("{host}/model.bin"))
+            .get(&format!("{}/model.bin", server.url))
             .await
             .and_then(|response| response.error_for_status())
             .expect("the headers arrive");
@@ -2014,8 +2040,14 @@ mod tests {
             .expect("the first bytes arrive");
         assert_eq!(&buf[..n], b"model-by");
         let started = Instant::now();
-        let error = response.read(&mut buf).await.unwrap_err();
+        let error = tokio::time::timeout(STALL_FIXTURE_DEADLINE, response.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
         let elapsed = started.elapsed();
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].peer, requests[1].peer);
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert_eq!(error.to_string(), "error decoding response body");
         assert!(elapsed >= timeout, "{elapsed:?}");

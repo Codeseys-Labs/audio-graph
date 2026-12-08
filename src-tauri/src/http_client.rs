@@ -16,9 +16,15 @@
 //! | [`ClientSpec::CloudAsrUpload`] | `asr::cloud::transcribe_segment` | reqwest's default (10 hops); with a key, none to another origin | system proxy | none |
 //! | [`ClientSpec::ModelDownload`] | `models` | reqwest's default (10 hops) | system proxy | 10 s |
 //!
-//! Each client is built where it was built before (one per `ApiClient` or
-//! `OpenRouterClient`, one per upload, one per download), so each keeps the
-//! connection pool it had.
+//! Each LLM client owns its admitted configuration. For transfers the process
+//! owns three lazy pools: keyed uploads, anonymous uploads, and downloads.
+//! Each upload or install borrows a cheap client clone. An endpoint change
+//! selects reqwest's pool for that scheme and authority. The keyed redirect
+//! policy admits only the initial origin of the current request chain, and
+//! the request supplies its own bearer header, including after key rotation.
+//! A change to proxy settings (environment or native configuration) or connect
+//! timeout replaces the policy's cached client on acquisition. Existing
+//! transfers finish with the settings they acquired.
 //!
 //! Timeouts that are not client settings are kept where the blocking client
 //! applied them: an LLM request carries its own (`send_admitted` sets it per
@@ -26,6 +32,10 @@
 //! `tokio::time::timeout`, as the blocking client's own wait did.
 
 use std::time::Duration;
+
+mod pool;
+#[cfg(test)]
+pub(crate) mod test_server;
 
 /// What one client is for, and so how it is built.
 pub(crate) enum ClientSpec {
@@ -45,9 +55,7 @@ pub(crate) enum ClientSpec {
     /// The client one cloud ASR upload is sent from. With a credential, a
     /// redirect to another origin is not followed: reqwest would drop the
     /// `Authorization` header there, and the audio would still go.
-    CloudAsrUpload {
-        credential_origin: Option<url::Origin>,
-    },
+    CloudAsrUpload { credentialed: bool },
     /// The client one model download is fetched with. Model hosts answer with
     /// redirects to their CDN, which are followed.
     ModelDownload { connect_timeout: Duration },
@@ -73,25 +81,39 @@ pub(crate) fn build(spec: ClientSpec) -> reqwest::Result<reqwest::Client> {
             }
             .build()
         }
-        ClientSpec::CloudAsrUpload { credential_origin } => {
-            let builder = reqwest::Client::builder();
-            match credential_origin {
-                Some(origin) => {
-                    builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                        if attempt.url().origin() != origin {
-                            attempt.stop()
-                        } else {
+        ClientSpec::CloudAsrUpload { credentialed: true } => {
+            static KEYED: pool::Slot = pool::Slot::new();
+            KEYED.client(None, || {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        // The first URL is the initial request of this chain.
+                        if attempt
+                            .previous()
+                            .first()
+                            .is_some_and(|initial| initial.origin() == attempt.url().origin())
+                        {
                             reqwest::redirect::Policy::default().redirect(attempt)
+                        } else {
+                            attempt.stop()
                         }
                     }))
-                }
-                None => builder,
-            }
-            .build()
+                    .build()
+            })
         }
-        ClientSpec::ModelDownload { connect_timeout } => reqwest::Client::builder()
-            .connect_timeout(connect_timeout)
-            .build(),
+        ClientSpec::CloudAsrUpload {
+            credentialed: false,
+        } => {
+            static ANONYMOUS: pool::Slot = pool::Slot::new();
+            ANONYMOUS.client(None, || reqwest::Client::builder().build())
+        }
+        ClientSpec::ModelDownload { connect_timeout } => {
+            static DOWNLOAD: pool::Slot = pool::Slot::new();
+            DOWNLOAD.client(Some(connect_timeout), || {
+                reqwest::Client::builder()
+                    .connect_timeout(connect_timeout)
+                    .build()
+            })
+        }
     }
 }
 
