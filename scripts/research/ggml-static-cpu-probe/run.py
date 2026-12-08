@@ -1,13 +1,13 @@
 """Harness for the two-ggml-consumers-in-one-process probe (#826 / #825).
 
-Windows x64 only (Win32 dialog handling). Research tooling,
-not part of the app. Python 3.9+, standard library only.
+Windows x64 only (MSVC). Research tooling, not part of the app.
+Python 3.9+, standard library only.
 
   python run.py fetch                     # download + verify the two pinned models
   python run.py build  [--profile dev|dev-crt|release]
   python run.py imports [--profile P]     # which CRT/STL DLLs each exe imports
   python run.py isolated [--profile P]    # llama.exe / whisper.exe alone
-  python run.py repro lw|wl|par [--profile P] [--dialog retry|abort|ignore]
+  python run.py repro lw|wl|par [--profile P]
   python run.py mitigation [--profile P]  # two subprocesses: sequential, then concurrent
 
 Scratch directory (models, binaries, logs): --work or $AG_PROBE_WORK, default
@@ -16,8 +16,7 @@ MAX_PATH. Every child runs with a scrubbed environment and CREATE_NO_WINDOW.
 """
 
 import argparse
-import ctypes
-import ctypes.wintypes as wt
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -46,7 +45,6 @@ FIXTURES = {
         '5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin'),
 }
 WAV_PIN = (96078, '8e27de5020bcf2ac5ce3a24968a4350d4b25c713c6e93967f1155e53d85cb55d')
-CRT_DIALOG = 'Microsoft Visual C++ Runtime Library'
 
 
 def sha256(path):
@@ -71,6 +69,7 @@ def fetch(work):
             part = p.with_suffix(p.suffix + '.part')
             with urllib.request.urlopen(url) as r, open(part, 'wb') as f:
                 shutil.copyfileobj(r, f)
+            verify(part, size, digest)
             part.replace(p)
         verify(p, size, digest)
         print(f'PIN {name} {size} {digest}')
@@ -104,91 +103,51 @@ def imports(work, profile):
     for n in ('llama', 'whisper', 'both'):
         if reader.lower().endswith('dumpbin.exe') or 'dumpbin' in reader.lower():
             out = subprocess.run([reader, '/imports', str(exe_dir / f'{n}.exe')],
-                                 capture_output=True, text=True).stdout
+                                 capture_output=True, text=True, check=True).stdout
             dlls = sorted(set(re.findall(r'^\s+(\S+\.dll)\s*$', out, re.I | re.M)))
         else:
             out = subprocess.run([reader, '--coff-imports', str(exe_dir / f'{n}.exe')],
-                                 capture_output=True, text=True).stdout
+                                 capture_output=True, text=True, check=True).stdout
             dlls = sorted(set(re.findall(r'Name:\s*(\S+\.dll)', out, re.I)))
+        if not dlls:
+            raise SystemExit(f'{n}: no import observations')
         print(f'{n}: {" ".join(dlls)}')
 
 
-# ---- Win32 helpers -------------------------------------------------------
-
-u32 = ctypes.WinDLL('user32', use_last_error=True)
-k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-WNDENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-u32.EnumWindows.argtypes = [WNDENUM, wt.LPARAM]
-u32.EnumChildWindows.argtypes = [wt.HWND, WNDENUM, wt.LPARAM]
-u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-u32.GetWindowTextLengthW.argtypes = [wt.HWND]
-u32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
-u32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX = 1, 2
-WM_COMMAND = 0x0111
-DIALOG_IDS = {'abort': 3, 'retry': 4, 'ignore': 5}
-
-
-def _text(h):
-    n = u32.GetWindowTextLengthW(h)
-    b = ctypes.create_unicode_buffer(n + 1)
-    u32.GetWindowTextW(h, b, n + 1)
-    return b.value
-
-
-def crt_dialogs(pid):
-    """(hwnd, body text) of every debug-CRT message box owned by pid."""
-    found = []
-
-    def top(h, _):
-        owner = wt.DWORD()
-        u32.GetWindowThreadProcessId(h, ctypes.byref(owner))
-        if owner.value == pid and _text(h) == CRT_DIALOG:
-            body = []
-
-            def child(c, _):
-                t = _text(c)
-                if t.startswith('Debug') or t.startswith('Microsoft Visual'):
-                    body.append(t)
-                return True
-            u32.EnumChildWindows(h, WNDENUM(child), 0)
-            found.append((h, '\n'.join(body)))
-        return True
-    u32.EnumWindows(WNDENUM(top), 0)
-    return found
+def stop(p):
+    if p.poll() is None:
+        p.kill()
+    p.wait()
 
 
 class Run:
-    """One child process with timing, counters, and optional dialog handling."""
+    """Own one child process and reap it even if reporting is interrupted."""
 
-    def __init__(self, work, profile, exe, args, tag, dialog=None, max_dialogs=1):
-        self.tag, self.dialog, self.max_dialogs = tag, dialog, max_dialogs
-        self.dialogs = []
+    def __init__(self, work, exe, command, tag):
+        self.tag, self.exe = tag, exe
         system = os.environ['SystemRoot']
-        # scrubbed environment: no inherited paths, tokens or credentials
         env = {'SystemRoot': system, 'WINDIR': system, 'PATH': str(Path(system) / 'System32'),
                'TEMP': str(work), 'TMP': str(work), 'OMP_NUM_THREADS': '2'}
-        old = k32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
         self.out, self.err = work / f'{tag}.out', work / f'{tag}.err'
-        self.t0 = time.perf_counter()
-        self.p = subprocess.Popen(
-            [str(tool(work, profile) / f'{exe}.exe')] + args, cwd=work, env=env,
-            stdout=open(self.out, 'wb'), stderr=open(self.err, 'wb'),
-            creationflags=subprocess.CREATE_NO_WINDOW)
-        k32.SetErrorMode(old)
         self.wall = None
+        self.timed_out = False
+        self.t0 = time.perf_counter()
+        with self.out.open('wb') as out, self.err.open('wb') as err:
+            self.p = subprocess.Popen(
+                command,
+                cwd=work, env=env, stdout=out, stderr=err,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        stop(self.p)
 
     def step(self):
-        """One poll: answer any CRT dialog, stamp the wall time when the child exits."""
         if self.wall is not None:
             return True
         if self.p.poll() is None:
-            if self.dialog:
-                for h, text in crt_dialogs(self.p.pid):
-                    if len(self.dialogs) < self.max_dialogs:
-                        self.dialogs.append(text)
-                        u32.PostMessageW(h, WM_COMMAND, DIALOG_IDS[self.dialog], 0)
-                        time.sleep(0.3)
             return False
         self.wall = time.perf_counter() - self.t0
         return True
@@ -206,25 +165,21 @@ class Run:
         r = {'tag': self.tag, 'exit': rc, 'exit_hex': f'0x{rc & 0xffffffff:08x}',
              'timed_out': self.timed_out, 'wall_s': round(self.wall, 2),
              'peak_ws_mib': round(int(peak.group(1)) / 2**20) if peak else None,
-             'parity': parity(out)}
-        if self.dialogs:
-            r['dialogs'] = self.dialogs
+             'parity': parity(out),
+             'completed': rc == 0 and not self.timed_out and valid_output(out, self.exe)}
         return r
 
 
 def wait_all(runs, timeout):
     """Wait for every run; each gets its own wall time, whichever order they end in."""
     deadline = time.monotonic() + timeout
-    for r in runs:
-        r.timed_out = False
     while not all([r.step() for r in runs]):
         if time.monotonic() > deadline:
             for r in runs:
                 if r.wall is None:
-                    r.p.kill()
-                    r.p.wait()
                     r.timed_out = True
-                    r.wall = time.perf_counter() - r.t0
+                    stop(r.p)
+                    r.step()
             break
         time.sleep(0.05)
     return runs
@@ -240,9 +195,47 @@ def parity(out):
             'ggml': sorted({l.split('=')[1] for l in lines if l.startswith('GGML_VERSION=')})}
 
 
+def valid_output(out, exe):
+    lines = out.splitlines()
+    if not any(line.startswith('GGML_VERSION=') and line.removeprefix('GGML_VERSION=').strip()
+               for line in lines):
+        return False
+    if exe in ('llama', 'both'):
+        repeats = [line for line in lines if line.startswith('LLAMA_REPEAT=')]
+        texts = [line for line in lines if line.startswith('LLAMA_TEXT=')]
+        if (lines.count('LLAMA_BEGIN') != 1 or lines.count('LLAMA_END') != 1
+                or len(repeats) != 2 or len(texts) != 2):
+            return False
+        for i, line in enumerate(repeats):
+            if not re.fullmatch(rf'LLAMA_REPEAT={i} EOG=(true|false) IDS=\[-?\d+(, -?\d+)*\]', line):
+                return False
+        if any(not re.fullmatch(r'LLAMA_TEXT=".+?"', line) for line in texts):
+            return False
+    if exe in ('whisper', 'both'):
+        segments = [line for line in lines if line.startswith('WHISPER_SEGMENT=')]
+        if (lines.count('WHISPER_BEGIN') != 1 or lines.count('WHISPER_END') != 1
+                or not segments or any(not re.fullmatch(r'WHISPER_SEGMENT=\d+:\d+:".+?"', line)
+                                       for line in segments)):
+            return False
+    return True
+
+
+def compare_runs(sequential, concurrent):
+    if len(sequential) != 2 or len(concurrent) != 2:
+        return None
+    if not all(row['completed'] for row in (*sequential, *concurrent)):
+        return None
+    return [row['parity'] for row in sequential] == [row['parity'] for row in concurrent]
+
+
 def args_for(exe, work, mode=None):
     return {'llama': [str(work)], 'whisper': [str(work), str(WAV)],
             'both': [mode, str(work), str(WAV)]}[exe]
+
+
+def run_engine(work, profile, exe, tag, mode=None):
+    command = [str(tool(work, profile) / f'{exe}.exe'), *args_for(exe, work, mode)]
+    return Run(work, exe, command, tag)
 
 
 def check_pins(work):
@@ -256,45 +249,55 @@ def show(r):
 
 
 def isolated(work, profile):
+    results = []
     for exe in ('llama', 'whisper'):
-        show(Run(work, profile, exe, args_for(exe, work), f'{profile}-isolated-{exe}').wait(240).result())
+        with run_engine(work, profile, exe, f'{profile}-isolated-{exe}') as run:
+            result = run.wait(240).result()
+            show(result)
+            results.append(result)
+    return int(not all(row['completed'] for row in results))
 
 
-def repro(work, profile, mode, dialog):
-    r = Run(work, profile, 'both', args_for('both', work, mode), f'{profile}-both-{mode}',
-            dialog=dialog, max_dialogs=50 if dialog == 'ignore' else 1).wait(180)
-    show(r.result())
+def repro(work, profile, mode):
+    with run_engine(work, profile, 'both', f'{profile}-both-{mode}', mode) as run:
+        result = run.wait(180).result()
+        show(result)
+        return int(not result['completed'])
 
 
 def mitigation(work, profile):
     """Same two fixtures in two isolated subprocesses: sequential, then concurrent."""
     rows = {}
     t0 = time.perf_counter()
-    seq = [Run(work, profile, e, args_for(e, work), f'{profile}-seq-{e}').wait(240)
-           for e in ('llama', 'whisper')]
-    rows['sequential'] = {'wall_s': round(time.perf_counter() - t0, 2), 'children': [r.result() for r in seq]}
+    seq = []
+    for exe in ('llama', 'whisper'):
+        with run_engine(work, profile, exe, f'{profile}-seq-{exe}') as run:
+            seq.append(run.wait(240).result())
+    rows['sequential'] = {'wall_s': round(time.perf_counter() - t0, 2), 'children': seq}
     t0 = time.perf_counter()
-    con = [Run(work, profile, e, args_for(e, work), f'{profile}-con-{e}') for e in ('llama', 'whisper')]
-    wait_all(con, 240)
-    rows['concurrent'] = {'wall_s': round(time.perf_counter() - t0, 2), 'children': [r.result() for r in con]}
-    base = {r.tag.rsplit('-', 1)[1]: parity(r.stdout()) for r in seq}
-    rows['parity_concurrent_equals_sequential'] = all(
-        parity(r.stdout()) == base[r.tag.rsplit('-', 1)[1]] for r in con)
-    rows['sequential_parity'] = base
-    (work / f'mitigation-{profile}.json').write_text(json.dumps(rows, indent=1))
+    with ExitStack() as children:
+        con = [children.enter_context(
+            run_engine(work, profile, exe, f'{profile}-con-{exe}'))
+            for exe in ('llama', 'whisper')]
+        wait_all(con, 240)
+        concurrent = [run.result() for run in con]
+    rows['concurrent'] = {'wall_s': round(time.perf_counter() - t0, 2), 'children': concurrent}
+    equal = compare_runs(seq, concurrent)
+    rows['parity_concurrent_equals_sequential'] = equal
+    rows['sequential_parity'] = {row['tag'].rsplit('-', 1)[1]: row['parity'] for row in seq}
+    (work / f'mitigation-{profile}.json').write_text(json.dumps(rows, indent=1), encoding='utf-8')
     show(rows)
+    return int(equal is not True)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('cmd', choices=['fetch', 'build', 'imports', 'isolated', 'repro', 'mitigation'])
     ap.add_argument('mode', nargs='?', choices=['lw', 'wl', 'par'])
-    ap.add_argument('--profile', choices=['dev', 'dev-crt', 'release'], default='dev')
-    ap.add_argument('--dialog', choices=list(DIALOG_IDS), default='retry',
-                    help='answer for a debug-CRT assertion box (retry = int3, 0x80000003)')
+    ap.add_argument('--profile', choices=['dev', 'dev-crt', 'release'], default='release')
     ap.add_argument('--work', default=os.environ.get('AG_PROBE_WORK') or str(Path(tempfile.gettempdir()) / 'ag-ggml-probe'))
     a = ap.parse_args()
-    work = Path(a.work)
+    work = Path(a.work).resolve()
     if a.cmd == 'fetch':
         return fetch(work)
     if a.cmd == 'build':
@@ -304,16 +307,15 @@ def main():
         return imports(work, a.profile)
     check_pins(work)
     if a.cmd == 'isolated':
-        isolated(work, a.profile)
-    elif a.cmd == 'repro':
+        return isolated(work, a.profile)
+    if a.cmd == 'repro':
         if not a.mode:
             ap.error('repro needs lw, wl or par')
-        repro(work, a.profile, a.mode, a.dialog)
-    else:
-        mitigation(work, a.profile)
+        return repro(work, a.profile, a.mode)
+    return mitigation(work, a.profile)
 
 
 if __name__ == '__main__':
     if sys.platform != 'win32':
         raise SystemExit('Windows x64 harness only')
-    main()
+    raise SystemExit(main())

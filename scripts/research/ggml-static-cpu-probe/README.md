@@ -32,13 +32,15 @@ python run.py fetch                       # downloads + verifies the two pinned 
 python run.py build --profile dev         # `cargo build --locked`                                    (mixed CRT)
 python run.py build --profile dev-crt     # + `--config profile.dev.build-override.debug-assertions=false`
 python run.py build --profile release     # `cargo build --locked --release`
-python run.py imports  --profile dev      # which CRT/STL DLLs each exe imports (needs llvm-readobj or dumpbin)
-python run.py isolated --profile dev      # llama.exe and whisper.exe, each alone
-python run.py repro lw --profile dev      # both.exe: llama then whisper in ONE process
-python run.py repro wl --profile dev      # both.exe: whisper then llama
-python run.py repro par --profile dev     # both.exe: both engines overlapped on two threads
-python run.py mitigation --profile dev    # two isolated subprocesses: sequential, then concurrent
+python run.py imports  --profile release  # which CRT/STL DLLs each exe imports (needs llvm-readobj or dumpbin)
+python run.py isolated --profile release  # llama.exe and whisper.exe, each alone
+python run.py repro lw --profile release  # both.exe: llama then whisper in ONE process
+python run.py repro wl --profile release  # both.exe: whisper then llama
+python run.py repro par --profile release # both.exe: both engines overlapped on two threads
+python run.py mitigation --profile release # isolated subprocesses: sequential, then concurrent
 ```
+
+Runner-only regression checks: `python -m unittest test_run.py` (no native builds, models or network).
 
 Model pins (revision-pinned URLs, from `src-tauri/src/models/pins.json`; size and SHA-256 are checked before every run):
 
@@ -48,12 +50,14 @@ Model pins (revision-pinned URLs, from `src-tauri/src/models/pins.json`; size an
 | `tiny.bin` (ggml-tiny.en) | 77,704,715 | `921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f` |
 | fixture WAV (in repo) | 96,078 | `8e27de5020bcf2ac5ce3a24968a4350d4b25c713c6e93967f1155e53d85cb55d` |
 
-The harness runs children with a scrubbed environment (`SystemRoot`, `System32` on `PATH`, scratch `TEMP`,
-`OMP_NUM_THREADS=2`), `CREATE_NO_WINDOW`, and answers any debug-CRT assertion box itself (`--dialog retry`
-by default = `int 3` = `0x80000003`; `abort` = exit 3; `ignore` continues). It prints a JSON record per child:
-exit code, wall time, peak working set, a per-engine hash of the deterministic output lines, and the ggml
-version(s) the process saw. Logs (`*.out`, `*.err`) stay in the work directory and contain local paths; do not
-paste them without scrubbing.
+The harness starts children with a scrubbed environment (`SystemRoot`, `System32` on `PATH`, scratch
+`TEMP`, `OMP_NUM_THREADS=2`) and `CREATE_NO_WINDOW`. It does not interact with native assertion dialogs;
+an unresponsive child is terminated and reaped at the timeout. It records exit code, timeout, wall time,
+peak working set, per-engine hashes, and a `completed` flag requiring exit 0 and complete nonempty
+output for every expected engine. `isolated`, `repro`, and `mitigation` exit nonzero if any required
+child fails or is incomplete; `mitigation` also exits nonzero on unequal output. Its parity field is
+`null` when either side has an unsuccessful child, rather than comparing equally empty output.
+Logs (`*.out`, `*.err`) stay in the work directory and contain local paths; do not paste them without scrubbing.
 
 ## Build variants
 
@@ -85,8 +89,8 @@ Overlapped on two threads of one process (`repro par`, three runs per variant): 
 (0.7-0.95 s); `dev-crt` exit 0 3/3 (9.1-18.7 s, 586 MiB, same hashes); `release` exit 0 3/3 (10.1-11.3 s,
 585 MiB, same hashes). Three runs of a 3 s clip and two threads each say nothing about races under load.
 
-The `dev` failure is a debug-CRT assertion box (`CREATE_NO_WINDOW` hides it, so an unanswered run just hangs
-until killed; the harness answers it and records the text):
+The earlier `dev` measurement observed a debug-CRT assertion dialog. It is preserved as historical
+evidence, not an automated dialog-handling feature of the current runner:
 
 ```text
 Debug Assertion Failed!
@@ -95,7 +99,7 @@ Line: 381
 Expression: _osfile(fh) & FOPEN
 ```
 
-`--dialog abort` exits `3`; `--dialog ignore` continues one more step and then dies `0xC0000409`.
+The earlier native assertion measurements were taken before the runner's bounded cleanup changes.
 
 **Why (observed, then inferred).** `llama-cpp-sys-2` 0.1.151 `build.rs` emits
 `cargo:rustc-link-lib=dylib=msvcrtd` under `cfg!(debug_assertions)`, which is true when Cargo compiles the
@@ -108,8 +112,9 @@ build-script flag (`dev-crt`) removes the debug CRT from all three executables a
 **[INFERENCE]** the exact call chain (a descriptor created by the release runtime and read through the debug
 one during whisper's model load); it was not stepped in a debugger.
 
-So the earlier "second engine terminates at model load" was a **debug-profile artifact**, not evidence that two
-ggml consumers cannot share a process. It does not affect `--release` builds.
+The controlled standalone probe supports the debug-profile CRT mismatch explanation. Its release
+variant did not exhibit that failure; this is not evidence about the final desktop release executable
+or a guarantee that two GGML consumers can share a process.
 
 **Mitigation baseline: two isolated subprocesses**, same two fixtures. Children exit 0 in every run; the
 concurrent runs' per-engine output hashes equal the sequential runs' (`parity_concurrent_equals_sequential: true`
@@ -121,9 +126,11 @@ in 9/9 runs). Wall time, seconds, three repetitions each:
 | `dev-crt` | 18.3, 19.5, 20.7 | 10.4, 10.4, 13.3 | 8.2-9.3 / 8.7-12.5 | 10.0-12.4 / 10.4-13.3 | llama 440 MiB, whisper 228 MiB |
 | `release` | 18.1, 18.1, 20.3 | 10.4, 10.6, 12.5 | 8.0-10.1 / 8.8-10.7 | 9.8-10.2 / 10.4-12.4 | llama 440 MiB, whisper 227 MiB |
 
-Concurrency barely slows either child in `dev` and costs up to ~50 % in the noisiest run elsewhere (2 threads
-each on 16 logical cores); the pair finishes in roughly the longer child's time. Peak memory is the sum of two processes (~670-800 MiB) versus one process
-~441 MiB. Timings are noisy (shared machine); treat as order of magnitude, not a benchmark.
+Concurrency barely slows either child in `dev` and costs up to ~50 % in the noisiest run elsewhere
+(2 threads each on 16 logical cores). The sum of isolated concurrent child peaks (~668 MiB for
+`dev-crt`/`release`) is an upper bound on their combined simultaneous working set, not a measured
+combined peak. The same-process **overlapping** measurements were 586/585 MiB respectively; the
+~441 MiB peak is for serial same-process runs. Timings are noisy (shared machine), not a benchmark.
 
 **Side finding (observed, not root-caused upstream).** In `dev-crt` and `release`, the isolated `whisper.exe`
 takes ~10 s instead of ~1.6 s: `whisper-rs-sys` 0.15.0 builds its ggml with no `/O2`
@@ -131,8 +138,8 @@ takes ~10 s instead of ~1.6 s: `whisper-rs-sys` 0.15.0 builds its ggml with no `
 has `/arch:AVX512` but no `/O2`), whereas the `dev` profile keeps it. In `both.exe` whisper runs on llama's
 optimized ggml and takes ~0.49 s for the same output. The build flags are observed (no `CFLAGS` override
 was set for these builds); the dev-versus-release timing gap is attributed to them but was not isolated further.
-A whisper-only Windows `--release` app would therefore run Whisper on an unoptimized ggml; this is unrelated to the dual-engine question but changes any
-Whisper-vs-llama timing comparison.
+A build selecting Whisper's own release GGML objects could inherit the missing optimization;
+whether the final app does so remains unverified (#825, #828).
 
 ## What this does and does not establish
 
