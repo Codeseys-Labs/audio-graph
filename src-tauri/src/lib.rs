@@ -355,7 +355,7 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
                 ))),
                 None => Outcome::Absent,
             };
-            let _ = canonical_done.send(());
+            let _ = canonical_done.send(outcome);
             if outcome != Outcome::Timeout {
                 let _ = callbacks_done.send(());
             }
@@ -367,23 +367,40 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         &mut saves,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         move |h| {
-            // An accepted callback holds a transcript producer through its final append.
-            // This background step can keep the writer open during framework teardown.
-            let _ = canonical_completion.recv_deadline(late_deadline);
-            let producers_done = h.transcript_producers.wait_for_drain(
-                None,
-                process_deadline.saturating_duration_since(Instant::now()),
+            // Flush the accepted prefix even if canonical recovery never finishes.
+            let flush = h
+                .transcript_writer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|writer| writer.request_flush());
+            let prefix_ok = flush.is_none_or(|reply| {
+                reply.recv_timeout(process_deadline.saturating_duration_since(Instant::now()))
+                    == Ok(true)
+            });
+            // A clean canonical join has already run its callbacks. Otherwise a
+            // live publisher can still append during framework teardown.
+            let canonical_done = matches!(
+                canonical_completion.recv_deadline(late_deadline),
+                Ok(Outcome::Done | Outcome::Absent)
             );
+            let producers_done = canonical_done
+                || h.transcript_producers.wait_for_drain(
+                    None,
+                    process_deadline.saturating_duration_since(Instant::now()),
+                );
             let result = match take_writer(&h.transcript_writer) {
                 Some(writer) => Outcome::writer(writer.shutdown_result(Some(
                     late_deadline.saturating_duration_since(Instant::now()),
                 ))),
                 None => Outcome::Absent,
             };
-            if producers_done {
-                result
-            } else {
+            if !prefix_ok {
+                Outcome::Failed
+            } else if !producers_done {
                 Outcome::Timeout
+            } else {
+                result
             }
         },
     );

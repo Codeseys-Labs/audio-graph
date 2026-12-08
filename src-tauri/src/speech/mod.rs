@@ -12986,6 +12986,33 @@ mod tests_status {
             // A previous Stop may already have published a complete row.
             crate::sessions::finalize_session(&session).unwrap();
             let (resume, count) = held_canonical_final(&app);
+            let path = crate::user_data::transcript_path(&session).unwrap();
+            let prefix = crate::state::TranscriptSegment {
+                id: "prefix".into(),
+                source_id: "system".into(),
+                speaker_id: None,
+                speaker_label: None,
+                text: "already queued".into(),
+                start_time: 0.0,
+                end_time: 1.0,
+                confidence: 1.0,
+            };
+            app.transcript_writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .append(&prefix);
+            let read_display_texts = || {
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        serde_json::from_str::<crate::state::TranscriptSegment>(line)
+                            .map(|row| row.text)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
             let log = crate::test_log_capture::ThreadLogCapture::start();
             let handles = Arc::new(crate::ShutdownHandles::new(&app));
             handles.exit_deadline.arm();
@@ -12993,6 +13020,7 @@ mod tests_status {
             crate::graceful_shutdown(&handles);
             assert!(std::time::Instant::now() >= cutoff);
             assert_eq!(count.load(Ordering::Relaxed), 0);
+            assert_eq!(read_display_texts().unwrap(), [prefix.text.as_str()]);
             let row = crate::sessions::find_session(&session).unwrap();
             assert_eq!(row.status, "active");
             assert!(row.ended_at.is_none() && row.duration_seconds.is_none());
@@ -13003,20 +13031,11 @@ mod tests_status {
                 "display writer closed before its publisher"
             );
             resume.send(()).unwrap();
-            let path = crate::user_data::transcript_path(&session).unwrap();
             wait_until(
                 "recovered display row flushed during framework teardown",
                 || {
-                    std::fs::read_to_string(&path).is_ok_and(|rows| {
-                        let mut lines = rows.lines();
-                        lines
-                            .next()
-                            .and_then(|s| {
-                                serde_json::from_str::<crate::state::TranscriptSegment>(s).ok()
-                            })
-                            .is_some_and(|row| row.text == FINAL_QUESTION)
-                            && lines.next().is_none()
-                    })
+                    read_display_texts()
+                        .is_ok_and(|texts| texts == [prefix.text.as_str(), FINAL_QUESTION])
                 },
             );
             assert!(std::time::Instant::now() < handles.exit_deadline.deadline());
