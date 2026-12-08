@@ -117,6 +117,8 @@ fn check_transport(proxied: bool) {
     loop {
         match receiver.accept() {
             Ok((mut stream, _)) => {
+                // Winsock can inherit the listener's nonblocking mode on accept.
+                stream.set_nonblocking(false).unwrap();
                 count += 1;
                 receive_event(&mut stream, &target);
                 while !release_response.exists() && child.try_wait().unwrap().is_none() {
