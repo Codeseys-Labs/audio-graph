@@ -26,8 +26,8 @@ pub(crate) async fn send_transfer(
         header::ACCEPT_ENCODING,
         header::AUTHORIZATION,
     ] {
-        if let Some(value) = request.headers().get(&name) {
-            headers.insert(name, value.clone());
+        for value in request.headers().get_all(&name) {
+            headers.append(&name, value.clone());
         }
     }
     let mut redirects_left = 10;
