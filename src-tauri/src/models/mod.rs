@@ -1991,6 +1991,9 @@ mod tests {
     /// answers within the timeout.
     #[tokio::test]
     async fn a_host_that_never_answers_fails_at_the_read_timeout() {
+        if crate::http_client::test_server::run_in_direct_child() {
+            return;
+        }
         let server = warm_download_before_stall("").await;
         let url = format!("{}/model.bin", server.url);
         let timeout = Duration::from_millis(300);
@@ -2023,6 +2026,9 @@ mod tests {
     /// Control: the bytes before the stall are read.
     #[tokio::test]
     async fn a_body_that_stalls_fails_the_read_at_the_read_timeout() {
+        if crate::http_client::test_server::run_in_direct_child() {
+            return;
+        }
         let server =
             warm_download_before_stall("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nmodel-by")
                 .await;

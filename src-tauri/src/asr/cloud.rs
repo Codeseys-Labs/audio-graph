@@ -923,6 +923,9 @@ mod tests {
 
     #[tokio::test]
     async fn pooled_uploads_bind_redirects_and_credentials_to_each_request() {
+        if crate::http_client::test_server::run_in_direct_child() {
+            return;
+        }
         use crate::http_client::test_server::{Server, ok};
         let other = Server::start(|r| {
             if r.target.starts_with("/same/") {
@@ -1033,7 +1036,7 @@ mod tests {
         use crate::http_client::test_server::{Server, ok};
         crate::shared_runtime::block_on(async {
             let server = Server::start(move |r| {
-                if r.target.starts_with("/warm/") {
+                if !r.reused_connection || r.target.starts_with("/warm/") {
                     ok(r#"{"text":"warm"}"#)
                 } else {
                     prefix.into()
@@ -1049,18 +1052,22 @@ mod tests {
             };
             let segment = speech_segment(vec![0.5]);
             transcribe_segment(&config("warm"), &segment).await.unwrap();
-            let started = std::time::Instant::now();
-            let outcome = tokio::time::timeout(
-                Duration::from_secs(20),
-                transcribe_segment_within(&config("stall"), &segment, timeout),
-            )
-            .await
-            .expect("the upload ends at its timeout");
-            let elapsed = started.elapsed();
-            let requests = server.requests();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].peer, requests[1].peer);
-            (outcome, elapsed)
+            // The HTTP dispatcher can return the first response before it
+            // makes the socket idle. Only stall an observed reused connection.
+            for _ in 0..4 {
+                let started = std::time::Instant::now();
+                let outcome = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    transcribe_segment_within(&config("stall"), &segment, timeout),
+                )
+                .await
+                .expect("the upload ends at its timeout");
+                if outcome.is_err() {
+                    assert!(server.requests().last().unwrap().reused_connection);
+                    return (outcome, started.elapsed());
+                }
+            }
+            panic!("no upload reused a connection");
         })
     }
 
@@ -1071,6 +1078,9 @@ mod tests {
     /// async client has no timeout, and this fails at the 20 s guard.
     #[test]
     fn an_upload_with_no_reply_fails_at_its_timeout() {
+        if crate::http_client::test_server::run_in_direct_child() {
+            return;
+        }
         let timeout = Duration::from_millis(300);
         let (outcome, elapsed) = upload_to_a_stalling_server("", timeout);
         assert_eq!(
@@ -1089,6 +1099,9 @@ mod tests {
     /// read never ends, and this fails at the 20 s guard.
     #[test]
     fn an_upload_whose_reply_stops_part_way_fails_at_its_timeout() {
+        if crate::http_client::test_server::run_in_direct_child() {
+            return;
+        }
         let timeout = Duration::from_millis(300);
         let (outcome, elapsed) = upload_to_a_stalling_server(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"text",

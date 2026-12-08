@@ -4,9 +4,32 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+/// Run a direct-loopback fixture with the pinned system matcher's proxies
+/// disabled. Each child owns its environment, including on Windows and macOS.
+pub(crate) fn run_in_direct_child() -> bool {
+    if std::env::var_os("REQUEST_METHOD").is_some() {
+        return false;
+    }
+    let current = std::thread::current();
+    let name = current.name().expect("named libtest thread");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("REQUEST_METHOD", "GET")
+        .output()
+        .expect("run direct-loopback fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 #[derive(Clone)]
 pub(crate) struct Request {
     pub peer: SocketAddr,
+    pub reused_connection: bool,
     pub target: String,
     pub authorization: Option<String>,
     pub proxy_authorization: Option<String>,
@@ -34,6 +57,7 @@ impl Server {
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(stream);
                     let mut line = String::new();
+                    let mut reused_connection = false;
                     loop {
                         line.clear();
                         if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -62,6 +86,7 @@ impl Server {
                         stream.read_exact(&mut body).await.unwrap();
                         let request = Request {
                             peer,
+                            reused_connection,
                             target,
                             authorization,
                             proxy_authorization,
@@ -69,6 +94,7 @@ impl Server {
                         };
                         let bytes = reply(&request);
                         log.lock().unwrap().push(request);
+                        reused_connection = true;
                         if stream.get_mut().write_all(bytes.as_bytes()).await.is_err() {
                             break;
                         }

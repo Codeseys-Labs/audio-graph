@@ -1,6 +1,7 @@
 use http::Uri;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
-use reqwest::{NoProxy, Proxy, Url};
+use reqwest::Proxy as HttpProxy;
+use reqwest::{NoProxy, Url};
 use sha2::{Digest, Sha256};
 
 /// The inputs consumed by hyper-util 0.1.20's system matcher. Keep secrets
@@ -109,12 +110,15 @@ impl ProxyPolicy {
 
     /// Resolve the two scheme routes *before* bypass matching. Each explicit
     /// reqwest rule then uses the pinned matcher's NoProxy parser on every hop.
-    pub(super) fn proxies(&self) -> Option<Vec<Proxy>> {
+    pub(super) fn proxies(&self) -> Option<Vec<HttpProxy>> {
         let routes = self.matcher("");
         let mut proxies = Vec::new();
         for (dst, rule) in [
-            ("http://unused.invalid", Proxy::http::<Url> as fn(_) -> _),
-            ("https://unused.invalid", Proxy::https::<Url>),
+            (
+                "http://unused.invalid",
+                HttpProxy::http::<Url> as fn(_) -> _,
+            ),
+            ("https://unused.invalid", HttpProxy::https::<Url>),
         ] {
             if let Some(route) = routes.intercept(&Uri::from_static(dst)) {
                 let url = proxy_url(&route)?;
@@ -157,7 +161,19 @@ fn proxy_url(route: &Intercept) -> Option<Url> {
         .all(url.as_str())
         .build()
         .intercept(&Uri::from_static("http://unused.invalid"))?;
-    (actual.uri() == route.uri() && actual.raw_auth() == route.raw_auth()).then_some(url)
+    let before = route.uri();
+    let after = actual.uri();
+    // Url elides default HTTP ports. The connector chooses the same port
+    // when it receives the normalized URI.
+    let default_port_elided = matches!(
+        (before.scheme_str(), before.port_u16()),
+        (Some("http"), Some(80)) | (Some("https"), Some(443))
+    ) && after.port().is_none()
+        && before.scheme() == after.scheme()
+        && before.host() == after.host()
+        && before.path_and_query() == after.path_and_query();
+    ((before == after || default_port_elided) && actual.raw_auth() == route.raw_auth())
+        .then_some(url)
 }
 
 #[cfg(test)]
@@ -253,5 +269,12 @@ mod tests {
         assert!(proxy_url(&route("socks5h://u:p%2540@proxy.invalid:1080")).is_some());
         assert!(proxy_url(&route("socks5h://proxy.invalid")).is_none());
         assert!(proxy_url(&route("http://127.1:3128")).is_none());
+        for value in [
+            "proxy.invalid:80",
+            "http://proxy.invalid:80",
+            "https://proxy.invalid:443",
+        ] {
+            assert!(proxy_url(&route(value)).is_some(), "{value}");
+        }
     }
 }

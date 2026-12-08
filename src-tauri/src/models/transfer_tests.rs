@@ -78,6 +78,9 @@ const DATA: &[u8] = b"model-bytes";
 
 #[tokio::test]
 async fn pooled_downloads_reuse_tcp_across_separate_verified_installs_and_cdn_redirects() {
+    if crate::http_client::test_server::run_in_direct_child() {
+        return;
+    }
     use crate::http_client::test_server::{Server, ok};
     let cdn = Server::start(|_| ok("model-bytes")).await;
     let location = cdn.url.clone();
