@@ -473,7 +473,8 @@ zeroize = { version = "1.8", features = ["derive", "serde"] }
 # `reqwest` + `rustls` transport that matches our existing reqwest/rustls stack.
 # Omit sentry-panic: it reads PanicHookInfo before crash_handler can redact it.
 # Our hook already sends a content-free Category::Panic diagnostic.
-sentry = { version = "0.48.3", default-features = false, features = [
+# Pin the manifest-only patch below until upstream drops reqwest/blocking.
+sentry = { version = "=0.48.4", default-features = false, features = [
     "backtrace",
     "contexts",
     "reqwest",
@@ -502,3 +503,5 @@ hkdf = "0.12"
 # and when the copy goes away: vendor/windows-native-keyring-store/VENDORED.md.
 [patch.crates-io]
 windows-native-keyring-store = { path = "vendor/windows-native-keyring-store" }
+# The published async sender requests reqwest/blocking but never uses it (#808).
+sentry = { path = "vendor/sentry" }
