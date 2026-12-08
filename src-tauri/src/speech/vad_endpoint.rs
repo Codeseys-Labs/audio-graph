@@ -11,8 +11,10 @@ pub(super) struct VadEndpoint {
     max_samples: usize,
     silent_samples: usize,
     active: bool,
+    last_frame_speech: bool,
     frame: [f32; FRAME_SAMPLES],
     pending: usize,
+    pending_emitted: usize,
 }
 
 impl VadEndpoint {
@@ -25,8 +27,10 @@ impl VadEndpoint {
             max_samples,
             silent_samples: 0,
             active: false,
+            last_frame_speech: false,
             frame: [0.0; FRAME_SAMPLES],
             pending: 0,
+            pending_emitted: 0,
         }
     }
 
@@ -55,14 +59,16 @@ impl VadEndpoint {
     }
 
     pub(super) fn preroll_capacity(&self) -> usize {
-        PREROLL_SAMPLES.min(self.max_samples.saturating_sub(FRAME_SAMPLES))
+        PREROLL_SAMPLES.min(self.max_samples / 2)
     }
 
     pub(super) fn capacity(&self) -> usize {
         self.max_samples + FRAME_SAMPLES
     }
 
-    pub(super) fn observe(&mut self, mut samples: &[f32]) -> Result<(), String> {
+    /// Whether any full frame in this input contained speech.
+    pub(super) fn observe(&mut self, mut samples: &[f32]) -> Result<bool, String> {
+        let mut speech = false;
         while !samples.is_empty() {
             let count = samples.len().min(FRAME_SAMPLES - self.pending);
             self.frame[self.pending..self.pending + count].copy_from_slice(&samples[..count]);
@@ -70,7 +76,10 @@ impl VadEndpoint {
             samples = &samples[count..];
             if self.pending == FRAME_SAMPLES {
                 self.pending = 0;
-                if self.detector.speech(&self.frame, self.active)? {
+                self.pending_emitted = 0;
+                self.last_frame_speech = self.detector.speech(&self.frame, self.active)?;
+                if self.last_frame_speech {
+                    speech = true;
                     self.active = true;
                     self.silent_samples = 0;
                 } else if self.active {
@@ -78,11 +87,21 @@ impl VadEndpoint {
                 }
             }
         }
-        Ok(())
+        Ok(speech)
     }
 
-    pub(super) fn active(&self) -> bool {
-        self.active
+    pub(super) fn last_frame_speech(&self) -> bool {
+        self.last_frame_speech
+    }
+
+    /// A source may close before completing a frame. Preserve energetic
+    /// remainder audio rather than silently dropping an unclassified onset.
+    pub(super) fn pending_speech_possible(&self) -> bool {
+        audio_graph_local_compute::vad::has_energy(&self.frame[self.pending_emitted..self.pending])
+    }
+
+    pub(super) fn mark_emitted(&mut self) {
+        self.pending_emitted = self.pending;
     }
 
     pub(super) fn pause_ended(&self) -> bool {
@@ -95,12 +114,14 @@ impl VadEndpoint {
 
     pub(super) fn finish(&mut self) {
         self.active = false;
+        self.last_frame_speech = false;
         self.silent_samples = 0;
     }
 
     pub(super) fn reset(&mut self) {
         self.finish();
         self.pending = 0;
+        self.pending_emitted = 0;
         self.detector.reset();
     }
 }

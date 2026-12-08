@@ -838,3 +838,161 @@ fn local_asr_drain_accepts_a_late_flush_after_idle_and_reads_until_disconnect() 
     assert_eq!(segment.end_time, Duration::from_secs(8));
     assert!(next_local_asr_segment(&rx, || panic!("sender is closed")).is_none());
 }
+
+#[test]
+fn vad_one_second_cap_leaves_room_for_speech_after_preroll() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..40 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    for i in 40..54 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    let segment = acc
+        .feed(&chunk("mic", 512, 0.1, Some(54 * 32)))
+        .expect("cap reached after speech");
+    assert_eq!(segment.start_time, Duration::from_millis(780));
+    assert_eq!(segment.end_time, Duration::from_millis(1760));
+    assert_eq!(segment.num_frames, 8000 + 15 * 512);
+    assert!(segment.audio[..8000].iter().all(|&s| s == 0.0));
+    assert!(segment.audio[8000..].iter().all(|&s| s == 0.1));
+}
+
+#[test]
+fn vad_cap_during_pause_does_not_emit_an_overlap_only_segment() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..23 {
+        assert!(acc.feed(&chunk("mic", 512, 0.6, Some(i * 32))).is_none());
+    }
+    for i in 23..30 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    let cap = acc.feed(&chunk("mic", 512, 0.0, Some(960))).expect("cap");
+    assert_eq!(cap.end_time, Duration::from_millis(992));
+    for i in 31..45 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn vad_cap_during_pause_preserves_quiet_continuation_without_overlap() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..23 {
+        assert!(acc.feed(&chunk("mic", 512, 0.6, Some(i * 32))).is_none());
+    }
+    for i in 23..30 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    let cap = acc.feed(&chunk("mic", 512, 0.0, Some(960))).expect("cap");
+    assert!(acc.feed(&chunk("mic", 512, 0.4, Some(992))).is_none());
+    let next = acc.flush().expect("quiet continuation after cap");
+    assert_eq!(next.start_time, cap.end_time);
+    assert_eq!(next.end_time, Duration::from_millis(1024));
+    assert_eq!(next.audio, vec![0.4; 512]);
+}
+
+#[test]
+fn vad_speech_cap_followed_by_silence_does_not_emit_retained_overlap() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..30 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    assert_eq!(
+        acc.feed(&chunk("mic", 512, 0.1, Some(960)))
+            .expect("cap")
+            .num_frames,
+        31 * 512
+    );
+    for i in 31..41 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn vad_gap_flushes_the_old_utterance_and_resets_onset() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    assert!(acc.feed(&chunk("mic", 512, 0.6, Some(1000))).is_none());
+    let old = acc
+        .feed(&chunk("mic", 512, 0.4, Some(2000)))
+        .expect("gap ends old utterance");
+    assert_eq!(old.start_time, Duration::from_millis(1000));
+    assert_eq!(old.end_time, Duration::from_millis(1032));
+    assert_eq!(old.audio, vec![0.6; 512]);
+    assert!(old.capture_gaps.is_empty());
+    assert!(
+        acc.flush().is_none(),
+        "quiet frame cannot trigger after reset"
+    );
+}
+
+#[test]
+fn vad_energetic_short_remainder_flushes_but_silent_remainder_does_not() {
+    for value in [0.0, 0.1] {
+        let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 15);
+        let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+        assert!(acc.feed(&chunk("mic", 256, value, Some(1000))).is_none());
+        let tail = acc.flush();
+        if value == 0.0 {
+            assert!(tail.is_none());
+        } else {
+            let tail = tail.expect("unclassified energetic PCM");
+            assert_eq!(tail.start_time, Duration::from_millis(1000));
+            assert_eq!(tail.end_time, Duration::from_millis(1016));
+            assert_eq!(tail.audio, vec![value; 256]);
+        }
+    }
+}
+
+#[test]
+fn vad_incomplete_frame_never_crosses_capture_discontinuity() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    assert!(acc.feed(&chunk("mic", 256, 0.1, Some(1000))).is_none());
+    let mut reset = chunk("mic", 256, 0.0, Some(10));
+    reset.metadata.clock_generation = 1;
+    let old = acc.feed(&reset).expect("energetic old remainder");
+    assert_eq!(old.audio, vec![0.1; 256]);
+    assert_eq!(old.end_time, Duration::from_millis(1016));
+    assert!(acc.feed(&chunk("mic", 256, 0.0, Some(26))).is_none());
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn vad_remainder_in_emitted_cap_is_not_flushed_twice() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..30 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    // 15,360 + 256 leaves insufficient space for another full frame.
+    let cap = acc.feed(&chunk("mic", 256, 0.1, Some(960))).expect("cap");
+    assert_eq!(cap.num_frames, 15616);
+    assert!(acc.flush().is_none());
+}
+
+#[test]
+fn vad_confirmed_pause_discards_old_cap_overlap_before_new_onset() {
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 1);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    for i in 0..30 {
+        assert!(acc.feed(&chunk("mic", 512, 0.1, Some(i * 32))).is_none());
+    }
+    let cap = acc.feed(&chunk("mic", 512, 0.1, Some(960))).expect("cap");
+    for i in 31..41 {
+        assert!(acc.feed(&chunk("mic", 512, 0.0, Some(i * 32))).is_none());
+    }
+    assert!(acc.feed(&chunk("mic", 512, 0.2, Some(1312))).is_none());
+    let next = acc.flush().expect("new utterance");
+    assert_eq!(next.start_time, cap.end_time);
+    assert_eq!(next.end_time, Duration::from_millis(1344));
+    assert_eq!(next.num_frames, 11 * 512);
+    assert!(next.audio[..10 * 512].iter().all(|&s| s == 0.0));
+    assert!(next.audio[10 * 512..].iter().all(|&s| s == 0.2));
+}
