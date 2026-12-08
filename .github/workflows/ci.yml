@@ -1300,7 +1300,7 @@ jobs:
         shell: pwsh
         working-directory: audio-graph/src-tauri
         run: |
-          $target = Join-Path $env:RUNNER_TEMP 'vk'
+          $target = Join-Path ([IO.Path]::GetPathRoot($PWD.Path)) 'vk'
           "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
           "cache_path=$([IO.Path]::GetRelativePath($PWD.Path, $target))" >> $env:GITHUB_OUTPUT
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
