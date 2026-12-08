@@ -169,7 +169,7 @@ impl ShadowWork {
         // Return the reserved engine to the caller, so a cancelled caller
         // releases it even when the process still owns the worker's join.
         let (send, ready) = tokio::sync::oneshot::channel();
-        let admission = tokio::task::spawn_blocking(move || {
+        let admission = crate::worker_group::OwnedTask::spawn_blocking(move || {
             if send.is_closed() {
                 return;
             }
@@ -182,20 +182,18 @@ impl ShadowWork {
                 &heuristics,
             ));
         });
-        crate::worker_group::OwnedTask::new(admission)
-            .await
-            .expect("shadow decision admission");
+        admission.await.expect("shadow decision admission");
         let prepared = match ready.await.expect("shadow decision admission result") {
             Ok(prepared) => prepared,
             Err(records) => return records,
         };
         let response = prepared.engine.system_one(&evaluation.request).await;
-        crate::worker_group::OwnedTask::new(tokio::task::spawn_blocking(move || {
+        crate::worker_group::OwnedTask::spawn_blocking(move || {
             let _engine = prepared.engine;
             prepared
                 .attempt
                 .finish(&evaluation.request, &evaluation.context(), response)
-        }))
+        })
         .await
         .expect("shadow decision receipt")
     }

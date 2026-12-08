@@ -9,8 +9,7 @@ use std::{
 };
 use tokio::{runtime::Handle, sync::Semaphore};
 
-// The original join handle, including a provider's typed return value, stays
-// owned if its request is cancelled. Poll only completed tasks during reaping.
+// Poll only completed tasks during reaping.
 trait JoinableTask: Send {
     fn finished(&self) -> bool;
     fn join(self: Box<Self>) -> bool;
@@ -27,12 +26,34 @@ impl<T: Send> JoinableTask for tokio::task::JoinHandle<T> {
 }
 
 /// A caller can await the result or release the request while its worker is
-/// still finishing. In the latter case the application takes over the join.
-pub(crate) struct OwnedTask<T: Send + 'static>(Option<tokio::task::JoinHandle<T>>);
+/// still finishing. The application takes over the original worker's join,
+/// while dropping the receiver releases its result (including native claims).
+pub(crate) struct OwnedTask<T> {
+    worker: Option<tokio::task::JoinHandle<()>>,
+    result: tokio::sync::oneshot::Receiver<T>,
+}
 
 impl<T: Send + 'static> OwnedTask<T> {
-    pub(crate) fn new(task: tokio::task::JoinHandle<T>) -> Self {
-        Self(Some(task))
+    pub(crate) fn spawn(work: impl Future<Output = T> + Send + 'static) -> Self {
+        let (send, result) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _ = send.send(work.await);
+        });
+        Self {
+            worker: Some(worker),
+            result,
+        }
+    }
+
+    pub(crate) fn spawn_blocking(work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (send, result) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = send.send(work());
+        });
+        Self {
+            worker: Some(worker),
+            result,
+        }
     }
 }
 
@@ -43,18 +64,17 @@ impl<T: Send + 'static> Future for OwnedTask<T> {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let handle = self.0.as_mut().expect("completed task polled twice");
-        let result = std::pin::Pin::new(handle).poll(cx);
-        if result.is_ready() {
-            self.0.take();
-        }
-        result
+        let handle = self.worker.as_mut().expect("completed task polled twice");
+        let joined = std::task::ready!(std::pin::Pin::new(handle).poll(cx));
+        self.worker.take();
+        // A successful join means the worker sent its value before returning.
+        std::task::Poll::Ready(joined.map(|()| self.result.try_recv().expect("worker sent result")))
     }
 }
 
-impl<T: Send + 'static> Drop for OwnedTask<T> {
+impl<T> Drop for OwnedTask<T> {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.worker.take() {
             process_workers().retain_task(handle);
         }
     }
@@ -569,6 +589,18 @@ pub(crate) fn finalization_workers() -> &'static SessionWorkerGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owned_task_delivers_value_or_original_join_error() {
+        assert_eq!(OwnedTask::spawn(async { 17 }).await.unwrap(), 17);
+        let panic = OwnedTask::spawn_blocking(|| panic!("load failed"))
+            .await
+            .unwrap_err();
+        assert!(panic.is_panic());
+        let task = OwnedTask::spawn(std::future::pending::<()>());
+        task.worker.as_ref().unwrap().abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 
     #[tokio::test]
     async fn draining_receiver_can_submit_its_final_batch_before_generation_seals() {
