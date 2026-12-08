@@ -4,6 +4,7 @@ use crate::{
     events,
     persistence::FileMemoryRepository,
     settings::{DecisionRouteSettings, PrivacyMode},
+    worker_group::OwnedTask,
 };
 use audio_graph_decision_contract::{DecisionRequest, DecisionState, OrderedMap, Question};
 use std::{
@@ -117,6 +118,22 @@ impl ShadowEvaluation {
             engines: &self.work.runtime.engines,
         }
     }
+
+    async fn dispatch(self: Arc<Self>, prepared: route::PreparedDecision) -> Vec<DecisionRecord> {
+        let starting = self.clone();
+        let start = OwnedTask::spawn_blocking(move || prepared.start(&starting.context()));
+        let (engine, attempt) = match start.await.expect("shadow decision start") {
+            Ok(started) => started,
+            Err(records) => return records,
+        };
+        let response = engine.system_one(&self.request).await;
+        OwnedTask::spawn_blocking(move || {
+            let _engine = engine;
+            attempt.finish(&self.request, &self.context(), response)
+        })
+        .await
+        .expect("shadow decision receipt")
+    }
 }
 
 impl ShadowWork {
@@ -165,37 +182,23 @@ impl ShadowWork {
             request,
             repository: FileMemoryRepository::user_data(),
         });
-        let preparing = evaluation.clone();
-        // Return the reserved engine to the caller, so a cancelled caller
-        // releases it even when the process still owns the worker's join.
-        let (send, ready) = tokio::sync::oneshot::channel();
-        let admission = crate::worker_group::OwnedTask::spawn_blocking(move || {
-            if send.is_closed() {
-                return;
-            }
+        let preparing = Arc::downgrade(&evaluation);
+        let admission = OwnedTask::spawn_blocking(move || {
+            // Cancellation before the pool picks up the job skips acquisition.
+            let preparing = preparing.upgrade().ok_or_else(Vec::new)?;
             let context = preparing.context();
             let selected = route::select_shadow_route(context.settings, context.models_dir);
-            let _ = send.send(route::prepare_dispatch(
-                selected,
-                &preparing.request,
-                &context,
-                &heuristics,
-            ));
+            route::prepare_dispatch(selected, &preparing.request, &context, &heuristics)
         });
-        admission.await.expect("shadow decision admission");
-        let prepared = match ready.await.expect("shadow decision admission result") {
+        let prepared = match admission.await.expect("shadow decision admission") {
             Ok(prepared) => prepared,
             Err(records) => return records,
         };
-        let response = prepared.engine.system_one(&evaluation.request).await;
-        crate::worker_group::OwnedTask::spawn_blocking(move || {
-            let _engine = prepared.engine;
-            prepared
-                .attempt
-                .finish(&evaluation.request, &evaluation.context(), response)
-        })
-        .await
-        .expect("shadow decision receipt")
+        // Once the caller accepts admission, the same worker owns the start,
+        // provider call and terminal receipt, even if the caller disappears.
+        OwnedTask::spawn(evaluation.dispatch(prepared))
+            .await
+            .expect("shadow decision dispatch")
     }
 }
 
@@ -298,3 +301,6 @@ impl audio_graph_decision_contract::DecisionEngine for DisagreeingEngine {
         })
     }
 }
+
+#[cfg(test)]
+mod lifetime_regression;

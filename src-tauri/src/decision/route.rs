@@ -1044,8 +1044,8 @@ fn movement(
 }
 
 pub(super) struct PreparedDecision {
-    pub(super) engine: Arc<dyn DecisionEngine>,
-    pub(super) attempt: DecisionAttempt,
+    engine: Arc<dyn DecisionEngine>,
+    attempt: DecisionAttempt,
 }
 
 pub(super) struct DecisionAttempt {
@@ -1063,18 +1063,16 @@ pub async fn dispatch(
     context: &DispatchContext<'_>,
     heuristics: &[(&str, &str)],
 ) -> Vec<DecisionRecord> {
-    match prepare_dispatch(id, request, context, heuristics) {
-        Ok(prepared) => {
-            prepared
-                .attempt
-                .finish(request, context, prepared.engine.system_one(request).await)
-        }
+    match prepare_dispatch(id, request, context, heuristics)
+        .and_then(|prepared| prepared.start(context))
+    {
+        Ok((engine, attempt)) => attempt.finish(request, context, engine.system_one(request).await),
         Err(records) => records,
     }
 }
 
-/// Includes client/model acquisition and the durable start receipt. Only
-/// a successfully admitted attempt can reach the asynchronous provider.
+/// Includes policy checks and client/model acquisition. An abandoned
+/// admission has not called the provider or written a transfer start.
 pub(super) fn prepare_dispatch(
     id: Option<&str>,
     request: &DecisionRequest,
@@ -1128,7 +1126,7 @@ pub(super) fn prepare_dispatch(
     match engine {
         Ok(engine) => {
             let attempt =
-                start_authorized(&authorized, engine.as_ref(), request, context, records)?;
+                prepare_authorized(&authorized, engine.as_ref(), request, context, records)?;
             Ok(PreparedDecision { engine, attempt })
         }
         Err(error) => {
@@ -1167,7 +1165,7 @@ fn route_preflight(route: &DecisionRoute, request: &DecisionRequest) -> Result<(
     let _ = (route, request);
     Ok(())
 }
-fn start_authorized(
+fn prepare_authorized(
     authorized: &AuthorizedDecisionRoute,
     engine: &dyn DecisionEngine,
     request: &DecisionRequest,
@@ -1196,18 +1194,6 @@ fn start_authorized(
         }
         return Err(records);
     }
-    if records.first().is_none_or(|record| {
-        movement(
-            context,
-            record,
-            persistence::DataMovementEventType::ProviderCallStarted,
-            true,
-        )
-        .is_err()
-    }) {
-        fail(&mut records, "ledger_unavailable", start);
-        return Err(records);
-    }
     Ok(DecisionAttempt {
         route,
         records,
@@ -1215,7 +1201,32 @@ fn start_authorized(
     })
 }
 
+impl PreparedDecision {
+    pub(super) fn start(
+        self,
+        context: &DispatchContext<'_>,
+    ) -> Result<(Arc<dyn DecisionEngine>, DecisionAttempt), Vec<DecisionRecord>> {
+        Ok((self.engine, self.attempt.start(context)?))
+    }
+}
+
 impl DecisionAttempt {
+    fn start(mut self, context: &DispatchContext<'_>) -> Result<Self, Vec<DecisionRecord>> {
+        if self.records.first().is_none_or(|record| {
+            movement(
+                context,
+                record,
+                persistence::DataMovementEventType::ProviderCallStarted,
+                true,
+            )
+            .is_err()
+        }) {
+            fail(&mut self.records, "ledger_unavailable", self.start);
+            return Err(self.records);
+        }
+        Ok(self)
+    }
+
     pub(super) fn finish(
         self,
         request: &DecisionRequest,
@@ -1470,7 +1481,9 @@ pub(crate) async fn dispatch_fixture(
         fail(&mut records, code, Instant::now());
         return records;
     }
-    match start_authorized(&authorized, engine, request, context, records) {
+    match prepare_authorized(&authorized, engine, request, context, records)
+        .and_then(|attempt| attempt.start(context))
+    {
         Ok(attempt) => attempt.finish(request, context, engine.system_one(request).await),
         Err(records) => records,
     }
