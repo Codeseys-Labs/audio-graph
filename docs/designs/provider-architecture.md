@@ -134,9 +134,11 @@ the current bearer key to its request and follows redirects only within its
 initial origin. Downloads can follow CDN redirects and verify the streamed bytes against
 the model manifest. Each acquisition captures the proxy environment and native
 settings used by the locked system matcher. The same capture identifies the
-pool and selects the HTTP or HTTPS proxy or bypass route for each destination,
-including redirects. A proxy can require its own authentication independently
-of the bearer key attached to an ASR request. In hyper-util 0.1.20, uppercase
+pool and selects the HTTP or HTTPS proxy or bypass route for each destination.
+For each redirect the backend builds a fresh request on the acquired client.
+Reqwest applies proxy authentication for that destination, including on a CONNECT
+tunnel. Bypassed origins receive no proxy credentials. The ASR bearer key is
+separate and stays within the upload's initial origin. In hyper-util 0.1.20, uppercase
 environment names take precedence over lowercase names. Windows Internet
 Settings can fill empty route and bypass values, and macOS SystemConfiguration
 can fill empty HTTP and HTTPS routes. The presence of `REQUEST_METHOD` disables
