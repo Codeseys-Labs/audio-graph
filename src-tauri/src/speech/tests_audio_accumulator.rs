@@ -933,19 +933,107 @@ fn vad_gap_flushes_the_old_utterance_and_resets_onset() {
 }
 
 #[test]
-fn vad_energetic_short_remainder_flushes_but_silent_remainder_does_not() {
-    for value in [0.0, 0.1] {
-        let endpoint = vad_endpoint::VadEndpoint::new(Box::new(EnergyDetector), 300, 15);
+fn vad_short_remainder_flushes_only_after_detector_acceptance() {
+    for value in [0.0, 0.05, 0.49, 0.6] {
+        let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 15);
         let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
-        assert!(acc.feed(&chunk("mic", 256, value, Some(1000))).is_none());
+        for i in 0..40 {
+            assert!(acc.feed(&chunk("mic", 512, 0.05, Some(i * 32))).is_none());
+        }
+        assert!(acc.feed(&chunk("mic", 256, value, Some(1280))).is_none());
         let tail = acc.flush();
-        if value == 0.0 {
-            assert!(tail.is_none());
+        if value < 0.5 {
+            assert!(
+                tail.is_none(),
+                "noise or unconfirmed onset must not reach ASR"
+            );
         } else {
-            let tail = tail.expect("unclassified energetic PCM");
-            assert_eq!(tail.start_time, Duration::from_millis(1000));
-            assert_eq!(tail.end_time, Duration::from_millis(1016));
-            assert_eq!(tail.audio, vec![value; 256]);
+            let tail = tail.expect("detected speech in a partial frame");
+            assert_eq!(tail.start_time, Duration::from_millis(296));
+            assert_eq!(tail.end_time, Duration::from_millis(1296));
+            assert_eq!(tail.audio.len(), 16_000);
+            assert!(tail.audio[..16_000 - 256].iter().all(|&s| s == 0.05));
+            assert_eq!(&tail.audio[16_000 - 256..], &[value; 256]);
+        }
+    }
+}
+
+#[test]
+fn vad_noise_remainder_is_not_flushed_at_capture_boundary() {
+    for reset in [false, true] {
+        let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 15);
+        let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+        assert!(acc.feed(&chunk("mic", 512, 0.05, Some(1000))).is_none());
+        assert!(acc.feed(&chunk("mic", 256, 0.05, Some(1032))).is_none());
+        let mut next = chunk("mic", 512, 0.6, Some(2000));
+        if reset {
+            next.metadata.clock_generation = 1;
+        }
+        assert!(acc.feed(&next).is_none());
+        let tail = acc.flush().expect("new utterance");
+        assert_eq!(tail.audio, vec![0.6; 512]);
+        assert_eq!(tail.start_time, Duration::from_millis(2000));
+        assert_eq!(tail.end_time, Duration::from_millis(2032));
+    }
+}
+
+#[test]
+fn vad_pending_inference_failure_preserves_pcm_in_fixed_window_fallback() {
+    struct FailedDetector;
+    impl audio_graph_local_compute::vad::SpeechDetector for FailedDetector {
+        fn probability(&mut self, _: &[f32; 512]) -> Result<f32, String> {
+            Err("detector failed".into())
+        }
+        fn reset(&mut self) {}
+    }
+    let endpoint = vad_endpoint::VadEndpoint::new(Box::new(FailedDetector), 300, 15);
+    let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+    assert!(acc.feed(&chunk("mic", 256, 0.1, Some(1000))).is_none());
+    assert_eq!(acc.flush().unwrap().audio, vec![0.1; 256]);
+}
+
+#[test]
+fn vad_post_cap_partial_frames_require_fresh_speech() {
+    for fresh_samples in [128, 256] {
+        for probability in [0.05, 0.4] {
+            let endpoint = vad_endpoint::VadEndpoint::new(Box::new(ScriptedProbability), 300, 1);
+            let mut acc = AudioAccumulator::with_endpoint(Some(endpoint));
+            for i in 0..30 {
+                assert!(acc.feed(&chunk("mic", 512, 0.6, Some(i * 32))).is_none());
+            }
+            let cap = acc.feed(&chunk("mic", 256, 0.6, Some(960))).expect("cap");
+            assert!(
+                acc.feed(&chunk("mic", fresh_samples, probability, Some(976)))
+                    .is_none()
+            );
+            let tail = acc.flush();
+            if probability < 0.35 {
+                assert!(
+                    tail.is_none(),
+                    "already emitted speech cannot trigger a noise-only tail"
+                );
+            } else {
+                let tail = tail.expect("detected continuation");
+                let retained = if fresh_samples == 128 {
+                    OVERLAP_FRAMES - fresh_samples
+                } else {
+                    OVERLAP_FRAMES
+                };
+                assert_eq!(tail.num_frames, retained + fresh_samples);
+                assert_eq!(
+                    &tail.audio[..retained],
+                    &cap.audio[cap.num_frames - retained..]
+                );
+                assert!(tail.audio[retained..].iter().all(|&s| s == probability));
+                assert_eq!(
+                    tail.start_time,
+                    cap.end_time - Duration::from_secs_f64(retained as f64 / 16_000.0)
+                );
+                assert_eq!(
+                    tail.end_time,
+                    cap.end_time + Duration::from_secs_f64(fresh_samples as f64 / 16_000.0)
+                );
+            }
         }
     }
 }

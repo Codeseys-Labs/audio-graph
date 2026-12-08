@@ -63,24 +63,37 @@ impl WindowVad {
             return false;
         }
         if let Some(detector) = &mut self.detector {
-            detector.reset();
-            let mut frames = window.chunks_exact(FRAME_SAMPLES);
-            for (index, frame) in (&mut frames).enumerate() {
-                match detector.speech(frame.try_into().unwrap(), false) {
-                    Ok(true) if (index + 1) * FRAME_SAMPLES > fresh_start => return true,
-                    Ok(_) => continue,
-                    Err(error) => {
-                        log::warn!(
-                            "Diarization: Silero failed; using energy-only silence gate: {error}"
-                        );
-                        self.detector = None;
-                        return true; // fresh audio passed the energy gate
+            let classified = (|| {
+                detector.reset();
+                // Align frames to the fresh hop. History supplies context but
+                // a straddling frame cannot attest that its fresh suffix spoke.
+                let mut frames = window[fresh_start % FRAME_SAMPLES..].chunks_exact(FRAME_SAMPLES);
+                let context_frames = fresh_start / FRAME_SAMPLES;
+                let mut active = false;
+                for (index, frame) in (&mut frames).enumerate() {
+                    active = detector.speech(frame.try_into().unwrap(), active)?;
+                    if active && index >= context_frames {
+                        return Ok(true);
                     }
                 }
+                let remainder = frames.remainder();
+                if !has_energy(remainder) {
+                    return Ok(false);
+                }
+                let mut padded = [0.0; FRAME_SAMPLES];
+                padded[..remainder.len()].copy_from_slice(remainder);
+                detector.speech(&padded, active)
+            })();
+            match classified {
+                Ok(speech) => speech,
+                Err(error) => {
+                    log::warn!(
+                        "Diarization: Silero failed; using energy-only silence gate: {error}"
+                    );
+                    self.detector = None;
+                    true // fresh audio passed the energy gate
+                }
             }
-            // Never discard energetic incomplete frames.
-            let remainder_start = window.len() - frames.remainder().len();
-            has_energy(&window[remainder_start.max(fresh_start)..])
         } else {
             true
         }
@@ -211,6 +224,50 @@ mod tests {
         window[FRAME_SAMPLES..].fill(0.05);
         assert_eq!(gate.run_if_speech(&window, 0, || 42), None);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn fresh_quiet_continuation_uses_the_context_speech_threshold() {
+        let (mut gate, _) = scripted(vec![Ok(0.9), Ok(0.4)]);
+        assert_eq!(
+            gate.run_if_speech(&[0.1; FRAME_SAMPLES], 0, || 42),
+            Some(42)
+        );
+        assert_eq!(
+            gate.run_if_speech(&[0.1; 2 * FRAME_SAMPLES], 0, || 42),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn a_frame_straddling_the_fresh_boundary_cannot_reuse_old_speech() {
+        struct FirstSampleProbability;
+        impl SpeechDetector for FirstSampleProbability {
+            fn probability(&mut self, frame: &[f32; FRAME_SAMPLES]) -> Result<f32, String> {
+                Ok(frame[0])
+            }
+            fn reset(&mut self) {}
+        }
+        let mut gate = WindowVad {
+            detector: Some(Box::new(FirstSampleProbability)),
+            last_gated_end: 0,
+        };
+        let mut window = vec![0.9; FRAME_SAMPLES + 128];
+        assert_eq!(gate.run_if_speech(&window, 0, || 42), Some(42));
+        window.extend([0.1; FRAME_SAMPLES]);
+        assert_eq!(gate.run_if_speech(&window, 0, || 42), None);
+    }
+
+    #[test]
+    fn partial_fresh_frame_requires_detector_acceptance() {
+        for probability in [0.1, 0.6] {
+            let (mut gate, calls) = scripted(vec![Ok(probability)]);
+            assert_eq!(
+                gate.run_if_speech(&[0.1; 128], 0, || 42),
+                (probability >= 0.5).then_some(42)
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

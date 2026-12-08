@@ -6196,12 +6196,21 @@ impl AudioAccumulator {
         generation_changed || boundary_reset || timestamp_regressed
     }
 
-    fn should_flush(&self) -> bool {
-        self.has_unemitted_audio
-            || self
-                .endpoint
-                .as_ref()
-                .is_some_and(|vad| vad.pending_speech_possible())
+    fn should_flush(&mut self) -> bool {
+        if self.has_unemitted_audio {
+            return true;
+        }
+        let Some(endpoint) = &mut self.endpoint else {
+            return false;
+        };
+        match endpoint.pending_speech() {
+            Ok(speech) => speech,
+            Err(error) => {
+                log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
+                self.endpoint = None;
+                true
+            }
+        }
     }
 
     fn reset_clock_window(&mut self) {

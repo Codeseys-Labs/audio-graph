@@ -75,9 +75,9 @@ impl VadEndpoint {
             self.pending += count;
             samples = &samples[count..];
             if self.pending == FRAME_SAMPLES {
+                self.last_frame_speech = self.pending_speech()?;
                 self.pending = 0;
                 self.pending_emitted = 0;
-                self.last_frame_speech = self.detector.speech(&self.frame, self.active)?;
                 if self.last_frame_speech {
                     speech = true;
                     self.active = true;
@@ -94,10 +94,19 @@ impl VadEndpoint {
         self.last_frame_speech
     }
 
-    /// A source may close before completing a frame. Preserve energetic
-    /// remainder audio rather than silently dropping an unclassified onset.
-    pub(super) fn pending_speech_possible(&self) -> bool {
-        audio_graph_local_compute::vad::has_energy(&self.frame[self.pending_emitted..self.pending])
+    /// Classify only PCM that has not already been emitted. A partial frame
+    /// at a cap or capture boundary is padded for inference, not for ASR.
+    pub(super) fn pending_speech(&mut self) -> Result<bool, String> {
+        if self.pending == self.pending_emitted {
+            return Ok(false);
+        }
+        if self.pending == FRAME_SAMPLES && self.pending_emitted == 0 {
+            return self.detector.speech(&self.frame, self.active);
+        }
+        let fresh = &self.frame[self.pending_emitted..self.pending];
+        let mut padded = [0.0; FRAME_SAMPLES];
+        padded[..fresh.len()].copy_from_slice(fresh);
+        self.detector.speech(&padded, self.active)
     }
 
     pub(super) fn mark_emitted(&mut self) {
