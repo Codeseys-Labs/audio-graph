@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       run_all_gates:
-        description: Run all required PR/push gates (lints, frontend, kit, audit, 3-OS Rust + cloud smoke)
+        description: Run all required PR/push gates (lints, frontend, kit, audit, 3-OS Rust, cloud and Tier-1 compile)
         type: boolean
         default: true
       run_default_tauri_smoke:
@@ -351,7 +351,7 @@ jobs:
           # by Vite), Rust files imported directly by Vitest via `?raw`, and the
           # contract crates generating `src/generated/*`.
           frontend_re='^(src/|e2e/|public/|index\.html$|package\.json$|bun\.lock$|tsconfig.*\.json$|[^/]+\.ts$|vite\.config\.|vitest\.config\.|biome\.json$|postcss\.config\.|tailwind\.config\.|scripts/(check|generate)-.*\.mjs$|src-tauri/src/(settings|credentials)/mod\.rs$|src-tauri/crates/(ipc-contract|provider-registry)/)'
-          rust_re='^(src-tauri/|\.cargo/config\.toml$|scripts/(check-zbus6-features|check-credential-error-types|real-folder-fingerprint)\.py$)'
+          rust_re='^(src-tauri/|\.cargo/config\.toml$|scripts/(check-zbus6-features|check-credential-error-types|real-folder-fingerprint|check-tier1-features)\.py$|scripts/setup-tier1-vulkan\.sh$)'
           audit_re='^(src-tauri/(Cargo\.(toml|lock)|\.cargo/audit\.toml|crates/[^/]+/Cargo\.toml$|vendor/)|scripts/audit-vendored-lock\.py$)'
           # Kit tests read only 4 frontend files plus Rust backend sources and
           # the runtime diagnostic contract crate (#740).
@@ -453,7 +453,10 @@ jobs:
                     run_kit="false"
                     deduped_jobs+=("real-session-kit")
                   fi
+                  # The same tree's successful required gate also proves the
+                  # Tier-1 matrix selected alongside these cross-OS jobs.
                   if [ "$run_rust" = "true" ] && [ "$cargo_manifest_changed" -eq 0 ] \
+                     && job_passed "CI required" \
                      && job_passed "Lints (fmt + clippy)" \
                      && job_passed "Rust (Linux)" \
                      && job_passed "Rust (macOS)" \
@@ -902,7 +905,8 @@ jobs:
           workspaces: audio-graph/src-tauri
           key: ${{ matrix.os == 'linux' && 'release-tests' || '' }}
 
-      - name: Install Linux system dependencies
+      - &linux_native_deps
+        name: Install Linux system dependencies
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
@@ -911,11 +915,13 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev cmake clang libclang-dev pkg-config xvfb
 
-      - name: Install macOS system dependencies
+      - &macos_native_deps
+        name: Install macOS system dependencies
         if: matrix.os == 'macos'
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - &windows_msvc
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -1040,7 +1046,8 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.os == 'windows'
 
-      - name: Probe / install Windows system dependencies
+      - &windows_native_deps
+        name: Probe / install Windows system dependencies
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
@@ -1248,6 +1255,80 @@ jobs:
         env:
           AUDIOGRAPH_EMBED_WINDOWS_TEST_MANIFEST: ${{ matrix.os == 'windows' && '1' || '' }}
         run: cargo test --locked -p audio-graph-local-compute --features embed-onnx --lib embed::tests -- --ignored --test-threads=1
+
+  # Tier 1 checks the selected application and native backend builds. Model
+  # execution, GPU dispatch, performance and parity require hardware evidence.
+  rust-tier1-compile:
+    name: Tier-1 compile (${{ matrix.features }}, ${{ matrix.os }})
+    needs: [preflight, lints]
+    if: needs.preflight.outputs.run_rust_cross_os == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
+            features: cloud,decision-laya,decision-d3,decision-clef
+            requires: audio-graph-decision-engine/decision-laya audio-graph-decision-engine/decision-d3 audio-graph-decision-engine/decision-clef
+          - os: linux
+            runner: ${{ needs.preflight.outputs.linux_4vcpu_runner }}
+            features: local-ml,gpu-vulkan
+            requires: &ggml_vulkan whisper-rs-sys/vulkan llama-cpp-sys-2/vulkan
+          - os: windows
+            runner: ${{ needs.preflight.outputs.windows_runner }}
+            features: local-ml,gpu-vulkan
+            requires: *ggml_vulkan
+          - os: windows
+            runner: ${{ needs.preflight.outputs.windows_runner }}
+            features: cloud,decision-laya,gpu-directml
+            requires: audio-graph-decision-engine/decision-laya ort-sys/directml
+          - os: macos
+            runner: ${{ needs.preflight.outputs.macos_runner }}
+            features: local-ml,decision-d3,gpu-metal
+            requires: audio-graph-decision-engine/decision-d3 candle-core/metal whisper-rs-sys/metal llama-cpp-sys-2/metal
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: audio-graph
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      # The nested ggml shader-generator CMake probe exceeds MAX_PATH under the checkout.
+      - name: Shorten the Windows Vulkan target directory
+        if: matrix.os == 'windows' && matrix.features == 'local-ml,gpu-vulkan'
+        id: vulkan_target
+        shell: pwsh
+        working-directory: audio-graph/src-tauri
+        run: |
+          $target = Join-Path ([IO.Path]::GetPathRoot($PWD.Path)) 'vk'
+          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+          "cache_path=$([IO.Path]::GetRelativePath($PWD.Path, $target))" >> $env:GITHUB_OUTPUT
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: audio-graph/src-tauri -> ${{ steps.vulkan_target.outputs.cache_path || 'target' }}
+          key: tier1-${{ contains(matrix.features, 'gpu-vulkan') && hashFiles('audio-graph/scripts/setup-tier1-vulkan.sh') || 'decision' }}
+      - *linux_native_deps
+      - *macos_native_deps
+      - *windows_msvc
+      - *windows_native_deps
+
+      - name: Cache pinned Vulkan SDK download
+        if: matrix.features == 'local-ml,gpu-vulkan'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .vulkan-download
+          key: vulkan-sdk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('audio-graph/scripts/setup-tier1-vulkan.sh') }}
+      - name: Provision Vulkan headers, loader and shader compiler
+        if: matrix.features == 'local-ml,gpu-vulkan'
+        shell: bash
+        run: bash audio-graph/scripts/setup-tier1-vulkan.sh
+
+      - name: Verify native backend feature forwarding
+        working-directory: audio-graph/src-tauri
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} ../scripts/check-tier1-features.py "${{ matrix.os }}" "${{ matrix.features }}" ${{ matrix.requires }}
+      - name: Compile application profile
+        working-directory: audio-graph/src-tauri
+        run: cargo check --locked -p audio-graph --target host-tuple --no-default-features --features "${{ matrix.features }}"
 
   # ── Stage 2: Windows --debug CRT smoke (seed audio-graph-d47b) ─────
   # Runs nightly (flex), on manifest/ML/build pushes, or via manual dispatch.
@@ -1868,6 +1949,7 @@ jobs:
       - rust-macos
       - rust-windows
       - rust-optional-feature-smoke
+      - rust-tier1-compile
       - tauri-default-smoke
       - rust-windows-debug-crt-smoke
     # Keep the 4s aggregator off flex so scheduled runs finish promptly once
@@ -1888,6 +1970,7 @@ jobs:
           RUST_MACOS_RESULT: ${{ needs.rust-macos.result }}
           RUST_WINDOWS_RESULT: ${{ needs.rust-windows.result }}
           OPTIONAL_RESULT: ${{ needs.rust-optional-feature-smoke.result }}
+          TIER1_RESULT: ${{ needs.rust-tier1-compile.result }}
           DEFAULT_TAURI_RESULT: ${{ needs.tauri-default-smoke.result }}
           WINDOWS_CRT_RESULT: ${{ needs.rust-windows-debug-crt-smoke.result }}
           RUN_FRONTEND: ${{ needs.preflight.outputs.run_frontend }}
@@ -1924,6 +2007,7 @@ jobs:
           require_if "rust-cloud-smoke"             "$RUN_RUST_CROSS_OS" "$RUST_CLOUD_RESULT"
           require_if "rust-macos"                   "$RUN_RUST_CROSS_OS" "$RUST_MACOS_RESULT"
           require_if "rust-windows"                 "$RUN_RUST_CROSS_OS" "$RUST_WINDOWS_RESULT"
+          require_if "rust-tier1-compile"           "$RUN_RUST_CROSS_OS" "$TIER1_RESULT"
           require_if "tauri-default-smoke"          "$RUN_DEFAULT_TAURI" "$DEFAULT_TAURI_RESULT"
           require_if "rust-windows-debug-crt-smoke" "$RUN_WINDOWS_CRT"   "$WINDOWS_CRT_RESULT"
 
