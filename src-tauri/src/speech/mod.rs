@@ -6138,6 +6138,7 @@ struct AudioAccumulator {
     segment_end: Duration,
     clock_generation: Option<u64>,
     has_unemitted_audio: bool,
+    overlap_samples: usize,
     /// Follows the source's capture clock through the chunks fed, with a
     /// diarization lane's own rules, so a gap or a restart is found exactly
     /// where the source's lane finds it.
@@ -6169,6 +6170,7 @@ impl AudioAccumulator {
             segment_end: Duration::ZERO,
             clock_generation: None,
             has_unemitted_audio: false,
+            overlap_samples: 0,
             clock: Default::default(),
             stretch: None,
             stretch_start: 0,
@@ -6194,11 +6196,29 @@ impl AudioAccumulator {
         generation_changed || boundary_reset || timestamp_regressed
     }
 
+    fn should_flush(&mut self) -> bool {
+        if self.has_unemitted_audio {
+            return true;
+        }
+        let Some(endpoint) = &mut self.endpoint else {
+            return false;
+        };
+        match endpoint.pending_speech() {
+            Ok(speech) => speech,
+            Err(error) => {
+                log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
+                self.endpoint = None;
+                true
+            }
+        }
+    }
+
     fn reset_clock_window(&mut self) {
         self.audio.clear();
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.overlap_samples = 0;
         self.stretch_start = 0;
         self.gaps.clear();
         self.last_timestamp = None;
@@ -6208,6 +6228,9 @@ impl AudioAccumulator {
     }
 
     fn take_without_overlap(&mut self) -> AccumulatedSegment {
+        if let Some(endpoint) = &mut self.endpoint {
+            endpoint.mark_emitted();
+        }
         let capacity = self
             .endpoint
             .as_ref()
@@ -6221,6 +6244,7 @@ impl AudioAccumulator {
         self.segment_start = None;
         self.segment_end = Duration::ZERO;
         self.has_unemitted_audio = false;
+        self.overlap_samples = 0;
         self.stretch_start = 0;
         AccumulatedSegment {
             source_id: self.source_id.clone(),
@@ -6242,8 +6266,25 @@ impl AudioAccumulator {
             // String, so materialize the chunk's Arc<str> id here (FA-4b).
             self.source_id = chunk.source_id.to_string();
         }
-        let first = if self.chunk_crosses_clock_boundary(chunk) {
-            if self.has_unemitted_audio {
+        let stretch = crate::diarization::bus::ClockStretch::of(chunk);
+        let advance = (!chunk.data.is_empty()).then(|| {
+            self.clock.advance(
+                chunk.timestamp,
+                stretch,
+                chunk.metadata.has_clock_change(),
+                chunk.data.len(),
+            )
+        });
+        let vad_discontinuity = self.endpoint.is_some()
+            && advance.is_some_and(|a| {
+                matches!(
+                    a.step,
+                    crate::diarization::bus::FeedStep::Gap { .. }
+                        | crate::diarization::bus::FeedStep::ClockReset
+                )
+            });
+        let first = if self.chunk_crosses_clock_boundary(chunk) || vad_discontinuity {
+            if self.should_flush() {
                 let segment = self.take_without_overlap();
                 self.reset_clock_window();
                 Some(segment)
@@ -6258,7 +6299,7 @@ impl AudioAccumulator {
         };
         self.clock_generation = Some(chunk.metadata.clock_generation);
 
-        if !chunk.data.is_empty() {
+        if let Some(advance) = advance {
             if self.segment_start.is_none() {
                 self.segment_start = chunk.timestamp;
             }
@@ -6271,13 +6312,7 @@ impl AudioAccumulator {
             // The chunk says which stretch of its source's clock it is on:
             // its producer named it, so this reader and the source's lane
             // agree whatever either one's queue dropped.
-            let stretch = crate::diarization::bus::ClockStretch::of(chunk);
-            let advance = self.clock.advance(
-                chunk.timestamp,
-                stretch,
-                chunk.metadata.has_clock_change(),
-                chunk.data.len(),
-            );
+            // `advance` was computed before flushing any VAD discontinuity.
             match advance.step {
                 // The audio already buffered and this chunk are apart on the
                 // capture clock by more than the samples between them.
@@ -6303,26 +6338,47 @@ impl AudioAccumulator {
                 self.stretch_start = self.audio.len();
             }
             self.audio.extend(chunk.data.iter().copied());
-            self.has_unemitted_audio = true;
+            if self.endpoint.is_none() {
+                self.has_unemitted_audio = true;
+            }
         }
 
         let second = if let Some(endpoint) = &mut self.endpoint {
-            if let Err(error) = endpoint.observe(&chunk.data) {
-                log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
-                self.endpoint = None;
-                (self.audio.len() >= TARGET_FRAMES).then(|| self.take())
-            } else if endpoint.pause_ended() {
-                endpoint.finish();
-                Some(self.take_without_overlap())
-            } else if endpoint.cap_reached(self.audio.len()) {
-                // A cap cut is not a pause: continue the triggered utterance
-                // and retain the same word context as fixed-window ASR.
-                Some(self.take())
-            } else if !endpoint.active() {
-                self.retain_preroll();
-                None
-            } else {
-                None
+            match endpoint.observe(&chunk.data) {
+                Err(error) => {
+                    log::warn!("Local ASR: VAD inference failed; using fixed windows: {error}");
+                    self.endpoint = None;
+                    self.has_unemitted_audio = true;
+                    (self.audio.len() >= TARGET_FRAMES).then(|| self.take())
+                }
+                Ok(speech) => {
+                    self.has_unemitted_audio |= speech;
+                    if endpoint.pause_ended() {
+                        endpoint.finish();
+                        if self.has_unemitted_audio {
+                            Some(self.take_without_overlap())
+                        } else {
+                            // A confirmed pause ends cap continuation. Keep
+                            // the new silence as preroll, not emitted speech.
+                            self.trim_prefix(self.overlap_samples);
+                            self.retain_preroll();
+                            None
+                        }
+                    } else if self.has_unemitted_audio && endpoint.cap_reached(self.audio.len()) {
+                        if endpoint.last_frame_speech() {
+                            Some(self.take())
+                        } else {
+                            // Keep the detector's continuation threshold but
+                            // don't duplicate speech across a cut in silence.
+                            Some(self.take_without_overlap())
+                        }
+                    } else if !self.has_unemitted_audio {
+                        self.retain_preroll();
+                        None
+                    } else {
+                        None
+                    }
+                }
             }
         } else if self.audio.len() >= TARGET_FRAMES {
             Some(self.take())
@@ -6335,9 +6391,14 @@ impl AudioAccumulator {
 
     fn retain_preroll(&mut self) {
         let capacity = self.endpoint.as_ref().unwrap().preroll_capacity();
-        let trim = self.audio.len().saturating_sub(capacity);
+        self.trim_prefix(self.audio.len().saturating_sub(capacity));
+        self.has_unemitted_audio = false;
+    }
+
+    fn trim_prefix(&mut self, trim: usize) {
         if trim > 0 {
             self.audio.drain(..trim);
+            self.overlap_samples = self.overlap_samples.saturating_sub(trim);
             let mut removed = trim as u64;
             self.gaps.retain_mut(|gap| {
                 if gap.at <= trim {
@@ -6353,13 +6414,15 @@ impl AudioAccumulator {
                 .segment_start
                 .map(|ts| ts + Duration::from_secs_f64(removed as f64 / 16_000.0));
         }
-        self.has_unemitted_audio = false;
     }
 
     /// Take the current accumulated audio as a segment, retaining the last
     /// `OVERLAP_FRAMES` samples for continuity with the next segment in the
     /// same clock generation.
     fn take(&mut self) -> AccumulatedSegment {
+        if let Some(endpoint) = &mut self.endpoint {
+            endpoint.mark_emitted();
+        }
         let capacity = self
             .endpoint
             .as_ref()
@@ -6375,6 +6438,7 @@ impl AudioAccumulator {
         let overlap_start = num_frames.saturating_sub(OVERLAP_FRAMES);
         self.audio
             .extend(full_audio[overlap_start..].iter().copied());
+        self.overlap_samples = num_frames - overlap_start;
         self.has_unemitted_audio = false;
         // A restart that falls inside the retained overlap is in the next
         // segment too.
@@ -6416,7 +6480,7 @@ impl AudioAccumulator {
 
     /// Flush any remaining audio as a final segment. Returns `None` if empty.
     fn flush(mut self) -> Option<AccumulatedSegment> {
-        if self.audio.is_empty() || (self.endpoint.is_some() && !self.has_unemitted_audio) {
+        if self.audio.is_empty() || (self.endpoint.is_some() && !self.should_flush()) {
             None
         } else if self.endpoint.is_some() {
             Some(self.take_without_overlap())

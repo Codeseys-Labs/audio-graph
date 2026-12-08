@@ -11,8 +11,10 @@ pub(super) struct VadEndpoint {
     max_samples: usize,
     silent_samples: usize,
     active: bool,
+    last_frame_speech: bool,
     frame: [f32; FRAME_SAMPLES],
     pending: usize,
+    pending_emitted: usize,
 }
 
 impl VadEndpoint {
@@ -25,8 +27,10 @@ impl VadEndpoint {
             max_samples,
             silent_samples: 0,
             active: false,
+            last_frame_speech: false,
             frame: [0.0; FRAME_SAMPLES],
             pending: 0,
+            pending_emitted: 0,
         }
     }
 
@@ -55,22 +59,27 @@ impl VadEndpoint {
     }
 
     pub(super) fn preroll_capacity(&self) -> usize {
-        PREROLL_SAMPLES.min(self.max_samples.saturating_sub(FRAME_SAMPLES))
+        PREROLL_SAMPLES.min(self.max_samples / 2)
     }
 
     pub(super) fn capacity(&self) -> usize {
         self.max_samples + FRAME_SAMPLES
     }
 
-    pub(super) fn observe(&mut self, mut samples: &[f32]) -> Result<(), String> {
+    /// Whether any full frame in this input contained speech.
+    pub(super) fn observe(&mut self, mut samples: &[f32]) -> Result<bool, String> {
+        let mut speech = false;
         while !samples.is_empty() {
             let count = samples.len().min(FRAME_SAMPLES - self.pending);
             self.frame[self.pending..self.pending + count].copy_from_slice(&samples[..count]);
             self.pending += count;
             samples = &samples[count..];
             if self.pending == FRAME_SAMPLES {
+                self.last_frame_speech = self.pending_speech()?;
                 self.pending = 0;
-                if self.detector.speech(&self.frame, self.active)? {
+                self.pending_emitted = 0;
+                if self.last_frame_speech {
+                    speech = true;
                     self.active = true;
                     self.silent_samples = 0;
                 } else if self.active {
@@ -78,11 +87,30 @@ impl VadEndpoint {
                 }
             }
         }
-        Ok(())
+        Ok(speech)
     }
 
-    pub(super) fn active(&self) -> bool {
-        self.active
+    pub(super) fn last_frame_speech(&self) -> bool {
+        self.last_frame_speech
+    }
+
+    /// Classify only PCM that has not already been emitted. A partial frame
+    /// at a cap or capture boundary is padded for inference, not for ASR.
+    pub(super) fn pending_speech(&mut self) -> Result<bool, String> {
+        if self.pending == self.pending_emitted {
+            return Ok(false);
+        }
+        if self.pending == FRAME_SAMPLES && self.pending_emitted == 0 {
+            return self.detector.speech(&self.frame, self.active);
+        }
+        let fresh = &self.frame[self.pending_emitted..self.pending];
+        let mut padded = [0.0; FRAME_SAMPLES];
+        padded[..fresh.len()].copy_from_slice(fresh);
+        self.detector.speech(&padded, self.active)
+    }
+
+    pub(super) fn mark_emitted(&mut self) {
+        self.pending_emitted = self.pending;
     }
 
     pub(super) fn pause_ended(&self) -> bool {
@@ -95,12 +123,14 @@ impl VadEndpoint {
 
     pub(super) fn finish(&mut self) {
         self.active = false;
+        self.last_frame_speech = false;
         self.silent_samples = 0;
     }
 
     pub(super) fn reset(&mut self) {
         self.finish();
         self.pending = 0;
+        self.pending_emitted = 0;
         self.detector.reset();
     }
 }

@@ -680,7 +680,7 @@ mod imp {
 
             let Some(result) = self
                 .vad
-                .run_if_speech(window, || self.diarizer.diarize(window))
+                .run_if_speech(window, window_start, || self.diarizer.diarize(window))
             else {
                 return Ok(Vec::new());
             };
