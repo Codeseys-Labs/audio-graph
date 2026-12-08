@@ -132,9 +132,16 @@ uploads, and model downloads. Requests to the same scheme, host, and port can
 reuse a connection. Each upload checks audio egress. A keyed upload attaches
 the current bearer key to its request and follows redirects only within its
 initial origin. Downloads can follow CDN redirects and verify the streamed bytes against
-the model manifest. The next upload or install checks the proxy environment and
-native proxy settings before borrowing its client. A change replaces the cached
-client for that policy. An in-flight transfer keeps its client and deadlines.
+the model manifest. Each acquisition captures the proxy environment and native
+settings used by the locked system matcher. The same capture identifies the
+pool and supplies its HTTP and HTTPS routes, proxy authorization and bypass
+rules, including for redirect destinations. In hyper-util 0.1.20, uppercase
+environment names take precedence over lowercase names. Windows Internet
+Settings can fill empty route and bypass values, and macOS SystemConfiguration
+can fill empty HTTP and HTTPS routes. The presence of `REQUEST_METHOD` disables
+both routes. If reqwest's explicit proxy URL
+cannot preserve a system route, that transfer uses an uncached system client.
+An in-flight transfer keeps its acquired client and deadlines.
 
 **Settings enum (implemented in `settings/mod.rs`):**
 ```rust

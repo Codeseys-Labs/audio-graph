@@ -9,6 +9,7 @@ pub(crate) struct Request {
     pub peer: SocketAddr,
     pub target: String,
     pub authorization: Option<String>,
+    pub proxy_authorization: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -40,6 +41,7 @@ impl Server {
                         }
                         let target = line.split_whitespace().nth(1).unwrap().to_owned();
                         let mut authorization = None;
+                        let mut proxy_authorization = None;
                         let mut len = 0;
                         loop {
                             line.clear();
@@ -52,6 +54,8 @@ impl Server {
                                 len = value.trim().parse().unwrap();
                             } else if name.eq_ignore_ascii_case("Authorization") {
                                 authorization = Some(value.trim().to_owned());
+                            } else if name.eq_ignore_ascii_case("Proxy-Authorization") {
+                                proxy_authorization = Some(value.trim().to_owned());
                             }
                         }
                         let mut body = vec![0; len];
@@ -60,6 +64,7 @@ impl Server {
                             peer,
                             target,
                             authorization,
+                            proxy_authorization,
                             body,
                         };
                         let bytes = reply(&request);

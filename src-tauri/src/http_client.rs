@@ -84,34 +84,30 @@ pub(crate) fn build(spec: ClientSpec) -> reqwest::Result<reqwest::Client> {
         ClientSpec::CloudAsrUpload { credentialed: true } => {
             static KEYED: pool::Slot = pool::Slot::new();
             KEYED.client(None, || {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                        // The first URL is the initial request of this chain.
-                        if attempt
-                            .previous()
-                            .first()
-                            .is_some_and(|initial| initial.origin() == attempt.url().origin())
-                        {
-                            reqwest::redirect::Policy::default().redirect(attempt)
-                        } else {
-                            attempt.stop()
-                        }
-                    }))
-                    .build()
+                reqwest::Client::builder().redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    // The first URL is the initial request of this chain.
+                    if attempt
+                        .previous()
+                        .first()
+                        .is_some_and(|initial| initial.origin() == attempt.url().origin())
+                    {
+                        reqwest::redirect::Policy::default().redirect(attempt)
+                    } else {
+                        attempt.stop()
+                    }
+                }))
             })
         }
         ClientSpec::CloudAsrUpload {
             credentialed: false,
         } => {
             static ANONYMOUS: pool::Slot = pool::Slot::new();
-            ANONYMOUS.client(None, || reqwest::Client::builder().build())
+            ANONYMOUS.client(None, reqwest::Client::builder)
         }
         ClientSpec::ModelDownload { connect_timeout } => {
             static DOWNLOAD: pool::Slot = pool::Slot::new();
             DOWNLOAD.client(Some(connect_timeout), || {
-                reqwest::Client::builder()
-                    .connect_timeout(connect_timeout)
-                    .build()
+                reqwest::Client::builder().connect_timeout(connect_timeout)
             })
         }
     }
