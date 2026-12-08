@@ -1074,7 +1074,7 @@ fn assemblyai_unformatted_final_waits_for_formatted_final_side_effects() {
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id,
         transcript_buffer: transcript_buffer.clone(),
-        _transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
+        transcript_producer: Arc::new(crate::persistence::TranscriptProducers::default())
             .register(Default::default()),
         transcript_writer: Arc::new(Mutex::new(None)),
         display_transcript_write_misses: Arc::new(AtomicU64::new(0)),

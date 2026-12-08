@@ -2465,7 +2465,7 @@ pub(crate) struct TranscriptProcessingContext {
     streaming_asr_terminated: Arc<AtomicBool>,
     pub active_session_id: Arc<RwLock<String>>,
     pub transcript_buffer: Arc<RwLock<VecDeque<TranscriptSegment>>>,
-    _transcript_producer: Arc<crate::persistence::TranscriptProducer>,
+    transcript_producer: Arc<crate::persistence::TranscriptProducer>,
     pub transcript_writer: Arc<Mutex<Option<crate::persistence::TranscriptWriter>>>,
     /// See `AppState::display_transcript_write_misses`.
     pub display_transcript_write_misses: Arc<AtomicU64>,
@@ -2821,7 +2821,7 @@ fn shared_to_transcript_context(
         streaming_asr_terminated: Arc::new(AtomicBool::new(false)),
         active_session_id: shared.active_session_id,
         transcript_buffer: shared.transcript_buffer,
-        _transcript_producer: shared.transcript_producer,
+        transcript_producer: shared.transcript_producer,
         transcript_writer: shared.transcript_writer,
         display_transcript_write_misses: shared.display_transcript_write_misses,
         transcript_event_writer: shared.transcript_event_writer,
@@ -2991,7 +2991,10 @@ type LiveTranscriptResult = Result<
 /// on the writer's recovery path. Keep the capture's publication context until
 /// one of them claims the outcome. In particular, the recovery worker must not
 /// infer provider turn markers or re-read current LLM settings for this event.
-type PublishRevision = Box<dyn Fn(LiveTranscriptResult, bool, u64) -> bool + Send + Sync>;
+struct PublishRevision {
+    run: Box<dyn Fn(LiveTranscriptResult, bool, u64) -> bool + Send + Sync>,
+    display_guard: Option<Arc<()>>,
+}
 
 // Local ticket order distinguishes a late receipt from the outcome of a newer revision.
 fn next_publication_id() -> u64 {
@@ -3015,13 +3018,17 @@ impl PendingPublication {
     fn register(
         session: String,
         payload: &events::AsrSpanRevisionPayload,
+        display_guard: Option<Arc<()>>,
         publish: impl Fn(LiveTranscriptResult, bool, u64) -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
         let publication = Arc::new(Self {
             id: next_publication_id(),
             session,
             event: payload.clone().into(),
-            action: Mutex::new(Some(Box::new(publish))),
+            action: Mutex::new(Some(PublishRevision {
+                run: Box::new(publish),
+                display_guard,
+            })),
         });
         publications()
             .lock()
@@ -3072,7 +3079,7 @@ impl PendingPublication {
             // Serialize the pending status with resolution of this exact ticket.
             return slot
                 .as_ref()
-                .is_some_and(|publish| publish(receipt, recovered, self.id));
+                .is_some_and(|action| (action.run)(receipt, recovered, self.id));
         }
         let action = slot.take();
         drop(slot);
@@ -3080,7 +3087,7 @@ impl PendingPublication {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|p| !std::ptr::eq(p.as_ref(), self));
-        action.is_some_and(|publish| publish(receipt, recovered, self.id))
+        action.is_some_and(|action| (action.run)(receipt, recovered, self.id))
     }
 }
 
@@ -3157,30 +3164,38 @@ impl TranscriptProcessingContext {
     ) -> Arc<PendingPublication> {
         let ctx = self.clone();
         let revision = payload.clone();
-        PendingPublication::register(session.clone(), payload, move |receipt, recovered, id| {
-            // Rotation swaps the display writer, scheduler and buffers together.
-            // Finish this generation's publication before it can reset any of them.
-            let _publication = ctx
-                .projection_runtime
-                .transcript_publication
-                .read()
-                .unwrap_or_else(|p| p.into_inner());
-            if observe_transcript_receipt(
-                Some(&ctx.pipeline_status),
-                &ctx.transcript_ledger,
-                &ctx.projection_schedulers,
-                Some(&ctx.projection_dispatch_context()),
-                &revision,
-                &session,
-                id,
-                receipt,
-            ) {
-                publish(&ctx, revision.clone(), recovered);
-                true
-            } else {
-                false
-            }
-        })
+        let guard = payload
+            .is_final
+            .then(|| self.transcript_producer.hold_final_publication());
+        PendingPublication::register(
+            session.clone(),
+            payload,
+            guard,
+            move |receipt, recovered, id| {
+                // Rotation swaps the display writer, scheduler and buffers together.
+                // Finish this generation's publication before it can reset any of them.
+                let _publication = ctx
+                    .projection_runtime
+                    .transcript_publication
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if observe_transcript_receipt(
+                    Some(&ctx.pipeline_status),
+                    &ctx.transcript_ledger,
+                    &ctx.projection_schedulers,
+                    Some(&ctx.projection_dispatch_context()),
+                    &revision,
+                    &session,
+                    id,
+                    receipt,
+                ) {
+                    publish(&ctx, revision.clone(), recovered);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
     }
 
     fn commit_and_publish(
@@ -5577,6 +5592,17 @@ impl ProviderReceipts {
             .as_ref()
             .ok_or(TranscriptCommitError::WriterAbsent)
             .and_then(|client| publication.submit(client, &ctx.transcript_ledger));
+        if receipt.is_err()
+            && let Some(action) = publication
+                .action
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+        {
+            // This request never entered the canonical queue. Report its error
+            // in provider order, but it cannot owe a display append.
+            action.display_guard.take();
+        }
         self.pending.push(PendingProviderRevision {
             publication,
             receipt,
@@ -7819,7 +7845,8 @@ pub(crate) fn run_speech_processor_diarization_only(
                 let session = active_session_id_snapshot(&shared.active_session_id);
                 let owner = session.clone();
                 let revision = asr_payload.clone();
-                PendingPublication::register(owner, &asr_payload, move |receipt, _, id| {
+                let guard = Some(shared.transcript_producer.hold_final_publication());
+                PendingPublication::register(owner, &asr_payload, guard, move |receipt, _, id| {
                     // This callback can outlive the worker on an uncertain receipt.
                     // Capture its cloned lease alongside the fields used to publish.
                     let _lease = &shared.transcript_producer;
@@ -13100,12 +13127,84 @@ mod tests_status {
     #[test]
     #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
     fn shutdown_native_process_exit_preserves_final_published_after_framework_handoff() {
+        assert_native_exit_final(|state, handle, cleanup, _| {
+            let (resume, _) = held_canonical_final_with_handle(state, handle);
+            std::thread::spawn(move || {
+                cleanup.recv().unwrap();
+                // An unmodified desktop can finish teardown and exit in this interval.
+                std::thread::sleep(Duration::from_millis(200));
+                resume.send(()).unwrap();
+            });
+        });
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "Tao needs the main thread on macOS")]
+    fn shutdown_native_process_exit_preserves_ready_final_held_by_receiver() {
+        let fixture = assert_native_exit_final(|state, handle, _, root| {
+            let ctx = super::shared_to_transcript_context(
+                moonshine_shared_for_app(state, handle),
+                LlmProvider::default(),
+                false,
+                "soniox",
+            );
+            let count = Arc::new(AtomicU64::new(0));
+            let mut receipts = super::ProviderReceipts::new(&ctx, &count, &Arc::default());
+            let mut row = projection_asr_payload("ready", 1, FINAL_QUESTION, true);
+            row.provider = "soniox".into();
+            receipts.submit(&ctx, row, 1, None);
+            // The FIFO barrier follows the commit. The receiver still owns the successful receipt.
+            state
+                .transcript_event_writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .group_counts();
+            let canonical = load_transcript_events(&state.current_session_id()).unwrap();
+            assert_eq!(canonical.iter().filter(|row| row.is_final).count(), 1);
+            assert!(state.transcript_buffer.read().unwrap().is_empty());
+            drop(ctx);
+
+            let misses = state.display_transcript_write_misses.clone();
+            let report = root.join("display-write-misses");
+            state
+                .speech_workers
+                .current()
+                .spawn_thread("ready-receipt", move || {
+                    // Hold publication through the flat writer's first shutdown pass. A writer
+                    // waiting for this receiver times out that pass and can still accept the row.
+                    wait_until("first flat writer shutdown pass", || {
+                        crate::test_log_capture::process_logs_contain(
+                            "shutdown.transcript_writer.done",
+                        ) || crate::test_log_capture::process_logs_contain(
+                            "shutdown.transcript_writer.timeout",
+                        )
+                    });
+                    assert!(crate::test_log_capture::process_logs_contain(
+                        "shutdown.transcript_event_writer.done"
+                    ));
+                    receipts.publish();
+                    std::fs::write(report, misses.load(Ordering::SeqCst).to_string()).unwrap();
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("display-write-misses")).unwrap(),
+            "0"
+        );
+    }
+
+    fn assert_native_exit_final(
+        prepare: impl FnOnce(&AppState, tauri::AppHandle, std::sync::mpsc::Receiver<()>, &Path),
+    ) -> crate::storage_roots::test_root::RemoveOnDrop {
         use crate::storage_roots::test_root;
         use std::time::Instant;
         use tauri::Manager;
 
         const CHILD: &str = "AUDIOGRAPH_TEST_NATIVE_EXIT_FINAL";
         if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+            crate::test_log_capture::install();
             let state = AppState::new();
             let session = state.current_session_id();
             crate::sessions::register_session(&session).unwrap();
@@ -13120,7 +13219,6 @@ mod tests_status {
                 })
                 .build(tauri::test::mock_context(tauri::test::noop_assets()))
                 .unwrap();
-            let (resume, _) = held_canonical_final_with_handle(&state, app.handle().clone());
             // Tauri clears the resource table only after the application's Exit callback returns.
             struct CleanupSignal {
                 marker: PathBuf,
@@ -13140,18 +13238,13 @@ mod tests_status {
                 session,
                 signal,
             });
-            std::thread::spawn(move || {
-                cleanup.recv().unwrap();
-                // An unmodified desktop can finish teardown and exit in this interval.
-                std::thread::sleep(Duration::from_millis(200));
-                resume.send(()).unwrap();
-            });
+            prepare(&state, app.handle().clone(), cleanup, &root);
             let handles = Arc::new(crate::ShutdownHandles::new(&state));
             std::process::exit(crate::run_desktop(app, handles));
         }
 
         let root = unique_tempdir("native-exit-final");
-        let _cleanup = test_root::RemoveOnDrop(root.clone());
+        let cleanup = test_root::RemoveOnDrop(root.clone());
         let mut child = test_root::child_command(&root)
             .args([
                 "--exact",
@@ -13177,6 +13270,19 @@ mod tests_status {
         }
         let session = std::fs::read_to_string(root.join("framework-cleanup-session"))
             .expect("Tauri cleanup must run after AudioGraph's Exit callback");
+        let canonical = FileMemoryRepository::with_data_root(&root)
+            .load_transcript_events(&session)
+            .unwrap();
+        let finals: Vec<_> = canonical
+            .iter()
+            .filter(|row| row.is_final)
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(
+            finals,
+            [FINAL_QUESTION],
+            "canonical transcript after native exit"
+        );
         let path = root.join("transcripts").join(format!("{session}.jsonl"));
         let contents = match std::fs::read_to_string(path) {
             Ok(value) => value,
@@ -13192,6 +13298,7 @@ mod tests_status {
             })
             .collect();
         assert_eq!(rows, [FINAL_QUESTION], "flat transcript after native exit");
+        cleanup
     }
 
     #[test]
@@ -15858,6 +15965,7 @@ mod tests_status {
         let held = PendingPublication::register(
             "orchard".into(),
             &projection_asr_payload("reed", 1, "leaf", true),
+            None,
             move |receipt, _, id| {
                 observed
                     .publish_if(|status| {
@@ -20146,8 +20254,11 @@ mod tests_status {
         let observed_payload = payload.clone();
         // Make even the event identity and content identical. Only the session
         // distinguishes this waiting live publication from the crashed one.
-        let publication =
-            super::PendingPublication::register(active.clone(), &payload, move |receipt, _, id| {
+        let publication = super::PendingPublication::register(
+            active.clone(),
+            &payload,
+            None,
+            move |receipt, _, id| {
                 if receipt.is_ok() {
                     calls.fetch_add(1, Ordering::SeqCst);
                     return super::observe_transcript_receipt(
@@ -20162,7 +20273,8 @@ mod tests_status {
                     );
                 }
                 false
-            });
+            },
+        );
         // Plugin initialization finishes during build. The first load can run
         // even before Tauri's application setup callback and see the receipt.
         let runtime = tauri::test::mock_builder()

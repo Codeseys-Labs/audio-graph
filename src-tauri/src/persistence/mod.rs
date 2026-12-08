@@ -2657,6 +2657,9 @@ fn flush_transcript_writer(writer: &mut impl Write, path: &Path) -> bool {
 pub(crate) struct TranscriptProducers {
     active: Mutex<std::collections::BTreeMap<crate::events::CaptureId, usize>>,
     drained: std::sync::Condvar,
+    // The registry owns one reference. Each final receipt holds another
+    // until its display action returns or is discarded.
+    final_publications: Arc<()>,
 }
 
 pub(crate) struct TranscriptProducer {
@@ -2664,7 +2667,21 @@ pub(crate) struct TranscriptProducer {
     capture: crate::events::CaptureId,
 }
 
+impl TranscriptProducer {
+    pub(crate) fn hold_final_publication(&self) -> Arc<()> {
+        self.registry.final_publications.clone()
+    }
+}
+
 impl TranscriptProducers {
+    /// After the canonical writer joins, every accepted final has already
+    /// acquired its reference before submission.
+    pub(crate) fn wait_for_final_publications(&self, deadline: std::time::Instant) -> bool {
+        crate::worker_group::wait_until(deadline, || {
+            Arc::strong_count(&self.final_publications) == 1
+        })
+    }
+
     pub(crate) fn register(
         self: &Arc<Self>,
         capture: crate::events::CaptureId,

@@ -466,7 +466,7 @@ impl SessionWorkerGroup {
     }
 }
 
-fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+pub(crate) fn wait_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
     while !done() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

@@ -378,17 +378,22 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
                 reply.recv_timeout(process_deadline.saturating_duration_since(Instant::now()))
                     == Ok(true)
             });
-            // A clean canonical join has already run its callbacks. Otherwise a
-            // live publisher can still append during framework teardown.
+            // A joined writer can have delivered a successful receipt that a
+            // receiver still owns. Its display guard follows the callback
+            // through the append, independently of idle capture producers.
             let canonical_done = matches!(
                 canonical_completion.recv_deadline(late_deadline),
-                Ok(Outcome::Done | Outcome::Absent)
+                Ok(Outcome::Done)
             );
-            let producers_done = canonical_done
-                || h.transcript_producers.wait_for_drain(
+            let producers_done = if canonical_done {
+                h.transcript_producers
+                    .wait_for_final_publications(process_deadline)
+            } else {
+                h.transcript_producers.wait_for_drain(
                     None,
                     process_deadline.saturating_duration_since(Instant::now()),
-                );
+                )
+            };
             let result = match take_writer(&h.transcript_writer) {
                 Some(writer) => Outcome::writer(writer.shutdown_result(Some(
                     late_deadline.saturating_duration_since(Instant::now()),
