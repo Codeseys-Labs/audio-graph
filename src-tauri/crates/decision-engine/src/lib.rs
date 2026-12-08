@@ -4,6 +4,7 @@ pub mod clef;
 pub mod d3;
 #[cfg(feature = "decision-laya")]
 pub mod laya;
+mod laya_layout;
 #[cfg(any(feature = "decision-d3", feature = "decision-clef"))]
 pub mod pyjson;
 #[cfg(any(feature = "decision-d3", feature = "decision-clef"))]
@@ -12,15 +13,9 @@ pub mod qwen35;
 pub use audio_graph_decision_contract::*;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-pub const LAYA_ENGLISH: &str = "laya-english";
-pub const LAYA_MULTILINGUAL: &str = "laya-multilingual";
-pub const LAYA_BUNDLE_FILES: &[&str] = &[
-    "laya.onnx",
-    "laya.onnx.data",
-    "laya_config.json",
-    "tokenizer/tokenizer.json",
-    "tokenizer/tokenizer_config.json",
-];
+pub use laya_layout::{
+    LAYA_BUNDLE_FILES, LAYA_ENGLISH, LAYA_MULTILINGUAL, LAYA_MULTILINGUAL_FILES, LayaLayout,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExecutionProvider {
@@ -61,6 +56,8 @@ impl ExecutionProvider {
 pub struct EngineConfig {
     /// The existing model manager's get_models_dir(app), never a second cache.
     pub models_dir: PathBuf,
+    /// The desktop host resolves each checkpoint separately on mixed-store installs.
+    pub resolve_model: fn(&std::path::Path, &str) -> PathBuf,
     pub execution_provider: ExecutionProvider,
     pub cpu_threads: Option<usize>,
     pub allow_large_choice_sets: bool,
@@ -70,6 +67,7 @@ impl EngineConfig {
     pub fn new(models_dir: PathBuf) -> Self {
         Self {
             models_dir,
+            resolve_model: |root, name| root.join(name),
             execution_provider: ExecutionProvider::Cpu,
             cpu_threads: None,
             allow_large_choice_sets: false,

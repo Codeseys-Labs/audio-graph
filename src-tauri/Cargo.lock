@@ -428,6 +428,7 @@ dependencies = [
  "dirs",
  "encoding_rs",
  "env_logger",
+ "fs2",
  "futures-util",
  "gcp_auth",
  "getrandom 0.4.3",

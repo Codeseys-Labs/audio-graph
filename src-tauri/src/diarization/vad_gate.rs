@@ -11,7 +11,8 @@ impl WindowVad {
     pub(super) fn load(models_dir: &Path) -> Self {
         #[cfg(feature = "vad-silero")]
         {
-            let path = models_dir.join(crate::models::SILERO_VAD_FILENAME);
+            let path =
+                crate::storage_roots::model_path(models_dir, crate::models::SILERO_VAD_FILENAME);
             if crate::models::silero_vad_valid(&path) {
                 match audio_graph_local_compute::vad::SileroVad::load(&path) {
                     Ok(vad) => {

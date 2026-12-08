@@ -1,0 +1,484 @@
+{
+  "https://download.moonshine.ai/model/medium-streaming-en/quantized": {
+    "files": {
+      "adapter.ort": {
+        "bytes": 3647712,
+        "sha256": "16307442b7f4229f2f1511fc51b545cec9616e55872c588f3a297bbc6f4762ea"
+      },
+      "cross_kv.ort": {
+        "bytes": 11544952,
+        "sha256": "354b9a955caeb768b528f447f0a36ce4b850ca7b4531900165df304d97904fba"
+      },
+      "decoder_kv.ort": {
+        "bytes": 146216448,
+        "sha256": "fa67aa87521247f5bf44d3e44d4e4978e58c1f114249c3c6909c882624056715"
+      },
+      "decoder_kv_with_attention.ort": {
+        "bytes": 146138304,
+        "sha256": "40919de95d08690da3a8ff6df14cf55b3220046f3b767b4a4b769e7b32aaf2d2"
+      },
+      "encoder.ort": {
+        "bytes": 94202872,
+        "sha256": "a5f11167a62eef61787fe8410453257d6ddb8eba90af461a9604e5f2e93d5322"
+      },
+      "frontend.ort": {
+        "bytes": 47467256,
+        "sha256": "378fe8a5d7090a1b9ab88bbb1fc95bde010cdd64ec23419350d2d23c675636e9"
+      },
+      "streaming_config.json": {
+        "bytes": 513,
+        "sha256": "28e83b7a28e91472692a035e0dae3116422ae43aeb2bef5ed822c44ce89b88af"
+      },
+      "tokenizer.bin": {
+        "bytes": 249974,
+        "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d"
+      }
+    }
+  },
+  "https://download.moonshine.ai/model/small-streaming-en/quantized": {
+    "files": {
+      "adapter.ort": {
+        "bytes": 2867424,
+        "sha256": "d8493e0ac76a198b309a8be6f74b3101e235f773ffe5d6b378278cd7e4177992"
+      },
+      "cross_kv.ort": {
+        "bytes": 5298736,
+        "sha256": "6e57d1361717e00d73336a0c3beafedae784b1e537905ad253dee33db4007466"
+      },
+      "decoder_kv.ort": {
+        "bytes": 81435904,
+        "sha256": "d5adfcfaa6e582144791f1568bd0f683852c7bfbb8c79acad97499da05e4ffcf"
+      },
+      "decoder_kv_with_attention.ort": {
+        "bytes": 81380336,
+        "sha256": "2ac12d0b1ab1459ae2572b0d8f0a359a79ac83ad0a5de0b40bdb33c9357048ee"
+      },
+      "encoder.ort": {
+        "bytes": 43853224,
+        "sha256": "3b21d02eff6aa5651524ada4271d37c1d7bba4eb3d256415074f2cfdbaeb526a"
+      },
+      "frontend.ort": {
+        "bytes": 30984200,
+        "sha256": "e086451043c1c8652a9614e4a4a81d5807221b611584a3cf31f73779d5900003"
+      },
+      "streaming_config.json": {
+        "bytes": 512,
+        "sha256": "26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a"
+      },
+      "tokenizer.bin": {
+        "bytes": 249974,
+        "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d"
+      }
+    }
+  },
+  "https://download.moonshine.ai/model/tiny-streaming-en/quantized": {
+    "files": {
+      "adapter.ort": {
+        "bytes": 1319440,
+        "sha256": "df13e655b29d279911fcb42d8b91b0e655b8fe32b7ba1f463ece663ce55ae6eb"
+      },
+      "cross_kv.ort": {
+        "bytes": 1264384,
+        "sha256": "5acfca68f7bb068c68c1960b54e215995ba07ee46b61645b78bff010a14e5a92"
+      },
+      "decoder_kv.ort": {
+        "bytes": 32403688,
+        "sha256": "6e3828f1db4b634bc525cb8ba1f0b628ec56059168f0336ad060891c7c1c9154"
+      },
+      "decoder_kv_with_attention.ort": {
+        "bytes": 32370152,
+        "sha256": "90cde6f42aff72c179a57ec3b39d0ae5826ef7f8f3138487678dfcf9d73afae5"
+      },
+      "encoder.ort": {
+        "bytes": 7569200,
+        "sha256": "96dde726be90c4429f3bc458d04e3ea5bd1818a5fdcd0152edf4c07b8e405c07"
+      },
+      "frontend.ort": {
+        "bytes": 8324600,
+        "sha256": "bbdf5edb120cb3df1adf9ebc07c35136539b007a7047fd148c6f2960fc56fcf1"
+      },
+      "streaming_config.json": {
+        "bytes": 509,
+        "sha256": "74fe5ddebd63b17caf59e8a3b18c17547ff7bce1642050edbb1c3962674f8950"
+      },
+      "tokenizer.bin": {
+        "bytes": 249974,
+        "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d"
+      }
+    }
+  },
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2": {
+    "files": {
+      "README.md": {
+        "bytes": 304,
+        "sha256": "505f6b0e8a39f066a0794c4fb0b5689533d3bcd9d1dc5e5f47ccffeef1af9877"
+      },
+      "decoder-epoch-99-avg-1.int8.onnx": {
+        "bytes": 539499,
+        "sha256": "21e2a2acd961b3ac72f55be2f10f1a285e1b0b0ba010d7c0b6eab141411b163c"
+      },
+      "decoder-epoch-99-avg-1.onnx": {
+        "bytes": 2092272,
+        "sha256": "45a7f940ecfb53d89fa270ad11b88b961e53a317203eb24b1c8e95ed208b0f30"
+      },
+      "encoder-epoch-99-avg-1.int8.onnx": {
+        "bytes": 42845182,
+        "sha256": "3810755ce7c3ab26b42a8bcf39d191308fa27fb0f53358823ba46141d03b7eb3"
+      },
+      "encoder-epoch-99-avg-1.onnx": {
+        "bytes": 88804590,
+        "sha256": "f77a22f4ff94604e1afb2aeb13504d7699363528c047c97d3436087c95c9b659"
+      },
+      "export-onnx-en-20M.sh": {
+        "bytes": 998,
+        "sha256": "76abe8e1f8f134fa33a1df07d21240a7c8e7033be1d7c9587d45ed36a46d2e59"
+      },
+      "joiner-epoch-99-avg-1.int8.onnx": {
+        "bytes": 259572,
+        "sha256": "e085d73b593cf9b0707f370dbd656d58327d3fe36d80d849202ef81df02cb01e"
+      },
+      "joiner-epoch-99-avg-1.onnx": {
+        "bytes": 1026462,
+        "sha256": "343e17dffa4f386ca206e00d3c406908f68f473c3d35968d6c3cddd5b8559a94"
+      },
+      "test_wavs/0.wav": {
+        "bytes": 212044,
+        "sha256": "6bc58a4efdf20daac252b6b1502632601a71efe0308f6757dc1eda34891a7e4f"
+      },
+      "test_wavs/1.wav": {
+        "bytes": 534924,
+        "sha256": "5143a6ba93c4b274e2c4ac22deb75c2c48936c853f0519add1de828b6c79cc5a"
+      },
+      "test_wavs/8k.wav": {
+        "bytes": 77244,
+        "sha256": "f6f3c8b33e2534cdc154fe773ad2750f1f6a2ca5096179cdf037ae782456613e"
+      },
+      "test_wavs/trans.txt": {
+        "bytes": 449,
+        "sha256": "b9ac44e7b794abb1a2d5faf0005e98a665971e7ac2ed15435832cc34edaa9100"
+      },
+      "tokens.txt": {
+        "bytes": 5048,
+        "sha256": "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb"
+      }
+    },
+    "payload": {
+      "bytes": 127887156,
+      "sha256": "9c559283e8498d3fe95913c79ca1cb454bb26281ac2b102b41306c7d752765d9"
+    }
+  },
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx": {
+    "payload": {
+      "bytes": 40257283,
+      "sha256": "ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e"
+    }
+  },
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2": {
+    "files": {
+      "LICENSE": {
+        "bytes": 1061,
+        "sha256": "14d7016ad68e7394d6e6b78d96cc2ae431c905287b89674cfdf021e79e62b8ba"
+      },
+      "README.md": {
+        "bytes": 115,
+        "sha256": "0380ed76a50efcc421dc62f251ed06e8349688466beac3177bee6e00dc336bfc"
+      },
+      "export-onnx.py": {
+        "bytes": 3953,
+        "sha256": "21df426fc6ca2ad54b5c9e114729990e0a669d602ea4e052f38287f99d32c0b0"
+      },
+      "model.int8.onnx": {
+        "bytes": 1540506,
+        "sha256": "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d"
+      },
+      "model.onnx": {
+        "bytes": 5992913,
+        "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+      },
+      "run.sh": {
+        "bytes": 1985,
+        "sha256": "5844c56ec90b29d0f01056f81e3f66f84ed4ef598bfc8705f86cd290d73138b3"
+      },
+      "show-onnx.py": {
+        "bytes": 857,
+        "sha256": "ace74dd3749e345cfac03a2d869830a99e7425ebc100545d7e8b2b95568ee575"
+      },
+      "speaker-diarization-onnx.py": {
+        "bytes": 15204,
+        "sha256": "51e301c2d02c87351a22582e51e883d4f18e4755d193587e69e1fd7f357132e7"
+      },
+      "speaker-diarization-torch.py": {
+        "bytes": 2306,
+        "sha256": "72f9fa5dd9f4966869acf79ef3b1328398434c70373f462d373895757aa0fae7"
+      },
+      "vad-onnx.py": {
+        "bytes": 6883,
+        "sha256": "4fbd5d74faf7bb34133f3268d1f184f9a43bfa3e3220acf1dbec7e9bef41e848"
+      },
+      "vad-torch.py": {
+        "bytes": 1029,
+        "sha256": "ecd6d40be0229624b7a312a1e2a3cffddeaf432706395df26c76fe588bf8dc66"
+      }
+    },
+    "payload": {
+      "bytes": 6958444,
+      "sha256": "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"
+    }
+  },
+  "https://huggingface.co/Cloudflare/clef-flash/resolve/8b2e5fd17c09fd49bc2880b805d5323ec7ff4ff3": {
+    "files": {
+      "config.json": {
+        "bytes": 2832,
+        "sha256": "66f87f6fb2616b46604daf2a9c67ddc87938296d07156efa34d59b5be49e3238"
+      },
+      "joint_head.safetensors": {
+        "bytes": 243538016,
+        "sha256": "19cdcec8c81dc9212be320fff47462ab342fbc1278be4368fb3da71241cf5ba0"
+      },
+      "joint_head_config.json": {
+        "bytes": 119,
+        "sha256": "77efe959a38b5b17b241543e129e695f3c77465ece55a25985279bd8176279a0"
+      },
+      "model-00001-of-00004.safetensors": {
+        "bytes": 4942706120,
+        "sha256": "8b45a8e968141cdcc58fb71c9adfc258e2c77b5f062bc636c1fd5bc5d916b565"
+      },
+      "model-00002-of-00004.safetensors": {
+        "bytes": 4987757928,
+        "sha256": "7590856c713eed844a2dcf48e6c43c4de165b788bc3f80e328311183cdbc7db8"
+      },
+      "model-00003-of-00004.safetensors": {
+        "bytes": 4954810240,
+        "sha256": "e6eac2467952c33361ed7dcb3c7959d1086bbe57201cd3749c3d769fdc17fe63"
+      },
+      "model-00004-of-00004.safetensors": {
+        "bytes": 3934446832,
+        "sha256": "9fcecc6556b39171238373a465f409794b7f821fb4cd1e6459e3a9c0fe317af7"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 69253,
+        "sha256": "941305ff9f77551e145a6cea976ef456cd5cb208cbece99f168376c752fcf96c"
+      },
+      "tokenizer.json": {
+        "bytes": 19989325,
+        "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+      }
+    }
+  },
+  "https://huggingface.co/LiquidAI/LFM2-350M-Extract-GGUF/resolve/b8f758b9ff37b0cad9bedfc5223cb71e31aebe9c/LFM2-350M-Extract-Q4_K_M.gguf": {
+    "payload": {
+      "bytes": 229310080,
+      "sha256": "687a31c3e7864647aa181e1feb156e4e5da33978c174d7dbf0d289f6014a5621"
+    }
+  },
+  "https://huggingface.co/altunenes/parakeet-rs/resolve/26684938ff242cb4f7a65fad712476c6015a4477/diar_streaming_sortformer_4spk-v2.onnx": {
+    "payload": {
+      "bytes": 492243002,
+      "sha256": "cc520901a8cc25a8d7f7c2c8561a465709b67dd4f1df0572a97530087f3fbc73"
+    }
+  },
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin": {
+    "payload": {
+      "bytes": 147964211,
+      "sha256": "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
+    }
+  },
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin": {
+    "payload": {
+      "bytes": 3095033483,
+      "sha256": "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"
+    }
+  },
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium.en.bin": {
+    "payload": {
+      "bytes": 1533774781,
+      "sha256": "cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356"
+    }
+  },
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en.bin": {
+    "payload": {
+      "bytes": 487614201,
+      "sha256": "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"
+    }
+  },
+  "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin": {
+    "payload": {
+      "bytes": 77704715,
+      "sha256": "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
+    }
+  },
+  "https://huggingface.co/receptron/laya-onnx/resolve/d42786bdff8a7550316339c5fbf8f46caa83ea1b": {
+    "files": {
+      "laya.onnx": {
+        "bytes": 3807291,
+        "sha256": "a874eb254b58b0fcb1e7ad56fbb188c29d64e08c9a46b689433e1f52c66dba1e"
+      },
+      "laya.onnx.data": {
+        "bytes": 1685258240,
+        "sha256": "487746363a8da57bcadb4345352997d22a0fb90d70aa22c6856668d023242aba"
+      },
+      "laya_config.json": {
+        "bytes": 355,
+        "sha256": "c4fab3dd16b6ffdb432ae99334c77fca31e1b4beb0b81be76ca45f707709706a"
+      },
+      "tokenizer/tokenizer.json": {
+        "bytes": 3583228,
+        "sha256": "6c8aaa9a542084f2457eab775d4eeb51f92a70c0fd9de28d5edb0ddec3c08d30"
+      },
+      "tokenizer/tokenizer_config.json": {
+        "bytes": 308,
+        "sha256": "50044de60daaa73df97d262e15a40d4faf0160e7d742df64b377877a1320dd12"
+      }
+    }
+  },
+  "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx": {
+    "payload": {
+      "bytes": 90405214,
+      "sha256": "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"
+    }
+  },
+  "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json": {
+    "payload": {
+      "bytes": 466247,
+      "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"
+    }
+  },
+  "https://huggingface.co/soyelmismo/laya-multilingual-onnx/resolve/0966c4fa58da6878b39e7e14cb5e93313b82d828": {
+    "files": {
+      "model-fp32.onnx": {
+        "bytes": 1290688971,
+        "sha256": "7147e7651132da5ee2c1791c52ea25d4b9f7d9d187b15b60b1373467a436d626"
+      },
+      "rl_agent_config.json": {
+        "bytes": 473,
+        "sha256": "9a669a70961064c3c6cc76d2afb8bc5fb10dcd8349bb66e5f7b9b1afb74440d5"
+      },
+      "tokenizer/tokenizer.json": {
+        "bytes": 34363188,
+        "sha256": "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f"
+      },
+      "tokenizer/tokenizer_config.json": {
+        "bytes": 524,
+        "sha256": "6c6b2d8e3c84ce0e671c129cd6b374b235d6f9863042a5836358d00a89bbb5a1"
+      }
+    }
+  },
+  "https://huggingface.co/vllm-sr/d3-edge/resolve/c454ee39b862248d70abd7f84195d2f54ffe6d43": {
+    "files": {
+      "config.json": {
+        "bytes": 2572,
+        "sha256": "5e529d9aea2f8d387750acf5b02cc32a47d7e87dc65d6d008fba98e5d15acc4d"
+      },
+      "decision_config.json": {
+        "bytes": 5504,
+        "sha256": "30b6095b945d5a93697868afdf9be9123ea892085fbaff3078112c48da20dc6b"
+      },
+      "model-00001-of-00001.safetensors": {
+        "bytes": 1188677968,
+        "sha256": "91bb8618450a7f628f1432bbced76bc19ee7346c93d191a228fdd33c25a57a9d"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 25448,
+        "sha256": "7d3951baba643a2c4fe2263d8602ef37b1c1f804b58949a5469449da6a588b03"
+      },
+      "readout.safetensors": {
+        "bytes": 1044560,
+        "sha256": "de33d5dc795bbd77168e40bfadc340cca9b9f163b88744c10e1a788f4e166d3d"
+      },
+      "tokenizer.json": {
+        "bytes": 12807982,
+        "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+      }
+    }
+  },
+  "https://huggingface.co/vllm-sr/d3-lite/resolve/03560c26f5199c3c04129a2ccb38960c913635e0": {
+    "files": {
+      "config.json": {
+        "bytes": 2884,
+        "sha256": "a9071195384e1fc2c68f9fe0fae007a22182ab77eb14fe8228a1a24b37d3cee9"
+      },
+      "decision_config.json": {
+        "bytes": 5504,
+        "sha256": "30b6095b945d5a93697868afdf9be9123ea892085fbaff3078112c48da20dc6b"
+      },
+      "model-00001-of-00001.safetensors": {
+        "bytes": 1706027688,
+        "sha256": "ca6222dbf2b72899ae45580ed84d26d1f0e69a8de212edda295072000e34a4c2"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 41066,
+        "sha256": "d2ff81f32fc8ad51c20e3b76abf1689da6246280dad39be981567c7b4367f668"
+      },
+      "readout.safetensors": {
+        "bytes": 1044560,
+        "sha256": "fe11cfac5c79b6a83e35b707581b1260214279bb22b003c215c62719186ef629"
+      },
+      "tokenizer.json": {
+        "bytes": 12807982,
+        "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+      }
+    }
+  },
+  "https://huggingface.co/vllm-sr/d3-mini/resolve/bd0090dd758d32ba59ef5c749910a8e87fc4391f": {
+    "files": {
+      "config.json": {
+        "bytes": 3090,
+        "sha256": "8f5f404a71ecc53c4ff26fc42cb4c778ffacfb4c9623f5e2d51245166d6b5057"
+      },
+      "decision_config.json": {
+        "bytes": 5502,
+        "sha256": "588bc0ac7644479b9adde0498d80b6fb7c576388992564ac67599c05d29add07"
+      },
+      "model-00001-of-00002.safetensors": {
+        "bytes": 4973332144,
+        "sha256": "60621cb8c3f90e634b98f0ffaf609159ee2c450630386f09dd5f7fd7938d7598"
+      },
+      "model-00002-of-00002.safetensors": {
+        "bytes": 4105283936,
+        "sha256": "6189569fbe9245030d7ffb0b60a52268b7386e7a85a57aee1274a5178c1cc53d"
+      },
+      "model.safetensors.index.json": {
+        "bytes": 61898,
+        "sha256": "613cc71f6441a964b0a87470536f8fb0c639bdd86b0362027c1c2b1a6e0a4a8c"
+      },
+      "readout.safetensors": {
+        "bytes": 2611280,
+        "sha256": "d570665c1da72cb9fca7ad7b23a25720eb691362694dd69d4c80c17d7656ed55"
+      },
+      "tokenizer.json": {
+        "bytes": 12807982,
+        "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+      }
+    }
+  },
+  "https://huggingface.co/vllm-sr/d3-nano/resolve/462efc366229ea268cf4eed3738b3fc4415e4817": {
+    "files": {
+      "config.json": {
+        "bytes": 2885,
+        "sha256": "9caa6ab8956c859c3852328dda6322893a18b30826d3916db91d938d6c74ac4f"
+      },
+      "decision_config.json": {
+        "bytes": 5502,
+        "sha256": "9175a0f42d5886def9c8429fdf8b0be58a3c97d106b94520e2ac38fe326302bf"
+      },
+      "model.safetensors": {
+        "bytes": 4426555160,
+        "sha256": "7269b3260f1106f3443bfdb028a76143be2e679db3f29a31f4dfd1d595f03155"
+      },
+      "readout.safetensors": {
+        "bytes": 2089040,
+        "sha256": "662e8a26d8016b2d479f1ca66bf64944603316c2b5e074ab7ac3304b8ae045e9"
+      },
+      "tokenizer.json": {
+        "bytes": 12807982,
+        "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+      }
+    }
+  },
+  "https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad_16k_op15.onnx": {
+    "payload": {
+      "bytes": 1250932,
+      "sha256": "59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b"
+    }
+  }
+}

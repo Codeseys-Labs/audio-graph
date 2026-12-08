@@ -3757,7 +3757,7 @@ pub async fn start_transcribe(
         let models_dir = crate::models::resolve_models_dir(&app)?;
         match &asr_provider {
             crate::settings::AsrProvider::LocalWhisper => {
-                let model_path = models_dir.join(&whisper_model);
+                let model_path = crate::storage_roots::model_path(&models_dir, &whisper_model);
                 if !model_path.exists() {
                     return Err(AppError::ModelNotFound {
                         name: whisper_model.clone(),
@@ -3884,7 +3884,7 @@ pub async fn start_transcribe(
                 }
             }
             crate::settings::AsrProvider::SherpaOnnx { model_dir, .. } => {
-                let model_path = models_dir.join(model_dir);
+                let model_path = crate::storage_roots::model_path(&models_dir, model_dir);
                 if !model_path.exists() {
                     return Err(AppError::ModelNotFound {
                         name: model_dir.clone(),
@@ -3919,7 +3919,8 @@ pub async fn start_transcribe(
             log::warn!("{}", err);
         }
         if let crate::settings::LlmProvider::LocalLlama = llm_provider {
-            let llm_path = models_dir.join(crate::models::LLM_MODEL_FILENAME);
+            let llm_path =
+                crate::storage_roots::model_path(&models_dir, crate::models::LLM_MODEL_FILENAME);
             if !llm_path.exists() {
                 log::warn!(
                     "Local LLM model not downloaded; entity extraction will fall back to API or rule-based"
@@ -8686,13 +8687,12 @@ impl DownloadGuard {
 /// The transfer awaits HTTP on the runtime. File work can use its blocking
 /// pool without occupying the slot needed for DNS resolution.
 ///
-/// Rejects a second concurrent download of the same model: two callers racing
-/// the same target file would write to the same `.download` temp and fight over
-/// the final rename (AUD-MDL1 / #58, P2). The first caller claims the filename
-/// in `downloads_in_flight`; a duplicate gets an "already downloading" error.
+/// The first caller claims the filename in memory to reject duplicate IPC
+/// requests immediately. The installer also owns a filesystem claim for the
+/// full transfer, verification, and publication.
 #[tauri::command]
-pub async fn download_model_cmd(
-    app: tauri::AppHandle,
+pub async fn download_model_cmd<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     model_filename: String,
 ) -> AppResult<String> {
@@ -8736,13 +8736,61 @@ pub async fn get_local_compute_status(app: tauri::AppHandle) -> AppResult<LocalC
         .map_err(|e| format!("Local compute probe task failed: {e}"))?
 }
 
+/// Unload disposition for a scheduler-owned application cache.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnloadResult {
+    Unloaded,
+    AlreadyUnloaded,
+    Busy,
+    Unsupported,
+}
+
+#[tauri::command]
+pub async fn unload_llm_model(state: State<'_, AppState>) -> AppResult<UnloadResult> {
+    unload_local_model(state, audio_graph_local_compute::WorkloadKind::Llm).await
+}
+
+#[tauri::command]
+pub async fn unload_local_model(
+    state: State<'_, AppState>,
+    slot: audio_graph_local_compute::WorkloadKind,
+) -> AppResult<UnloadResult> {
+    use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode as Code;
+    use audio_graph_local_compute::WorkloadKind;
+    #[cfg(feature = "llm-llama")]
+    let llm = state.llm_lifecycle.clone();
+    let decisions = state.decision_shadow.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = match slot {
+            #[cfg(feature = "llm-llama")]
+            WorkloadKind::Llm => llm.unload(),
+            WorkloadKind::Decision
+                if cfg!(any(feature = "decision-d3", feature = "decision-laya")) =>
+            {
+                decisions.engines.unload()
+            }
+            _ => return Ok(UnloadResult::Unsupported),
+        };
+        match result {
+            Ok(true) => Ok(UnloadResult::Unloaded),
+            Ok(false) => Ok(UnloadResult::AlreadyUnloaded),
+            Err(Code::LocalResourceBusy) => Ok(UnloadResult::Busy),
+            Err(Code::Unsupported) => Ok(UnloadResult::Unsupported),
+            Err(_) => Err(AppError::Unknown("Model cache unavailable".into())),
+        }
+    })
+    .await
+    .map_err(|e| format!("Model unload task failed: {e}"))?
+}
+
 /// Load the native LLM model into memory (G2).
 ///
 /// Resolves the model path from the app data directory, then loads it on a
 /// background thread. On success the engine is stored in `AppState.llm_engine`.
 #[tauri::command]
-pub async fn load_llm_model(
-    app: tauri::AppHandle,
+pub async fn load_llm_model<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> AppResult<String> {
     // On the cloud-only build the `llm-llama` block below is compiled out, so
@@ -8759,7 +8807,8 @@ pub async fn load_llm_model(
     #[cfg(feature = "llm-llama")]
     {
         let models_dir = crate::models::resolve_models_dir(&app)?;
-        let model_path = models_dir.join(crate::models::LLM_MODEL_FILENAME);
+        let model_path =
+            crate::storage_roots::model_path(&models_dir, crate::models::LLM_MODEL_FILENAME);
 
         if !model_path.exists() {
             return Err(AppError::ModelNotFound {
@@ -8892,7 +8941,10 @@ fn apply_saved_settings(
 
 /// Delete a downloaded model file by filename.
 #[tauri::command]
-pub fn delete_model_cmd(app: tauri::AppHandle, model_filename: String) -> AppResult<String> {
+pub fn delete_model_cmd<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    model_filename: String,
+) -> AppResult<String> {
     crate::models::delete_model(&app, &model_filename).map_err(AppError::from)
 }
 
@@ -14166,7 +14218,7 @@ fn local_model_readiness_summary(
     for model in descriptor.local_models {
         match model.kind {
             crate::provider_registry::LocalModelKind::File => {
-                let path = models_dir.join(model.model_id);
+                let path = crate::storage_roots::model_path(models_dir, model.model_id);
                 if !path.exists() {
                     summary.missing.push(model.model_id.to_string());
                 } else {
@@ -14193,7 +14245,7 @@ fn local_model_readiness_summary(
                 }
             }
             crate::provider_registry::LocalModelKind::Directory => {
-                let model_dir = models_dir.join(model.model_id);
+                let model_dir = crate::storage_roots::model_path(models_dir, model.model_id);
                 if !model_dir.is_dir() {
                     summary.missing.push(model.model_id.to_string());
                     continue;
@@ -14450,7 +14502,7 @@ fn local_runtime_probe_outcome(
 
                 let model_id = summary.ready_model_ids.first()?;
                 let probe = probe_moonshine_native_runtime(MoonshineRuntimeConfig::new(
-                    models_dir.join(model_id),
+                    crate::storage_roots::model_path(models_dir, model_id),
                 ));
                 let MoonshineNativeProbeResult {
                     status,
@@ -17002,6 +17054,8 @@ pub async fn stop_audio_playback_cmd(state: State<'_, AppState>) -> AppResult<()
 // Tests
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+mod model_lifecycle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

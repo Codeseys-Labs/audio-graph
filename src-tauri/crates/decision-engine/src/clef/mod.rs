@@ -89,7 +89,7 @@ impl ClefEngine {
             });
         }
         Ok(Self {
-            directory: config.models_dir.join(CLEF_FLASH),
+            directory: (config.resolve_model)(&config.models_dir, CLEF_FLASH),
             provider: config.execution_provider,
             // candle's CPU matmul has no BF16 kernel.
             precision: if config.execution_provider == ExecutionProvider::Cpu {

@@ -366,6 +366,8 @@ pub struct AppState {
 
     /// Native LLM engine for entity extraction + chat.
     pub llm_engine: Arc<Mutex<LlmSlot>>,
+    #[cfg(feature = "llm-llama")]
+    pub(crate) llm_lifecycle: Arc<crate::llm::engine::LlmModelLifecycle>,
     /// Shared owner of local admission reservations across all loaders.
     pub local_resource_scheduler: audio_graph_local_compute::LocalResourceScheduler,
 
@@ -1188,6 +1190,10 @@ impl AppState {
             is_transcribing,
             knowledge_graph: Arc::new(Mutex::new(TemporalKnowledgeGraph::new())),
             graph_extractor: Arc::new(RuleBasedExtractor::new()),
+            #[cfg(feature = "llm-llama")]
+            llm_lifecycle: Arc::new(crate::llm::engine::LlmModelLifecycle::new(
+                llm_engine.clone(),
+            )),
             llm_engine,
             local_resource_scheduler,
             api_client,

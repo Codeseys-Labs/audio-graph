@@ -118,9 +118,24 @@ impl DownloadClient {
     }
 
     /// Send a GET for `url` and wait for its response headers.
+    #[cfg(test)]
     pub(crate) async fn get(&self, url: &str) -> Result<DownloadResponse, DownloadError> {
+        self.get_from(url, 0).await
+    }
+
+    pub(crate) async fn get_from(
+        &self,
+        url: &str,
+        offset: u64,
+    ) -> Result<DownloadResponse, DownloadError> {
         let read_timeout = self.read_timeout;
-        let request = self.client.get(url);
+        let mut request = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if offset > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
         // The URL the blocking client named in its timeout error: the one
         // requested, as reqwest parsed it.
         let requested = reqwest::Url::parse(url).ok();
@@ -199,7 +214,10 @@ impl std::fmt::Debug for DownloadResponse {
 }
 
 impl DownloadResponse {
-    #[cfg(test)]
+    pub(crate) fn header(&self, key: reqwest::header::HeaderName) -> Option<&str> {
+        self.response.as_ref()?.headers().get(key)?.to_str().ok()
+    }
+
     pub(crate) fn status(&self) -> reqwest::StatusCode {
         self.response
             .as_ref()

@@ -2,8 +2,8 @@ mod sequence;
 
 use crate::{
     DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, DecisionState, Egress,
-    EngineConfig, EngineLimits, ExecutionProvider, LAYA_ENGLISH, LAYA_MULTILINGUAL, OrderedMap,
-    Question, Usage,
+    EngineConfig, EngineLimits, ExecutionProvider, LAYA_ENGLISH, LAYA_MULTILINGUAL, LayaLayout,
+    OrderedMap, Question, Usage,
 };
 use async_trait::async_trait;
 use ort::{
@@ -152,16 +152,13 @@ fn provider_builder(
 impl Model {
     fn load(
         directory: &Path,
+        checkpoint: &str,
         provider: ExecutionProvider,
         threads: Option<usize>,
     ) -> Result<Self, DecisionError> {
-        let (graph_file, config_file) = if directory.join("model-fp32.onnx").is_file() {
-            ("model-fp32.onnx", "rl_agent_config.json")
-        } else {
-            ("laya.onnx", "laya_config.json")
-        };
+        let layout = LayaLayout::detect(checkpoint, directory).ok_or(DecisionError::Internal)?;
         let config: Config = serde_json::from_slice(
-            &std::fs::read(directory.join(config_file)).map_err(|_| DecisionError::Internal)?,
+            &std::fs::read(directory.join(layout.config())).map_err(|_| DecisionError::Internal)?,
         )
         .map_err(|_| DecisionError::Internal)?;
         if config.max_len < 16 || config.max_len > 1024 || config.head_max_len < 16 {
@@ -199,7 +196,7 @@ impl Model {
             mask_text,
         };
         let session = internal(
-            provider_builder(provider, threads)?.commit_from_file(directory.join(graph_file)),
+            provider_builder(provider, threads)?.commit_from_file(directory.join(layout.graph())),
         )?;
         let required_inputs = [
             "input_ids",
@@ -338,7 +335,8 @@ struct LoadedModels {
 }
 
 pub struct LayaEngine {
-    directory: PathBuf,
+    english_directory: PathBuf,
+    multilingual_directory: PathBuf,
     provider: ExecutionProvider,
     threads: Option<usize>,
     allow_large: bool,
@@ -358,7 +356,8 @@ impl LayaEngine {
             });
         }
         Ok(Self {
-            directory: config.models_dir.clone(),
+            english_directory: (config.resolve_model)(&config.models_dir, LAYA_ENGLISH),
+            multilingual_directory: (config.resolve_model)(&config.models_dir, LAYA_MULTILINGUAL),
             provider: config.execution_provider,
             threads: config.cpu_threads,
             allow_large: config.allow_large_choice_sets,
@@ -413,7 +412,10 @@ impl DecisionEngine for LayaEngine {
         let checkpoint = checkpoint_for_request(request);
         let request = request.clone();
         let models = Arc::clone(&self.models);
-        let directory = self.directory.clone();
+        let directory = match checkpoint {
+            Checkpoint::English => self.english_directory.clone(),
+            Checkpoint::Multilingual => self.multilingual_directory.clone(),
+        };
         let provider = self.provider;
         let threads = self.threads;
         let allow_large = self.allow_large;
@@ -425,7 +427,7 @@ impl DecisionEngine for LayaEngine {
             };
             let mut slot = slot.lock().map_err(|_| DecisionError::Internal)?;
             if slot.is_none() {
-                *slot = Some(Model::load(&directory.join(folder), provider, threads)?);
+                *slot = Some(Model::load(&directory, folder, provider, threads)?);
             }
             slot.as_mut()
                 .ok_or(DecisionError::Internal)?

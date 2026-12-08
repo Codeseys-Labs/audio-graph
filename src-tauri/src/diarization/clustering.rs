@@ -32,10 +32,9 @@ pub(crate) fn managed_model_paths(
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     use crate::models::{DIAR_EMB_TITANET_FILENAME, DIAR_SEG_PYANNOTE_DIR, DIAR_SEG_PYANNOTE_FILE};
     (
-        models_dir
-            .join(DIAR_SEG_PYANNOTE_DIR)
+        crate::storage_roots::model_path(models_dir, DIAR_SEG_PYANNOTE_DIR)
             .join(DIAR_SEG_PYANNOTE_FILE),
-        models_dir.join(DIAR_EMB_TITANET_FILENAME),
+        crate::storage_roots::model_path(models_dir, DIAR_EMB_TITANET_FILENAME),
     )
 }
 

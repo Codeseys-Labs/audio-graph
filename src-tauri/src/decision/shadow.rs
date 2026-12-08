@@ -27,7 +27,7 @@ struct SessionCounters {
 }
 pub struct ShadowRuntime {
     counters: Mutex<SessionCounters>,
-    engines: route::EngineCache,
+    pub(crate) engines: route::EngineCache,
 }
 impl ShadowRuntime {
     #[cfg(test)]
