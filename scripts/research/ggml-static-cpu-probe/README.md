@@ -11,12 +11,16 @@ versions and lockfile entries of `src-tauri` at `f23fac8d` - into three standalo
 | --- | --- | --- |
 | `llama` | llama.cpp only | 0.13.1 |
 | `whisper` | whisper.cpp only | 0.9.5 |
-| `both` | both crates, app-matching explicit link order | 0.13.1 (llama's) for the whole process |
+| `both` | both crates, forced crate order (see note) | 0.13.1 (llama's) for the whole process |
 
 CPU only (`n_gpu_layers=0`, `use_gpu=false`, registry asserted to contain only CPU devices), 2 threads per
 engine, greedy decoding, fixed prompt, fixed 3 s LibriSpeech fixture
 (`src-tauri/fixtures/source_separation/audio/librispeech-6930-75918-0000-3s.wav`). No audio capture, network
 inference, or credentials. The extraction prompt is compiled straight from `src-tauri/src/ontology.rs`.
+
+**Link-order note.** The forced `extern crate` order in `src/bin/both.rs` reproduces the GGML selection observed in
+the earlier *cached app test executable* (llama's ggml objects, whisper's own only for `whisper.obj`). It does not
+prove that the production app's natural link selects the same GGML; that needs the final-app link map (#825).
 
 ## Reproduce (Windows x64, MSVC, Rust 1.95.0 via `rust-toolchain.toml`, CMake, LLVM/libclang for bindgen)
 
@@ -132,8 +136,8 @@ Whisper-vs-llama timing comparison.
 
 ## What this does and does not establish
 
-- Establishes (Windows x64, CPU, these two crates/fixtures): same-process dual linking with the app's explicit
-  link order runs both engines to completion in either order with outputs identical to the single-engine runs,
+- Establishes (Windows x64, CPU, these two crates/fixtures): same-process dual linking with the forced
+  crate order runs both engines to completion in either order with outputs identical to the single-engine runs,
   provided the CRT is consistent; the earlier failure is the debug/release CRT mix from `llama-cpp-sys-2`'s
   `msvcrtd` link under dev-profile build scripts; isolated subprocesses give identical outputs concurrently.
 - Reachability in the app (**[INFERENCE], app not run**): the app's own dev profile compiles `llama-cpp-sys-2`'s

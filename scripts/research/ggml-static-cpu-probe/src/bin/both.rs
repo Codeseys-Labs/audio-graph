@@ -1,9 +1,9 @@
 //! Both engines linked into one executable. argv: <lw|wl|par> <work dir> <wav>. `par` runs both engines
 //! overlapped on two threads of the one process.
 //!
-//! The app's cached PE selected llama's ggml objects. Declaring the crates
+//! The earlier cached app *test* executable selected llama's ggml objects. Declaring the crates
 //! explicitly, whisper first and llama second in separate groups, reproduces
-//! that selection here (rustfmt sorts adjacent `extern crate` lines; keep the
+//! that selection here (this does not prove the production link selects the same ggml) (rustfmt sorts adjacent `extern crate` lines; keep the
 //! blank line). With `--features natural-order` cargo's own order is used and
 //! the MSVC link fails with LNK2005 duplicates.
 #[cfg(not(feature = "natural-order"))]
