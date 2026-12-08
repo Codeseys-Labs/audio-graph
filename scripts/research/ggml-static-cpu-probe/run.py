@@ -162,9 +162,10 @@ class Run:
         rc = self.p.returncode
         out = self.stdout()
         peak = re.search(r'PEAK_WS_BYTES=(\d+)', out)
+        peak_bytes = int(peak.group(1)) if peak else 0
         r = {'tag': self.tag, 'exit': rc, 'exit_hex': f'0x{rc & 0xffffffff:08x}',
              'timed_out': self.timed_out, 'wall_s': round(self.wall, 2),
-             'peak_ws_mib': round(int(peak.group(1)) / 2**20) if peak else None,
+             'peak_ws_mib': round(peak_bytes / 2**20) if peak_bytes else None,
              'parity': parity(out),
              'completed': rc == 0 and not self.timed_out and valid_output(out, self.exe)}
         return r

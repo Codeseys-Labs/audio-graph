@@ -52,6 +52,14 @@ class RunnerTests(unittest.TestCase):
                 with self.child(exe, output, str(i), exit_code=exit_code) as child:
                     self.assertEqual(child.wait(5).result()['completed'], completed)
 
+    def test_memory_measurement_is_independent_of_inference_completion(self):
+        for suffix, expected in [('', None), ('\nPEAK_WS_BYTES=0', None),
+                                 ('\nPEAK_WS_BYTES=104857600', 100)]:
+            with self.subTest(suffix=suffix), self.child('llama', LLAMA + suffix, 'memory') as child:
+                report = child.wait(5).result()
+                self.assertTrue(report['completed'])
+                self.assertEqual(report['peak_ws_mib'], expected)
+
     def test_timeout_reaps_even_with_complete_output(self):
         with self.child('llama', LLAMA, 'timeout', delay=30) as child:
             result = child.wait(0.1).result()
