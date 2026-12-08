@@ -155,8 +155,9 @@ pub(crate) fn recover_model_for_read(root: &Path, name: &str) -> Result<(), Stri
     while entry(&target)?.is_none() && entry(&previous)?.is_some() {
         match lock.try_lock() {
             Ok(()) => {
+                let workspace = Workspace { dir, _lock: lock };
                 if entry(&target)?.is_none() {
-                    Workspace { dir, _lock: lock }.recover_previous(&target)?;
+                    workspace.recover_previous(&target)?;
                 }
                 break;
             }
@@ -172,6 +173,16 @@ pub(crate) fn recover_model_for_read(root: &Path, name: &str) -> Result<(), Stri
 pub(super) struct Workspace {
     dir: PathBuf,
     _lock: fs::File,
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // A Unix child between fork and exec can still hold a copy of this
+        // file description. Closing our descriptor alone doesn't release it.
+        if let Err(error) = self._lock.unlock() {
+            log::warn!("Could not release model workspace claim: {}", error.kind());
+        }
+    }
 }
 
 impl Workspace {
@@ -663,4 +674,26 @@ pub(super) async fn install(
         if result.is_ok() { "complete" } else { "error" },
     ));
     result
+}
+
+#[cfg(all(test, unix))]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn released_claim_can_be_reacquired_with_an_inherited_descriptor() {
+        let root =
+            crate::storage_roots::test_root::process_root().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let claim = Workspace::claim(&root, "fixture").unwrap();
+        let inherited = claim._lock.try_clone().unwrap();
+        assert!(Workspace::claim(&root, "fixture").is_err());
+        drop(claim);
+
+        let next = Workspace::claim(&root, "fixture").unwrap();
+        drop(inherited);
+        assert!(Workspace::claim(&root, "fixture").is_err());
+        drop(next);
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

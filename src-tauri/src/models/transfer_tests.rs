@@ -453,6 +453,47 @@ fn interrupted_directory_swap_recovers_the_old_install_under_exclusive_claim() {
     assert_eq!(fs::read(target.join("old")).unwrap(), DATA);
 }
 
+#[test]
+fn model_claim_refuses_a_competing_process_until_release() {
+    use crate::storage_roots::test_root;
+    const EXPECT: &str = "AUDIOGRAPH_TEST_MODEL_CLAIM_EXPECT";
+    if let Some(expect) = std::env::var_os(EXPECT) {
+        let root = PathBuf::from(std::env::var_os(test_root::PROCESS_PARENT_ENV).unwrap());
+        test_root::assert_owned(&root);
+        let result = Workspace::claim(&root, "fixture");
+        if expect == "held" {
+            assert!(
+                result
+                    .err()
+                    .expect("competing claim refused")
+                    .contains("Could not claim model fixture")
+            );
+        } else {
+            result.unwrap();
+        }
+        return;
+    }
+
+    let store = Store::new();
+    let claim = Workspace::claim(&store.0, "fixture").unwrap();
+    let run_child = |expect| {
+        let result = test_root::child_command(&store.0)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(EXPECT, expect)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    run_child("held");
+    drop(claim);
+    run_child("released");
+}
+
 fn write_bundle(dir: &Path, files: &[(&str, &[u8])]) {
     for &(name, bytes) in files {
         let path = dir.join(name);
