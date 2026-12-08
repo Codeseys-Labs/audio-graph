@@ -549,31 +549,13 @@ pub(super) fn metered<T>(
     call: impl FnOnce() -> Result<T, HttpFailure>,
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> (Result<T, HttpFailure>, DataMovementReceipt) {
-    metered_handing_off(template, requests_sent, None, call, evidence)
-}
-
-/// [`metered`] for a call run on a worker thread for an async caller that
-/// may stop waiting. `handoff` settles with that caller which of them
-/// records each attempt (see [`AttemptHandoff`]): an attempt the caller
-/// claimed is not recorded here, and once the caller has left, the final
-/// attempt's receipt is recorded here if it was sent, since no one will
-/// receive the one returned.
-fn metered_handing_off<T>(
-    template: &LlmReceiptTemplate,
-    requests_sent: &dyn Fn() -> u64,
-    handoff: Option<&Arc<AttemptHandoff>>,
-    call: impl FnOnce() -> Result<T, HttpFailure>,
-    evidence: impl Fn(&T) -> (Option<String>, UsageReport),
-) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let before = requests_sent();
-    let (result, observed) =
-        crate::llm::http_diag::wire_attempts::observe_with(handoff.cloned(), call);
+    let (result, observed) = crate::llm::http_diag::wire_attempts::observe_with(None, call);
     finish_metering(
         template,
         result,
         observed,
         requests_sent() > before,
-        handoff,
         evidence,
     )
 }
@@ -583,7 +565,6 @@ fn finish_metering<T>(
     result: Result<T, HttpFailure>,
     observed: crate::llm::http_diag::wire_attempts::Observed,
     counter_advanced: bool,
-    handoff: Option<&Arc<AttemptHandoff>>,
     evidence: impl Fn(&T) -> (Option<String>, UsageReport),
 ) -> (Result<T, HttpFailure>, DataMovementReceipt) {
     let single_attempt = observed.earlier.is_empty();
@@ -605,9 +586,6 @@ fn finish_metering<T>(
         ),
         Err(failure) => template.not_sent(failure.diagnostic.clone()),
     };
-    if sent && handoff.is_some_and(|handoff| handoff.worker_owns_final()) {
-        record_receipt(&receipt);
-    }
     (result, receipt)
 }
 
@@ -818,7 +796,7 @@ impl WorkPermit {
 
     async fn wait<T: Send + 'static>(
         &self,
-        task: crate::worker_group::OwnedTask<Option<T>>,
+        task: &mut crate::worker_group::OwnedTask<Option<T>>,
     ) -> Result<T, BlockingAbandoned> {
         tokio::select! {
             biased;
@@ -863,7 +841,7 @@ pub(crate) async fn run_blocking<T: Send + 'static>(
     match tokio::runtime::Handle::try_current() {
         Ok(_) => {
             permit
-                .wait(crate::worker_group::OwnedTask::spawn_blocking(guarded))
+                .wait(&mut crate::worker_group::OwnedTask::spawn_blocking(guarded))
                 .await
         }
         Err(_) => guarded().ok_or(not_started),
@@ -879,27 +857,38 @@ enum HttpCaller {
 /// Keep in-flight HTTP independent of caller cancellation. Only the synchronous
 /// executor waits on its OS thread. Tokio callers leave its blocking pool
 /// available for DNS while the HTTP task awaits the network.
-async fn run_http<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+async fn run_http<F: Future<Output = HttpReply> + Send + 'static>(
     cancel: &CancellationToken,
-    work: impl FnOnce(HttpCaller) -> F + Send + 'static,
-) -> Result<T, BlockingAbandoned> {
+    template: &LlmReceiptTemplate,
+    auth: &AuthorizedDispatch,
+    work: impl FnOnce(HttpCaller, Arc<AttemptHandoff>) -> F + Send + 'static,
+) -> Result<LlmCompletion, LlmCallError> {
     let permit = WorkPermit::new(cancel);
-    match tokio::runtime::Handle::try_current() {
+    let handoff = Arc::new(AttemptHandoff::default());
+    // Keep a ready result alive until finish_blocking settles a simultaneous
+    // token cancellation. Dropping the entire future instead releases the
+    // result receiver, so the uncollected receipt can record the wire outcome.
+    let mut task;
+    let outcome = match tokio::runtime::Handle::try_current() {
         Ok(_) => {
             let worker = permit.clone();
-            permit
-                .wait(crate::worker_group::OwnedTask::spawn(async move {
-                    if worker.begin() {
-                        Some(work(HttpCaller::Task).await)
-                    } else {
-                        None
-                    }
-                }))
-                .await
+            let attempts = handoff.clone();
+            task = crate::worker_group::OwnedTask::spawn(async move {
+                if worker.begin() {
+                    Some(work(HttpCaller::Task, attempts).await)
+                } else {
+                    None
+                }
+            });
+            permit.wait(&mut task).await
         }
-        Err(_) if permit.begin() => Ok(crate::shared_runtime::block_on(work(HttpCaller::Executor))),
+        Err(_) if permit.begin() => Ok(crate::shared_runtime::block_on(work(
+            HttpCaller::Executor,
+            handoff.clone(),
+        ))),
         Err(_) => Err(BlockingAbandoned::Cancelled { started: false }),
-    }
+    };
+    finish_blocking(template, auth, &handoff, outcome)
 }
 
 /// Drive a future to completion on the current (non-async) thread.
@@ -924,24 +913,38 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// One blocking wire call's result and receipt, or why it was abandoned.
-type MeteredWireCall = Result<
-    (
-        Result<(String, u32, WireOutcome), HttpFailure>,
-        DataMovementReceipt,
-    ),
-    BlockingAbandoned,
->;
+/// A sent receipt travels with the worker's result until the waiting caller
+/// takes it. Dropping the receiver before or after delivery runs the same
+/// fallback, including when a completed result was never polled.
+struct HttpReceipt {
+    receipt: Option<DataMovementReceipt>,
+    sent_attempt: Option<Arc<AttemptHandoff>>,
+}
+
+impl HttpReceipt {
+    fn take(mut self) -> DataMovementReceipt {
+        self.receipt.take().expect("HTTP receipt collected once")
+    }
+}
+
+impl Drop for HttpReceipt {
+    fn drop(&mut self) {
+        if let (Some(receipt), Some(attempt)) = (&self.receipt, &self.sent_attempt)
+            && !attempt.final_claimed()
+        {
+            record_receipt(receipt);
+        }
+    }
+}
+
+type HttpReply = (Result<(String, u32, WireOutcome), HttpFailure>, HttpReceipt);
 
 async fn metered_http(
     caller: HttpCaller,
     template: &LlmReceiptTemplate,
     handoff: &Arc<AttemptHandoff>,
     call: impl Future<Output = Result<(String, u32, WireOutcome), HttpFailure>>,
-) -> (
-    Result<(String, u32, WireOutcome), HttpFailure>,
-    DataMovementReceipt,
-) {
+) -> HttpReply {
     let (result, observed) =
         crate::llm::http_diag::wire_attempts::observe_async(handoff.clone(), call).await;
     let result = match (result, caller) {
@@ -953,13 +956,14 @@ async fn metered_http(
     };
     // Each send and retry reports into this task's observation. A shared
     // client's counter can advance for a concurrent call on the same client.
-    finish_metering(
-        template,
+    let sent_attempt = observed.final_sent.then(|| handoff.clone());
+    let (result, receipt) = finish_metering(template, result, observed, false, wire_evidence);
+    (
         result,
-        observed,
-        false,
-        Some(handoff),
-        wire_evidence,
+        HttpReceipt {
+            receipt: Some(receipt),
+            sent_attempt,
+        },
     )
 }
 
@@ -969,13 +973,13 @@ fn finish_blocking(
     template: &LlmReceiptTemplate,
     auth: &AuthorizedDispatch,
     handoff: &AttemptHandoff,
-    outcome: MeteredWireCall,
+    outcome: Result<HttpReply, BlockingAbandoned>,
 ) -> Result<LlmCompletion, LlmCallError> {
     match outcome {
-        Ok((Ok(wire), receipt)) => Ok(completion_from_wire(wire, receipt)),
+        Ok((Ok(wire), receipt)) => Ok(completion_from_wire(wire, receipt.take())),
         Ok((Err(failure), receipt)) => Err(LlmCallError {
             diagnostic: failure.diagnostic,
-            receipt: Box::new(receipt),
+            receipt: Box::new(receipt.take()),
         }),
         // An attempt in flight may already have put the request on the
         // wire; positive-evidence bias (ADR-0034) records it as sent, here,
@@ -1712,23 +1716,25 @@ impl LlmProvider for OpenAiCompatLlm {
             HttpTarget::Admitted(_) => None,
         };
         let call_template = template.clone();
-        let handoff = Arc::new(AttemptHandoff::default());
-        let call_handoff = handoff.clone();
-        let outcome = run_http(&cancel, move |caller| async move {
-            let client = client.unwrap_or_else(|| {
-                let (config, policy) = built.expect("a request target carries its config");
-                ApiClient::new(config).with_content_egress_policy(policy)
-            });
-            metered_http(
-                caller,
-                &call_template,
-                &call_handoff,
-                client.chat_completion_with_wire_outcome(tuples, form),
-            )
-            .await
-        })
-        .await;
-        finish_blocking(&template, &request.auth, &handoff, outcome)
+        run_http(
+            &cancel,
+            &template,
+            &request.auth,
+            move |caller, call_handoff| async move {
+                let client = client.unwrap_or_else(|| {
+                    let (config, policy) = built.expect("a request target carries its config");
+                    ApiClient::new(config).with_content_egress_policy(policy)
+                });
+                metered_http(
+                    caller,
+                    &call_template,
+                    &call_handoff,
+                    client.chat_completion_with_wire_outcome(tuples, form),
+                )
+                .await
+            },
+        )
+        .await
     }
 
     async fn stream(
@@ -1918,25 +1924,27 @@ impl LlmProvider for OpenRouterLlm {
         // The retry loop reads the token too: `run_http` stops waiting
         // on a cancel, but only the loop can stop a retry being sent.
         let call_cancel = cancel.clone();
-        let handoff = Arc::new(AttemptHandoff::default());
-        let call_handoff = handoff.clone();
-        let outcome = run_http(&cancel, move |caller| async move {
-            let client = client
-                .unwrap_or_else(|| {
-                    let (config, policy) = built.expect("a request target carries its config");
-                    OpenRouterClient::new(config).with_content_egress_policy(policy)
-                })
-                .with_cancel(call_cancel);
-            metered_http(
-                caller,
-                &call_template,
-                &call_handoff,
-                client.chat_completion_diagnostic(tuples, &form, hint),
-            )
-            .await
-        })
-        .await;
-        finish_blocking(&template, &request.auth, &handoff, outcome)
+        run_http(
+            &cancel,
+            &template,
+            &request.auth,
+            move |caller, call_handoff| async move {
+                let client = client
+                    .unwrap_or_else(|| {
+                        let (config, policy) = built.expect("a request target carries its config");
+                        OpenRouterClient::new(config).with_content_egress_policy(policy)
+                    })
+                    .with_cancel(call_cancel);
+                metered_http(
+                    caller,
+                    &call_template,
+                    &call_handoff,
+                    client.chat_completion_diagnostic(tuples, &form, hint),
+                )
+                .await
+            },
+        )
+        .await
     }
 
     async fn stream(
@@ -2292,6 +2300,8 @@ pub(crate) fn recorded_receipts(
 
 #[cfg(test)]
 mod tests {
+    mod waiter_drop;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -3626,43 +3636,47 @@ mod tests {
                     .receipt,
                 );
             };
-            let _ = metered_handing_off(
-                &template,
-                &|| 0,
-                Some(&handoff),
-                || -> Result<(), HttpFailure> {
-                    match cancel {
-                        Cancel::InBackoff => {
-                            wire_attempts::sending();
-                            wire_attempts::sent();
-                            wire_attempts::retried(unavailable.clone(), None);
-                            cancel_now();
-                            // The retry loop sees the token: no retry is sent.
-                            Err(HttpFailure::new(Code::Cancelled, INFERENCE))
-                        }
-                        Cancel::InFlightRetried => {
-                            wire_attempts::sending();
-                            cancel_now();
-                            wire_attempts::sent();
-                            wire_attempts::retried(unavailable.clone(), None);
-                            Err(HttpFailure::new(Code::Cancelled, INFERENCE))
-                        }
-                        Cancel::InFlightFinal => {
-                            wire_attempts::sending();
-                            cancel_now();
-                            wire_attempts::sent();
-                            Ok(())
-                        }
-                        Cancel::BeforeSend => {
-                            cancel_now();
-                            wire_attempts::sending();
-                            wire_attempts::sent();
-                            Ok(())
-                        }
+            let completed = || {
+                Ok((
+                    String::new(),
+                    0,
+                    WireOutcome::plain(
+                        TerminalStatus::Completed,
+                        ConstrainedDecodingGrade::Unconstrained,
+                    ),
+                ))
+            };
+            let _ = block_on(metered_http(HttpCaller::Task, &template, &handoff, async {
+                match cancel {
+                    Cancel::InBackoff => {
+                        wire_attempts::sending();
+                        wire_attempts::sent();
+                        wire_attempts::retried(unavailable.clone(), None);
+                        cancel_now();
+                        // The retry loop sees the token: no retry is sent.
+                        Err(HttpFailure::new(Code::Cancelled, INFERENCE))
                     }
-                },
-                |_| (None, UsageReport::default()),
-            );
+                    Cancel::InFlightRetried => {
+                        wire_attempts::sending();
+                        cancel_now();
+                        wire_attempts::sent();
+                        wire_attempts::retried(unavailable.clone(), None);
+                        Err(HttpFailure::new(Code::Cancelled, INFERENCE))
+                    }
+                    Cancel::InFlightFinal => {
+                        wire_attempts::sending();
+                        cancel_now();
+                        wire_attempts::sent();
+                        completed()
+                    }
+                    Cancel::BeforeSend => {
+                        cancel_now();
+                        wire_attempts::sending();
+                        wire_attempts::sent();
+                        completed()
+                    }
+                }
+            }));
             let worker = capture.finish();
             let caller = caller.expect("the caller cancelled");
             let sent = |receipt: &DataMovementReceipt| !receipt.data_classes.is_empty();
