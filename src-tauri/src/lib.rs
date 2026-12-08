@@ -283,7 +283,8 @@ fn save_shutdown_graph(h: &ShutdownHandles) -> Outcome {
 
 fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     log::info!("shutdown.begin");
-    let late_deadline = handles.exit_deadline.deadline() - FRAMEWORK_RESERVE;
+    let process_deadline = handles.exit_deadline.deadline();
+    let late_deadline = process_deadline - FRAMEWORK_RESERVE;
     let first_pass = late_deadline - LATE_SAVE_RESERVE;
     let cutoff = |budget| first_pass.min(Instant::now() + budget);
     handles.app_workers.stop_producers();
@@ -366,14 +367,23 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
         &mut saves,
         cutoff(WRITER_JOIN + WAIT_MARGIN),
         move |h| {
-            // A late canonical writer still owns its accepted display rows.
-            // Keep its destination open through the shared recovery deadline.
+            // An accepted callback holds a transcript producer through its final append.
+            // This background step can keep the writer open during framework teardown.
             let _ = canonical_completion.recv_deadline(late_deadline);
-            match take_writer(&h.transcript_writer) {
+            let producers_done = h.transcript_producers.wait_for_drain(
+                None,
+                process_deadline.saturating_duration_since(Instant::now()),
+            );
+            let result = match take_writer(&h.transcript_writer) {
                 Some(writer) => Outcome::writer(writer.shutdown_result(Some(
                     late_deadline.saturating_duration_since(Instant::now()),
                 ))),
                 None => Outcome::Absent,
+            };
+            if producers_done {
+                result
+            } else {
+                Outcome::Timeout
             }
         },
     );
