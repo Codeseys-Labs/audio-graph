@@ -11,11 +11,13 @@ date: 2026-12-07
 [#713](https://github.com/Codeseys-Labs/audio-graph/issues/713) in the
 [local acceleration epic #691](https://github.com/Codeseys-Labs/audio-graph/issues/691).
 The desired dynamic CPU/Vulkan modules and optional CUDA pack cannot be
-introduced by enabling a Cargo feature. Two GGML copies in one executable
-are not two independent native runtimes; a plugin ABI version is not an
-exact build identity. This evidence is based on master `3299d681` and the
-published upstream sources observed on 2026-12-07, not on a new dependency
-lock or a release build.
+introduced by enabling a Cargo feature. The current `local-ml` build links
+two static GGML archive families with different private ABI layouts; the
+actual symbol-resolution/link map has not been audited for each target.
+Two names in one executable do not establish independent native runtimes,
+and a plugin API version is not an exact build identity. This evidence
+uses master `3299d681` and published upstream sources observed on
+2026-12-07, not a new dependency lock or a release build.
 
 Preserve [ADR-0007](0007-feature-gate-local-ml.md)'s cloud-only and current
 default paths, [ADR-0012](0012-turn-gated-incremental-prefill-llama-cpp.md)'s
@@ -171,26 +173,47 @@ Primary sources: private headers in
 2. **Per-engine persistent native workers, one pinned source and module set
    per worker.** Each child sees exactly one ABI, independent registry and
    model lifecycle. The desktop does not eagerly import the dynamic native
-   cores; failure becomes a bounded local-engine error. Costs: separate
-   core artifacts, IPC, process supervision, memory accounting and packaging
-   changes. Whisper still needs the binding/link change for its dynamic
-   backend build, but does not have to follow llama's GGML upgrades. The
-   same Windows DLL or ELF SONAME can exist in separate workers, not in the
-   same process. The native substrate proof below supports this path.
-3. **Keep today's static engines and defer dynamic GGML entirely.** No
-   packaging, ABI or IPC migration risk. Retains incompatible baked-in
-   accelerator dependencies and cannot satisfy #713's optional module pack.
-   This is the shipping posture until option 2 is qualified.
+   cores; a native abort becomes a bounded local-engine error rather than
+   terminating the app (ADR-0012 records an actual uncatchable llama.cpp
+   SIGABRT). Costs: separate core artifacts, IPC, process supervision,
+   memory accounting and packaging changes. Whisper still needs the
+   binding/link change, but does not have to follow llama's GGML upgrades.
+   The CPU substrate probe establishes single-core explicit loading and
+   execution in separate processes; it does not compare worker IPC with
+   a shared exact-source core or demonstrate two cores in one process.
+3. **Two independently pinned, symbol-namespaced cores in the app.**
+   Preserve independent engine upgrades and avoid IPC by giving each
+   native core and its modules genuinely separate exported/imported
+   symbols, registries, dependencies and generated bindings. Renaming
+   library files or using platform-specific local loader visibility alone
+   does not establish that isolation. A full symbol namespace/build and
+   link-map audit could establish feasibility, but none was performed
+   here; it would need maintenance across both upstreams and every target
+   and would not contain a native abort. Reconsider only with demonstrated
+   dual-model execution, symbol isolation and measured IPC advantage.
+4. **Keep today's static engines and defer dynamic GGML entirely.** Avoids
+   introducing a new dynamic-plugin ABI, packaging or IPC migration. It
+   does not resolve the existing overlapping static archive symbols;
+   which definitions are present/used in the shipped image is unverified
+   and may vary by linker and target. Retains baked-in accelerator
+   dependencies and cannot satisfy #713's optional module pack. This is
+   the shipping posture until the replacement is qualified; audit the
+   current link map and dual-consumer baseline rather than claim it safe.
 
 ## Decision Outcome
 
-Propose **option 2**, preserving option 3 as the shipping default until the
-qualification gates below pass. Revisit option 1 if both maintained
-bindings can build against one exact pin without a long-lived coupled fork,
-with identical approved artifacts, clean startup and two concurrent model
-fixtures. Do not use library-name renaming, static-link symbol ordering,
-`RTLD_LOCAL`, API version checks alone, DLL search-path overrides or a
-user-supplied module path as substitutes for this boundary.
+Propose **option 2**, preserving option 4 as the shipping default until the
+qualification gates below pass. This is a containment and maintenance
+decision, not a measured performance comparison. Upstream llama/Whisper/
+GGML/transcribe source headers have converged on some API-3 layouts; the
+published Rust crates lag and equal layouts alone do not prove equal
+builds. Revisit option 1 if maintained bindings can build both engines
+against one exact pin without a long-lived coupled fork, with identical
+approved artifacts, clean startup and two concurrent model fixtures.
+Revisit option 3 only with a proven per-target symbol namespace.
+Do not substitute library-name renaming, static-link symbol ordering,
+`RTLD_LOCAL`, API version checks, DLL search-path overrides or a
+user-supplied module path for either qualification.
 
 A worker is a dedicated long-lived local executable, launched lazily by the
 Rust backend for an admitted engine/profile. It is not a service on a
@@ -205,6 +228,65 @@ The parent owns resource reservations until unload or confirmed process
 exit, handles EOF/crash as a typed failure, and does not silently select
 another profile. No content or model path in worker diagnostics, no
 inherited credentials; prove policy and zero-egress boundaries separately.
+
+### Inventory and admission boundary
+
+Today [`llm/engine.rs`](../../src-tauri/src/llm/engine.rs) enumerates llama
+GPU devices before `ggml_admit`; [`speech/mod.rs`](../../src-tauri/src/speech/mod.rs)
+enumerates Whisper GPU-only ordinals. [`settings/compute.rs`](../../src-tauri/src/settings/compute.rs)
+maps these different binding-local indices into an `ExecutionProfile` and
+`ResidentLease`. The [local compute doctor](../../src-tauri/src/commands/local_compute.rs)
+projects from OS inventory and compiled capabilities; its prediction is
+not proof of native registration or placement.
+
+Keep OS driver/adapter inventory and scheduling in the parent. After an
+approved manifest preflight, the host admits a bounded probe/bootstrap
+reservation before launching a content-free worker with only the allowed
+backend modules. The worker enumerates its own registered devices and
+returns a typed capability report keyed by protocol/engine/build and
+worker-generation identity: backend kind, binding-local device ordinal,
+stable physical adapter identity where verifiable, device type and
+capabilities. It never receives audio, prompts, credentials or a model
+before the parent selects a profile and reserves model resources. Parent
+admission correlates the report with OS inventory and settings; an
+unverified physical identity is not permission to satisfy an explicit
+adapter pin. Native ordinal values are scoped to the reporting worker,
+never reused across engines or generations. The worker must validate the
+selected device against the same inventory before loading, report actual
+model placement/offload, and fail with a typed diagnostic on mismatch.
+Release the probe reservation on teardown or confirmed worker exit.
+
+The doctor must distinguish predicted/eligible, probed/registered and
+actual loaded placement, including absent or stale reports. Cache only
+validated reports keyed by verified build, worker generation and hardware
+inventory; invalidate on process exit or inventory change. Passive status
+polls never launch an unapproved worker or load a model; explicit local
+probe/admission refreshes the report. Preserve the scheduler's existing
+preference order, memory and thread accounting, and the absence of silent
+profile fallback. No host GGML import solely to enumerate devices.
+
+### Supervision and cancellation boundary
+
+The existing actor ownership is the starting point, not an implemented
+process supervisor. Each worker has a parent-owned control channel and
+OS containment/liveness mechanism. Only the intended pipe handles/descriptors
+and a minimized environment cross launch. On Windows qualify a Job Object
+with kill-on-close and assignment before worker execution; on Linux qualify
+parent-death notification with the race between spawn and registration
+closed, plus process-group cleanup; on macOS qualify an independent
+control-channel EOF/liveness watchdog able to terminate a worker even when
+the inference thread is blocked. No detached descendants. These are pilot
+requirements, not evidence that existing code implements them.
+
+Cancellation names a request, attempts cooperative native cancellation,
+and acknowledges only after the call has stopped and no later result can
+escape the request fence. If the engine cannot stop within the declared
+deadline, the supervisor terminates and reaps the entire worker
+containment group, invalidates its generation and returns a typed
+cancel/timeout/crash status; all outstanding work is resolved exactly once.
+Reservations remain charged until native unload/teardown is confirmed or
+the process has exited, including on parent shutdown. Reopen only after
+that fence; no orphaned native worker or stale model handle.
 
 Before launch/open, resolve a fixed app-owned resource root and exact
 engine/target/build ID from trusted manifest data, never from environment,
@@ -306,20 +388,43 @@ platform loader rules: [Windows DLL search](https://learn.microsoft.com/en-us/wi
 [Windows SetDefaultDllDirectories](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories),
 [Linux ld.so](https://man7.org/linux/man-pages/man8/ld.so.8.html),
 [Apple run-path dependent libraries](https://developer.apple.com/library/archive/documentation/DeveloperTools/Conceptual/DynamicLibraries/100-Articles/RunpathDependentLibraries.html).
-The existing release pipeline produces standalone executables as well as
-bundles; an independent packaging decision is necessary for worker resources
-and the one-binary accounting. Nothing here changes that pipeline. ARM64
-CPU variant/OS qualification is separate; don't extrapolate x64 outcomes.
+The [release workflow](../../.github/workflows/release.yml) currently ships
+Windows NSIS plus a raw standalone EXE, Linux AppImage/deb plus a raw
+standalone ELF, and a universal macOS DMG/`.app.tar.gz`. The
+[release artifact inventory](../../scripts/release-artifacts.mjs) expects
+those specific deliverables; [`tauri.conf.json`](../../src-tauri/tauri.conf.json)
+has no sidecar or GGML resource path. A multi-file dynamic worker runtime
+does not fit the existing raw single-file contract. Preserve those static
+standalone assets until a separate packaging decision explicitly chooses
+worker-backed bundles and/or a versioned portable archive (or a verified
+single-file distribution mechanism). A standalone without the approved
+pack must continue the existing supported mode or diagnose unavailability,
+not secretly download or discover a native library.
+
+For macOS, qualify either universal helper binaries and matching native
+slices or explicitly architecture-specific approved resources within the
+universal app; include helpers and native libraries in signing, notarization
+and the artifact inventory. Linux/Windows bundles need the same exact
+engine/target/build resource contract and complete transitive closure as
+their portable counterpart. Test install/uninstall, upgrade/rollback and
+offline launch with missing optional packs; no packaging or workflow
+changes are authorized by this proposed ADR. ARM64 CPU variant/OS
+qualification is separate; do not extrapolate x64 outcomes.
 
 Bounded next pilot, opt-in scratch/dev composition only:
 
 1. Pin both engine source archives plus toolchain, build options, generated
-   bindings and exact artifact manifests. Implement the explicit loader and
-   worker protocol in isolated dev executables; verify expected imports and
-   absence of eager engine/optional backends in the host. Test missing core,
-   missing CPU, wrong build, corrupt file, unexpected dependency, invalid
-   identity, decoy CWD/environment, and failure before native init; prove
-   mapped image paths. No fallback scanning. Repeat on the three target
+   bindings and exact artifact manifests. Audit current static link maps
+   and symbol provenance on each target and run the existing dual-engine
+   baseline; do not infer which GGML copy wins from Cargo order. Implement
+   the explicit loader, worker protocol and bounded probe admission in
+   isolated dev executables; verify actual imports and absence of eager
+   engine/optional backends in the host. Test missing core, missing CPU,
+   wrong build, corrupt file, unexpected dependency, invalid identity,
+   decoy CWD/environment, and failure before native init; prove mapped
+   image paths. Verify typed device inventory, binding ordinal/physical
+   adapter mapping, explicit pin refusal, re-probe on restart and stale
+   report rejection. No fallback scanning. Repeat on the three target
    families above, using a generic CPU floor; variants only after proving
    selection on appropriate hardware.
 2. Use small hash-pinned public/synthetic fixtures: the existing
@@ -328,14 +433,20 @@ Bounded next pilot, opt-in scratch/dev composition only:
    Force CPU (`n_gpu_layers=0`, Whisper `use_gpu=false`), verify registered
    CPU and actual placement, compare expected deterministic extraction and
    transcript against existing paths. Run both workers concurrently, reuse
-   llama context across calls, check PCM timing/order, cancellation, unload,
-   crash/EOF, and reservation lifetime. Assert no other registry/module
-   appeared and no network access. This is the missing **consumer** proof.
+   llama context across calls, check PCM timing/order, cancellation,
+   unload, crash/EOF, and reservation lifetime. Inject worker abort,
+   native hang, cancel during model load/inference, parent abrupt exit
+   and restart; prove bounded termination/reaping, no orphan or descendant
+   process, no late replies and no premature reservation release on each
+   target. Verify actual placement, no other registry/module and no
+   network access. This is the missing **consumer** proof.
 3. Test host startup with neither worker pack, cloud-only feature build and
    unchanged default build; unavailable local lane reports the expected
    diagnostic and never starts the unapproved worker. Run existing model
-   lifecycle and scheduler tests plus independent review. No default feature
-   flip, release/CI edits or installer changes as part of #821.
+   lifecycle and scheduler tests plus independent review. Record CPU
+   bootstrap/load/IPC time and resident memory relative to static baseline.
+   No default feature flip, release/CI edits or installer changes as part
+   of #821.
 4. #713 owns the remaining packaging/acceleration gates. First verify
    installed CPU-only and Vulkan-capable targets on actual hardware and
    clean machines without SDKs, optional GPU drivers or backend modules.
