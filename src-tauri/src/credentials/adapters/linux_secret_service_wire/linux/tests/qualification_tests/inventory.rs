@@ -445,8 +445,18 @@ fn inspect(source: &str, path: &str) -> Result<(), &'static str> {
         if has(&tokens, &["#", "[", "zbus", "::", "proxy"]) {
             return Err("raw D-Bus proxy attribute");
         }
-        for name in ["call_method", "call_with_flags", "Proxy", "ProxyBuilder"] {
+        for name in ["call_method", "call_with_flags", "ProxyBuilder"] {
             if has(&tokens, &[name]) {
+                return Err("raw D-Bus call surface");
+            }
+        }
+        // The transfer client imports the HTTP proxy type by its crate path.
+        // Continue to reject bare Proxy and all raw D-Bus calls in that file.
+        for (at, token) in tokens.iter().enumerate() {
+            if *token == Token::Code("Proxy")
+                && !(path == "http_client/pool/proxy.rs"
+                    && tokens[..at].ends_with(&[Token::Code("reqwest"), Token::Code("::")]))
+            {
                 return Err("raw D-Bus call surface");
             }
         }
@@ -562,6 +572,19 @@ fn source_directory() -> PathBuf {
 #[test]
 fn recovery_method_and_gate_source_inventory_is_closed() {
     scan(&source_directory()).unwrap();
+}
+
+#[test]
+fn http_client_proxy_is_distinct_from_a_dbus_proxy() {
+    let path = "http_client/pool/proxy.rs";
+    let import = "use reqwest::Proxy as HttpProxy;";
+    assert_eq!(inspect(import, path), Ok(()));
+    for extra in ["Proxy::new()", "bus.call_method()"] {
+        assert_eq!(
+            inspect(&format!("{import} fn f() {{ {extra}; }}"), path),
+            Err("raw D-Bus call surface")
+        );
+    }
 }
 
 #[test]

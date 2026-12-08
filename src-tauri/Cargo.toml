@@ -138,6 +138,8 @@ secret-service = { version = "=5.1.0", default-features = false }
 zbus5 = { package = "zbus", version = "=5.17.0", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Observe the same native proxy inputs as reqwest's locked hyper-util matcher.
+windows-registry = "0.6.1"
 rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.git", rev = "b50d4cb646c57fd0fd79452f71088d9a3e9521f7", default-features = false, features = ["feat_windows", "hotplug-recovery"] }
 # SID-native owner-only ACL hardening (seed 403d). Direct dep so `fs_util` can
 # resolve the current process token SID and apply owner-only DACLs without
@@ -183,6 +185,8 @@ windows = { version = "0.62.2", features = [
 windows-native-keyring-store = { version = "=1.1.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Observe the same native proxy inputs as reqwest's locked hyper-util matcher.
+system-configuration = "0.7"
 rsac = { git = "https://github.com/Codeseys-Labs/rust-crossplat-audio-capture.git", rev = "b50d4cb646c57fd0fd79452f71088d9a3e9521f7", default-features = false, features = ["feat_macos"] }
 # Safe descriptor-bound mounted-filesystem identity for canonical durability.
 # Target-only so Linux and Windows retain their existing dependency surface.
@@ -351,6 +355,8 @@ regex = "1"
 # ADR-0006). No `blocking`: every client is async and built by
 # `src/http_client.rs` (#717 part 2).
 reqwest = { version = "0.13.2", features = ["json", "multipart", "stream"] }
+# Use reqwest's own proxy parser for the captured transfer settings.
+hyper-util = { version = "0.1.20", features = ["client-proxy"] }
 # Already in the tree through reqwest's default `http2`. Named so an HTTP/2
 # refusal (`REFUSED_STREAM`) can be recognised in a reqwest error chain.
 h2 = "0.4"

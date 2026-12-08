@@ -76,6 +76,46 @@ const FULL: &str = "200 OK\r\nContent-Length: 11";
 const SUFFIX: &str = "206 Partial Content\r\nContent-Range: bytes 5-10/11\r\nContent-Length: 6";
 const DATA: &[u8] = b"model-bytes";
 
+#[tokio::test]
+async fn pooled_downloads_reuse_tcp_across_separate_verified_installs_and_cdn_redirects() {
+    if crate::http_client::test_server::run_in_direct_child() {
+        return;
+    }
+    use crate::http_client::test_server::{Server, ok};
+    let cdn = Server::start(|_| ok("model-bytes")).await;
+    let location = cdn.url.clone();
+    let host = Server::start(move |_| {
+        format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}/bytes\r\nContent-Length: 0\r\n\r\n")
+    }).await;
+    let pins = Manifest {
+        payload: Some(pin(DATA)),
+        ..Default::default()
+    };
+    for path in ["one", "two"] {
+        let store = Store::new();
+        let url = format!("{}/{path}", host.url);
+        install(&bare(&url), &pins, &store.0, |_| {}).await.unwrap();
+        assert_eq!(fs::read(store.0.join("fixture")).unwrap(), DATA);
+    }
+    let starts = host.requests();
+    assert_eq!(
+        starts.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(),
+        ["/one", "/two"]
+    );
+    for requests in [starts, cdn.requests()] {
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].peer, requests[1].peer,
+            "one accepted TCP socket per origin"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.authorization.is_none() && r.body.is_empty())
+        );
+    }
+}
+
 fn reply(range: Option<u64>, headers: &'static str, body: &[u8]) -> Reply {
     Reply {
         range,
