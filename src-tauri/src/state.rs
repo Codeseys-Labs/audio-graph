@@ -609,11 +609,9 @@ pub struct AppStateInner {
     /// The autosave loop (see
     /// [`spawn_graph_autosave`](crate::persistence::spawn_graph_autosave))
     /// polls this every ~500ms and exits promptly when set. The
-    /// `RunEvent::Exit` handler flips it, joins the thread within a bounded
-    /// budget, and then performs ONE final synchronous save
-    /// ([`autosave_final_save`](crate::persistence::autosave_final_save)) —
-    /// otherwise a clean File→Quit would lose up to ~30s of derived-graph
-    /// state to the next-missed autosave tick.
+    /// `RunEvent::Exit` handler sets it, attempts a bounded join, and saves
+    /// the graph. When a late transcript or extraction settles, finalization
+    /// refreshes the snapshot before completing the session index row.
     pub autosave_stop: Arc<AtomicBool>,
 }
 

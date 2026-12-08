@@ -587,7 +587,9 @@ The app logs its close as fixed codes. `logscan.ts` counts each one per launch, 
 - `shutdown.transcript_rows_unwritten count=<n>`, summed into `transcriptRowsUnwritten`;
 - `capture_stop.transcript_tail_unconfirmed` and `capture_stop.session_workers_pending`. The latter records that Stop reached its deadline with session workers still running.
 
-If an accepted transcript is still recovering, `shutdown.graph_save.done` records the first snapshot. Exit keeps the session row open while callbacks, extraction and proposals drain. Successful finalization saves the settled graph and updates the index counts before marking the row complete. If recovery exhausts grace, the row stays active and the next launch marks it crashed.
+Before the final graph write, Exit reopens a session row previously completed by Stop. If an accepted transcript is still recovering, `shutdown.graph_save.done` records the first snapshot. Exit keeps the row open while callbacks, extraction and proposals drain. Successful finalization publishes the settled graph and counts, then completes the row using the original Stop time when available. If a graph replacement fails, Exit uses the entity count from the surviving snapshot when readable. An active row left after failure or exhausted grace becomes crashed on the next launch.
+
+An `abandoned` save has reached the grace deadline. The process retains its worker handle during framework teardown. An armed exit reserves one second of the 20-second watchdog budget for that teardown. A blocked graph worker can still finish writing during that interval, while the row remains recoverable. If the index itself cannot be read or replaced, Exit still attempts the graph write and reports failure. In that case the previous index row can remain on disk.
 
 Any other line starting `close.` or `shutdown.` is counted in `unknown_exit_code` (expected 0). It means the app gained a code the kit does not know: read the source before trusting the verdict. The offline tests fail when a step name or a code in `src-tauri/src` is unknown to the kit.
 

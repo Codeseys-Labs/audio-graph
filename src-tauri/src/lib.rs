@@ -185,7 +185,7 @@ impl ShutdownHandles {
             let _ = saved.send(outcome);
             outcome
         })
-        .finish();
+        .finish_tracked();
         if outcome == Outcome::Timeout {
             results.pending.push((name, completion));
         } else if outcome != Outcome::Done {
@@ -269,9 +269,9 @@ fn close_capture_movement(
     outcome
 }
 
-fn save_shutdown_graph(h: &ShutdownHandles) -> Outcome {
-    if crate::persistence::autosave_final_save(
-        &h.session_id,
+fn save_shutdown_graph(h: &ShutdownHandles, session_id: &str) -> Outcome {
+    if crate::persistence::save_final_session_graph(
+        session_id,
         &h.knowledge_graph,
         &h.transcript_buffer,
     ) {
@@ -442,21 +442,22 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
     // Both graph writers serialize on the graph mutex. A late or panicked
     // periodic worker must never suppress the final snapshot.
     let refresh_snapshot = session_drain.is_empty() || !saves.pending.is_empty();
+    let (saved_session, final_session) = bounded(1);
     handles.tracked_step(
         "graph_save",
         &mut saves,
         cutoff(GRAPH_SAVE_BUDGET),
         move |h| {
-            // A prior Stop can already have closed the row. Reopen it while an
-            // accepted tail is outstanding, including if the watchdog ends recovery.
-            let index_ready = !refresh_snapshot
-                || crate::sessions::update_session_boundary(
-                    &h.current_session_id(),
-                    crate::sessions::SessionBoundary::FinalizationPending,
-                )
-                .is_ok();
-            let saved = save_shutdown_graph(h);
-            if index_ready { saved } else { Outcome::Failed }
+            // Reopen even an idle Stop before taking the graph mutex. Its prior
+            // capture end is restored only with a successful finalization permit.
+            let session_id = h.current_session_id();
+            let prior_stop = crate::sessions::reopen_session(&session_id);
+            let saved = save_shutdown_graph(h, &session_id);
+            let Ok(prior_stop) = prior_stop else {
+                return Outcome::Failed;
+            };
+            let _ = saved_session.send((session_id, prior_stop));
+            saved
         },
     );
     handles.tracked_step(
@@ -489,13 +490,16 @@ fn graceful_shutdown(handles: &Arc<ShutdownHandles>) {
             Ok(false) | Err(RecvTimeoutError::Disconnected) => return Outcome::Failed,
             Err(RecvTimeoutError::Timeout) => return Outcome::Timeout,
         }
-        if refresh_snapshot && save_shutdown_graph(h) != Outcome::Done {
+        let Ok((session_id, prior_stop)) = final_session.try_recv() else {
+            return Outcome::Failed;
+        };
+        if refresh_snapshot && save_shutdown_graph(h, &session_id) != Outcome::Done {
             return Outcome::Failed;
         }
         if Instant::now() >= late_deadline {
             return Outcome::Timeout;
         }
-        if crate::sessions::finalize_session(&h.current_session_id()).is_ok() {
+        if crate::sessions::finalize_session_after_save(&session_id, prior_stop).is_ok() {
             Outcome::Done
         } else {
             Outcome::Failed

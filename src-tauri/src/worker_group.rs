@@ -586,6 +586,14 @@ pub(crate) fn finalization_workers() -> &'static SessionWorkerGroup {
     &GROUP
 }
 
+/// Exit steps can wait for each other and drain application and process workers.
+/// Keep their own join handles outside all of those drains, through framework teardown.
+pub(crate) fn shutdown_step_workers() -> &'static SessionWorkerGroup {
+    static GROUP: std::sync::LazyLock<SessionWorkerGroup> =
+        std::sync::LazyLock::new(Default::default);
+    &GROUP
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

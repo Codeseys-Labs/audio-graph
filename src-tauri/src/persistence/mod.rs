@@ -3828,26 +3828,16 @@ const AUTOSAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30
 /// stats. Shared by the periodic autosave loop and the graceful-shutdown final
 /// save so both produce identical on-disk state.
 ///
-/// Snapshots `session_id` ONCE so the file path and the `update_stats` call
-/// target the same session even if a rotation lands between sub-steps. The
-/// caller is responsible for skipping the tick while `rotation_in_progress`.
+/// The caller snapshots the session ID once for the graph and its index row.
 fn run_autosave_tick(
     dir: &Path,
-    session_id: &Arc<RwLock<String>>,
+    session_id: &str,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
     periodic_stop: Option<&AtomicBool>,
 ) -> bool {
-    // Snapshot session_id ONCE at tick entry. Every subsequent write in this
-    // tick uses `current_sid` — never re-reads `session_id` — so the file path
-    // and the stats update are guaranteed to target the same session even if a
-    // rotation lands between sub-steps. Poisoned lock → recover; the inner
-    // String has no broken invariant.
-    let current_sid = match session_id.read() {
-        Ok(g) => g.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
-    let file_path = dir.join(format!("{}.json", current_sid));
+    let file_path = dir.join(format!("{session_id}.json"));
+    let still_wanted = || periodic_stop.is_none_or(|stop| !stop.load(Ordering::SeqCst));
 
     // ── Graph snapshot: save to disk + capture entity count ────────
     let (entity_count, graph_saved) = {
@@ -3859,43 +3849,47 @@ fn run_autosave_tick(
             }
         };
 
-        let node_count = graph.node_count();
-        let saved = node_count == 0 || graph.save_to_file(&file_path).is_ok();
-        if !saved {
-            log::warn!("autosave.graph_write_failed");
+        if !still_wanted() {
+            return true;
         }
-        (node_count as u64, saved)
+        let node_count = graph.node_count();
+        if node_count > 0 && graph.save_to_file(&file_path).is_ok() {
+            (node_count as u64, true)
+        } else {
+            // A failed replacement leaves the old file in place. Its index
+            // update might itself have been interrupted. An empty live graph
+            // also leaves any previous snapshot in place.
+            if node_count > 0 {
+                log::warn!("autosave.graph_write_failed");
+            }
+            let count = match file_path.try_exists() {
+                Ok(false) => Some(0),
+                Ok(true) => TemporalKnowledgeGraph::saved_node_count(&file_path)
+                    .ok()
+                    .map(|nodes| nodes as u64),
+                Err(_) => None,
+            };
+            let Some(count) = count else {
+                log::warn!("autosave.graph_count_unavailable");
+                return false;
+            };
+            (count, node_count == 0)
+        }
     };
 
     // ── Transcript buffer: segment + unique speaker counts ─────────
-    let (segment_count, speaker_count): (u64, u64) = match transcript_buffer.read() {
-        Ok(buf) => {
-            let segments = buf.len() as u64;
-            let speakers: HashSet<&str> =
-                buf.iter().filter_map(|s| s.speaker_id.as_deref()).collect();
-            (segments, speakers.len() as u64)
-        }
-        Err(e) => {
+    let transcript_counts = graph_saved.then(|| {
+        let buf = transcript_buffer.read().unwrap_or_else(|e| {
             log::warn!("autosave.transcript_lock_poisoned");
-            let buf = e.into_inner();
-            let segments = buf.len() as u64;
-            let speakers: HashSet<&str> =
-                buf.iter().filter_map(|s| s.speaker_id.as_deref()).collect();
-            (segments, speakers.len() as u64)
-        }
-    };
+            e.into_inner()
+        });
+        let speakers: HashSet<&str> = buf.iter().filter_map(|s| s.speaker_id.as_deref()).collect();
+        (buf.len() as u64, speakers.len() as u64)
+    });
 
     // ── Refresh session index stats ────────────────────────────────
-    // Pass the tick-start-cached `current_sid`, NOT a fresh read of
-    // session_id, so the stats update matches the file we just wrote above.
-    if crate::sessions::update_stats_if(
-        &current_sid,
-        segment_count,
-        speaker_count,
-        entity_count,
-        || periodic_stop.is_none_or(|stop| !stop.load(Ordering::SeqCst)),
-    )
-    .is_err()
+    if crate::sessions::update_stats_if(session_id, transcript_counts, entity_count, still_wanted)
+        .is_err()
     {
         log::warn!("autosave.stats_write_failed");
         return false;
@@ -3913,6 +3907,15 @@ fn run_autosave_tick(
 /// resolved — mirrors [`spawn_graph_autosave`] returning `None`.
 pub fn autosave_final_save(
     session_id: &Arc<RwLock<String>>,
+    knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
+    transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
+) -> bool {
+    let session_id = session_id.read().unwrap_or_else(|p| p.into_inner()).clone();
+    save_final_session_graph(&session_id, knowledge_graph, transcript_buffer)
+}
+
+pub(crate) fn save_final_session_graph(
+    session_id: &str,
     knowledge_graph: &Arc<Mutex<TemporalKnowledgeGraph>>,
     transcript_buffer: &Arc<RwLock<VecDeque<TranscriptSegment>>>,
 ) -> bool {
@@ -3994,6 +3997,7 @@ pub fn spawn_graph_autosave(
                     continue;
                 }
 
+                let session_id = session_id.read().unwrap_or_else(|p| p.into_inner()).clone();
                 run_autosave_tick(
                     &dir,
                     &session_id,
@@ -7638,7 +7642,7 @@ mod autosave_shutdown_tests {
             let (resume, release) = std::sync::mpsc::channel();
             let periodic = {
                 let graph = state.knowledge_graph.clone();
-                let session = state.session_id.clone();
+                let session = state.current_session_id();
                 let buffer = state.transcript_buffer.clone();
                 let stop = state.autosave_stop.clone();
                 std::thread::spawn(move || {

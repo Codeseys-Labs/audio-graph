@@ -92,6 +92,7 @@ pub(super) struct PendingStep {
     name: &'static str,
     deadline: Instant,
     result: mpsc::Receiver<Outcome>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 pub(super) fn start_step(
@@ -100,7 +101,7 @@ pub(super) fn start_step(
     work: impl FnOnce() -> Outcome + Send + 'static,
 ) -> PendingStep {
     let (send, result) = mpsc::channel();
-    let _ = thread::Builder::new()
+    let thread = thread::Builder::new()
         .name(format!("shutdown-{name}"))
         .spawn(move || {
             let outcome = work();
@@ -109,15 +110,24 @@ pub(super) fn start_step(
             } else {
                 Outcome::Timeout
             });
-        });
+        })
+        .ok();
     PendingStep {
         name,
         deadline,
         result,
+        thread,
     }
 }
 
 impl PendingStep {
+    pub(super) fn finish_tracked(mut self) -> Outcome {
+        if let Some(thread) = self.thread.take() {
+            crate::worker_group::shutdown_step_workers().retain_thread(thread);
+        }
+        self.finish()
+    }
+
     pub(super) fn finish(self) -> Outcome {
         let name = self.name;
         let outcome = match self
@@ -243,6 +253,34 @@ pub(crate) mod tests {
             Outcome::Done
         );
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn timed_out_tracked_step_remains_owned_until_its_panic_is_reaped() {
+        crate::user_data::in_private_test_process(|| {
+            let handles =
+                std::sync::Arc::new(crate::ShutdownHandles::new(&crate::state::AppState::new()));
+            let (release, held) = mpsc::channel();
+            let mut results = crate::ShutdownResults::default();
+            handles.tracked_step(
+                "panicking_save",
+                &mut results,
+                Instant::now() + Duration::from_millis(50),
+                move |_| {
+                    held.recv().unwrap();
+                    std::panic::resume_unwind(Box::new("save failed"));
+                },
+            );
+            let workers = crate::worker_group::shutdown_step_workers();
+            assert_eq!(results.pending.len(), 1);
+            assert_eq!(workers.pending(), 1);
+            drop(handles);
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            assert!(!results.wait_until(deadline));
+            assert!(workers.drain_on_exit(deadline));
+            assert_eq!(workers.pending(), 0);
+        });
     }
 
     #[test]

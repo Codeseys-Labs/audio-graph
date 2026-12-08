@@ -2377,7 +2377,7 @@ fn append_capture_lifecycle_movement(
         CaptureStarted if audit.is_ok() => {
             // The inventory is rebuildable. Its availability must not add an
             // admission requirement to the canonical writers or capture.
-            if update_session_boundary(&session_id, SessionBoundary::CaptureStarted).is_err() {
+            if crate::sessions::reopen_session(&session_id).is_err() {
                 log::warn!("session_index_resume_failed");
             }
             Ok(())
@@ -29476,16 +29476,20 @@ mod tests {
         let state = AppState::new();
         let session = state.current_session_id();
         crate::sessions::register_session(&session).unwrap();
+        add_shutdown_graph_entity(&state, "0");
+        (state, crate::user_data::graph_path(&session).unwrap())
+    }
+
+    fn add_shutdown_graph_entity(state: &AppState, name: &str) {
         state.knowledge_graph.lock().unwrap().add_entity(
             &crate::graph::entities::ExtractedEntity {
-                name: "0".into(),
+                name: name.into(),
                 entity_type: "0".into(),
                 description: None,
             },
             0.,
             "",
         );
-        (state, crate::user_data::graph_path(&session).unwrap())
     }
 
     #[test]
@@ -29499,15 +29503,7 @@ mod tests {
                 &state.transcript_buffer
             ));
             let previous = std::fs::read(&path).unwrap();
-            state.knowledge_graph.lock().unwrap().add_entity(
-                &crate::graph::entities::ExtractedEntity {
-                    name: "late".into(),
-                    entity_type: "0".into(),
-                    description: None,
-                },
-                1.0,
-                "",
-            );
+            add_shutdown_graph_entity(&state, "late");
             crate::sessions::update_session_boundary(
                 &sid,
                 crate::sessions::SessionBoundary::CaptureStopped,
@@ -29552,6 +29548,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_graph_replacement_reconciles_an_interrupted_previous_index_update() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            // The prior file rename landed, but its index write did not.
+            state
+                .knowledge_graph
+                .lock()
+                .unwrap()
+                .save_to_file(&path)
+                .unwrap();
+            assert_eq!(crate::sessions::find_session(&sid).unwrap().entity_count, 0);
+            add_shutdown_graph_entity(&state, "late");
+            state
+                .transcript_buffer
+                .write()
+                .unwrap()
+                .push_back(shutdown_test_row(0));
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            assert!(!crate::persistence::autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!((row.entity_count, row.segment_count), (1, 0));
+        });
+    }
+
+    #[test]
     fn shutdown_graph_stalled_after_stop_stays_owned_and_recoverable_after_grace() {
         crate::user_data::in_private_test_process(|| {
             let (state, path) = graph_shutdown_fixture();
@@ -29576,8 +29602,9 @@ mod tests {
             let logs = crate::test_log_capture::render(&capture.finish());
             assert!(logs.contains("shutdown.graph_save.abandoned"), "{logs}");
             let row = crate::sessions::find_session(&sid).unwrap();
-            let owned =
-                state.app_workers.pending() + crate::worker_group::process_workers().pending();
+            drop(handles);
+            let workers = crate::worker_group::shutdown_step_workers();
+            assert!(!workers.drain_on_exit(std::time::Instant::now() + Duration::from_millis(30)));
             drop(graph);
             assert_eq!(
                 (
@@ -29587,11 +29614,18 @@ mod tests {
                     row.entity_count
                 ),
                 ("active", None, None, 0),
-                "owned={owned}, {logs}"
+                "{logs}"
             );
-            assert!(
-                owned >= 1,
-                "the blocked graph worker must retain a join handle"
+            assert!(workers.drain_on_exit(cutoff + Duration::from_millis(850)));
+            let saved =
+                crate::graph::temporal::TemporalKnowledgeGraph::load_from_file(&path).unwrap();
+            assert_eq!(saved.node_count(), 1);
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!((row.status.as_str(), row.entity_count), ("active", 1));
+            crate::sessions::register_session(&uuid::Uuid::new_v4().to_string()).unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "crashed"
             );
         });
     }
