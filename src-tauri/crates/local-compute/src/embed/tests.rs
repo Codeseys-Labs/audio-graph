@@ -87,6 +87,39 @@ fn missing_and_corrupt_files_are_distinct() {
     }
 }
 #[test]
+fn model_pin_covers_the_verified_artifacts_and_vector_pipeline() {
+    let pin = model_spec().model_pin_digest.unwrap();
+    // Independently calculated from the canonical v1 manifest byte layout.
+    assert_eq!(
+        pin,
+        "6500525a0f4505e561f460243395e9f7e36e3d5a557e9280d4f0a7c9539c858d"
+    );
+    for changed in [
+        vector_space_pin(
+            TOKENIZER_SHA256,
+            TOKENIZER_SHA256,
+            MAX_TOKENS,
+            VECTOR_PIPELINE,
+        ),
+        vector_space_pin(WEIGHTS_SHA256, WEIGHTS_SHA256, MAX_TOKENS, VECTOR_PIPELINE),
+        vector_space_pin(
+            WEIGHTS_SHA256,
+            TOKENIZER_SHA256,
+            MAX_TOKENS + 1,
+            VECTOR_PIPELINE,
+        ),
+        vector_space_pin(
+            WEIGHTS_SHA256,
+            TOKENIZER_SHA256,
+            MAX_TOKENS,
+            "cls-pooling:v1",
+        ),
+    ] {
+        assert_ne!(pin, changed);
+    }
+}
+
+#[test]
 fn rejects_over_byte_limit_without_echo() {
     let req = request(["secret".repeat(MAX_INPUT_BYTES / 6 + 1)]);
     let d = admit(&req, &model_spec(), &CancellationToken::new()).unwrap_err();
@@ -124,7 +157,11 @@ fn cancelling_after_first_batch_stops_before_second() {
             calls.set(calls.get() + 1);
             assert_eq!(inputs.len(), BATCH);
             cancel.cancel();
-            Ok((vec![vec![0.0; DIM]; inputs.len()], 1))
+            Ok(BatchOutput {
+                vectors: vec![vec![0.0; DIM]; inputs.len()],
+                tokens: 1,
+                truncated_inputs: vec![false; inputs.len()],
+            })
         },
     );
     assert_eq!(result, Err(RuntimeErrorCode::Cancelled));
@@ -148,7 +185,11 @@ fn a_dropped_caller_stops_before_the_second_batch() {
             calls.set(calls.get() + 1);
             // The caller drops its future while the first batch runs.
             drop(waiting.take());
-            Ok((vec![vec![0.0; DIM]; inputs.len()], 1))
+            Ok(BatchOutput {
+                vectors: vec![vec![0.0; DIM]; inputs.len()],
+                tokens: 1,
+                truncated_inputs: vec![false; inputs.len()],
+            })
         },
     );
     assert_eq!(result, Err(RuntimeErrorCode::Cancelled));
@@ -195,12 +236,17 @@ fn tokenizer_and_vectors_match_independent_reference() {
         assert_eq!(model.encode(item).unwrap().get_ids(), fixture.ids);
     }
     let start = std::time::Instant::now();
-    let (vectors, tokens) = model.batch(&req.inputs).unwrap();
+    let BatchOutput {
+        vectors,
+        tokens,
+        truncated_inputs,
+    } = model.batch(&req.inputs).unwrap();
     println!("Batch inference: {:?}", start.elapsed());
     assert_eq!(
         tokens,
         fixtures.iter().map(|f| f.ids.len() as u64).sum::<u64>()
     );
+    assert_eq!(truncated_inputs, [false, false, true, false]);
     assert_eq!(vectors.len(), fixtures.len());
     for (vector, fixture) in vectors.iter().zip(fixtures) {
         assert_eq!(vector.len(), DIM);
@@ -231,10 +277,11 @@ fn provider_uses_scheduler_and_returns_local_receipt() {
         let provider = LocalEmbeddingProvider::open(directory(), scheduler.clone(), 2)
             .await
             .unwrap();
-        assert_eq!(
-            scheduler.try_snapshot().unwrap().reserved_ram_bytes,
-            HOST_BYTES
-        );
+        let ledger = scheduler.try_snapshot().unwrap();
+        assert_eq!(ledger.reserved_ram_bytes, HOST_BYTES);
+        assert_eq!(ledger.reserved_threads, 2);
+        assert_eq!(ledger.idle_residents, 1);
+        assert_eq!(ledger.active_residents, 0);
         let response = provider
             .embed(
                 request(["hello".into(), "".into()]),
@@ -248,14 +295,18 @@ fn provider_uses_scheduler_and_returns_local_receipt() {
         assert_eq!(response.receipt().endpoint_class, "in_process");
         assert_eq!(response.receipt().data_classes, vec![DataClass::Prompts]);
         assert_eq!(response.usage().embedding_inputs, Some(2));
+        assert_eq!(response.truncated_inputs(), Some([false, false].as_slice()));
         assert_eq!(
             provider.spec().model_pin_digest.as_deref(),
-            Some(WEIGHTS_SHA256)
+            model_spec().model_pin_digest.as_deref()
         );
         // Exercise the full bounded request across all four native batches.
         let response = provider
             .embed(
-                request((0..MAX_REQUEST).map(|_| "hello world ".repeat(300))),
+                request(
+                    (0..MAX_REQUEST)
+                        .map(|i| "hello ".repeat(MAX_TOKENS - if i % 3 == 0 { 1 } else { 2 })),
+                ),
                 CancellationToken::new(),
             )
             .await
@@ -265,12 +316,93 @@ fn provider_uses_scheduler_and_returns_local_receipt() {
             response.usage().input_tokens,
             Some((MAX_REQUEST * MAX_TOKENS) as u64)
         );
+        assert_eq!(
+            response.truncated_inputs().unwrap(),
+            (0..MAX_REQUEST).map(|i| i % 3 == 0).collect::<Vec<_>>()
+        );
         assert!(response.vectors().windows(2).all(|pair| {
             pair[0]
                 .iter()
                 .zip(&pair[1])
                 .all(|(a, b)| (a - b).abs() < 0.0001)
         }));
+        assert_eq!(scheduler.try_snapshot().unwrap().idle_residents, 1);
+    });
+}
+
+#[test]
+#[ignore = "requires the pinned MiniLM ONNX weights and tokenizer (AG_EMBED_MODEL_DIR) and ORT 1.27"]
+fn live_stt_reclaims_idle_model_and_provider_reopens_verified_files() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // Remove only a scratch tokenizer: the fixture shared by CI stays intact.
+    let scratch = tempfile::tempdir().unwrap();
+    for file in [WEIGHTS_FILE, TOKENIZER_FILE] {
+        std::fs::copy(directory().join(file), scratch.path().join(file)).unwrap();
+    }
+    rt.block_on(async {
+        let scheduler = LocalResourceScheduler::new(Cpu, 2 * 1024 * MIB, 4);
+        let provider = LocalEmbeddingProvider::open(scratch.path().into(), scheduler.clone(), 2)
+            .await
+            .unwrap();
+        let embed = || provider.embed(request(["hello world".into()]), CancellationToken::new());
+        let original = embed().await.unwrap();
+        let tokenizer = scratch.path().join(TOKENIZER_FILE);
+        let moved = tokenizer.with_extension("removed");
+        std::fs::rename(&tokenizer, &moved).unwrap();
+        // Resume an already verified resident without reopening files.
+        assert_eq!(embed().await.unwrap().vectors(), original.vectors());
+
+        let live_stt = scheduler
+            .admit(Request {
+                priority: Priority::P1LiveStt,
+                gpu: GpuPolicy::CpuOnly,
+                host_bytes: 128 * MIB,
+                gpu_overhead: 0,
+                layers: 0,
+                bytes_per_layer: 0,
+                host_includes_weights: true,
+                threads: ThreadPartition {
+                    whisper: 1,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let ledger = scheduler.try_snapshot().unwrap();
+        assert_eq!(ledger.idle_residents, 0);
+        assert_eq!(ledger.active_residents, 1);
+        assert_eq!(ledger.reserved_ram_bytes, 128 * MIB);
+        assert_eq!(ledger.reserved_threads, 1);
+
+        let busy = embed().await.err().unwrap();
+        assert_eq!(
+            busy.receipt.terminal_diagnostic,
+            Some(failure(RuntimeErrorCode::LocalResourceBusy))
+        );
+        assert!(busy.receipt.data_classes.is_empty());
+        assert_eq!(scheduler.try_snapshot().unwrap(), ledger);
+        drop(live_stt);
+
+        let missing = embed().await.err().unwrap();
+        assert_eq!(
+            missing.receipt.terminal_diagnostic,
+            Some(OpenError::MissingFile.diagnostic())
+        );
+        assert!(missing.receipt.data_classes.is_empty());
+        let ledger = scheduler.try_snapshot().unwrap();
+        assert_eq!(ledger.reserved_ram_bytes, 0);
+        assert_eq!(ledger.reserved_threads, 0);
+
+        std::fs::rename(moved, tokenizer).unwrap();
+        let reloaded = embed().await.unwrap();
+        assert_eq!(reloaded.vectors(), original.vectors());
+        assert_eq!(reloaded.truncated_inputs(), Some([false].as_slice()));
+        let ledger = scheduler.try_snapshot().unwrap();
+        assert_eq!(ledger.idle_residents, 1);
+        assert_eq!(ledger.active_residents, 0);
+        assert_eq!(ledger.reserved_ram_bytes, HOST_BYTES);
+        assert_eq!(ledger.reserved_threads, 2);
     });
 }
 #[test]

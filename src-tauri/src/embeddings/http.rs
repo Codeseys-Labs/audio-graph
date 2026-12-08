@@ -399,7 +399,7 @@ impl EmbeddingProvider for EmbeddingHttpProvider {
             .into_iter()
             .map(|item| item.embedding)
             .collect();
-        EmbeddingResponse::try_new(&request, self.spec(), vectors, receipt.clone())
+        EmbeddingResponse::try_new(&request, self.spec(), vectors, None, receipt.clone())
             .map_err(|error| rejected(receipt, Some(error)))
     }
 }

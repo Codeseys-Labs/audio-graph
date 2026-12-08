@@ -497,6 +497,13 @@ describe("GENERATED_PROVIDER_REGISTRY", () => {
       stage: "embeddings",
       transport: "local",
       required_features: ["embed-onnx"],
+      fixed_model_catalog: [
+        {
+          id: "sentence-transformers/all-MiniLM-L6-v2",
+          display_name: "all-MiniLM-L6-v2 (English)",
+          is_default: true,
+        },
+      ],
       ui_selectable: false,
       privacy: {
         data_boundary: "local_only",

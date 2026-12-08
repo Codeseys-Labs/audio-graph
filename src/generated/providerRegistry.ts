@@ -31,6 +31,13 @@ export const GENERATED_PROVIDER_REGISTRY = [
         ]
       }
     ],
+    "fixed_model_catalog": [
+      {
+        "id": "sentence-transformers/all-MiniLM-L6-v2",
+        "display_name": "all-MiniLM-L6-v2 (English)",
+        "is_default": true
+      }
+    ],
     "default_model": "sentence-transformers/all-MiniLM-L6-v2",
     "settings_groups": [
       "basic",

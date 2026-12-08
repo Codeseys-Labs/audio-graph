@@ -314,7 +314,7 @@ pub enum EmbeddingPurpose { Document, Query, GraphEntity, NoteSection }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddingModelSpec {
     pub model_id: String,
-    pub model_pin_digest: Option<String>, // SHA-256 for local weights; keys ADR-0029 index invalidation
+    pub model_pin_digest: Option<String>, // local vector-space pin; HTTP expected weights pin
     pub dimensions: usize,
     pub max_input_tokens: u32,
     pub max_batch_size: usize,
@@ -333,6 +333,7 @@ pub struct EmbeddingRequest {
 pub struct EmbeddingResponse {
     /// Adapter invariants: `vectors.len() == inputs.len()`, uniform `dimensions`, all values `f32::is_finite()`.
     pub vectors: Vec<Vec<f32>>,
+    pub truncated_inputs: Option<Vec<bool>>, // one flag per input; None = unknown
     pub dimensions: usize,
     pub metric: DistanceMetric,
     pub l2_normalized: bool,
@@ -365,6 +366,8 @@ pub trait EmbeddingProvider: Send + Sync {
 - **ADR-0029 rebuildable index key.** A vector index records the route ID, verified model pin, effective output dimensions, distance metric, L2 normalization flag and provider configuration fingerprint. A change to any field requires a rebuild from canonical data. An older manifest missing a field also requires a rebuild. Cross-session User World embeddings require `EgressBoundary::LocalInProcess`, matching ADR-0049 M6.
 - **HTTP configuration identity.** The fingerprint uses SHA-256 over the validated, canonical embedding request URL (including its deployment path), the exact requested model ID and the four exact UTF-8 prefixes in document, query, graph entity and note section order. Each field is byte-length-prefixed within the versioned fingerprint. The manifest stores the digest. Credential rotation and equivalent URL spellings preserve the key.
 - **HTTP pin evidence.** A configured pin states which weights are expected. An OpenAI-compatible embedding response can report a model name but provides no verified weight digest. Before using a persistent HTTP index, a caller must independently verify the weights served for this endpoint and model, and supply their SHA-256 to the provider's key constructor. A missing or mismatched configured pin prevents key construction. With the current response alone, vectors are available for immediate use only.
+- **Local model pin evidence.** The native MiniLM pin is a versioned SHA-256 over the verified ONNX weights and tokenizer SHA-256 strings, the fixed preprocessing/pooling/normalization pipeline identifier (each field byte-length-prefixed), and the maximum model token count (big-endian u64). Reverify both loaded artifacts on each load/reload. Changes to any of these, including vector-affecting implementation changes requiring a pipeline version bump, invalidate an earlier weights-only pin and require an index rebuild. The fixed native route has no external endpoint or mutable prefixes; its local vector-space pin can also serve as the configuration fingerprint. Use the spec of a successfully opened provider, not a filename or readiness estimate, to construct a future local manifest.
+- **Local input length.** The MiniLM adapter preserves its 256-token right-truncation behavior (including special tokens), reports one truncation flag per original request input, and counts only tokens actually embedded in usage. HTTP responses do not attest truncation, so their flags are unknown rather than false. The first local product caller must chunk text to approximately 128 model tokens, accounting for special tokens, and rechunk or refuse any truncated input before indexing. MiniLM is English-only; a multilingual model needs a separately verified pin and its own vector space (#803).
 
 ### 3.6 Sibling Native S2S (`provider_contract::realtime`)
 Preserves ADR-0006 separation from the composed STT→LLM→TTS pipeline while adopting `AuthorizedDispatch`, fail-closed `ProviderContentEgressPolicy`, `RuntimeDiagnostic`, `UsageReport`, `DataMovementReceipt`, and `CancellationToken` across `gemini/` and `openai_realtime/` (unblocking `#516`).
