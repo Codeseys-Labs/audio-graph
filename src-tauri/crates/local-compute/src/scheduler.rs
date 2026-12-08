@@ -483,14 +483,41 @@ pub struct IdleResident<T> {
     model: PhantomData<T>,
 }
 
+impl<T> IdleResident<T> {
+    /// Drop this resident before releasing its reservation. Another thread may
+    /// already own teardown; its reservation stays charged until drop finishes.
+    pub fn unload(&self) -> Result<bool, Error> {
+        let mut state = self.scheduler.0.state.lock().unwrap();
+        if let Some(index) = state.idle.iter().position(|(id, _)| *id == self.id) {
+            let (id, model) = state.idle.remove(index).unwrap();
+            drop(state);
+            self.scheduler.unload(id, model);
+            Ok(true)
+        } else if state.residents.contains_key(&self.id) {
+            Err(Error::LocalResourceBusy)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
 impl<T: Send + 'static> IdleResident<T> {
     /// Returns None if a higher-priority admission has claimed the model for eviction.
     pub fn resume(self) -> Option<(T, ResidentLease)> {
+        self.resume_or_return().ok()
+    }
+
+    /// On concurrent eviction return the original handle so the cache can
+    /// distinguish teardown in progress from a released reservation.
+    pub fn resume_or_return(self) -> Result<(T, ResidentLease), Self> {
         let mut state = self.scheduler.0.state.lock().unwrap();
-        let index = state.idle.iter().position(|(id, _)| *id == self.id)?;
-        let (_, payload) = state.idle.remove(index)?;
+        let Some(index) = state.idle.iter().position(|(id, _)| *id == self.id) else {
+            drop(state);
+            return Err(self);
+        };
+        let (_, payload) = state.idle.remove(index).unwrap();
         let allocation = state.residents[&self.id].allocation;
-        Some((
+        Ok((
             *payload.downcast::<T>().expect("parked type"),
             ResidentLease {
                 scheduler: self.scheduler.clone(),
@@ -503,12 +530,7 @@ impl<T: Send + 'static> IdleResident<T> {
 
 impl<T> Drop for IdleResident<T> {
     fn drop(&mut self) {
-        let mut state = self.scheduler.0.state.lock().unwrap();
-        if let Some(index) = state.idle.iter().position(|(id, _)| *id == self.id) {
-            let (id, model) = state.idle.remove(index).unwrap();
-            drop(state);
-            self.scheduler.unload(id, model);
-        }
+        let _ = self.unload();
     }
 }
 

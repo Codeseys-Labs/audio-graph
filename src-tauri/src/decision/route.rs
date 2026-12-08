@@ -577,6 +577,38 @@ struct NativeResidents {
     active: Vec<Arc<ActiveNative>>,
 }
 
+type LeasedNativeEngine = (
+    Arc<dyn DecisionEngine>,
+    audio_graph_local_compute::ResidentLease,
+);
+
+impl NativeResidents {
+    fn take_idle(
+        &mut self,
+        route_id: &str,
+        models_dir: &Path,
+        settings: &crate::settings::LocalComputeSettings,
+    ) -> Result<Option<LeasedNativeEngine>, audio_graph_decision_contract::DecisionError> {
+        let Some(mut slot) = self.idle.take() else {
+            return Ok(None);
+        };
+        if slot.route_id == route_id && slot.models_dir == models_dir && slot.settings == *settings
+        {
+            match slot.engine.resume_or_return() {
+                Ok(resident) => return Ok(Some(resident)),
+                Err(token) => slot.engine = token,
+            }
+        }
+        // An admission may own the destructor. Retain its token until it
+        // releases the lease, even when this new load cannot proceed.
+        if slot.engine.unload().is_err() {
+            self.idle = Some(slot);
+            return Err(audio_graph_decision_contract::DecisionError::LocalResourceBusy);
+        }
+        Ok(None)
+    }
+}
+
 struct ActiveNative {
     settings: crate::settings::LocalComputeSettings,
     route_id: &'static str,
@@ -688,6 +720,25 @@ impl EngineCache {
         assert_eq!(engine.egress(), Egress::Local);
         *self.fixture.lock().unwrap() = Some(engine);
     }
+    pub(crate) fn unload(
+        &self,
+    ) -> Result<bool, audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode> {
+        use audio_graph_ipc_contract::runtime_diagnostic::RuntimeErrorCode as Code;
+        let mut cache = self.cached.try_lock().map_err(|err| match err {
+            std::sync::TryLockError::WouldBlock => Code::LocalResourceBusy,
+            std::sync::TryLockError::Poisoned(_) => Code::Internal,
+        })?;
+        if !cache.active.is_empty() {
+            return Err(Code::LocalResourceBusy);
+        }
+        let Some(idle) = cache.idle.as_ref() else {
+            return Ok(false);
+        };
+        let removed = idle.engine.unload()?;
+        cache.idle.take();
+        Ok(removed)
+    }
+
     fn native(
         &self,
         authorized: &AuthorizedDecisionRoute,
@@ -711,15 +762,7 @@ impl EngineCache {
                 cache: self.cached.clone(),
             }));
         }
-        let resident = cached
-            .idle
-            .take()
-            .filter(|slot| {
-                slot.route_id == route.id
-                    && slot.models_dir == models_dir
-                    && slot.settings == *settings
-            })
-            .and_then(|slot| slot.engine.resume());
+        let resident = cached.take_idle(route.id, models_dir, settings)?;
         let was_loaded = resident.is_some();
         let (engine, lease) = match resident {
             Some(resident) => resident,
@@ -729,8 +772,10 @@ impl EngineCache {
                 let bytes = files
                     .iter()
                     .try_fold(0u64, |total, file| {
-                        std::fs::metadata(models_dir.join(route.model).join(file))
-                            .map(|m| total.saturating_add(m.len()))
+                        std::fs::metadata(
+                            crate::storage_roots::model_path(models_dir, route.model).join(file),
+                        )
+                        .map(|m| total.saturating_add(m.len()))
                     })
                     .map_err(|_| DecisionError::Internal)?;
                 let candle = route.engine == EngineKind::NativeD3;
@@ -748,8 +793,7 @@ impl EngineCache {
                         _ => DecisionError::Internal,
                     })?;
                 route.set_precision(&mut profile);
-                let mut config =
-                    audio_graph_decision_engine::EngineConfig::new(models_dir.to_path_buf());
+                let mut config = crate::models::decision_engine_config(models_dir);
                 config.execution_provider = match profile.resolved_backend {
                     ComputeBackend::Cpu => ExecutionProvider::Cpu,
                     ComputeBackend::Cuda => ExecutionProvider::Cuda,

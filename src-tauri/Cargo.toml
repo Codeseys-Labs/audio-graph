@@ -320,6 +320,9 @@ bzip2 = "0.6"
 # String similarity (entity resolution)
 strsim = "0.11.1"
 
+# Free space on the managed download destination volume.
+fs2 = "0.4.3"
+
 # Process enumeration (cross-platform)
 sysinfo = "0.38"
 

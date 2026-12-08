@@ -3,11 +3,7 @@
 > **Status:** Implemented baseline; retained as design rationale and gap ledger.
 > **Scope:** `src-tauri/src/models/`, `commands.rs`, `state.rs`, `lib.rs`
 
-> **Current code note:** `get_models_dir(app)` now resolves to the Tauri app
-> data `models/` directory, and `get_model_status`, `download_model_cmd`,
-> `delete_model_cmd`, and `load_llm_model` are registered Tauri commands.
-> Sections below preserve the original gap-closure reasoning and may still
-> describe planned refinements.
+The backend owns the managed model store, verified downloads and explicit cache unload. Sections 1 and 6 describe the current storage and transfer behavior. The remaining gap ledger records the original design.
 
 ---
 
@@ -17,47 +13,17 @@
 
 Earlier versions of [`get_models_dir()`](../src-tauri/src/models/mod.rs) returned `PathBuf::from("models")` — relative to CWD. That worked during `cargo tauri dev` (CWD = `src-tauri/`) but broke in production builds where the CWD is unpredictable (e.g., `/` on macOS, `C:\Windows\system32` on Windows).
 
-The current implementation resolves models under Tauri `app_data_dir()/models/`; `AsrConfig::with_models_dir*` and the speech startup path join selected filenames to that directory. [`AsrConfig::default()`](../src-tauri/src/asr/mod.rs) still contains a legacy relative fallback, but production startup uses the app-data model directory.
+### Managed model roots
 
-### Solution
+Production uses the app identifier and platform directories. Read-only discovery uses `resolve_models_dir`. A write creates the directory through `get_models_dir`. Model consumers resolve each filename through the same read-through policy. [Root resolution](../src-tauri/src/storage_roots.rs)
 
-Use Tauri v2's `app.path().app_data_dir()` as the canonical models root. The function signature changes to accept the Tauri `AppHandle`:
-
-```rust
-// models/mod.rs
-
-use tauri::Manager; // for .path()
-
-pub fn get_models_dir(app_handle: &tauri::AppHandle) -> Result<PathBuf, String> {
-    let base = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
-    let models_dir = base.join("models");
-    if !models_dir.exists() {
-        fs::create_dir_all(&models_dir)
-            .map_err(|e| format!("Failed to create models dir: {}", e))?;
-    }
-    Ok(models_dir)
-}
-```
-
-**Platform paths** (example for `com.rsac.audiograph`, the current Tauri identifier):
-| Platform | Path |
+| Platform | Default write destination for the desktop app |
 |---|---|
-| **macOS** | `~/Library/Application Support/com.rsac.audiograph/models/` |
-| **Linux** | `~/.local/share/com.rsac.audiograph/models/` |
-| **Windows** | `%APPDATA%\com.rsac.audiograph\models\` |
+| macOS | `~/Library/Application Support/com.rsac.audiograph/models/` |
+| Linux | `$XDG_DATA_HOME/com.rsac.audiograph/models/`, normally `~/.local/share/com.rsac.audiograph/models/` |
+| Windows | `%LOCALAPPDATA%\com.rsac.audiograph\models\` |
 
-### Dev-mode compatibility
-
-During `tauri dev`, `app_data_dir()` already resolves correctly — Tauri creates the app data directory for the dev bundle identifier. No special-casing needed.
-
-### Migration for existing files
-
-If users already have models in the old `./models/` directory:
-1. `get_models_dir()` checks the new location first.
-2. If a model file does not exist in the new location but exists at `./models/<filename>` (CWD-relative), log a warning suggesting the user move files. Do **not** auto-move, since the old path may point to shared storage.
+On Windows an existing roaming model remains readable at its original location until a local entry owns that filename. Section 6 describes migration and explicit profile overrides.
 
 ### Original Callers Updated by the Implementation
 
@@ -66,13 +32,15 @@ If users already have models in the old `./models/` directory:
 | [`list_models()`](../src-tauri/src/models/mod.rs) | Originally called `get_models_dir()` with no args | Now receives `AppHandle` through model commands |
 | [`download_model()`](../src-tauri/src/models/mod.rs) | Originally called `get_models_dir()` with no args | Now resolves app-data models dir from `AppHandle` |
 | [`list_available_models`](../src-tauri/src/commands.rs) | Originally called `list_models()` without app context | Now passes `app_handle` |
-| [`download_model_cmd`](../src-tauri/src/commands.rs) | Originally called `list_models()` + `download_model()` without app context | Now runs download work via `spawn_blocking` with `AppHandle` |
+| [`download_model_cmd`](../src-tauri/src/commands.rs) | Originally called `list_models()` + `download_model()` without app context | Now owns the filename claim for the asynchronous transfer and its publication |
 | [`AsrConfig::default()`](../src-tauri/src/asr/mod.rs) | Hardcoded `"models/ggml-small.en.bin"` | Runtime startup uses `with_models_dir_and_model()` |
 | [`run_speech_processor()`](../src-tauri/src/speech/mod.rs) | Originally created `AsrConfig::default()` | Startup resolves models dir from `AppHandle` before spawning the speech thread |
 
 ---
 
-## 2. Async Download Approach (G3)
+## 2. Original async download proposal (G3)
+
+The shipping installer awaits HTTP on the async runtime and sends blocking file verification, extraction and publication to the blocking pool. The following proposal predates that implementation.
 
 ### Problem
 
@@ -335,70 +303,33 @@ loadLlmModel: () => Promise<void>;
    └────────────────────┘    └────────────────────┘
 ```
 
-### Thread safety
+### Loading and unloading
 
-- `LlmEngine` contains `LlamaBackend` + `Arc<LlamaModel>` — both `Send + Sync`.
-- `LlamaContext` is **not** `Send`, but [`LlmEngine::run_inference()`](../src-tauri/src/llm/engine.rs:197) creates a fresh context per call, so the engine itself can live in `Arc<Mutex<...>>`.
-- `load_llm_model` does the heavy I/O on `spawn_blocking`, acquires the mutex only briefly to swap in the engine.
-- Speech processor thread holds the mutex lock during `extract_entities()` calls — this is the existing pattern and is acceptable since extraction is fast relative to ASR.
+The llama.cpp actor owns its native model and persistent context. Its scheduler lease stays active while a caller or queued request holds a claim. When idle, the actor parks the lease and can be evicted.
 
-### Unloading
+Invoke `unload_local_model` with `{"slot":"llm"}` or use the no-argument `unload_llm_model` alias. An explicit unload waits for idle actor teardown, releases that resident's lease, and clears its automatic reload target. The `decision` slot tears down the native decision cache. The result is `unloaded`, `already_unloaded`, `busy` during loading or inference, or `unsupported` for a workload with no application-owned cache in this build. A new explicit load or session can request the model again.
 
-Add a `unload_llm_model` command that sets `*guard = None`. This releases the model memory. Useful for switching models or freeing RAM.
+A successful unload also invalidates autoloads queued before it, including when the slot was already empty.
 
----
+## 6. Managed model storage and verification
 
-## 6. File Verification Approach (G5)
+On Windows the default write destination is `%LOCALAPPDATA%/<app identifier>/models`. The backend logs a warning when it detects the previous roaming folder. It resolves each model by name, preferring an existing local entry and otherwise reading the previous store. Both stores can be populated at once. Discovery leaves the original files in place. An explicit profile uses its own `app-data/models` directory. The separate session data override keeps its existing scope.
 
-### Problem
+The download manifest records the exact byte count and SHA-256 for each managed payload. Archives also carry member sizes and digests. The model list uses the compressed transfer size for archives and the sum of the required files for bundles. Ordinary readiness polling uses inexpensive file/layout checks. Requesting a managed download verifies an existing managed candidate before reusing it. [Payload manifest](../src-tauri/src/models/pins.json)
 
-Downloaded files are not verified. A partial download (interrupted network, disk full) leaves a corrupt file that causes `whisper-rs` or `llama-cpp-2` to panic or return opaque errors.
+Laya import writes `.audiograph-laya-imported` alongside the checkpoint files. Download preserves a complete imported checkpoint even when its filenames match the hosted model. Older multilingual exports can also be recognized by their layout. If an unmarked hosted layout differs from the pinned bytes, Download asks for explicit deletion before replacement. A complete unmarked import remains available for inference. Multilingual readiness and native loading use the export graph and configuration when the hosted layout is incomplete. They prefer the hosted layout when both are complete.
 
-### Solution: Size-based verification
+### Pin provenance, verified 2026-12-07
 
-After download completes, check the file size against expected values:
+- Hugging Face URLs contain immutable commit IDs. For LFS payloads, the manifest uses the revision API's `siblings[].lfs.sha256` and size. For ordinary Git files, the audit fetched that revision's bytes, checked the Git blob ID over the Git object header and content, and calculated SHA-256 over just the content. [Hugging Face Hub API](https://huggingface.co/docs/hub/api)
+- The k2-fsa release assets were hashed directly from their publisher URLs. The GitHub API confirmed their byte counts and reported a null digest for Zipformer (asset 143510207), pyannote (197666131), and TitaNet (198917204). Each archive member was sized and hashed from the verified compressed input. [Zipformer metadata](https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/assets/143510207), [pyannote metadata](https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/assets/197666131), [TitaNet metadata](https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/assets/198917204)
+- The 24 Moonshine components were sized and hashed from the publisher's HTTPS endpoints. Silero was hashed from its pinned GitHub source. A publisher changing bytes behind an existing URL requires a reviewed manifest update. The catalog currently offers no runtime pack. [Publisher URLs and digests](../src-tauri/src/models/pins.json)
 
-```rust
-// models/mod.rs
+Before opening a transfer, the installer checks free bytes on the destination volume for remaining payloads plus archive expansion. A model-scoped OS lock protects resumable partials and publication. Retries request the remaining byte range and validate the response boundaries. The complete SHA-256 covers the retained prefix and every new byte. Only verified files are renamed into place. Replacing a non-empty directory uses a recoverable rename pair. If the process exits between those renames, the next claim restores the previous installation.
 
-pub fn verify_model(path: &Path, expected_size: Option<u64>) -> Result<(), String> {
-    let metadata = fs::metadata(path)
-        .map_err(|e| format!("Cannot stat {}: {}", path.display(), e))?;
+After an interrupted first download, choose Download to resume. If the previous model is still installed and the replacement is staged, choose Retry. A complete verified stage can be published offline. If a file is temporarily unreadable, the installer keeps it for the next retry.
 
-    if metadata.len() == 0 {
-        fs::remove_file(path).ok(); // clean up empty file
-        return Err("Downloaded file is empty (0 bytes)".to_string());
-    }
-
-    if let Some(expected) = expected_size {
-        let actual = metadata.len();
-        // Allow 1% tolerance for content-length header inaccuracy
-        let tolerance = expected / 100;
-        if actual < expected.saturating_sub(tolerance) {
-            fs::remove_file(path).ok(); // clean up partial download
-            return Err(format!(
-                "File size mismatch: expected ~{} bytes, got {} bytes (likely partial download)",
-                expected, actual
-            ));
-        }
-    }
-
-    Ok(())
-}
-```
-
-**Integration point:** Called at the end of `download_model()` before emitting "complete". Also called by `check_model_readiness()` in `get_model_status`.
-
-### Known model sizes
-
-| Model | Filename | Expected size | Source |
-|---|---|---|---|
-| Whisper small.en | `ggml-small.en.bin` | ~487,654,400 bytes | Already in code as `WHISPER_MODEL_SIZE` |
-| LFM2-350M Q4_K_M | `lfm2-350m-extract-q4_k_m.gguf` | ~229,000,000 bytes | Stored as `LLM_EXPECTED_SIZE` |
-
-### Future: SHA256 checksums
-
-A stronger approach would be SHA256 verification. This can be added later by storing checksums alongside URLs in the model registry. Not in scope for the initial pass — size check catches the most common failure mode (partial downloads).
+Confirming Delete removes the model and its saved transfer data. For an unavailable model link, Delete removes the link itself. On a default Windows profile, deletion includes any copy with the same filename in the legacy Roaming store. The filename lock prevents deletion during an active installation.
 
 ---
 

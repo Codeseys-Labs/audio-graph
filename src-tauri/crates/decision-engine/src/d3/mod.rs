@@ -205,7 +205,7 @@ impl D3Engine {
         }
         Ok(Self {
             checkpoint,
-            directory: config.models_dir.join(checkpoint.id),
+            directory: (config.resolve_model)(&config.models_dir, checkpoint.id),
             workers: config
                 .cpu_threads
                 .map(|threads| {

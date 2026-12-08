@@ -4,6 +4,12 @@
 //! with progress reporting via Tauri events. Replaces the old shell-script
 //! based model setup with a cross-platform Rust implementation.
 
+mod transfer;
+pub(crate) use transfer::recover_model_for_read;
+#[cfg(test)]
+mod transfer_tests;
+
+use audio_graph_decision_engine::{LAYA_BUNDLE_FILES, LAYA_MULTILINGUAL_FILES, LayaLayout};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -59,12 +65,12 @@ struct ModelDef<'a> {
     name: &'static str,
     filename: &'static str,
     url: &'a str,
-    expected_size: Option<u64>, // bytes, with 1% tolerance
+    expected_size: Option<u64>, // cheap on-disk readiness check for bare files
     description: &'static str,
     /// When `Some`, this model ships as a `.tar.bz2` archive that extracts into a
     /// directory named `filename`; the slice lists the files that MUST exist
     /// inside it for the model to be considered valid. When `None`, the model is
-    /// a single bare file downloaded directly to `filename` (size-verified).
+    /// either a bare file or a component bundle.
     /// Generalizes the archive path so both the Zipformer ASR model and the
     /// pyannote diarization segmentation model (ADR-0017) share one downloader.
     archive_required_files: Option<&'static [&'static str]>,
@@ -91,46 +97,21 @@ pub const LLM_MODEL_FILENAME: &str = "lfm2-350m-extract-q4_k_m.gguf";
 // `LFM2-350M-Extract-Q4_K_M.gguf` (capitalized). The lowercase form 404s. The
 // local on-disk filename above stays lowercase by convention; only the remote
 // URL must match the published casing.
-const LLM_MODEL_URL: &str = "https://huggingface.co/LiquidAI/LFM2-350M-Extract-GGUF/resolve/main/LFM2-350M-Extract-Q4_K_M.gguf";
-const LLM_EXPECTED_SIZE: u64 = 229_000_000; // ~218MB Q4_K_M
+const LLM_MODEL_URL: &str = "https://huggingface.co/LiquidAI/LFM2-350M-Extract-GGUF/resolve/b8f758b9ff37b0cad9bedfc5223cb71e31aebe9c/LFM2-350M-Extract-Q4_K_M.gguf";
+const LLM_EXPECTED_SIZE: u64 = 229_310_080; // ~218MB Q4_K_M
 
-const SORTFORMER_MODEL_URL: &str = "https://huggingface.co/altunenes/parakeet-rs/resolve/main/diar_streaming_sortformer_4spk-v2.onnx";
+const SORTFORMER_MODEL_URL: &str = "https://huggingface.co/altunenes/parakeet-rs/resolve/26684938ff242cb4f7a65fad712476c6015a4477/diar_streaming_sortformer_4spk-v2.onnx";
 /// Public: canonical Sortformer ONNX model filename for diarization.
 pub const SORTFORMER_MODEL_FILENAME: &str = "diar_streaming_sortformer_4spk-v2.onnx";
-/// `pub(crate)` (rather than private) so `speech::tests_status`'s
-/// `make_diarization_config` tests can size a fixture file to exactly this
-/// value without duplicating the magic number.
-///
-/// audio-graph-586b review follow-up: this used to read `31_500_000`
-/// (~30MB), a value the pinned asset has never actually been. Re-verified
-/// live against the upstream repo (`x-linked-size` on the `resolve/main`
-/// HEAD, and the `/api/models/.../commits/main` history) while fixing the
-/// review findings: the file was uploaded exactly once, 2025-11-22, at
-/// 492,243,002 bytes (fp32, `sha256:cc520901a8cc25a8d7f7c2c8561a465709b67dd4f1df0572a97530087f3fbc73`
-/// per `x-linked-etag`), and the commit that first registered this constant
-/// (`b28c368`, 2026-04-02) postdates that upload — so the 31.5MB value was
-/// simply wrong from introduction, not a later "drift". With the old wrong
-/// constant, `sortformer_readiness` could never return `Ready` for the real
-/// asset: a user who had manually placed the genuine (correctly-sized) file
-/// regressed from a working neural backend (pre-586b's bare `.exists()`
-/// check accepted it) to a permanent, unfixable "re-download it" banner
-/// (the in-app download also targets this exact URL+size and would reject
-/// the very asset it just downloaded). Correcting the constant restores
-/// `Ready` for the genuine file without changing the verification mechanism
-/// (still 1%-tolerance size-only — see `verify_model_file` — so a
-/// truncated/corrupt download is still honestly `Invalid`). This does NOT
-/// reopen the ticket's own `(c)` BLOCKED call on shipping/recommending this
-/// download by default — that call stands on independent grounds (492MB
-/// unquantized hobbyist re-export, no in-app SHA-256 pinning yet); see the
-/// follow-up ticket for pinning `resolve/<sha>/` + the now-known SHA-256.
+/// Exact size of the pinned upstream ONNX payload.
 pub(crate) const SORTFORMER_EXPECTED_SIZE: u64 = 492_243_002; // ~492MB fp32 (verified 2026-08-23)
 
 /// Sherpa-onnx streaming Zipformer model directory name.
 pub const SHERPA_ZIPFORMER_20M: &str = "streaming-zipformer-en-20M";
 /// Sherpa-onnx Zipformer model archive URL (GitHub releases).
 const SHERPA_ZIPFORMER_20M_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2";
-/// Expected archive size (~20MB compressed, ~65MB extracted).
-const SHERPA_ZIPFORMER_20M_EXPECTED_SIZE: u64 = 65_000_000;
+/// Compressed archive bytes.
+const SHERPA_ZIPFORMER_20M_EXPECTED_SIZE: u64 = 127_887_156;
 /// Runtime files required by the Sherpa Zipformer streaming ASR worker.
 ///
 /// Keep this as the single source of truth for model validation and capture
@@ -164,35 +145,11 @@ const MOONSHINE_MEDIUM_STREAMING_EN_URL: &str =
 
 pub const LAYA_ENGLISH: &str = audio_graph_decision_engine::LAYA_ENGLISH;
 pub const LAYA_MULTILINGUAL: &str = audio_graph_decision_engine::LAYA_MULTILINGUAL;
-const LAYA_BUNDLE_FILES: &[&str] = audio_graph_decision_engine::LAYA_BUNDLE_FILES;
+// Written with the files in import staging so provenance follows the atomic rename.
+const LAYA_IMPORT_MARKER: &str = ".audiograph-laya-imported";
 const LAYA_ENGLISH_URL: &str =
     "https://huggingface.co/receptron/laya-onnx/resolve/d42786bdff8a7550316339c5fbf8f46caa83ea1b";
 const LAYA_MULTILINGUAL_URL: &str = "https://huggingface.co/soyelmismo/laya-multilingual-onnx/resolve/0966c4fa58da6878b39e7e14cb5e93313b82d828";
-const LAYA_MULTILINGUAL_FILES: &[&str] = &[
-    "model-fp32.onnx",
-    "rl_agent_config.json",
-    "tokenizer/tokenizer.json",
-    "tokenizer/tokenizer_config.json",
-];
-const LAYA_MULTILINGUAL_HASHES: &[(&str, &str)] = &[
-    (
-        "model-fp32.onnx",
-        "7147e7651132da5ee2c1791c52ea25d4b9f7d9d187b15b60b1373467a436d626",
-    ),
-    (
-        "rl_agent_config.json",
-        "9a669a70961064c3c6cc76d2afb8bc5fb10dcd8349bb66e5f7b9b1afb74440d5",
-    ),
-    (
-        "tokenizer/tokenizer.json",
-        "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
-    ),
-    (
-        "tokenizer/tokenizer_config.json",
-        "6c6b2d8e3c84ce0e671c129cd6b374b235d6f9863042a5836358d00a89bbb5a1",
-    ),
-];
-
 // Decision 3.0 (vllm-sr/d3-*): component directories named after the d3 engine ids, pinned to the
 // revisions the d3 parity fixtures were generated from.
 const D3_COMMON_FILES: [&str; 4] = [
@@ -279,14 +236,7 @@ pub const DIAR_EMB_TITANET_FILENAME: &str = "nemo_en_titanet_small.onnx";
 const DIAR_EMB_TITANET_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx";
 /// Minimum acceptable size for the TitaNet embedding `.onnx` (BUG 3f23).
 ///
-/// The published `nemo_en_titanet_small.onnx` is ~38 MB; we don't pin an exact
-/// `expected_size` because the upstream release carries no published SHA/size
-/// and a tight tolerance would reject a legitimately re-published model. A
-/// minimum-size floor is the least-surprising guard: a truncated/interrupted
-/// download or an HTML error page is bytes-to-KB, far below this floor, while
-/// any real model clears it comfortably. Readiness reports such a file as
-/// invalid (not ready) instead of waving it through to a runtime ONNX load
-/// failure. 8 MiB leaves a wide margin under the real ~38 MB size.
+/// Readiness uses a floor for manually supplied models. Managed transfers verify the exact pinned payload.
 pub const DIAR_EMB_TITANET_MIN_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Minimum acceptable on-disk size, in bytes, for a bare-file local model,
@@ -348,7 +298,7 @@ const MODELS: &[ModelDef] = &[
     ModelDef {
         name: "Whisper Tiny (English)",
         filename: WHISPER_MODEL_TINY_EN,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en.bin",
         expected_size: Some(77_700_000),
         description: "Fastest model (~75MB). 5x faster than Small, lower accuracy. Good for weak hardware.",
         archive_required_files: None,
@@ -357,7 +307,7 @@ const MODELS: &[ModelDef] = &[
     ModelDef {
         name: "Whisper Base (English)",
         filename: WHISPER_MODEL_BASE_EN,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin",
         expected_size: Some(147_500_000),
         description: "Best real-time balance (~142MB). 2-3x faster than Small on Apple Silicon.",
         archive_required_files: None,
@@ -366,7 +316,7 @@ const MODELS: &[ModelDef] = &[
     ModelDef {
         name: "Whisper Small (English)",
         filename: WHISPER_MODEL_SMALL_EN,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en.bin",
         expected_size: Some(487_654_400),
         description: "Default model (~466MB). Good accuracy/speed balance.",
         archive_required_files: None,
@@ -375,7 +325,7 @@ const MODELS: &[ModelDef] = &[
     ModelDef {
         name: "Whisper Medium (English)",
         filename: WHISPER_MODEL_MEDIUM_EN,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-medium.en.bin",
         expected_size: Some(1_533_800_000),
         description: "High accuracy (~1.5GB). Requires strong GPU for real-time.",
         archive_required_files: None,
@@ -384,7 +334,7 @@ const MODELS: &[ModelDef] = &[
     ModelDef {
         name: "Whisper Large v3 (Multilingual)",
         filename: WHISPER_MODEL_LARGE_V3,
-        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin",
         expected_size: Some(3_094_600_000),
         description: "Best accuracy (~3GB). Multilingual. Requires powerful GPU.",
         archive_required_files: None,
@@ -513,8 +463,6 @@ const MODELS: &[ModelDef] = &[
         name: "Pyannote Segmentation 3.0 (Clustering Diarization)",
         filename: DIAR_SEG_PYANNOTE_DIR,
         url: DIAR_SEG_PYANNOTE_URL,
-        // No published SHA/size; the archive verifier only checks the required
-        // files exist, so size verification is irrelevant for the archive itself.
         expected_size: None,
         description: "Speaker-segmentation model for unbounded clustering diarization (pyannote-3.0, MIT)",
         archive_required_files: Some(DIAR_SEG_PYANNOTE_REQUIRED_FILES),
@@ -524,7 +472,6 @@ const MODELS: &[ModelDef] = &[
         name: "NeMo TitaNet-small (Speaker Embedding)",
         filename: DIAR_EMB_TITANET_FILENAME,
         url: DIAR_EMB_TITANET_URL,
-        // No published size — verifier falls back to a non-empty check.
         expected_size: None,
         description: "Speaker-embedding model for unbounded clustering diarization (NeMo TitaNet-small, 16 kHz, dim 192)",
         archive_required_files: None,
@@ -544,6 +491,7 @@ pub struct ModelInfo {
     pub url: String,
     pub size_bytes: Option<u64>,
     pub is_downloaded: bool,
+    pub has_partial_download: bool,
     pub is_valid: bool,
     pub local_path: Option<String>,
     pub description: String,
@@ -624,7 +572,7 @@ pub fn create_decision_engine(
         log::warn!("{error}");
         audio_graph_decision_engine::DecisionError::Internal
     })?;
-    let mut config = audio_graph_decision_engine::EngineConfig::new(models_dir);
+    let mut config = decision_engine_config(&models_dir);
     config.execution_provider = execution_provider;
     config.allow_large_choice_sets = allow_large_choice_sets;
     #[cfg_attr(
@@ -637,6 +585,12 @@ pub fn create_decision_engine(
     #[cfg(feature = "decision-clef")]
     audio_graph_decision_engine::clef::register(&mut registry);
     registry.create(id, &config)
+}
+
+pub(crate) fn decision_engine_config(root: &Path) -> audio_graph_decision_engine::EngineConfig {
+    let mut config = audio_graph_decision_engine::EngineConfig::new(root.to_owned());
+    config.resolve_model = |root, name| crate::storage_roots::model_path(root, name);
+    config
 }
 
 /// Route pins and readiness share the model manager's download definitions.
@@ -655,28 +609,13 @@ pub(crate) fn decision_model_cached(models_dir: &Path, id: &str) -> bool {
     MODELS
         .iter()
         .find(|model| model.filename == id)
-        .is_some_and(|model| model_exists_and_is_valid(&models_dir.join(id), model).1)
+        .is_some_and(|model| {
+            model_exists_and_is_valid(&crate::storage_roots::model_path(models_dir, id), model).1
+        })
 }
 
-/// Directory layouts `Model::load` reads for a Laya checkpoint: the `export/` bundle (`laya.onnx` with
-/// external data and `laya_config.json`, what `multilingual.py` writes) and, for multilingual, the hosted
-/// repository layout its model-manager entry downloads.
-fn laya_layouts(checkpoint: &str) -> Option<&'static [&'static [&'static str]]> {
-    match checkpoint {
-        LAYA_ENGLISH => Some(&[LAYA_BUNDLE_FILES]),
-        LAYA_MULTILINGUAL => Some(&[LAYA_MULTILINGUAL_FILES, LAYA_BUNDLE_FILES]),
-        _ => None,
-    }
-}
-
-/// Whether `path` holds a Laya bundle in a layout other than the one the model manager downloads (an
-/// imported multilingual `export/` bundle). It is valid as is, so a download must not replace it.
-fn is_imported_laya_layout(path: &Path, filename: &str, hosted: Option<&[&str]>) -> bool {
-    laya_layouts(filename).is_some_and(|layouts| {
-        layouts
-            .iter()
-            .any(|files| Some(*files) != hosted && verify_archive_dir(path, files))
-    })
+fn is_laya_checkpoint(checkpoint: &str) -> bool {
+    matches!(checkpoint, LAYA_ENGLISH | LAYA_MULTILINGUAL)
 }
 
 /// Serializes Laya imports: the single-instance app then owns every `.importing` directory it finds.
@@ -696,18 +635,18 @@ fn install_laya_bundle_into(
     checkpoint: &str,
     source: &Path,
 ) -> Result<PathBuf, String> {
-    let layouts = laya_layouts(checkpoint).ok_or("Unknown Laya checkpoint")?;
-    let files = layouts
-        .iter()
-        .copied()
-        .find(|files| verify_archive_dir(source, files))
+    if !is_laya_checkpoint(checkpoint) {
+        return Err("Unknown Laya checkpoint".into());
+    }
+    let layout = LayaLayout::detect(checkpoint, source)
         .ok_or("Laya export is missing required non-empty bundle files")?;
     // Held from the target check to the final rename so no import removes another's staging directory.
     let _import = LAYA_IMPORT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _claim = transfer::Workspace::claim(root, checkpoint)?;
     let target = root.join(checkpoint);
-    if target.exists() {
+    if fs::symlink_metadata(crate::storage_roots::model_path(root, checkpoint)).is_ok() {
         return Err(
             "Model already exists; delete it explicitly before importing a replacement".into(),
         );
@@ -719,7 +658,7 @@ fn install_laya_bundle_into(
     }
     fs::create_dir(&staging).map_err(|e| format!("Failed to create import directory: {e}"))?;
     let result = (|| {
-        for component in files {
+        for component in layout.required_files() {
             let destination = staging.join(component);
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)
@@ -728,6 +667,11 @@ fn install_laya_bundle_into(
             fs::copy(source.join(component), destination)
                 .map_err(|e| format!("Failed to copy bundle component: {e}"))?;
         }
+        if LayaLayout::detect(checkpoint, &staging) != Some(layout) {
+            return Err("Copied Laya export is incomplete".into());
+        }
+        fs::write(staging.join(LAYA_IMPORT_MARKER), [])
+            .map_err(|e| format!("Failed to record Laya import: {e}"))?;
         fs::rename(&staging, &target).map_err(|e| format!("Failed to install Laya bundle: {e}"))?;
         Ok(target)
     })();
@@ -778,29 +722,28 @@ fn verify_archive_dir(path: &Path, required_files: &[&str]) -> bool {
         })
 }
 
-fn component_digest_matches(path: &Path, expected: &str) -> bool {
+fn component_digest_matches(path: &Path, expected: &str) -> std::io::Result<bool> {
     let mut expected_bytes = [0_u8; 32];
     if hex::decode_to_slice(expected, &mut expected_bytes).is_err() {
-        return false;
+        return Ok(false);
     }
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
+    let mut file = fs::File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 65_536];
     loop {
         match std::io::Read::read(&mut file, &mut buffer) {
             Ok(0) => break,
             Ok(count) => digest.update(&buffer[..count]),
-            Err(_) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
-    digest.finalize()[..] == expected_bytes
+    Ok(digest.finalize()[..] == expected_bytes)
 }
 
 pub fn silero_vad_valid(path: &Path) -> bool {
     verify_model_file(path, Some(SILERO_VAD_SIZE))
-        && component_digest_matches(path, SILERO_VAD_SHA256)
+        && component_digest_matches(path, SILERO_VAD_SHA256).unwrap_or(false)
 }
 
 fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) -> bool {
@@ -813,7 +756,8 @@ fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) ->
             _ => None,
         };
         if let Some(pin) = pin {
-            return verify_model_file(path, expected_size) && component_digest_matches(path, pin);
+            return verify_model_file(path, expected_size)
+                && component_digest_matches(path, pin).unwrap_or(false);
         }
     }
     if filename == SILERO_VAD_FILENAME {
@@ -824,22 +768,25 @@ fn verify_bare_model(path: &Path, filename: &str, expected_size: Option<u64>) ->
 }
 
 fn model_exists_and_is_valid(path: &Path, def: &ModelDef) -> (bool, bool) {
+    // An unavailable link still owns the filename and can be explicitly deleted.
+    if fs::symlink_metadata(path).is_err() {
+        return (false, false);
+    }
     if let Some(required) = def.archive_required_files {
-        let exists = path.exists();
-        return (exists, exists && verify_archive_dir(path, required));
+        return (true, verify_archive_dir(path, required));
     }
     if let Some(required) = def.component_required_files {
-        let exists = path.exists();
-        // An imported Laya export is installed even though it is not the downloaded layout.
-        let valid = verify_archive_dir(path, required)
-            || is_imported_laya_layout(path, def.filename, def.component_required_files);
-        return (exists, exists && valid);
+        let valid = if is_laya_checkpoint(def.filename) {
+            LayaLayout::detect(def.filename, path).is_some()
+        } else {
+            verify_archive_dir(path, required)
+        };
+        return (true, valid);
     }
 
-    let exists = path.exists();
     (
-        exists,
-        exists && verify_bare_model(path, def.filename, def.expected_size),
+        true,
+        verify_bare_model(path, def.filename, def.expected_size),
     )
 }
 
@@ -849,7 +796,7 @@ fn check_model_readiness(
     filename: &str,
     expected_size: Option<u64>,
 ) -> ModelReadiness {
-    let path = models_dir.join(filename);
+    let path = crate::storage_roots::model_path(models_dir, filename);
     if !path.exists() {
         ModelReadiness::NotDownloaded
     } else if verify_model_file(&path, expected_size) {
@@ -909,20 +856,23 @@ pub fn get_model_status(app: &AppHandle) -> Result<ModelStatus, String> {
 // ---------------------------------------------------------------------------
 
 /// List all known models and their download/validation status.
-pub fn list_models(app: &AppHandle) -> Result<Vec<ModelInfo>, String> {
+pub fn list_models<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<ModelInfo>, String> {
     let models_dir = resolve_models_dir(app)?;
 
     Ok(MODELS
         .iter()
         .map(|def| {
-            let path = models_dir.join(def.filename);
+            let path = crate::storage_roots::model_path(&models_dir, def.filename);
             let (exists, valid) = model_exists_and_is_valid(&path, def);
             ModelInfo {
                 name: def.name.to_string(),
                 filename: def.filename.to_string(),
                 url: def.url.to_string(),
-                size_bytes: def.expected_size,
+                size_bytes: transfer::manifest(def)
+                    .ok()
+                    .map(|pins| pins.transfer_size()),
                 is_downloaded: exists,
+                has_partial_download: transfer::Workspace::has_partial(&models_dir, def.filename),
                 is_valid: valid,
                 local_path: if exists {
                     Some(path.to_string_lossy().to_string())
@@ -1014,610 +964,34 @@ async fn download_disk_work<T: Send + 'static>(
         .map_err(|e| format!("Download task failed: {e}"))?
 }
 
-async fn create_download_file(
-    path: &Path,
-) -> std::io::Result<tokio::io::BufWriter<tokio::fs::File>> {
-    // Batch the 8 KiB progress reads into fewer blocking-pool file writes.
-    let file = tokio::fs::File::create(path).await?;
-    Ok(tokio::io::BufWriter::with_capacity(64 * 1024, file))
-}
-
-async fn valid_downloaded_file(path: &Path, def: &ModelDef<'_>) -> Result<bool, String> {
-    let path = path.to_owned();
-    let filename = def.filename;
-    let size = def.expected_size;
-    download_disk_work(move || Ok(verify_bare_model(&path, filename, size))).await
-}
-
-async fn remove_download_path(path: &Path) -> Result<(), String> {
-    let path = path.to_owned();
-    download_disk_work(move || remove_path(&path)).await
-}
-
-async fn valid_download_directory(
-    path: &Path,
-    required: &'static [&'static str],
-) -> Result<bool, String> {
-    let path = path.to_owned();
-    download_disk_work(move || Ok(verify_archive_dir(&path, required))).await
-}
-
-async fn component_download_is_cached(
-    target: &Path,
-    def: &ModelDef<'_>,
-    required: &'static [&'static str],
-    hashes: &[(&str, &str)],
-) -> Result<bool, String> {
-    let target = target.to_owned();
-    let filename = def.filename;
-    let hosted = def.component_required_files;
-    let files: Vec<_> = hashes
-        .iter()
-        .map(|(name, hash)| (target.join(name), hash.to_string()))
-        .collect();
-    download_disk_work(move || {
-        // Preserve an imported export bundle even if its layout differs from the hosted files.
-        Ok(is_imported_laya_layout(&target, filename, hosted)
-            || (verify_archive_dir(&target, required)
-                && files
-                    .iter()
-                    .all(|(path, hash)| component_digest_matches(path, hash))))
-    })
-    .await
-}
-
-/// Download a model file by filename with progress reporting via Tauri events.
-///
-/// Looks up the model definition by filename. If the file already exists and
-/// is valid, returns its path immediately. Otherwise performs an HTTP
-/// download on the shared runtime, emitting `model-download-progress` events at most once per
-/// second (plus a final event on completion or error). Each event includes
-/// `elapsed_ms` so the frontend can compute `(total - downloaded) * elapsed /
-/// downloaded` as an ETA.
-pub async fn download_model(app: &AppHandle, filename: &str) -> Result<String, String> {
+pub async fn download_model<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    filename: &str,
+) -> Result<String, String> {
     use tauri::Emitter;
-
     let def = MODELS
         .iter()
-        .find(|m| m.filename == filename)
-        .ok_or_else(|| format!("Unknown model filename: {}", filename))?;
-
+        .find(|model| model.filename == filename)
+        .ok_or_else(|| format!("Unknown model filename: {filename}"))?;
+    let pins = transfer::manifest(def)?;
     let handle = app.clone();
-    let models_dir = download_disk_work(move || get_models_dir(&handle)).await?;
-    let target_path = models_dir.join(filename);
-
-    if let Some(required) = def.component_required_files {
-        return download_component_directory_model(app, def, required, &models_dir, &target_path)
-            .await;
-    }
-
-    if let Some(required) = def.archive_required_files {
-        return download_archive_model(app, def, required, &models_dir, &target_path).await;
-    }
-
-    download_bare_model(def, &models_dir, |progress| {
+    let root = download_disk_work(move || get_models_dir(&handle)).await?;
+    transfer::install(def, pins, &root, |progress| {
         let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, progress);
     })
     .await
 }
 
-async fn download_bare_model(
-    def: &ModelDef<'_>,
-    models_dir: &Path,
-    mut emit_progress: impl FnMut(&DownloadProgress),
-) -> Result<String, String> {
-    let filename = def.filename;
-    let target_path = models_dir.join(filename);
-    if valid_downloaded_file(&target_path, def).await? {
-        return Ok(target_path.to_string_lossy().to_string());
-    }
-
-    // Keep the existing entry, including a symlink with an unavailable target,
-    // until the verified file can replace it in one rename.
-    // Download to a sibling `.download` temp file and rename onto `target_path`
-    // only AFTER verification (P3). Writing straight to `target_path` means a
-    // kill mid-download leaves a truncated file that, for `expected_size:None`
-    // models, passes `verify_model_file` and is reported ready. The archive
-    // path already uses this temp+rename idiom; mirror it here.
-    let download_path = models_dir.join(format!("{filename}.download"));
-    let _ = tokio::fs::remove_file(&download_path).await;
-
-    let client = build_download_client();
-    let response = client
-        .get(def.url)
-        .await
-        .map_err(|e| format!("Download failed: {}", e))?
-        // A 404/403/HTML error page would otherwise stream into the file and
-        // (for `expected_size:None` models) pass verification as a ready model
-        // (P1). Reject any non-2xx status immediately.
-        .error_for_status()
-        .map_err(|e| format!("Download failed: {}", e))?;
-
-    // `content_length()` is `None` when the server omits `Content-Length`.
-    // We encode that as `0` on the wire so the payload type stays a plain
-    // `u64` and the frontend can branch on `total_bytes === 0`.
-    let total_size = response.content_length().unwrap_or(0);
-    let mut downloaded: u64 = 0;
-
-    let mut file = create_download_file(&download_path)
-        .await
-        .map_err(|e| format!("Failed to create file: {}", e))?;
-
-    let mut reader = response;
-    let mut buffer = vec![0u8; 8192];
-
-    let start = Instant::now();
-    let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
-
-    loop {
-        let bytes_read = match reader.read(&mut buffer).await {
-            Ok(n) => n,
-            Err(e) => {
-                let err_msg = format!("Read error: {}", e);
-                drop(file);
-                let _ = tokio::fs::remove_file(&download_path).await;
-                let progress =
-                    build_progress(def, downloaded, total_size, start.elapsed(), "error");
-                emit_progress(&progress);
-                return Err(err_msg);
-            }
-        };
-        if bytes_read == 0 {
-            break;
-        }
-
-        file.write_all(&buffer[..bytes_read])
-            .await
-            .map_err(|e| format!("Write error: {}", e))?;
-
-        downloaded += bytes_read as u64;
-
-        if throttle.should_emit(Instant::now()) {
-            let progress =
-                build_progress(def, downloaded, total_size, start.elapsed(), "downloading");
-            emit_progress(&progress);
-        }
-    }
-    // Finish buffered writes before checking the file size and digest.
-    file.flush()
-        .await
-        .map_err(|e| format!("Write error: {e}"))?;
-    drop(file);
-
-    if !valid_downloaded_file(&download_path, def).await? {
-        let actual_size = tokio::fs::metadata(&download_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let _ = tokio::fs::remove_file(&download_path).await;
-        let err_msg = format!(
-            "Download verification failed for '{}': got {} bytes, expected ~{:?} bytes",
-            filename, actual_size, def.expected_size
-        );
-        let progress = build_progress(def, downloaded, total_size, start.elapsed(), "error");
-        emit_progress(&progress);
-        return Err(err_msg);
-    }
-
-    // Atomic install: rename the verified temp file onto the canonical path so
-    // a concurrent reader never observes a partial file under `target_path`.
-    if let Err(e) = tokio::fs::rename(&download_path, &target_path).await {
-        let _ = tokio::fs::remove_file(&download_path).await;
-        return Err(format!("Failed to install downloaded model: {e}"));
-    }
-
-    let progress = build_progress(def, downloaded, total_size, start.elapsed(), "complete");
-    // Force percent=100 on completion even if the server misreported total.
-    let progress = DownloadProgress {
-        percent: 100.0,
-        ..progress
-    };
-    emit_progress(&progress);
-
-    Ok(target_path.to_string_lossy().to_string())
-}
-
-/// Download + extract a `.tar.bz2` model archive into a directory named
-/// `def.filename`, verifying it contains all `required_files`. Generalizes the
-/// original Zipformer-only path so the Zipformer ASR model and the pyannote
-/// diarization segmentation model (ADR-0017) share one implementation.
-async fn download_archive_model(
-    app: &AppHandle,
-    def: &ModelDef<'_>,
-    required_files: &'static [&'static str],
-    models_dir: &Path,
-    target_path: &Path,
-) -> Result<String, String> {
-    use tauri::Emitter;
-
-    if valid_download_directory(target_path, required_files).await? {
-        return Ok(target_path.to_string_lossy().to_string());
-    }
-
-    if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
-        remove_download_path(target_path).await?;
-    }
-
-    let archive_path = models_dir.join(format!("{}.tar.bz2.download", def.filename));
-    let _ = tokio::fs::remove_file(&archive_path).await;
-
-    let client = build_download_client();
-    let response = client
-        .get(def.url)
-        .await
-        .map_err(|e| format!("Download failed: {}", e))?
-        // Reject 404/403/HTML error pages before they stream into the archive
-        // file (P1): a non-2xx body would otherwise be handed to the bzip2/tar
-        // decoder and fail with an opaque "Failed to extract archive" error
-        // instead of a clear HTTP-status message.
-        .error_for_status()
-        .map_err(|e| format!("Download failed: {}", e))?;
-
-    let total_size = response.content_length().unwrap_or(0);
-    let mut downloaded: u64 = 0;
-    let mut file = create_download_file(&archive_path)
-        .await
-        .map_err(|e| format!("Failed to create archive: {}", e))?;
-    let mut reader = response;
-    let mut buffer = vec![0u8; 8192];
-
-    let start = Instant::now();
-    let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
-
-    loop {
-        let bytes_read = match reader.read(&mut buffer).await {
-            Ok(n) => n,
-            Err(e) => {
-                drop(file);
-                let _ = tokio::fs::remove_file(&archive_path).await;
-                let progress =
-                    build_progress(def, downloaded, total_size, start.elapsed(), "error");
-                let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
-                return Err(format!("Read error: {}", e));
-            }
-        };
-        if bytes_read == 0 {
-            break;
-        }
-
-        file.write_all(&buffer[..bytes_read])
-            .await
-            .map_err(|e| format!("Write error: {}", e))?;
-        downloaded += bytes_read as u64;
-
-        if throttle.should_emit(Instant::now()) {
-            let progress =
-                build_progress(def, downloaded, total_size, start.elapsed(), "downloading");
-            let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
-        }
-    }
-    file.flush()
-        .await
-        .map_err(|e| format!("Write error: {e}"))?;
-    drop(file);
-
-    let name = def.filename;
-    let archive = archive_path.clone();
-    let root = models_dir.to_owned();
-    let target = target_path.to_owned();
-    download_disk_work(move || extract_archive(name, required_files, &archive, &root, &target))
-        .await?;
-    let _ = tokio::fs::remove_file(&archive_path).await;
-
-    if !valid_download_directory(target_path, required_files).await? {
-        let progress = build_progress(def, downloaded, total_size, start.elapsed(), "error");
-        let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
-        return Err(format!(
-            "Model extraction did not produce required files in '{}'",
-            target_path.display()
-        ));
-    }
-
-    let progress = DownloadProgress {
-        percent: 100.0,
-        ..build_progress(def, downloaded, total_size, start.elapsed(), "complete")
-    };
-    let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, &progress);
-
-    Ok(target_path.to_string_lossy().to_string())
-}
-
-async fn download_component_directory_model(
-    app: &AppHandle,
-    def: &ModelDef<'_>,
-    required_files: &'static [&'static str],
-    models_dir: &Path,
-    target_path: &Path,
-) -> Result<String, String> {
-    use tauri::Emitter;
-    let hashes = if def.filename == LAYA_MULTILINGUAL {
-        LAYA_MULTILINGUAL_HASHES
-    } else {
-        &[]
-    };
-    download_component_directory(
-        def,
-        required_files,
-        hashes,
-        models_dir,
-        target_path,
-        |progress| {
-            let _ = app.emit(MODEL_DOWNLOAD_PROGRESS, progress);
-        },
-    )
-    .await
-}
-
-async fn download_component_directory(
-    def: &ModelDef<'_>,
-    required_files: &'static [&'static str],
-    expected_hashes: &[(&str, &str)],
-    models_dir: &Path,
-    target_path: &Path,
-    mut emit_progress: impl FnMut(&DownloadProgress),
-) -> Result<String, String> {
-    if !expected_hashes.is_empty()
-        && !required_files
-            .iter()
-            .all(|name| expected_hashes.iter().any(|(file, _)| file == name))
-    {
-        return Err("Model component SHA-256 metadata is incomplete".into());
-    }
-
-    if component_download_is_cached(target_path, def, required_files, expected_hashes).await? {
-        return Ok(target_path.to_string_lossy().to_string());
-    }
-
-    if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
-        remove_download_path(target_path).await?;
-    }
-
-    let install_dir = models_dir.join(format!("{}.downloading", def.filename));
-    if tokio::fs::try_exists(&install_dir).await.unwrap_or(false) {
-        remove_download_path(&install_dir).await?;
-    }
-    tokio::fs::create_dir_all(&install_dir)
-        .await
-        .map_err(|e| format!("Failed to create model component directory: {}", e))?;
-
-    let client = build_download_client();
-    let mut downloaded_total = 0_u64;
-    let mut expected_total = 0_u64;
-    let start = Instant::now();
-    let mut throttle = ProgressThrottle::new(PROGRESS_EMIT_INTERVAL);
-    let base_url = def.url.trim_end_matches('/');
-
-    for component in required_files {
-        let expected_digest = expected_hashes
-            .iter()
-            .find(|(name, _)| name == component)
-            .map(|(_, expected)| {
-                let mut bytes = [0_u8; 32];
-                hex::decode_to_slice(expected, &mut bytes)
-                    .map_err(|_| "Invalid model component SHA-256 metadata".to_string())?;
-                Ok::<_, String>(bytes)
-            })
-            .transpose()?;
-        let mut digest = expected_digest.as_ref().map(|_| Sha256::new());
-        let component_url = format!("{}/{}", base_url, component);
-        let component_path = install_dir.join(component);
-        let component_tmp_path = install_dir.join(format!("{}.download", component));
-        if let Some(parent) = component_tmp_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("Failed to create model component directory: {}", e))?;
-        }
-        let _ = tokio::fs::remove_file(&component_tmp_path).await;
-
-        let response = match client
-            .get(&component_url)
-            .await
-            .and_then(|r| r.error_for_status())
-        {
-            Ok(response) => response,
-            Err(error) => {
-                let _ = remove_download_path(&install_dir).await;
-                let progress = build_progress(
-                    def,
-                    downloaded_total,
-                    expected_total,
-                    start.elapsed(),
-                    "error",
-                );
-                emit_progress(&progress);
-                return Err(format!(
-                    "Download failed for model component '{}': {}",
-                    component, error
-                ));
-            }
-        };
-
-        let content_length = response.content_length().unwrap_or(0);
-        expected_total = expected_total.saturating_add(content_length);
-        let mut file = create_download_file(&component_tmp_path)
-            .await
-            .map_err(|e| format!("Failed to create component file: {}", e))?;
-        let mut reader = response;
-        let mut buffer = vec![0u8; 8192];
-
-        loop {
-            let bytes_read = match reader.read(&mut buffer).await {
-                Ok(n) => n,
-                Err(error) => {
-                    drop(file);
-                    let _ = remove_download_path(&install_dir).await;
-                    let progress = build_progress(
-                        def,
-                        downloaded_total,
-                        expected_total,
-                        start.elapsed(),
-                        "error",
-                    );
-                    emit_progress(&progress);
-                    return Err(format!(
-                        "Read error for model component '{}': {}",
-                        component, error
-                    ));
-                }
-            };
-            if bytes_read == 0 {
-                break;
-            }
-
-            file.write_all(&buffer[..bytes_read])
-                .await
-                .map_err(|e| format!("Write error for component '{}': {}", component, e))?;
-            if let Some(digest) = &mut digest {
-                digest.update(&buffer[..bytes_read]);
-            }
-            downloaded_total = downloaded_total.saturating_add(bytes_read as u64);
-
-            if throttle.should_emit(Instant::now()) {
-                let progress = build_progress(
-                    def,
-                    downloaded_total,
-                    expected_total,
-                    start.elapsed(),
-                    "downloading",
-                );
-                emit_progress(&progress);
-            }
-        }
-        file.flush()
-            .await
-            .map_err(|e| format!("Write error for component '{component}': {e}"))?;
-        drop(file);
-        let digest_valid = match (digest, expected_digest) {
-            (Some(actual), Some(expected)) => actual.finalize()[..] == expected,
-            (None, None) => true,
-            _ => false,
-        };
-
-        let nonempty = tokio::fs::metadata(&component_tmp_path)
-            .await
-            .is_ok_and(|m| m.len() > 0);
-        if !nonempty || !digest_valid {
-            let _ = remove_download_path(&install_dir).await;
-            let progress = build_progress(
-                def,
-                downloaded_total,
-                expected_total,
-                start.elapsed(),
-                "error",
-            );
-            emit_progress(&progress);
-            return Err(format!(
-                "Download size/SHA-256 verification failed for model component '{}'",
-                component
-            ));
-        }
-
-        if let Err(e) = tokio::fs::rename(&component_tmp_path, &component_path).await {
-            let _ = remove_download_path(&install_dir).await;
-            return Err(format!(
-                "Failed to install model component '{}': {}",
-                component, e
-            ));
-        }
-    }
-
-    if !valid_download_directory(&install_dir, required_files).await? {
-        let _ = remove_download_path(&install_dir).await;
-        let progress = build_progress(
-            def,
-            downloaded_total,
-            expected_total,
-            start.elapsed(),
-            "error",
-        );
-        emit_progress(&progress);
-        return Err(format!(
-            "Component download did not produce required files: {}",
-            required_files.join(", ")
-        ));
-    }
-
-    tokio::fs::rename(&install_dir, target_path)
-        .await
-        .map_err(|e| format!("Failed to install model directory: {}", e))?;
-
-    let progress = DownloadProgress {
-        percent: 100.0,
-        ..build_progress(
-            def,
-            downloaded_total,
-            expected_total,
-            start.elapsed(),
-            "complete",
-        )
-    };
-    emit_progress(&progress);
-
-    Ok(target_path.to_string_lossy().to_string())
-}
-
-fn extract_archive(
-    model_dir_name: &str,
-    required_files: &[&str],
-    archive_path: &Path,
-    models_dir: &Path,
-    target_path: &Path,
-) -> Result<(), String> {
-    let extract_dir = models_dir.join(format!("{}.extracting", model_dir_name));
-    if extract_dir.exists() {
-        remove_path(&extract_dir)?;
-    }
-    fs::create_dir_all(&extract_dir).map_err(|e| format!("Failed to create extract dir: {}", e))?;
-
-    let archive_file =
-        fs::File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
-    let decoder = bzip2::read::BzDecoder::new(archive_file);
-    let mut archive = tar::Archive::new(decoder);
-    archive
-        .unpack(&extract_dir)
-        .map_err(|e| format!("Failed to extract archive: {}", e))?;
-
-    let model_root = find_archive_model_root(&extract_dir, required_files).ok_or_else(|| {
-        format!(
-            "Archive did not contain required files: {}",
-            required_files.join(", ")
-        )
-    })?;
-
-    if target_path.exists() {
-        remove_path(target_path)?;
-    }
-    fs::rename(&model_root, target_path)
-        .map_err(|e| format!("Failed to install extracted model: {}", e))?;
-
-    if extract_dir.exists() {
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
-    Ok(())
-}
-
-/// Recursively locate the directory inside an extracted archive tree that holds
-/// every `required_files` entry (archives often nest the model under a
-/// release-named subdirectory).
-fn find_archive_model_root(path: &Path, required_files: &[&str]) -> Option<PathBuf> {
-    if verify_archive_dir(path, required_files) {
-        return Some(path.to_path_buf());
-    }
-
-    let entries = fs::read_dir(path).ok()?;
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if child.is_dir()
-            && let Some(found) = find_archive_model_root(&child, required_files)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
 fn remove_path(path: &Path) -> Result<(), String> {
-    if path.is_dir() {
+    let ty = fs::symlink_metadata(path)
+        .map_err(|e| format!("Could not inspect '{}': {e}", path.display()))?
+        .file_type();
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&ty) {
+        return fs::remove_dir(path)
+            .map_err(|e| format!("Failed to remove directory link '{}': {e}", path.display()));
+    }
+    if ty.is_dir() {
         fs::remove_dir_all(path)
             .map_err(|e| format!("Failed to remove directory '{}': {}", path.display(), e))
     } else {
@@ -1631,25 +1005,54 @@ fn remove_path(path: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Delete a downloaded model file
-pub fn delete_model(app: &AppHandle, filename: &str) -> Result<String, String> {
-    // Validate filename - prevent path traversal
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+pub fn delete_model<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    filename: &str,
+) -> Result<String, String> {
+    let normalized = filename.to_ascii_lowercase();
+    let import_staging = normalized
+        .strip_suffix(".importing")
+        .is_some_and(is_laya_checkpoint);
+    if filename.is_empty()
+        || filename == "."
+        || filename.starts_with('.') && normalized.ends_with(".transfer")
+        || import_staging
+        || cfg!(windows) && (filename.contains(':') || filename.ends_with([' ', '.']))
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
         return Err("Invalid filename".to_string());
     }
 
     let models_dir = resolve_models_dir(app)?;
-    let model_path = models_dir.join(filename);
-
-    // Verify the file is actually in the models directory
-    if !model_path.starts_with(&models_dir) {
-        return Err("Invalid model path".to_string());
+    if transfer::entry(&models_dir.join(format!(".{filename}.transfer")))?.is_none()
+        && transfer::entry(&crate::storage_roots::model_path(&models_dir, filename))?.is_none()
+    {
+        return Err(format!("Model file not found: {filename}"));
+    }
+    fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Could not claim model for deletion: {e}"))?;
+    let claim = transfer::Workspace::claim(&models_dir, filename)?;
+    let mut removed = claim.discard_partials()?;
+    // Remove the fallback first. If it is inaccessible, the selected local
+    // copy stays installed and the command reports the failure.
+    let legacy = crate::storage_roots::legacy_models_root(&models_dir);
+    for root in legacy.iter().chain(std::iter::once(&models_dir)) {
+        let path = root.join(filename);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                remove_path(&path)?;
+                removed = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to inspect model for deletion: {e}")),
+        }
     }
 
-    if !model_path.exists() {
+    if !removed {
         return Err(format!("Model file not found: {}", filename));
     }
-
-    remove_path(&model_path).map_err(|e| format!("Failed to delete model: {}", e))?;
 
     log::info!("Deleted model: {}", filename);
     Ok(format!("Model '{}' deleted successfully", filename))
@@ -1864,27 +1267,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_sherpa_model_root_inside_extracted_archive_tree() {
-        let root = std::env::temp_dir().join(format!(
-            "audiograph-sherpa-find-test-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let nested = root.join("sherpa-onnx-streaming-zipformer-en-20M-2023-02-17");
-        fs::create_dir_all(&nested).unwrap();
-
-        for file in SHERPA_ZIPFORMER_REQUIRED_FILES {
-            fs::write(nested.join(file), b"test").unwrap();
-        }
-
-        assert_eq!(
-            find_archive_model_root(&root, SHERPA_ZIPFORMER_REQUIRED_FILES),
-            Some(nested)
-        );
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn pyannote_segmentation_archive_validation_requires_model_files() {
         // ADR-0017 / B16: the pyannote segmentation archive verifier uses the
         // same archive-dir path as Zipformer but with its own required files.
@@ -1950,31 +1332,49 @@ mod tests {
         }
     }
 
+    fn fixture_pin() -> transfer::Pin {
+        transfer::Pin {
+            bytes: 11,
+            sha256: hex::encode(Sha256::digest(b"model-bytes")),
+        }
+    }
+
+    async fn download_component_directory(
+        def: &ModelDef<'_>,
+        root: &Path,
+        emit: impl FnMut(&DownloadProgress),
+    ) -> Result<String, String> {
+        fs::create_dir_all(root).unwrap();
+        let pins = transfer::Manifest {
+            files: def
+                .component_required_files
+                .unwrap()
+                .iter()
+                .map(|name| ((*name).to_owned(), fixture_pin()))
+                .collect(),
+            ..Default::default()
+        };
+        transfer::install(def, &pins, root, emit).await
+    }
+
     #[tokio::test]
     async fn component_hash_failure_never_installs_or_reports_complete() {
-        let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "corrupt");
+        let url = spawn_oneshot_http(200, "OK", "application/octet-stream", "wrong-bytes");
         let def = hashed_component_fixture(&url);
         let root = std::env::temp_dir().join(format!(
             "audiograph-component-hash-{}",
             uuid::Uuid::new_v4()
         ));
         let target = root.join(def.filename);
-        let expected = hex::encode(Sha256::digest(b"model-bytes"));
-        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
         let mut statuses = Vec::new();
-        let error = download_component_directory(
-            &def,
-            def.component_required_files.unwrap(),
-            &hashes,
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        let error = download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .unwrap_err();
         assert!(error.contains("SHA-256"));
         assert!(!target.exists());
-        assert!(!root.join("hashed-component.downloading").exists());
+        assert!(!root.join(".hashed-component.transfer/ready").exists());
         assert_eq!(statuses.last().map(String::as_str), Some("error"));
         assert!(!statuses.iter().any(|status| status == "complete"));
         fs::remove_dir_all(root).unwrap();
@@ -1992,22 +1392,15 @@ mod tests {
         let component = target.join("tokenizer/tokenizer.json");
         fs::create_dir_all(component.parent().unwrap()).unwrap();
         fs::write(&component, b"tampered-but-nonempty").unwrap();
-        let expected = hex::encode(Sha256::digest(b"model-bytes"));
-        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
         let mut statuses = Vec::new();
-        download_component_directory(
-            &def,
-            def.component_required_files.unwrap(),
-            &hashes,
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .unwrap();
         assert_eq!(fs::read(component).unwrap(), b"model-bytes");
         assert_eq!(statuses.last().map(String::as_str), Some("complete"));
-        assert!(!root.join("hashed-component.downloading").exists());
+        assert!(!root.join(".hashed-component.transfer/ready").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2075,7 +1468,7 @@ mod tests {
             seg.archive_required_files.is_some(),
             "segmentation is an extracted archive"
         );
-        assert_eq!(seg.expected_size, None, "no published size for the archive");
+        assert!(transfer::manifest(seg).unwrap().payload.is_some());
 
         let emb = MODELS
             .iter()
@@ -2085,7 +1478,7 @@ mod tests {
             emb.archive_required_files.is_none(),
             "embedding is a bare .onnx download"
         );
-        assert_eq!(emb.expected_size, None, "non-empty check only");
+        assert!(transfer::manifest(emb).unwrap().payload.is_some());
     }
 
     #[test]
@@ -2207,6 +1600,8 @@ mod tests {
         };
         let export = bundle("export", LAYA_BUNDLE_FILES);
         let hosted = bundle("hosted", LAYA_MULTILINGUAL_FILES);
+        fs::write(export.join("model-fp32.onnx"), b"stray hosted graph").unwrap();
+        fs::write(hosted.join("laya.onnx"), b"stray export graph").unwrap();
         let multilingual = MODELS
             .iter()
             .find(|m| m.filename == LAYA_MULTILINGUAL)
@@ -2217,6 +1612,7 @@ mod tests {
         fs::create_dir_all(root.join(format!("{LAYA_MULTILINGUAL}.importing"))).unwrap();
         let installed = install_laya_bundle_into(&root, LAYA_MULTILINGUAL, &export).unwrap();
         assert!(verify_archive_dir(&installed, LAYA_BUNDLE_FILES));
+        assert!(!installed.join("model-fp32.onnx").exists());
         assert_eq!(
             model_exists_and_is_valid(&installed, multilingual),
             (true, true)
@@ -2226,6 +1622,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let installed = install_laya_bundle_into(&root, LAYA_MULTILINGUAL, &hosted).unwrap();
         assert!(verify_archive_dir(&installed, LAYA_MULTILINGUAL_FILES));
+        assert!(!installed.join("laya.onnx").exists());
         assert_eq!(
             model_exists_and_is_valid(&installed, multilingual),
             (true, true)
@@ -2321,14 +1718,9 @@ mod tests {
             fs::write(path, b"imported").unwrap();
         }
         let mut statuses = Vec::new();
-        let installed = download_component_directory(
-            &def,
-            LAYA_MULTILINGUAL_FILES,
-            LAYA_MULTILINGUAL_HASHES,
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        let installed = download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .unwrap();
         assert_eq!(Path::new(&installed), target);
@@ -2406,7 +1798,16 @@ mod tests {
                 archive_required_files: None,
                 component_required_files: None,
             };
-            download_bare_model(&def, root, |_| {}).await
+            transfer::install(
+                &def,
+                &transfer::Manifest {
+                    payload: Some(fixture_pin()),
+                    ..Default::default()
+                },
+                root,
+                |_| {},
+            )
+            .await
         }
 
         let root = fresh_root("verified-replacement");
@@ -2452,7 +1853,14 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(target.is_symlink(), linked);
-        assert!(!root.join("fixture.onnx.download").exists());
+        assert!(
+            !root
+                .join(format!(
+                    ".fixture.onnx.transfer/0-{}.part",
+                    fixture_pin().sha256
+                ))
+                .exists()
+        );
 
         let verified = spawn_oneshot_http(200, "OK", "application/octet-stream", "model-bytes");
         download(&root, &verified).await.unwrap();
@@ -2481,17 +1889,10 @@ mod tests {
         let def = hashed_component_fixture(&host);
         let root = fresh_root("component-redirect");
         let target = root.join(def.filename);
-        let expected = hex::encode(Sha256::digest(b"model-bytes"));
-        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
         let mut statuses = Vec::new();
-        download_component_directory(
-            &def,
-            def.component_required_files.unwrap(),
-            &hashes,
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .expect("the redirect is followed");
         assert_eq!(
@@ -2503,40 +1904,38 @@ mod tests {
     }
 
     /// #717 part 2: a transfer cut off part-way is a read error, as before:
-    /// the partial download is removed, nothing is installed, and the last
+    /// the private partial is available for resume, nothing is installed, and the last
     /// progress the UI sees is "error".
     ///
     /// Control: `component_cache_hash_mismatch_forces_verified_redownload`
     /// installs the same fixture when the whole body arrives.
     #[tokio::test]
-    async fn a_transfer_cut_off_part_way_removes_the_partial_download() {
+    async fn a_transfer_cut_off_part_way_retains_only_the_private_prefix() {
         let host = spawn_raw_http(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\nmodel-by"
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 11\r\nConnection: close\r\n\r\nmodel-by"
                 .to_string(),
             false,
         );
         let def = hashed_component_fixture(&host);
         let root = fresh_root("component-cut-off");
         let target = root.join(def.filename);
-        let expected = hex::encode(Sha256::digest(b"model-bytes"));
-        let hashes = [("tokenizer/tokenizer.json", expected.as_str())];
         let mut statuses = Vec::new();
-        let error = download_component_directory(
-            &def,
-            def.component_required_files.unwrap(),
-            &hashes,
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        let error = download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .unwrap_err();
         assert_eq!(
             error,
-            "Read error for model component 'tokenizer/tokenizer.json': request or response body error"
+            "Model download read error: request or response body error"
         );
+        let prefix = root.join(format!(
+            ".hashed-component.transfer/0-{}.part",
+            fixture_pin().sha256
+        ));
+        assert_eq!(fs::read(prefix).unwrap(), b"model-by");
         assert!(!target.exists());
-        assert!(!root.join("hashed-component.downloading").exists());
+        assert!(!root.join(".hashed-component.transfer/ready").exists());
         assert_eq!(statuses.last().map(String::as_str), Some("error"));
         let _ = fs::remove_dir_all(root);
     }
@@ -2552,22 +1951,14 @@ mod tests {
         let root = fresh_root("component-empty");
         let target = root.join(def.filename);
         let mut statuses = Vec::new();
-        let error = download_component_directory(
-            &def,
-            def.component_required_files.unwrap(),
-            &[],
-            &root,
-            &target,
-            |progress| statuses.push(progress.status.clone()),
-        )
+        let error = download_component_directory(&def, &root, |progress| {
+            statuses.push(progress.status.clone())
+        })
         .await
         .unwrap_err();
-        assert_eq!(
-            error,
-            "Download size/SHA-256 verification failed for model component 'tokenizer/tokenizer.json'"
-        );
+        assert!(error.contains("verification failed"));
         assert!(!target.exists());
-        assert!(!root.join("hashed-component.downloading").exists());
+        assert!(!root.join(".hashed-component.transfer/ready").exists());
         assert_eq!(statuses.last().map(String::as_str), Some("error"));
         let _ = fs::remove_dir_all(root);
     }

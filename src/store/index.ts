@@ -4463,10 +4463,10 @@ export const useAudioGraphStore = create<AudioGraphStore>((set, get) => ({
       const models = await invoke<ModelInfo[]>("list_available_models");
       set({ models, isDownloading: false, error: null });
     } catch (e) {
-      set({
-        isDownloading: false,
-        error: errorToMessage(e),
-      });
+      // A failed transfer may have saved a resumable prefix. Refresh the row
+      // while preserving the download error for the notification.
+      await get().fetchModels();
+      set({ isDownloading: false, error: errorToMessage(e) });
     }
   },
 

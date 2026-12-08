@@ -1367,7 +1367,7 @@ impl AsrConfig {
     /// models directory.
     pub fn with_models_dir(models_dir: &Path) -> Self {
         Self {
-            model_path: models_dir.join("ggml-small.en.bin"),
+            model_path: crate::storage_roots::model_path(models_dir, "ggml-small.en.bin"),
             language: "en".to_string(),
             n_threads: 4,
             temperature: 0.0,
@@ -1377,7 +1377,7 @@ impl AsrConfig {
 
     pub fn with_models_dir_and_model(models_dir: &Path, model_filename: &str) -> Self {
         Self {
-            model_path: models_dir.join(model_filename),
+            model_path: crate::storage_roots::model_path(models_dir, model_filename),
             language: "en".to_string(),
             n_threads: 4,
             temperature: 0.0,

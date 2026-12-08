@@ -227,6 +227,19 @@ enum ActorResident {
 type Residency = std::sync::Arc<std::sync::Mutex<Option<ActorResident>>>;
 
 #[cfg(feature = "llm-llama")]
+fn finish_actor_residency(residency: &Residency) {
+    let mut resident = residency.lock().unwrap();
+    if let Some(ActorResident::Idle(idle)) = resident.as_ref()
+        && idle.unload().is_err()
+    {
+        // Another thread is evicting this actor. Retain its lookup handle so a
+        // racing unload can report Busy until that thread releases the lease.
+        return;
+    }
+    resident.take();
+}
+
+#[cfg(feature = "llm-llama")]
 struct ResidentClaim(Residency);
 
 #[cfg(feature = "llm-llama")]
@@ -235,7 +248,13 @@ impl ResidentClaim {
         let mut slot = residency.lock().unwrap();
         *slot = Some(match slot.take()? {
             ActorResident::Idle(idle) => {
-                let (mut token, lease) = idle.resume()?;
+                let (mut token, lease) = match idle.resume_or_return() {
+                    Ok(active) => active,
+                    Err(idle) => {
+                        *slot = Some(ActorResident::Idle(idle));
+                        return None;
+                    }
+                };
                 token.armed = false;
                 ActorResident::Active {
                     lease,
@@ -277,12 +296,9 @@ impl Drop for ResidentClaim {
 
 /// What a load puts in the slot.
 ///
-/// Every production caller names the same file (`models::LLM_MODEL_FILENAME`
-/// in the models directory), and `settings` is a handle that is read when the
-/// load runs, under the slot lock, not a snapshot taken when the load was
-/// requested. Competing loads therefore cannot have different targets, and
-/// whichever runs last uses the newest compute settings whatever order they
-/// were requested in: there is no stale request for a later one to supersede.
+/// The caller resolves the managed model path. The slot reads current compute
+/// settings when it loads the model. Explicit unload also invalidates earlier
+/// autoload requests that have yet to acquire the slot.
 #[cfg(feature = "llm-llama")]
 pub(crate) struct LlmLoadSpec {
     pub path: std::path::PathBuf,
@@ -330,6 +346,35 @@ impl From<LlmEngine> for LlmSlot {
 
 #[cfg(feature = "llm-llama")]
 impl LlmSlot {
+    fn unload(&mut self) -> Result<bool, Code> {
+        let mut removed = false;
+        if let Some(engine) = &self.resident {
+            let residency = engine.tx.residency.as_ref().ok_or(Code::Unsupported)?;
+            let idle = {
+                let mut resident = residency.lock().unwrap();
+                if matches!(*resident, Some(ActorResident::Active { .. })) {
+                    return Err(Code::LocalResourceBusy);
+                }
+                resident.take()
+            };
+            // The actor locks residency after dropping its native resources.
+            // Never wait for its acknowledgement while holding that lock.
+            if let Some(ActorResident::Idle(token)) = idle {
+                match token.unload() {
+                    Ok(was_resident) => removed = was_resident,
+                    Err(code) => {
+                        *residency.lock().unwrap() = Some(ActorResident::Idle(token));
+                        return Err(code);
+                    }
+                }
+            }
+            engine.tx.lifetime.wait();
+        }
+        self.resident = None;
+        self.desired = None;
+        Ok(removed)
+    }
+
     pub(super) fn load(
         &mut self,
         spec: Option<LlmLoadSpec>,
@@ -391,6 +436,65 @@ impl LlmSlot {
         cached.claim = None;
         self.resident = Some(cached);
         Ok(engine)
+    }
+}
+
+/// Orders opportunistic loads against explicit unloads of the same application slot.
+#[cfg(feature = "llm-llama")]
+pub(crate) struct LlmModelLifecycle {
+    slot: std::sync::Arc<std::sync::Mutex<LlmSlot>>,
+    unload_epoch: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "llm-llama")]
+impl LlmModelLifecycle {
+    pub(crate) fn new(slot: std::sync::Arc<std::sync::Mutex<LlmSlot>>) -> Self {
+        Self {
+            slot,
+            unload_epoch: Default::default(),
+        }
+    }
+
+    pub(crate) fn unload(&self) -> Result<bool, Code> {
+        let mut slot = self.slot.try_lock().map_err(|err| match err {
+            std::sync::TryLockError::WouldBlock => Code::LocalResourceBusy,
+            std::sync::TryLockError::Poisoned(_) => Code::Internal,
+        })?;
+        let removed = slot.unload()?;
+        // An empty slot can still have an autoload waiting for a runtime thread.
+        self.unload_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    pub(crate) fn schedule_autoload(
+        self: &std::sync::Arc<Self>,
+        workers: &std::sync::Arc<crate::worker_group::SessionWorkerGroup>,
+        runtime: &tokio::runtime::Handle,
+        spec: LlmLoadSpec,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        let epoch = self.unload_epoch.load(Ordering::SeqCst);
+        let lifecycle = self.clone();
+        let owner = workers.clone();
+        workers.submit(runtime, &crate::worker_group::AUTOLOAD, async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let mut slot = lifecycle
+                    .slot
+                    .lock()
+                    .map_err(|_| engine_failure(Code::Internal))?;
+                if !owner.is_closed() && lifecycle.unload_epoch.load(Ordering::SeqCst) == epoch {
+                    slot.load(Some(spec), false)?;
+                }
+                Ok::<(), RuntimeDiagnostic>(())
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(diagnostic)) => log::warn!("Local LLM autoload unavailable: {diagnostic}"),
+                Err(error) => log::warn!("llm.autoload_worker_failed panic={}", error.is_panic()),
+            }
+        })
     }
 }
 
@@ -556,8 +660,7 @@ impl LlmEngine {
                         },
                         &residency,
                     );
-                    // Native objects have been dropped. Release any remaining reservation.
-                    residency.lock().unwrap().take();
+                    finish_actor_residency(&residency);
                 },
                 move || {
                     if let Some(actor) = actor.upgrade() {
@@ -586,33 +689,6 @@ impl LlmEngine {
             }
         }
         // On error the sender's final drop asks the actor to shut down.
-    }
-
-    pub(crate) fn schedule_autoload(
-        workers: &std::sync::Arc<crate::worker_group::SessionWorkerGroup>,
-        runtime: &tokio::runtime::Handle,
-        slot: std::sync::Arc<std::sync::Mutex<LlmSlot>>,
-        spec: LlmLoadSpec,
-    ) -> bool {
-        let owner = workers.clone();
-        workers.submit(runtime, &crate::worker_group::AUTOLOAD, async move {
-            if let Err(error) = tokio::task::spawn_blocking(move || match slot.lock() {
-                Ok(mut slot) if !owner.is_closed() => {
-                    if let Err(diagnostic) = slot.load(Some(spec), false) {
-                        log::warn!("Local LLM autoload unavailable: {diagnostic}");
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => log::warn!(
-                    "Local LLM autoload unavailable: {}",
-                    engine_failure(Code::Internal)
-                ),
-            })
-            .await
-            {
-                log::warn!("llm.autoload_worker_failed panic={}", error.is_panic());
-            }
-        })
     }
 
     /// Serialize lookup, replacement and installation on the application slot.
@@ -954,6 +1030,10 @@ fn engine_loop(
             .with_n_gpu_layers(layers)
             .with_devices(device.as_slice())
             .ok()?;
+        // ggml opens a UTF-16 path with the Windows CRT. Rust's verbatim
+        // absolute path also works when the managed profile exceeds MAX_PATH.
+        #[cfg(windows)]
+        let model_path = std::fs::canonicalize(model_path).ok()?;
         LlamaModel::load_from_file(backend, model_path, &params).ok()
     }) {
         Ok(m) => m,
@@ -1474,7 +1554,7 @@ fn scheduled_test_load(spec: &LlmLoadSpec) -> Result<LlmEngine, RuntimeDiagnosti
                     _ => panic!("unexpected test request"),
                 }
             }
-            residency.lock().unwrap().take();
+            finish_actor_residency(&residency);
         }
     });
     let token = IdleActor {
@@ -1517,12 +1597,8 @@ mod model_backed_tests {
         let slot = std::sync::Arc::new(slot);
         let scheduler = spec.scheduler.clone();
         let workers = std::sync::Arc::new(crate::worker_group::SessionWorkerGroup::default());
-        assert!(LlmEngine::schedule_autoload(
-            &workers,
-            &tokio::runtime::Handle::current(),
-            slot.clone(),
-            spec,
-        ));
+        let lifecycle = std::sync::Arc::new(LlmModelLifecycle::new(slot.clone()));
+        assert!(lifecycle.schedule_autoload(&workers, &tokio::runtime::Handle::current(), spec));
         // No task can start on this runtime until the drain yields.
         workers.close();
         assert!(workers.drain(std::time::Duration::from_secs(3)).await);
@@ -1613,6 +1689,122 @@ mod model_backed_tests {
         let _live = scheduler.admit(live).unwrap();
         assert_eq!(send().unwrap_err(), engine_not_loaded());
         actor.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unload_supersedes_a_previously_scheduled_autoload() {
+        let (slot, spec) = scheduled_test_slot();
+        let slot = std::sync::Arc::new(slot);
+        let scheduler = spec.scheduler.clone();
+        let lifecycle = std::sync::Arc::new(LlmModelLifecycle::new(slot.clone()));
+        let workers = std::sync::Arc::new(crate::worker_group::SessionWorkerGroup::default());
+        let wait_for_autoload = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while workers.pending() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("autoload task finished");
+        };
+        let submit = || {
+            let request = LlmLoadSpec {
+                path: spec.path.clone(),
+                settings: spec.settings.clone(),
+                scheduler: scheduler.clone(),
+            };
+            assert!(lifecycle.schedule_autoload(
+                &workers,
+                &tokio::runtime::Handle::current(),
+                request
+            ));
+        };
+        // The current-thread runtime cannot start the submitted task until we yield.
+        submit();
+        assert_eq!(lifecycle.unload(), Ok(false));
+        wait_for_autoload().await;
+        assert!(!slot.lock().unwrap().has_load_target());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+        submit();
+        wait_for_autoload().await;
+        assert!(slot.lock().unwrap().has_load_target());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
+        submit();
+        assert_eq!(lifecycle.unload(), Ok(true));
+        wait_for_autoload().await;
+        assert!(!slot.lock().unwrap().has_load_target());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+    }
+
+    #[test]
+    fn app_shutdown_releases_an_idle_actor_reservation_while_the_slot_still_exists() {
+        let (slot, spec) = scheduled_test_slot();
+        let scheduler = spec.scheduler.clone();
+        drop(LlmEngine::load_slot(&slot, Some(spec), false).unwrap());
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
+        let engine = slot.lock().unwrap().resident.clone().unwrap();
+        engine
+            .tx
+            .tx
+            .send(ActorMessage {
+                req: EngineReq::Shutdown,
+                _claim: None,
+            })
+            .unwrap();
+        engine.tx.lifetime.wait();
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+        assert_eq!(engine.pinned().err(), Some(engine_not_loaded()));
+    }
+
+    #[test]
+    fn unload_keeps_in_flight_work_and_its_lease_then_clears_the_reload_target() {
+        let (slot, spec) = scheduled_test_slot();
+        let scheduler = spec.scheduler.clone();
+        let handle = LlmEngine::load_slot(&slot, Some(spec), false).unwrap();
+        let (reply, receive) = sync_channel(0);
+        handle
+            .tx
+            .send(EngineReq::Chat {
+                messages: vec![],
+                graph_context: String::new(),
+                params: Default::default(),
+                reply,
+            })
+            .unwrap();
+        drop(handle);
+        // The queue's claim survives dropping the requesting handle. The actor
+        // cannot finish dispatch until we receive its synchronous reply.
+        assert_eq!(slot.lock().unwrap().unload(), Err(Code::LocalResourceBusy));
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 1);
+        assert_eq!(receive.recv().unwrap().unwrap().text, "reloaded");
+        let old = slot.lock().unwrap().resident.clone().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match slot.lock().unwrap().unload() {
+                Ok(true) => break,
+                Err(Code::LocalResourceBusy) if std::time::Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                result => panic!("unload failed: {result:?}"),
+            }
+        }
+        assert!(!old.is_loaded());
+        assert_eq!(old.pinned().err(), Some(engine_not_loaded()));
+        assert_eq!(scheduler.try_snapshot().unwrap().reserved_threads, 0);
+        assert_eq!(slot.lock().unwrap().unload(), Ok(false));
+        assert_eq!(
+            LlmEngine::load_slot(&slot, None, false).err(),
+            Some(engine_not_loaded())
+        );
+        assert!(
+            scheduler
+                .admit(crate::settings::compute::model_request(
+                    audio_graph_local_compute::WorkloadKind::SttLive,
+                    100,
+                    false
+                ))
+                .is_ok()
+        );
     }
 
     #[test]

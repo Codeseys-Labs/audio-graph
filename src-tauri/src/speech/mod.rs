@@ -2215,7 +2215,10 @@ fn make_diarization_config(
         if readiness == crate::models::ModelReadiness::Ready {
             log::info!("Sortformer model ready");
             return (
-                DiarizationConfig::sortformer(models_dir.join(SORTFORMER_MODEL_FILENAME)),
+                DiarizationConfig::sortformer(crate::storage_roots::model_path(
+                    models_dir,
+                    SORTFORMER_MODEL_FILENAME,
+                )),
                 None,
             );
         }
@@ -6519,21 +6522,20 @@ fn autoload_local_llm(shared: &SpeechShared, config: &SpeechConfig) {
     let _ = (shared, config);
     #[cfg(feature = "llm-llama")]
     if matches!(config.llm_provider, LlmProvider::LocalLlama) {
-        let path = config.models_dir.join(crate::models::LLM_MODEL_FILENAME);
+        let path =
+            crate::storage_roots::model_path(&config.models_dir, crate::models::LLM_MODEL_FILENAME);
         let Some(app) = shared.app_handle.try_state::<crate::state::AppState>() else {
             return;
         };
-        let slot = shared.llm_engine.clone();
         let spec = crate::llm::engine::LlmLoadSpec {
             path,
             settings: app.app_settings.clone(),
             scheduler: shared.local_resource_scheduler.clone(),
         };
         if spec.path.is_file() {
-            crate::llm::LlmEngine::schedule_autoload(
+            app.llm_lifecycle.schedule_autoload(
                 &app.app_workers,
                 &crate::shared_runtime::handle(),
-                slot,
                 spec,
             );
         }
@@ -6905,7 +6907,7 @@ pub(crate) fn run_speech_processor(
     {
         log::info!("Speech processor: starting sherpa-onnx streaming");
         let sherpa_config = crate::asr::sherpa_streaming::SherpaStreamingConfig {
-            model_dir: config.models_dir.join(model_dir),
+            model_dir: crate::storage_roots::model_path(&config.models_dir, model_dir),
             enable_endpoint_detection,
         };
         run_sherpa_onnx_speech_processor(

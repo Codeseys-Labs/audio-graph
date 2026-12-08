@@ -38,9 +38,7 @@ export interface ModelActionButtonsProps {
 }
 
 /**
- * Renders the Download button (when the model is not on disk) or the Delete
- * button (when it is), plus the download progress bar/ETA line for the row
- * currently downloading. Presentational only — all state comes from props.
+ * A retained download prefix can be resumed or deleted through the same row.
  */
 export default function ModelActionButtons({
   model,
@@ -65,28 +63,33 @@ export default function ModelActionButtons({
     downloadProgress !== null &&
     downloadProgress.status !== "complete";
   const isThisDeleting = isDeletingModel === model.filename;
+  const retryReplacement = model.is_downloaded && model.has_partial_download;
 
   return (
     <>
       <div className="model-card__actions">
-        {!model.is_downloaded && (
+        {(!model.is_downloaded || retryReplacement) && (
           <Button
             variant="primary"
             className="settings-model-action"
             onClick={() => downloadModel(model.filename)}
-            disabled={isDownloading}
+            disabled={isDownloading || isThisDeleting}
           >
             {isThisDownloading
               ? t("settings.buttons.downloading")
-              : t("settings.buttons.download")}
+              : t(
+                  retryReplacement
+                    ? "notifications.retry"
+                    : "settings.buttons.download",
+                )}
           </Button>
         )}
-        {model.is_downloaded && (
+        {(model.is_downloaded || model.has_partial_download) && (
           <Button
             variant="danger"
             className="settings-model-action settings-model-action--danger"
             onClick={() => handleDeleteClick(model.filename)}
-            disabled={isThisDeleting}
+            disabled={isThisDeleting || isThisDownloading}
           >
             {isThisDeleting
               ? t("settings.buttons.deleting")
