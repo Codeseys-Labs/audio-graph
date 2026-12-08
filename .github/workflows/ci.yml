@@ -1293,9 +1293,19 @@ jobs:
         with:
           path: audio-graph
       - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      # The nested ggml shader-generator CMake probe exceeds MAX_PATH under the checkout.
+      - name: Shorten the Windows Vulkan target directory
+        if: matrix.os == 'windows' && matrix.features == 'local-ml,gpu-vulkan'
+        id: vulkan_target
+        shell: pwsh
+        working-directory: audio-graph/src-tauri
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'vk'
+          "CARGO_TARGET_DIR=$target" >> $env:GITHUB_ENV
+          "cache_path=$([IO.Path]::GetRelativePath($PWD.Path, $target))" >> $env:GITHUB_OUTPUT
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          workspaces: audio-graph/src-tauri
+          workspaces: audio-graph/src-tauri -> ${{ steps.vulkan_target.outputs.cache_path || 'target' }}
           key: tier1-${{ contains(matrix.features, 'gpu-vulkan') && hashFiles('audio-graph/scripts/setup-tier1-vulkan.sh') || 'decision' }}
       - *linux_native_deps
       - *macos_native_deps
