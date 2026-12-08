@@ -296,8 +296,8 @@ pub(crate) mod wire_attempts {
     /// attempt stays claimable until the call's value is handed back. A
     /// caller that cancels [`Self::abandon`]s the call and claims the attempt
     /// in flight, if any, recording it as sent itself; the worker then
-    /// records no receipt for that attempt. Every attempt the caller did not
-    /// claim, one sent after the caller left included, the worker records.
+    /// records no receipt for that attempt. If the caller drops its future,
+    /// the worker result owns the uncollected final receipt until it is dropped.
     #[derive(Debug, Default)]
     pub(crate) struct AttemptHandoff(Mutex<HandoffState>);
 
@@ -309,7 +309,6 @@ pub(crate) mod wire_attempts {
         in_flight: bool,
         /// The attempt the caller claimed when it stopped waiting.
         claimed: Option<u64>,
-        abandoned: bool,
     }
 
     impl AttemptHandoff {
@@ -341,7 +340,6 @@ pub(crate) mod wire_attempts {
         /// whose receipt it then records as sent.
         pub(crate) fn abandon(&self) -> bool {
             let mut state = self.state();
-            state.abandoned = true;
             if state.in_flight && state.claimed.is_none() {
                 state.claimed = Some(state.attempt);
                 true
@@ -350,11 +348,10 @@ pub(crate) mod wire_attempts {
             }
         }
 
-        /// Whether the worker records the final attempt's receipt itself:
-        /// the caller stopped waiting and did not claim it.
-        pub(crate) fn worker_owns_final(&self) -> bool {
+        /// Whether token cancellation already handed this attempt to the caller.
+        pub(crate) fn final_claimed(&self) -> bool {
             let state = self.state();
-            state.abandoned && state.claimed != Some(state.attempt)
+            state.claimed == Some(state.attempt)
         }
     }
 

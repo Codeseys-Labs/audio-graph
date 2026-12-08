@@ -107,6 +107,21 @@ async fn completed_response_has_one_owner_when_the_waiter_drops_or_cancels() {
 }
 
 #[tokio::test]
+async fn collecting_the_response_delivers_its_receipt_only_to_the_caller() {
+    let base = scripted_server(|_, _| reply()).await;
+    let adapter = api_request_adapter(&format!("{base}/v1"), AppPolicy::allow());
+    let request = adapter
+        .chat_request(&history(), "graph", LlmSamplingParams::default())
+        .unwrap();
+    let capture = ReceiptCapture::start();
+    let result = dispatch_completion(&adapter, request, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(result.receipt.usage.total_tokens, Some(7));
+    assert!(capture.finish().is_empty());
+}
+
+#[tokio::test]
 async fn drop_during_openrouter_backoff_accounts_for_both_sends() {
     let first_response = Arc::new(Notify::new());
     let observed = first_response.clone();
