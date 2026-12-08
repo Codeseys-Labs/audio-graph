@@ -29489,6 +29489,166 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_graph_overwrite_failure_after_stop_retains_durable_counts_for_restart() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            assert!(crate::persistence::autosave_final_save(
+                &state.session_id,
+                &state.knowledge_graph,
+                &state.transcript_buffer
+            ));
+            let previous = std::fs::read(&path).unwrap();
+            state.knowledge_graph.lock().unwrap().add_entity(
+                &crate::graph::entities::ExtractedEntity {
+                    name: "late".into(),
+                    entity_type: "0".into(),
+                    description: None,
+                },
+                1.0,
+                "",
+            );
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "complete"
+            );
+            std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            crate::graceful_shutdown(&handles);
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(
+                logs.contains("shutdown.graph_save.failed")
+                    && logs.contains("shutdown.finalize.failed"),
+                "{logs}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), previous);
+            let disk_count = crate::graph::temporal::TemporalKnowledgeGraph::load_from_file(&path)
+                .unwrap()
+                .node_count() as u64;
+            assert_eq!(disk_count, 1);
+            let row = crate::sessions::find_session(&sid).unwrap();
+            crate::sessions::register_session(&uuid::Uuid::new_v4().to_string()).unwrap();
+            let restarted = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count,
+                    restarted.status.as_str(),
+                    restarted.entity_count
+                ),
+                ("active", None, None, disk_count, "crashed", disk_count),
+                "{logs}"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_graph_stalled_after_stop_stays_owned_and_recoverable_after_grace() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            assert_eq!(
+                crate::sessions::find_session(&sid).unwrap().status,
+                "complete"
+            );
+            let graph = state.knowledge_graph.lock().unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            let handles = Arc::new(crate::ShutdownHandles::new(&state));
+            handles.exit_deadline.arm();
+            let cutoff = handles.exit_deadline.deadline() - crate::FRAMEWORK_RESERVE;
+            crate::graceful_shutdown(&handles);
+            assert!(std::time::Instant::now() >= cutoff);
+            assert!(!path.is_file());
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(logs.contains("shutdown.graph_save.abandoned"), "{logs}");
+            let row = crate::sessions::find_session(&sid).unwrap();
+            let owned =
+                state.app_workers.pending() + crate::worker_group::process_workers().pending();
+            drop(graph);
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count
+                ),
+                ("active", None, None, 0),
+                "owned={owned}, {logs}"
+            );
+            assert!(
+                owned >= 1,
+                "the blocked graph worker must retain a join handle"
+            );
+        });
+    }
+
+    #[test]
+    fn shutdown_successful_final_graph_after_stop_preserves_capture_end() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            let stopped = crate::sessions::find_session(&sid).unwrap();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let row = crate::sessions::find_session(&sid).unwrap();
+            assert_eq!(
+                (
+                    row.status.as_str(),
+                    row.ended_at,
+                    row.duration_seconds,
+                    row.entity_count
+                ),
+                ("complete", stopped.ended_at, stopped.duration_seconds, 1)
+            );
+            assert!(path.is_file());
+        });
+    }
+
+    #[test]
+    fn shutdown_graph_is_saved_even_when_the_prior_stop_cannot_be_reopened() {
+        crate::user_data::in_private_test_process(|| {
+            let (state, path) = graph_shutdown_fixture();
+            let sid = state.current_session_id();
+            crate::sessions::update_session_boundary(
+                &sid,
+                crate::sessions::SessionBoundary::CaptureStopped,
+            )
+            .unwrap();
+            let index = crate::sessions::sessions_index_path().unwrap();
+            let previous = std::fs::read(&index).unwrap();
+            std::fs::create_dir(index.with_extension("json.tmp")).unwrap();
+            let capture = crate::test_log_capture::ThreadLogCapture::start();
+            crate::graceful_shutdown(&Arc::new(crate::ShutdownHandles::new(&state)));
+            let logs = crate::test_log_capture::render(&capture.finish());
+            assert!(
+                logs.contains("shutdown.graph_save.failed")
+                    && logs.contains("shutdown.finalize.failed"),
+                "{logs}"
+            );
+            assert!(path.is_file());
+            assert_eq!(std::fs::read(index).unwrap(), previous);
+        });
+    }
+
+    #[test]
     fn shutdown_preserves_graph_when_the_pending_index_is_unreadable() {
         crate::user_data::in_private_test_process(|| {
             let (state, graph) = graph_shutdown_fixture();
