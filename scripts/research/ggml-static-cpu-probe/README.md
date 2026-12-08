@@ -4,8 +4,8 @@ Research only, for [#826](https://github.com/Codeseys-Labs/audio-graph/issues/82
 Not part of the app, CI, release, or any feature default. The Cargo project is detached from every
 workspace (`[workspace]` in `Cargo.toml`); nothing here builds unless you run the commands below.
 
-It links `llama-cpp-2` (LFM2-350M-Extract Q4_K_M) and `whisper-rs` (`ggml-tiny.en`) — the exact crate
-versions and lockfile entries of `src-tauri` at `f23fac8d` — into three standalone executables:
+It links `llama-cpp-2` (LFM2-350M-Extract Q4_K_M) and `whisper-rs` (`ggml-tiny.en`) - the exact crate
+versions and lockfile entries of `src-tauri` at `f23fac8d` - into three standalone executables:
 
 | exe | links | ggml that answers |
 | --- | --- | --- |
@@ -71,14 +71,14 @@ tent."`, hash `605d4c3c15175aa4`. Same hashes in every variant, every mode below
 
 **Same process (`both.exe`), one run per cell**
 
-| variant | `lw` (llama→whisper) | `wl` (whisper→llama) |
+| variant | `lw` (llama->whisper) | `wl` (whisper->llama) |
 | --- | --- | --- |
 | `dev` | llama completes (matching hash), whisper dies in model load: **`0x80000003`** at 8.5 s | **`0x80000003`** at 0.5 s, before any inference completes |
 | `dev-crt` | exit 0, both engines match isolated hashes, 441 MiB peak | exit 0, same hashes, 441 MiB |
 | `release` | exit 0, same hashes, 440 MiB | exit 0, same hashes, 441 MiB |
 
 Overlapped on two threads of one process (`repro par`, three runs per variant): `dev` **`0x80000003`** 3/3
-(0.7�0.95 s); `dev-crt` exit 0 3/3 (9.1�18.7 s, 586 MiB, same hashes); `release` exit 0 3/3 (10.1�11.3 s,
+(0.7-0.95 s); `dev-crt` exit 0 3/3 (9.1-18.7 s, 586 MiB, same hashes); `release` exit 0 3/3 (10.1-11.3 s,
 585 MiB, same hashes). Three runs of a 3 s clip and two threads each say nothing about races under load.
 
 The `dev` failure is a debug-CRT assertion box (`CREATE_NO_WINDOW` hides it, so an unanswered run just hangs
@@ -113,20 +113,21 @@ in 9/9 runs). Wall time, seconds, three repetitions each:
 
 | variant | sequential (llama, then whisper) | concurrent (both started together) | llama alone / concurrent | whisper alone / concurrent | peak working set |
 | --- | --- | --- | --- | --- | --- |
-| `dev` | 9.8, 9.95, 10.4 | 8.21, 8.25, 8.26 | 8.25–8.75 / 8.21–8.26 | 1.58–1.65 / 1.64–1.71 | llama 572 MiB, whisper 227 MiB |
-| `dev-crt` | 18.3, 19.5, 20.7 | 10.4, 10.4, 13.3 | 8.2–9.3 / 8.7–12.5 | 10.0–12.4 / 10.4–13.3 | llama 440 MiB, whisper 228 MiB |
-| `release` | 18.1, 18.1, 20.3 | 10.4, 10.6, 12.5 | 8.0–10.1 / 8.8–10.7 | 9.8–10.2 / 10.4–12.4 | llama 440 MiB, whisper 227 MiB |
+| `dev` | 9.8, 9.95, 10.4 | 8.21, 8.25, 8.26 | 8.05-8.75 / 8.21-8.26 | 1.58-1.65 / 1.64-1.71 | llama 572 MiB, whisper 227 MiB |
+| `dev-crt` | 18.3, 19.5, 20.7 | 10.4, 10.4, 13.3 | 8.2-9.3 / 8.7-12.5 | 10.0-12.4 / 10.4-13.3 | llama 440 MiB, whisper 228 MiB |
+| `release` | 18.1, 18.1, 20.3 | 10.4, 10.6, 12.5 | 8.0-10.1 / 8.8-10.7 | 9.8-10.2 / 10.4-12.4 | llama 440 MiB, whisper 227 MiB |
 
-Concurrency costs the slower child ~0–25 % here (2 threads each on 16 logical cores) and the pair finishes in
-roughly the longer child's time. Peak memory is the sum of two processes (~670–800 MiB) versus one process
+Concurrency barely slows either child in `dev` and costs up to ~50 % in the noisiest run elsewhere (2 threads
+each on 16 logical cores); the pair finishes in roughly the longer child's time. Peak memory is the sum of two processes (~670-800 MiB) versus one process
 ~441 MiB. Timings are noisy (shared machine); treat as order of magnitude, not a benchmark.
 
 **Side finding (observed, not root-caused upstream).** In `dev-crt` and `release`, the isolated `whisper.exe`
 takes ~10 s instead of ~1.6 s: `whisper-rs-sys` 0.15.0 builds its ggml with no `/O2`
 (`CMAKE_CXX_FLAGS_RELEASE` is replaced by `/utf-8 -nologo -MD -Brepro -W0`; the `ggml-cpu` compile command
 has `/arch:AVX512` but no `/O2`), whereas the `dev` profile keeps it. In `both.exe` whisper runs on llama's
-optimized ggml and takes ~0.49 s for the same output. A whisper-only Windows `--release` app would therefore
-run Whisper on an unoptimized ggml; this is unrelated to the dual-engine question but changes any
+optimized ggml and takes ~0.49 s for the same output. The build flags are observed (no `CFLAGS` override
+was set for these builds); the dev-versus-release timing gap is attributed to them but was not isolated further.
+A whisper-only Windows `--release` app would therefore run Whisper on an unoptimized ggml; this is unrelated to the dual-engine question but changes any
 Whisper-vs-llama timing comparison.
 
 ## What this does and does not establish
@@ -135,6 +136,11 @@ Whisper-vs-llama timing comparison.
   link order runs both engines to completion in either order with outputs identical to the single-engine runs,
   provided the CRT is consistent; the earlier failure is the debug/release CRT mix from `llama-cpp-sys-2`'s
   `msvcrtd` link under dev-profile build scripts; isolated subprocesses give identical outputs concurrently.
+- Reachability in the app (**[INFERENCE], app not run**): the app's own dev profile compiles `llama-cpp-sys-2`'s
+  build script with debug assertions, so a Windows `cargo tauri dev` / `cargo test` binary linking both engines
+  should bind the same debug CRT next to the release `MSVCP140.dll`, and the same assertion is expected to be
+  reachable there. Release builds are not shown to be affected. The cached debug test PE from #825 imports
+  `ucrtbased.dll`, consistent with this, but no app run was made.
 - Does **not** establish: the final Tauri app link (its map/PE are not reproduced here); `natural` dependency
   order still fails (`cargo build --release --features natural-order --bin both`: 533 LNK2005, LNK1169) so the explicit
   order is load-bearing and fragile; whisper.cpp (ggml 0.9.5 sources) runs on llama's ggml 0.13.1 here without a
